@@ -580,7 +580,7 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
         textView.bodyFontFamily = prepared.bodyFont
         textView.codeFontFamily = prepared.codeFont
         let desiredContrast = prepared.increasedContrast
-            || ProcessInfo.processInfo.arguments.contains("--simulate-high-contrast")
+            || DiagramTextView.simulateHighContrast
         if textView.contrastForInspection != desiredContrast {
             textView.contrastForInspection = desiredContrast
         }

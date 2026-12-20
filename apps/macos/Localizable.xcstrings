@@ -9169,6 +9169,13 @@
         }
       }
     },
+    "Open Note List": {
+      "comment": "Toolbar menu for choosing an open note",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Open Note List" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "打开笔记列表" } }
+      }
+    },
     "Source": {
       "localizations": {
         "en": {

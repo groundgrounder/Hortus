@@ -226,14 +226,11 @@ enum FormatToolbarPolicy {
     }
 }
 
-/// 底部格式工具栏视觉与避让几何令牌：
-/// `ShellView` 的底部拖拽手柄 `ResizeHandle(region: .bottom)` 高 8 pt、`.offset(y: -4)`，向上侵入正文底部 4 pt；
-/// 工具栏总高 36 pt、按钮高 26 pt 垂直居中，确保底部留白 5 pt > 4 pt，按钮与手柄零命中冲突。
+/// 底部格式工具栏视觉与避让几何令牌。
 enum FormatToolbarMetrics {
     nonisolated static let barHeight: CGFloat = 36.0
     nonisolated static let buttonHeight: CGFloat = 26.0
     nonisolated static let bottomClearance: CGFloat = (barHeight - buttonHeight) / 2.0
-    nonisolated static let bottomResizeHandleIntrusion: CGFloat = 4.0
     nonisolated static let buttonCornerRadius: CGFloat = ChromeMetrics.controlRadius
     nonisolated static let headingButtonWidth: CGFloat = 42.0
     nonisolated static let iconButtonWidth: CGFloat = 26.0

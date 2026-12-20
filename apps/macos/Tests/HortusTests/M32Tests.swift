@@ -554,10 +554,6 @@ struct M32Tests {
 
     @Test func a2SidebarsRenderZeroInSidebarTabStripWithMultiGroupState() async throws {
         _ = NSApplication.shared
-        #expect(!GroupView.showsHeaderTabStrip(region: .left, isPrimaryGroup: true))
-        #expect(!GroupView.showsHeaderTabStrip(region: .left, isPrimaryGroup: false))
-        #expect(!GroupView.showsHeaderTabStrip(region: .right, isPrimaryGroup: true))
-        #expect(!GroupView.showsHeaderTabStrip(region: .right, isPrimaryGroup: false))
 
         let application = ApplicationWorkspace()
         let record = application.initial
@@ -573,6 +569,8 @@ struct M32Tests {
             ], visible: true, size: 290),
             "bottom": .init(groups: [], visible: false, size: 230),
         ]))
+        #expect(layout.availableGroups(in: .left).count == 2)
+        #expect(layout.availableGroups(in: .right).count == 2)
 
         let window = try #require(application.vaultController(for: record).window)
         window.setFrame(NSRect(x: 60, y: 60, width: 1280, height: 760), display: true)

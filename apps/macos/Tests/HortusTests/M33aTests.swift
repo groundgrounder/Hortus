@@ -102,9 +102,6 @@ struct M33aTests {
         #expect(resolved.mode == .overflow)
         #expect(resolved.visibleTools == selection)
         #expect(resolved.capsuleWidth == ToolbarToolSwitcherLayout.overflowWidth(visibleCount: 2, groupCount: 2))
-        for region in Region.allCases {
-            #expect(ToolbarToolSwitcherLayout.orderedElements(for: region, resolution: resolved).last == .moreButton)
-        }
         #expect(ChromeMetrics.toolbarSymbolSize == 14)
         #expect(ChromeMetrics.toolbarSwitcherItemWidth == 34)
         #expect(ChromeMetrics.panelButtonSize == 26)
@@ -303,18 +300,10 @@ struct M33aTests {
         _ = await standaloneApp.openExternalURLs([standaloneFile], presentAlerts: false)
         let standaloneController = try #require(standaloneApp.standaloneRecords.first)
         standaloneController.outlineVisible = true
-        let standaloneHost = NSHostingController(
-            rootView: StandaloneWindowView(controller: standaloneController)
-                .frame(width: 960, height: 640)
-        )
-        let standaloneWindow = NSWindow(contentViewController: standaloneHost)
-        standaloneWindow.styleMask.insert(.fullSizeContentView)
-        standaloneWindow.toolbarStyle = .unified
-        standaloneWindow.titleVisibility = .hidden
-        standaloneWindow.titlebarAppearsTransparent = true
-        standaloneWindow.isReleasedWhenClosed = false
+        let standaloneWindowController = try #require(standaloneApp.standaloneWindowControllers[standaloneController.id])
+        let standaloneWindow = try #require(standaloneWindowController.window)
         standaloneWindow.setFrame(NSRect(x: 80, y: 80, width: 960, height: 640), display: true)
-        standaloneApp.registerStandalone(standaloneWindow, controller: standaloneController)
+        standaloneWindowController.show()
         TestWindowSupport.present(standaloneWindow)
         defer { standaloneWindow.close() }
 
@@ -324,7 +313,7 @@ struct M33aTests {
 
         if let content = standaloneWindow.contentView {
             let standaloneSplit = try #require(
-                walkViews(content).compactMap { $0.nextResponder as? StandaloneNativeSplitView.Host }.first
+                walkViews(content).compactMap { $0.nextResponder as? StandaloneSplitViewController }.first
             )
             let detailHost = try #require(standaloneSplit.splitViewItems[0].viewController as? NSHostingController<StandaloneEditorPane>)
             let outlineHost = try #require(standaloneSplit.splitViewItems[1].viewController as? NSHostingController<StandaloneOutlinePane>)
@@ -500,24 +489,27 @@ struct M33aTests {
         #expect(shellSource.contains("splitView = nativeSplit"))
 
         let standaloneSource = try String(contentsOf: sourcesDir.appendingPathComponent("StandaloneWindowView.swift"), encoding: .utf8)
-        #expect(!standaloneSource.contains(".toolbarBackgroundVisibility(.hidden, for: .windowToolbar)"), "StandaloneWindowView 不得隐藏原生顶栏模糊背景")
-        #expect(standaloneSource.contains("detailHost.sizingOptions = []"))
-        #expect(standaloneSource.contains("outlineHost.sizingOptions = []"))
-        #expect(standaloneSource.contains("func sizeThatFits("), "StandaloneNativeSplitView 必须实现 sizeThatFits 防止拖拽约束期按 fittingSize 收缩")
-        #expect(standaloneSource.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)\n            .ignoresSafeArea()"), "StandaloneWindowView 必须为 StandaloneNativeSplitView 显式铺满父容器")
+        let standaloneControllerSource = try String(contentsOf: sourcesDir.appendingPathComponent("StandaloneWindowController.swift"), encoding: .utf8)
+        let standaloneToolbarSource = try String(contentsOf: sourcesDir.appendingPathComponent("StandaloneToolbarController.swift"), encoding: .utf8)
+        #expect(!standaloneSource.contains(".toolbar {"))
+        #expect(standaloneControllerSource.contains("detailHost.sizingOptions = []"))
+        #expect(standaloneControllerSource.contains("outlineHost.sizingOptions = []"))
+        #expect(standaloneToolbarSource.contains(".inspectorTrackingSeparator"))
 
         let regionSource = try String(contentsOf: sourcesDir.appendingPathComponent("RegionView.swift"), encoding: .utf8)
-        let controlRange = try #require(regionSource.range(of: "struct ToolbarControlButton: View"))
-        let displayRange = try #require(regionSource.range(of: "enum ToolDisplayInfo"))
-        let controlSnippet = String(regionSource[controlRange.lowerBound..<displayRange.lowerBound])
-        #expect(!controlSnippet.contains(".font(.system(size:"), "ToolbarControlButton 不得硬覆写 16 pt 字号")
-        #expect(!controlSnippet.contains("toolbarSymbolSize"), "ToolbarControlButton 不得硬设 16 pt 图标尺寸")
+        #expect(!regionSource.contains("ToolbarControlButton"))
+        #expect(standaloneToolbarSource.contains("button.bezelStyle = .toolbar"))
+        #expect(standaloneToolbarSource.contains("button.refusesFirstResponder = true"))
 
-        let addCaseRange = try #require(regionSource.range(of: "case .add:"))
-        let overflowCaseRange = try #require(regionSource.range(of: "case .overflow:"))
-        let addSnippet = String(regionSource[addCaseRange.lowerBound..<overflowCaseRange.lowerBound])
-        #expect(!addSnippet.contains(".font(.system(size:"), "ToolbarSidebarMenuButton(.add) 不得硬覆写字号")
-        #expect(!addSnippet.contains("toolbarSymbolSize"), "ToolbarSidebarMenuButton(.add) 不得硬设 16 pt 框")
+        let toolbarSource = try String(contentsOf: sourcesDir.appendingPathComponent("ShellToolbarController.swift"), encoding: .utf8)
+        let addFactory = try #require(toolbarSource.range(of: "private func makeAddItem("))
+        #expect(toolbarSource[addFactory.upperBound...].contains("symbol: \"plus\""))
+        for source in [toolbarSource, standaloneToolbarSource] {
+            #expect(source.contains("button.bezelStyle = .toolbar"))
+            #expect(source.contains("isTemplate = true"))
+            #expect(!source.contains("symbolConfiguration"))
+            #expect(!source.contains("toolbarSymbolSize"))
+        }
     }
 
     @Test func toolbarInactiveWindowDimmingCoversAllCustomControls() async throws {
@@ -886,18 +878,19 @@ struct M33aTests {
                 Color.clear.frame(width: 24, height: 24)
             }
         }
+        let keyApp = ApplicationWorkspace()
+        let keySplit = VaultSplitViewController(application: keyApp, record: keyApp.initial)
+        let keyToggleWindow = SimulatedKeyWindow(contentViewController: keySplit)
+        keyToggleWindow.isReleasedWhenClosed = false
+        let keyToolbar = try #require(keySplit.toolbarController)
+        keyToolbar.attach(to: keyToggleWindow)
         let observerHost = NSHostingView(
             rootView: ActivityCaptureView { observedWindowActive = $0 }
                 .modifier(ToolbarWindowActivityObserverModifier())
+                .environment(\.toolbarWindowActivityState, keyToolbar.activityState)
         )
-        let keyToggleWindow = SimulatedKeyWindow(
-            contentRect: NSRect(x: 40, y: 40, width: 120, height: 48),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        keyToggleWindow.isReleasedWhenClosed = false
-        keyToggleWindow.contentView = observerHost
+        observerHost.frame = NSRect(x: 0, y: 0, width: 24, height: 24)
+        keyToggleWindow.contentView?.superview?.addSubview(observerHost)
         TestWindowSupport.present(keyToggleWindow)
         defer { keyToggleWindow.close() }
         try await Task.sleep(for: .milliseconds(80))
@@ -1475,15 +1468,14 @@ struct M33aTests {
         let standaloneController = try #require(standaloneApp.standaloneRecords.first)
         standaloneController.outlineVisible = true
         standaloneController.outlineWidth = 280
-        let standaloneHost = NSHostingController(rootView: StandaloneWindowView(controller: standaloneController))
-        let standaloneWindow = NSWindow(contentViewController: standaloneHost)
-        standaloneWindow.isReleasedWhenClosed = false
-        standaloneWindow.setFrame(NSRect(x: 90, y: 90, width: 380, height: 520), display: true)
-        TestWindowSupport.present(standaloneWindow)
-        defer { standaloneWindow.close() }
+        let standaloneWindowController = try #require(standaloneApp.standaloneWindowControllers[standaloneController.id])
+        let standaloneWindow = try #require(standaloneWindowController.window)
+        standaloneWindow.setFrame(NSRect(x: 90, y: 90, width: 620, height: 520), display: true)
+        standaloneWindowController.show()
+        defer { standaloneWindowController.close() }
 
-        func findStandaloneSplit(in view: NSView) -> StandaloneNativeSplitView.Host? {
-            if let hit = view.nextResponder as? StandaloneNativeSplitView.Host { return hit }
+        func findStandaloneSplit(in view: NSView) -> StandaloneSplitViewController? {
+            if let hit = view.nextResponder as? StandaloneSplitViewController { return hit }
             for child in view.subviews {
                 if let hit = findStandaloneSplit(in: child) { return hit }
             }
@@ -1503,7 +1495,6 @@ struct M33aTests {
         standaloneSplit.splitView.adjustSubviews()
         #expect(abs(standaloneController.outlineWidth - 280) <= 1.0)
 
-        standaloneApp.registerStandalone(standaloneWindow, controller: standaloneController)
         standaloneWindow.setFrame(NSRect(x: 90, y: 90, width: 920, height: 640), display: true)
         try await Task.sleep(for: .milliseconds(220))
         standaloneWindow.layoutIfNeeded()
@@ -1513,7 +1504,7 @@ struct M33aTests {
         let sDiv = standaloneSplit.splitView.dividerThickness
         standaloneSplit.splitView.setPosition(standaloneSplit.splitView.bounds.width - 220 - sDiv, ofDividerAt: 0)
         #expect(standaloneSplit.isUserDraggingDivider == true)
-        standaloneSplit.sync(controller: standaloneController)
+        standaloneSplit.requestSync()
         #expect(abs(standaloneSplit.splitView.arrangedSubviews[1].frame.width - 220) <= 1.0)
         standaloneSplit.splitView.setPosition(standaloneSplit.splitView.bounds.width - 320 - sDiv, ofDividerAt: 0)
         #expect(standaloneController.outlineWidth == 280)
@@ -1738,26 +1729,16 @@ struct M33aTests {
         standaloneController.outlineVisible = true
         standaloneController.outlineWidth = 260
 
-        let standaloneHost = NSHostingController(
-            rootView: StandaloneWindowView(controller: standaloneController)
-                .frame(
-                    minWidth: StandaloneToolbarLayout.minimumWindowWidth,
-                    minHeight: StandaloneToolbarLayout.minimumWindowHeight
-                )
-        )
-        let standaloneWindow = NSWindow(contentViewController: standaloneHost)
-        standaloneWindow.styleMask.insert(.fullSizeContentView)
-        standaloneWindow.toolbarStyle = .unified
-        standaloneWindow.titleVisibility = .hidden
-        standaloneWindow.isReleasedWhenClosed = false
+        let standaloneWindowController = try #require(standaloneApp.standaloneWindowControllers[standaloneController.id])
+        let standaloneWindow = try #require(standaloneWindowController.window)
         standaloneWindow.setFrame(NSRect(x: 80, y: 80, width: 960, height: 640), display: true)
-        standaloneApp.registerStandalone(standaloneWindow, controller: standaloneController)
+        standaloneWindowController.show()
         TestWindowSupport.present(standaloneWindow)
         defer { standaloneWindow.close() }
 
         try await settle(standaloneWindow, ms: 320)
         let standaloneContent = try #require(standaloneWindow.contentView)
-        let standaloneSplitHost = try #require(findViewController(StandaloneNativeSplitView.Host.self, in: standaloneContent))
+        let standaloneSplitHost = try #require(findViewController(StandaloneSplitViewController.self, in: standaloneContent))
         let standaloneSplitView = standaloneSplitHost.splitView
         #expect(standaloneSplitView.arrangedSubviews.count == 2)
         assertSplitFillsWindow(

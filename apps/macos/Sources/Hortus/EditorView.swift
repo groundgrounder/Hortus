@@ -28,6 +28,13 @@ struct TopbarTabItemState: Equatable, Sendable {
     let showsLeadingSeparator: Bool
 }
 
+struct TopbarVisibleTabs: Equatable, Sendable {
+    let visiblePaths: [String]
+    let overflowPaths: [String]
+    let tabWidth: CGFloat
+    var showsOverflow: Bool { !overflowPaths.isEmpty }
+}
+
 enum TopbarTabsLayout {
     nonisolated static func mode(tabCount: Int) -> TopbarTabsMode {
         switch tabCount {
@@ -77,23 +84,43 @@ enum TopbarTabsLayout {
         return min(usable, preferred)
     }
 
-    /// Safari 式多标签自动等比变窄宽度分配：始终平分统一轨道内可用宽度（上限 240 pt，彻底取消横向滚动）。
-    nonisolated static func multiTabWidth(tabCount: Int, availableWidth: CGFloat) -> (tabWidth: CGFloat, overflows: Bool) {
-        guard tabCount > 0 else { return (0, false) }
-        let railInset = ChromeMetrics.topbarRailHorizontalPadding * 2
-        let usable = max(1, availableWidth - railInset)
-        let gaps = ChromeMetrics.topbarRailTabSpacing * CGFloat(max(0, tabCount - 1))
-        let equal = max(1, (usable - gaps) / CGFloat(tabCount))
-        return (min(ChromeMetrics.topbarMultiTabMaxWidth, equal), false)
+    nonisolated static let outerInset: CGFloat = 3
+    nonisolated static let pickerWidth: CGFloat = 30
+    nonisolated static var minimumRailWidth: CGFloat {
+        ChromeMetrics.topbarRailHorizontalPadding * 2 + ChromeMetrics.topbarMultiTabMinReadableWidth
+            + ChromeMetrics.topbarRailTabSpacing + pickerWidth
     }
 
-    /// 多标签外轨总宽（含左右内边距与标签间距），始终满足 `<= availableWidth`。
+    /// 外轨与托管视图使用同一宽度预算。空间不足时保留当前标签及相邻项。
     nonisolated static func multiRailWidth(tabCount: Int, availableWidth: CGFloat) -> CGFloat {
         guard tabCount > 0 else { return 0 }
-        let sizing = multiTabWidth(tabCount: tabCount, availableWidth: availableWidth)
-        let gaps = ChromeMetrics.topbarRailTabSpacing * CGFloat(max(0, tabCount - 1))
-        let total = sizing.tabWidth * CGFloat(tabCount) + gaps + ChromeMetrics.topbarRailHorizontalPadding * 2
-        return min(max(1, availableWidth), total)
+        let maximum = ChromeMetrics.topbarRailHorizontalPadding * 2
+            + CGFloat(tabCount) * ChromeMetrics.topbarMultiTabMaxWidth
+            + CGFloat(tabCount - 1) * ChromeMetrics.topbarRailTabSpacing
+        return min(maximum, max(minimumRailWidth, availableWidth))
+    }
+
+    nonisolated static func visibleTabs(
+        paths: [String], selected: String?, availableWidth: CGFloat
+    ) -> TopbarVisibleTabs {
+        guard !paths.isEmpty else { return TopbarVisibleTabs(visiblePaths: [], overflowPaths: [], tabWidth: 0) }
+        let gap = ChromeMetrics.topbarRailTabSpacing
+        let minimum = ChromeMetrics.topbarMultiTabMinReadableWidth
+        let inner = multiRailWidth(tabCount: paths.count, availableWidth: availableWidth)
+            - 2 * ChromeMetrics.topbarRailHorizontalPadding
+        let equal = (inner - CGFloat(paths.count - 1) * gap) / CGFloat(paths.count)
+        if equal >= minimum {
+            return TopbarVisibleTabs(visiblePaths: paths, overflowPaths: [], tabWidth: equal)
+        }
+        let count = max(1, Int((inner - pickerWidth) / (minimum + gap)))
+        let current = selected.flatMap { paths.firstIndex(of: $0) } ?? 0
+        let start = min(max(0, current - count / 2), paths.count - count)
+        let end = start + count
+        return TopbarVisibleTabs(
+            visiblePaths: Array(paths[start..<end]),
+            overflowPaths: Array(paths[..<start] + paths[end...]),
+            tabWidth: (inner - pickerWidth) / CGFloat(count) - gap
+        )
     }
 
     /// 窄多标签回收非激活项 `×` 关闭按钮宽度以留给文件名；仅单标签或激活态在行内保留 `×` 占位，非激活悬停以叠层显现。
@@ -134,7 +161,7 @@ private struct EditorTabsContent: View {
         if mode != .empty {
             let paths = tabs.map(\.path)
             let states = TopbarTabsLayout.itemStates(paths: paths, selected: workspace.selected, hovered: hoveredPath)
-            let horizontalInset: CGFloat = 3
+            let horizontalInset = TopbarTabsLayout.outerInset
             let innerWidth = max(1, maximumWidth - horizontalInset * 2)
             Group {
                 if mode == .single, let only = tabs.first, let onlyState = states.first {
@@ -152,24 +179,36 @@ private struct EditorTabsContent: View {
                         onHoverChanged: { updateHover(path: only.path, isHovered: $0) }
                     )
                 } else {
-                    let tabSizing = TopbarTabsLayout.multiTabWidth(tabCount: tabs.count, availableWidth: innerWidth)
+                    let visible = TopbarTabsLayout.visibleTabs(
+                        paths: paths, selected: workspace.selected, availableWidth: innerWidth
+                    )
                     HStack(spacing: ChromeMetrics.topbarRailTabSpacing) {
-                        ForEach(Array(zip(tabs, states)), id: \.0.id) { tab, state in
+                        ForEach(tabs.filter { visible.visiblePaths.contains($0.path) }, id: \.id) { tab in
+                            let state = states.first { $0.path == tab.path } ?? TopbarTabItemState(
+                                path: tab.path, isActive: false, isHovered: false, showsCapsuleSurface: false,
+                                showsCloseButton: false, showsLeadingSeparator: false
+                            )
                             EditorRailTabItem(
                                 tab: tab,
                                 state: state,
-                                width: tabSizing.tabWidth,
+                                width: visible.tabWidth,
                                 dark: dark,
                                 increasedContrast: increased,
                                 windowActive: windowActive,
                                 onHoverChanged: { updateHover(path: tab.path, isHovered: $0) }
                             )
                         }
+                        if visible.showsOverflow {
+                            EditorTabPicker(workspace: workspace, opacity: ChromePalette.toolbarTextOpacity(
+                                windowActive: windowActive, dark: dark, increasedContrast: increased
+                            ))
+                            .frame(width: TopbarTabsLayout.pickerWidth, height: ChromeMetrics.topbarRailTabHeight)
+                        }
                     }
                     .padding(.horizontal, ChromeMetrics.topbarRailHorizontalPadding)
                     .frame(height: ChromeMetrics.topbarTabHeight)
                     .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increased))
-                    .background(ContentFrameProbe(name: "editor-tabs-capsule"))
+                    .inspectionFrameProbe("editor-tabs-capsule")
                     .accessibilityIdentifier("editor-tabs-rail")
                 }
             }
@@ -189,6 +228,67 @@ private struct EditorTabsContent: View {
     private func measureTitleWidth(_ title: String) -> CGFloat {
         let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         return ceil((title as NSString).size(withAttributes: [.font: font]).width)
+    }
+
+}
+
+private struct EditorTabPicker: NSViewRepresentable {
+    let workspace: Workspace
+    let opacity: Double
+
+    func makeNSView(context: Context) -> EditorTabPickerButton {
+        let button = EditorTabPickerButton()
+        let label = L10n.string("Open Note List")
+        button.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: label)
+        button.imagePosition = .imageOnly
+        button.isBordered = false
+        button.refusesFirstResponder = true
+        button.identifier = NSUserInterfaceItemIdentifier("editor-tab-overflow")
+        button.setAccessibilityIdentifier("editor-tab-overflow")
+        button.setAccessibilityLabel(label)
+        button.toolTip = label
+        button.target = button
+        button.action = #selector(EditorTabPickerButton.showTabs)
+        return button
+    }
+
+    func updateNSView(_ button: EditorTabPickerButton, context: Context) {
+        button.workspace = workspace
+        button.alphaValue = opacity
+    }
+}
+
+@MainActor
+final class EditorTabPickerButton: NSButton {
+    weak var workspace: Workspace?
+
+    func tabMenu() -> NSMenu {
+        let menu = NSMenu()
+        guard let workspace else { return menu }
+        for tab in workspace.tabs {
+            let item = NSMenuItem(title: tab.title, action: #selector(selectTab(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = tab.path
+            item.toolTip = tab.path
+            item.state = tab.path == workspace.selected ? .on : .off
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc func showTabs() {
+        present(tabMenu())
+    }
+
+    func present(_ menu: NSMenu) {
+        let y = isFlipped ? bounds.maxY + 4 : bounds.minY - 4
+        menu.popUp(positioning: nil, at: NSPoint(x: bounds.minX, y: y), in: self)
+    }
+
+    @objc private func selectTab(_ sender: NSMenuItem) {
+        guard let workspace, let path = sender.representedObject as? String,
+              workspace.tabs.contains(where: { $0.path == path }) else { return }
+        workspace.openNote(path)
     }
 }
 
@@ -246,14 +346,14 @@ private struct EditorSingleTabCapsule: View {
             .opacity(state.showsCloseButton ? 1 : 0)
             .allowsHitTesting(state.showsCloseButton)
             .onHover { closeHovered = $0 }
-            .background(ContentFrameProbe(name: "editor-tab-close-" + tab.path))
+            .inspectionFrameProbe("editor-tab-close-" + tab.path)
             .accessibilityLabel(L10n.string("Close %@", tab.title))
         }
         .padding(.leading, showBalance ? 8 : 10)
         .padding(.trailing, 5)
         .frame(width: width, height: ChromeMetrics.topbarTabHeight)
         .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increasedContrast))
-        .background(ContentFrameProbe(name: "editor-tabs-capsule"))
+        .inspectionFrameProbe("editor-tabs-capsule")
         .contentShape(.capsule)
         .onHover(perform: onHoverChanged)
         .contextMenu { TabContextMenu(path: tab.path) }
@@ -282,7 +382,7 @@ private struct EditorRailTabItem: View {
             isActive: state.isActive
         )
         let compact = width < 84
-        let tight = width < 56
+        let tight = width <= ChromeMetrics.topbarMultiTabMinReadableWidth
         let closeSize: CGFloat = tight ? 14 : 16
         let leadingPad: CGFloat = tight ? 4 : (compact ? 6 : 10)
         let trailingPad: CGFloat = reservesInlineClose ? (tight ? 3 : 5) : leadingPad
@@ -317,6 +417,7 @@ private struct EditorRailTabItem: View {
         .padding(.leading, leadingPad)
         .padding(.trailing, trailingPad)
         .frame(width: width, height: ChromeMetrics.topbarRailTabHeight)
+        .inspectionFrameProbe("editor-tab-slot-" + tab.path)
         .background { tabSurface }
         .overlay(alignment: .trailing) {
             if !reservesInlineClose && state.showsCloseButton {
@@ -367,7 +468,7 @@ private struct EditorRailTabItem: View {
         }
         .buttonStyle(.plain)
         .onHover { closeHovered = $0 }
-        .background(ContentFrameProbe(name: "editor-tab-close-" + tab.path))
+        .inspectionFrameProbe("editor-tab-close-" + tab.path)
         .accessibilityLabel(L10n.string("Close %@", tab.title))
     }
 
@@ -417,7 +518,6 @@ private struct TabContextMenu: View {
 
 struct EditorView: View {
     @Environment(Workspace.self) private var workspace
-    let insets: EdgeInsets
 
     var body: some View {
         let note = workspace.current
@@ -555,9 +655,7 @@ struct EditorView: View {
                     .accessibilityIdentifier("knowledge-message")
             }
         }
-        .background(ContentFrameProbe(name: "editor-column"))
-        .padding(.leading, insets.leading).padding(.trailing, insets.trailing)
-        .padding(.bottom, insets.bottom).padding(.top, insets.top)
+        .inspectionFrameProbe("editor-column")
     }
 }
 

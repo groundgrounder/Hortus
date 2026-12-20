@@ -20,15 +20,22 @@ enum InspectionWindowPolicy {
     /// 低于普通窗口层级（0）且高于桌面壁纸，即使 SwiftUI 内部建窗前抬也不会越过用户当前前台窗口。
     nonisolated static let backgroundWindowLevel = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
 
+    #if DEBUG
+    @MainActor static var mountsFrameProbes: Bool {
+        current != .interactive
+    }
+
     /// 仅供单元测试覆写当前模式以验证交互/后台分支契约；生产运行始终为 `nil`。
     @MainActor static var modeOverrideForTesting: InspectionWindowMode?
     /// 仅供单元测试在模拟 `.interactive` 路由验证时抑制真实 `NSApp.activate(...)` 抢焦。
     @MainActor static var suppressAppActivationForTesting = false
 
+    #endif
+
     @MainActor static var current: InspectionWindowMode {
-        if let override = modeOverrideForTesting {
-            return override
-        }
+        #if DEBUG
+        if let override = modeOverrideForTesting { return override }
+        #endif
         return resolve()
     }
 
@@ -73,6 +80,7 @@ enum InspectionWindowPolicy {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         isTestHost: Bool? = nil
     ) -> InspectionWindowMode {
+        #if DEBUG
         // 1. 显式命令行开关（若同时传入，以最后出现者为准）
         let lastForegroundArg = arguments.lastIndex(of: "--inspect-foreground")
         let lastBackgroundArg = arguments.lastIndex(of: "--inspect-background")
@@ -86,12 +94,14 @@ enum InspectionWindowPolicy {
         if isTruthy(environment["HORTUS_INSPECT_FOREGROUND"]) { return .foreground }
         if isTruthy(environment["HORTUS_INSPECT_BACKGROUND"]) { return .background }
 
+        #endif
         // 3. 单元测试宿主默认后台无干扰
         let resolvedTestHost = isTestHost ?? isCurrentProcessTestHost(arguments: arguments, environment: environment)
         if resolvedTestHost {
             return .background
         }
 
+        #if DEBUG
         // 4. 确需真实前台 WindowServer / 硬件 CGEvent 坐标的自检入口
         if requiresForegroundInspection(arguments) {
             return .foreground
@@ -102,22 +112,22 @@ enum InspectionWindowPolicy {
             return .background
         }
 
+        #endif
         return .interactive
     }
 
+    #if DEBUG
     private nonisolated static func requiresForegroundInspection(_ arguments: [String]) -> Bool {
         if arguments.contains(where: { $0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top" }) {
             return true
         }
-        #if DEBUG
         if arguments.contains(where: { $0 == "--multi-window-tab-drag" || $0.hasPrefix("--tool-drag-inspection=") }) {
             return true
         }
-        #endif
         return false
     }
 
-    private nonisolated static func hasBackgroundInspectionArgument(_ arguments: [String]) -> Bool {
+    nonisolated static func hasBackgroundInspectionArgument(_ arguments: [String]) -> Bool {
         if arguments.contains(where: { arg in
             arg.hasPrefix("--snapshot=")
                 || arg.hasPrefix("--about-snapshot=")
@@ -130,6 +140,7 @@ enum InspectionWindowPolicy {
                 || arg.hasPrefix("--toolbar-inspection=")
                 || arg.hasPrefix(M33aInspection.argument)
                 || arg.hasPrefix("--standalone-metrics=")
+                || arg.hasPrefix("--menubar-inspection=")
                 || arg.hasPrefix("--terminal-inspection=")
                 || arg.hasPrefix("--terminal-idle=")
                 || arg.hasPrefix("--multi-window-inspection=")
@@ -138,7 +149,6 @@ enum InspectionWindowPolicy {
         }) {
             return true
         }
-        #if DEBUG
         if arguments.contains(where: { arg in
             arg.hasPrefix("--agent-")
                 || arg.hasPrefix("--settings-inspection=")
@@ -153,9 +163,9 @@ enum InspectionWindowPolicy {
         }) {
             return true
         }
-        #endif
         return false
     }
+    #endif
 
     nonisolated static func activationPolicy(for mode: InspectionWindowMode) -> NSApplication.ActivationPolicy {
         switch mode {
@@ -192,7 +202,10 @@ enum InspectionWindowPolicy {
     }
 
     @MainActor static func activateAppIfNeeded(ignoringOtherApps: Bool = false) {
-        guard current != .background, !suppressAppActivationForTesting else { return }
+        guard current != .background else { return }
+        #if DEBUG
+        guard !suppressAppActivationForTesting else { return }
+        #endif
         if ignoringOtherApps {
             NSApp?.activate(ignoringOtherApps: true)
         } else {

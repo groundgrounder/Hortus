@@ -118,11 +118,11 @@ struct M25Tests {
         #expect(allExpected.count == 25)
         #expect(MarkdownFormatAction.allActions.count == 25)
 
-        // 1. 避让底栏拖拽手柄（ResizeHandle(region: .bottom) 向上侵入 4 pt）几何契约
+        // 1. 底部格式工具栏保持按钮与正文边缘间距
         #expect(FormatToolbarMetrics.barHeight == 36.0)
         #expect(FormatToolbarMetrics.buttonHeight == 26.0)
         #expect(FormatToolbarMetrics.bottomClearance >= 5.0)
-        #expect(FormatToolbarMetrics.bottomClearance > FormatToolbarMetrics.bottomResizeHandleIntrusion)
+        #expect(FormatToolbarMetrics.buttonHeight + 2 * FormatToolbarMetrics.bottomClearance == FormatToolbarMetrics.barHeight)
         #expect(FormatToolbarMetrics.buttonCornerRadius == ChromeMetrics.controlRadius)
 
         // 2. 逐档检验 1200 / 720 / 620 / 480 / 380 / 280 pt（另含极窄 180 / 100 / 40 pt）
@@ -783,7 +783,7 @@ struct M25Tests {
         #expect(cell.string == "Word")
         await fTable.close()
 
-        // 4. 单文件轻量窗（StandaloneDocumentController + StandaloneWindowView）双窗一致性
+        // 4. 单文件轻量窗（StandaloneDocumentController + StandaloneWindowController）双窗一致性
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("hortus-m25-standalone-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -811,24 +811,14 @@ struct M25Tests {
             parentDir: mdSession.parentDir(),
             document: mdDoc
         )
-        let mdWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: 500),
-            styleMask: [.titled, .closable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        mdWindow.isReleasedWhenClosed = false
-        mdController.window = mdWindow
-        let mdHosting = NSHostingView(rootView: StandaloneWindowView(controller: mdController))
-        mdHosting.frame = NSRect(x: 0, y: 0, width: 620, height: 500)
-        mdWindow.contentView = mdHosting
-        TestWindowSupport.present(mdWindow)
+        let standaloneApp = ApplicationWorkspace()
+        let mdShell = StandaloneWindowController(application: standaloneApp, documentController: mdController)
+        let mdWindow = try #require(mdShell.window)
+        mdWindow.setFrame(NSRect(x: 0, y: 0, width: 620, height: 500), display: true)
+        mdShell.show()
+        let mdHosting = try #require(mdWindow.contentView)
         mdHosting.layoutSubtreeIfNeeded()
-        defer {
-            mdWindow.contentView = nil
-            mdWindow.orderOut(nil)
-            mdWindow.close()
-        }
+        defer { mdShell.close() }
 
         let mdMounted = try await waitForCondition(timeoutMilliseconds: 3000) {
             mdDoc.mountedTextView != nil && mdDoc.mountedTextView?.isEditable == true
@@ -863,24 +853,13 @@ struct M25Tests {
             parentDir: tomlSession.parentDir(),
             document: tomlDoc
         )
-        let tomlWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: 500),
-            styleMask: [.titled, .closable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        tomlWindow.isReleasedWhenClosed = false
-        tomlController.window = tomlWindow
-        let tomlHosting = NSHostingView(rootView: StandaloneWindowView(controller: tomlController))
-        tomlHosting.frame = NSRect(x: 0, y: 0, width: 620, height: 500)
-        tomlWindow.contentView = tomlHosting
-        TestWindowSupport.present(tomlWindow)
+        let tomlShell = StandaloneWindowController(application: standaloneApp, documentController: tomlController)
+        let tomlWindow = try #require(tomlShell.window)
+        tomlWindow.setFrame(NSRect(x: 0, y: 0, width: 620, height: 500), display: true)
+        tomlShell.show()
+        let tomlHosting = try #require(tomlWindow.contentView)
         tomlHosting.layoutSubtreeIfNeeded()
-        defer {
-            tomlWindow.contentView = nil
-            tomlWindow.orderOut(nil)
-            tomlWindow.close()
-        }
+        defer { tomlShell.close() }
 
         let tomlMounted = try await waitForCondition(timeoutMilliseconds: 3000) {
             tomlDoc.mountedTextView != nil

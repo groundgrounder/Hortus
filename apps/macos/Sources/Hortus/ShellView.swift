@@ -1,33 +1,6 @@
 import AppKit
 import SwiftUI
 
-@MainActor
-enum ShellView {
-    nonisolated static func computeEditorInsets(
-        leftShown: Bool,
-        leftWidth: CGFloat,
-        rightShown: Bool,
-        rightWidth: CGFloat
-    ) -> EdgeInsets {
-        EdgeInsets(
-            top: 0,
-            leading: leftShown ? leftWidth : 0,
-            bottom: 0,
-            trailing: rightShown ? rightWidth : 0
-        )
-    }
-
-    static func editorInsets(for layout: Layout) -> EdgeInsets {
-        computeEditorInsets(
-            leftShown: layout.isShown(.left),
-            leftWidth: layout.size[.left] ?? 0,
-            rightShown: layout.isShown(.right),
-            rightWidth: layout.size[.right] ?? 0
-        )
-    }
-
-}
-
 struct EdgeDropZones: View {
     @Environment(Layout.self) private var layout
 
@@ -127,45 +100,5 @@ enum SidebarResizePolicy {
             controller.outlineVisible = false
         }
         return step
-    }
-}
-
-/// 面板之间的缝隙兼作拖动把手（支持拖窄过 180 pt 后继续内拖 `< 120 pt` 自动收回并恢复拖前宽度）
-struct ResizeHandle: View {
-    @Environment(Layout.self) private var layout
-    let region: Region
-    let axis: Axis
-    let sign: CGFloat
-    @State private var start: CGFloat?
-    @State private var collapsedInGesture = false
-
-    var body: some View {
-        Color.clear
-            .frame(width: axis == .horizontal ? 8 : nil, height: axis == .vertical ? 8 : nil)
-            .contentShape(Rectangle())
-            .pointerStyle(axis == .horizontal ? .columnResize : .rowResize)
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                    .onChanged { value in
-                        guard !collapsedInGesture else { return }
-                        let base = start ?? layout.size[region] ?? (region == .left ? 260 : 250)
-                        start = base
-                        let delta = axis == .horizontal ? value.translation.width : value.translation.height
-                        let step = SidebarResizePolicy.apply(
-                            to: layout,
-                            region: region,
-                            startWidth: base,
-                            signedDelta: sign * delta
-                        )
-                        if case .collapse = step {
-                            collapsedInGesture = true
-                        }
-                    }
-                    .onEnded { _ in
-                        start = nil
-                        collapsedInGesture = false
-                    }
-            )
-            .accessibilityHidden(true)
     }
 }

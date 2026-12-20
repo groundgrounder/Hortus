@@ -50,11 +50,7 @@ struct TagsPanel: View {
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                             .help("#" + row.name)
                             #if DEBUG
-                            .background {
-                                if KnowledgeUIInspection.requested {
-                                    ContentFrameProbe(name: "tag-" + row.id)
-                                }
-                            }
+                            .inspectionFrameProbe(KnowledgeUIInspection.requested ? "tag-" + row.id : nil)
                             #endif
                         }
                     }
@@ -103,11 +99,7 @@ struct TagsPanel: View {
                                 .buttonStyle(.plain).help(path)
                                 .accessibilityIdentifier("tag-note-" + path)
                                 #if DEBUG
-                                .background {
-                                    if KnowledgeUIInspection.requested {
-                                        ContentFrameProbe(name: "tag-note-" + path)
-                                    }
-                                }
+                                .inspectionFrameProbe(KnowledgeUIInspection.requested ? "tag-note-" + path : nil)
                                 #endif
                             }
                         }

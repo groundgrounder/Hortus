@@ -57,7 +57,7 @@ struct RegionView: View {
             .frame(height: 1)
             .frame(height: SidebarSplitPolicy.dividerHeight)
             .contentShape(.rect)
-            .background(ContentFrameProbe(name: "group-divider-\(region.rawValue)-\(index)"))
+            .inspectionFrameProbe("group-divider-\(region.rawValue)-\(index)")
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .updating($adjustment) { value, state, _ in
@@ -91,12 +91,6 @@ struct GroupView: View {
     var isTopGroup = true
     var groupCount = 1
 
-    nonisolated static func showsHeaderTabStrip(region: Region, isPrimaryGroup: Bool) -> Bool {
-        false
-    }
-
-    nonisolated static let showsHeaderDivider = false
-
     var body: some View {
         if isTopGroup {
             groupBody
@@ -121,7 +115,7 @@ struct GroupView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .environment(\.sidebarHeaderTool, group.selected)
-        .background(ContentFrameProbe(name: "group-content-" + group.id.uuidString))
+        .inspectionFrameProbe("group-content-" + group.id.uuidString)
         .modifier(DropZone(name: "merge-body:" + group.id.uuidString,
                            enabled: layout.canMerge(layout.dragging, into: group),
                            shape: .rect(cornerRadius: 10)) {
@@ -249,88 +243,6 @@ struct ToolbarGlassCapsuleModifier: ViewModifier {
                     .glassEffect(.regular.interactive(), in: .capsule)
             }
         }
-    }
-}
-
-private struct OptionalAccessibilityIdentifier: ViewModifier {
-    let id: String?
-
-    func body(content: Content) -> some View {
-        if let id {
-            content.accessibilityIdentifier(id)
-        } else {
-            content
-        }
-    }
-}
-
-private struct OptionalContentFrameProbe: ViewModifier {
-    let name: String?
-
-    func body(content: Content) -> some View {
-        if let name {
-            content.background(ContentFrameProbe(name: name))
-        } else {
-            content
-        }
-    }
-}
-
-private struct OptionalAccentForeground: ViewModifier {
-    let active: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if active {
-            AccentAwareForeground { content }
-                .modifier(ToolbarWindowActivityObserverModifier())
-        } else {
-            content
-        }
-    }
-}
-
-private struct AccentAwareForeground<Content: View>: View {
-    @Environment(\.toolbarWindowActive) private var windowActive
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.sidebarContrastOverride) private var contrastOverride
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        let increased = contrast == .increased || contrastOverride
-        content().foregroundStyle(
-            Color.accentColor.opacity(
-                ChromePalette.toolbarActiveAccentOpacity(windowActive: windowActive, increasedContrast: increased)
-            )
-        )
-    }
-}
-
-/// 顶栏单图标原生按钮（供轻量单文件窗使用；不硬覆写 16 pt 字号，回归 macOS 27 原生顶栏默认符号比例）。
-struct ToolbarControlButton: View {
-    let systemImage: String
-    let accessibilityLabel: String
-    var toolbarLabel: String? = nil
-    let help: String
-    var accessibilityID: String? = nil
-    var probeName: String? = nil
-    var active: Bool = false
-    let action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            Label {
-                Text(toolbarLabel ?? accessibilityLabel)
-            } icon: {
-                Image(systemName: systemImage)
-                    .modifier(OptionalAccentForeground(active: active))
-            }
-            .labelStyle(.iconOnly)
-        }
-        .help(help)
-        .accessibilityLabel(accessibilityLabel)
-        .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
-        .modifier(OptionalAccessibilityIdentifier(id: accessibilityID))
-        .modifier(OptionalContentFrameProbe(name: probeName))
     }
 }
 
@@ -737,7 +649,7 @@ private struct ToolbarToolSwitcherContent: View {
                         .opacity(ChromePalette.toolbarDividerOpacity(windowActive: windowActive, increasedContrast: increased))
                         .frame(width: 1, height: ToolbarToolSwitcherLayout.separatorHeight)
                         .frame(width: ToolbarToolSwitcherLayout.separatorWidth)
-                        .background(ContentFrameProbe(name: "toolbar-group-divider-" + group.id.uuidString))
+                        .inspectionFrameProbe("toolbar-group-divider-" + group.id.uuidString)
                         .accessibilityHidden(true)
                 }
                 HStack(spacing: ToolbarToolSwitcherLayout.segmentSpacing) {
@@ -754,7 +666,7 @@ private struct ToolbarToolSwitcherContent: View {
                         }
                     }
                 }
-                .background(ContentFrameProbe(name: "group-tabs-" + group.id.uuidString))
+                .inspectionFrameProbe("group-tabs-" + group.id.uuidString)
                 .modifier(DropZone(name: "merge:" + group.id.uuidString,
                                    enabled: layout.canMerge(layout.dragging, into: group), shape: .capsule) {
                     layout.move($0, into: group.id)
@@ -767,7 +679,7 @@ private struct ToolbarToolSwitcherContent: View {
         .padding(.horizontal, resolution.mode == .compactPicker ? 0 : ToolbarToolSwitcherLayout.capsuleHorizontalPadding)
         .frame(width: max(1, resolution.capsuleWidth), height: ChromeMetrics.topbarTabHeight)
         .modifier(ToolbarGlassCapsuleModifier(dark: colorScheme == .dark, increasedContrast: increased))
-        .background(ContentFrameProbe(name: "toolbar-\(region.rawValue)-tools-capsule"))
+        .inspectionFrameProbe("toolbar-\(region.rawValue)-tools-capsule")
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.string("Tools"))
     }
@@ -791,7 +703,7 @@ private struct ToolbarMenuAnchorView: NSViewRepresentable {
 
 struct ToolbarSidebarMenuButton: View {
     enum Kind {
-        case add, overflow, compact(ToolID, ordinal: Int?)
+        case overflow, compact(ToolID, ordinal: Int?)
     }
 
     @Environment(Layout.self) private var layout
@@ -808,21 +720,15 @@ struct ToolbarSidebarMenuButton: View {
 
     private var label: String {
         switch kind {
-        case .add: L10n.string("Add")
         case .overflow: L10n.string("More Tools")
         case let .compact(tool, _): ToolDisplayInfo.title(for: tool, workspace: workspace)
         }
     }
 
-    private var isAdd: Bool {
-        if case .add = kind { return true }
-        return false
-    }
-
     var body: some View {
         Button { [weak application] in
             guard let view = anchor.view else { return }
-            let menu = SidebarToolMenu.picker(in: region, listsTools: !isAdd, layout: layout, workspace: workspace) {
+            let menu = SidebarToolMenu.picker(in: region, listsTools: true, layout: layout, workspace: workspace) {
                 SidebarToolMenu.synchronize(application)
             }
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.isFlipped ? view.bounds.maxY : view.bounds.minY), in: view)
@@ -830,17 +736,13 @@ struct ToolbarSidebarMenuButton: View {
             icon
                 .contentShape(.capsule)
         }
-        .modifier(ToolbarSidebarMenuButtonStyle(isAdd: isAdd))
+        .buttonStyle(.plain)
         .help(label)
         .accessibilityLabel(label)
-        .accessibilityIdentifier(isAdd ? "group-add-button" : "toolbar-\(region.rawValue)-more-tools")
+        .accessibilityIdentifier("toolbar-\(region.rawValue)-more-tools")
         .background(ToolbarMenuAnchorView(anchor: anchor))
-        .background(ContentFrameProbe(name: isAdd ? "toolbar-\(region.rawValue)-add" : "toolbar-\(region.rawValue)-chevron"))
-        .background {
-            if let group = layout.availableGroups(in: region).first {
-                ContentFrameProbe(name: "group-add-" + group.id.uuidString)
-            }
-        }
+        .inspectionFrameProbe("toolbar-\(region.rawValue)-chevron")
+        .inspectionFrameProbe(layout.availableGroups(in: region).first.map { "group-add-" + $0.id.uuidString })
         .overlay {
             if case let .compact(tool, _) = kind {
                 ToolbarToolContextMenuBridge(
@@ -852,13 +754,6 @@ struct ToolbarSidebarMenuButton: View {
 
     @ViewBuilder private var icon: some View {
         switch kind {
-        case .add:
-            Label {
-                Text(label)
-            } icon: {
-                Image(systemName: "plus")
-            }
-            .labelStyle(.iconOnly)
         case .overflow:
             chevron.frame(width: ToolbarToolSwitcherLayout.chevronWidth, height: ChromeMetrics.toolbarSwitcherItemHeight)
         case .compact(let tool, let ordinal):
@@ -879,19 +774,6 @@ struct ToolbarSidebarMenuButton: View {
             .font(.system(size: 9, weight: .semibold))
             .foregroundStyle(.primary)
             .opacity(ChromePalette.toolbarIconOpacity(windowActive: windowActive, dark: dark, increasedContrast: increased))
-    }
-}
-
-private struct ToolbarSidebarMenuButtonStyle: ViewModifier {
-    let isAdd: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isAdd {
-            content
-        } else {
-            content.buttonStyle(.plain)
-        }
     }
 }
 
@@ -1013,7 +895,7 @@ private struct ToolbarToolSegmentButton: View {
         .accessibilityIdentifier(tool.probeName)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(named: L10n.string("Close %@", title)) { workspace.closeTool(tool) }
-        .background(ContentFrameProbe(name: tool.probeName))
+        .inspectionFrameProbe(tool.probeName)
         .animation(.easeOut(duration: 0.12), value: selected)
         .animation(.easeOut(duration: 0.12), value: hovered)
     }

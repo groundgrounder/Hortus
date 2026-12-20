@@ -84,11 +84,7 @@ struct BacklinksPanel: View {
                                     .accessibilityIdentifier("backlink-\(entry.source)-\(entry.line)")
                                     .help(L10n.string("Line %lld", Int64(entry.line)) + " · " + entry.context)
                                     #if DEBUG
-                                    .background {
-                                        if KnowledgeUIInspection.requested {
-                                            ContentFrameProbe(name: "backlink-\(entry.source)-\(entry.line)")
-                                        }
-                                    }
+                                    .inspectionFrameProbe(KnowledgeUIInspection.requested ? "backlink-\(entry.source)-\(entry.line)" : nil)
                                     #endif
                                 }
                             }

@@ -115,111 +115,62 @@ struct M30Tests {
     // MARK: - A2: 左右顶栏镜像对称与单按钮右侧固定占位
 
     @Test(arguments: [0, 8, 12, 16])
-    func measuredToolbarPaddingPreservesBothSeams(viewerPadding: Int) {
-        let padding = CGFloat(viewerPadding)
-        let panel = ToolbarGeometry.ItemFrames(
-            container: CGRect(x: 0, y: 0, width: 42, height: 36),
-            content: CGRect(x: 0, y: 0, width: 42, height: 36)
-        )
-        let tools = ToolbarGeometry.ItemFrames(
-            container: CGRect(x: 150, y: 0, width: 100 + padding, height: 36),
-            content: CGRect(x: 150 + padding / 2, y: 0, width: 100, height: 36)
-        )
-        let sides: [(Region, CGFloat, [ToolID])] = [
-            (.left, 134, [.tool(.files), .tool(.search), .tool(.tags)]),
-            (.right, 33, [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)]),
+    func sideToolbarBudgetsKeepSeamSafetyAndSelectedToolsVisible(viewerPadding: Int) {
+        let toolsByRegion: [(Region, [ToolID])] = [
+            (.left, [.tool(.files), .tool(.search), .tool(.tags)]),
+            (.right, [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)]),
         ]
-        let widths: [CGFloat] = [180, 215, 225, 290, 310, 315, 360]
-        for (region, panelClearance, group) in sides {
-            let fixed = ToolbarGeometry.computeFixedChromeWidth(
-                panelClearance: panelClearance, gap: 8, tools: tools, panel: panel
-            )
-            let physicalFixedWidth = panelClearance + 8 + padding
-            #expect(fixed == physicalFixedWidth)
-            var minimumMargin = CGFloat.infinity
-            for width in widths {
-                let resolution = ToolbarToolSwitcherLayout.resolve(
-                    availableWidth: ToolbarToolSwitcherLayout.availableWidth(
-                        for: region, sidebarWidth: width, fixedChromeWidth: fixed
-                    ),
-                    tools: group, selected: group.last
-                )
-                let margin = width - physicalFixedWidth - resolution.requiredWidth
-                #expect(margin >= 8, "\(region) \(width) pt，系统内边距 \(padding) pt，竖缝余量 \(margin) pt")
-                minimumMargin = min(minimumMargin, margin)
+        for (region, tools) in toolsByRegion {
+            for width: CGFloat in [180, 215, 225, 290, 310, 315, 360, 480] {
+                let fixed = (region == .left ? ToolbarToolSwitcherLayout.defaultLeftFixedChromeWidth
+                    : ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth) + CGFloat(viewerPadding)
+                let budget = ToolbarToolSwitcherLayout.availableWidth(for: region, sidebarWidth: width, fixedChromeWidth: fixed)
+                let result = ToolbarToolSwitcherLayout.resolve(availableWidth: budget, tools: tools, selected: tools.last)
+                #expect(result.requiredWidth <= budget + 0.01)
+                #expect(result.visibleTools.contains(tools.last!))
+                if result.mode == .overflow { #expect(result.requiredWidth <= budget) }
+                #expect(width - fixed - result.requiredWidth >= 8)
             }
-            print("顶栏预算 \(region) viewer_pad=\(padding) min_margin=\(minimumMargin) widths=\(widths)")
-        }
-    }
-
-    @Test func toolbarPaddingUsesPanelUntilToolsConvergeAndClampsMeasurement() {
-        let panel = ToolbarGeometry.ItemFrames(
-            container: CGRect(x: 0, y: 0, width: 50, height: 36),
-            content: CGRect(x: 4, y: 0, width: 42, height: 36)
-        )
-        let staleTools = ToolbarGeometry.ItemFrames(
-            container: CGRect(x: 100, y: 0, width: 80, height: 36),
-            content: CGRect(x: 98, y: 0, width: 84, height: 36)
-        )
-        for tools in [nil, staleTools] {
-            #expect(ToolbarGeometry.computeFixedChromeWidth(
-                panelClearance: 134, gap: 8, tools: tools, panel: panel
-            ) == 150)
-        }
-        for (measured, clamped): (CGFloat, CGFloat) in [(-0.5, 0), (16.5, 16)] {
-            let tools = ToolbarGeometry.ItemFrames(
-                container: CGRect(x: 100, y: 0, width: 84 + measured, height: 36),
-                content: CGRect(x: 100 + measured / 2, y: 0, width: 84, height: 36)
-            )
-            #expect(ToolbarGeometry.measuredContainerHorizontalPadding(tools) == clamped)
         }
     }
 
     @Test func a2RightToolbarSwitcherMirrorsLeftAndPreservesSeamMarginAcrossWidths() async throws {
         _ = NSApplication.shared
 
-        // 1. 逻辑镜像契约：左栏 [Tools][+] / [Tools ▾]，右栏 [+][Tools] / [Tools ▾]
-        #expect(!ToolbarToolSwitcherLayout.isAddButtonLeading(for: .left))
-        #expect(ToolbarToolSwitcherLayout.isAddButtonLeading(for: .right))
-        #expect(!ToolbarToolSwitcherLayout.isOverflowButtonLeading(for: .left))
-        #expect(!ToolbarToolSwitcherLayout.isOverflowButtonLeading(for: .right))
-
-        let leftTools: [ToolID] = [.tool(.files), .tool(.search), .tool(.tags)]
-        let leftFull = ToolbarToolSwitcherLayout.resolve(
-            availableWidth: 200,
-            tools: leftTools,
-            selected: .tool(.files)
-        )
-        #expect(leftFull.mode == .full)
-        #expect(ToolbarToolSwitcherLayout.orderedElements(for: .left, resolution: leftFull)
-            == [.tool(.tool(.files)), .tool(.tool(.search)), .tool(.tool(.tags)), .addButton])
-        #expect(ToolbarToolSwitcherLayout.orderedElements(for: .right, resolution: leftFull)
-            == [.addButton, .tool(.tool(.files)), .tool(.tool(.search)), .tool(.tool(.tags))])
-
-        let rightOverflow = ToolbarToolSwitcherLayout.resolve(
-            availableWidth: 110,
-            tools: [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)],
-            selected: .tool(.agent)
-        )
-        #expect(rightOverflow.mode == .overflow)
-        let leftOverflowOrder = ToolbarToolSwitcherLayout.orderedElements(for: .left, resolution: rightOverflow)
-        let rightOverflowOrder = ToolbarToolSwitcherLayout.orderedElements(for: .right, resolution: rightOverflow)
-        #expect(leftOverflowOrder.last == .moreButton)
-        #expect(rightOverflowOrder.last == .moreButton)
-
-        let compact = ToolbarToolSwitcherLayout.resolve(
-            availableWidth: 44,
-            tools: [.tool(.outline), .tool(.agent)],
-            selected: .tool(.agent)
-        )
-        #expect(compact.mode == .compactPicker)
-        #expect(ToolbarToolSwitcherLayout.orderedElements(for: .left, resolution: compact) == [.compactPicker(.tool(.agent))])
-        #expect(ToolbarToolSwitcherLayout.orderedElements(for: .right, resolution: compact) == [.compactPicker(.tool(.agent))])
+        // 1. 两栏均挂载生产切换器，检查溢出箭头在工具之后，极窄时只保留选中工具。
+        let application = ApplicationWorkspace()
+        let record = application.initial
+        for region in Region.allCases {
+            let groups = record.layout.availableGroups(in: region)
+            let tools = groups.flatMap(\.tabs)
+            let selected = try #require(tools.last)
+            let full = ToolbarToolSwitcherLayout.resolve(availableWidth: 240, tools: tools, selected: selected)
+            #expect(full.mode == .full)
+            #expect(full.visibleTools == tools)
+            let overflow = ToolbarToolSwitcherLayout.resolve(availableWidth: 110, tools: tools, selected: selected)
+            #expect(overflow.mode == .overflow)
+            #expect(overflow.visibleTools.last == selected)
+            let host = NSHostingView(rootView:
+                ToolbarToolSwitcher(region: region, groups: groups, resolution: overflow)
+                    .environment(application).environment(record.layout).environment(record.workspace)
+            )
+            host.frame = NSRect(x: 0, y: 0, width: overflow.capsuleWidth, height: 36)
+            host.layoutSubtreeIfNeeded()
+            func descendants(_ view: NSView) -> [NSView] {
+                [view] + view.subviews.flatMap(descendants)
+            }
+            let views = descendants(host)
+            let chevron = try #require(views.first { $0.identifier?.rawValue == "toolbar-\(region.rawValue)-chevron" })
+            let tool = try #require(views.first { $0.identifier?.rawValue == selected.probeName })
+            #expect(chevron.convert(chevron.bounds, to: host).minX >= tool.convert(tool.bounds, to: host).maxX)
+            let compact = ToolbarToolSwitcherLayout.resolve(availableWidth: 44, tools: tools, selected: selected)
+            #expect(compact.mode == .compactPicker)
+            #expect(compact.visibleTools == [selected])
+        }
 
         // 2. 右侧仅剩单 right-panel 按钮后的固定占位与 180–480 pt 竖缝安全余量
+        #expect(ToolbarToolSwitcherLayout.seamSafetyMargin == 8)
         #expect(ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth == 60)
-        #expect(ToolbarGeometry.defaultCollapsedTrailingClearance == 72)
-        #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers == ["right-add", "right-tools", "right-panel"])
 
         let widths: [CGFloat] = [180, 200, 215, 225, 245, 260, 295, 360, 480]
         let rightTools: [ToolID] = [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)]
@@ -229,28 +180,12 @@ struct M30Tests {
             #expect(ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth + resolved.requiredWidth <= width - 8 + 0.001)
         }
 
-        // 3. forceLeadingClearance 防止 [</>] 源码钮在 0 < alignmentWidth < 36 时向左跨入左竖缝
-        let tightSpan = ToolbarGeometry.computeTabsSpan(
-            toolbarWidth: 1200,
-            leftShown: true,
-            leftSidebarWidth: 260,
-            rightShown: true,
-            rightSidebarWidth: 260,
-            alignedOrigin: 256,
-            compactOrigin: 136,
-            measuredTrailingClearance: 220,
-            sourceModeReservation: ToolbarGeometry.defaultSourceModeReservation,
-            readEditToggleReservation: ToolbarGeometry.defaultReadEditToggleReservation
+        // 3. 正文列变窄时保留激活标签，并让剩余标签进入溢出菜单
+        let narrowTabs = TopbarTabsLayout.visibleTabs(
+            paths: (1...10).map { "note-\($0).md" }, selected: "note-6.md", availableWidth: 260
         )
-        #expect(tightSpan.alignmentWidth > 0 && tightSpan.alignmentWidth < 36)
-        #expect(!ToolbarGeometry.shouldMountAlignmentSpacer(leftShown: true, alignmentWidth: tightSpan.alignmentWidth, forceLeadingClearance: false))
-        #expect(ToolbarGeometry.shouldMountAlignmentSpacer(leftShown: true, alignmentWidth: tightSpan.alignmentWidth, forceLeadingClearance: true))
-        let forcedTabsWidth = ToolbarGeometry.effectiveTabsWidth(for: tightSpan, leftShown: true, forceLeadingClearance: true)
-        let extraSpacer = ToolbarGeometry.effectiveAlignmentSpacerWidth(
-            alignmentWidth: tightSpan.alignmentWidth,
-            forceLeadingClearance: true
-        ) - tightSpan.alignmentWidth
-        #expect(abs(forcedTabsWidth - max(1, tightSpan.availableWidth - extraSpacer)) < 0.01)
+        #expect(narrowTabs.visiblePaths.contains("note-6.md"))
+        #expect(narrowTabs.showsOverflow)
 
     }
 
@@ -262,10 +197,15 @@ struct M30Tests {
         // 1. 纯算法契约：任意标签数量与宽度下永不溢出横滚，单枚上限 240 pt
         for available: CGFloat in [240, 420, 640, 960] {
             for count in [2, 3, 6, 10, 16] {
-                let layout = TopbarTabsLayout.multiTabWidth(tabCount: count, availableWidth: available)
-                #expect(!layout.overflows)
-                #expect(layout.tabWidth <= ChromeMetrics.topbarMultiTabMaxWidth)
-                #expect(layout.tabWidth * CGFloat(count) <= available + 0.01)
+                let paths = (1...count).map { "note-\($0)" }
+                let layout = TopbarTabsLayout.visibleTabs(paths: paths, selected: paths.last, availableWidth: available)
+                #expect(layout.showsOverflow == (CGFloat(count * 58 + 4) > available))
+                #expect(layout.visiblePaths.last == paths.last)
+                #expect(layout.tabWidth >= 56 && layout.tabWidth <= ChromeMetrics.topbarMultiTabMaxWidth)
+                let n = CGFloat(layout.visiblePaths.count)
+                let total = n * layout.tabWidth + 6 + (n - 1) * 2 + (layout.showsOverflow ? 32 : 0)
+                #expect(total <= available + 0.01)
+                #expect(abs(TopbarTabsLayout.multiRailWidth(tabCount: count, availableWidth: available) - total) < 0.01)
             }
         }
 
@@ -715,7 +655,7 @@ struct M30Tests {
         #expect(doc.reading == true && doc.sourceMode == true)
 
         let editorHost = NSHostingController(
-            rootView: EditorView(insets: EdgeInsets())
+            rootView: EditorView()
                 .environment(workspace)
                 .frame(width: 760, height: 520)
         )
@@ -831,7 +771,7 @@ struct M30Tests {
         await workspace.releaseDocuments()
         await context.close()
 
-        // 2. 单文件轻量窗（StandaloneWindowView）100% 对称验证
+        // 2. 单文件轻量窗（StandaloneWindowController）100% 对称验证
         let standaloneURL = temp.appendingPathComponent("standalone-doubleclick.md")
         try sampleMarkdown.write(to: standaloneURL, atomically: true, encoding: .utf8)
         let standaloneApp = ApplicationWorkspace()
@@ -844,16 +784,11 @@ struct M30Tests {
         await controller.toggleCurrentSourceMode()
         #expect(controller.document.reading == true && controller.document.sourceMode == true)
 
-        let standaloneHost = NSHostingController(
-            rootView: StandaloneWindowView(controller: controller)
-                .frame(width: 760, height: 520)
-        )
-        let standaloneWindow = NSWindow(contentViewController: standaloneHost)
-        standaloneWindow.isReleasedWhenClosed = false
+        let standaloneWindowController = try #require(standaloneApp.standaloneWindowControllers[controller.id])
+        let standaloneWindow = try #require(standaloneWindowController.window)
         standaloneWindow.setFrame(NSRect(x: 140, y: 140, width: 760, height: 520), display: true)
-        controller.window = standaloneWindow
-        TestWindowSupport.present(standaloneWindow)
-        defer { standaloneWindow.close() }
+        standaloneWindowController.show()
+        defer { standaloneWindowController.close() }
 
         for _ in 0..<200 {
             if let tv = controller.document.mountedTextView, !tv.isEditable, tv.sourceMode, tv.sourceUTF16Length > 0 { break }
@@ -1010,7 +945,7 @@ struct M30Tests {
             let toolbar = try #require(window.toolbar)
             let visible = toolbar.visibleItems ?? []
             let itemView = try #require(visible.first(where: { $0.itemIdentifier.rawValue == itemID })?.view)
-            return frameInWindow(ToolbarGeometry.toolbarItemContainer(for: itemView))
+            return frameInWindow(itemView.superview ?? itemView)
         }
 
         try await settle(350)
@@ -1141,23 +1076,18 @@ struct M30Tests {
         await workspace.releaseDocuments()
         await context.close()
 
-        // 3. 单文件轻量窗左右原生胶囊高度同为 36 pt、无高度错位
+        // 3. 单文件窗原生 toolbar 按钮高度同为 36 pt、无高度错位
         let standaloneURL = temp.appendingPathComponent("standalone-topbar.md")
         try "# Standalone\n\n## Section\n\nBody.\n".write(to: standaloneURL, atomically: true, encoding: .utf8)
         let standaloneApp = ApplicationWorkspace()
         standaloneApp.core = core
         _ = await standaloneApp.openExternalURLs([standaloneURL], presentAlerts: false)
         let standaloneController = try #require(standaloneApp.standaloneRecords.first)
-        let standaloneHost = NSHostingController(
-            rootView: StandaloneWindowView(controller: standaloneController)
-                .frame(width: 960, height: 640)
-        )
-        let standaloneWindow = NSWindow(contentViewController: standaloneHost)
-        standaloneWindow.isReleasedWhenClosed = false
+        let standaloneWindowController = try #require(standaloneApp.standaloneWindowControllers[standaloneController.id])
+        let standaloneWindow = try #require(standaloneWindowController.window)
         standaloneWindow.setFrame(NSRect(x: 100, y: 100, width: 960, height: 640), display: true)
-        standaloneController.window = standaloneWindow
-        TestWindowSupport.present(standaloneWindow)
-        defer { standaloneWindow.close() }
+        standaloneWindowController.show()
+        defer { standaloneWindowController.close() }
         try await Task.sleep(for: .milliseconds(260))
         standaloneWindow.layoutIfNeeded()
 
@@ -1171,6 +1101,7 @@ struct M30Tests {
                 standaloneMidYs.append(rect.midY)
             }
         }
+        #expect(standaloneMidYs.count == 4)
         if let maxY = standaloneMidYs.max(), let minY = standaloneMidYs.min() {
             #expect(maxY - minY <= 1.0, "单文件窗左右顶栏控件垂直中线必须对齐，实测偏差 \(maxY - minY)")
         }

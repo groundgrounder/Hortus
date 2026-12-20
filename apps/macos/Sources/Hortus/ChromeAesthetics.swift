@@ -2,6 +2,10 @@ import AppKit
 import HortusCore
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var sidebarContrastOverride = false
+}
+
 /// M19b macOS 壳层与次级面板统一视觉设计令牌：
 /// - 统一圆角体系（16 pt 大悬浮容器 / 12 pt 轻量气泡 / 6–7 pt 列表行与紧凑控件）；
 /// - 统一浅色 / 深色 / 增强对比度三态柔和选中态、悬停态、微描边与输入槽；
@@ -37,14 +41,8 @@ enum ChromeMetrics {
     nonisolated static let topbarRailHorizontalPadding: CGFloat = 3.0
     nonisolated static let topbarRailTabHeight: CGFloat = 30.0
     nonisolated static let topbarRailTabSpacing: CGFloat = 2.0
-    /// 顶栏多标签单项最小/最大宽度与间距。
-    nonisolated static let topbarMultiTabMinWidth: CGFloat = 104.0
+    nonisolated static let topbarMultiTabMinReadableWidth: CGFloat = 56.0
     nonisolated static let topbarMultiTabMaxWidth: CGFloat = 240.0
-    nonisolated static let topbarTabSpacing: CGFloat = 4.0
-    /// 顶栏标签条相对左右侧栏边缘的水平留白。
-    nonisolated static let topbarHorizontalInset: CGFloat = 12.0
-    /// 侧栏全宽胶囊分段条内边距。
-    nonisolated static let sidebarSegmentedPadding: CGFloat = 2.5
     /// 侧栏树项与大纲项统一柔和胶囊圆角（对齐 Apple 邮件 macOS 27 侧栏 8 pt 连续圆角）。
     nonisolated static let sidebarRowRadius: CGFloat = 8.0
     /// 细描边线宽（增强对比度下略微加粗确保边界清晰）。
@@ -78,11 +76,6 @@ enum ChromePalette {
         if selected { return rowSelectionFill(increasedContrast: increasedContrast) }
         if hovered { return rowHoverFill(increasedContrast: increasedContrast) }
         return .clear
-    }
-
-    /// 顶栏工具标签选中态中性胶囊底色。
-    nonisolated static func tabSelectedFill(increasedContrast: Bool) -> Color {
-        Color.primary.opacity(increasedContrast ? 0.18 : 0.095)
     }
 
     /// 顶栏工具标签与图标按钮悬停态底色。
@@ -158,22 +151,6 @@ enum ChromePalette {
         Color(nsColor: nsSidebarSurface(dark: dark, increasedContrast: increasedContrast))
     }
 
-    /// 贴边底部面板表面底色。
-    nonisolated static func nsBottomPanelSurface(dark: Bool, increasedContrast: Bool) -> NSColor {
-        if dark {
-            return increasedContrast
-                ? NSColor(srgbRed: 0.078, green: 0.082, blue: 0.094, alpha: 1.0)
-                : NSColor(srgbRed: 0.090, green: 0.094, blue: 0.106, alpha: 1.0)
-        }
-        return increasedContrast
-            ? NSColor(srgbRed: 0.945, green: 0.949, blue: 0.965, alpha: 1.0)
-            : NSColor(srgbRed: 0.969, green: 0.973, blue: 0.980, alpha: 1.0)
-    }
-
-    nonisolated static func bottomPanelSurface(dark: Bool, increasedContrast: Bool) -> Color {
-        Color(nsColor: nsBottomPanelSurface(dark: dark, increasedContrast: increasedContrast))
-    }
-
     /// 侧栏与正文列间的主结构分隔线：
     /// 暗色模式采用苹果邮件同款深黑细缝（#070709 级沉稳暗缝，告别亮白竖线），增强对比度保持高可读边界；
     /// 浅色模式保持细腻柔和发丝线。
@@ -204,30 +181,6 @@ enum ChromePalette {
             return Color.white.opacity(increasedContrast ? 0.12 : 0.07)
         }
         return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.10 : 0.05)
-    }
-
-    /// 侧栏与底栏全胶囊分段器外槽底色。
-    nonisolated static func segmentedTrackFill(dark: Bool, increasedContrast: Bool) -> Color {
-        if dark {
-            return Color.white.opacity(increasedContrast ? 0.12 : 0.068)
-        }
-        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.10 : 0.055)
-    }
-
-    /// 侧栏与底栏全胶囊分段器激活项浮起表面底色。
-    nonisolated static func segmentedActiveFill(dark: Bool, increasedContrast: Bool) -> Color {
-        if dark {
-            return Color.white.opacity(increasedContrast ? 0.22 : 0.145)
-        }
-        return Color.white.opacity(increasedContrast ? 1.0 : 0.96)
-    }
-
-    /// 侧栏与底栏全胶囊分段器激活项微描边。
-    nonisolated static func segmentedActiveBorder(dark: Bool, increasedContrast: Bool) -> Color {
-        if dark {
-            return Color.white.opacity(increasedContrast ? 0.34 : 0.12)
-        }
-        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.28 : 0.08)
     }
 
     /// 顶栏多标签统一液态玻璃外轨内，激活标签的柔和内浮胶囊填充。
@@ -469,110 +422,15 @@ struct ToolbarWindowActivityObserverModifier: ViewModifier {
     @Environment(\.controlActiveState) private var controlActiveState
     @Environment(\.toolbarWindowActiveOverride) private var overrideActive
     @Environment(\.toolbarWindowActivityState) private var externalState
-    @State private var appKitWindowKey: Bool?
 
     private var effectiveActive: Bool {
         if let overrideActive { return overrideActive }
-        let controlAllowsActive = controlActiveState != .inactive || !(NSApp?.isActive ?? true)
-        if let externalState {
-            return externalState.isActive && controlAllowsActive
-        }
-        if let appKitWindowKey {
-            return appKitWindowKey && controlAllowsActive
-        }
-        return controlActiveState != .inactive
+        guard let externalState else { return controlActiveState != .inactive }
+        return externalState.isActive && (controlActiveState != .inactive || !(NSApp?.isActive ?? true))
     }
 
     func body(content: Content) -> some View {
-        content
-            .environment(\.toolbarWindowActive, effectiveActive)
-            .background {
-                if externalState == nil && overrideActive == nil {
-                    ToolbarWindowKeyObserverView { isKey in
-                        if appKitWindowKey != isKey {
-                            appKitWindowKey = isKey
-                        }
-                    }
-                }
-            }
-    }
-}
-
-private struct ToolbarWindowKeyObserverView: NSViewRepresentable {
-    let onChange: (Bool) -> Void
-
-    func makeNSView(context: Context) -> ObserverView {
-        ObserverView(onChange: onChange)
-    }
-
-    func updateNSView(_ nsView: ObserverView, context: Context) {
-        nsView.onChange = onChange
-    }
-
-    @MainActor
-    final class ObserverView: NSView {
-        var onChange: (Bool) -> Void
-        private weak var observedWindow: NSWindow?
-        private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
-
-        init(onChange: @escaping (Bool) -> Void) {
-            self.onChange = onChange
-            super.init(frame: .zero)
-        }
-
-        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-
-        deinit {
-            for observer in observers {
-                NotificationCenter.default.removeObserver(observer)
-            }
-        }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func viewWillMove(toWindow newWindow: NSWindow?) {
-            super.viewWillMove(toWindow: newWindow)
-            if newWindow == nil {
-                clearObservers()
-            }
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            let target = window?.parent ?? window
-            guard target !== observedWindow else { return }
-            clearObservers()
-            guard let target else { return }
-            observedWindow = target
-            let initialKey = target.isKeyWindow
-            DispatchQueue.main.async { [weak self] in
-                self?.onChange(initialKey)
-            }
-            let names: [Notification.Name] = [
-                NSWindow.didBecomeKeyNotification,
-                NSWindow.didResignKeyNotification,
-            ]
-            observers = names.map { name in
-                NotificationCenter.default.addObserver(
-                    forName: name,
-                    object: target,
-                    queue: .main
-                ) { [weak self, weak target] _ in
-                    MainActor.assumeIsolated {
-                        guard let self, let target else { return }
-                        self.onChange(target.isKeyWindow)
-                    }
-                }
-            }
-        }
-
-        private func clearObservers() {
-            for observer in observers {
-                NotificationCenter.default.removeObserver(observer)
-            }
-            observers.removeAll()
-            observedWindow = nil
-        }
+        content.environment(\.toolbarWindowActive, effectiveActive)
     }
 }
 

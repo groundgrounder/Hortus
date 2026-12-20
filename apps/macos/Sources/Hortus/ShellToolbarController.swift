@@ -55,7 +55,7 @@ private struct HostedToolbarTabsView: View {
 
     var body: some View {
         EditorTabs(maximumWidth: model.maximumWidth)
-            .background(ContentFrameProbe(name: "editor-tabs-probe"))
+            .inspectionFrameProbe("editor-tabs-probe")
             .environment(\.toolbarWindowActivityState, activity)
             .environment(\.sidebarContrastOverride, model.contrastOverride)
             .environment(application)
@@ -119,12 +119,6 @@ private final class ToolbarDropButton: NSButton {
     }
 }
 
-/// 透明零拦截探针视图：在 `+` 原生按钮上挂载 `group-add-<groupID>` 标识供既有自检定位，绝不截获事件。
-@MainActor
-private final class NonInterceptingProbeView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
 /// 主窗 AppKit `NSToolbar` 单一拥有者与代理：
 /// - 永久持有 `.sidebarTrackingSeparator`（dividerIndex 0）与 `.inspectorTrackingSeparator`（dividerIndex 1），
 ///   拖拽侧栏与跨阈值切换期间零移除重建；
@@ -133,7 +127,7 @@ private final class NonInterceptingProbeView: NSView {
 ///   实时响应分栏拖拽、窗口缩放、`.iconAndLabel` 切换与窗口活跃态失焦变暗。
 @MainActor
 final class ShellToolbarController: NSObject, NSToolbarDelegate {
-    private enum ItemID {
+    enum ItemID {
         static let leftPanel = NSToolbarItem.Identifier("left-panel")
         static let leftTools = NSToolbarItem.Identifier("left-tools")
         static let leftAdd = NSToolbarItem.Identifier("left-add")
@@ -143,6 +137,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         static let rightAdd = NSToolbarItem.Identifier("right-add")
         static let rightTools = NSToolbarItem.Identifier("right-tools")
         static let rightPanel = NSToolbarItem.Identifier("right-panel")
+        static let panels = [leftPanel, rightPanel]
     }
 
     private static let buttonSize: CGFloat = ChromeMetrics.topbarTabHeight
@@ -178,7 +173,9 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
     private var itemsByID: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
     private var hostViews: [NSToolbarItem.Identifier: NSView] = [:]
     private var hostWidthConstraints: [NSToolbarItem.Identifier: NSLayoutConstraint] = [:]
-    private var addGroupProbes: [Region: NonInterceptingProbeView] = [:]
+    #if DEBUG
+    private var addGroupProbes: [Region: NonInterceptingInspectionFrameView] = [:]
+    #endif
 
     private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
     private var displayModeObservation: NSKeyValueObservation?
@@ -385,7 +382,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
               panelButton.window != nil else {
             return fallback
         }
-        let container = ToolbarGeometry.toolbarItemContainer(for: panelButton)
+        let container = panelButton.superview ?? panelButton
         let rect = container.convert(container.bounds, to: nil)
         guard rect.minX >= 60, rect.maxX >= 110, rect.maxX <= 240 else {
             return fallback
@@ -402,7 +399,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
               panelButton.window != nil else {
             return fallback
         }
-        let container = ToolbarGeometry.toolbarItemContainer(for: panelButton)
+        let container = panelButton.superview ?? panelButton
         let rect = container.convert(container.bounds, to: nil)
         guard rect.maxX >= windowWidth - 28, rect.maxX <= windowWidth + 4, rect.minX > 0 else {
             return fallback
@@ -529,7 +526,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
 
     private static func computeEditorTabsWidth(tabs: [NoteTab], maxBudget: CGFloat) -> CGFloat {
         guard !tabs.isEmpty else { return 0 }
-        let horizontalInset: CGFloat = 3
+        let horizontalInset = TopbarTabsLayout.outerInset
         let innerBudget = max(1, maxBudget - horizontalInset * 2)
         if tabs.count == 1, let only = tabs.first {
             let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
@@ -538,7 +535,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             return min(maxBudget, single + horizontalInset * 2)
         }
         let rail = TopbarTabsLayout.multiRailWidth(tabCount: tabs.count, availableWidth: innerBudget)
-        return min(maxBudget, rail + horizontalInset * 2)
+        return rail + horizontalInset * 2
     }
 
     // MARK: - 分区差量协调（永久锁定 `.sidebarTrackingSeparator` / `.inspectorTrackingSeparator` 原位）
@@ -689,10 +686,13 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
                 item.paletteLabel = label
             }
         }
+        #if DEBUG
         syncAddGroupProbe(for: .left, groups: desired.leftGroups)
         syncAddGroupProbe(for: .right, groups: desired.rightGroups)
+        #endif
     }
 
+    #if DEBUG
     private func syncAddGroupProbe(for region: Region, groups: [PanelGroup]) {
         guard let probe = addGroupProbes[region] else { return }
         if let first = groups.first {
@@ -701,6 +701,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             probe.identifier = nil
         }
     }
+    #endif
 
     private func updateSourceModeButtonAppearance(sourceButton: NSButton? = nil, active: Bool? = nil) {
         guard let button = sourceButton ?? buttons[ItemID.sourceMode] else { return }
@@ -873,8 +874,10 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             buttons.removeValue(forKey: id)
             hostViews.removeValue(forKey: id)
             hostWidthConstraints.removeValue(forKey: id)
+            #if DEBUG
             if id == ItemID.leftAdd { addGroupProbes.removeValue(forKey: .left) }
             if id == ItemID.rightAdd { addGroupProbes.removeValue(forKey: .right) }
+            #endif
         }
     }
 
@@ -1006,8 +1009,9 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             action: action,
             track: track
         )
-        if let button = item.view as? NSButton {
-            let probe = NonInterceptingProbeView(frame: .zero)
+        #if DEBUG
+        if InspectionWindowPolicy.mountsFrameProbes, let button = item.view as? NSButton {
+            let probe = NonInterceptingInspectionFrameView(frame: .zero)
             probe.translatesAutoresizingMaskIntoConstraints = false
             button.addSubview(probe)
             NSLayoutConstraint.activate([
@@ -1023,6 +1027,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
                 addGroupProbes[region] = probe
             }
         }
+        #endif
         return item
     }
 

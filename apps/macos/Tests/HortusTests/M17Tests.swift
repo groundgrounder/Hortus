@@ -174,10 +174,10 @@ struct M17Tests {
         try "flowchart LR\n  A --> B\n".write(to: noteMmd, atomically: true, encoding: .utf8)
 
         let core = try WorkspaceCore()
-        let workspace = Workspace()
-        let layout = Layout()
         let application = ApplicationWorkspace()
-        workspace.configure(application: application, core: core, layout: layout)
+        application.core = core
+        application.configure(application.initial)
+        let workspace = application.initial.workspace
         let handle = try core.openVault(path: dir.path)
         let context = VaultContext(handle: handle)
         await workspace.attach(context, state: nil)
@@ -191,11 +191,19 @@ struct M17Tests {
         }
         try #require(workspace.tabs.allSatisfy { $0.document != nil })
 
+        let shell = application.vaultController(for: application.initial)
+        let window = try #require(shell.window)
+        defer { window.close() }
+        TestWindowSupport.present(window)
+        let toolbar = try #require(window.toolbar)
+
         // .mmd 文件不支持源码模式切换
         workspace.selected = "chart.mmd"
         #expect(!workspace.canToggleSourceMode)
         await workspace.toggleCurrentSourceMode()
         #expect(workspace.current?.document?.sourceMode == false)
+        try await Task.sleep(for: .milliseconds(180))
+        #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "source-mode" })
 
         // 阅读态下按 ⌘/ 保持阅读态并切入只读源码模式
         workspace.selected = "a.md"
@@ -206,6 +214,15 @@ struct M17Tests {
         await workspace.toggleCurrentSourceMode()
         #expect(docA.reading == true)
         #expect(docA.sourceMode == true)
+        try await Task.sleep(for: .milliseconds(180))
+        window.layoutIfNeeded()
+        func frame(_ name: String) throws -> NSRect {
+            let view = try #require(toolbar.visibleItems?.first { $0.itemIdentifier.rawValue == name }?.view)
+            return view.convert(view.bounds, to: nil)
+        }
+        let tabs = try frame("editor-tabs")
+        #expect(try frame("source-mode").maxX <= tabs.minX)
+        #expect(try frame("read-edit-toggle").minX >= tabs.maxX)
 
         // 同一标签页「阅读（只读源码）→ 编辑（源码模式）→ 阅读（只读源码）」保留 sourceMode == true
         await workspace.toggleCurrentView()
@@ -273,19 +290,7 @@ struct M17Tests {
         await f.close()
     }
 
-    @Test func toolbarGeometryIncludesSourceModeAndAnchorPreservesViewportOffset() async throws {
-        // ToolbarGeometry 必须把 read-edit-toggle 与 source-mode 计入 trailingClearance
-        let withoutSource = ToolbarGeometry.computeTrailingClearance(
-            windowWidth: 1200,
-            itemMinX: [("read-edit-toggle", 1110), ("right-panel", 1150)]
-        )
-        let withSource = ToolbarGeometry.computeTrailingClearance(
-            windowWidth: 1200,
-            itemMinX: [("source-mode", 1070), ("read-edit-toggle", 1110), ("right-panel", 1150)]
-        )
-        #expect(withoutSource == 110)
-        #expect(withSource == 150)
-
+    @Test func sourceModeAnchorPreservesViewportOffset() async throws {
         // 长文切入/退出源码模式视口保锚不大幅跳动
         var lines: [String] = []
         for i in 0..<80 {

@@ -586,49 +586,23 @@ struct M32cTests {
 
     // MARK: - A2: 移除侧边栏调宽蓝线/橙线提示 + 保留自动收回
 
-    @Test func a2SidebarResizeHandlesHaveNoBlueOrOrangeLinesAndKeepCollapsePolicy() throws {
+    @Test func a2NativeSplitSeparatorsKeepCollapsePolicyWithoutDecorativeLines() throws {
+        let layout = Layout()
         let sourcesDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("Sources/Hortus", isDirectory: true)
 
-        func sliceStruct(_ name: String, in fileName: String) throws -> String {
-            let source = try String(contentsOf: sourcesDir.appendingPathComponent(fileName), encoding: .utf8)
-            guard let range = source.range(of: "struct \(name): View") else {
-                Issue.record("Missing struct \(name) in \(fileName)")
-                return ""
-            }
-            return String(source[range.lowerBound...])
-        }
-
-        let shellHandle = try sliceStruct("ResizeHandle", in: "ShellView.swift")
-        for (label, snippet) in [("ShellView.ResizeHandle", shellHandle)] {
-            #expect(!snippet.isEmpty)
-            #expect(!snippet.contains("Color.accentColor"), "\(label) must not draw blue accentColor resize line")
-            #expect(!snippet.contains("Color.orange"), "\(label) must not draw orange resize line")
-            #expect(!snippet.contains("approachingCollapse"), "\(label) must not keep approachingCollapse visual state")
-            #expect(!snippet.contains("hovering"), "\(label) must not keep hovering visual state")
-            #expect(snippet.contains(".columnResize"), "\(label) must preserve .columnResize cursor style")
-            #expect(snippet.contains("SidebarResizePolicy.apply"), "\(label) must preserve SidebarResizePolicy drag-to-collapse")
-        }
-
-        let standaloneSource = try String(contentsOf: sourcesDir.appendingPathComponent("StandaloneWindowView.swift"), encoding: .utf8)
-        #expect(standaloneSource.contains("StandaloneNativeSplitView"))
-        #expect(!standaloneSource.contains("StandaloneOutlineResizeHandle"))
-
-        // 实挂载 ResizeHandle，确认 8 pt 透明热区不含彩色实体子视图且收回策略仍工作
-        let layout = Layout()
-        layout.size[.left] = 280
-        layout.visible[.left] = true
-        let host = NSHostingView(
-            rootView: ResizeHandle(region: .left, axis: .horizontal, sign: 1)
-                .environment(layout)
-                .frame(height: 400)
-        )
-        host.frame = NSRect(x: 0, y: 0, width: 8, height: 400)
-        host.layoutSubtreeIfNeeded()
-        #expect(abs(host.fittingSize.width - 8) <= 0.5)
+        let standaloneSplitSource = try String(contentsOf: sourcesDir.appendingPathComponent("StandaloneWindowController.swift"), encoding: .utf8)
+        #expect(standaloneSplitSource.contains("HortusSplitView"))
+        #expect(standaloneSplitSource.contains("SidebarResizePolicy.collapseThreshold"))
+        #expect(standaloneSplitSource.contains("onDividerDragStateChanged"))
+        #expect(!standaloneSplitSource.contains("Color.accentColor"))
+        #expect(!standaloneSplitSource.contains("Color.orange"))
+        let shellSource = try String(contentsOf: sourcesDir.appendingPathComponent("VaultSplitViewController.swift"), encoding: .utf8)
+        #expect(shellSource.contains("HortusSplitView"))
+        #expect(shellSource.contains("onDividerDragStateChanged"))
 
         let step = SidebarResizePolicy.apply(to: layout, region: .left, startWidth: 280, signedDelta: -170)
         #expect(step == .collapse(restoredWidth: 280))
