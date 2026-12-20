@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import Darwin
 
@@ -185,3 +186,5 @@ enum TerminalInspection {
                 "terminal_visible": layout.terminalVisible]
     }
 }
+
+#endif

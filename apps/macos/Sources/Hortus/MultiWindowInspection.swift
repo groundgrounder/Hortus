@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import Darwin
 import ScreenCaptureKit
@@ -347,13 +348,13 @@ enum MultiWindowInspection {
         try await wait {
             guard let window = first.window, let content = window.contentView else { return false }
             return findView(content, named: "panel-tab-outline") != nil
-                && window.toolbar?.items.first { $0.itemIdentifier.rawValue == "bottom-panel" }?.view != nil
+                && window.toolbar?.items.first { $0.itemIdentifier == ShellToolbarController.ItemID.leftPanel }?.view != nil
         }
         try await Task.sleep(for: .milliseconds(150))
         let window = try require(first.window)
         let content = try require(window.contentView)
         let source = try require(findView(content, named: "panel-tab-outline"))
-        let target = try require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "left-panel" }?.view)
+        let target = try require(window.toolbar?.items.first { $0.itemIdentifier == ShellToolbarController.ItemID.leftPanel }?.view)
         func screenRect(_ view: NSView) -> NSRect {
             window.convertToScreen(view.convert(view.bounds, to: nil))
         }
@@ -457,3 +458,5 @@ enum MultiWindowInspection {
         throw CocoaError(.coderValueNotFound)
     }
 }
+
+#endif

@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import Darwin
 
@@ -275,3 +276,5 @@ private extension Optional {
         return value
     }
 }
+
+#endif

@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import ApplicationServices
 import Darwin
@@ -1055,3 +1056,5 @@ enum ReadingInspection {
         return info.pti_resident_size
     }
 }
+
+#endif

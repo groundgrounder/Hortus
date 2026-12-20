@@ -1416,10 +1416,12 @@ final class Workspace {
             _ = document.commitPendingTableDraft(finishComposition: true)
         }
         guard !document.marked else { return }
+        #if DEBUG
         let entryView = AnchorInspection.isActive ? textView : nil
         if let entryView {
             AnchorInspection.record("toggle_enter", AnchorInspection.snapshot(entryView, document: document))
         }
+        #endif
         if document.reading {
             let preservedOffset = document.sourceAnchorViewportOffset
             if let view = textView, let coordinator = view.readingCoordinator {
@@ -1453,6 +1455,7 @@ final class Workspace {
                     } else {
                         document.sourceAnchorViewportOffset = preservedOffset
                     }
+                    #if DEBUG
                     if AnchorInspection.isActive {
                         var details = AnchorInspection.snapshot(view, document: document)
                         details["sample_position"] = position ?? NSNotFound
@@ -1462,10 +1465,15 @@ final class Workspace {
                         details["at_bottom"] = coordinator.atDocumentBottom()
                         AnchorInspection.record("toggle_reading_anchor", details)
                     }
+                    #endif
                 }
-            } else if AnchorInspection.isActive {
-                AnchorInspection.record("toggle_reading_unavailable",
-                                        AnchorInspection.snapshot(textView, document: document))
+            } else {
+                #if DEBUG
+                if AnchorInspection.isActive {
+                    AnchorInspection.record("toggle_reading_unavailable",
+                                            AnchorInspection.snapshot(textView, document: document))
+                }
+                #endif
             }
             if document.initialSourceStyles == nil {
                 document.initialSourceStyles = SourceStyling.request(document.io, since: .max, force: true)
@@ -1500,19 +1508,23 @@ final class Workspace {
                     }
                 }
             }
+            #if DEBUG
             if AnchorInspection.isActive {
                 var details = AnchorInspection.snapshot(editing ?? entryView ?? textView, document: document)
                 details["chosen_source"] = document.sourceAnchor
                 details["editing_surface"] = editing != nil
                 AnchorInspection.record("toggle_editing_anchor", details)
             }
+            #endif
             await document.saveNow()
             guard !document.dirty, document.issue != .saveFailed, document.issue != .conflict else { return }
         }
         document.reading.toggle(); scheduleSessionSave()
+        #if DEBUG
         if AnchorInspection.isActive {
             AnchorInspection.record("toggle_exit", AnchorInspection.snapshot(textView, document: document))
         }
+        #endif
         if !document.reading { focusEditor(document) }
     }
     /// 视图切换后编辑表面在下一轮渲染才出现；只在窗口仍为 key 时把焦点交给当前正文。

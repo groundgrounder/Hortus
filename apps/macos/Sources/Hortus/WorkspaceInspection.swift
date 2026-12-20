@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import Darwin
 
@@ -157,7 +158,7 @@ enum ToolbarInspection {
         }
         let tabFrame = frame(probe)
         let itemViewFrame = frame(itemView)
-        let itemViewer = ToolbarGeometry.toolbarItemContainer(for: itemView)
+        let itemViewer = itemView.superview ?? itemView
         let itemViewerFrame = frame(itemViewer)
         let hostFrame = probe.window?.frame ?? .zero
         result.merge([
@@ -172,10 +173,12 @@ enum ToolbarInspection {
             "toolbar_host_frame": NSStringFromRect(hostFrame),
             "toolbar_intersects_content": hostFrame.intersection(window.frame).height > 0,
             "sidebar_button_right": window.toolbar?.items.first?.view.map { frame($0).maxX } ?? -1,
-            "panel_buttons_x": window.toolbar?.items.filter { $0.itemIdentifier.rawValue == "bottom-panel" || $0.itemIdentifier.rawValue == "right-panel" }
+            "panel_buttons_x": window.toolbar?.items.filter { ShellToolbarController.ItemID.panels.contains($0.itemIdentifier) }
                 .compactMap(\.view).map { frame($0).minX }.min() ?? -1,
-            "panel_buttons_visible": window.toolbar?.visibleItems?.filter { $0.itemIdentifier.rawValue == "bottom-panel" || $0.itemIdentifier.rawValue == "right-panel" }.count == 2,
+            "panel_buttons_visible": window.toolbar?.visibleItems?.filter { ShellToolbarController.ItemID.panels.contains($0.itemIdentifier) }.count == 2,
         ]) { _, value in value }
         return result
     }
 }
+
+#endif

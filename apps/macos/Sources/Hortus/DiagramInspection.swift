@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import CoreText
 import Darwin
@@ -762,3 +763,5 @@ enum DiagramInspection {
         return info.pti_resident_size
     }
 }
+
+#endif

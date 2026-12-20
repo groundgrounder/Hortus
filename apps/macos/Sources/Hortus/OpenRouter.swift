@@ -96,36 +96,25 @@ enum OpenTargetParser {
     /// 显式文件夹或自动化检查启动参数（仍走既有主窗启动流）。
     nonisolated static func hasExplicitFolderOrInspectionLaunch(arguments: [String]) -> Bool {
         arguments.dropFirst().contains { arg in
+            if arg == "--empty" || arg.hasPrefix("--vault=") || arg.hasPrefix("--note=") { return true }
             #if DEBUG
-            if arg.hasPrefix("--settings-inspection=") { return true }
-            #endif
-            return arg == "--empty"
-                || arg.hasPrefix("--vault=")
-                || arg.hasPrefix("--note=")
-                || arg.hasPrefix("--reading-inspection=")
-                || arg.hasPrefix("--edit-inspection=")
-                || arg.hasPrefix("--diagram-inspection=")
-                || arg.hasPrefix("--diagram-scroll-stability=")
-                || arg.hasPrefix("--toolbar-inspection=")
-                || arg.hasPrefix("--terminal-inspection=")
-                || arg.hasPrefix("--terminal-idle=")
-                || arg.hasPrefix("--about-snapshot=")
-                || arg.hasPrefix("--metrics=")
-                || arg.hasPrefix("--search-performance=")
-                || arg.hasPrefix("--multi-window-inspection=")
-                || arg.hasPrefix("--check-vault-lifecycle=")
-                || arg.hasPrefix("--editor-command-inspection=")
-                || arg.hasPrefix("--tool-tabs-inspection=")
-                || arg.hasPrefix("--tool-label-inspection=")
-                || arg.hasPrefix("--file-ops-inspection=")
-                || arg.hasPrefix("--agent-")
-                || arg.hasPrefix("--focus-inspection=")
-                || arg.hasPrefix("--knowledge-inspection=")
-                || arg.hasPrefix("--embeds-inspection=")
-                || arg.hasPrefix("--terminal-font-inspection=")
-                || arg.hasPrefix("--send-to-terminal-inspection=")
-                || arg == "--inspect-fullscreen"
+            if arg.hasPrefix("--settings-inspection=") || arg.hasPrefix("--sidebar-inspection=")
+                || arg.hasPrefix("--reading-inspection=") || arg.hasPrefix("--edit-inspection=")
+                || arg.hasPrefix("--diagram-inspection=") || arg.hasPrefix("--diagram-scroll-stability=")
+                || arg.hasPrefix("--toolbar-inspection=") || arg.hasPrefix("--terminal-inspection=")
+                || arg.hasPrefix("--terminal-idle=") || arg.hasPrefix("--about-snapshot=")
+                || arg.hasPrefix("--metrics=") || arg.hasPrefix("--search-performance=")
+                || arg.hasPrefix("--multi-window-inspection=") || arg.hasPrefix("--check-vault-lifecycle=")
+                || arg.hasPrefix("--editor-command-inspection=") { return true }
+            return arg.hasPrefix("--tool-tabs-inspection=") || arg.hasPrefix("--tool-label-inspection=")
+                || arg.hasPrefix("--file-ops-inspection=") || arg.hasPrefix("--agent-")
+                || arg.hasPrefix("--diagram-focus-inspection=") || arg.hasPrefix("--knowledge-ui-inspection=")
+                || arg.hasPrefix("--embeds-inspection=") || arg.hasPrefix("--terminal-font-inspection=")
+                || arg.hasPrefix("--send-to-terminal-inspection=") || arg == "--inspect-fullscreen"
                 || arg == "--inspect-fullscreen-top"
+            #else
+            return false
+            #endif
         }
     }
 }

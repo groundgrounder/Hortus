@@ -1437,13 +1437,17 @@ struct NoteText: NSViewRepresentable {
             let oldEditingMath = lastFontSize == fontSize ? preparedMath : []
             let oldTableMath = lastFontSize == fontSize ? view.mediaBlocks.flatMap { $0.prepared.math.flatMap { $0 } } : []
             view.layoutRefreshCount += 1
+            #if DEBUG
             DiagramInspection.recordScrollStability(event: "editing_refresh", view: view,
                                                      details: ["content_width": width])
+            #endif
             lastWidth = width; lastDark = dark; lastIncreasedContrast = contrast
             lastFontSize = fontSize; lastBodyFont = bodyFont; lastCodeFont = codeFont; lastScrollerStyle = scrollerStyle
             generation += 1; let token = generation
             task?.cancel(); view.layoutCancellationCount += 1; view.diagramPending = true
+            #if DEBUG
             DiagramInspection.recordScrollStability(event: "editing_cancel", view: view)
+            #endif
             let expected = document?.revision
             let isMmd = view.isMermaidDocument
             task = Task { [weak self] in
@@ -1569,8 +1573,12 @@ struct NoteText: NSViewRepresentable {
                     }
                     view.diagramPending = false
                     view.layoutRenderCount += 1
+                    #if DEBUG
                     DiagramInspection.recordScrollStability(event: "editing_render", view: view)
+                    #endif
+                    #if DEBUG
                     (NSApp.delegate as? AppDelegate)?.inspectWhenReady()
+                    #endif
                 } catch {
                     guard !Task.isCancelled, token == generation else { return }
                     if pendingInitialAnchor != nil {
@@ -3048,10 +3056,19 @@ final class DiagramTextView: NSTextView {
         usesAdaptiveColorMappingForDarkAppearance = true
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(contrastChanged), name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(contrastChanged), name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
+        #if DEBUG
         EditorCommandInspection.track(self)
+        #endif
     }
     // 显式自检参数仅模拟正文的高对比度颜色，不改系统辅助功能设置。
-    var contrastForInspection = ProcessInfo.processInfo.arguments.contains("--simulate-high-contrast") {
+    static var simulateHighContrast: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("--simulate-high-contrast")
+        #else
+        false
+        #endif
+    }
+    var contrastForInspection = DiagramTextView.simulateHighContrast {
         didSet { onWidthOrThemeChange?() }
     }
     var increasedContrast: Bool {
@@ -3722,18 +3739,24 @@ final class DiagramTextView: NSTextView {
     override func setFrameSize(_ newSize: NSSize) {
         let stableWidth = hostScroll?.stableContentWidth ?? newSize.width
         let changed = abs(stableWidth - lastStableContentWidth) > 0.25
+        #if DEBUG
         let frameChanged = abs(frame.width - newSize.width) > 0.25
+        #endif
         super.setFrameSize(newSize)
         updateColumnInset(availableWidth: stableWidth)
+        #if DEBUG
         if frameChanged {
             DiagramInspection.recordScrollStability(event: "frame_width", view: self,
                                                      details: ["new_width": newSize.width,
                                                                "new_height": newSize.height])
         }
+        #endif
         if changed {
             lastStableContentWidth = stableWidth
+            #if DEBUG
             DiagramInspection.recordScrollStability(event: "stable_width", view: self,
                                                      details: ["stable_width": stableWidth])
+            #endif
             onWidthOrThemeChange?()
         }
     }
@@ -4143,11 +4166,13 @@ final class DiagramTextView: NSTextView {
             : (enclosingScrollView as? DiagramScrollView)?.stableContentWidth ?? frame.width
         let height = max(isEmbedded ? 0 : enclosingScrollView?.contentView.bounds.height ?? 0, contentHeight,
                          minimumDocumentHeightForTesting)
+        #if DEBUG
         if abs(frame.height - height) > 0.5 {
             DiagramInspection.recordScrollStability(event: "document_resize", view: self,
                                                      details: ["content_height": contentHeight,
                                                                "new_height": height])
         }
+        #endif
         if abs(frame.width - width) > 0.5 || abs(frame.height - height) > 0.5 {
             setFrameSize(NSSize(width: width, height: height))
             if abs(frame.height - height) <= 0.5 { onDocumentHeightChange?() }

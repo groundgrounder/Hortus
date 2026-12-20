@@ -1,9 +1,6 @@
+#if DEBUG
 import AppKit
 import SwiftUI
-
-extension EnvironmentValues {
-    @Entry var sidebarContrastOverride = false
-}
 
 @MainActor
 enum M33aInspection {
@@ -29,7 +26,8 @@ enum M33aInspection {
         application?.showToolbarLabels = labels
         application?.syncAllWindowToolbars()
         let split = arguments.contains("--sidebar-splits")
-        let narrow = arguments.contains("--sidebar-narrow")
+        let tabPicker = arguments.contains("--sidebar-tab-picker")
+        let narrow = arguments.contains("--sidebar-narrow") || tabPicker
         let scrollOffset: CGFloat? = {
             if let arg = arguments.first(where: { $0.hasPrefix("--sidebar-scroll=") }),
                let value = Double(arg.dropFirst("--sidebar-scroll=".count)),
@@ -47,6 +45,11 @@ enum M33aInspection {
         InspectionWindowPolicy.present(window)
         let regularSidebarWidth: CGFloat = labels ? 340 : 304
         layout.size = [.left: narrow ? 215 : regularSidebarWidth, .right: narrow ? 180 : regularSidebarWidth]
+        if tabPicker {
+            layout.visible[.left] = true
+            layout.visible[.right] = true
+            layout.size = [.left: 319, .right: 319]
+        }
         if split {
             layout.splitTool(in: .left, preferredTool: .tool(.search), usableHeight: 640)
             layout.splitTool(in: .right, preferredTool: .tool(.backlinks), usableHeight: 640)
@@ -67,6 +70,24 @@ enum M33aInspection {
         try await AppDelegate.snapshot(to: photo.path, window: window)
         var capture = measure(window, layout: layout)
         capture["toolbar_active"] = (window.toolbar?.delegate as? ShellToolbarController)?.activityState.isActive
+        if tabPicker {
+            guard let host = window.toolbar?.visibleItems?.first(where: {
+                $0.itemIdentifier == ShellToolbarController.ItemID.editorTabs
+            })?.view else { throw CocoaError(.fileReadUnknown) }
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            let views = descendants(host)
+            guard let picker = views.compactMap({ $0 as? EditorTabPickerButton }).first else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            let menu = picker.tabMenu()
+            capture["tab_widths"] = views.filter {
+                $0.identifier?.rawValue.hasPrefix("editor-tab-slot-") == true
+            }.map { $0.bounds.width }
+            capture["menu_titles"] = menu.items.map(\.title)
+            capture["selected_titles"] = menu.items.filter { $0.state == .on }.map(\.title)
+            let menuPhoto = output.deletingPathExtension().appendingPathExtension("menu.png")
+            try await snapshotTabMenu(menu, button: picker, window: window, path: menuPhoto.path)
+        }
         if arguments.contains("--sidebar-menu"), let menu = NSApp.mainMenu {
             func describe(_ menu: NSMenu) -> [[String: Any]] {
                 menu.delegate?.menuNeedsUpdate?(menu)
@@ -147,6 +168,25 @@ enum M33aInspection {
             "operating_system": ProcessInfo.processInfo.operatingSystemVersionString,
         ]
         try JSONSerialization.data(withJSONObject: metrics, options: [.prettyPrinted, .sortedKeys]).write(to: output)
+    }
+
+    /// 只捕获本进程的实际菜单，在菜单跟踪循环内收起，不发送全局键鼠事件。
+    private static func snapshotTabMenu(_ menu: NSMenu, button: EditorTabPickerButton,
+                                        window: NSWindow, path: String) async throws {
+        // 在独立的 run loop 回调里进入 AppKit 菜单跟踪，避免阻塞当前主队列任务。
+        let show: @MainActor @Sendable () -> Void = {
+            button.present(menu)
+        }
+        let timeout = Timer(timeInterval: 4, target: menu, selector: #selector(NSMenu.cancelTracking),
+                            userInfo: nil, repeats: false)
+        RunLoop.main.add(timeout, forMode: .eventTracking)
+        defer { timeout.invalidate(); menu.cancelTracking() }
+        RunLoop.main.perform(inModes: [.default]) { MainActor.assumeIsolated { show() } }
+        try await Task.sleep(for: .milliseconds(350))
+        guard NSApp.windows.contains(where: {
+            $0.isVisible && String(describing: type(of: $0)).localizedCaseInsensitiveContains("menu")
+        }) else { throw CocoaError(.fileReadUnknown) }
+        try await AppDelegate.snapshotDisplay(to: path, around: window)
     }
 
     private static func scrollScrollViewsDown(in window: NSWindow, delta: CGFloat) -> Int {
@@ -317,7 +357,7 @@ enum M33aInspection {
         }.count
         let toolbarOverflowVisible = toolbarViews.contains { view in
             let typeName = String(describing: type(of: view))
-            guard typeName.contains("ClippedItemsIndicator") || typeName.contains("Overflow") else { return false }
+            guard typeName.contains("ClippedItemsIndicator") || (typeName.contains("Toolbar") && typeName.contains("Overflow")) else { return false }
             guard !view.isHiddenOrHasHiddenAncestor, view.alphaValue > 0.01 else { return false }
             let rect = geometry(view)
             return rect.width > 1 && rect.height > 1
@@ -354,7 +394,7 @@ enum M33aInspection {
             } else {
                 control = view
             }
-            let container = ToolbarGeometry.toolbarItemContainer(for: view)
+            let container = view.superview ?? view
             let platter = enclosingPlatter(for: view)
             if let platter {
                 itemPlatterIDs.insert(ObjectIdentifier(platter))
@@ -498,6 +538,10 @@ enum M33aInspection {
             result["join_gaps"] = joinGaps
             result["max_join_gap"] = joinGaps.max() ?? 0
         } else if let standalone {
+            result["toolbar_active"] = (window.toolbar?.delegate as? StandaloneToolbarController)?.activityState.isActive
+            result["inspector_separator"] = window.toolbar?.items.contains {
+                $0.itemIdentifier == .inspectorTrackingSeparator && $0 is NSTrackingSeparatorToolbarItem
+            }
             result["outline_visible"] = standalone.outlineVisible
             result["outline_width"] = standalone.outlineWidth
         }
@@ -505,3 +549,5 @@ enum M33aInspection {
         return result
     }
 }
+
+#endif

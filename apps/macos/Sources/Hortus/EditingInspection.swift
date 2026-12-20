@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import ApplicationServices
 import Carbon
@@ -1868,3 +1869,5 @@ enum EditorCommandInspection {
         return nil
     }
 }
+
+#endif

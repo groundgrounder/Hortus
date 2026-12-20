@@ -1288,14 +1288,13 @@ enum AgentInspection {
             let visible = toolbar?.visibleItems ?? []
             func itemFrame(_ id: String) -> CGRect? {
                 guard let view = visible.first(where: { $0.itemIdentifier.rawValue == id })?.view else { return nil }
-                return frameInWindow(ToolbarGeometry.toolbarItemContainer(for: view))
+                return frameInWindow(view.superview ?? view)
             }
             let winW = mainWindow.frame.width
             let leftW = layout.size[.left] ?? 0
             let rightW = layout.size[.right] ?? 0
             let leftPanel = itemFrame("left-panel")
             let leftTools = itemFrame("left-tools")
-            let alignment = itemFrame("editor-alignment")
             let tabs = itemFrame("editor-tabs")
             let sourceMode = itemFrame("source-mode")
             let rightTools = itemFrame("right-tools")
@@ -1318,8 +1317,6 @@ enum AgentInspection {
                 "left_tools_max_x": leftTools?.maxX ?? -1,
                 "left_tools_width": leftTools?.width ?? -1,
                 "left_seam_margin": leftTools.map { leftW - $0.maxX } ?? 999,
-                "editor_alignment_present": alignment != nil,
-                "editor_alignment_width": alignment?.width ?? 0,
                 "tabs_min_x": tabs?.minX ?? -1,
                 "tabs_max_x": tabs?.maxX ?? -1,
                 "source_mode_min_x": sourceMode?.minX ?? -1,
@@ -1674,7 +1671,7 @@ enum AgentInspection {
             }
             func itemContainerFrame(_ id: String) -> CGRect? {
                 guard let view = visible.first(where: { $0.itemIdentifier.rawValue == id })?.view else { return nil }
-                return frameInWindow(ToolbarGeometry.toolbarItemContainer(for: view), window: window)
+                return frameInWindow(view.superview ?? view, window: window)
             }
             func itemControlFrame(_ id: String, probeID: String? = nil) -> CGRect? {
                 guard let view = visible.first(where: { $0.itemIdentifier.rawValue == id })?.view else { return nil }

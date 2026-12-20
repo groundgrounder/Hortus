@@ -354,8 +354,10 @@ struct ReadingText: NSViewRepresentable {
             let queuedAt = ProcessInfo.processInfo.systemUptime
             submittedRequests += 1
             view.layoutRefreshCount += 1
+            #if DEBUG
             DiagramInspection.recordScrollStability(event: "reading_refresh", view: view,
                                                      details: ["content_width": width])
+            #endif
             io.submit({ session in
                     let modelStart = ProcessInfo.processInfo.systemUptime
                     let wire = try session.readingModelSince(since: modelRevision)
@@ -524,7 +526,9 @@ struct ReadingText: NSViewRepresentable {
             phaseMilliseconds["install_ms"] = (ProcessInfo.processInfo.systemUptime - installStart) * 1000
             rendered = diagrams; pending = false; view.diagramPending = false
             view.layoutRenderCount += 1
+            #if DEBUG
             DiagramInspection.recordScrollStability(event: "reading_render", view: view)
+            #endif
             let layoutStart = ProcessInfo.processInfo.systemUptime
             if let pending = pendingRevealSource {
                 // 模型就绪前到达的更新 reveal 优先于初始锚点，较早的请求不能覆盖它。
@@ -546,6 +550,7 @@ struct ReadingText: NSViewRepresentable {
                 if source != 0 || length > 0 || preservedOffset != nil || view.effectiveVisibleRect.minY > 0.5 {
                     reveal(source: source, length: length, viewportOffset: preservedOffset)
                 }
+                #if DEBUG
                 if AnchorInspection.isActive {
                     var details = AnchorInspection.snapshot(view, document: input.document)
                     details["source"] = source
@@ -553,6 +558,7 @@ struct ReadingText: NSViewRepresentable {
                     details["eof_target"] = source >= input.document.text.utf16.count
                     AnchorInspection.record("initial_reveal", details)
                 }
+                #endif
             } else {
                 view.layoutSubtreeIfNeeded()
                 if let anchor = pendingAnchor {
@@ -568,7 +574,9 @@ struct ReadingText: NSViewRepresentable {
             displayedAt = ProcessInfo.processInfo.systemUptime
             latencyMilliseconds = (displayedAt - began) * 1000
             syncActiveHeading()
+            #if DEBUG
             (NSApp.delegate as? AppDelegate)?.inspectWhenReady()
+            #endif
             finishRefresh(token)
         }
 
@@ -1109,6 +1117,7 @@ struct ReadingText: NSViewRepresentable {
                 clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: clampedY))
                 view.enclosingScrollView?.reflectScrolledClipView(clip)
             }
+            #if DEBUG
             if AnchorInspection.isActive {
                 var details = AnchorInspection.snapshot(view, document: input?.document)
                 details["restore_block"] = String(describing: anchor.id)
@@ -1116,6 +1125,7 @@ struct ReadingText: NSViewRepresentable {
                 details["restore_offset"] = anchor.offset
                 AnchorInspection.record("restore", details)
             }
+            #endif
         }
         var sourceLength: Int { source.utf16.count }
 
@@ -1380,31 +1390,37 @@ struct ReadingText: NSViewRepresentable {
         func reveal(source: Int, length: Int = 0, viewportOffset: CGFloat? = nil) {
             guard let view else { return }
             revealGeneration += 1
+            #if DEBUG
             let request = revealGeneration
             let inspect = AnchorInspection.isActive
             let before = inspect ? AnchorInspection.snapshot(view, document: input?.document) : [:]
+            #endif
             guard model != nil, !ranges.isEmpty else {
                 pendingRevealSource = source
                 pendingRevealLength = length
                 pendingRevealViewportOffset = viewportOffset
+                #if DEBUG
                 if inspect {
                     var details = before
                     details["source"] = source
                     details["model_ready"] = false
                     AnchorInspection.record("reveal_pending", details)
                 }
+                #endif
                 return
             }
             guard view.window != nil, let clip = view.enclosingScrollView?.contentView else {
                 pendingRevealSource = source
                 pendingRevealLength = length
                 pendingRevealViewportOffset = viewportOffset
+                #if DEBUG
                 if inspect {
                     var details = before
                     details["source"] = source
                     details["window"] = false
                     AnchorInspection.record("reveal_pending", details)
                 }
+                #endif
                 return
             }
             pendingRevealSource = nil
@@ -1449,6 +1465,7 @@ struct ReadingText: NSViewRepresentable {
                 if end > position { view.showFindIndicator(for: NSRange(location: position, length: end - position)) }
             }
             input?.document.updateActiveHeading(for: source)
+            #if DEBUG
             if inspect {
                 var details = AnchorInspection.snapshot(view, document: input?.document)
                 details["source"] = source
@@ -1458,6 +1475,7 @@ struct ReadingText: NSViewRepresentable {
                 details["request"] = request
                 AnchorInspection.record("reveal", details)
             }
+            #endif
         }
         func didMoveToWindow() {
             guard let view, view.window != nil else { return }
