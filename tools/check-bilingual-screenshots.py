@@ -8,7 +8,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_BUNDLE = ROOT / "build/Hortus.app"
+APP_BUNDLE = ROOT / "build/Hortus-debug.app"
 
 
 def launch(language, state, arguments, snapshot):

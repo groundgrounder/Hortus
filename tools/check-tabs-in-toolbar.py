@@ -12,7 +12,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / 'build/Hortus.app/Contents/MacOS/Hortus'
+RELEASE_APP = ROOT / 'build/Hortus.app/Contents/MacOS/Hortus'
+APP = ROOT / 'build/Hortus-debug.app/Contents/MacOS/Hortus'
 SAMPLE = ROOT / 'fixtures/vault-sample'
 
 
@@ -83,7 +84,8 @@ def cpu_time(pid):
 
 
 def idle_cpu(base, arguments):
-    with subprocess.Popen([str(APP), *arguments], env=environment(base)) as process:
+    executable = APP if any('inspection=' in arg or arg.startswith('--inspect-') for arg in arguments) else RELEASE_APP
+    with subprocess.Popen([str(executable), *arguments], env=environment(base)) as process:
         try:
             ready = base / ('cache/session.toml' if arguments else 'config/config.toml')
             wait_for(ready, process)

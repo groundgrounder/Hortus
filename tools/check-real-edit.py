@@ -19,7 +19,7 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / "build/Hortus.app/Contents/MacOS/Hortus"
+APP = ROOT / "build/Hortus-debug.app/Contents/MacOS/Hortus"
 NOTE_NAME = "note.md"
 NOTE_TEXT = "# 示例笔记\n\n公开的真实编辑回归夹具。\n"
 SCIM_ID = "com.apple.inputmethod.SCIM.ITABC"

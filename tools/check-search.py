@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / "build/Hortus.app/Contents/MacOS/Hortus"
+APP = ROOT / "build/Hortus-debug.app/Contents/MacOS/Hortus"
 
 
 def environment(base):

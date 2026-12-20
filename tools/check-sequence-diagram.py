@@ -14,7 +14,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / 'build/Hortus.app/Contents/MacOS/Hortus'
+APP = ROOT / 'build/Hortus-debug.app/Contents/MacOS/Hortus'
 CLI = ROOT / 'target/release/hortus'
 FIXTURES = ROOT / 'fixtures/mermaid/sequence'
 RENDERED = ['agent-workflow.mmd', 'control-flow.mmd', 'narrow-wrap.mmd']
@@ -218,7 +218,7 @@ def error_paths(base, output):
 
 
 def screenshots(base, output, media):
-    """真实 build/Hortus.app 阅读视图：700px 与常规窗口 × 浅深色截图。"""
+    """真实 build/Hortus-debug.app 阅读视图：700px 与常规窗口 × 浅深色截图。"""
     media.mkdir(parents=True, exist_ok=True)
     results = []
     for fixture in ['agent-workflow.mmd', 'control-flow.mmd']:
@@ -265,7 +265,7 @@ def main():
             error_paths(Path(directory), output)
         print('错误路径完成', flush=True)
     if not args.skip_app:
-        assert APP.exists(), f'缺少真实应用：{APP}（先 ./tools/build-macos.sh）'
+        assert APP.exists(), f'缺少真实应用：{APP}（先 ./tools/build-macos.sh --debug-inspection）'
         with tempfile.TemporaryDirectory(prefix='hortus-sequence-app-') as directory:
             base = Path(directory)
             scene_equality(base, output)

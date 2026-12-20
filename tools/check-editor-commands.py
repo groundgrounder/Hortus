@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / 'build/Hortus.app/Contents/MacOS/Hortus'
+APP = ROOT / 'build/Hortus-debug.app/Contents/MacOS/Hortus'
 PROBE_SOURCE = ROOT / 'tools/editor-command-probe.swift'
 SCIM = 'com.apple.inputmethod.SCIM.ITABC'
 ABC = 'com.apple.keylayout.ABC'

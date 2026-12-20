@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P1-04：真实 release 窗口中的保存时机、监听、退出恢复、按键性能及编辑后空闲 CPU。"""
+"""P1-04：Debug 检验窗口中的保存时机、监听、退出恢复、按键性能及编辑后空闲 CPU。"""
 import argparse
 from importlib.util import module_from_spec, spec_from_file_location
 import json
@@ -11,7 +11,7 @@ import time
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / 'build/Hortus.app/Contents/MacOS/Hortus'
+APP = ROOT / 'build/Hortus-debug.app/Contents/MacOS/Hortus'
 SPEC = spec_from_file_location('toolbar_check', ROOT / 'tools/check-tabs-in-toolbar.py')
 HELPERS = module_from_spec(SPEC)
 SPEC.loader.exec_module(HELPERS)

@@ -111,6 +111,18 @@ def check_bundle(bundle):
     for number, line in enumerate(linked.splitlines()[1:], 2):
         if re.search(r'WebKit|JavaScriptCore', line, re.IGNORECASE):
             violations.append((str(binary), number, 'forbidden web framework dependency'))
+        if 'ScreenCaptureKit' in line:
+            violations.append((str(binary), number, 'Release application links ScreenCaptureKit'))
+    # 直接匹配 Mach-O 字节，包括不在独立 C 字符串段的 Swift 字面量。
+    inspection_flags = re.compile(
+        rb'--(?:[a-z0-9-]+-inspection|inspect-[a-z0-9-]+|agent-[a-z0-9-]+|(?:about-)?snapshot=|'
+        rb'(?:standalone-)?metrics=|diagram-scroll-stability=|search-performance=|'
+        rb'tool-(?:tabs|label)-[a-z0-9-]+|terminal-idle=|check-vault-lifecycle=|simulate-high-contrast)'
+    )
+    for marker in sorted(set(inspection_flags.findall(data))):
+        violations.append((str(binary), 1, f'Release application contains inspection literal {marker.decode()}'))
+    if b'HORTUS_SNAPSHOT_GATE' in data:
+        violations.append((str(binary), 1, 'Release application contains HORTUS_SNAPSHOT_GATE'))
     for path in bundle.rglob('*'):
         if path.is_file() and path.suffix.casefold() in ('.html', '.js'):
             violations.append((str(path), 1, 'web asset in application bundle'))
@@ -162,6 +174,7 @@ def main():
     private_status = 'private text checked' if segments is not None else 'private text SKIPPED (private samples absent)'
     print(f'PASS: {len(names)} tracked public files; legacy names, private paths and attribution checked; {private_status}')
     if bundle_checked:
+        print('PASS: Hortus.app has no ScreenCaptureKit dependency or inspection arguments')
         print('PASS: Hortus.app has no WebKit/JavaScriptCore dependencies and no HTML/JavaScript assets')
         print('PASS: Hortus executable has no local user or temporary paths')
     return 0

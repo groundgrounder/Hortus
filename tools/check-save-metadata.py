@@ -22,7 +22,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / 'build/Hortus.app/Contents/MacOS/Hortus'
+APP = ROOT / 'build/Hortus-debug.app/Contents/MacOS/Hortus'
 SPEC = spec_from_file_location('toolbar_check', ROOT / 'tools/check-tabs-in-toolbar.py')
 HELPERS = module_from_spec(SPEC)
 SPEC.loader.exec_module(HELPERS)

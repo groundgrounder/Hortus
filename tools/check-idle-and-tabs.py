@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""用隔离的 release App 验收空闲 CPU、连续切库线程及标签栏截图。"""
+"""用 Release 包测空闲 CPU，用 Debug 检验包测连续切库线程及标签栏截图。"""
 import argparse
 import json
 import os
@@ -11,6 +11,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+INSPECTION_APP = ROOT / "build/Hortus-debug.app/Contents/MacOS/Hortus"
 APP = ROOT / "build/Hortus.app/Contents/MacOS/Hortus"
 SAMPLE = ROOT / "fixtures/vault-sample"
 
@@ -73,7 +74,7 @@ def main():
                 (vault / f"note{note}.md").write_text(f"# Fixture {index} / {note}\n")
             vaults.append(vault)
         lifecycle_path = output / "lifecycle.json"
-        subprocess.run([str(APP), "--empty", f"--check-vault-lifecycle={lifecycle_path}",
+        subprocess.run([str(INSPECTION_APP), "--empty", f"--check-vault-lifecycle={lifecycle_path}",
                         *[f"--cycle-vault={vault}" for vault in vaults]],
                        env=environment(base / "lifecycle"), check=True, timeout=30)
         lifecycle = json.loads(lifecycle_path.read_text())
@@ -104,7 +105,7 @@ def main():
                 tabs = [f"Note-{index:02d}-layout-check.md" for index in range(12)]
                 for tab in tabs:
                     (vault / tab).write_text("# Tab layout fixture\n\nHorizontal scrolling check.\n")
-            subprocess.run([str(APP), f"--vault={vault}", "--light", *[f"--note={tab}" for tab in tabs],
+            subprocess.run([str(INSPECTION_APP), f"--vault={vault}", "--light", *[f"--note={tab}" for tab in tabs],
                             f"--snapshot={output / (name + '.png')}"],
                            env=environment(base / name), check=True, timeout=20)
 

@@ -15,7 +15,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / 'build/Hortus.app/Contents/MacOS/Hortus'
+APP = ROOT / 'build/Hortus-debug.app/Contents/MacOS/Hortus'
 CLI = ROOT / 'target/release/hortus'
 SAMPLE = ROOT / 'fixtures/vault-sample'
 MEDIA_ROOT = ROOT / 'target/reports/diagram-view/media'

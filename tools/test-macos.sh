@@ -3,6 +3,7 @@ set -euo pipefail
 cd "${0:A:h:h}"
 python3 -B tools/test-math-checks.py
 ./tools/build-macos.sh
+python3 -B tools/check-public-tree.py --app build/Hortus.app
 export HORTUS_TEST_BACKGROUND=1
 # 直接启动签名后的可执行文件，覆盖 Swift Testing 宿主不会进入的应用启动和布局周期。
 python3 -B - <<'PYSMOKE'

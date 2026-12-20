@@ -1,6 +1,10 @@
 #!/bin/zsh
 set -euo pipefail
 cd "${0:A:h:h}"
+debug_inspection=0
+if [[ "${1:-}" == "--debug-inspection" ]]; then
+  debug_inspection=1
+fi
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
 export MACOSX_DEPLOYMENT_TARGET=26.0
 # 绕过 macOS 27 上 Rust 剥离调试符号导致的 LINKEDIT 对齐问题。
@@ -32,34 +36,40 @@ mkdir -p apps/apple/Generated/HortusCore apps/apple/Generated/HortusFFI
 cp apps/apple/Generated/bindings/HortusCore.swift apps/apple/Generated/HortusCore/
 cp apps/apple/Generated/bindings/HortusFFI.h apps/apple/Generated/HortusFFI/
 cp apps/apple/Generated/bindings/HortusFFI.modulemap apps/apple/Generated/HortusFFI/module.modulemap
-swift build --package-path apps/macos -c release \
+build_configuration=release
+app_bundle=build/Hortus.app
+if (( debug_inspection )); then
+  build_configuration=debug
+  app_bundle=build/Hortus-debug.app
+fi
+swift build --package-path apps/macos -c "$build_configuration" \
   -Xswiftc -warnings-as-errors -Xlinker "$PWD/target/release/libhortus_ffi.a" \
   -Xlinker -framework -Xlinker CoreFoundation -Xlinker -framework -Xlinker CoreServices \
   -Xlinker -framework -Xlinker Security -Xlinker -liconv
-mkdir -p build/Hortus.app/Contents/MacOS build/Hortus.app/Contents/Helpers build/Hortus.app/Contents/Resources
-cp apps/macos/.build/release/Hortus build/Hortus.app/Contents/MacOS/
+mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Helpers" "$app_bundle/Contents/Resources"
+cp "apps/macos/.build/$build_configuration/Hortus" "$app_bundle/Contents/MacOS/"
 # 最终链接后再剥离本地符号，保留全局符号供崩溃报告使用。
-strip -x build/Hortus.app/Contents/MacOS/Hortus
-cp target/release/hortus build/Hortus.app/Contents/Helpers/hortus
-strip -x build/Hortus.app/Contents/Helpers/hortus
-chmod 755 build/Hortus.app/Contents/Helpers/hortus
-cp apps/macos/Info.plist build/Hortus.app/Contents/
-./tools/build-app-icon.sh build/Hortus.app/Contents/Resources
-rm -rf build/Hortus.app/Contents/Resources/en.lproj build/Hortus.app/Contents/Resources/zh-Hans.lproj
+if (( ! debug_inspection )); then strip -x "$app_bundle/Contents/MacOS/Hortus"; fi
+cp target/release/hortus "$app_bundle/Contents/Helpers/hortus"
+if (( ! debug_inspection )); then strip -x "$app_bundle/Contents/Helpers/hortus"; fi
+chmod 755 "$app_bundle/Contents/Helpers/hortus"
+cp apps/macos/Info.plist "$app_bundle/Contents/"
+./tools/build-app-icon.sh "$app_bundle/Contents/Resources"
+rm -rf "$app_bundle/Contents/Resources/en.lproj" "$app_bundle/Contents/Resources/zh-Hans.lproj"
 xcstringstool="$(xcrun --find xcstringstool)"
 "$xcstringstool" compile apps/macos/Localizable.xcstrings \
-  --output-directory build/Hortus.app/Contents/Resources --language en --language zh-Hans \
+  --output-directory "$app_bundle/Contents/Resources" --language en --language zh-Hans \
   --serialization-format text
 # 公式字体只作应用内进程注册，保留字体许可和版权。
-mkdir -p build/Hortus.app/Contents/Resources/Fonts
-rm -rf build/Hortus.app/Contents/Resources/Fonts/KaTeX
-cp -R apps/macos/Resources/Fonts/KaTeX build/Hortus.app/Contents/Resources/Fonts/
+mkdir -p "$app_bundle/Contents/Resources/Fonts"
+rm -rf "$app_bundle/Contents/Resources/Fonts/KaTeX"
+cp -R apps/macos/Resources/Fonts/KaTeX "$app_bundle/Contents/Resources/Fonts/"
 # 应用自身的许可证和第三方许可证声明随包分发，关于窗口里有入口
-cp LICENSE build/Hortus.app/Contents/Resources/LICENSE.txt
-python3 -B tools/third-party-notices.py --output build/Hortus.app/Contents/Resources/ThirdPartyNotices.txt
+cp LICENSE "$app_bundle/Contents/Resources/LICENSE.txt"
+python3 -B tools/third-party-notices.py --output "$app_bundle/Contents/Resources/ThirdPartyNotices.txt"
 # 用当前提交的历史提交数生成纯数字构建号。
 build_number="$(git rev-list --count HEAD)"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" build/Hortus.app/Contents/Info.plist
-codesign --force --sign - build/Hortus.app/Contents/Helpers/hortus
-codesign --force --sign - build/Hortus.app
-print "构建完成：$PWD/build/Hortus.app"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" "$app_bundle/Contents/Info.plist"
+codesign --force --sign - "$app_bundle/Contents/Helpers/hortus"
+codesign --force --sign - "$app_bundle"
+print "构建完成：$PWD/$app_bundle"
