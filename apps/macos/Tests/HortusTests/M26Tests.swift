@@ -6,7 +6,7 @@ import Testing
 
 @Suite(.serialized) @MainActor
 struct M26Tests {
-    @Test func scenesRejectImplicitExternalEventsAndStartupHasNoShortGraceTimer() throws {
+    @Test func settingsSceneAndStartupHaveNoShortGraceTimer() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -15,7 +15,8 @@ struct M26Tests {
             .deletingLastPathComponent()
             .appendingPathComponent("apps/macos/Sources/Hortus/App.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
-        #expect(source.components(separatedBy: ".handlesExternalEvents(matching: [])").count - 1 == 1)
+        #expect(source.contains("Settings {"))
+        #expect(!source.contains("WindowGroup(\"standalone\""))
         #expect(!source.contains("id: \"main\""))
         #expect(!source.contains("id: \"vault\""))
         #expect(!source.contains("launchGraceItem"))
@@ -69,20 +70,17 @@ struct M26Tests {
 
         var mountedWindow: NSWindow?
         defer { mountedWindow?.close() }
-        var activationCountBeforeRegistration: Int?
-        var callbackCount = 0
-        application.showStandaloneWindow = { id in
-            callbackCount += 1
-            guard let controller = application.standaloneRecord(id) else { return }
-            let window = TrackingWindow(title: controller.displayFileName)
-            activationCountBeforeRegistration = window.makeKeyCount
-            mountedWindow = window
-            application.registerStandalone(window, controller: controller)
-        }
-
         let first = await application.openExternalURLs([note])
-        #expect(callbackCount == 1)
-        #expect(activationCountBeforeRegistration == 0)
+        guard let standalone = application.standaloneRecords.first else {
+            Issue.record("库外文件应打开轻量窗")
+            return
+        }
+        let windowController = try #require(application.standaloneWindowControllers[standalone.id])
+        mountedWindow = windowController.window
+        #expect(mountedWindow?.isVisible == true)
+        #expect(standalone.window === mountedWindow)
+        #expect(application.standaloneWindowControllers.count == 1)
+        #expect(application.activeStandalone === standalone)
         #expect(first.count == 1)
         if case .openedStandaloneWindow = first[0] {
             // expected
@@ -92,7 +90,8 @@ struct M26Tests {
         #expect(application.hasLiveFolderWindow)
         #expect(application.initial.window === oldWindow)
         #expect(application.standaloneRecords.count == 1)
-        #expect((mountedWindow as? TrackingWindow)?.makeKeyCount == 1)
+        mountedWindow?.orderOut(nil)
+        #expect(mountedWindow?.isVisible == false)
 
         let second = await application.openExternalURLs([note])
         #expect(second.count == 1)
@@ -102,7 +101,9 @@ struct M26Tests {
             Issue.record("重复打开应激活既有轻量窗，实际为 \(second[0])")
         }
         #expect(application.standaloneRecords.count == 1)
-        #expect((mountedWindow as? TrackingWindow)?.makeKeyCount == 2)
+        #expect(windowController.window === mountedWindow)
+        #expect(mountedWindow?.isVisible == true)
+        #expect(application.standaloneWindowControllers[standalone.id] === windowController)
         await fixture.shutdown(application)
     }
 

@@ -15,11 +15,7 @@ private struct ShellSidebarPane: View {
 
     var body: some View {
         RegionView(region: region)
-            .background {
-                if region == .left {
-                    ContentFrameProbe(name: "left-panel")
-                }
-            }
+            .inspectionFrameProbe(region == .left ? "left-panel" : nil)
             .environment(\.sidebarContrastOverride, appearance.increasedContrast)
             .environment(application)
             .environment(layout)
@@ -34,7 +30,7 @@ private struct ShellDetailPane: View {
     let appearance: ShellAppearance
 
     var body: some View {
-        EditorView(insets: .init())
+        EditorView()
             .background(Color(nsColor: .textBackgroundColor))
             .environment(\.sidebarContrastOverride, appearance.increasedContrast)
             .environment(application)
@@ -82,6 +78,11 @@ final class VaultSplitViewController: NSSplitViewController {
     convenience init(application: ApplicationWorkspace, record: WindowRecord) {
         let layout = record.layout, workspace = record.workspace
         let appearance = ShellAppearance()
+        #if DEBUG
+        let contrast = M33aInspection.requestsIncreasedContrast
+        #else
+        let contrast = false
+        #endif
         func sidebar(_ region: Region) -> AnyView {
             AnyView(ShellSidebarPane(region: region, application: application, layout: layout,
                                      workspace: workspace, appearance: appearance))
@@ -90,7 +91,7 @@ final class VaultSplitViewController: NSSplitViewController {
                   detail: AnyView(ShellDetailPane(application: application, layout: layout,
                                                   workspace: workspace, appearance: appearance)),
                   right: sidebar(.right), layout: layout, application: application, workspace: workspace,
-                  contrastOverride: M33aInspection.requestsIncreasedContrast, appearance: appearance)
+                  contrastOverride: contrast, appearance: appearance)
     }
 
     private(set) var toolbarController: ShellToolbarController?

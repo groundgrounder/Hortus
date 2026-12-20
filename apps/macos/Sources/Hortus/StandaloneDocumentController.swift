@@ -3,6 +3,7 @@ import Foundation
 import HortusApple
 import HortusCore
 import SwiftUI
+import Synchronization
 
 /// 单文件非递归监听订阅：独立阻塞线程等待 `StandaloneFileWatchHandle`，关闭时立即唤醒并 join 线程，确保零泄漏。
 final class StandaloneFileWatchSubscription: Sendable {
@@ -62,6 +63,36 @@ final class StandaloneFileWatchSubscription: Sendable {
     }
 }
 
+/// 在同一串行队列上创建和关闭监听。即使主线程正在等待退出，也能收回刚返回的句柄。
+final class StandaloneWatch: Sendable {
+    private let queue = DispatchQueue(label: "app.hortus.standalone.watch", qos: .userInitiated)
+    private let subscription = Mutex<StandaloneFileWatchSubscription?>(nil)
+
+    init(open: @escaping @Sendable () throws -> StandaloneFileWatchHandle,
+         onChange: @escaping @Sendable (String) -> Void) {
+        queue.async { [self] in
+            guard let handle = try? open() else { return }
+            let watcher = StandaloneFileWatchSubscription(handle: handle, onChange: onChange)
+            subscription.withLock { $0 = watcher }
+        }
+    }
+
+    var isActive: Bool {
+        subscription.withLock { $0.map { !$0.isFinished } ?? false }
+    }
+
+    func close(completion: @escaping @Sendable () -> Void) {
+        queue.async { [self] in
+            let watcher = subscription.withLock { value in
+                defer { value = nil }
+                return value
+            }
+            watcher?.close()
+            completion()
+        }
+    }
+}
+
 /// 独立轻量单文件窗口控制器：持有单文件会话、非递归外改监听、纯内存专注模式、可选大纲与升格流程。
 /// 全程不依赖文件夹 `root`，也不读写 `session.json` / `layout.toml`。
 @Observable @MainActor
@@ -94,7 +125,6 @@ final class StandaloneDocumentController: Identifiable {
     private(set) var externalChangeCount = 0
 
     weak var window: NSWindow?
-    @ObservationIgnored var delegate: StandaloneWindowDelegate?
     @ObservationIgnored var focusGuard: ToolbarFocusGuard?
 
     func bindWindow(_ window: NSWindow) {
@@ -106,8 +136,7 @@ final class StandaloneDocumentController: Identifiable {
     /// 测试注入未保存关闭确认决策；生产环境使用原生 `NSAlert`。
     @ObservationIgnored var promptUnsaved: (([String], Bool) -> UnsavedDecision)?
 
-    @ObservationIgnored private var watchSubscription: StandaloneFileWatchSubscription?
-    @ObservationIgnored private var watchStartTask: Task<Void, Never>?
+    @ObservationIgnored private var watch: StandaloneWatch?
     @ObservationIgnored private var toggleTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var stopped = false
@@ -122,7 +151,8 @@ final class StandaloneDocumentController: Identifiable {
         document: NoteDocument,
         fontSize: Double = 15.0,
         bodyFont: String? = nil,
-        codeFont: String? = nil
+        codeFont: String? = nil,
+        openWatcher: (@Sendable () throws -> StandaloneFileWatchHandle)? = nil
     ) {
         self.id = id
         self.application = application
@@ -135,7 +165,12 @@ final class StandaloneDocumentController: Identifiable {
         self.bodyFont = bodyFont
         self.codeFont = codeFont
         bindDocument()
-        startWatching()
+        watch = StandaloneWatch(open: openWatcher ?? { try core.watchStandaloneFile(path: displayPath) }) {
+            [weak self] nextCanonical in
+            Task { @MainActor [weak self] in
+                self?.handleExternalChange(canonicalPath: nextCanonical)
+            }
+        }
     }
 
     /// 设置热生效：同步字号、正文字体与代码字体至单文件轻量窗。
@@ -168,7 +203,7 @@ final class StandaloneDocumentController: Identifiable {
     var canFocusDiagram: Bool { focusSession != nil || document.hasPreparedDiagrams }
 
     var hasActiveWatcher: Bool {
-        watchSubscription.map { !$0.isFinished } ?? false
+        watch?.isActive == true
     }
 
     // MARK: - 文档绑定与原生窗口属性同步
@@ -223,36 +258,6 @@ final class StandaloneDocumentController: Identifiable {
 
     // MARK: - 非递归外部文件监听
 
-    func startWatching() {
-        guard !stopped, watchSubscription == nil, watchStartTask == nil else { return }
-        let core = core
-        let path = displayPath
-        watchStartTask = Task { [weak self] in
-            let handle = await Task.detached {
-                try? core.watchStandaloneFile(path: path)
-            }.value
-            guard let self else {
-                if let handle {
-                    await Task.detached { handle.close() }.value
-                }
-                return
-            }
-            self.watchStartTask = nil
-            guard !self.stopped, let handle else {
-                if let handle {
-                    await Task.detached { handle.close() }.value
-                }
-                return
-            }
-            let subscription = StandaloneFileWatchSubscription(handle: handle) { [weak self] nextCanonical in
-                Task { @MainActor [weak self] in
-                    self?.handleExternalChange(canonicalPath: nextCanonical)
-                }
-            }
-            self.watchSubscription = subscription
-        }
-    }
-
     private func handleExternalChange(canonicalPath nextCanonical: String) {
         guard !stopped else { return }
         externalChangeCount += 1
@@ -274,31 +279,15 @@ final class StandaloneDocumentController: Identifiable {
     }
 
     func stopWatchingAndWait() async {
-        stopped = true
-        if let task = watchStartTask {
-            await task.value
-            watchStartTask = nil
-        }
-        if let subscription = watchSubscription {
-            watchSubscription = nil
-            await Task.detached { subscription.close() }.value
+        await withCheckedContinuation { continuation in
+            stopWatchingOnBackground { continuation.resume() }
         }
     }
 
-    /// 退出第二阶段使用的非 async 清理入口，确保监听线程在退出前完整 join。
     func stopWatchingOnBackground(completion: @escaping @Sendable () -> Void) {
         stopped = true
-        watchStartTask?.cancel()
-        watchStartTask = nil
-        guard let subscription = watchSubscription else {
-            completion()
-            return
-        }
-        watchSubscription = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            subscription.close()
-            completion()
-        }
+        guard let watch else { completion(); return }
+        watch.close(completion: completion)
     }
 
     // MARK: - 视图切换、源码模式、大纲与保存
@@ -773,87 +762,6 @@ final class StandaloneDocumentController: Identifiable {
         stopWatchingOnBackground { group.leave() }
         group.notify(queue: .main) {
             MainActor.assumeIsolated { completion() }
-        }
-    }
-}
-
-@MainActor
-final class StandaloneWindowDelegate: NSObject, NSWindowDelegate {
-    weak var application: ApplicationWorkspace?
-    weak var controller: StandaloneDocumentController?
-    nonisolated(unsafe) weak var forwarding: (any NSWindowDelegate)?
-
-    init(
-        application: ApplicationWorkspace,
-        controller: StandaloneDocumentController,
-        forwarding: (any NSWindowDelegate)?
-    ) {
-        self.application = application
-        self.controller = controller
-        self.forwarding = forwarding
-    }
-
-    override func responds(to selector: Selector!) -> Bool {
-        if super.responds(to: selector) { return true }
-        return MainActor.assumeIsolated { forwarding?.responds(to: selector) ?? false }
-    }
-
-    override func forwardingTarget(for selector: Selector!) -> Any? {
-        forwarding
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if let controller {
-            application?.requestCloseStandalone(controller)
-        }
-        return false
-    }
-
-    func windowDidBecomeKey(_ notification: Notification) {
-        if let controller {
-            application?.becameActiveStandalone(controller)
-        }
-        forwarding?.windowDidBecomeKey?(notification)
-    }
-}
-
-struct StandaloneWindowRegistration: NSViewRepresentable {
-    let application: ApplicationWorkspace
-    let controller: StandaloneDocumentController
-
-    func makeNSView(context: Context) -> Probe {
-        Probe(application: application, controller: controller)
-    }
-
-    func updateNSView(_ view: Probe, context: Context) {
-        view.register()
-    }
-
-    final class Probe: NSView {
-        weak var application: ApplicationWorkspace?
-        weak var controller: StandaloneDocumentController?
-
-        init(application: ApplicationWorkspace, controller: StandaloneDocumentController) {
-            self.application = application
-            self.controller = controller
-            super.init(frame: .zero)
-        }
-
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            register()
-        }
-
-        func register() {
-            guard let window, let controller, controller.window !== window || controller.delegate == nil else { return }
-            controller.bindWindow(window)
-            DispatchQueue.main.async { [weak self, weak window, weak controller] in
-                guard let self, let window, let controller, self.window === window,
-                      controller.window === window, !controller.closing else { return }
-                self.application?.registerStandalone(window, controller: controller)
-            }
         }
     }
 }

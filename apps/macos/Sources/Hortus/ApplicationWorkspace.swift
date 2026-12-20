@@ -70,7 +70,7 @@ final class ApplicationWorkspace {
     @ObservationIgnored private(set) var vaultWindowControllers: [String: VaultWindowController] = [:]
     /// 仅由应用入口启用，纯模型调用不触发图形界面。
     @ObservationIgnored var presentsVaultWindows = false
-    @ObservationIgnored var showStandaloneWindow: ((String) -> Void)?
+    @ObservationIgnored private(set) var standaloneWindowControllers: [String: StandaloneWindowController] = [:]
     /// 测试注入单文件打开错误提示回调；生产环境使用原生 `NSAlert`。
     @ObservationIgnored var presentOpenAlert: (([(path: String, message: String)]) -> Void)?
     @ObservationIgnored var promptActiveTasks: ((ActiveTasksSummary, ActiveTasksCloseAction) -> Bool)?
@@ -154,11 +154,6 @@ final class ApplicationWorkspace {
 
     func record(_ id: String?) -> WindowRecord? {
         records.first { $0.id == (id ?? initial.id) }
-    }
-
-    func standaloneRecord(_ id: String?) -> StandaloneDocumentController? {
-        guard let id else { return nil }
-        return standaloneRecords.first { $0.id == id }
     }
 
     func existingStandaloneRecord(displayPath: String, canonicalPath: String?) -> StandaloneDocumentController? {
@@ -384,7 +379,12 @@ final class ApplicationWorkspace {
 
     /// 显式检查启动不能覆盖真实会话；隔离缓存内仍允许检查保存与恢复。
     static func shouldPersistSession(arguments: [String], cacheOverride: Bool) -> Bool {
-        cacheOverride || !arguments.contains { $0 == "--empty" || $0.hasPrefix("--vault=") }
+        #if DEBUG
+        // 只有配置和缓存同时隔离时，自检才能回写临时会话以验证恢复。
+        if InspectionWindowPolicy.hasBackgroundInspectionArgument(arguments),
+           !cacheOverride || ProcessInfo.processInfo.environment["HORTUS_CONFIG_DIR"] == nil { return false }
+        #endif
+        return cacheOverride || !arguments.contains { $0 == "--empty" || $0.hasPrefix("--vault=") }
     }
 
     /// 所有打开请求串行化，规范化路径在创建句柄前去重，返回 root 后再确认。
@@ -624,38 +624,20 @@ final class ApplicationWorkspace {
     }
 
     func registerStandaloneController(_ controller: StandaloneDocumentController) {
+        guard standaloneWindowControllers[controller.id] == nil else { return }
         standaloneRecords.append(controller)
         keyStandaloneID = controller.id
-        showStandaloneWindow?(controller.id)
+        let windowController = StandaloneWindowController(application: self, documentController: controller)
+        standaloneWindowControllers[controller.id] = windowController
+        windowController.show()
     }
 
-    func registerStandalone(_ window: NSWindow, controller: StandaloneDocumentController) {
-        guard controller.window !== window || controller.delegate == nil else { return }
-        controller.bindWindow(window)
-        let delegate = StandaloneWindowDelegate(application: self, controller: controller, forwarding: window.delegate)
-        controller.delegate = delegate
-        window.delegate = delegate
-        window.minSize = NSSize(
-            width: StandaloneToolbarLayout.minimumWindowWidth,
-            height: StandaloneToolbarLayout.minimumWindowHeight
-        )
-        window.titlebarAppearsTransparent = false
-        window.titlebarSeparatorStyle = .none
-        syncToolbarDisplayMode(for: window)
-        DispatchQueue.main.async { [weak self, weak window] in
-            guard let self, let window else { return }
-            self.syncToolbarDisplayMode(for: window)
-        }
-        controller.syncWindowProperties()
-        if standaloneRecords.count > 1 {
-            let offset = standaloneRecords.count * 24
-            window.cascadeTopLeft(from: NSPoint(x: 72 + offset, y: Int(NSScreen.main?.visibleFrame.maxY ?? 900) - 40 - offset))
-        }
-        if keyStandaloneID == controller.id {
-            activateStandalone(controller)
-        }
-        syncKeyWindow()
-        controller.focusEditor()
+    func unregisterStandaloneWindowController(_ windowController: StandaloneWindowController) {
+        let controller = windowController.documentController
+        guard standaloneWindowControllers[controller.id] === windowController else { return }
+        standaloneWindowControllers.removeValue(forKey: controller.id)
+        controller.window = nil
+        controller.focusGuard = nil
     }
 
     func activateStandalone(_ controller: StandaloneDocumentController) {
@@ -779,7 +761,6 @@ final class ApplicationWorkspace {
             "left-panel": compactLeft ? L10n.string("Sidebar") : L10n.string("Left Sidebar"),
             "left-tools": L10n.string("Tools"),
             "left-add": L10n.string("Add"),
-            "editor-alignment": "",
             "editor-tabs": "",
             "source-mode": L10n.string("Source"),
             "right-add": L10n.string("Add"),
@@ -876,7 +857,7 @@ final class ApplicationWorkspace {
         let visible = visibility(record)
         let changed = visible != record.lastVisible
         record.lastVisible = visible
-        guard !restoring else { return }
+        guard !restoring, !inspectionLaunch else { return }
         // 最近改动的窗口成为新窗口的默认模板；尺寸仍取应用最新的窗口尺寸。
         var template = record.layout.persistedState
         for region in Region.allCases {
@@ -973,7 +954,7 @@ final class ApplicationWorkspace {
     }
 
     func scheduleLayoutSave() {
-        guard !restoring, isFolderSessionActive else { return }
+        guard !restoring, !inspectionLaunch, isFolderSessionActive else { return }
         layoutTask?.cancel()
         layoutTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -1050,9 +1031,12 @@ final class ApplicationWorkspace {
         controller.document.stopForShutdown()
         await controller.stopWatchingAndWait()
         standaloneRecords.removeAll { $0 === controller }
-        controller.window?.delegate = controller.delegate?.forwarding
-        controller.window?.close()
-        controller.delegate = nil
+        if let windowController = standaloneWindowControllers[controller.id] {
+            windowController.window?.close()
+            unregisterStandaloneWindowController(windowController)
+        } else {
+            controller.window?.close()
+        }
         controller.focusGuard = nil
         controller.window = nil
         if keyStandaloneID == controller.id {
@@ -1103,7 +1087,7 @@ final class ApplicationWorkspace {
         let core = core
         let shouldPersistSession = isFolderSessionActive && !inspectionLaunch && (!sessionLoadDegraded || sessionDirty)
         let session = shouldPersistSession ? (try? JSONEncoder().encode(snapshot())) : nil
-        let layout = (isFolderSessionActive && layoutDirty)
+        let layout = (isFolderSessionActive && !inspectionLaunch && layoutDirty)
             ? (try? JSONEncoder().encode(layoutTemplate ?? initial.layout.persistedState))
             : nil
         let group = DispatchGroup()

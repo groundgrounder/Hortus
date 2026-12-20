@@ -9,18 +9,13 @@ import UniformTypeIdentifiers
 
 @Suite(.serialized) @MainActor
 struct M23Tests {
-    final class CloseSpyWindow: NSWindow {
-        var performCloseCount = 0
-        var didClose: (() -> Void)?
-        override func performClose(_ sender: Any?) { performCloseCount += 1 }
-        override func close() {
-            super.close()
-            didClose?()
-        }
+    @MainActor
+    final class CloseEventCounter: @unchecked Sendable {
+        var count = 0
     }
 
-    private func makeWindow() -> CloseSpyWindow {
-        let window = CloseSpyWindow(
+    private func makeWindow() -> NSWindow {
+        let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 920, height: 760),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
@@ -306,6 +301,8 @@ struct M23Tests {
             | Col | Val |
             | --- | --- |
             | one | 1 |
+
+            Hello [[
             """
         )
         let mmdFile = try fixture.writeFile("docs/arch.mmd", "flowchart TD\n    A[Start] --> B[Done]\n")
@@ -393,29 +390,22 @@ struct M23Tests {
         #expect(mdController.document.io.session.attachmentMetrics().builds == 0)
 
         // 6. 挂载真实 DiagramTextView：无 [[ 链接补全、纯内存 Mermaid 专注模式无 root 且不写 session.toml
-        let window = makeWindow()
-        let textView = DiagramTextView(frame: NSRect(x: 0, y: 0, width: 720, height: 600))
-        textView.representedPath = mdController.displayPath
-        textView.representedFileKindOverride = mdController.document.fileKind
-        textView.representedSyntaxLanguageOverride = mdController.document.plainTextSyntaxLanguage
-        textView.representedDocument = ObjectIdentifier(mdController.document)
-        textView.isStandaloneDocument = true
-        textView.isEditable = true
-        window.contentView = textView
-        let coordinator = NoteText.EditorCoordinator()
-        coordinator.view = textView
-        mdController.document.viewOwner = coordinator
-        mdController.window = window
-
         // 即使强行传入真实 VaultHandle，轻量窗仍禁止弹出 [[ 链接补全
         let vaultDir = try fixture.makeDirectory("link_vault")
         _ = try fixture.writeFile("link_vault/TargetNote.md", "# Target\n")
         let vaultHandle = try fixture.core.openVault(path: vaultDir.path)
         defer { vaultHandle.close() }
-        textView.string = "Hello [["
-        textView.setSelectedRange(NSRange(location: 8, length: 0))
+        try await settle { mdController.textView?.isEditable == true }
+        let textView = try #require(mdController.textView)
+        let window = try #require(mdController.window)
+        #expect(textView.isStandaloneDocument)
+        #expect(window.makeFirstResponder(textView))
+        let opening = (textView.string as NSString).range(of: "[[")
+        try #require(opening.location != NSNotFound)
+        textView.setSelectedRange(NSRange(location: NSMaxRange(opening), length: 0))
         let linkCompletion = LinkCompletion()
         linkCompletion.update(view: textView, handle: vaultHandle, edited: true)
+        try await Task.sleep(for: .milliseconds(100))
         #expect(!linkCompletion.onScreen)
 
         // 纯内存 Mermaid 专注模式（vault == ""，零 session.toml 落盘）
@@ -449,26 +439,21 @@ struct M23Tests {
         #expect(application.standaloneRecords.count == 2)
         let mdStandalone = application.standaloneRecords[0]
         let tomlStandalone = application.standaloneRecords[1]
-        let mdWindow = makeWindow()
-        let tomlWindow = makeWindow()
-        mdStandalone.window = mdWindow
-        tomlStandalone.window = tomlWindow
+        #expect(application.standaloneWindowControllers[mdStandalone.id]?.window != nil)
+        #expect(application.standaloneWindowControllers[tomlStandalone.id]?.window != nil)
 
         // ⌘W 路由到轻量窗本身，绝不关闭文件夹窗标签
-        switch CloseCommandRouter.target(for: mdWindow, in: application) {
+        let activeStandaloneWindow = try #require(application.standaloneWindowControllers[mdStandalone.id]?.window)
+        switch CloseCommandRouter.target(for: activeStandaloneWindow, in: application) {
         case let .window(target):
-            #expect(target === mdWindow)
+            #expect(target === activeStandaloneWindow)
         case .tab, .none:
             Issue.record("轻量窗上的 ⌘W 必须直接路由到关闭窗口")
         }
-        CloseCommandRouter.perform(window: mdWindow, in: application)
-        #expect(mdWindow.performCloseCount == 1)
-        #expect(folderRecord.workspace.tabs.map(\.path) == ["a.md"])
-
         // M21 菜单枚举契约保持不变
         #expect(CloseMenuCommand.allCases.map(\.titleKey) == ["Close Tab", "Close All Tabs", "Close Window"])
 
-        // 激活 Markdown 轻量窗：文件夹专属命令全部禁用，单文命令保持可用
+        // 激活 Markdown 单文件窗
         application.becameActiveStandalone(mdStandalone)
         #expect(!CloseMenuCommand.allTabs.isEnabled(application: application))
         let mdMenu = HortusCommandAvailability(application: application)
@@ -511,6 +496,15 @@ struct M23Tests {
         #expect(folderMenu.canShowTerminal)
         #expect(folderMenu.canToggleLeftSidebar)
         #expect(folderMenu.canResetLayout)
+
+        // 通过真实 delegate 验证异步关窗清理，避免测试宿主执行系统的末窗退出流程。
+        let registered = try #require(application.standaloneWindowControllers[mdStandalone.id])
+        #expect(activeStandaloneWindow.delegate === registered)
+        #expect(!registered.windowShouldClose(activeStandaloneWindow))
+        try await settle { application.standaloneWindowControllers[mdStandalone.id] == nil }
+        #expect(!activeStandaloneWindow.isVisible)
+        #expect(application.standaloneRecords.map(\.id) == [tomlStandalone.id])
+        #expect(folderRecord.workspace.tabs.map(\.path) == ["a.md"])
 
         // 窄窗 620 pt 标题安全宽度不溢出
         let narrowTitle = StandaloneToolbarLayout.maxTitleWidth(for: 620)
@@ -672,8 +666,7 @@ struct M23Tests {
         let pureApp = try await fixture.makeApplication()
         _ = await pureApp.openExternalURLs([external])
         let pureController = try #require(pureApp.standaloneRecords.first)
-        let pureWindow = makeWindow()
-        pureController.window = pureWindow
+        let pureWindow = try #require(pureApp.standaloneWindowControllers[pureController.id]?.window)
         pureController.toggleOutline()
         pureController.outlineWidth = 312
         await pureController.toggleCurrentSourceMode()
@@ -700,8 +693,7 @@ struct M23Tests {
 
         _ = await mixedApp.openExternalURLs([external])
         let mixedStandalone = try #require(mixedApp.standaloneRecords.first)
-        let mixedWindow = makeWindow()
-        mixedStandalone.window = mixedWindow
+        let mixedWindow = try #require(mixedApp.standaloneWindowControllers[mixedStandalone.id]?.window)
         mixedStandalone.toggleOutline()
         mixedStandalone.outlineWidth = 330
         await mixedStandalone.toggleCurrentSourceMode()
@@ -790,28 +782,31 @@ struct M23Tests {
 
         await application.openExternalURLs([note])
         let controller = try #require(application.standaloneRecords.first)
-        let standaloneWindow = makeWindow()
-        application.registerStandalone(standaloneWindow, controller: controller)
+        let standaloneWindow = try #require(application.standaloneWindowControllers[controller.id]?.window)
         let folderRecord = application.initial
         #expect(application.standaloneRecords.count == 1)
         #expect(folderRecord.window == nil)
         #expect(application.vaultWindowControllers.isEmpty)
 
         application.presentsVaultWindows = true
-        var closeCount = 0
-        standaloneWindow.didClose = {
-            closeCount += 1
-            #expect(!standaloneWindow.isVisible)
-            #expect(application.standaloneRecords.isEmpty)
-            #expect(application.vaultWindowControllers.count == 1)
-            #expect(folderRecord.window != nil)
-            #expect(folderRecord.window === application.vaultWindowControllers[folderRecord.id]?.window)
-            #expect(folderRecord.workspace.selected == "readme.md")
-            #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(sender))
+        let closeCounter = CloseEventCounter()
+        let closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: standaloneWindow, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                closeCounter.count += 1
+                #expect(application.standaloneRecords.isEmpty)
+                #expect(application.vaultWindowControllers.count == 1)
+                #expect(folderRecord.window != nil)
+                #expect(folderRecord.window === application.vaultWindowControllers[folderRecord.id]?.window)
+                #expect(folderRecord.workspace.selected == "readme.md")
+                #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(sender))
+            }
         }
         #expect(await controller.openContainingFolder())
-        standaloneWindow.didClose = nil
-        #expect(closeCount == 1)
+        NotificationCenter.default.removeObserver(closeObserver)
+        #expect(closeCounter.count == 1)
+        #expect(!standaloneWindow.isVisible)
 
         #expect(folderRecord.window?.delegate is VaultWindowController)
         try await settle { folderRecord.workspace.current?.document != nil }
@@ -821,8 +816,7 @@ struct M23Tests {
         // 先关闭主窗，再关闭最后一个轻量窗；测试宿主继续运行以便检查退出判定。
         await application.openExternalURLs([otherNote])
         let otherController = try #require(application.standaloneRecords.first)
-        let otherWindow = makeWindow()
-        application.registerStandalone(otherWindow, controller: otherController)
+        #expect(application.standaloneWindowControllers[otherController.id]?.window != nil)
         application.requestClose(folderRecord)
         try await settle { folderRecord.window == nil }
         #expect(folderRecord.window == nil)
@@ -863,10 +857,9 @@ struct M23Tests {
         let document = controller.document
         // 单独验证文档回调，避免监听器先更新控制器而掩盖回归。
         await controller.stopWatchingAndWait()
-        let window = makeWindow()
-        window.contentView = NSHostingView(rootView: StandaloneWindowRoot(application: application, controller: controller))
-        TestWindowSupport.present(window)
-        defer { window.close() }
+        let windowController = try #require(application.standaloneWindowControllers[controller.id])
+        let window = try #require(windowController.window)
+        windowController.show()
 
         func retarget(to target: URL) throws {
             try files.createSymbolicLink(at: pendingLink, withDestinationURL: target)
@@ -911,6 +904,7 @@ struct M23Tests {
         #expect(document.readOnlyReason == nil)
         #expect(editorView.isEditable)
         #expect(document.viewOwner === editor)
+        #expect(document.mountedTextView === editorView)
         #expect(document.onStateChange != nil)
 
         editorView.insertText("Draft ", replacementRange: NSRange(location: 0, length: 0))

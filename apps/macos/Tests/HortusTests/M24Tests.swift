@@ -405,7 +405,7 @@ struct M24Tests {
 
         let outcome = await OpenRouter.routeSingle(path: standaloneFile.path, in: application)
         guard case let .openedStandaloneWindow(controllerID) = outcome,
-              let standalone = application.standaloneRecord(controllerID) else {
+              let standalone = application.standaloneRecords.first(where: { $0.id == controllerID }) else {
             Issue.record("Expected standalone window to open")
             return
         }

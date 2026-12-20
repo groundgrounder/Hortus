@@ -217,11 +217,9 @@ struct M32dTests {
         let path = try fixture.write("loose/note.md", source)
         await app.openExternalURLs([path])
         let controller = try #require(app.activeStandalone)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 540),
-                              styleMask: [.titled], backing: .buffered, defer: false)
-        window.contentView = NSHostingView(rootView: StandaloneWindowRoot(application: app, controller: controller))
-        TestWindowSupport.present(window)
-        defer { window.close() }
+        let windowController = try #require(app.standaloneWindowControllers[controller.id])
+        let window = try #require(windowController.window)
+        defer { windowController.close() }
 
         controller.document.reading = true
         try await settle { controller.textView?.isReading == true && !(controller.textView?.string.isEmpty ?? true) }

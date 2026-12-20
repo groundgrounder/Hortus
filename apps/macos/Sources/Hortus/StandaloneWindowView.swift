@@ -10,126 +10,11 @@ enum StandaloneToolbarLayout {
     nonisolated static let defaultWindowHeight: CGFloat = 760
     nonisolated static let minOutlineWidth: CGFloat = 180
     nonisolated static let maxOutlineWidth: CGFloat = 380
+    nonisolated static let titleHeight: CGFloat = 34
 
     /// 预留左侧交通灯 + 文件夹按钮与右侧最多 3 枚工具按钮的对称安全区。
     nonisolated static func maxTitleWidth(for windowWidth: CGFloat) -> CGFloat {
         max(120, min(420, windowWidth - 360))
-    }
-}
-
-/// 独立轻量单文件窗口根视图。
-struct StandaloneWindowRoot: View {
-    let application: ApplicationWorkspace
-    let controller: StandaloneDocumentController
-
-    var body: some View {
-        StandaloneWindowView(controller: controller)
-            .frame(
-                minWidth: StandaloneToolbarLayout.minimumWindowWidth,
-                minHeight: StandaloneToolbarLayout.minimumWindowHeight
-            )
-            .background(StandaloneWindowRegistration(application: application, controller: controller))
-            .onChange(of: controller.document.dirty) { _, _ in
-                controller.syncWindowProperties()
-            }
-            .onChange(of: controller.canonicalPath) { _, _ in
-                controller.syncWindowProperties()
-            }
-    }
-}
-
-/// macOS 27 极简单行顶栏 + 可选贴边半透明单文大纲抽屉的轻量单文件编辑界面。
-struct StandaloneWindowView: View {
-    @Bindable var controller: StandaloneDocumentController
-    @State private var windowWidth: CGFloat = StandaloneToolbarLayout.defaultWindowWidth
-
-    var body: some View {
-        StandaloneNativeSplitView(controller: controller)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .ignoresSafeArea()
-            .toolbar { toolbarItems }
-            .toolbar(removing: .title)
-            .windowToolbarFullScreenVisibility(.onHover)
-            .navigationTitle(controller.displayFileName)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
-            .onChange(of: controller.document.reading) { _, _ in
-                controller.application?.syncAllWindowToolbars()
-            }
-    }
-
-    @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
-        ToolbarItem(id: "standalone-open-folder") {
-            ToolbarControlButton(
-                systemImage: "folder",
-                accessibilityLabel: L10n.string("Open Containing Folder"),
-                help: L10n.string("Open Containing Folder"),
-                accessibilityID: "standalone-open-folder"
-            ) {
-                Task { await controller.openContainingFolder() }
-            }
-            .disabled(controller.preparingClose || controller.closing)
-        }
-
-        if controller.document.isMarkdown {
-            ToolbarSpacer(.fixed)
-            ToolbarItem(id: "standalone-source-mode") {
-                ToolbarControlButton(
-                    systemImage: "chevron.left.forwardslash.chevron.right",
-                    accessibilityLabel: L10n.string("Source Mode"),
-                    toolbarLabel: L10n.string("Source"),
-                    help: L10n.string("Source Mode ⌘/"),
-                    accessibilityID: "standalone-source-mode",
-                    active: controller.document.sourceMode
-                ) {
-                    controller.toggleSourceMode()
-                }
-            }
-        }
-
-        ToolbarSpacer(.flexible)
-
-        ToolbarItem(id: "standalone-title") {
-            StandaloneToolbarTitleView(
-                fileName: controller.displayFileName,
-                parentDirectory: controller.shortenedParentDirectory,
-                dirty: controller.document.dirty,
-                maxWidth: StandaloneToolbarLayout.maxTitleWidth(for: windowWidth)
-            )
-            .help(controller.displayPath)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("standalone-title")
-        }
-        .sharedBackgroundVisibility(.hidden)
-
-        ToolbarSpacer(.flexible)
-
-        ToolbarItem(id: "standalone-toggle-view") {
-            let reading = controller.document.reading
-            ToolbarControlButton(
-                systemImage: reading ? "pencil" : "book",
-                accessibilityLabel: reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
-                toolbarLabel: reading ? L10n.string("Editing") : L10n.string("Reading"),
-                help: reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"),
-                accessibilityID: "standalone-toggle-view"
-            ) {
-                controller.toggleView()
-            }
-        }
-
-        if controller.canToggleOutline {
-            ToolbarSpacer(.fixed)
-            ToolbarItem(id: "standalone-toggle-outline") {
-                ToolbarControlButton(
-                    systemImage: "sidebar.right",
-                    accessibilityLabel: L10n.string("Outline"),
-                    help: L10n.string("Outline ⌥⌘I"),
-                    accessibilityID: "standalone-toggle-outline",
-                    active: controller.outlineVisible
-                ) {
-                    withAnimation(.snappy) { controller.toggleOutline() }
-                }
-            }
-        }
     }
 }
 
@@ -177,12 +62,12 @@ private struct StandaloneToolbarTitleContent: View {
                     .opacity(opacity)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .background(ContentFrameProbe(name: "standalone-title-main"))
+                    .inspectionFrameProbe("standalone-title-main")
                 if dirty {
                     Circle()
                         .fill(Color.secondary.opacity(0.65 * opacity))
                         .frame(width: 6, height: 6)
-                        .background(ContentFrameProbe(name: "standalone-title-dirty-dot"))
+                        .inspectionFrameProbe("standalone-title-dirty-dot")
                         .accessibilityHidden(true)
                 }
             }
@@ -192,7 +77,7 @@ private struct StandaloneToolbarTitleContent: View {
                 .opacity(opacity)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .background(ContentFrameProbe(name: "standalone-title-subtitle"))
+                .inspectionFrameProbe("standalone-title-subtitle")
         }
         .frame(maxWidth: maxWidth)
     }
@@ -355,189 +240,5 @@ struct StandaloneOutlinePane: View {
             .padding(.bottom, 4)
         }
         .accessibilityIdentifier("standalone-outline-drawer")
-    }
-}
-
-@MainActor
-struct StandaloneNativeSplitView: NSViewControllerRepresentable {
-    let controller: StandaloneDocumentController
-
-    func makeNSViewController(context: Context) -> Host {
-        Host(controller: controller)
-    }
-
-    func updateNSViewController(_ nsViewController: Host, context: Context) {
-        nsViewController.sync(controller: controller)
-    }
-
-    func sizeThatFits(
-        _ proposal: ProposedViewSize,
-        nsViewController: Host,
-        context: Context
-    ) -> CGSize? {
-        guard let width = proposal.width, width.isFinite,
-              let height = proposal.height, height.isFinite else { return nil }
-        return CGSize(width: max(0, width), height: max(0, height))
-    }
-
-    @MainActor
-    final class Host: NSSplitViewController {
-        private static let minimumDetailWidth: CGFloat = 240
-
-        private let detailHost: NSHostingController<StandaloneEditorPane>
-        private let outlineHost: NSHostingController<StandaloneOutlinePane>
-        private weak var controller: StandaloneDocumentController?
-        private(set) var isUserDraggingDivider = false
-        private struct Placement: Equatable {
-            let totalWidth, outline: CGFloat
-        }
-        private var placement: Placement?
-        var requiredMinWidth: CGFloat {
-            Self.minimumDetailWidth + (controller?.outlineVisible == true && controller?.canToggleOutline == true
-                ? StandaloneToolbarLayout.minOutlineWidth + splitView.dividerThickness : 0)
-        }
-        private lazy var bridge = ObservationBridge(read: { [weak self] in
-            _ = self?.controller?.outlineVisible
-            _ = self?.controller?.outlineWidth
-            _ = self?.controller?.canToggleOutline
-        }, sync: { [weak self] in
-            guard let self, isViewLoaded, view.window != nil else { return }
-            configureWindowIfNeeded()
-            applyState()
-        })
-
-        var hostingSizingOptions: [NSHostingSizingOptions] {
-            [detailHost.sizingOptions, outlineHost.sizingOptions]
-        }
-
-        init(controller: StandaloneDocumentController) {
-            detailHost = NSHostingController(rootView: StandaloneEditorPane(controller: controller))
-            outlineHost = NSHostingController(rootView: StandaloneOutlinePane(controller: controller))
-            detailHost.sizingOptions = []
-            outlineHost.sizingOptions = []
-            self.controller = controller
-            super.init(nibName: nil, bundle: nil)
-            let nativeSplit = HortusSplitView()
-            splitView = nativeSplit
-            nativeSplit.onDividerDragStateChanged = { [weak self] dragging, _ in
-                self?.dividerChanged(dragging)
-            }
-            let detailItem = NSSplitViewItem(viewController: detailHost)
-            detailItem.minimumThickness = Self.minimumDetailWidth
-            detailItem.automaticallyAdjustsSafeAreaInsets = true
-            detailItem.titlebarSeparatorStyle = .none
-            detailItem.holdingPriority = .defaultLow
-
-            let inspector = NSSplitViewItem(inspectorWithViewController: outlineHost)
-            inspector.minimumThickness = StandaloneToolbarLayout.minOutlineWidth
-            inspector.maximumThickness = StandaloneToolbarLayout.maxOutlineWidth
-            inspector.canCollapse = true
-            inspector.canCollapseFromWindowResize = false
-            inspector.allowsFullHeightLayout = true
-            inspector.automaticallyAdjustsSafeAreaInsets = true
-            inspector.titlebarSeparatorStyle = .none
-            inspector.holdingPriority = .defaultLow + 10
-
-            addSplitViewItem(detailItem)
-            addSplitViewItem(inspector)
-            splitView.isVertical = true
-            splitView.dividerStyle = .thin
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-
-        func sync(controller: StandaloneDocumentController) {
-            self.controller = controller
-            bridge.request()
-        }
-
-        override func viewDidLayout() {
-            super.viewDidLayout()
-            if placement?.totalWidth != splitView.bounds.width { bridge.request() }
-        }
-
-        override func viewDidAppear() {
-            super.viewDidAppear()
-            bridge.request()
-        }
-
-        private func dividerChanged(_ dragging: Bool) {
-            if dragging {
-                isUserDraggingDivider = splitView.bounds.width >= requiredMinWidth && view.window != nil
-                return
-            }
-            guard isUserDraggingDivider, let controller else { return }
-            isUserDraggingDivider = false
-            placement = nil
-            if splitViewItems[1].isCollapsed {
-                controller.outlineVisible = false
-            } else if splitView.arrangedSubviews.count == 2 {
-                controller.outlineWidth = min(StandaloneToolbarLayout.maxOutlineWidth,
-                                              max(StandaloneToolbarLayout.minOutlineWidth,
-                                                  splitView.arrangedSubviews[1].frame.width))
-            }
-            bridge.request()
-        }
-
-        private func configureWindowIfNeeded() {
-            guard let window = view.window else { return }
-            if window.titlebarAppearsTransparent {
-                window.titlebarAppearsTransparent = false
-            }
-            if window.titlebarSeparatorStyle != .none {
-                window.titlebarSeparatorStyle = .none
-            }
-        }
-
-        override func splitView(_ splitView: NSSplitView, constrainSplitPosition proposedPosition: CGFloat,
-                                ofSubviewAt dividerIndex: Int) -> CGFloat {
-            let totalWidth = splitView.bounds.width
-            guard totalWidth >= requiredMinWidth else { return proposedPosition }
-            let divider = splitView.dividerThickness
-            let proposedOutline = totalWidth - proposedPosition - divider
-            if isUserDraggingDivider,
-               proposedOutline < SidebarResizePolicy.collapseThreshold {
-                return totalWidth
-            }
-            let maxOutline = min(
-                StandaloneToolbarLayout.maxOutlineWidth,
-                max(StandaloneToolbarLayout.minOutlineWidth, totalWidth - Self.minimumDetailWidth - divider)
-            )
-            let clamped = min(max(proposedOutline, StandaloneToolbarLayout.minOutlineWidth), maxOutline)
-            return totalWidth - clamped - divider
-        }
-
-        private func applyState() {
-            guard !isUserDraggingDivider, let controller, splitViewItems.count == 2 else { return }
-            guard splitView.bounds.width >= requiredMinWidth else { placement = nil; return }
-            let totalWidth = splitView.bounds.width
-            let divider = splitView.dividerThickness
-            let wantCollapsed = !controller.outlineVisible || !controller.canToggleOutline
-            let maxOutline = min(
-                StandaloneToolbarLayout.maxOutlineWidth,
-                max(StandaloneToolbarLayout.minOutlineWidth, floor(totalWidth - Self.minimumDetailWidth - divider))
-            )
-            let targetWidth = min(
-                max(controller.outlineWidth, StandaloneToolbarLayout.minOutlineWidth),
-                maxOutline
-            )
-            let collapseChanged = splitViewItems[1].isCollapsed != wantCollapsed
-            let views = splitView.arrangedSubviews
-            let currentWidth = views.count == 2 ? views[1].frame.width : 0
-            let widthDelta = !wantCollapsed && abs(currentWidth - targetWidth) > 0.5
-            let next = Placement(totalWidth: totalWidth, outline: wantCollapsed ? 0 : targetWidth)
-            guard next != placement || collapseChanged else { return }
-            placement = next
-            if splitViewItems[1].isCollapsed != wantCollapsed {
-                splitViewItems[1].isCollapsed = wantCollapsed
-            }
-            if !wantCollapsed && (collapseChanged || widthDelta) {
-                splitView.setPosition(
-                    totalWidth - targetWidth - divider,
-                    ofDividerAt: 0
-                )
-            }
-        }
     }
 }

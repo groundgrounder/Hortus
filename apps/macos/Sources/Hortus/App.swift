@@ -1,6 +1,8 @@
 import SwiftUI
 import Darwin
+#if DEBUG
 import ScreenCaptureKit
+#endif
 import CoreGraphics
 
 /// 启动时 LaunchServices 投递的 AppleEvent 类型。Finder 打开文件时，AppKit
@@ -328,31 +330,12 @@ enum UndoMenuState {
 struct HortusApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var application = ApplicationWorkspace()
-    @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
     var body: some Scene {
-        let open = openWindow
         let openSettingsAction = openSettings
         let _ = delegate.application = application
-        let _ = application.showStandaloneWindow = { id in open(id: "standalone", value: id) }
         let _ = application.openSettingsHandler = { openSettingsAction() }
-        WindowGroup("Hortus", id: "standalone", for: String.self) { $id in
-            if let controller = application.standaloneRecord(id) {
-                StandaloneWindowRoot(application: application, controller: controller)
-                    .background(InspectionWindowProbe())
-            }
-        }
-        .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
-        .defaultSize(
-            width: StandaloneToolbarLayout.defaultWindowWidth,
-            height: StandaloneToolbarLayout.defaultWindowHeight
-        )
-        .windowToolbarStyle(.unified(showsTitle: false))
-        .handlesExternalEvents(matching: [])
-        .commandsRemoved()
-
         Settings {
             SettingsView(application: application)
                 .background(SettingsWindowMarker())
@@ -630,9 +613,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         application.map { DockMenuBuilder.buildMenu(for: $0) }
     }
 
+    #if DEBUG
     /// 显式自检只针对启动窗口；退出提示使用 ApplicationWorkspace.terminationHost。
     var inspectionWorkspace: Workspace? { application?.initial.workspace }
     var inspectionLayout: Layout? { application?.initial.layout }
+    #endif
+
+    private lazy var menuObservation = ObservationBridge(read: { [weak self] in
+        guard let application = self?.application else { return }
+        let standalone = application.activeStandalone
+        let workspace = application.active?.workspace
+        let document = standalone?.document ?? workspace?.current?.document
+        _ = document?.reading
+        _ = document?.sourceMode
+        _ = document?.readOnlyReason
+        _ = standalone?.focusSession
+        _ = workspace?.focusSession
+    }, sync: { [weak self] in
+        UndoMenuState.scheduleRefresh()
+        self?.scheduleSyncFocusDiagramMenu()
+        SendToTerminalMenuState.scheduleRefresh()
+    })
+
     /// SwiftUI 不重建 CommandMenu 的图块状态；菜单可用性跟随当前窗口的库或独立轻量窗，经防抖与弱引用缓存避免高频主菜单递归遍历。
     private func scheduleSyncFocusDiagramMenu() {
         FocusMenuState.scheduleSync { [weak self] in
@@ -653,71 +655,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var launchDecided = false
     private var pendingOpenURLs: [URL] = []
     private var launchEvent: LaunchEventKind = .other
+    #if DEBUG
     private var inspectionDeadline: DispatchWorkItem?
     private var inspectionStarted = false
     private var launchTime = ContinuousClock.now
+    #endif
     private var formatShortcutMonitor: Any?
     private var focusObserver: NSObjectProtocol?
     private var toolbarFocusObserver: NSObjectProtocol?
     private var settingsFocusGuard: ToolbarFocusGuard?
     private weak var settingsGuardedWindow: NSWindow?
     private var commandAvailabilityObservers: [NSObjectProtocol] = []
+    #if DEBUG
     private var agentInspectionRequested: Bool {
-        #if DEBUG
         return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--agent-") }
-        #else
-        return false
-        #endif
     }
 
     private var toolTabsInspectionRequested: Bool {
-        #if DEBUG
         return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--tool-tabs-inspection=") }
-        #else
-        return false
-        #endif
     }
 
     /// 专注模式自检入口只在调试二进制里登记；Release 不出现参数字面量。
     private var focusInspectionRequested: Bool {
-        #if DEBUG
         return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix(DiagramFocusInspection.argumentPrefix) }
-        #else
-        return false
-        #endif
     }
 
     private var toolLabelInspectionRequested: Bool {
-        #if DEBUG
         return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--tool-label-inspection=") }
-        #else
-        return false
-        #endif
     }
 
     private var fileOpsInspectionRequested: Bool {
-        #if DEBUG
         return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--file-ops-inspection=") }
-        #else
-        return false
-        #endif
     }
 
     private var knowledgeInspectionRequested: Bool {
-        #if DEBUG
         return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix(KnowledgeUIInspection.argumentPrefix) }
-        #else
-        return false
-        #endif
     }
 
     private var embedsInspectionRequested: Bool {
-        #if DEBUG
         return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix(EmbedsInspection.argumentPrefix) }
-        #else
-        return false
-        #endif
     }
+    #endif
 
     func showAboutPanel() {
         let info = Bundle.main.infoDictionary ?? [:]
@@ -771,13 +749,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWindow.allowsAutomaticWindowTabbing = false
         InspectionWindowPolicy.configureApplication()
         let args = ProcessInfo.processInfo.arguments
+        #if DEBUG
         if args.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
         if args.contains("--light") { NSApp.appearance = NSAppearance(named: .aqua) }
         if args.contains("--simulate-high-contrast") { NSApp.appearance = NSAppearance(named: .aqua) }
         if args.contains("--inspect-show-diagram-focus") { DiagramView.alwaysShowFocusButtonForInspection = true }
         DiagramInspection.startScrollStabilityRecorder(arguments: args)
         EditorCommandInspection.start(arguments: args)
-        #if DEBUG
         MenuBarInspection.schedule(arguments: args) { [weak self] in
             guard let self else { return false }
             return self.ready || self.application?.activeStandalone != nil
@@ -796,7 +774,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
                      NSWindow.willCloseNotification,
-                     NSWindow.didUpdateNotification, NSText.didChangeNotification,
+                     NSText.didChangeNotification,
                      NSTextView.didChangeSelectionNotification,
                      NSMenu.didChangeItemNotification] {
             commandAvailabilityObservers.append(NotificationCenter.default.addObserver(
@@ -844,6 +822,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        menuObservation.request()
         application?.presentsVaultWindows = true
         didFinishLaunching = true
         let cliTargets = OpenTargetParser.parse(arguments: args)
@@ -873,12 +852,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             break
         }
 
+        #if DEBUG
         var terminalFontInspection = false
         var sendToTerminalInspection = false
-        #if DEBUG
         terminalFontInspection = TerminalFontInspection.requested
         sendToTerminalInspection = SendToTerminalInspection.requested
-        #endif
         guard sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || toolTabsInspectionRequested || toolLabelInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || args.contains(where: { $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--about-snapshot=") || $0.hasPrefix("--metrics=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || ($0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top") }) else { return }
         // 自检只设置两次一次性唤醒，其余等待由界面状态变更触发。
         let deadline = DispatchWorkItem { fputs("Hortus 自检超时\n", stderr); exit(2) }
@@ -888,6 +866,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let deadlineSeconds = embedsInspectionRequested ? 120.0 : (agentInspectionRequested ? 60.0 : (stabilityInspection ? 30 : 15))
         DispatchQueue.main.asyncAfter(deadline: .now() + deadlineSeconds, execute: deadline)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.inspectWhenReady() }
+        #endif
     }
 
     func application(_ sender: NSApplication, open urls: [URL]) {
@@ -934,14 +913,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         application.syncKeyWindow()
         UndoMenuState.scheduleRefresh()
         record.workspace.syncFocusDiagramMenu()
-        EditorCommandInspection.application = application
         let workspace = record.workspace
-        let layout = record.layout
         let args = ProcessInfo.processInfo.arguments
+        #if DEBUG
+        EditorCommandInspection.application = application
+        let layout = record.layout
         if args.contains("--reading-wait-for-scan") || args.contains("--search-wait-for-scan") {
             while workspace.scanning { try? await Task.sleep(for: .milliseconds(10)) }
         }
+        #endif
         for arg in args where arg.hasPrefix("--note=") { workspace.openNote(String(arg.dropFirst("--note=".count))) }
+        #if DEBUG
         if let arg = args.first(where: { $0.hasPrefix("--quick-open-query=") }) {
             workspace.presentQuickOpen()
             workspace.updateQuickOpen(query: String(arg.dropFirst("--quick-open-query=".count)), marked: false)
@@ -964,13 +946,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if args.contains("--inspect-hide-left") { layout.visible[.left] = false }
         if let arg = args.first(where: { $0.hasPrefix("--inspect-left-width=") }), let width = Double(arg.dropFirst("--inspect-left-width=".count)) { layout.size[.left] = width }
         ready = true
-        #if DEBUG
         if let arg = args.first(where: { $0.hasPrefix("--settings-inspection=") }) {
             await SettingsInspection.run(application: application, workspace: workspace,
                                          output: String(arg.dropFirst("--settings-inspection=".count)))
             return
         }
-        #endif
         if let arg = args.first(where: { $0.hasPrefix("--multi-window-inspection=") }) {
             await MultiWindowInspection.baseline(workspace: workspace, output: String(arg.dropFirst("--multi-window-inspection=".count)))
             return
@@ -979,26 +959,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await WorkspaceInspection.checkLifecycle(workspace, output: String(arg.dropFirst("--check-vault-lifecycle=".count)))
         }
         inspectWhenReady()
+        #endif
     }
 
     private func launchWithTargets(_ urls: [URL]) {
         guard let application else { return }
+        #if DEBUG
         let snapshotRequested = ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--snapshot=") }
+        #endif
         Task { @MainActor [weak self] in
             _ = await application.openExternalURLs(urls)
             guard let self else { return }
+            #if DEBUG
             if !application.hasAnyOpenWindow && !snapshotRequested {
                 NSApp.terminate(nil)
                 return
             }
+            #else
+            if !application.hasAnyOpenWindow {
+                NSApp.terminate(nil)
+                return
+            }
+            #endif
             application.syncKeyWindow()
             UndoMenuState.scheduleRefresh()
             self.scheduleSyncFocusDiagramMenu()
             SendToTerminalMenuState.scheduleRefresh()
+            #if DEBUG
             if snapshotRequested {
                 self.ready = true
                 self.inspectWhenReady()
             }
+            #endif
         }
     }
 
@@ -1017,7 +1009,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             retry: @escaping @MainActor @Sendable () -> Void) -> NSApplication.TerminateReply {
         guard let application else { return .terminateNow }
         let host = application.terminationHost
-        if !confirmedActiveTasksForTermination, inspectionDeadline == nil, !application.skipsActiveTaskPrompts {
+        if !confirmedActiveTasksForTermination, !application.skipsActiveTaskPrompts {
             let summary = application.activeTasks
             if !summary.isEmpty {
                 guard application.confirmActiveTasks(summary, action: .quit, host: host) else { return .terminateCancel }
@@ -1080,6 +1072,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         !(application?.hasAnyOpenWindow ?? false)
     }
 
+    #if DEBUG
     func inspectWhenReady() {
         guard inspectionDeadline != nil, !inspectionStarted else { return }
         if let application, !application.isFolderSessionActive,
@@ -1154,6 +1147,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             InspectionWindowPolicy.present(standalone.window)
+            let toolbarSample = InspectionWindowPolicy.isBackground && args.contains("--inspect-standalone-toolbar")
+            let wasDirty = standalone.document.dirty
+            if toolbarSample, let window = standalone.window {
+                standalone.document.sourceMode = true
+                standalone.document.dirty = true
+                try await Task.sleep(for: .milliseconds(120))
+                NotificationCenter.default.post(
+                    name: args.contains("--standalone-active") ? NSWindow.didBecomeKeyNotification
+                        : NSWindow.didResignKeyNotification, object: window
+                )
+            }
             try await Task.sleep(for: .milliseconds(250))
             if let arg = args.first(where: { $0.hasPrefix("--standalone-metrics=") }),
                let window = standalone.window {
@@ -1164,6 +1168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let arg = args.first(where: { $0.hasPrefix("--snapshot=") }) {
                 try await Self.snapshot(to: String(arg.dropFirst("--snapshot=".count)), window: standalone.window)
             }
+            if toolbarSample { standalone.document.dirty = wasDirty }
             if args.contains("--inspect-hold-open") { return }
             NSApp.terminate(nil)
         } catch {
@@ -1413,7 +1418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             throw CocoaError(.fileWriteUnknown)
         }
         let menuWindows = Set(NSApp.windows.filter {
-            String(describing: type(of: $0)).contains("Menu")
+            String(describing: type(of: $0)).localizedCaseInsensitiveContains("menu")
         }.map { CGWindowID($0.windowNumber) })
         let extras = content.windows.filter {
             $0.windowID != base.windowID && menuWindows.contains($0.windowID)
@@ -1427,6 +1432,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             configuration.width = Int(source.frame.width * scale)
             configuration.height = Int(source.frame.height * scale)
             configuration.showsCursor = false
+            configuration.ignoreShadowsSingleWindow = true
+            configuration.ignoreGlobalClipSingleWindow = true
             return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
         }
         let baseImage = try await capture(base)
@@ -1525,6 +1532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let data = rep.representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
         try await Task.detached { try data.write(to: URL(fileURLWithPath: path)) }.value
     }
+#endif
 }
 
 private struct SettingsWindowMarker: NSViewRepresentable {
