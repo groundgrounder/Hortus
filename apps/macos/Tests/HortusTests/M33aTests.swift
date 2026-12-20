@@ -337,4 +337,105 @@ struct M33aTests {
         let regionSource = try String(contentsOf: sourcesDir.appendingPathComponent("RegionView.swift"), encoding: .utf8)
         #expect(!regionSource.contains(".tint(.black"), "ToolbarGlassCapsuleModifier 不得硬编码深色黑罩")
     }
+
+    @Test func toolbarIconAndLabelReportsCenteredLabelDeltasForAllEightItems() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let fixture = try CloseTests.Fixture()
+        defer { fixture.cleanup() }
+        let application = ApplicationWorkspace()
+        application.core = fixture.core
+        application.configure(application.initial)
+        let record = application.initial
+        let layout = record.layout
+        let workspace = record.workspace
+        try "# Note\n\n## Section\n\nBody.\n".write(
+            to: fixture.vault.appendingPathComponent("Alpha.md"), atomically: true, encoding: .utf8
+        )
+        let context = VaultContext(handle: try fixture.core.openVault(path: fixture.vault.path))
+        application.contexts[context.root] = context
+        await workspace.attach(context, state: nil)
+        for _ in 0..<100 where workspace.scanning {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        workspace.openNote("Alpha.md")
+        for _ in 0..<100 where workspace.current?.document == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        layout.visible[.left] = true
+        layout.visible[.right] = true
+        layout.size[.left] = 340
+        layout.size[.right] = 340
+
+        let rootView = ShellView()
+            .environment(application)
+            .environment(layout)
+            .environment(workspace)
+            .frame(minWidth: 900, minHeight: 560)
+        let host = NSHostingController(rootView: rootView)
+        let window = NSWindow(contentViewController: host)
+        window.styleMask.insert(.fullSizeContentView)
+        window.toolbarStyle = .unified
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 760), display: true)
+        application.register(window, record: record)
+        application.applyShowToolbarLabels(true)
+        TestWindowSupport.present(window)
+        defer {
+            application.applyShowToolbarLabels(false)
+            window.close()
+        }
+
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(450))
+        window.layoutIfNeeded()
+
+        let metrics = M33aInspection.measure(window, layout: layout)
+        #expect(metrics["display_mode"] as? UInt == NSToolbar.DisplayMode.iconAndLabel.rawValue)
+        #expect((metrics["center_spread"] as? CGFloat ?? 99) <= 1.0)
+        #expect((metrics["left_clearance"] as? CGFloat ?? -1) >= 8.0)
+        #expect((metrics["right_clearance"] as? CGFloat ?? -1) >= 8.0)
+        #expect(metrics["first_responder_in_toolbar"] as? Bool == false)
+        #expect(metrics["window_constraints_reported"] as? Int == 0)
+
+        let items = try #require(metrics["items"] as? [String: [String: Any]])
+        let expectedLabeledIDs = [
+            "left-panel", "left-tools", "left-add",
+            "source-mode", "read-edit-toggle",
+            "right-add", "right-tools", "right-panel",
+        ]
+        let standalonePlatterIDs = Set(["left-panel", "left-add", "source-mode", "read-edit-toggle", "right-add", "right-panel"])
+        var recordedDeltas: [String: CGFloat] = [:]
+        for id in expectedLabeledIDs {
+            let entry = try #require(items[id], "开启文字标签且左右侧栏 340 pt 时必须可见 \(id)")
+            let labelFrame = try #require(entry["label_frame"] as? [String: CGFloat], "\(id) 必须采集到非空 label_frame")
+            #expect((labelFrame["width"] ?? 0) > 0 && (labelFrame["height"] ?? 0) > 0)
+            let delta = try #require(entry["label_center_delta"] as? CGFloat, "\(id) 必须采集到非空数值 label_center_delta")
+            recordedDeltas[id] = delta
+            #expect(delta <= 1.0, "\(id) 文字标签相对控件居中偏差超出阈值：\(delta)")
+            if standalonePlatterIDs.contains(id) {
+                #expect(entry["in_platter"] as? Bool == true)
+                #expect((entry["platter_center_delta"] as? CGFloat ?? 99) <= 1.0)
+            }
+        }
+        let summary = expectedLabeledIDs.map { "\($0)=\(recordedDeltas[$0] ?? -1)" }.joined(separator: " ")
+        print("M33a iconAndLabel 8-item label_center_delta: \(summary)")
+
+        application.applyShowToolbarLabels(false)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(250))
+        window.layoutIfNeeded()
+        let iconOnly = M33aInspection.measure(window, layout: layout)
+        #expect(iconOnly["display_mode"] as? UInt == NSToolbar.DisplayMode.iconOnly.rawValue)
+        let iconOnlyItems = try #require(iconOnly["items"] as? [String: [String: Any]])
+        for id in expectedLabeledIDs {
+            let entry = try #require(iconOnlyItems[id])
+            #expect(entry["label_center_delta"] is NSNull)
+            #expect(entry["label_frame"] is NSNull)
+        }
+
+        await workspace.releaseDocuments()
+        await context.close()
+    }
 }

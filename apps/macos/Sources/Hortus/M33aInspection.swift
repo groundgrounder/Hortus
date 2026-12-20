@@ -25,7 +25,8 @@ enum M33aInspection {
         let appearance = NSAppearance(named: contrast ? .accessibilityHighContrastDarkAqua : (dark ? .darkAqua : .aqua))
         NSApp.appearance = appearance
         window.appearance = appearance
-        application?.showToolbarLabels = arguments.contains("--sidebar-labels")
+        let labels = arguments.contains("--sidebar-labels")
+        application?.showToolbarLabels = labels
         application?.syncAllWindowToolbars()
         let split = arguments.contains("--sidebar-splits")
         let narrow = arguments.contains("--sidebar-narrow")
@@ -33,7 +34,8 @@ enum M33aInspection {
         let width: CGFloat = narrow ? 900 : 1320
         window.setFrame(NSRect(x: frame.minX, y: frame.maxY - 740, width: width, height: 740), display: true)
         InspectionWindowPolicy.present(window)
-        layout.size = [.left: narrow ? 215 : 304, .right: narrow ? 180 : 304]
+        let regularSidebarWidth: CGFloat = labels ? 340 : 304
+        layout.size = [.left: narrow ? 215 : regularSidebarWidth, .right: narrow ? 180 : regularSidebarWidth]
         if split {
             layout.splitTool(in: .left, preferredTool: .tool(.search), usableHeight: 640)
             layout.splitTool(in: .right, preferredTool: .tool(.backlinks), usableHeight: 640)
@@ -178,13 +180,37 @@ enum M33aInspection {
             guard let host = view.window else { return frame }
             return host === window ? frame : window.convertFromScreen(host.convertToScreen(frame))
         }
+        func toRectDict(_ rect: NSRect) -> [String: CGFloat] {
+            ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]
+        }
         func rect(_ view: NSView) -> [String: CGFloat] {
-            let rect = geometry(view)
-            return ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]
+            toRectDict(geometry(view))
+        }
+        func labelText(for view: NSView) -> String? {
+            if let field = view as? NSTextField, !field.stringValue.isEmpty {
+                return field.stringValue
+            }
+            if let control = view as? NSControl, let title = control.cell?.title, !title.isEmpty {
+                return title
+            }
+            return nil
         }
 
         let content = window.contentView.map(descendants) ?? []
         let themeViews = (window.contentView?.superview ?? window.contentView).map(descendants) ?? []
+        let toolbarView = themeViews.first { String(describing: type(of: $0)).contains("NSToolbarView") }
+        let toolbarViews = toolbarView.map(descendants) ?? []
+        let visibleToolbarItems = window.toolbar?.visibleItems ?? []
+        let itemContentViews = visibleToolbarItems.compactMap(\.view)
+        let labelCandidates: [(id: ObjectIdentifier, text: String, rect: NSRect)] = toolbarViews.compactMap { view in
+            guard !view.isHiddenOrHasHiddenAncestor,
+                  !itemContentViews.contains(where: { view.isDescendant(of: $0) }),
+                  let text = labelText(for: view)
+            else { return nil }
+            let frame = geometry(view)
+            guard frame.width > 0, frame.height > 0 else { return nil }
+            return (ObjectIdentifier(view), text, frame)
+        }
         let splits = splitViewControllers(in: window)
         let splitBehaviors = splits.flatMap { $0.splitViewItems.map { behaviorName($0.behavior) } }
         let shadowCount = themeViews.filter { String(describing: type(of: $0)).contains("_NSSplitViewShadowView") }.count
@@ -214,7 +240,8 @@ enum M33aInspection {
         var itemMetrics: [String: [String: Any]] = [:]
         var frames: [String: NSRect] = [:]
         var itemPlatterIDs = Set<ObjectIdentifier>()
-        for item in window.toolbar?.visibleItems ?? [] {
+        var measuredItems: [(id: String, item: NSToolbarItem, control: NSView, container: NSView, platter: NSView?, elements: [NSView], frame: NSRect, containerRect: NSRect)] = []
+        for item in visibleToolbarItems {
             let id = item.itemIdentifier.rawValue
             guard let probeEntry = controls[id], let view = item.view else { continue }
             let elements = descendants(view)
@@ -231,19 +258,47 @@ enum M33aInspection {
                 itemPlatterIDs.insert(ObjectIdentifier(platter))
             }
             let frame = geometry(control)
+            let containerRect = geometry(container)
             frames[id] = frame
-            let labels = descendants(container).compactMap { $0 as? NSTextField }.filter { $0.stringValue == item.label }
-            itemMetrics[id] = [
-                "label": item.label,
-                "control": rect(control),
-                "container": rect(container),
-                "in_platter": platter != nil,
-                "platter": platter.map(rect) ?? NSNull(),
-                "platter_center_delta": platter.map { abs(geometry($0).midX - frame.midX) as Any } ?? NSNull(),
-                "label_center_delta": labels.first.map { abs(geometry($0).midX - frame.midX) as Any } ?? NSNull(),
-                "control_center_delta": abs(geometry(container).midX - frame.midX),
-                "chevrons": elements.filter { $0.identifier?.rawValue.hasSuffix("-chevron") == true }.count,
-                "group_dividers": elements.filter { $0.identifier?.rawValue.hasPrefix("toolbar-group-divider-") == true }.count,
+            measuredItems.append((id, item, control, container, platter, elements, frame, containerRect))
+        }
+
+        // 在 NSToolbarView 子树中按标签文案与控件中心横坐标最近邻唯一匹配每个可见工具栏项的文字标签视图。
+        var matchedLabels: [String: NSRect] = [:]
+        if window.toolbar?.displayMode == .iconAndLabel {
+            var pairs: [(itemID: String, candidateID: ObjectIdentifier, rect: NSRect, delta: CGFloat)] = []
+            for entry in measuredItems {
+                let text = entry.item.label
+                guard !text.isEmpty else { continue }
+                let maxDistance = max(entry.containerRect.width, entry.frame.width) + 24
+                for candidate in labelCandidates where candidate.text == text && candidate.rect.midY < entry.frame.midY {
+                    let delta = abs(candidate.rect.midX - entry.frame.midX)
+                    if delta <= maxDistance {
+                        pairs.append((entry.id, candidate.id, candidate.rect, delta))
+                    }
+                }
+            }
+            pairs.sort { $0.delta < $1.delta }
+            var usedCandidates = Set<ObjectIdentifier>()
+            for pair in pairs where matchedLabels[pair.itemID] == nil && usedCandidates.insert(pair.candidateID).inserted {
+                matchedLabels[pair.itemID] = pair.rect
+            }
+        }
+
+        for entry in measuredItems {
+            let labelRect = matchedLabels[entry.id]
+            itemMetrics[entry.id] = [
+                "label": entry.item.label,
+                "control": toRectDict(entry.frame),
+                "container": toRectDict(entry.containerRect),
+                "in_platter": entry.platter != nil,
+                "platter": entry.platter.map(rect) ?? NSNull(),
+                "platter_center_delta": entry.platter.map { abs(geometry($0).midX - entry.frame.midX) as Any } ?? NSNull(),
+                "label_frame": labelRect.map(toRectDict) ?? NSNull(),
+                "label_center_delta": labelRect.map { abs($0.midX - entry.frame.midX) as Any } ?? NSNull(),
+                "control_center_delta": abs(entry.containerRect.midX - entry.frame.midX),
+                "chevrons": entry.elements.filter { $0.identifier?.rawValue.hasSuffix("-chevron") == true }.count,
+                "group_dividers": entry.elements.filter { $0.identifier?.rawValue.hasPrefix("toolbar-group-divider-") == true }.count,
             ]
         }
 
