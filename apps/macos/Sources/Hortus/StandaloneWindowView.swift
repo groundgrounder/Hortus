@@ -89,27 +89,12 @@ struct StandaloneWindowView: View {
         ToolbarSpacer(.flexible)
 
         ToolbarItem(id: "standalone-title") {
-            VStack(spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(verbatim: controller.displayFileName)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if controller.document.dirty {
-                        Circle()
-                            .fill(Color.secondary.opacity(0.65))
-                            .frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
-                    }
-                }
-                Text(verbatim: controller.shortenedParentDirectory)
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(maxWidth: StandaloneToolbarLayout.maxTitleWidth(for: windowWidth))
+            StandaloneToolbarTitleView(
+                fileName: controller.displayFileName,
+                parentDirectory: controller.shortenedParentDirectory,
+                dirty: controller.document.dirty,
+                maxWidth: StandaloneToolbarLayout.maxTitleWidth(for: windowWidth)
+            )
             .help(controller.displayPath)
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("standalone-title")
@@ -145,6 +130,68 @@ struct StandaloneWindowView: View {
                 }
             }
         }
+    }
+}
+
+/// 单文件轻量窗居中标题：随窗口活跃/失焦状态与相邻原生按钮同步柔和变暗。
+struct StandaloneToolbarTitleView: View {
+    let fileName: String
+    let parentDirectory: String
+    let dirty: Bool
+    let maxWidth: CGFloat
+
+    var body: some View {
+        StandaloneToolbarTitleContent(
+            fileName: fileName,
+            parentDirectory: parentDirectory,
+            dirty: dirty,
+            maxWidth: maxWidth
+        )
+        .modifier(ToolbarWindowActivityObserverModifier())
+    }
+}
+
+private struct StandaloneToolbarTitleContent: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
+    @Environment(\.toolbarWindowActive) private var windowActive
+    let fileName: String
+    let parentDirectory: String
+    let dirty: Bool
+    let maxWidth: CGFloat
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased || contrastOverride
+        let opacity = ChromePalette.toolbarTextOpacity(
+            windowActive: windowActive,
+            dark: dark,
+            increasedContrast: increased
+        )
+        VStack(spacing: 1) {
+            HStack(spacing: 5) {
+                Text(verbatim: fileName)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .opacity(opacity)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if dirty {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.65 * opacity))
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+            }
+            Text(verbatim: parentDirectory)
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(.secondary)
+                .opacity(opacity)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .frame(maxWidth: maxWidth)
     }
 }
 

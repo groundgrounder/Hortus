@@ -329,6 +329,7 @@ enum M33aInspection {
             "sidebar_depths": content.filter { $0.identifier?.rawValue.hasPrefix("sidebar-depth-") == true }.map(rect),
             "first_responder_in_toolbar": firstResponderInToolbar,
             "window_constraints_reported": ambiguousCount,
+            "window_is_key": window.isKeyWindow,
             "background": InspectionWindowPolicy.isBackground,
             "display_mode": window.toolbar?.displayMode.rawValue ?? -1,
         ]
@@ -340,6 +341,8 @@ enum M33aInspection {
             let rightEdge = window.frame.width - (rightShown ? (layout.size[.right] ?? 0) : 0)
             let left = frames.filter { $0.key.hasPrefix("left-") }.values.map(\.maxX).max()
             let right = frames.filter { $0.key.hasPrefix("right-") }.values.map(\.minX).min()
+            let sourceMinX = frames["source-mode"]?.minX
+            let readEditMaxX = frames["read-edit-toggle"]?.maxX
             let visibleIDs = Set((window.toolbar?.visibleItems ?? []).map(\.itemIdentifier.rawValue))
             var joinGaps: [CGFloat] = []
             let sidebars = Dictionary(uniqueKeysWithValues: Region.allCases.map { region -> (String, [String: Any]) in
@@ -374,6 +377,8 @@ enum M33aInspection {
             result["right_width"] = window.frame.width - rightEdge
             result["left_clearance"] = (leftShown ? left.map { leftEdge - $0 } : nil) as Any? ?? NSNull()
             result["right_clearance"] = (rightShown ? right.map { $0 - rightEdge } : nil) as Any? ?? NSNull()
+            result["source_mode_left_clearance"] = (leftShown ? sourceMinX.map { $0 - leftEdge } : nil) as Any? ?? NSNull()
+            result["read_edit_right_clearance"] = (rightShown ? readEditMaxX.map { rightEdge - $0 } : nil) as Any? ?? NSNull()
             result["left_panel_visible"] = visibleIDs.contains("left-panel")
             result["right_panel_visible"] = visibleIDs.contains("right-panel")
             result["sidebars"] = sidebars

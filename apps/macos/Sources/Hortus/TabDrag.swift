@@ -81,6 +81,8 @@ struct TabDragButton: NSViewRepresentable {
     let title: String
     let selected: Bool
     var hovered: Bool = false
+    var windowActive: Bool = true
+    var increasedContrast: Bool = false
 
     func makeNSView(context: Context) -> Button { Button() }
     func updateNSView(_ button: Button, context: Context) {
@@ -89,7 +91,12 @@ struct TabDragButton: NSViewRepresentable {
         button.alignment = .center
         button.lineBreakMode = .byTruncatingTail
         button.font = .systemFont(ofSize: 12.5, weight: selected ? .medium : .regular)
-        button.contentTintColor = (selected || hovered) ? .labelColor : .secondaryLabelColor
+        button.updateVisualState(
+            selected: selected,
+            hovered: hovered,
+            windowActive: windowActive,
+            increasedContrast: increasedContrast
+        )
         button.setAccessibilityLabel(L10n.string("Open note %@", title))
         button.setAccessibilityValue(selected ? 1 : 0)
         button.invalidateIntrinsicContentSize()
@@ -144,6 +151,28 @@ struct TabDragButton: NSViewRepresentable {
 
         weak var workspace: Workspace?
         var path = ""
+        private(set) var isTabSelected = false
+        private(set) var isTabHovered = false
+        private(set) var isToolbarWindowActive = true
+        private(set) var usesIncreasedContrast = false
+
+        func updateVisualState(
+            selected: Bool,
+            hovered: Bool,
+            windowActive: Bool,
+            increasedContrast: Bool
+        ) {
+            isTabSelected = selected
+            isTabHovered = hovered
+            isToolbarWindowActive = windowActive
+            usesIncreasedContrast = increasedContrast
+            contentTintColor = ChromePalette.dynamicTabTitleColor(
+                selected: selected,
+                hovered: hovered,
+                windowActive: windowActive,
+                increasedContrastOverride: increasedContrast
+            )
+        }
         override init(frame: NSRect) {
             super.init(frame: frame)
             isBordered = false; bezelStyle = .inline

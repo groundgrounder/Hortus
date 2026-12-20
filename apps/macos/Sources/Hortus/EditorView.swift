@@ -108,9 +108,20 @@ enum TopbarTabsLayout {
 }
 
 struct EditorTabs: View {
+    var maximumWidth: CGFloat
+
+    var body: some View {
+        EditorTabsContent(maximumWidth: maximumWidth)
+            .modifier(ToolbarWindowActivityObserverModifier())
+    }
+}
+
+private struct EditorTabsContent: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
+    @Environment(\.toolbarWindowActive) private var windowActive
 
     var maximumWidth: CGFloat
     @State private var hoveredPath: String?
@@ -119,7 +130,7 @@ struct EditorTabs: View {
         let tabs = workspace.tabs
         let mode = TopbarTabsLayout.mode(tabCount: tabs.count)
         let dark = colorScheme == .dark
-        let increased = contrast == .increased
+        let increased = contrast == .increased || contrastOverride
         if mode != .empty {
             let paths = tabs.map(\.path)
             let states = TopbarTabsLayout.itemStates(paths: paths, selected: workspace.selected, hovered: hoveredPath)
@@ -137,6 +148,7 @@ struct EditorTabs: View {
                         width: singleWidth,
                         dark: dark,
                         increasedContrast: increased,
+                        windowActive: windowActive,
                         onHoverChanged: { updateHover(path: only.path, isHovered: $0) }
                     )
                 } else {
@@ -149,6 +161,7 @@ struct EditorTabs: View {
                                 width: tabSizing.tabWidth,
                                 dark: dark,
                                 increasedContrast: increased,
+                                windowActive: windowActive,
                                 onHoverChanged: { updateHover(path: tab.path, isHovered: $0) }
                             )
                         }
@@ -186,11 +199,17 @@ private struct EditorSingleTabCapsule: View {
     let width: CGFloat
     let dark: Bool
     let increasedContrast: Bool
+    let windowActive: Bool
     let onHoverChanged: (Bool) -> Void
     @State private var closeHovered = false
 
     var body: some View {
         let showBalance = width >= 216
+        let textOpacity = ChromePalette.toolbarTextOpacity(
+            windowActive: windowActive,
+            dark: dark,
+            increasedContrast: increasedContrast
+        )
         HStack(spacing: 4) {
             if showBalance {
                 Color.clear
@@ -202,7 +221,9 @@ private struct EditorSingleTabCapsule: View {
                 path: tab.path,
                 title: tab.title,
                 selected: true,
-                hovered: state.isHovered
+                hovered: state.isHovered,
+                windowActive: windowActive,
+                increasedContrast: increasedContrast
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityLabel(L10n.string("Open note %@", tab.title))
@@ -213,6 +234,7 @@ private struct EditorSingleTabCapsule: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(closeHovered ? .primary : .secondary)
+                    .opacity(textOpacity)
                     .frame(width: 18, height: 18)
                     .background(
                         closeHovered ? ChromePalette.controlHoverFill(increasedContrast: increasedContrast) : .clear,
@@ -248,6 +270,7 @@ private struct EditorRailTabItem: View {
     let width: CGFloat
     let dark: Bool
     let increasedContrast: Bool
+    let windowActive: Bool
     let onHoverChanged: (Bool) -> Void
     @State private var closeHovered = false
 
@@ -263,6 +286,10 @@ private struct EditorRailTabItem: View {
         let leadingPad: CGFloat = tight ? 4 : (compact ? 6 : 10)
         let trailingPad: CGFloat = reservesInlineClose ? (tight ? 3 : 5) : leadingPad
         let showBalance = state.isActive && width >= 170
+        let dividerOpacity = ChromePalette.toolbarDividerOpacity(
+            windowActive: windowActive,
+            increasedContrast: increasedContrast
+        )
 
         HStack(spacing: tight ? 2 : 4) {
             if showBalance {
@@ -275,7 +302,9 @@ private struct EditorRailTabItem: View {
                 path: tab.path,
                 title: tab.title,
                 selected: state.isActive,
-                hovered: state.isHovered
+                hovered: state.isHovered,
+                windowActive: windowActive,
+                increasedContrast: increasedContrast
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityLabel(L10n.string("Open note %@", tab.title))
@@ -298,6 +327,7 @@ private struct EditorRailTabItem: View {
             if state.showsLeadingSeparator {
                 Rectangle()
                     .fill(ChromePalette.topbarTabSeparator(dark: dark, increasedContrast: increasedContrast))
+                    .opacity(dividerOpacity)
                     .frame(width: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast), height: 14)
                     .offset(x: -(ChromeMetrics.topbarRailTabSpacing / 2))
                     .allowsHitTesting(false)
@@ -312,12 +342,18 @@ private struct EditorRailTabItem: View {
     }
 
     private func closeButton(size: CGFloat, overlayBacking: Bool) -> some View {
-        Button {
+        let textOpacity = ChromePalette.toolbarTextOpacity(
+            windowActive: windowActive,
+            dark: dark,
+            increasedContrast: increasedContrast
+        )
+        return Button {
             workspace.closeTab(tab.path)
         } label: {
             Image(systemName: "xmark")
                 .font(.system(size: size <= 14 ? 8 : 8.5, weight: .semibold))
                 .foregroundStyle(closeHovered ? .primary : .secondary)
+                .opacity(textOpacity)
                 .frame(width: size, height: size)
                 .background {
                     if closeHovered {
@@ -334,6 +370,10 @@ private struct EditorRailTabItem: View {
     }
 
     @ViewBuilder private var tabSurface: some View {
+        let pillOpacity = ChromePalette.toolbarSelectedPillOpacity(
+            windowActive: windowActive,
+            increasedContrast: increasedContrast
+        )
         if state.showsCapsuleSurface {
             Capsule()
                 .fill(ChromePalette.topbarRailActiveTabFill(dark: dark, increasedContrast: increasedContrast))
@@ -350,9 +390,11 @@ private struct EditorRailTabItem: View {
                     x: 0,
                     y: 0.5
                 )
+                .opacity(pillOpacity)
         } else if state.isHovered {
             Capsule()
                 .fill(ChromePalette.topbarTabHoverFill(dark: dark, increasedContrast: increasedContrast))
+                .opacity(pillOpacity)
         }
     }
 }

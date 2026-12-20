@@ -25,7 +25,7 @@ enum ChromeMetrics {
     nonisolated static let tabItemHeight: CGFloat = 26.0
     /// 顶栏单层液态玻璃全胶囊与圆钮统一高度（对齐 macOS 27 原生 NSToolbar 36 pt 液态玻璃光学高度）。
     nonisolated static let topbarTabHeight: CGFloat = 36.0
-    nonisolated static let toolbarSymbolSize: CGFloat = 16
+    nonisolated static let toolbarSymbolSize: CGFloat = 14.0
     nonisolated static let toolbarSwitcherItemWidth: CGFloat = 34
     nonisolated static let toolbarSwitcherItemHeight: CGFloat = 30
     nonisolated static let panelButtonSize: CGFloat = 26
@@ -335,6 +335,243 @@ enum ChromePalette {
             return Color.white.opacity(increasedContrast ? 0.16 : 0.09)
         }
         return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.12 : 0.06)
+    }
+
+    // MARK: - 顶栏失焦统一变暗令牌（与原生 NSToolbar 按钮光学对齐）
+
+    /// 自定义工具胶囊图标、窄态 `▾` 在窗口失焦时的不透明度系数（与相邻原生按钮失焦亮度一致）。
+    nonisolated static func toolbarIconOpacity(windowActive: Bool, dark: Bool, increasedContrast: Bool) -> Double {
+        guard !windowActive else { return 1.0 }
+        if increasedContrast { return dark ? 0.56 : 0.52 }
+        return dark ? 0.36 : 0.32
+    }
+
+    /// 自定义顶栏文字（笔记标签、关闭 `×`、单文件窗标题）在窗口失焦时的不透明度系数。
+    nonisolated static func toolbarTextOpacity(windowActive: Bool, dark: Bool, increasedContrast: Bool) -> Double {
+        guard !windowActive else { return 1.0 }
+        if increasedContrast { return dark ? 0.62 : 0.58 }
+        return dark ? 0.44 : 0.40
+    }
+
+    /// 顶栏激活态强调色按钮（`source-mode`、`standalone-toggle-outline`）在失焦时的柔和变暗系数。
+    nonisolated static func toolbarActiveAccentOpacity(windowActive: Bool, increasedContrast: Bool) -> Double {
+        guard !windowActive else { return 1.0 }
+        return increasedContrast ? 0.55 : 0.38
+    }
+
+    /// 顶栏自定义分组竖线与非激活标签分隔线在失焦时的变暗系数。
+    nonisolated static func toolbarDividerOpacity(windowActive: Bool, increasedContrast: Bool) -> Double {
+        guard !windowActive else { return 1.0 }
+        return increasedContrast ? 0.55 : 0.38
+    }
+
+    /// 顶栏自定义胶囊内选中底托（工具切换选中胶囊、多标签激活内胶囊）在失焦时的柔和弱化系数。
+    nonisolated static func toolbarSelectedPillOpacity(windowActive: Bool, increasedContrast: Bool) -> Double {
+        guard !windowActive else { return 1.0 }
+        return increasedContrast ? 0.72 : 0.52
+    }
+
+    /// 顶栏笔记标签 AppKit 按钮文字色：活跃态沿用 `.labelColor` / `.secondaryLabelColor`，失焦态按统一口径变暗。
+    nonisolated static func nsTabTitleColor(
+        selected: Bool,
+        hovered: Bool,
+        windowActive: Bool,
+        dark: Bool,
+        increasedContrast: Bool
+    ) -> NSColor {
+        let base: NSColor = (selected || hovered) ? .labelColor : .secondaryLabelColor
+        guard !windowActive else { return base }
+        let factor = toolbarTextOpacity(windowActive: false, dark: dark, increasedContrast: increasedContrast)
+        let appearanceName: NSAppearance.Name
+        if dark {
+            appearanceName = increasedContrast ? .accessibilityHighContrastDarkAqua : .darkAqua
+        } else {
+            appearanceName = increasedContrast ? .accessibilityHighContrastAqua : .aqua
+        }
+        var resolved = base.withAlphaComponent(factor)
+        if let appearance = NSAppearance(named: appearanceName) {
+            appearance.performAsCurrentDrawingAppearance {
+                if let rgb = base.usingColorSpace(.sRGB) {
+                    resolved = rgb.withAlphaComponent(rgb.alphaComponent * factor)
+                }
+            }
+        }
+        return resolved
+    }
+
+    /// 动态解析的顶栏笔记标签文字色，随浅/深/增强对比度外观自动响应。
+    nonisolated static func dynamicTabTitleColor(
+        selected: Bool,
+        hovered: Bool,
+        windowActive: Bool,
+        increasedContrastOverride: Bool = false
+    ) -> NSColor {
+        guard !windowActive else {
+            return (selected || hovered) ? .labelColor : .secondaryLabelColor
+        }
+        return NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let hc = increasedContrastOverride
+                || appearance.name == .accessibilityHighContrastAqua
+                || appearance.name == .accessibilityHighContrastDarkAqua
+            return nsTabTitleColor(
+                selected: selected,
+                hovered: hovered,
+                windowActive: false,
+                dark: dark,
+                increasedContrast: hc
+            )
+        }
+    }
+
+    /// AppKit 顶栏激活态强调按钮着色：未激活时交回系统原生模板着色；激活态在失焦时柔和变暗，避免刺眼发亮。
+    nonisolated static func nsToolbarActiveAccentTint(
+        active: Bool,
+        windowActive: Bool,
+        increasedContrast: Bool
+    ) -> NSColor? {
+        guard active else { return nil }
+        guard !windowActive else { return .controlAccentColor }
+        let alpha = toolbarActiveAccentOpacity(windowActive: false, increasedContrast: increasedContrast)
+        return NSColor(name: nil) { appearance in
+            var tinted = NSColor.controlAccentColor.withAlphaComponent(alpha)
+            appearance.performAsCurrentDrawingAppearance {
+                if let rgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
+                    tinted = rgb.withAlphaComponent(rgb.alphaComponent * alpha)
+                }
+            }
+            return tinted
+        }
+    }
+}
+
+// MARK: - 顶栏窗口活跃态统一观测
+
+extension EnvironmentValues {
+    @Entry var toolbarWindowActive = true
+    @Entry var toolbarWindowActiveOverride: Bool? = nil
+    @Entry var toolbarWindowActivityState: ToolbarWindowActivityState? = nil
+}
+
+@Observable @MainActor
+final class ToolbarWindowActivityState {
+    var isActive: Bool
+
+    init(isActive: Bool = false) {
+        self.isActive = isActive
+    }
+}
+
+/// 联合感知 SwiftUI `@Environment(\.controlActiveState)` 与 AppKit `NSWindow.isKeyWindow` /
+/// `didBecomeKeyNotification` / `didResignKeyNotification`，确保工具栏内自定义控件在主窗失焦、
+/// 挂载于 `NSToolbarItem.view` 的 `NSHostingView` 以及后台截屏失焦态下均可靠同步变暗。
+struct ToolbarWindowActivityObserverModifier: ViewModifier {
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.toolbarWindowActiveOverride) private var overrideActive
+    @Environment(\.toolbarWindowActivityState) private var externalState
+    @State private var appKitWindowKey: Bool?
+
+    private var effectiveActive: Bool {
+        if let overrideActive { return overrideActive }
+        if let externalState {
+            return externalState.isActive && controlActiveState != .inactive
+        }
+        if let appKitWindowKey {
+            return appKitWindowKey && controlActiveState != .inactive
+        }
+        return controlActiveState != .inactive
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.toolbarWindowActive, effectiveActive)
+            .background {
+                if externalState == nil && overrideActive == nil {
+                    ToolbarWindowKeyObserverView { isKey in
+                        if appKitWindowKey != isKey {
+                            appKitWindowKey = isKey
+                        }
+                    }
+                }
+            }
+    }
+}
+
+private struct ToolbarWindowKeyObserverView: NSViewRepresentable {
+    let onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> ObserverView {
+        ObserverView(onChange: onChange)
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        nsView.onChange = onChange
+    }
+
+    @MainActor
+    final class ObserverView: NSView {
+        var onChange: (Bool) -> Void
+        private weak var observedWindow: NSWindow?
+        private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+
+        init(onChange: @escaping (Bool) -> Void) {
+            self.onChange = onChange
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+        deinit {
+            for observer in observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                clearObservers()
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let target = window?.parent ?? window
+            guard target !== observedWindow else { return }
+            clearObservers()
+            guard let target else { return }
+            observedWindow = target
+            let initialKey = target.isKeyWindow
+            DispatchQueue.main.async { [weak self] in
+                self?.onChange(initialKey)
+            }
+            let names: [Notification.Name] = [
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didResignKeyNotification,
+            ]
+            observers = names.map { name in
+                NotificationCenter.default.addObserver(
+                    forName: name,
+                    object: target,
+                    queue: .main
+                ) { [weak self, weak target] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let target else { return }
+                        self.onChange(target.isKeyWindow)
+                    }
+                }
+            }
+        }
+
+        private func clearObservers() {
+            for observer in observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            observers.removeAll()
+            observedWindow = nil
+        }
     }
 }
 

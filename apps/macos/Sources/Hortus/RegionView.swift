@@ -262,14 +262,31 @@ private struct OptionalAccentForeground: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if active {
-            content.foregroundStyle(Color.accentColor)
+            AccentAwareForeground { content }
+                .modifier(ToolbarWindowActivityObserverModifier())
         } else {
             content
         }
     }
 }
 
-/// 主窗顶栏统一 36 × 36 pt 液态玻璃单图标圆形按钮（与 `left-add` / `right-add` 同源材质与光学字号）。
+private struct AccentAwareForeground<Content: View>: View {
+    @Environment(\.toolbarWindowActive) private var windowActive
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let increased = contrast == .increased || contrastOverride
+        content().foregroundStyle(
+            Color.accentColor.opacity(
+                ChromePalette.toolbarActiveAccentOpacity(windowActive: windowActive, increasedContrast: increased)
+            )
+        )
+    }
+}
+
+/// 顶栏单图标原生按钮（供轻量单文件窗使用；不硬覆写 16 pt 字号，回归 macOS 27 原生顶栏默认符号比例）。
 struct ToolbarControlButton: View {
     let systemImage: String
     let accessibilityLabel: String
@@ -278,7 +295,6 @@ struct ToolbarControlButton: View {
     var accessibilityID: String? = nil
     var probeName: String? = nil
     var active: Bool = false
-    var iconSize: CGFloat = ChromeMetrics.toolbarSymbolSize
     let action: () -> Void
     var body: some View {
         Button(action: action) {
@@ -286,9 +302,7 @@ struct ToolbarControlButton: View {
                 Text(toolbarLabel ?? accessibilityLabel)
             } icon: {
                 Image(systemName: systemImage)
-                    .font(.system(size: iconSize, weight: .medium))
                     .modifier(OptionalAccentForeground(active: active))
-                    .frame(width: ChromeMetrics.toolbarSymbolSize, height: ChromeMetrics.toolbarSymbolSize)
             }
             .labelStyle(.iconOnly)
         }
@@ -659,11 +673,23 @@ final class ToolbarToolContextMenuView: NSView {
 }
 
 struct ToolbarToolSwitcher: View {
+    let region: Region
+    let groups: [PanelGroup]
+    let resolution: ToolbarToolSwitcherLayout.Resolution
+
+    var body: some View {
+        ToolbarToolSwitcherContent(region: region, groups: groups, resolution: resolution)
+            .modifier(ToolbarWindowActivityObserverModifier())
+    }
+}
+
+private struct ToolbarToolSwitcherContent: View {
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.sidebarContrastOverride) private var contrastOverride
+    @Environment(\.toolbarWindowActive) private var windowActive
     let region: Region
     let groups: [PanelGroup]
     let resolution: ToolbarToolSwitcherLayout.Resolution
@@ -681,11 +707,13 @@ struct ToolbarToolSwitcher: View {
     var body: some View {
         let visible = visibleGroups
         let ordinals = terminalOrdinals
+        let increased = (contrast == .increased || contrastOverride)
         HStack(spacing: ToolbarToolSwitcherLayout.segmentSpacing) {
             ForEach(visible) { group in
                 if group.id != visible.first?.id {
                     Rectangle()
                         .fill(.separator)
+                        .opacity(ChromePalette.toolbarDividerOpacity(windowActive: windowActive, increasedContrast: increased))
                         .frame(width: 1, height: ToolbarToolSwitcherLayout.separatorHeight)
                         .frame(width: ToolbarToolSwitcherLayout.separatorWidth)
                         .background(ContentFrameProbe(name: "toolbar-group-divider-" + group.id.uuidString))
@@ -717,7 +745,7 @@ struct ToolbarToolSwitcher: View {
         }
         .padding(.horizontal, resolution.mode == .compactPicker ? 0 : ToolbarToolSwitcherLayout.capsuleHorizontalPadding)
         .frame(width: max(1, resolution.capsuleWidth), height: ChromeMetrics.topbarTabHeight)
-        .modifier(ToolbarGlassCapsuleModifier(dark: colorScheme == .dark, increasedContrast: (contrast == .increased || contrastOverride)))
+        .modifier(ToolbarGlassCapsuleModifier(dark: colorScheme == .dark, increasedContrast: increased))
         .background(ContentFrameProbe(name: "toolbar-\(region.rawValue)-tools-capsule"))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.string("Tools"))
@@ -748,6 +776,10 @@ struct ToolbarSidebarMenuButton: View {
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
     @Environment(ApplicationWorkspace.self) private var application
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
+    @Environment(\.toolbarWindowActive) private var windowActive
     @State private var anchor = ToolbarMenuAnchor()
     let region: Region
     let kind: Kind
@@ -804,8 +836,6 @@ struct ToolbarSidebarMenuButton: View {
                 Text(label)
             } icon: {
                 Image(systemName: "plus")
-                    .font(.system(size: ChromeMetrics.toolbarSymbolSize, weight: .medium))
-                    .frame(width: ChromeMetrics.toolbarSymbolSize, height: ChromeMetrics.toolbarSymbolSize)
             }
             .labelStyle(.iconOnly)
         case .overflow:
@@ -822,9 +852,12 @@ struct ToolbarSidebarMenuButton: View {
     }
 
     private var chevron: some View {
-        Image(systemName: "chevron.down")
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased || contrastOverride
+        return Image(systemName: "chevron.down")
             .font(.system(size: 9, weight: .semibold))
             .foregroundStyle(.primary)
+            .opacity(ChromePalette.toolbarIconOpacity(windowActive: windowActive, dark: dark, increasedContrast: increased))
     }
 }
 
@@ -865,12 +898,19 @@ private struct ToolbarToolDrag: ViewModifier {
     }
 }
 
-private struct ToolbarToolSymbol: View {
+struct ToolbarToolSymbol: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
+    @Environment(\.toolbarWindowActive) private var windowActive
     let symbol: String
     let selected: Bool
     var terminalOrdinal: Int?
 
     var body: some View {
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased || contrastOverride
+        let opacity = ChromePalette.toolbarIconOpacity(windowActive: windowActive, dark: dark, increasedContrast: increased)
         Image(systemName: symbol)
             .font(.system(size: ChromeMetrics.toolbarSymbolSize, weight: selected ? .medium : .regular))
             .foregroundStyle(.primary)
@@ -884,6 +924,7 @@ private struct ToolbarToolSymbol: View {
                         .accessibilityHidden(true)
                 }
             }
+            .opacity(opacity)
     }
 }
 
@@ -894,6 +935,7 @@ private struct ToolbarToolSegmentButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.sidebarContrastOverride) private var contrastOverride
+    @Environment(\.toolbarWindowActive) private var windowActive
     let tool: ToolID
     let title: String
     let symbol: String
@@ -905,6 +947,7 @@ private struct ToolbarToolSegmentButton: View {
     var body: some View {
         let dark = colorScheme == .dark
         let increased = (contrast == .increased || contrastOverride)
+        let pillOpacity = ChromePalette.toolbarSelectedPillOpacity(windowActive: windowActive, increasedContrast: increased)
         Button {
             layout.select(tool, in: groupID)
         } label: {
@@ -923,9 +966,11 @@ private struct ToolbarToolSegmentButton: View {
                                         )
                                 }
                             }
+                            .opacity(pillOpacity)
                     } else if hovered {
                         Capsule()
                             .fill(ChromePalette.toolbarSegmentHoverFill(dark: dark, increasedContrast: increased))
+                            .opacity(pillOpacity)
                     }
                 }
                 .contentShape(.capsule)

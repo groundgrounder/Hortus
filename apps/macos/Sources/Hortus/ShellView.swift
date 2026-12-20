@@ -2,88 +2,60 @@ import AppKit
 import SwiftUI
 
 /// 窗口骨架：macOS 27 左右贴边贯通双侧栏与单层 36 pt 悬浮液态玻璃镜像顶栏。
-/// 左右侧栏贯穿窗口全高（延伸至顶栏后方，内部内容按顶部安全区让出顶栏并支持柔边滚入顶栏背后）。
+/// 左右侧栏贯穿窗口全高（延伸至顶栏后方，内部内容按顶部安全区让出顶栏并支持柔边滚入顶栏背后）；
+/// 主窗 `NSToolbar` 由 `NativeShellSplitView.Controller` 内的 AppKit `ShellToolbarController` 单一独占维护，
+/// 彻底消除 SwiftUI `.toolbar` 与分栏追踪分隔符之间的跨层抢权与拖拽跳动。
 struct ShellView: View {
     @Environment(ApplicationWorkspace.self) private var application
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
     @Environment(\.sidebarContrastOverride) private var contrastOverride
-    @State private var toolbarWidth: CGFloat = 1320
-    @State private var geometry = ToolbarGeometry()
 
     var body: some View {
-        let span = tabsSpan
-        let forceLeadingClearance = showsSourceModeButton && !geometry.usesNativeSidebarTrackingSeparator
-        let mountsAlignmentSpacer = ToolbarGeometry.shouldMountAlignmentSpacer(
-            leftShown: layout.isShown(.left),
-            alignmentWidth: span.alignmentWidth,
-            alignmentItemGap: geometry.alignmentItemGap,
-            forceLeadingClearance: forceLeadingClearance
-        )
-        let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(
-            alignmentWidth: span.alignmentWidth,
-            alignmentItemGap: geometry.alignmentItemGap,
-            forceLeadingClearance: forceLeadingClearance
-        )
-        let residualLeadingInset = ToolbarGeometry.residualTabsLeadingInset(
-            for: span,
-            leftShown: layout.isShown(.left),
-            alignmentItemGap: geometry.alignmentItemGap,
-            forceLeadingClearance: forceLeadingClearance
-        )
-        let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(
-            for: span,
-            leftShown: layout.isShown(.left),
-            alignmentItemGap: geometry.alignmentItemGap,
-            forceLeadingClearance: forceLeadingClearance
-        )
-        let totalTabsItemWidth = residualLeadingInset + effectiveTabsWidth
         ZStack {
             NativeShellSplitView(
                 application: application,
                 layout: layout,
                 workspace: workspace,
-                contrastOverride: contrastOverride
+                contrastOverride: contrastOverride,
+                toolbarSyncToken: toolbarSyncToken
             )
             .ignoresSafeArea()
             edgeDropZones
             QuickOpenOverlay()
         }
-        // 窗口级工具栏探针脱离 `if !workspace.tabs.isEmpty` 限制，确保空标签欢迎页下收放侧栏与文字标签同步同样生效。
-        .background(
-            ToolbarProbe(
-                geometry: geometry,
-                leftShown: layout.isShown(.left),
-                rightShown: layout.isShown(.right),
-                expectsAlignmentSpacer: mountsAlignmentSpacer,
-                expectedTabsWidth: workspace.tabs.isEmpty ? 0 : totalTabsItemWidth,
-                expectedAlignmentWidth: mountsAlignmentSpacer ? alignmentSpacerWidth : 0,
-                expectedLeftToolsWidth: leftToolsResolution.map { $0.capsuleWidth } ?? 0,
-                expectedRightToolsWidth: rightToolsResolution.map { $0.capsuleWidth } ?? 0,
-                trigger: toolbarLayoutTrigger,
-                showToolbarLabels: application.showToolbarLabels,
-                isReading: workspace.current?.document?.reading
-            )
-        )
-        .toolbar { toolbarItems }
-        // 去掉标题与工具栏实体底栏，保持紧凑单行原生顶栏；全屏时整行隐藏，指针移到顶部再出现
-        .toolbar(removing: .title)
-        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .windowToolbarFullScreenVisibility(.onHover)
         .navigationTitle(workspace.title)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
-        .onChange(of: sidebarTopologyTrigger) { _, _ in
-            geometry.reconcileForSidebarState(
-                leftShown: layout.isShown(.left),
-                leftToolsWidth: leftToolsResolution.map { $0.requiredWidth } ?? 0,
-                rightShown: layout.isShown(.right),
-                rightToolsWidth: rightToolsResolution.map { $0.requiredWidth } ?? 0
-            )
-            scheduleToolbarSync()
+    }
+
+    private var toolbarSyncToken: Int {
+        var hasher = Hasher()
+        hasher.combine(layout.isShown(.left))
+        hasher.combine(layout.isShown(.right))
+        hasher.combine(Int((layout.size[.left] ?? 0).rounded()))
+        hasher.combine(Int((layout.size[.right] ?? 0).rounded()))
+        hasher.combine(layout.lastSelectedTool)
+        for region in Region.allCases {
+            for group in layout.availableGroups(in: region) {
+                hasher.combine(group.id)
+                hasher.combine(group.tabs)
+                hasher.combine(group.selected)
+            }
         }
-        .onChange(of: toolbarLayoutTrigger) { _, _ in
-            scheduleToolbarSync()
+        hasher.combine(workspace.root)
+        hasher.combine(workspace.tabs.count)
+        for tab in workspace.tabs {
+            hasher.combine(tab.id)
+            hasher.combine(tab.path)
+            hasher.combine(tab.title)
         }
+        hasher.combine(workspace.selected)
+        hasher.combine(workspace.current?.document?.isMarkdown)
+        hasher.combine(workspace.current?.document?.reading)
+        hasher.combine(workspace.current?.document?.sourceMode)
+        hasher.combine(application.showToolbarLabels)
+        hasher.combine(contrastOverride)
+        return hasher.finalize()
     }
 
     nonisolated static func computeEditorInsets(
@@ -130,221 +102,6 @@ struct ShellView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: region == .left ? .leading : .trailing)
     }
-
-    /// Markdown 文档在阅读态与编辑态均显示左置 `[</>]` 源码模式按钮；非 Markdown 隐藏。
-    private var showsSourceModeButton: Bool {
-        workspace.current?.document?.isMarkdown == true
-    }
-
-    private var showsReadEditToggleButton: Bool {
-        workspace.current?.document != nil
-    }
-
-    private var leftToolsResolution: ToolbarToolSwitcherLayout.Resolution? { toolsResolution(in: .left) }
-    private var rightToolsResolution: ToolbarToolSwitcherLayout.Resolution? { toolsResolution(in: .right) }
-
-    private func toolsResolution(in region: Region) -> ToolbarToolSwitcherLayout.Resolution? {
-        guard layout.isShown(region) else { return nil }
-        let groups = layout.availableGroups(in: region)
-        let budget = ToolbarToolSwitcherLayout.availableWidth(
-            for: region, sidebarWidth: layout.size[region] ?? Layout.defaultSidebarWidth,
-            fixedChromeWidth: region == .left ? geometry.leftFixedChromeWidth : geometry.rightFixedChromeWidth
-        )
-        return ToolbarToolSwitcherLayout.resolve(
-            availableWidth: budget, groupedTools: groups.map(\.tabs), selections: groups.map(\.selected),
-            active: layout.lastSelectedTool, addReservation: region == .left ? geometry.leftAddReservation : geometry.rightAddReservation
-        )
-    }
-
-    private var sidebarTopologyTrigger: Int {
-        var hasher = Hasher()
-        hasher.combine(layout.isShown(.left))
-        hasher.combine(layout.isShown(.right))
-        hasher.combine(Int((leftToolsResolution?.requiredWidth ?? 0).rounded()))
-        hasher.combine(Int((rightToolsResolution?.requiredWidth ?? 0).rounded()))
-        for region in Region.allCases {
-            for group in layout.availableGroups(in: region) {
-                hasher.combine(group.id)
-                hasher.combine(group.tabs)
-            }
-        }
-        return hasher.finalize()
-    }
-
-    private var toolbarLayoutTrigger: Int {
-        let span = tabsSpan
-        var hasher = Hasher()
-        hasher.combine(sidebarTopologyTrigger)
-        hasher.combine(Int((layout.size[.left] ?? 0).rounded()))
-        hasher.combine(Int((layout.size[.right] ?? 0).rounded()))
-        hasher.combine(layout.availableGroups(in: .left).map(\.selected))
-        hasher.combine(layout.availableGroups(in: .right).map(\.selected))
-        hasher.combine(workspace.tabs.isEmpty)
-        hasher.combine(Int(toolbarWidth.rounded()))
-        hasher.combine(Int(span.availableWidth.rounded()))
-        hasher.combine(Int(span.alignmentWidth.rounded()))
-        hasher.combine(showsSourceModeButton)
-        hasher.combine(showsReadEditToggleButton)
-        hasher.combine(workspace.current?.document?.reading)
-        hasher.combine(workspace.current?.document?.sourceMode)
-        hasher.combine(application.showToolbarLabels)
-        return hasher.finalize()
-    }
-
-    private var tabsSpan: ToolbarGeometry.TabsSpan {
-        let leftToolsWidth = leftToolsResolution.map { $0.requiredWidth } ?? 0
-        let rightToolsWidth = rightToolsResolution.map { $0.requiredWidth } ?? 0
-        return ToolbarGeometry.computeTabsSpan(
-            toolbarWidth: toolbarWidth,
-            leftShown: layout.isShown(.left),
-            leftSidebarWidth: layout.size[.left] ?? 0,
-            rightShown: layout.isShown(.right),
-            rightSidebarWidth: layout.size[.right] ?? 0,
-            alignedOrigin: geometry.effectiveAlignedOrigin(
-                leftShown: layout.isShown(.left),
-                leftToolsWidth: leftToolsWidth,
-                leftSidebarWidth: layout.size[.left] ?? 0
-            ),
-            compactOrigin: geometry.compactOrigin,
-            measuredTrailingClearance: geometry.effectiveTrailingClearance(
-                rightShown: layout.isShown(.right),
-                rightToolsWidth: rightToolsWidth
-            ),
-            sourceModeReservation: showsSourceModeButton ? geometry.sourceModeReservation : 0,
-            readEditToggleReservation: showsReadEditToggleButton ? geometry.readEditToggleReservation : 0
-        )
-    }
-
-    private func scheduleToolbarSync() {
-        application.syncAllWindowToolbars()
-        DispatchQueue.main.async {
-            application.syncAllWindowToolbars()
-        }
-    }
-
-    @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
-        ToolbarItem(id: "left-panel") {
-            toggle(.left, symbol: "sidebar.left", help: "Left Sidebar ⌃⌘S")
-        }
-        if let resolution = leftToolsResolution {
-            ToolbarItem(id: "left-tools") {
-                ToolbarToolSwitcher(region: .left, groups: layout.availableGroups(in: .left), resolution: resolution)
-            }
-            .sharedBackgroundVisibility(.hidden)
-            if resolution.mode == .full {
-                ToolbarItem(id: "left-add") {
-                    ToolbarSidebarMenuButton(region: .left, kind: .add)
-                }
-            }
-        }
-        if !workspace.tabs.isEmpty {
-            let span = tabsSpan
-            let forceLeadingClearance = showsSourceModeButton && !geometry.usesNativeSidebarTrackingSeparator
-            let mountsAlignmentSpacer = ToolbarGeometry.shouldMountAlignmentSpacer(
-                leftShown: layout.isShown(.left),
-                alignmentWidth: span.alignmentWidth,
-                alignmentItemGap: geometry.alignmentItemGap,
-                forceLeadingClearance: forceLeadingClearance
-            )
-            let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(
-                alignmentWidth: span.alignmentWidth,
-                alignmentItemGap: geometry.alignmentItemGap,
-                forceLeadingClearance: forceLeadingClearance
-            )
-            let residualLeadingInset = ToolbarGeometry.residualTabsLeadingInset(
-                for: span,
-                leftShown: layout.isShown(.left),
-                alignmentItemGap: geometry.alignmentItemGap,
-                forceLeadingClearance: forceLeadingClearance
-            )
-            let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(
-                for: span,
-                leftShown: layout.isShown(.left),
-                alignmentItemGap: geometry.alignmentItemGap,
-                forceLeadingClearance: forceLeadingClearance
-            )
-            if mountsAlignmentSpacer {
-                ToolbarItem(id: "editor-alignment") {
-                    Color.clear.frame(width: alignmentSpacerWidth, height: 1)
-                }
-                .sharedBackgroundVisibility(.hidden)
-            } else if showsSourceModeButton {
-                ToolbarSpacer(.fixed)
-            }
-            if let document = workspace.current?.document, document.isMarkdown {
-                ToolbarItem(id: "source-mode") {
-                    ToolbarControlButton(
-                        systemImage: "chevron.left.forwardslash.chevron.right",
-                        accessibilityLabel: L10n.string("Source Mode"),
-                        toolbarLabel: L10n.string("Source"),
-                        help: L10n.string("Source Mode ⌘/"),
-                        accessibilityID: "source-mode-toggle",
-                        probeName: "toolbar-source-mode",
-                        active: document.sourceMode
-                    ) {
-                        workspace.toggleSourceMode()
-                    }
-                }
-            }
-            ToolbarItem(id: "editor-tabs") {
-                EditorTabs(maximumWidth: effectiveTabsWidth)
-                    .background(ContentFrameProbe(name: "editor-tabs-probe"))
-                    .padding(.leading, residualLeadingInset)
-            }
-            .sharedBackgroundVisibility(.hidden)
-            if let document = workspace.current?.document {
-                ToolbarItem(id: "read-edit-toggle") {
-                    let reading = document.reading
-                    ToolbarControlButton(
-                        systemImage: reading ? "pencil" : "book",
-                        accessibilityLabel: reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
-                        toolbarLabel: reading ? L10n.string("Editing") : L10n.string("Reading"),
-                        help: reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"),
-                        accessibilityID: "read-edit-toggle",
-                        probeName: "toolbar-read-edit-toggle"
-                    ) {
-                        workspace.toggleView()
-                        scheduleToolbarSync()
-                    }
-                }
-            }
-        }
-        // 去掉标题后中间没有弹性空间了，要显式撑开，面板按钮才会回到右上角
-        ToolbarSpacer(.flexible)
-        if let resolution = rightToolsResolution {
-            if resolution.mode == .full {
-                ToolbarItem(id: "right-add", placement: .primaryAction) {
-                    ToolbarSidebarMenuButton(region: .right, kind: .add)
-                }
-            }
-            ToolbarItem(id: "right-tools", placement: .primaryAction) {
-                ToolbarToolSwitcher(region: .right, groups: layout.availableGroups(in: .right), resolution: resolution)
-            }
-            .sharedBackgroundVisibility(.hidden)
-        }
-        ToolbarItem(id: "right-panel", placement: .primaryAction) {
-            toggle(.right, symbol: "sidebar.right", help: "Right Sidebar ⌥⌘I")
-        }
-    }
-
-    private func toggle(_ region: Region, symbol: String, help: String) -> some View {
-        ToolbarControlButton(
-            systemImage: symbol,
-            accessibilityLabel: region.title,
-            help: L10n.string(help),
-            probeName: "toolbar-\(region.rawValue)-panel"
-        ) {
-            workspace.toggleRegion(region)
-            scheduleToolbarSync()
-        }
-        // 也是放置目标：把标签拖到按钮上，就移到这个区域
-        .dropDestination(for: String.self) { items, _ in
-            guard let raw = items.first, let tool = ToolID(dragPayload: raw), layout.locateTool(tool) != nil else { return }
-            layout.moveToRegion(tool, region)
-            layout.dragging = nil
-            scheduleToolbarSync()
-        }
-    }
 }
 
 private struct ShellSidebarPane: View {
@@ -384,12 +141,14 @@ private struct ShellDetailPane: View {
     }
 }
 
-/// AppKit owns the sidebar and inspector glass, dividers, safe areas and collapse behavior.
+/// AppKit owns the sidebar and inspector glass, dividers, safe areas, collapse behavior,
+/// and the window `NSToolbar` with permanent sidebar/inspector tracking separators.
 struct NativeShellSplitView: NSViewControllerRepresentable {
     let application: ApplicationWorkspace
     let layout: Layout
     let workspace: Workspace
     let contrastOverride: Bool
+    var toolbarSyncToken: Int = 0
 
     func makeNSViewController(context: Context) -> Controller {
         Controller(
@@ -405,12 +164,15 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
                 region: .right, application: application, layout: layout, workspace: workspace,
                 contrastOverride: contrastOverride
             )),
-            layout: layout
+            layout: layout,
+            application: application,
+            workspace: workspace,
+            contrastOverride: contrastOverride
         )
     }
 
     func updateNSViewController(_ controller: Controller, context: Context) {
-        controller.sync(layout: layout)
+        controller.sync(layout: layout, contrastOverride: contrastOverride)
     }
 
     @MainActor
@@ -425,10 +187,17 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
         private var applyingState = false
         private var hasAppliedInitialLayout = false
         private var dragStartWidths: [Region: CGFloat] = [:]
-        private var toolbarDelegateProxy: ToolbarTrackingSeparatorDelegate?
-        private weak var observedToolbar: NSToolbar?
+        private(set) var toolbarController: ShellToolbarController?
 
-        init(left: AnyView, detail: AnyView, right: AnyView, layout: Layout) {
+        init(
+            left: AnyView,
+            detail: AnyView,
+            right: AnyView,
+            layout: Layout,
+            application: ApplicationWorkspace? = nil,
+            workspace: Workspace? = nil,
+            contrastOverride: Bool = false
+        ) {
             leftHost = NSHostingController(rootView: left)
             detailHost = NSHostingController(rootView: detail)
             rightHost = NSHostingController(rootView: right)
@@ -441,11 +210,13 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             sidebar.canCollapseFromWindowResize = false
             sidebar.allowsFullHeightLayout = true
             sidebar.automaticallyAdjustsSafeAreaInsets = true
+            sidebar.titlebarSeparatorStyle = .none
             sidebar.holdingPriority = .defaultLow + 10
 
             let detailItem = NSSplitViewItem(viewController: detailHost)
             detailItem.minimumThickness = Self.minimumDetailWidth
             detailItem.automaticallyAdjustsSafeAreaInsets = true
+            detailItem.titlebarSeparatorStyle = .none
             detailItem.holdingPriority = .defaultLow
 
             let inspector = NSSplitViewItem(inspectorWithViewController: rightHost)
@@ -455,6 +226,7 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             inspector.canCollapseFromWindowResize = false
             inspector.allowsFullHeightLayout = true
             inspector.automaticallyAdjustsSafeAreaInsets = true
+            inspector.titlebarSeparatorStyle = .none
             inspector.holdingPriority = .defaultLow + 10
 
             addSplitViewItem(sidebar)
@@ -462,46 +234,58 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             addSplitViewItem(inspector)
             splitView.isVertical = true
             splitView.dividerStyle = .thin
+
+            if let application, let workspace {
+                toolbarController = ShellToolbarController(
+                    splitViewController: self,
+                    application: application,
+                    layout: layout,
+                    workspace: workspace,
+                    contrastOverride: contrastOverride
+                )
+            }
         }
 
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-        func sync(layout: Layout) {
+        var isReadyForLiveGeometry: Bool {
+            hasAppliedInitialLayout && splitView.bounds.width >= Self.minimumReadyWidth && splitView.arrangedSubviews.count == 3
+        }
+
+        func sync(layout: Layout, contrastOverride: Bool = false) {
             model = layout
-            guard splitView.bounds.width >= Self.minimumReadyWidth else { return }
-            applyState(force: !hasAppliedInitialLayout)
+            toolbarController?.contrastOverride = contrastOverride
+            attachToolbarIfNeeded()
+            if splitView.bounds.width >= Self.minimumReadyWidth {
+                applyState(force: !hasAppliedInitialLayout)
+            }
+            toolbarController?.synchronize()
+        }
+
+        override func viewWillAppear() {
+            super.viewWillAppear()
+            attachToolbarIfNeeded()
         }
 
         override func viewDidLayout() {
             super.viewDidLayout()
-            installToolbarTrackingDelegateIfNeeded()
-            guard !hasAppliedInitialLayout, splitView.bounds.width >= Self.minimumReadyWidth else { return }
-            applyState(force: true)
+            attachToolbarIfNeeded()
+            if !hasAppliedInitialLayout, splitView.bounds.width >= Self.minimumReadyWidth {
+                applyState(force: true)
+            }
+            toolbarController?.synchronize()
         }
 
         override func viewDidAppear() {
             super.viewDidAppear()
-            installToolbarTrackingDelegateIfNeeded()
+            attachToolbarIfNeeded()
+            toolbarController?.synchronize()
         }
 
-        private func installToolbarTrackingDelegateIfNeeded() {
-            guard let window = view.window,
-                  window.styleMask.contains(.fullSizeContentView),
-                  let toolbar = window.toolbar else { return }
-            if observedToolbar === toolbar, toolbar.delegate === toolbarDelegateProxy {
-                return
-            }
-            if toolbar.delegate is ToolbarTrackingSeparatorDelegate {
-                return
-            }
-            let proxy = ToolbarTrackingSeparatorDelegate(splitView: splitView, forwarding: toolbar.delegate)
-            toolbarDelegateProxy = proxy
-            observedToolbar = toolbar
-            toolbar.delegate = proxy
-            if let model {
-                _ = ToolbarGeometry.synchronizeSidebarTrackingSeparator(in: window, leftShown: model.isShown(.left))
-            }
+        private func attachToolbarIfNeeded() {
+            guard let window = view.window else { return }
+            toolbarController?.attach(to: window)
         }
 
         private var isInteractiveDividerEvent: Bool {
@@ -524,6 +308,9 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
 
         override func splitViewDidResizeSubviews(_ notification: Notification) {
             super.splitViewDidResizeSubviews(notification)
+            if hasAppliedInitialLayout, splitView.bounds.width >= Self.minimumReadyWidth {
+                toolbarController?.synchronize()
+            }
             guard !applyingState,
                   hasAppliedInitialLayout,
                   splitView.bounds.width >= Self.minimumReadyWidth,
@@ -639,26 +426,769 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
     }
 }
 
-/// 轻量 `NSToolbarDelegate` 转发代理：仅向系统工具栏补齐 `.sidebarTrackingSeparator` /
-/// `.inspectorTrackingSeparator` 两个公开分栏追踪分隔项，其余全部原样转发给 SwiftUI 工具栏代理。
+// MARK: - 主窗 AppKit 单一归属 NSToolbar 控制器
+
+@Observable @MainActor
+private final class ToolbarToolsHostModel {
+    let region: Region
+    var groups: [PanelGroup] = []
+    var resolution = ToolbarToolSwitcherLayout.Resolution(
+        mode: .compactPicker,
+        visibleTools: [],
+        overflowTools: [],
+        selectedTool: nil,
+        capsuleWidth: 36,
+        requiredWidth: 36,
+        budget: 36
+    )
+    var contrastOverride = false
+
+    init(region: Region) {
+        self.region = region
+    }
+}
+
+@Observable @MainActor
+private final class ToolbarTabsHostModel {
+    var maximumWidth: CGFloat = 240
+    var contrastOverride = false
+}
+
+private struct HostedToolbarToolsView: View {
+    let model: ToolbarToolsHostModel
+    let activity: ToolbarWindowActivityState
+    let application: ApplicationWorkspace
+    let layout: Layout
+    let workspace: Workspace
+
+    var body: some View {
+        ToolbarToolSwitcher(region: model.region, groups: model.groups, resolution: model.resolution)
+            .environment(\.toolbarWindowActivityState, activity)
+            .environment(\.sidebarContrastOverride, model.contrastOverride)
+            .environment(application)
+            .environment(layout)
+            .environment(workspace)
+    }
+}
+
+private struct HostedToolbarTabsView: View {
+    let model: ToolbarTabsHostModel
+    let activity: ToolbarWindowActivityState
+    let application: ApplicationWorkspace
+    let layout: Layout
+    let workspace: Workspace
+
+    var body: some View {
+        EditorTabs(maximumWidth: model.maximumWidth)
+            .background(ContentFrameProbe(name: "editor-tabs-probe"))
+            .environment(\.toolbarWindowActivityState, activity)
+            .environment(\.sidebarContrastOverride, model.contrastOverride)
+            .environment(application)
+            .environment(layout)
+            .environment(workspace)
+    }
+}
+
+/// 独立 36×36 pt 顶栏侧栏开关按钮，支持原生工具拖拽落点（拖至侧栏按钮即移入对应侧栏）。
 @MainActor
-private final class ToolbarTrackingSeparatorDelegate: NSObject, NSToolbarDelegate {
-    weak var splitView: NSSplitView?
-    nonisolated(unsafe) weak var forwarding: (any NSToolbarDelegate)?
+private final class ToolbarDropButton: NSButton {
+    let region: Region
+    weak var layoutModel: Layout?
+    var onDropped: (() -> Void)?
 
-    init(splitView: NSSplitView, forwarding: (any NSToolbarDelegate)?) {
-        self.splitView = splitView
-        self.forwarding = forwarding
+    private static let utf8PlainTextType = NSPasteboard.PasteboardType("public.utf8-plain-text")
+
+    init(region: Region, layout: Layout?, onDropped: @escaping () -> Void) {
+        self.region = region
+        self.layoutModel = layout
+        self.onDropped = onDropped
+        super.init(frame: .zero)
+        registerForDraggedTypes([.string, Self.utf8PlainTextType])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    private func draggedTool(from sender: any NSDraggingInfo) -> ToolID? {
+        let pasteboard = sender.draggingPasteboard
+        let raw = pasteboard.string(forType: .string) ?? pasteboard.string(forType: Self.utf8PlainTextType)
+        guard let raw, let tool = ToolID(dragPayload: raw), layoutModel?.locateTool(tool) != nil else { return nil }
+        return tool
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard draggedTool(from: sender) != nil else { return [] }
+        isHighlighted = true
+        return .move
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard draggedTool(from: sender) != nil else { return [] }
+        return .move
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        isHighlighted = false
+    }
+
+    override func draggingEnded(_ sender: any NSDraggingInfo) {
+        isHighlighted = false
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        isHighlighted = false
+        guard let tool = draggedTool(from: sender), let layoutModel else { return false }
+        layoutModel.moveToRegion(tool, region)
+        layoutModel.dragging = nil
+        onDropped?()
+        return true
+    }
+}
+
+/// 透明零拦截探针视图：在 `+` 原生按钮上挂载 `group-add-<groupID>` 标识供既有自检定位，绝不截获事件。
+@MainActor
+private final class NonInterceptingProbeView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// 主窗 AppKit `NSToolbar` 单一拥有者与代理：
+/// - 永久持有 `.sidebarTrackingSeparator`（dividerIndex 0）与 `.inspectorTrackingSeparator`（dividerIndex 1），
+///   拖拽侧栏与跨阈值切换期间零移除重建；
+/// - 6 枚独立圆钮均为原生 `NSButton(bezelStyle: .toolbar)`（36×36 pt、原生 ~13–14 pt 模板 SF Symbol、零 16 pt 硬覆写）；
+/// - 3 枚复合胶囊宿主（`left-tools` / `editor-tabs` / `right-tools`）复用稳定 `NSHostingView` 与 Auto Layout 宽度约束，
+///   实时响应分栏拖拽、窗口缩放、`.iconAndLabel` 切换与窗口活跃态失焦变暗。
+@MainActor
+final class ShellToolbarController: NSObject, NSToolbarDelegate {
+    private enum ItemID {
+        static let leftPanel = NSToolbarItem.Identifier("left-panel")
+        static let leftTools = NSToolbarItem.Identifier("left-tools")
+        static let leftAdd = NSToolbarItem.Identifier("left-add")
+        static let sourceMode = NSToolbarItem.Identifier("source-mode")
+        static let editorTabs = NSToolbarItem.Identifier("editor-tabs")
+        static let readEditToggle = NSToolbarItem.Identifier("read-edit-toggle")
+        static let rightAdd = NSToolbarItem.Identifier("right-add")
+        static let rightTools = NSToolbarItem.Identifier("right-tools")
+        static let rightPanel = NSToolbarItem.Identifier("right-panel")
+    }
+
+    private static let buttonSize: CGFloat = ChromeMetrics.topbarTabHeight
+    private static let leftInterItemGap: CGFloat = 4
+    private static let rightInterItemGap: CGFloat = 8
+    private static let addItemSpacing: CGFloat = 8
+    private static let leadingTrafficLightX: CGFloat = 96
+    private static let trailingEdgeInset: CGFloat = 8
+
+    private weak var splitViewController: NativeShellSplitView.Controller?
+    private weak var application: ApplicationWorkspace?
+    private weak var layout: Layout?
+    private weak var workspace: Workspace?
+    private weak var observedWindow: NSWindow?
+
+    let toolbar: NSToolbar
+    let activityState = ToolbarWindowActivityState(isActive: false)
+    var contrastOverride: Bool {
+        didSet {
+            guard contrastOverride != oldValue else { return }
+            leftToolsModel.contrastOverride = contrastOverride
+            rightToolsModel.contrastOverride = contrastOverride
+            editorTabsModel.contrastOverride = contrastOverride
+            updateSourceModeButtonAppearance()
+        }
+    }
+
+    private let leftToolsModel = ToolbarToolsHostModel(region: .left)
+    private let rightToolsModel = ToolbarToolsHostModel(region: .right)
+    private let editorTabsModel = ToolbarTabsHostModel()
+
+    private var buttons: [NSToolbarItem.Identifier: NSButton] = [:]
+    private var itemsByID: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
+    private var hostViews: [NSToolbarItem.Identifier: NSView] = [:]
+    private var hostWidthConstraints: [NSToolbarItem.Identifier: NSLayoutConstraint] = [:]
+    private var addGroupProbes: [Region: NonInterceptingProbeView] = [:]
+
+    private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
+    private var displayModeObservation: NSKeyValueObservation?
+    private var observedVaultRoot: String?
+    private var isSynchronizing = false
+    private var deferredSyncScheduled = false
+
+    private struct DesiredState {
+        let leftShown: Bool
+        let rightShown: Bool
+        let leftWidth: CGFloat
+        let rightWidth: CGFloat
+        let leftGroups: [PanelGroup]
+        let rightGroups: [PanelGroup]
+        let leftResolution: ToolbarToolSwitcherLayout.Resolution?
+        let rightResolution: ToolbarToolSwitcherLayout.Resolution?
+        let showsSourceMode: Bool
+        let showsEditorTabs: Bool
+        let showsReadEditToggle: Bool
+        let editorTabsWidth: CGFloat
+        let isReading: Bool
+        let isSourceMode: Bool
+    }
+
+    init(
+        splitViewController: NativeShellSplitView.Controller,
+        application: ApplicationWorkspace,
+        layout: Layout,
+        workspace: Workspace,
+        contrastOverride: Bool
+    ) {
+        self.splitViewController = splitViewController
+        self.application = application
+        self.layout = layout
+        self.workspace = workspace
+        self.contrastOverride = contrastOverride
+        leftToolsModel.contrastOverride = contrastOverride
+        rightToolsModel.contrastOverride = contrastOverride
+        editorTabsModel.contrastOverride = contrastOverride
+        toolbar = NSToolbar(identifier: "app.hortus.shell.toolbar.\(UUID().uuidString)")
         super.init()
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        toolbar.displayMode = application.showToolbarLabels ? .iconAndLabel : .iconOnly
+        toolbar.delegate = self
+        displayModeObservation = toolbar.observe(\.displayMode, options: [.old, .new]) { [weak self] _, change in
+            guard change.oldValue != change.newValue else { return }
+            MainActor.assumeIsolated {
+                self?.synchronize()
+                self?.scheduleDeferredSynchronize()
+            }
+        }
     }
 
-    override func responds(to selector: Selector!) -> Bool {
-        if super.responds(to: selector) { return true }
-        return MainActor.assumeIsolated { forwarding?.responds(to: selector) ?? false }
+    deinit {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
-    override func forwardingTarget(for selector: Selector!) -> Any? {
-        forwarding
+    func attach(to window: NSWindow) {
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        if window.toolbarStyle != .unified {
+            window.toolbarStyle = .unified
+        }
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if window.titlebarSeparatorStyle != .none {
+            window.titlebarSeparatorStyle = .none
+        }
+
+        if let application {
+            let desiredMode: NSToolbar.DisplayMode = application.showToolbarLabels ? .iconAndLabel : .iconOnly
+            if toolbar.displayMode != desiredMode {
+                toolbar.displayMode = desiredMode
+            }
+        }
+
+        if window.toolbar !== toolbar {
+            window.toolbar = toolbar
+            scheduleUnscrolledFileTreeHeaderSync()
+        }
+
+        if observedWindow !== window {
+            removeWindowObservers()
+            observedWindow = window
+            updateWindowActiveState(window.isKeyWindow)
+            let names: [Notification.Name] = [
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didResignKeyNotification,
+                NSWindow.didResizeNotification,
+                NSWindow.didEndLiveResizeNotification,
+            ]
+            windowObservers = names.map { name in
+                NotificationCenter.default.addObserver(
+                    forName: name,
+                    object: window,
+                    queue: .main
+                ) { [weak self] note in
+                    let noteName = note.name
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        switch noteName {
+                        case NSWindow.didBecomeKeyNotification:
+                            self.updateWindowActiveState(true)
+                        case NSWindow.didResignKeyNotification:
+                            self.updateWindowActiveState(false)
+                        case NSWindow.didResizeNotification, NSWindow.didEndLiveResizeNotification:
+                            self.synchronize()
+                        default:
+                            break
+                        }
+                    }
+                }
+            }
+        } else {
+            updateWindowActiveState(window.isKeyWindow)
+        }
+    }
+
+    private func removeWindowObservers() {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        windowObservers.removeAll()
+        observedWindow = nil
+    }
+
+    private func updateWindowActiveState(_ isActive: Bool) {
+        if activityState.isActive != isActive {
+            activityState.isActive = isActive
+        }
+        updateSourceModeButtonAppearance()
+    }
+
+    private func scheduleDeferredSynchronize() {
+        guard !deferredSyncScheduled else { return }
+        deferredSyncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.deferredSyncScheduled = false
+            self.synchronize()
+            self.syncUnscrolledFileTreeHeaders()
+        }
+    }
+
+    private func scheduleUnscrolledFileTreeHeaderSync() {
+        DispatchQueue.main.async { [weak self] in
+            self?.syncUnscrolledFileTreeHeaders()
+            DispatchQueue.main.async { [weak self] in
+                self?.syncUnscrolledFileTreeHeaders()
+            }
+        }
+    }
+
+    /// 工具栏首次挂载或 `.iconOnly ↔ .iconAndLabel` 切换引起顶栏安全区跃变时，若文件树仍位于顶部静止态，
+    /// 在本轮布局提交后向 `FileTreeScrollView` 补发一次 `0` 偏移，避免同帧 `inset -> -inset` 抖动卡住 `fileTreeHeader`。
+    private func syncUnscrolledFileTreeHeaders() {
+        guard let root = splitViewController?.splitView else { return }
+        func visit(_ view: NSView) {
+            if let scroll = view as? FileTreeScrollView {
+                let offset = max(0, scroll.contentView.bounds.origin.y + scroll.contentInsets.top)
+                if offset <= 1.0 {
+                    scroll.onScrollOffsetChange?(0)
+                }
+            }
+            for child in view.subviews {
+                visit(child)
+            }
+        }
+        visit(root)
+    }
+
+    func synchronize() {
+        guard !isSynchronizing else { return }
+        isSynchronizing = true
+        defer { isSynchronizing = false }
+
+        if let application {
+            let desiredMode: NSToolbar.DisplayMode = application.showToolbarLabels ? .iconAndLabel : .iconOnly
+            if toolbar.displayMode != desiredMode {
+                toolbar.displayMode = desiredMode
+            }
+        }
+        if let window = observedWindow {
+            updateWindowActiveState(window.isKeyWindow)
+        }
+        let currentRoot = workspace?.root
+        if observedVaultRoot != currentRoot {
+            observedVaultRoot = currentRoot
+            scheduleUnscrolledFileTreeHeaderSync()
+        }
+
+        let desired = computeDesiredState()
+        applyHostedModels(desired)
+        reconcileToolbarItems(desired)
+        updateDynamicButtonStates(desired)
+        updateHostWidths(desired)
+        ApplicationWorkspace.syncToolbarItemLabels(in: toolbar, isReading: desired.isReading)
+    }
+
+    // MARK: - 预算与宽度计算（仅依赖永久锚点 `left-panel` / `right-panel`，零阈值正反馈）
+
+    private func estimatedLabelWidth(_ text: String) -> CGFloat {
+        guard toolbar.displayMode == .iconAndLabel, !text.isEmpty else { return 0 }
+        let font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        return ceil((text as NSString).size(withAttributes: [.font: font]).width) + 8
+    }
+
+    private func leftFixedChromeWidth() -> CGFloat {
+        let estimatedSlot = max(Self.buttonSize, estimatedLabelWidth(L10n.string("Left Sidebar")))
+        let fallback = Self.leadingTrafficLightX + estimatedSlot + Self.leftInterItemGap
+        guard observedWindow != nil,
+              let panelButton = buttons[ItemID.leftPanel],
+              panelButton.window != nil else {
+            return fallback
+        }
+        let container = ToolbarGeometry.toolbarItemContainer(for: panelButton)
+        let rect = container.convert(container.bounds, to: nil)
+        guard rect.minX >= 60, rect.maxX >= 110, rect.maxX <= 240 else {
+            return fallback
+        }
+        let measured = rect.maxX + Self.leftInterItemGap
+        return toolbar.displayMode == .iconAndLabel ? max(measured, fallback - 4) : measured
+    }
+
+    private func rightFixedChromeWidth(windowWidth: CGFloat) -> CGFloat {
+        let estimatedSlot = max(Self.buttonSize, estimatedLabelWidth(L10n.string("Right Sidebar")))
+        let fallback = Self.trailingEdgeInset + estimatedSlot + Self.rightInterItemGap
+        guard observedWindow != nil,
+              let panelButton = buttons[ItemID.rightPanel],
+              panelButton.window != nil else {
+            return fallback
+        }
+        let container = ToolbarGeometry.toolbarItemContainer(for: panelButton)
+        let rect = container.convert(container.bounds, to: nil)
+        guard rect.maxX >= windowWidth - 28, rect.maxX <= windowWidth + 4, rect.minX > 0 else {
+            return fallback
+        }
+        let measured = (windowWidth - rect.minX) + Self.rightInterItemGap
+        return toolbar.displayMode == .iconAndLabel ? max(measured, fallback - 4) : measured
+    }
+
+    private func addButtonReservation() -> CGFloat {
+        let addSlot = max(ToolbarToolSwitcherLayout.addButtonWidth, estimatedLabelWidth(L10n.string("Add")))
+        return addSlot + Self.addItemSpacing
+    }
+
+    private func computeDesiredState() -> DesiredState {
+        let windowWidth = observedWindow?.frame.width ?? splitViewController?.splitView.bounds.width ?? 1320
+        let liveReady = splitViewController?.isReadyForLiveGeometry == true
+        let splitItems = splitViewController?.splitViewItems ?? []
+        let arranged = splitViewController?.splitView.arrangedSubviews ?? []
+
+        let leftShown: Bool
+        let rightShown: Bool
+        let leftWidth: CGFloat
+        let rightWidth: CGFloat
+        if liveReady, splitItems.count == 3, arranged.count == 3 {
+            let modelLeftShown = layout?.isShown(.left) ?? true
+            let modelRightShown = layout?.isShown(.right) ?? true
+            leftShown = !splitItems[0].isCollapsed && modelLeftShown
+            rightShown = !splitItems[2].isCollapsed && modelRightShown
+            leftWidth = leftShown ? arranged[0].frame.width : 0
+            rightWidth = rightShown ? arranged[2].frame.width : 0
+        } else {
+            leftShown = layout?.isShown(.left) ?? true
+            rightShown = layout?.isShown(.right) ?? true
+            leftWidth = leftShown ? (layout?.size[.left] ?? Layout.defaultSidebarWidth) : 0
+            rightWidth = rightShown ? (layout?.size[.right] ?? Layout.defaultSidebarWidth) : 0
+        }
+
+        let leftGroups = leftShown ? (layout?.availableGroups(in: .left) ?? []) : []
+        let rightGroups = rightShown ? (layout?.availableGroups(in: .right) ?? []) : []
+        let addReservation = addButtonReservation()
+
+        let leftResolution: ToolbarToolSwitcherLayout.Resolution? = leftGroups.isEmpty ? nil : {
+            let budget = ToolbarToolSwitcherLayout.availableWidth(
+                for: .left,
+                sidebarWidth: leftWidth,
+                fixedChromeWidth: leftFixedChromeWidth()
+            )
+            return ToolbarToolSwitcherLayout.resolve(
+                availableWidth: budget,
+                groupedTools: leftGroups.map(\.tabs),
+                selections: leftGroups.map(\.selected),
+                active: layout?.lastSelectedTool,
+                addReservation: addReservation
+            )
+        }()
+
+        let rightResolution: ToolbarToolSwitcherLayout.Resolution? = rightGroups.isEmpty ? nil : {
+            let budget = ToolbarToolSwitcherLayout.availableWidth(
+                for: .right,
+                sidebarWidth: rightWidth,
+                fixedChromeWidth: rightFixedChromeWidth(windowWidth: windowWidth)
+            )
+            return ToolbarToolSwitcherLayout.resolve(
+                availableWidth: budget,
+                groupedTools: rightGroups.map(\.tabs),
+                selections: rightGroups.map(\.selected),
+                active: layout?.lastSelectedTool,
+                addReservation: addReservation
+            )
+        }()
+
+        let tabs = workspace?.tabs ?? []
+        let hasTabs = !tabs.isEmpty
+        let document = workspace?.current?.document
+        let showsSourceMode = hasTabs && document?.isMarkdown == true
+        let showsReadEditToggle = hasTabs && document != nil
+        let isReading = document?.reading ?? true
+        let isSourceMode = document?.sourceMode ?? false
+
+        let centerLeading = leftShown ? (leftWidth + 12) : (leftFixedChromeWidth() + 8)
+        let centerTrailing = windowWidth - (rightShown ? (rightWidth + 12) : (rightFixedChromeWidth(windowWidth: windowWidth) + 8))
+        let centerSpan = max(0, centerTrailing - centerLeading)
+        let sourceSlot: CGFloat = showsSourceMode
+            ? max(44, estimatedLabelWidth(L10n.string("Source")) + 8)
+            : 0
+        let readEditSlot: CGFloat = showsReadEditToggle
+            ? max(44, max(estimatedLabelWidth(L10n.string("Editing")), estimatedLabelWidth(L10n.string("Reading"))) + 8)
+            : 0
+        let maxTabsBudget = max(48, floor(centerSpan - sourceSlot - readEditSlot - 16))
+        let editorTabsWidth = Self.computeEditorTabsWidth(tabs: tabs, maxBudget: maxTabsBudget)
+
+        return DesiredState(
+            leftShown: leftShown,
+            rightShown: rightShown,
+            leftWidth: leftWidth,
+            rightWidth: rightWidth,
+            leftGroups: leftGroups,
+            rightGroups: rightGroups,
+            leftResolution: leftResolution,
+            rightResolution: rightResolution,
+            showsSourceMode: showsSourceMode,
+            showsEditorTabs: hasTabs,
+            showsReadEditToggle: showsReadEditToggle,
+            editorTabsWidth: editorTabsWidth,
+            isReading: isReading,
+            isSourceMode: isSourceMode
+        )
+    }
+
+    private static func computeEditorTabsWidth(tabs: [NoteTab], maxBudget: CGFloat) -> CGFloat {
+        guard !tabs.isEmpty else { return 0 }
+        let horizontalInset: CGFloat = 3
+        let innerBudget = max(1, maxBudget - horizontalInset * 2)
+        if tabs.count == 1, let only = tabs.first {
+            let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+            let titleWidth = ceil((only.title as NSString).size(withAttributes: [.font: font]).width)
+            let single = TopbarTabsLayout.singleTabWidth(availableWidth: innerBudget, titleWidth: titleWidth)
+            return min(maxBudget, single + horizontalInset * 2)
+        }
+        let rail = TopbarTabsLayout.multiRailWidth(tabCount: tabs.count, availableWidth: innerBudget)
+        return min(maxBudget, rail + horizontalInset * 2)
+    }
+
+    // MARK: - 分区差量协调（永久锁定 `.sidebarTrackingSeparator` / `.inspectorTrackingSeparator` 原位）
+
+    private func reconcileToolbarItems(_ desired: DesiredState) {
+        guard let sidebarSepIndex = toolbar.items.firstIndex(where: { $0.itemIdentifier == .sidebarTrackingSeparator }),
+              let inspectorSepIndex = toolbar.items.firstIndex(where: { $0.itemIdentifier == .inspectorTrackingSeparator }),
+              sidebarSepIndex < inspectorSepIndex else {
+            return
+        }
+
+        let wantsLeftTools = desired.leftResolution != nil
+        let wantsLeftAdd = desired.leftResolution?.mode == .full
+        let wantsRightAdd = desired.rightResolution?.mode == .full
+        let wantsRightTools = desired.rightResolution != nil
+
+        // 1. 左侧栏区间 [0 ..< sidebarSepIndex]：仅增删 left-tools / left-add，绝不触碰 left-panel 与 .sidebarTrackingSeparator
+        reconcilePresence(ItemID.leftAdd, want: wantsLeftAdd) { items in
+            items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator }
+        }
+        reconcilePresence(ItemID.leftTools, want: wantsLeftTools) { items in
+            if let addIdx = items.firstIndex(where: { $0.itemIdentifier == ItemID.leftAdd }) {
+                return addIdx
+            }
+            return items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator }
+        }
+
+        // 2. 中间正文列区间 (sidebarSepIndex ..< inspectorSepIndex)：保持双 .flexibleSpace 稳定居中
+        reconcilePresence(ItemID.sourceMode, want: desired.showsSourceMode) { items in
+            items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator }.map { $0 + 1 }
+        }
+        reconcilePresence(ItemID.editorTabs, want: desired.showsEditorTabs) { items in
+            guard let sIdx = items.firstIndex(where: { $0.itemIdentifier == .sidebarTrackingSeparator }),
+                  let iIdx = items.firstIndex(where: { $0.itemIdentifier == .inspectorTrackingSeparator }),
+                  sIdx < iIdx else { return nil }
+            let centerFlex = items.indices.filter {
+                $0 > sIdx && $0 < iIdx && items[$0].itemIdentifier == .flexibleSpace
+            }
+            if let firstFlex = centerFlex.first {
+                return firstFlex + 1
+            }
+            return iIdx
+        }
+        reconcilePresence(ItemID.readEditToggle, want: desired.showsReadEditToggle) { items in
+            items.firstIndex { $0.itemIdentifier == .inspectorTrackingSeparator }
+        }
+
+        // 3. 右侧栏区间 (inspectorSepIndex ..< end)：仅在 .flexibleSpace 与 right-panel 间增删 right-add / right-tools
+        reconcilePresence(ItemID.rightAdd, want: wantsRightAdd) { items in
+            if let toolsIdx = items.firstIndex(where: { $0.itemIdentifier == ItemID.rightTools }) {
+                return toolsIdx
+            }
+            return items.firstIndex { $0.itemIdentifier == ItemID.rightPanel }
+        }
+        reconcilePresence(ItemID.rightTools, want: wantsRightTools) { items in
+            items.firstIndex { $0.itemIdentifier == ItemID.rightPanel }
+        }
+    }
+
+    private func reconcilePresence(
+        _ id: NSToolbarItem.Identifier,
+        want: Bool,
+        insertionIndex: ([NSToolbarItem]) -> Int?
+    ) {
+        let existingIndex = toolbar.items.firstIndex { $0.itemIdentifier == id }
+        if want {
+            if existingIndex == nil, let targetIndex = insertionIndex(toolbar.items) {
+                toolbar.insertItem(withItemIdentifier: id, at: targetIndex)
+            }
+        } else if let existingIndex {
+            toolbar.removeItem(at: existingIndex)
+        }
+    }
+
+    private static func groupsMatch(_ lhs: [PanelGroup], _ rhs: [PanelGroup]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (a, b) in zip(lhs, rhs) {
+            if a.id != b.id || a.tabs != b.tabs || a.selected != b.selected {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func applyHostedModels(_ desired: DesiredState) {
+        if let leftRes = desired.leftResolution {
+            if !Self.groupsMatch(leftToolsModel.groups, desired.leftGroups) {
+                leftToolsModel.groups = desired.leftGroups
+            }
+            if leftToolsModel.resolution != leftRes {
+                leftToolsModel.resolution = leftRes
+            }
+        }
+        if let rightRes = desired.rightResolution {
+            if !Self.groupsMatch(rightToolsModel.groups, desired.rightGroups) {
+                rightToolsModel.groups = desired.rightGroups
+            }
+            if rightToolsModel.resolution != rightRes {
+                rightToolsModel.resolution = rightRes
+            }
+        }
+        if desired.showsEditorTabs, abs(editorTabsModel.maximumWidth - desired.editorTabsWidth) > 0.25 {
+            editorTabsModel.maximumWidth = desired.editorTabsWidth
+        }
+    }
+
+    private func updateHostWidths(_ desired: DesiredState) {
+        if let leftRes = desired.leftResolution {
+            updateHostWidth(for: ItemID.leftTools, width: max(1, leftRes.capsuleWidth))
+        }
+        if let rightRes = desired.rightResolution {
+            updateHostWidth(for: ItemID.rightTools, width: max(1, rightRes.capsuleWidth))
+        }
+        if desired.showsEditorTabs {
+            updateHostWidth(for: ItemID.editorTabs, width: max(1, desired.editorTabsWidth))
+        }
+    }
+
+    private func updateHostWidth(for id: NSToolbarItem.Identifier, width: CGFloat) {
+        guard let constraint = hostWidthConstraints[id],
+              abs(constraint.constant - width) > 0.25 else { return }
+        constraint.constant = width
+        if let host = hostViews[id] {
+            host.invalidateIntrinsicContentSize()
+            host.needsUpdateConstraints = true
+            host.needsLayout = true
+        }
+    }
+
+    private func updateDynamicButtonStates(_ desired: DesiredState) {
+        if let sourceButton = buttons[ItemID.sourceMode] {
+            updateSourceModeButtonAppearance(sourceButton: sourceButton, active: desired.isSourceMode)
+        }
+        if let readEditButton = buttons[ItemID.readEditToggle] {
+            let symbol = desired.isReading ? "pencil" : "book"
+            let label = desired.isReading ? L10n.string("Editing") : L10n.string("Reading")
+            let axLabel = desired.isReading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading")
+            let help = desired.isReading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E")
+            let image = Self.templateSymbol(symbol, description: axLabel)
+            if readEditButton.image?.accessibilityDescription != image?.accessibilityDescription
+                || readEditButton.toolTip != help {
+                readEditButton.image = image
+                readEditButton.toolTip = help
+                readEditButton.setAccessibilityLabel(axLabel)
+            }
+            if let item = itemsByID[ItemID.readEditToggle], item.label != label {
+                item.label = label
+                item.paletteLabel = label
+            }
+        }
+        syncAddGroupProbe(for: .left, groups: desired.leftGroups)
+        syncAddGroupProbe(for: .right, groups: desired.rightGroups)
+    }
+
+    private func syncAddGroupProbe(for region: Region, groups: [PanelGroup]) {
+        guard let probe = addGroupProbes[region] else { return }
+        if let first = groups.first {
+            probe.identifier = NSUserInterfaceItemIdentifier("group-add-" + first.id.uuidString)
+        } else {
+            probe.identifier = nil
+        }
+    }
+
+    private func updateSourceModeButtonAppearance(sourceButton: NSButton? = nil, active: Bool? = nil) {
+        guard let button = sourceButton ?? buttons[ItemID.sourceMode] else { return }
+        let isActive = active ?? (workspace?.current?.document?.sourceMode ?? false)
+        let increased = contrastOverride
+            || (observedWindow?.effectiveAppearance.name == .accessibilityHighContrastAqua)
+            || (observedWindow?.effectiveAppearance.name == .accessibilityHighContrastDarkAqua)
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        button.contentTintColor = ChromePalette.nsToolbarActiveAccentTint(
+            active: isActive,
+            windowActive: activityState.isActive,
+            increasedContrast: increased
+        )
+        button.setAccessibilityValue(isActive ? 1 : 0)
+    }
+
+    // MARK: - NSToolbarDelegate
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        let desired = computeDesiredState()
+        applyHostedModels(desired)
+        var ids: [NSToolbarItem.Identifier] = [ItemID.leftPanel]
+        if desired.leftResolution != nil {
+            ids.append(ItemID.leftTools)
+            if desired.leftResolution?.mode == .full {
+                ids.append(ItemID.leftAdd)
+            }
+        }
+        ids.append(.sidebarTrackingSeparator)
+        if desired.showsSourceMode {
+            ids.append(ItemID.sourceMode)
+        }
+        ids.append(.flexibleSpace)
+        if desired.showsEditorTabs {
+            ids.append(ItemID.editorTabs)
+        }
+        ids.append(.flexibleSpace)
+        if desired.showsReadEditToggle {
+            ids.append(ItemID.readEditToggle)
+        }
+        ids.append(.inspectorTrackingSeparator)
+        ids.append(.flexibleSpace)
+        if desired.rightResolution != nil {
+            if desired.rightResolution?.mode == .full {
+                ids.append(ItemID.rightAdd)
+            }
+            ids.append(ItemID.rightTools)
+        }
+        ids.append(ItemID.rightPanel)
+        return ids
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [
+            ItemID.leftPanel, ItemID.leftTools, ItemID.leftAdd,
+            .sidebarTrackingSeparator,
+            ItemID.sourceMode, .flexibleSpace, ItemID.editorTabs, ItemID.readEditToggle,
+            .inspectorTrackingSeparator,
+            ItemID.rightAdd, ItemID.rightTools, ItemID.rightPanel,
+            .space,
+        ]
     }
 
     func toolbar(
@@ -666,32 +1196,379 @@ private final class ToolbarTrackingSeparatorDelegate: NSObject, NSToolbarDelegat
         itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
-        if itemIdentifier == .sidebarTrackingSeparator, let splitView {
+        switch itemIdentifier {
+        case .sidebarTrackingSeparator:
+            guard let splitView = splitViewController?.splitView else { return nil }
             return NSTrackingSeparatorToolbarItem(
                 identifier: .sidebarTrackingSeparator,
                 splitView: splitView,
                 dividerIndex: 0
             )
-        }
-        if itemIdentifier == .inspectorTrackingSeparator, let splitView, splitView.arrangedSubviews.count >= 3 {
+        case .inspectorTrackingSeparator:
+            guard let splitView = splitViewController?.splitView,
+                  splitView.arrangedSubviews.count >= 3 else { return nil }
             return NSTrackingSeparatorToolbarItem(
                 identifier: .inspectorTrackingSeparator,
                 splitView: splitView,
                 dividerIndex: 1
             )
+        case ItemID.leftPanel:
+            return makeSidebarToggleItem(
+                id: itemIdentifier,
+                region: .left,
+                symbol: "sidebar.left",
+                label: L10n.string("Left Sidebar"),
+                help: L10n.string("Left Sidebar ⌃⌘S"),
+                probeID: "toolbar-left-panel",
+                action: #selector(toggleLeftSidebar),
+                track: flag
+            )
+        case ItemID.rightPanel:
+            return makeSidebarToggleItem(
+                id: itemIdentifier,
+                region: .right,
+                symbol: "sidebar.right",
+                label: L10n.string("Right Sidebar"),
+                help: L10n.string("Right Sidebar ⌥⌘I"),
+                probeID: "toolbar-right-panel",
+                action: #selector(toggleRightSidebar),
+                track: flag
+            )
+        case ItemID.leftAdd:
+            return makeAddItem(
+                id: itemIdentifier,
+                region: .left,
+                probeID: "toolbar-left-add",
+                action: #selector(openLeftAddMenu(_:)),
+                track: flag
+            )
+        case ItemID.rightAdd:
+            return makeAddItem(
+                id: itemIdentifier,
+                region: .right,
+                probeID: "toolbar-right-add",
+                action: #selector(openRightAddMenu(_:)),
+                track: flag
+            )
+        case ItemID.sourceMode:
+            let item = makeStandardButtonItem(
+                id: itemIdentifier,
+                symbol: "chevron.left.forwardslash.chevron.right",
+                label: L10n.string("Source"),
+                accessibilityLabel: L10n.string("Source Mode"),
+                accessibilityID: "source-mode-toggle",
+                help: L10n.string("Source Mode ⌘/"),
+                probeID: "toolbar-source-mode",
+                action: #selector(toggleSourceMode),
+                track: flag
+            )
+            if flag, let button = item.view as? NSButton {
+                updateSourceModeButtonAppearance(sourceButton: button)
+            }
+            return item
+        case ItemID.readEditToggle:
+            let reading = workspace?.current?.document?.reading ?? true
+            let item = makeStandardButtonItem(
+                id: itemIdentifier,
+                symbol: reading ? "pencil" : "book",
+                label: reading ? L10n.string("Editing") : L10n.string("Reading"),
+                accessibilityLabel: reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
+                accessibilityID: "read-edit-toggle",
+                help: reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"),
+                probeID: "toolbar-read-edit-toggle",
+                action: #selector(toggleReadEditView),
+                track: flag
+            )
+            item.possibleLabels = [L10n.string("Editing"), L10n.string("Reading")]
+            return item
+        case ItemID.leftTools:
+            return makeToolsHostItem(id: itemIdentifier, model: leftToolsModel, track: flag)
+        case ItemID.rightTools:
+            return makeToolsHostItem(id: itemIdentifier, model: rightToolsModel, track: flag)
+        case ItemID.editorTabs:
+            return makeEditorTabsHostItem(id: itemIdentifier, track: flag)
+        default:
+            return nil
         }
-        return forwarding?.toolbar?(toolbar, itemForItemIdentifier: itemIdentifier, willBeInsertedIntoToolbar: flag)
     }
 
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        var ids = forwarding?.toolbarAllowedItemIdentifiers?(toolbar) ?? []
-        if !ids.contains(.sidebarTrackingSeparator) { ids.append(.sidebarTrackingSeparator) }
-        if !ids.contains(.inspectorTrackingSeparator) { ids.append(.inspectorTrackingSeparator) }
-        return ids
+    func toolbarDidRemoveItem(_ notification: Notification) {
+        guard let item = notification.userInfo?["item"] as? NSToolbarItem else { return }
+        let id = item.itemIdentifier
+        if itemsByID[id] === item {
+            itemsByID.removeValue(forKey: id)
+            buttons.removeValue(forKey: id)
+            hostViews.removeValue(forKey: id)
+            hostWidthConstraints.removeValue(forKey: id)
+            if id == ItemID.leftAdd { addGroupProbes.removeValue(forKey: .left) }
+            if id == ItemID.rightAdd { addGroupProbes.removeValue(forKey: .right) }
+        }
     }
 
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        forwarding?.toolbarDefaultItemIdentifiers?(toolbar) ?? []
+    // MARK: - 控件工厂
+
+    private static func templateSymbol(_ name: String, description: String) -> NSImage? {
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: description)
+        image?.isTemplate = true
+        return image
+    }
+
+    private func configureToolbarButton(
+        _ button: NSButton,
+        symbol: String,
+        accessibilityLabel: String,
+        accessibilityID: String?,
+        help: String,
+        probeID: String,
+        action: Selector
+    ) {
+        button.bezelStyle = .toolbar
+        button.isBordered = true
+        button.imagePosition = .imageOnly
+        button.image = Self.templateSymbol(symbol, description: accessibilityLabel)
+        button.target = self
+        button.action = action
+        button.toolTip = help
+        button.refusesFirstResponder = true
+        button.identifier = NSUserInterfaceItemIdentifier(probeID)
+        button.setAccessibilityLabel(accessibilityLabel)
+        if let accessibilityID {
+            button.setAccessibilityIdentifier(accessibilityID)
+        }
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: Self.buttonSize),
+            button.heightAnchor.constraint(equalToConstant: Self.buttonSize),
+        ])
+    }
+
+    private func makeStandardButtonItem(
+        id: NSToolbarItem.Identifier,
+        symbol: String,
+        label: String,
+        accessibilityLabel: String,
+        accessibilityID: String?,
+        help: String,
+        probeID: String,
+        action: Selector,
+        track: Bool
+    ) -> NSToolbarItem {
+        let item = NSToolbarItem(itemIdentifier: id)
+        let button = NSButton()
+        configureToolbarButton(
+            button,
+            symbol: symbol,
+            accessibilityLabel: accessibilityLabel,
+            accessibilityID: accessibilityID,
+            help: help,
+            probeID: probeID,
+            action: action
+        )
+        item.view = button
+        item.isBordered = true
+        item.isNavigational = false
+        item.label = label
+        item.paletteLabel = label
+        item.toolTip = help
+        if track {
+            itemsByID[id] = item
+            buttons[id] = button
+        }
+        return item
+    }
+
+    private func makeSidebarToggleItem(
+        id: NSToolbarItem.Identifier,
+        region: Region,
+        symbol: String,
+        label: String,
+        help: String,
+        probeID: String,
+        action: Selector,
+        track: Bool
+    ) -> NSToolbarItem {
+        let item = NSToolbarItem(itemIdentifier: id)
+        let button = ToolbarDropButton(region: region, layout: layout) { [weak self] in
+            self?.synchronize()
+            self?.scheduleDeferredSynchronize()
+        }
+        configureToolbarButton(
+            button,
+            symbol: symbol,
+            accessibilityLabel: region.title,
+            accessibilityID: nil,
+            help: help,
+            probeID: probeID,
+            action: action
+        )
+        item.view = button
+        item.isBordered = true
+        item.isNavigational = false
+        item.label = label
+        item.paletteLabel = label
+        item.toolTip = help
+        if track {
+            itemsByID[id] = item
+            buttons[id] = button
+        }
+        return item
+    }
+
+    private func makeAddItem(
+        id: NSToolbarItem.Identifier,
+        region: Region,
+        probeID: String,
+        action: Selector,
+        track: Bool
+    ) -> NSToolbarItem {
+        let label = L10n.string("Add")
+        let item = makeStandardButtonItem(
+            id: id,
+            symbol: "plus",
+            label: label,
+            accessibilityLabel: label,
+            accessibilityID: "group-add-button",
+            help: label,
+            probeID: probeID,
+            action: action,
+            track: track
+        )
+        if let button = item.view as? NSButton {
+            let probe = NonInterceptingProbeView(frame: .zero)
+            probe.translatesAutoresizingMaskIntoConstraints = false
+            button.addSubview(probe)
+            NSLayoutConstraint.activate([
+                probe.leadingAnchor.constraint(equalTo: button.leadingAnchor),
+                probe.trailingAnchor.constraint(equalTo: button.trailingAnchor),
+                probe.topAnchor.constraint(equalTo: button.topAnchor),
+                probe.bottomAnchor.constraint(equalTo: button.bottomAnchor),
+            ])
+            if let first = layout?.availableGroups(in: region).first {
+                probe.identifier = NSUserInterfaceItemIdentifier("group-add-" + first.id.uuidString)
+            }
+            if track {
+                addGroupProbes[region] = probe
+            }
+        }
+        return item
+    }
+
+    private func makeToolsHostItem(
+        id: NSToolbarItem.Identifier,
+        model: ToolbarToolsHostModel,
+        track: Bool
+    ) -> NSToolbarItem? {
+        guard let application, let layout, let workspace else { return nil }
+        let item = NSToolbarItem(itemIdentifier: id)
+        let host = NSHostingView(
+            rootView: HostedToolbarToolsView(
+                model: model,
+                activity: activityState,
+                application: application,
+                layout: layout,
+                workspace: workspace
+            )
+        )
+        host.translatesAutoresizingMaskIntoConstraints = false
+        let widthConstraint = host.widthAnchor.constraint(equalToConstant: max(1, model.resolution.capsuleWidth))
+        let heightConstraint = host.heightAnchor.constraint(equalToConstant: Self.buttonSize)
+        NSLayoutConstraint.activate([widthConstraint, heightConstraint])
+        item.view = host
+        item.isBordered = false
+        item.isNavigational = false
+        let label = L10n.string("Tools")
+        item.label = label
+        item.paletteLabel = label
+        if track {
+            itemsByID[id] = item
+            hostViews[id] = host
+            hostWidthConstraints[id] = widthConstraint
+        }
+        return item
+    }
+
+    private func makeEditorTabsHostItem(
+        id: NSToolbarItem.Identifier,
+        track: Bool
+    ) -> NSToolbarItem? {
+        guard let application, let layout, let workspace else { return nil }
+        let item = NSToolbarItem(itemIdentifier: id)
+        let host = NSHostingView(
+            rootView: HostedToolbarTabsView(
+                model: editorTabsModel,
+                activity: activityState,
+                application: application,
+                layout: layout,
+                workspace: workspace
+            )
+        )
+        host.translatesAutoresizingMaskIntoConstraints = false
+        let widthConstraint = host.widthAnchor.constraint(equalToConstant: max(1, editorTabsModel.maximumWidth))
+        let heightConstraint = host.heightAnchor.constraint(equalToConstant: Self.buttonSize)
+        NSLayoutConstraint.activate([widthConstraint, heightConstraint])
+        item.view = host
+        item.isBordered = false
+        item.isNavigational = false
+        item.label = ""
+        item.paletteLabel = ""
+        if track {
+            itemsByID[id] = item
+            hostViews[id] = host
+            hostWidthConstraints[id] = widthConstraint
+        }
+        return item
+    }
+
+    // MARK: - 交互动作
+
+    @objc private func toggleLeftSidebar() {
+        workspace?.toggleRegion(.left)
+        synchronize()
+        scheduleDeferredSynchronize()
+    }
+
+    @objc private func toggleRightSidebar() {
+        workspace?.toggleRegion(.right)
+        synchronize()
+        scheduleDeferredSynchronize()
+    }
+
+    @objc private func openLeftAddMenu(_ sender: NSButton) {
+        popUpAddMenu(in: .left, from: sender)
+    }
+
+    @objc private func openRightAddMenu(_ sender: NSButton) {
+        popUpAddMenu(in: .right, from: sender)
+    }
+
+    private func popUpAddMenu(in region: Region, from button: NSButton) {
+        guard let layout, let workspace else { return }
+        let menu = SidebarToolMenu.picker(
+            in: region,
+            listsTools: false,
+            layout: layout,
+            workspace: workspace
+        ) { [weak self, weak application] in
+            SidebarToolMenu.synchronize(application)
+            self?.synchronize()
+            self?.scheduleDeferredSynchronize()
+        }
+        menu.popUp(
+            positioning: nil,
+            at: NSPoint(x: 0, y: button.isFlipped ? button.bounds.maxY : button.bounds.minY),
+            in: button
+        )
+    }
+
+    @objc private func toggleSourceMode() {
+        workspace?.toggleSourceMode()
+        synchronize()
+    }
+
+    @objc private func toggleReadEditView() {
+        workspace?.toggleView()
+        synchronize()
+        scheduleDeferredSynchronize()
     }
 }
 
