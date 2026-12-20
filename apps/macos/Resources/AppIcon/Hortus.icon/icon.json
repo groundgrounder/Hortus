@@ -1,38 +1,52 @@
 {
   "fill": {
-    "solid": "extended-srgb:0.11765,0.24706,0.18824,1.00000"
+    "linear-gradient": [
+      "extended-srgb:0.20784,0.40784,0.30980,1.00000",
+      "extended-srgb:0.10588,0.23137,0.17255,1.00000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.5,
+        "y": 0.0
+      },
+      "stop": {
+        "x": 0.5,
+        "y": 1.0
+      }
+    }
   },
+  "fill-specializations": [
+    {
+      "appearance": "dark",
+      "value": "system-dark"
+    }
+  ],
   "groups": [
     {
+      "name": "Veins",
+      "lighting": "combined",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.18
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.08
+      },
       "layers": [
         {
-          "image-name": "3-veins.svg",
           "name": "3-veins",
+          "image-name": "3-veins.svg",
           "glass": false,
-          "position": {
-            "scale": 1,
-            "translation-in-points": [
-              0,
-              0
-            ]
-          }
-        },
-        {
-          "image-name": "2-leaf.svg",
-          "name": "2-leaf",
-          "glass": false,
-          "position": {
-            "scale": 1,
-            "translation-in-points": [
-              0,
-              0
-            ]
-          }
-        },
-        {
-          "image-name": "1-background.svg",
-          "name": "1-background",
-          "glass": false,
+          "fill-specializations": [
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "extended-srgb:0.86667,0.93333,0.88627,1.00000"
+              }
+            }
+          ],
           "position": {
             "scale": 1,
             "translation-in-points": [
@@ -41,8 +55,71 @@
             ]
           }
         }
-      ],
-      "name": "Leaf page"
+      ]
+    },
+    {
+      "name": "Leaf",
+      "lighting": "individual",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.55
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.24
+      },
+      "layers": [
+        {
+          "name": "2-leaf",
+          "image-name": "2-leaf.svg",
+          "glass": true,
+          "fill": {
+            "linear-gradient": [
+              "extended-srgb:0.97647,0.96078,0.91765,1.00000",
+              "extended-srgb:0.91765,0.89412,0.83137,1.00000"
+            ],
+            "orientation": {
+              "start": {
+                "x": 0.5,
+                "y": 0.0
+              },
+              "stop": {
+                "x": 0.5,
+                "y": 1.0
+              }
+            }
+          },
+          "fill-specializations": [
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.32157,0.64706,0.47059,1.00000",
+                  "extended-srgb:0.18039,0.44706,0.31373,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.5,
+                    "y": 0.0
+                  },
+                  "stop": {
+                    "x": 0.5,
+                    "y": 1.0
+                  }
+                }
+              }
+            }
+          ],
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        }
+      ]
     }
   ],
   "supported-platforms": {
