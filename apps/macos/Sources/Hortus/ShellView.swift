@@ -20,6 +20,7 @@ struct ShellView: View {
                 contrastOverride: contrastOverride,
                 toolbarSyncToken: toolbarSyncToken
             )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
             edgeDropZones
             QuickOpenOverlay()
@@ -173,6 +174,34 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
 
     func updateNSViewController(_ controller: Controller, context: Context) {
         controller.sync(layout: layout, contrastOverride: contrastOverride)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsViewController: Controller,
+        context: Context
+    ) -> CGSize? {
+        let contentSize = nsViewController.view.window?.contentView?.bounds.size
+        let frameSize = nsViewController.view.window?.frame.size
+        let fallbackWidth = [contentSize?.width, frameSize?.width, nsViewController.view.bounds.width]
+            .compactMap { $0 }
+            .first { $0.isFinite && $0 > 0 } ?? 900
+        let fallbackHeight = [contentSize?.height, frameSize?.height, nsViewController.view.bounds.height]
+            .compactMap { $0 }
+            .first { $0.isFinite && $0 > 0 } ?? 560
+        let width: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            width = max(0, proposedWidth)
+        } else {
+            width = fallbackWidth
+        }
+        let height: CGFloat
+        if let proposedHeight = proposal.height, proposedHeight.isFinite {
+            height = max(0, proposedHeight)
+        } else {
+            height = fallbackHeight
+        }
+        return CGSize(width: width, height: height)
     }
 
     @MainActor

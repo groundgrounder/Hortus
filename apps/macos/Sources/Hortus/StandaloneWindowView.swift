@@ -45,6 +45,7 @@ struct StandaloneWindowView: View {
 
     var body: some View {
         StandaloneNativeSplitView(controller: controller)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
             .toolbar { toolbarItems }
             .toolbar(removing: .title)
@@ -366,6 +367,34 @@ struct StandaloneNativeSplitView: NSViewControllerRepresentable {
 
     func updateNSViewController(_ nsViewController: Host, context: Context) {
         nsViewController.sync(controller: controller)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsViewController: Host,
+        context: Context
+    ) -> CGSize? {
+        let contentSize = nsViewController.view.window?.contentView?.bounds.size
+        let frameSize = nsViewController.view.window?.frame.size
+        let fallbackWidth = [contentSize?.width, frameSize?.width, nsViewController.view.bounds.width]
+            .compactMap { $0 }
+            .first { $0.isFinite && $0 > 0 } ?? StandaloneToolbarLayout.defaultWindowWidth
+        let fallbackHeight = [contentSize?.height, frameSize?.height, nsViewController.view.bounds.height]
+            .compactMap { $0 }
+            .first { $0.isFinite && $0 > 0 } ?? StandaloneToolbarLayout.defaultWindowHeight
+        let width: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            width = max(0, proposedWidth)
+        } else {
+            width = fallbackWidth
+        }
+        let height: CGFloat
+        if let proposedHeight = proposal.height, proposedHeight.isFinite {
+            height = max(0, proposedHeight)
+        } else {
+            height = fallbackHeight
+        }
+        return CGSize(width: width, height: height)
     }
 
     @MainActor

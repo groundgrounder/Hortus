@@ -517,11 +517,15 @@ struct M33aTests {
         #expect(shellSource.contains("NSTrackingSeparatorToolbarItem("))
         #expect(shellSource.contains("identifier: .sidebarTrackingSeparator"))
         #expect(shellSource.contains("identifier: .inspectorTrackingSeparator"))
+        #expect(shellSource.contains("func sizeThatFits("), "NativeShellSplitView 必须实现 sizeThatFits 防止拖拽约束期按 fittingSize 收缩")
+        #expect(shellSource.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)\n            .ignoresSafeArea()"), "ShellView 必须为 NativeShellSplitView 显式铺满父容器")
 
         let standaloneSource = try String(contentsOf: sourcesDir.appendingPathComponent("StandaloneWindowView.swift"), encoding: .utf8)
         #expect(!standaloneSource.contains(".toolbarBackgroundVisibility(.hidden, for: .windowToolbar)"), "StandaloneWindowView 不得隐藏原生顶栏模糊背景")
         #expect(standaloneSource.contains("detailHost.sizingOptions = []"))
         #expect(standaloneSource.contains("outlineHost.sizingOptions = []"))
+        #expect(standaloneSource.contains("func sizeThatFits("), "StandaloneNativeSplitView 必须实现 sizeThatFits 防止拖拽约束期按 fittingSize 收缩")
+        #expect(standaloneSource.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)\n            .ignoresSafeArea()"), "StandaloneWindowView 必须为 StandaloneNativeSplitView 显式铺满父容器")
 
         let regionSource = try String(contentsOf: sourcesDir.appendingPathComponent("RegionView.swift"), encoding: .utf8)
         let controlRange = try #require(regionSource.range(of: "struct ToolbarControlButton: View"))
@@ -1559,6 +1563,336 @@ struct M33aTests {
         standaloneSplit.endUserDividerDrag(commitCurrentState: true)
         #expect(standaloneSplit.isUserDraggingDivider == false)
         #expect(abs(standaloneController.outlineWidth - 320) <= 1.0)
+
+        await standaloneApp.closeStandaloneAfterPromotion(standaloneController)
+    }
+
+    @Test func dividerDragConstraintsNeverShrinkOrCenterSplitViewInMainAndStandaloneWindows() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let fixture = try CloseTests.Fixture()
+        defer { fixture.cleanup() }
+
+        func findViewController<T: NSViewController>(_ type: T.Type, in view: NSView) -> T? {
+            if let hit = view.nextResponder as? T { return hit }
+            for child in view.subviews {
+                if let hit = findViewController(type, in: child) { return hit }
+            }
+            return nil
+        }
+
+        func assertSplitFillsWindow(
+            _ splitView: NSSplitView,
+            in window: NSWindow,
+            expectedWindowSize: CGSize,
+            tag: String
+        ) {
+            let rectInWindow = splitView.convert(splitView.bounds, to: nil)
+            let windowWidth = window.frame.width
+            let windowHeight = window.frame.height
+            let rightGap = windowWidth - rectInWindow.maxX
+            #expect(
+                abs(windowWidth - expectedWindowSize.width) <= 0.5,
+                "\(tag): window width=\(windowWidth) expected \(expectedWindowSize.width)"
+            )
+            #expect(
+                abs(windowHeight - expectedWindowSize.height) <= 0.5,
+                "\(tag): window height=\(windowHeight) expected \(expectedWindowSize.height)"
+            )
+            #expect(
+                abs(rectInWindow.minX) <= 0.5,
+                "\(tag): splitView minX=\(rectInWindow.minX) expected 0 (rect=\(rectInWindow), window=\(window.frame.size))"
+            )
+            #expect(
+                abs(rectInWindow.width - windowWidth) <= 0.5,
+                "\(tag): splitView width=\(rectInWindow.width) expected \(windowWidth) (rect=\(rectInWindow), window=\(window.frame.size))"
+            )
+            #expect(
+                abs(rectInWindow.height - windowHeight) <= 0.5,
+                "\(tag): splitView height=\(rectInWindow.height) expected \(windowHeight) (rect=\(rectInWindow), window=\(window.frame.size))"
+            )
+            #expect(
+                abs(rightGap) <= 0.5,
+                "\(tag): splitView rightGap=\(rightGap) expected 0 (rect=\(rectInWindow), window=\(window.frame.size))"
+            )
+        }
+
+        func makeDragWidthConstraints(_ subviews: [NSView], widths: [CGFloat]) -> [NSLayoutConstraint] {
+            zip(subviews, widths).map { subview, width in
+                let constraint = subview.widthAnchor.constraint(equalToConstant: width)
+                constraint.priority = .dragThatCannotResizeWindow
+                return constraint
+            }
+        }
+
+        // 1. 主窗 NativeShellSplitView：在 1320×740（及 960×640）窗口上激活临时 .dragThatCannotResizeWindow 窄宽约束，
+        // 触发 layout.size 刷新导致 ZStack 重排与窗口连续改宽（1320 → 960 → 1480 → 1320），严禁收缩居中出现双侧空边。
+        let application = ApplicationWorkspace()
+        application.core = fixture.core
+        application.configure(application.initial)
+        let record = application.initial
+        let layout = record.layout
+        let workspace = record.workspace
+        try "# Main Split Drag\n\n## Section\n\nBody.\n".write(
+            to: fixture.vault.appendingPathComponent("SplitDrag.md"), atomically: true, encoding: .utf8
+        )
+        let context = VaultContext(handle: try fixture.core.openVault(path: fixture.vault.path))
+        application.contexts[context.root] = context
+        await workspace.attach(context, state: nil)
+        for _ in 0..<100 where workspace.scanning {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        workspace.openNote("SplitDrag.md")
+        for _ in 0..<100 where workspace.current?.document == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        layout.visible[.left] = true
+        layout.visible[.right] = true
+        layout.size[.left] = 304
+        layout.size[.right] = 304
+
+        let mainHost = NSHostingController(
+            rootView: ShellView()
+                .environment(application)
+                .environment(layout)
+                .environment(workspace)
+                .frame(minWidth: 900, minHeight: 560)
+        )
+        let mainWindow = NSWindow(contentViewController: mainHost)
+        mainWindow.styleMask.insert(.fullSizeContentView)
+        mainWindow.toolbarStyle = .unified
+        mainWindow.titleVisibility = .hidden
+        mainWindow.isReleasedWhenClosed = false
+        mainWindow.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 740), display: true)
+        application.register(mainWindow, record: record)
+        TestWindowSupport.present(mainWindow)
+        defer { mainWindow.close() }
+
+        func settle(_ window: NSWindow, ms: Int = 120) async throws {
+            window.contentView?.needsLayout = true
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(ms))
+            window.contentView?.needsLayout = true
+            window.layoutIfNeeded()
+        }
+
+        try await settle(mainWindow, ms: 320)
+        let mainContent = try #require(mainWindow.contentView)
+        let mainSplitController = try #require(findViewController(NativeShellSplitView.Controller.self, in: mainContent))
+        let mainSplitView = mainSplitController.splitView
+        #expect(mainSplitView.arrangedSubviews.count == 3)
+        assertSplitFillsWindow(
+            mainSplitView,
+            in: mainWindow,
+            expectedWindowSize: CGSize(width: 1320, height: 740),
+            tag: "main-baseline-1320x740"
+        )
+
+        // 复现真机探针场景：左 202 + 中 637 + 右 192 = 1031 < 1320 的临时拖拽约束
+        let mainDragConstraints1320 = makeDragWidthConstraints(
+            mainSplitView.arrangedSubviews,
+            widths: [202, 637, 192]
+        )
+        NSLayoutConstraint.activate(mainDragConstraints1320)
+        defer { NSLayoutConstraint.deactivate(mainDragConstraints1320) }
+        #expect(
+            mainSplitController.view.fittingSize.width < 1200,
+            "临时拖拽宽度约束必须实际压低 splitViewController.view.fittingSize.width，实测 \(mainSplitController.view.fittingSize.width)"
+        )
+
+        var simulatedMainDrag: NativeShellSplitView.Controller.DividerDragEventSnapshot? = .init(
+            window: mainWindow, type: .leftMouseDragged, leftMouseButtonPressed: true
+        )
+        mainSplitController.currentDividerDragEventProvider = { simulatedMainDrag }
+        mainSplitView.setPosition(mainSplitView.bounds.width - 192 - mainSplitView.dividerThickness, ofDividerAt: 1)
+        #expect(mainSplitController.isUserDraggingDivider == true)
+
+        for (step, sizes) in [(202, 192), (202, 236), (240, 210), (260, 280)].enumerated() {
+            layout.size = [.left: CGFloat(sizes.0), .right: CGFloat(sizes.1)]
+            try await settle(mainWindow, ms: 100)
+            assertSplitFillsWindow(
+                mainSplitView,
+                in: mainWindow,
+                expectedWindowSize: CGSize(width: 1320, height: 740),
+                tag: "main-drag1031-redraw-\(step)"
+            )
+        }
+
+        simulatedMainDrag = .init(window: mainWindow, type: .leftMouseUp, leftMouseButtonPressed: false)
+        mainSplitController.endUserDividerDrag(commitCurrentState: false)
+        mainSplitController.currentDividerDragEventProvider = nil
+
+        let mainResizeSequence: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+            (1320, 740, 202, 192),
+            (960, 640, 202, 192),
+            (1480, 740, 240, 220),
+            (1320, 740, 260, 250),
+        ]
+        for (width, height, leftW, rightW) in mainResizeSequence {
+            mainWindow.setFrame(NSRect(x: 60, y: 60, width: width, height: height), display: true)
+            layout.size = [.left: leftW, .right: rightW]
+            try await settle(mainWindow, ms: 140)
+            assertSplitFillsWindow(
+                mainSplitView,
+                in: mainWindow,
+                expectedWindowSize: CGSize(width: width, height: height),
+                tag: "main-drag1031-resize-\(Int(width))x\(Int(height))"
+            )
+        }
+
+        NSLayoutConstraint.deactivate(mainDragConstraints1320)
+
+        // 960×640 窗口下激活总宽小于 960 的临时拖拽约束（190 + 360 + 190 = 740 < 960）
+        mainWindow.setFrame(NSRect(x: 60, y: 60, width: 960, height: 640), display: true)
+        try await settle(mainWindow, ms: 140)
+        let mainDragConstraints960 = makeDragWidthConstraints(
+            mainSplitView.arrangedSubviews,
+            widths: [190, 360, 190]
+        )
+        NSLayoutConstraint.activate(mainDragConstraints960)
+        defer { NSLayoutConstraint.deactivate(mainDragConstraints960) }
+
+        layout.size = [.left: 190, .right: 190]
+        try await settle(mainWindow, ms: 120)
+        assertSplitFillsWindow(
+            mainSplitView,
+            in: mainWindow,
+            expectedWindowSize: CGSize(width: 960, height: 640),
+            tag: "main-drag740-on-960x640"
+        )
+
+        mainWindow.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 740), display: true)
+        layout.size = [.left: 280, .right: 280]
+        try await settle(mainWindow, ms: 140)
+        assertSplitFillsWindow(
+            mainSplitView,
+            in: mainWindow,
+            expectedWindowSize: CGSize(width: 1320, height: 740),
+            tag: "main-drag740-expand-1320x740"
+        )
+
+        NSLayoutConstraint.deactivate(mainDragConstraints960)
+        try await settle(mainWindow, ms: 120)
+        assertSplitFillsWindow(
+            mainSplitView,
+            in: mainWindow,
+            expectedWindowSize: CGSize(width: 1320, height: 740),
+            tag: "main-post-drag-1320x740"
+        )
+        let mainPostMetrics = M33aInspection.measure(mainWindow, layout: layout)
+        #expect(mainPostMetrics["window_constraints_reported"] as? Int == 0)
+
+        await workspace.releaseDocuments()
+        await context.close()
+
+        // 2. 单文件窗 StandaloneNativeSplitView：在 960×640 与 1320×740 窗口上激活临时 .dragThatCannotResizeWindow 窄宽约束，
+        // 触发 SwiftUI 重绘与窗口改宽（960 → 1320 → 960 → 1480 → 1320），严禁收缩居中。
+        let standaloneFile = fixture.vault.appendingPathComponent("StandaloneSplitDrag.md")
+        try "# Standalone Split Drag\n\n## Outline Section\n\nBody.\n".write(
+            to: standaloneFile, atomically: true, encoding: .utf8
+        )
+        let standaloneApp = ApplicationWorkspace()
+        standaloneApp.core = fixture.core
+        _ = await standaloneApp.openExternalURLs([standaloneFile], presentAlerts: false)
+        let standaloneController = try #require(standaloneApp.standaloneRecords.first)
+        standaloneController.outlineVisible = true
+        standaloneController.outlineWidth = 260
+
+        let standaloneHost = NSHostingController(
+            rootView: StandaloneWindowView(controller: standaloneController)
+                .frame(
+                    minWidth: StandaloneToolbarLayout.minimumWindowWidth,
+                    minHeight: StandaloneToolbarLayout.minimumWindowHeight
+                )
+        )
+        let standaloneWindow = NSWindow(contentViewController: standaloneHost)
+        standaloneWindow.styleMask.insert(.fullSizeContentView)
+        standaloneWindow.toolbarStyle = .unified
+        standaloneWindow.titleVisibility = .hidden
+        standaloneWindow.isReleasedWhenClosed = false
+        standaloneWindow.setFrame(NSRect(x: 80, y: 80, width: 960, height: 640), display: true)
+        standaloneApp.registerStandalone(standaloneWindow, controller: standaloneController)
+        TestWindowSupport.present(standaloneWindow)
+        defer { standaloneWindow.close() }
+
+        try await settle(standaloneWindow, ms: 320)
+        let standaloneContent = try #require(standaloneWindow.contentView)
+        let standaloneSplitHost = try #require(findViewController(StandaloneNativeSplitView.Host.self, in: standaloneContent))
+        let standaloneSplitView = standaloneSplitHost.splitView
+        #expect(standaloneSplitView.arrangedSubviews.count == 2)
+        assertSplitFillsWindow(
+            standaloneSplitView,
+            in: standaloneWindow,
+            expectedWindowSize: CGSize(width: 960, height: 640),
+            tag: "standalone-baseline-960x640"
+        )
+
+        // 510 + 192 = 702 < 960 的临时拖拽约束
+        let standaloneDragConstraints = makeDragWidthConstraints(
+            standaloneSplitView.arrangedSubviews,
+            widths: [510, 192]
+        )
+        NSLayoutConstraint.activate(standaloneDragConstraints)
+        defer { NSLayoutConstraint.deactivate(standaloneDragConstraints) }
+        #expect(
+            standaloneSplitHost.view.fittingSize.width < 860,
+            "单文件窗临时拖拽宽度约束必须实际压低 fittingSize.width，实测 \(standaloneSplitHost.view.fittingSize.width)"
+        )
+
+        var simulatedStandaloneDrag: NativeShellSplitView.Controller.DividerDragEventSnapshot? = .init(
+            window: standaloneWindow, type: .leftMouseDragged, leftMouseButtonPressed: true
+        )
+        standaloneSplitHost.currentDividerDragEventProvider = { simulatedStandaloneDrag }
+        standaloneSplitView.setPosition(
+            standaloneSplitView.bounds.width - 192 - standaloneSplitView.dividerThickness,
+            ofDividerAt: 0
+        )
+        #expect(standaloneSplitHost.isUserDraggingDivider == true)
+
+        for (step, outlineW) in [192, 224, 260].enumerated() {
+            standaloneController.outlineWidth = CGFloat(outlineW)
+            standaloneController.toggleSourceMode()
+            try await settle(standaloneWindow, ms: 100)
+            assertSplitFillsWindow(
+                standaloneSplitView,
+                in: standaloneWindow,
+                expectedWindowSize: CGSize(width: 960, height: 640),
+                tag: "standalone-drag702-redraw-\(step)"
+            )
+        }
+
+        simulatedStandaloneDrag = .init(window: standaloneWindow, type: .leftMouseUp, leftMouseButtonPressed: false)
+        standaloneSplitHost.endUserDividerDrag(commitCurrentState: false)
+        standaloneSplitHost.currentDividerDragEventProvider = nil
+
+        let standaloneResizeSequence: [(CGFloat, CGFloat, CGFloat)] = [
+            (1320, 740, 192),
+            (960, 640, 210),
+            (1480, 740, 260),
+            (1320, 740, 240),
+        ]
+        for (width, height, outlineW) in standaloneResizeSequence {
+            standaloneWindow.setFrame(NSRect(x: 80, y: 80, width: width, height: height), display: true)
+            standaloneController.outlineWidth = outlineW
+            standaloneController.toggleSourceMode()
+            try await settle(standaloneWindow, ms: 140)
+            assertSplitFillsWindow(
+                standaloneSplitView,
+                in: standaloneWindow,
+                expectedWindowSize: CGSize(width: width, height: height),
+                tag: "standalone-drag702-resize-\(Int(width))x\(Int(height))"
+            )
+        }
+
+        NSLayoutConstraint.deactivate(standaloneDragConstraints)
+        try await settle(standaloneWindow, ms: 120)
+        assertSplitFillsWindow(
+            standaloneSplitView,
+            in: standaloneWindow,
+            expectedWindowSize: CGSize(width: 1320, height: 740),
+            tag: "standalone-post-drag-1320x740"
+        )
+        let standalonePostMetrics = M33aInspection.measureStandalone(standaloneWindow, controller: standaloneController)
+        #expect(standalonePostMetrics["window_constraints_reported"] as? Int == 0)
 
         await standaloneApp.closeStandaloneAfterPromotion(standaloneController)
     }
