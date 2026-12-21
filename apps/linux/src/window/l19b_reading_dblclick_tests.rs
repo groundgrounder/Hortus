@@ -135,6 +135,7 @@ pub(crate) fn wait_tab_editing(h: &TestWindowHarness, path: &str) {
             .get(path)
             .is_some_and(|t| t.editing)
     }));
+    pump_ms(120);
 }
 
 pub(crate) fn switch_back_to_reading(h: &TestWindowHarness, path: &str) {
@@ -157,7 +158,9 @@ pub(crate) fn switch_back_to_reading(h: &TestWindowHarness, path: &str) {
                 .get(path)
                 .is_some_and(|t| !t.editing && t.reading_loaded)
         }));
-        pump_ms(80);
+        // Allow the replaced reading surface and its scrolling gizmos to complete one
+        // allocation cycle before the next XTest target is resolved.
+        pump_ms(320);
     }
 }
 
@@ -260,6 +263,8 @@ mindmap
 
         TestWindowHarness::run_with_vault(&vault, move |h| {
             let h = &h;
+            h.win.inner.window.set_default_size(1080, 960);
+            pump_ms(120);
             let mut xtest = XTestClient::connect();
             h.win.inner.open_note_at("elements.md", None);
             assert!(pump_until(5000, || {

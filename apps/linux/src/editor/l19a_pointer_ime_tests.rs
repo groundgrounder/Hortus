@@ -208,11 +208,11 @@ impl L19aEditHarness {
 
         let window = gtk4::Window::builder()
             .default_width(1080)
-            .default_height(720)
+            .default_height(960)
             .child(&page_box)
             .build();
         window.present();
-        pump_ms(120);
+        pump_ms(320);
 
         let styles = session.source_styles(u64::MAX, true).unwrap();
         let mapper = Utf16Mapper::new(markdown);
