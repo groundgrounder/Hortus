@@ -411,7 +411,7 @@ fn external_editor_config_info(
     }
 }
 
-fn convert_external_editor_config(
+pub(crate) fn convert_external_editor_config(
     info: ExternalEditorConfigInfo,
 ) -> hortus_config::ExternalEditorConfig {
     hortus_config::ExternalEditorConfig {

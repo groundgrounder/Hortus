@@ -324,7 +324,7 @@ fn convert_adapter_back(adapter: Adapter) -> AgentAdapterKind {
     }
 }
 
-fn convert_permission_mode(mode: AgentPermissionMode) -> PermissionMode {
+pub(crate) fn convert_permission_mode(mode: AgentPermissionMode) -> PermissionMode {
     match mode {
         AgentPermissionMode::Interactive => PermissionMode::Interactive,
         AgentPermissionMode::AutoApprove => PermissionMode::AutoApprove,
@@ -332,7 +332,7 @@ fn convert_permission_mode(mode: AgentPermissionMode) -> PermissionMode {
     }
 }
 
-fn convert_capabilities(caps: Capabilities) -> AgentCapabilitiesInfo {
+pub(crate) fn convert_capabilities(caps: Capabilities) -> AgentCapabilitiesInfo {
     AgentCapabilitiesInfo {
         load_session: caps.load_session,
         resume_session: caps.resume_session,
@@ -354,7 +354,7 @@ fn usage_scope_str(scope: UsageScope) -> String {
     .into()
 }
 
-fn convert_usage(usage: TurnUsage) -> AgentUsageInfo {
+pub(crate) fn convert_usage(usage: TurnUsage) -> AgentUsageInfo {
     let (cost_amount, cost_currency, cost_scope) = match usage.cost {
         Some(cost) => (
             Some(cost.amount),
@@ -377,7 +377,7 @@ fn convert_usage(usage: TurnUsage) -> AgentUsageInfo {
     }
 }
 
-fn convert_approval_option_kind(kind: ApprovalOptionKind) -> AgentApprovalOptionKind {
+pub(crate) fn convert_approval_option_kind(kind: ApprovalOptionKind) -> AgentApprovalOptionKind {
     match kind {
         ApprovalOptionKind::AllowOnce => AgentApprovalOptionKind::AllowOnce,
         ApprovalOptionKind::AllowAlways => AgentApprovalOptionKind::AllowAlways,
@@ -386,7 +386,7 @@ fn convert_approval_option_kind(kind: ApprovalOptionKind) -> AgentApprovalOption
     }
 }
 
-fn convert_decision(decision: AgentApprovalDecisionInput) -> ApprovalDecision {
+pub(crate) fn convert_decision(decision: AgentApprovalDecisionInput) -> ApprovalDecision {
     match decision {
         AgentApprovalDecisionInput::AllowOnce => ApprovalDecision::AllowOnce,
         AgentApprovalDecisionInput::AllowAlways => ApprovalDecision::AllowAlways,
