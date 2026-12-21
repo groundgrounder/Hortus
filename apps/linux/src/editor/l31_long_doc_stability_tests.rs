@@ -522,7 +522,6 @@ fn l31_long_doc_stability_03_inline_exit_and_outside_click() {
         for kind in [EditBlockKind::CodeBlock, EditBlockKind::Table] {
             let selected = editor.snapshots(kind)[1].clone();
             editor.scroll_to(selected.first_line as i32);
-            let block = editor.snapshots(kind)[1].clone();
             let (_, slot) = editor
                 .blocks
                 .block_slots()
