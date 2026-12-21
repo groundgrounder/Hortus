@@ -383,6 +383,7 @@ pub struct AgentHistorySearchQueryInfo {
 pub struct AgentHistoryItemInfo {
     pub detail: AgentSessionDetailInfo,
     pub has_usable_snapshot: bool,
+    pub snapshot_bytes: u64,
     pub disk_bytes: u64,
     pub matched_in_title: bool,
     pub matched_snippet: Option<String>,
@@ -2060,6 +2061,7 @@ impl WorkspaceCore {
                         updated_at_ms: hit.record.updated_at_ms,
                     },
                     has_usable_snapshot: hit.has_usable_snapshot,
+                    snapshot_bytes: hit.snapshot_bytes,
                     disk_bytes: hit.disk_bytes,
                     matched_in_title: hit.matched_in_title,
                     matched_snippet: hit.matched_snippet,
@@ -2630,7 +2632,8 @@ mod rust_only_workspace_core_tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].detail.base.id, exited.id);
         assert!(hits[0].has_usable_snapshot);
-        assert!(hits[0].disk_bytes > 0);
+        assert!(hits[0].snapshot_bytes > 0);
+        assert!(hits[0].disk_bytes > hits[0].snapshot_bytes);
         assert!(!hits[0].matched_in_title);
         assert!(hits[0].matched_snippet.as_deref().unwrap().contains("FFI"));
 
@@ -2675,7 +2678,7 @@ mod rust_only_workspace_core_tests {
         assert_eq!(report.deleted_ids, vec![exited.id.clone()]);
         assert_eq!(report.skipped_active_ids, vec![running.id.clone()]);
         assert!(report.failed.is_empty());
-        assert!(report.reclaimed_bytes > 0);
+        assert_eq!(report.reclaimed_bytes, preview.estimated_reclaim_bytes);
 
         // Existing delete_agent_session signature still works.
         core.mark_agent_session(running.id.clone(), "exited".into(), Some(0))

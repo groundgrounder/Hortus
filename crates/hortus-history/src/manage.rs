@@ -3,11 +3,12 @@
 //! 检索完全在纯 Rust 中执行，兼容 macOS Swift `Codable` 与 Linux `serde_json`
 //! 两种 `transcript.json` 格式，仅提取用户与助手对话正文，不误匹配 JSON 键名；
 //! 遇到损坏、符号链接或超过 8 MiB 的转录文件安全跳过，绝不中断检索。
+use crate::casefold::{fold_case, fold_char_into};
 use crate::review::check_cancel;
 use crate::transcript::extract_conversation_texts;
 use crate::{
-    HistoryStore, MANIFEST_FILE, MAX_TRANSCRIPT_BYTES, METADATA_FILE, SNAPSHOT_DIRECTORY,
-    SessionRecord, SessionState, TRANSCRIPT_FILE, activity_order,
+    HistoryStore, MAX_TRANSCRIPT_BYTES, SNAPSHOT_DIRECTORY, SessionRecord, SessionState,
+    TRANSCRIPT_FILE, activity_order,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -41,6 +42,7 @@ pub struct SessionSearchHit {
     pub record: SessionRecord,
     pub has_transcript: bool,
     pub has_usable_snapshot: bool,
+    pub snapshot_bytes: u64,
     pub disk_bytes: u64,
     pub matched_in_title: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,24 +91,20 @@ impl HistoryStore {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_lowercase);
-        let terms: Vec<String> = query
-            .query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
+            .map(fold_case);
+        let terms: Vec<String> = query.query.split_whitespace().map(fold_case).collect();
 
         let mut hits = Vec::new();
         for record in records {
             check_cancel(cancel)?;
-            if query.only_recoverable && !is_recoverable_record(&record) {
+            if query.only_recoverable && !has_recoverable_binding(&record) {
                 continue;
             }
             if let Some(ref wanted_adapter) = adapter_filter {
                 let Some(record_adapter) = record.adapter.as_deref() else {
                     continue;
                 };
-                if record_adapter.trim().to_lowercase() != *wanted_adapter {
+                if fold_case(record_adapter.trim()) != *wanted_adapter {
                     continue;
                 }
             }
@@ -119,14 +117,14 @@ impl HistoryStore {
                 (false, None)
             } else {
                 let title = record.title.as_deref().unwrap_or("");
-                let title_lower = title.to_lowercase();
-                if terms.iter().all(|term| title_lower.contains(term)) {
+                let title_folded = fold_case(title);
+                if terms.iter().all(|term| title_folded.contains(term)) {
                     (true, None)
                 } else {
                     let Some(messages) = self.read_transcript_texts_safe(&record.id) else {
                         continue;
                     };
-                    let Some(snippet) = match_and_extract_snippet(&title_lower, &messages, &terms)
+                    let Some(snippet) = match_and_extract_snippet(&title_folded, &messages, &terms)
                     else {
                         continue;
                     };
@@ -134,12 +132,16 @@ impl HistoryStore {
                 }
             };
 
-            let has_usable_snapshot = self.has_usable_snapshot(&record);
-            let disk_bytes = self.session_disk_bytes(&record, cancel)?;
+            let has_usable_snapshot = self.has_usable_snapshot_cancellable(&record, cancel)?;
+            if query.only_recoverable && !has_usable_snapshot {
+                continue;
+            }
+            let (disk_bytes, snapshot_bytes) = self.session_disk_usage(&record, cancel)?;
             hits.push(SessionSearchHit {
                 record,
                 has_transcript,
                 has_usable_snapshot,
+                snapshot_bytes,
                 disk_bytes,
                 matched_in_title,
                 matched_snippet,
@@ -185,12 +187,12 @@ impl HistoryStore {
                 continue;
             }
             preview.session_count += 1;
-            if self.has_usable_snapshot(&record) {
+            if self.has_usable_snapshot_cancellable(&record, None)? {
                 preview.snapshot_session_count += 1;
             }
-            preview.estimated_reclaim_bytes = preview
-                .estimated_reclaim_bytes
-                .saturating_add(self.session_disk_bytes(&record, None)?);
+            let (disk_bytes, _) = self.session_disk_usage(&record, None)?;
+            preview.estimated_reclaim_bytes =
+                preview.estimated_reclaim_bytes.saturating_add(disk_bytes);
             preview.session_ids.push(record.id);
         }
 
@@ -283,51 +285,52 @@ impl HistoryStore {
         Ok(report)
     }
 
-    pub(crate) fn has_usable_snapshot(&self, record: &SessionRecord) -> bool {
-        if !record.state.usable() || record.stats.is_none() {
-            return false;
-        }
-        let Ok(directory) = self.session_directory(&record.id) else {
-            return false;
-        };
-        let snapshot = directory.join(SNAPSHOT_DIRECTORY);
-        let manifest = directory.join(MANIFEST_FILE);
-        let snapshot_ok = fs::symlink_metadata(&snapshot)
-            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
-        let manifest_ok = fs::symlink_metadata(&manifest)
-            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
-        snapshot_ok && manifest_ok
-    }
-
-    fn session_disk_bytes(
+    /// 复用与 `resume_session` 同源的 `snapshot_complete` 逐条校验清单与快照文件完整性。
+    pub(crate) fn has_usable_snapshot_cancellable(
         &self,
         record: &SessionRecord,
         cancel: Option<&AtomicBool>,
-    ) -> io::Result<u64> {
+    ) -> io::Result<bool> {
+        if !record.state.usable() {
+            return Ok(false);
+        }
+        self.snapshot_complete_cancellable(record, cancel)
+    }
+
+    /// 统计当前会话目录与快照子目录的实际磁盘字节总长（与删除实际释放字节逐字节一致）。
+    fn session_disk_usage(
+        &self,
+        record: &SessionRecord,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<(u64, u64)> {
+        check_cancel(cancel)?;
         let Ok(directory) = self.session_directory(&record.id) else {
-            return Ok(0);
+            return Ok((0, 0));
         };
-        let mut total = 0u64;
-        for name in [METADATA_FILE, MANIFEST_FILE, TRANSCRIPT_FILE] {
-            if let Ok(meta) = fs::symlink_metadata(directory.join(name))
-                && meta.is_file()
-                && !meta.file_type().is_symlink()
+        let Ok(dir_meta) = fs::symlink_metadata(&directory) else {
+            return Ok((0, 0));
+        };
+        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+            return Ok((0, 0));
+        }
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return Ok((0, 0));
+        };
+        let mut total_bytes = 0u64;
+        let mut snapshot_bytes = 0u64;
+        for entry in entries.flatten() {
+            check_cancel(cancel)?;
+            let path = entry.path();
+            let bytes = directory_disk_bytes_cancellable(&path, cancel)?;
+            total_bytes = total_bytes.saturating_add(bytes);
+            if entry.file_name() == SNAPSHOT_DIRECTORY
+                && fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
             {
-                total = total.saturating_add(meta.len());
+                snapshot_bytes = bytes;
             }
         }
-        let snapshot = directory.join(SNAPSHOT_DIRECTORY);
-        if let Ok(meta) = fs::symlink_metadata(&snapshot)
-            && meta.is_dir()
-            && !meta.file_type().is_symlink()
-        {
-            if let Some(stats) = record.stats.as_ref().filter(|_| record.state.usable()) {
-                total = total.saturating_add(stats.bytes);
-            } else {
-                total = total.saturating_add(directory_disk_bytes_cancellable(&snapshot, cancel)?);
-            }
-        }
-        Ok(total)
+        Ok((total_bytes, snapshot_bytes))
     }
 
     /// 安全读取 `transcript.json` 并提取对话正文；任何符号链接、超 8 MiB 或损坏 JSON
@@ -399,7 +402,7 @@ fn normalize_vault_filter(vault: &str) -> String {
         .unwrap_or_else(|_| vault.to_owned())
 }
 
-fn is_recoverable_record(record: &SessionRecord) -> bool {
+fn has_recoverable_binding(record: &SessionRecord) -> bool {
     record.state.usable()
         && record
             .external_session_id
@@ -426,14 +429,14 @@ fn error_reason(error: &io::Error) -> String {
 
 /// 当标题与对话正文合起来命中全部查询词时，返回正文中最贴切的紧凑摘要。
 fn match_and_extract_snippet(
-    title_lower: &str,
+    title_folded: &str,
     messages: &[String],
     terms: &[String],
 ) -> Option<Option<String>> {
     let mut remaining_for_body: Vec<&str> = terms
         .iter()
         .map(String::as_str)
-        .filter(|term| !title_lower.contains(*term))
+        .filter(|term| !title_folded.contains(*term))
         .collect();
     if remaining_for_body.is_empty() {
         return Some(None);
@@ -441,18 +444,18 @@ fn match_and_extract_snippet(
 
     let mut matched_terms = vec![false; terms.len()];
     for (idx, term) in terms.iter().enumerate() {
-        if title_lower.contains(term) {
+        if title_folded.contains(term) {
             matched_terms[idx] = true;
         }
     }
 
     let mut best_message: Option<(usize, usize, &str)> = None;
     for message in messages {
-        let lower = message.to_lowercase();
+        let folded = fold_case(message);
         let mut hit_count = 0usize;
         let mut body_hit_count = 0usize;
         for (idx, term) in terms.iter().enumerate() {
-            if lower.contains(term) {
+            if folded.contains(term) {
                 matched_terms[idx] = true;
                 hit_count += 1;
                 if remaining_for_body.contains(&term.as_str()) {
@@ -486,7 +489,7 @@ fn match_and_extract_snippet(
     Some(snippet)
 }
 
-/// 严格按字符索引截取紧凑摘要，彻底规避 Unicode 大小写映射变长与 UTF-8 字节边界 panic。
+/// 严格按字符索引截取紧凑摘要，彻底规避 Unicode 折叠变长与 UTF-8 字节边界 panic。
 fn build_utf8_safe_snippet(
     raw: &str,
     preferred_terms: &[&str],
@@ -498,30 +501,28 @@ fn build_utf8_safe_snippet(
         return String::new();
     }
 
-    let mut lower = String::with_capacity(normalized.len());
-    let mut lower_byte_to_orig_char: Vec<usize> = Vec::with_capacity(normalized.len());
+    let mut folded = String::with_capacity(normalized.len());
+    let mut folded_byte_to_orig_char: Vec<usize> = Vec::with_capacity(normalized.len());
     for (orig_idx, &ch) in orig_chars.iter().enumerate() {
-        for lc in ch.to_lowercase() {
-            let start = lower.len();
-            lower.push(lc);
-            for _ in start..lower.len() {
-                lower_byte_to_orig_char.push(orig_idx);
-            }
+        let start = folded.len();
+        fold_char_into(ch, &mut folded);
+        for _ in start..folded.len() {
+            folded_byte_to_orig_char.push(orig_idx);
         }
     }
 
     let anchor_byte = preferred_terms
         .iter()
-        .filter_map(|term| lower.find(*term))
+        .filter_map(|term| folded.find(*term))
         .min()
         .or_else(|| {
             fallback_terms
                 .iter()
-                .filter_map(|term| lower.find(term.as_str()))
+                .filter_map(|term| folded.find(term.as_str()))
                 .min()
         })
         .unwrap_or(0);
-    let anchor_char = lower_byte_to_orig_char
+    let anchor_char = folded_byte_to_orig_char
         .get(anchor_byte)
         .copied()
         .unwrap_or(0);

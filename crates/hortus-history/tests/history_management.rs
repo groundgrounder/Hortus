@@ -452,7 +452,7 @@ fn delete_with_stats_and_batch_cleanup_protect_active_sessions_and_never_touch_v
     assert!(report.skipped_active_ids.contains(&running.id));
     assert!(report.skipped_active_ids.contains(&preparing_id.to_owned()));
     assert!(report.failed.is_empty());
-    assert!(report.reclaimed_bytes > 0);
+    assert_eq!(report.reclaimed_bytes, preview.estimated_reclaim_bytes);
 
     // Active sessions & excluded interrupted session still exist on disk
     assert!(store.session_directory(&running.id).unwrap().is_dir());
@@ -468,4 +468,211 @@ fn delete_with_stats_and_batch_cleanup_protect_active_sessions_and_never_touch_v
 
     // User vault is completely untouched
     assert_eq!(fs::read(vault.join("note.md")).unwrap(), note_before);
+}
+
+fn dir_regular_bytes(path: &std::path::Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    fs::read_dir(path)
+        .unwrap()
+        .flatten()
+        .map(|entry| dir_regular_bytes(&entry.path()))
+        .sum()
+}
+
+#[test]
+fn damaged_snapshot_is_excluded_from_recoverable_and_preview_matches_actual_disk_bytes() {
+    let (_root, store, vault) = fixture();
+    // Create a second file of exact 7 bytes to delete from snapshot later.
+    fs::write(vault.join("tiny.md"), "1234567").unwrap();
+    let vault_str = vault.to_string_lossy().into_owned();
+
+    let session = store.begin(&vault, None).unwrap();
+    store
+        .bind_external_session_meta(
+            &session.id,
+            "codex",
+            "ext-damaged",
+            Some("prof-codex"),
+            Some("缺损快照验证"),
+        )
+        .unwrap();
+    store.mark_running(&session.id).unwrap();
+    store
+        .finish(&session.id, SessionState::Exited, Some(0))
+        .unwrap();
+
+    let session_dir = store.session_directory(&session.id).unwrap();
+    let snapshot_dir = session_dir.join("snapshot");
+    let before_total = dir_regular_bytes(&session_dir);
+    let before_snap = dir_regular_bytes(&snapshot_dir);
+
+    // Intact snapshot reports exact disk & snapshot bytes and is recoverable.
+    let intact_hits = store
+        .search_sessions(
+            &SessionSearchQuery {
+                vault: Some(vault_str.clone()),
+                only_recoverable: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(intact_hits.len(), 1);
+    assert!(intact_hits[0].has_usable_snapshot);
+    assert_eq!(intact_hits[0].snapshot_bytes, before_snap);
+    assert_eq!(intact_hits[0].disk_bytes, before_total);
+
+    // Remove the 7-byte file inside snapshot/, keeping snapshot/ dir and manifest.json intact.
+    fs::remove_file(snapshot_dir.join("tiny.md")).unwrap();
+    let after_total = dir_regular_bytes(&session_dir);
+    let after_snap = dir_regular_bytes(&snapshot_dir);
+    assert_eq!(before_total - after_total, 7);
+    assert_eq!(before_snap - after_snap, 7);
+
+    // resume_session rejects the damaged snapshot.
+    let resume_err = store.resume_session(&session.id).unwrap_err();
+    assert_eq!(resume_err.to_string(), "history.incomplete_session");
+
+    // only_recoverable search excludes the damaged snapshot.
+    let recoverable_hits = store
+        .search_sessions(
+            &SessionSearchQuery {
+                vault: Some(vault_str.clone()),
+                only_recoverable: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert!(recoverable_hits.is_empty());
+
+    // Unfiltered search exposes has_usable_snapshot == false and exact current byte counts.
+    let all_hits = store
+        .search_sessions(
+            &SessionSearchQuery {
+                vault: Some(vault_str.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(all_hits.len(), 1);
+    assert!(!all_hits[0].has_usable_snapshot);
+    assert_eq!(all_hits[0].snapshot_bytes, after_snap);
+    assert_eq!(all_hits[0].disk_bytes, after_total);
+
+    // Cleanup preview reports 0 usable snapshot sessions and exact current bytes matching delete.
+    let preview = store.preview_cleanup_ended(Some(&vault_str), &[]).unwrap();
+    assert_eq!(preview.session_count, 1);
+    assert_eq!(preview.snapshot_session_count, 0);
+    assert_eq!(preview.estimated_reclaim_bytes, after_total);
+
+    let reclaimed = store.delete_session_with_stats(&session.id).unwrap();
+    assert_eq!(reclaimed, preview.estimated_reclaim_bytes);
+    assert_eq!(reclaimed, after_total);
+}
+
+#[test]
+fn search_supports_full_unicode_case_folding_in_titles_and_transcript_snippets() {
+    let (_root, store, vault) = fixture();
+    let vault_str = vault.to_string_lossy().into_owned();
+
+    let title_session = store.begin(&vault, None).unwrap();
+    store
+        .bind_external_session_meta(
+            &title_session.id,
+            "acp",
+            "ext-unicode-title",
+            None,
+            Some("Straße ΟΣ"),
+        )
+        .unwrap();
+    set_updated_at(&store, &title_session.id, 1_000);
+
+    let body_session = store.begin(&vault, None).unwrap();
+    store
+        .bind_external_session_meta(
+            &body_session.id,
+            "codex",
+            "ext-unicode-body",
+            None,
+            Some("多语言对话"),
+        )
+        .unwrap();
+    let body_transcript = json!({
+        "version": 1,
+        "items": [
+            {
+                "kind": "user",
+                "text": "中文前缀说明：请核对 Straße 与希腊字母 ΟΣ 以及连字 ﬁle 的检索边界🪴。"
+            }
+        ]
+    })
+    .to_string();
+    store
+        .save_transcript(&body_session.id, &body_transcript)
+        .unwrap();
+    set_updated_at(&store, &body_session.id, 5_000);
+
+    for query in ["Straße", "STRASSE", "STRAẞE", "ος", "οσ", "ΟΣ"] {
+        let hits = store
+            .search_sessions(
+                &SessionSearchQuery {
+                    vault: Some(vault_str.clone()),
+                    query: query.into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            2,
+            "query '{query}' should hit both title and body sessions"
+        );
+        assert_eq!(hits[0].record.id, title_session.id);
+        assert!(hits[0].matched_in_title);
+        assert_eq!(hits[0].matched_snippet, None);
+
+        assert_eq!(hits[1].record.id, body_session.id);
+        assert!(!hits[1].matched_in_title);
+        let snippet = hits[1].matched_snippet.as_deref().unwrap();
+        assert!(!snippet.is_empty());
+        assert!(
+            snippet.contains("Straße") || snippet.contains("ΟΣ"),
+            "snippet '{snippet}' for query '{query}' should preserve original text around match"
+        );
+    }
+
+    // Combined multi-term CJK + folded German/Greek/ligature query matches body session cleanly.
+    let mixed_hits = store
+        .search_sessions(
+            &SessionSearchQuery {
+                vault: Some(vault_str),
+                query: "中文 strasse οσ FILE".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(mixed_hits.len(), 1);
+    assert_eq!(mixed_hits[0].record.id, body_session.id);
+    assert!(
+        mixed_hits[0]
+            .matched_snippet
+            .as_deref()
+            .unwrap()
+            .contains("Straße")
+    );
 }

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod casefold;
 mod digest;
 pub mod manage;
 pub mod review;
@@ -449,9 +450,27 @@ impl HistoryStore {
         Ok(recovered)
     }
 
+    /// 完整快照必须同时具备统计、快照目录与条目数一致的清单（可响应取消令牌）。
+    pub(crate) fn snapshot_complete_cancellable(
+        &self,
+        record: &SessionRecord,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<bool> {
+        review::check_cancel(cancel)?;
+        if record.stats.is_none() {
+            return Ok(false);
+        }
+        match self.load_snapshot(record, cancel, true) {
+            Ok(_) => Ok(true),
+            Err(error) if error.to_string() == "history.cancelled" => Err(error),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// 完整快照必须同时具备统计、快照目录与条目数一致的清单。
-    fn snapshot_complete(&self, record: &SessionRecord) -> bool {
-        record.stats.is_some() && self.load_snapshot(record, None, true).is_ok()
+    pub(crate) fn snapshot_complete(&self, record: &SessionRecord) -> bool {
+        self.snapshot_complete_cancellable(record, None)
+            .unwrap_or(false)
     }
 
     /// 按创建时间倒序列出会话；可按规范化库根筛选。
