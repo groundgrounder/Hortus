@@ -93,7 +93,45 @@ fn f06_f09_f10_f43_session_restore_vault_isolation_failure_consistency_and_cli_o
             std::fs::write(vault_b.join("b-only.md"), "# B Only\n").unwrap();
 
             let services = make_test_services(&tmp);
-            // 预置带 frame/visible/layout 的双窗 session.toml（F-06）
+            // 预置带非空 frame/visible/layout 的双窗 session.toml（F-06）
+            let win10_layout = serde_json::json!({
+                "regions": {
+                    "left": {
+                        "groups": [{ "id": "left-10", "tabs": ["files", "search"], "selected": "files" }],
+                        "visible": true,
+                        "size": 270.0
+                    },
+                    "right": {
+                        "groups": [{ "id": "right-10", "tabs": ["outline", "backlinks"], "selected": "outline" }],
+                        "visible": true,
+                        "size": 310.0
+                    },
+                    "bottom": {
+                        "groups": [],
+                        "visible": false,
+                        "size": 210.0
+                    }
+                }
+            });
+            let win11_layout = serde_json::json!({
+                "regions": {
+                    "left": {
+                        "groups": [{ "id": "left-11", "tabs": ["files"], "selected": "files" }],
+                        "visible": true,
+                        "size": 250.0
+                    },
+                    "right": {
+                        "groups": [{ "id": "right-11", "tabs": ["outline"], "selected": "outline" }],
+                        "visible": false,
+                        "size": 295.0
+                    },
+                    "bottom": {
+                        "groups": [],
+                        "visible": false,
+                        "size": 200.0
+                    }
+                }
+            });
             let initial_session = serde_json::json!({
                 "last_vault": vault_a.to_string_lossy(),
                 "windows": [
@@ -105,7 +143,7 @@ fn f06_f09_f10_f43_session_restore_vault_isolation_failure_consistency_and_cli_o
                         "views": { "shared.md": "editing" },
                         "frame": { "x": 10.0, "y": 20.0, "width": 1100.0, "height": 760.0, "screen": null },
                         "visible": { "left": true, "right": true },
-                        "layout": null
+                        "layout": win10_layout
                     },
                     {
                         "id": "win-11",
@@ -115,7 +153,7 @@ fn f06_f09_f10_f43_session_restore_vault_isolation_failure_consistency_and_cli_o
                         "views": { "b-only.md": "reading" },
                         "frame": { "x": 80.0, "y": 40.0, "width": 1000.0, "height": 720.0, "screen": null },
                         "visible": { "left": true, "right": false },
-                        "layout": null
+                        "layout": win11_layout
                     }
                 ]
             });
@@ -124,7 +162,7 @@ fn f06_f09_f10_f43_session_restore_vault_isolation_failure_consistency_and_cli_o
                 .save_window_session(initial_session.to_string())
                 .unwrap();
 
-            // 单独验证 write_session_entries_to_core 按 window id 保留 frame/visible/layout
+            // 单独验证 write_session_entries_to_core 按 window id 保留非空 frame/visible/layout
             write_session_entries_to_core(
                 &services.core,
                 &[
@@ -152,8 +190,18 @@ fn f06_f09_f10_f43_session_restore_vault_isolation_failure_consistency_and_cli_o
             assert_eq!(wins.len(), 2);
             assert_eq!(wins[0]["frame"]["width"], 1100.0);
             assert_eq!(wins[0]["visible"]["left"], true);
+            assert_eq!(wins[0]["layout"]["regions"]["left"]["size"], 270.0);
+            assert_eq!(
+                wins[0]["layout"]["regions"]["left"]["groups"][0]["id"],
+                "left-10"
+            );
             assert_eq!(wins[1]["frame"]["width"], 1000.0);
             assert_eq!(wins[1]["visible"]["right"], false);
+            assert_eq!(wins[1]["layout"]["regions"]["right"]["size"], 295.0);
+            assert_eq!(
+                wins[1]["layout"]["regions"]["right"]["groups"][0]["id"],
+                "right-11"
+            );
 
             let app = adw::Application::builder()
                 .application_id("org.hortus.test.L31PreAF06F09F10F43")
@@ -216,6 +264,11 @@ fn f06_f09_f10_f43_session_restore_vault_isolation_failure_consistency_and_cli_o
                         "concurrent dual-window restore must NOT wipe sibling window"
                     );
                     assert_eq!(restored_arr[0]["frame"]["width"], 1100.0);
+                    assert_eq!(restored_arr[0]["visible"]["right"], true);
+                    assert_eq!(restored_arr[0]["layout"]["regions"]["left"]["size"], 270.0);
+                    assert_eq!(restored_arr[1]["frame"]["width"], 1000.0);
+                    assert_eq!(restored_arr[1]["visible"]["right"], false);
+                    assert_eq!(restored_arr[1]["layout"]["regions"]["right"]["size"], 295.0);
 
                     // F-09 + F-10：新建一窗测试切库不串 pending_open_notes 且切库失败不撕裂旧态
                     let win = HortusWindow::new_with_services(
@@ -1175,6 +1228,480 @@ fn f28_f29_f30_f31_f32_mixed_cli_non_utf8_flock_standalone_actions_and_non_local
                     );
 
                     *passed_done.borrow_mut() = true;
+                    sa_win.state.borrow_mut().close_approved = true;
+                    for w in app_done.windows() {
+                        w.close();
+                    }
+                    glib::idle_add_local_once(move || app_done.quit());
+                });
+            });
+            app.run_with_args(&Vec::<String>::new());
+            assert!(*passed.borrow());
+        },
+    );
+}
+
+#[test]
+fn f06_close_fast_sibling_during_slow_restore_preserves_tabs_and_layout() {
+    run_on_gtk_test_thread(
+        "f06_close_fast_sibling_during_slow_restore_preserves_tabs_and_layout",
+        || {
+            let temp = tempfile::tempdir().unwrap();
+            let fast_root = temp.path().join("fast");
+            let slow_root = temp.path().join("slow");
+            std::fs::create_dir(&fast_root).unwrap();
+            std::fs::create_dir(&slow_root).unwrap();
+            std::fs::write(slow_root.join("keep.md"), "retain this tab\n").unwrap();
+            let services = make_test_services(&temp);
+            let app = adw::Application::builder()
+                .application_id("org.hortus.test.L31PreAF06CloseDuringRestore")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            let observed = Rc::new(RefCell::new(None));
+            let observed_activation = Rc::clone(&observed);
+            app.connect_activate(move |app| {
+                let fast = HortusWindow::new_with_services(
+                    app,
+                    CliOptions {
+                        vault: Some(fast_root.clone()),
+                        ..Default::default()
+                    },
+                    Some(Arc::clone(&services)),
+                );
+                fast.present();
+                let app = app.clone();
+                let services = Arc::clone(&services);
+                let slow_root = slow_root.clone();
+                let observed = Rc::clone(&observed_activation);
+                glib::MainContext::default().spawn_local(async move {
+                    assert!(wait_until(6000, || fast.inner.state.borrow().scan_complete).await);
+                    let slow = HortusWindow::new_with_services(
+                        &app,
+                        CliOptions {
+                            vault: Some(slow_root.clone()),
+                            ..Default::default()
+                        },
+                        Some(Arc::clone(&services)),
+                    );
+                    let slow_id = slow.inner.state.borrow().window_id.clone();
+                    {
+                        let mut state = slow.inner.state.borrow_mut();
+                        state.pending_vault_root = Some(slow_root.to_string_lossy().into_owned());
+                        state.suppressing_session_save = true;
+                        state.initial_tabs_override_root = Some(slow_root.canonicalize().unwrap());
+                        state.initial_tabs_override =
+                            Some(crate::window::state::RestoredTabsOverride {
+                                tabs: vec!["keep.md".into()],
+                                selected: Some("keep.md".into()),
+                                views: HashMap::from([("keep.md".into(), "editing".into())]),
+                            });
+                    }
+                    let slow_layout = serde_json::json!({
+                        "regions": {
+                            "left": {
+                                "groups": [{ "id": "slow-left", "tabs": ["files", "tags"], "selected": "files" }],
+                                "visible": true,
+                                "size": 284.0
+                            },
+                            "right": {
+                                "groups": [{ "id": "slow-right", "tabs": ["outline"], "selected": "outline" }],
+                                "visible": true,
+                                "size": 318.0
+                            },
+                            "bottom": {
+                                "groups": [],
+                                "visible": false,
+                                "size": 200.0
+                            }
+                        }
+                    });
+                    let seed = serde_json::json!({
+                        "last_vault": slow_root,
+                        "windows": [
+                            {
+                                "id": slow_id,
+                                "path": slow_root,
+                                "tabs": ["keep.md"],
+                                "selected": "keep.md",
+                                "views": {"keep.md": "editing"},
+                                "frame": {"x": 24.0, "y": 36.0, "width": 1120.0, "height": 740.0, "screen": null},
+                                "visible": {"left": true, "right": true},
+                                "layout": slow_layout
+                            }
+                        ]
+                    });
+                    services.core.save_window_session(seed.to_string()).unwrap();
+
+                    let persist = Arc::clone(&services.core);
+                    let weak_slow = Rc::downgrade(&slow.inner);
+                    let fast_window = fast.inner.window.clone();
+                    let app_on_attach = app.clone();
+                    slow.inner.window_title.connect_notify_local(
+                        Some("subtitle"),
+                        move |_, _| {
+                            let slow = weak_slow.upgrade().unwrap();
+                            {
+                                let state = slow.state.borrow();
+                                if state.vault_ctx.is_none()
+                                    || state.scan_complete
+                                    || observed.borrow().is_some()
+                                {
+                                    return;
+                                }
+                                assert!(state.suppressing_session_save && state.tabs.is_empty());
+                            }
+                            fast_window.close();
+                            let snapshot: serde_json::Value =
+                                serde_json::from_str(&persist.session_json().unwrap()).unwrap();
+                            let slow_entry = snapshot["windows"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .find(|entry| entry["id"] == slow_id)
+                                .cloned();
+                            let phase2_ok = slow_entry.as_ref().is_some_and(|entry| {
+                                entry["tabs"] == serde_json::json!(["keep.md"])
+                                    && entry["selected"] == "keep.md"
+                                    && entry["views"]["keep.md"] == "editing"
+                                    && entry["frame"]["width"] == 1120.0
+                                    && entry["visible"]["left"] == true
+                                    && entry["layout"]["regions"]["left"]["size"] == 284.0
+                                    && entry["layout"]["regions"]["right"]["size"] == 318.0
+                            });
+
+                            // 同步验证 Phase 3：initial_tabs_override 已 take、restoring_expected_tabs 仍非空时
+                            // build_session_entry 依旧返回完整 restoring_session_snapshot。
+                            let phase3_ok = {
+                                let mut st = slow.state.borrow_mut();
+                                let ov = st.initial_tabs_override.take().unwrap();
+                                st.restoring_expected_tabs.insert("keep.md".into());
+                                st.restoring_session_snapshot = Some(ov);
+                                drop(st);
+                                slow.build_session_entry().is_some_and(|e| {
+                                    e.tabs == vec!["keep.md".to_string()]
+                                        && e.selected.as_deref() == Some("keep.md")
+                                        && e.views.get("keep.md").map(String::as_str)
+                                            == Some("editing")
+                                })
+                            };
+
+                            *observed.borrow_mut() = Some((phase2_ok, phase3_ok));
+                            slow.state.borrow_mut().close_approved = true;
+                            slow.window.close();
+                            app_on_attach.quit();
+                        },
+                    );
+                    slow.present();
+                });
+            });
+            let app_timeout = app.clone();
+            let timeout =
+                glib::timeout_add_local_once(Duration::from_secs(10), move || app_timeout.quit());
+            app.run_with_args(&Vec::<String>::new());
+            if observed.borrow().is_some() {
+                timeout.remove();
+            }
+            let (phase2_ok, phase3_ok) = observed
+                .borrow()
+                .expect("slow window attached before opening restored tabs");
+            assert!(
+                phase2_ok,
+                "closing a sibling must preserve pending restored tabs and non-null frame/visible/layout"
+            );
+            assert!(
+                phase3_ok,
+                "build_session_entry must preserve full restoring_session_snapshot while restoring_expected_tabs is non-empty"
+            );
+        },
+    );
+}
+
+#[test]
+fn f12_standalone_initial_load_window_reconcile_and_poll_fallback() {
+    run_on_gtk_test_thread(
+        "f12_standalone_initial_load_window_reconcile_and_poll_fallback",
+        || {
+            let tmp = tempfile::tempdir().unwrap();
+            let solo = tmp.path().join("bridge-reconcile.md");
+            std::fs::write(&solo, "v1 initial content\n").unwrap();
+            let services = make_test_services(&tmp);
+
+            // 1. 注入首读后-挂监听前窗口期外部写入钩子（覆盖 F-12 首读与建监听衔接时段）
+            let solo_hook_target = solo.clone();
+            crate::window::standalone::set_test_standalone_after_initial_hook(Some(Box::new(
+                move |p| {
+                    assert_eq!(p, solo_hook_target.as_path());
+                    std::fs::write(
+                        &solo_hook_target,
+                        "v2 external update during initial-load bridge window\n",
+                    )
+                    .unwrap();
+                },
+            )));
+
+            let app = adw::Application::builder()
+                .application_id("org.hortus.test.L31PreAF12Bridge")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            let passed = Rc::new(RefCell::new(false));
+            let passed_act = Rc::clone(&passed);
+            let solo_act = solo.clone();
+            let svcs_act = Arc::clone(&services);
+
+            app.connect_activate(move |app| {
+                let report = route_open_targets(
+                    app,
+                    std::slice::from_ref(&solo_act),
+                    Some(Arc::clone(&svcs_act)),
+                    &CliOptions::default(),
+                );
+                assert_eq!(report.opened_windows.len(), 1);
+                let sa_win = Rc::clone(&report.opened_windows[0].inner);
+                let sa_key = solo_act.to_string_lossy().into_owned();
+                let app_done = app.clone();
+                let passed_done = Rc::clone(&passed_act);
+                let solo_done = solo_act.clone();
+
+                glib::MainContext::default().spawn_local(async move {
+                    let _quit_guard = AppQuitGuard(app_done.clone());
+                    assert!(
+                        wait_until(6000, || {
+                            sa_win.state.borrow().tabs.get(&sa_key).is_some_and(|t| {
+                                t.source_loaded
+                                    && t.text.contains(
+                                        "v2 external update during initial-load bridge window",
+                                    )
+                            })
+                        })
+                        .await,
+                        "external write between initial read and watch attach must be reconciled"
+                    );
+
+                    // 2. 验证监听不可用时安全降级为单文件磁盘轮询，仍能捕获外部改动
+                    {
+                        let mut st = sa_win.state.borrow_mut();
+                        if let Some(ref mut ctx) = st.standalone {
+                            ctx.watch = None;
+                        }
+                    }
+                    sa_win.start_standalone_disk_poll_timer();
+                    std::fs::write(&solo_done, "v3 fallback poll timer update\n").unwrap();
+                    assert!(
+                        wait_until(5000, || {
+                            sa_win
+                                .state
+                                .borrow()
+                                .tabs
+                                .get(&sa_key)
+                                .is_some_and(|t| t.text.contains("v3 fallback poll timer update"))
+                        })
+                        .await,
+                        "fallback standalone disk poll timer must reload external update"
+                    );
+
+                    // 3. 本地已有脏编辑时发生外部改写：必须弹出冲突态而非静默覆写或丢更新
+                    {
+                        let buf = sa_win
+                            .state
+                            .borrow()
+                            .tabs
+                            .get(&sa_key)
+                            .unwrap()
+                            .edit_buffer
+                            .clone();
+                        let mut end = buf.end_iter();
+                        buf.insert(&mut end, "local dirty edit\n");
+                    }
+                    assert!(
+                        wait_until(2000, || {
+                            sa_win
+                                .state
+                                .borrow()
+                                .tabs
+                                .get(&sa_key)
+                                .is_some_and(|t| t.edit_state.borrow().dirty)
+                        })
+                        .await
+                    );
+                    std::fs::write(&solo_done, "v4 external conflicting edit from outside\n")
+                        .unwrap();
+                    assert!(
+                        wait_until(5000, || {
+                            sa_win.state.borrow().tabs.get(&sa_key).is_some_and(|t| {
+                                t.edit_state.borrow().issue
+                                    == Some(hortus_ffi::DocumentIssue::Conflict)
+                            })
+                        })
+                        .await,
+                        "external change while standalone buffer is dirty must surface Conflict"
+                    );
+
+                    *passed_done.borrow_mut() = true;
+                    sa_win.state.borrow_mut().close_approved = true;
+                    sa_win.window.close();
+                    glib::idle_add_local_once(move || app_done.quit());
+                });
+            });
+            app.run_with_args(&Vec::<String>::new());
+            crate::window::standalone::set_test_standalone_after_initial_hook(None);
+            assert!(*passed.borrow());
+        },
+    );
+}
+
+#[test]
+fn f13_f14_real_startup_entry_points_off_main_fonts_and_single_shared_registry() {
+    if std::env::var_os("HORTUS_TEST_F13_SUBPROC").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("window::l31_pre_a_lifecycle_tests::f13_f14_real_startup_entry_points_off_main_fonts_and_single_shared_registry")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env("HORTUS_TEST_F13_SUBPROC", "1")
+            .env("HORTUS_CONFIG_DIR", &cfg)
+            .env("HORTUS_CACHE_DIR", &cache)
+            .output()
+            .expect("spawn isolated F-13/F-14 subprocess");
+        assert!(
+            output.status.success(),
+            "F-13/F-14 isolated subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            combined.contains("f13_f14_subproc_verified=true"),
+            "subprocess must actually execute F-13/F-14 body: {combined}"
+        );
+        return;
+    }
+
+    run_on_gtk_test_thread(
+        "f13_f14_real_startup_entry_points_off_main_fonts_and_single_shared_registry",
+        || {
+            crate::platform::fonts::mark_main_thread();
+            let tmp = tempfile::tempdir().unwrap();
+            let vault_a = tmp.path().join("vault-a");
+            let vault_b = tmp.path().join("vault-b");
+            let solo = tmp.path().join("routed-solo.md");
+            std::fs::create_dir_all(&vault_a).unwrap();
+            std::fs::create_dir_all(&vault_b).unwrap();
+            std::fs::write(vault_a.join("a.md"), "# A\n").unwrap();
+            std::fs::write(vault_b.join("b.md"), "# B\n").unwrap();
+            std::fs::write(&solo, "# Routed Solo\n").unwrap();
+
+            let app = adw::Application::builder()
+                .application_id("org.hortus.test.L31PreAF13F14RealEntries")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            let passed = Rc::new(RefCell::new(false));
+            let passed_act = Rc::clone(&passed);
+            let va_act = vault_a.clone();
+            let vb_act = vault_b.clone();
+            let solo_act = solo.clone();
+
+            app.connect_activate(move |app| {
+                let gtk_main_tid = std::thread::current().id();
+                let shared_cell = RefCell::new(None);
+                // 入口 1：真实无参启动（异步单飞初始化共享 AppServices 与后台 KaTeX 字体注册）
+                launch_initial_windows_with_shared(app, CliOptions::default(), &shared_cell);
+
+                // 入口 2：初始化异步窗口期内创建文件夹窗并立即通过 open_new_window_with_vault 打开新窗
+                let win_va = HortusWindow::new_with_services(
+                    app,
+                    CliOptions {
+                        vault: Some(va_act.clone()),
+                        ..Default::default()
+                    },
+                    None,
+                );
+                win_va.present();
+                let win_vb = win_va
+                    .inner
+                    .open_new_window_with_vault(Some(vb_act.clone()))
+                    .expect("open_new_window_with_vault during async init must succeed");
+
+                let app_done = app.clone();
+                let passed_done = Rc::clone(&passed_act);
+                let solo_done = solo_act.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let _quit_guard = AppQuitGuard(app_done.clone());
+                    assert!(
+                        wait_until(8000, || {
+                            win_va.inner.state.borrow().services.is_some()
+                                && win_vb.inner.state.borrow().services.is_some()
+                                && crate::services::app_services::peek_shared_app_services(&app_done)
+                                    .is_some()
+                                && app_done.windows().len() >= 3
+                        })
+                        .await,
+                        "all startup paths must converge on shared AppServices"
+                    );
+
+                    // 入口 3：文件打开路由 route_open_targets（不显式传 preloaded，验证复用应用级共享服务）
+                    let report = route_open_targets(
+                        &app_done,
+                        std::slice::from_ref(&solo_done),
+                        None,
+                        &CliOptions::default(),
+                    );
+                    assert_eq!(report.opened_windows.len(), 1);
+                    let sa_win = Rc::clone(&report.opened_windows[0].inner);
+                    assert!(
+                        wait_until(6000, || sa_win.state.borrow().services.is_some()).await
+                    );
+
+                    let svcs_shared =
+                        crate::services::app_services::peek_shared_app_services(&app_done).unwrap();
+                    let svcs_a = win_va.inner.state.borrow().services.clone().unwrap();
+                    let svcs_b = win_vb.inner.state.borrow().services.clone().unwrap();
+                    let svcs_sa = sa_win.state.borrow().services.clone().unwrap();
+                    let svcs_report = report.services.clone().unwrap();
+                    assert!(Arc::ptr_eq(&svcs_shared, &svcs_a));
+                    assert!(Arc::ptr_eq(&svcs_shared, &svcs_b));
+                    assert!(Arc::ptr_eq(&svcs_shared, &svcs_sa));
+                    assert!(Arc::ptr_eq(&svcs_shared, &svcs_report));
+
+                    // 验证 KaTeX 字体确在后台线程注册且主线程未被阻塞
+                    let font_status =
+                        crate::platform::fonts::ensure_katex_fonts_registered_sync().unwrap();
+                    assert!(
+                        font_status.registered && font_status.registered_off_main_thread,
+                        "KaTeX fonts must register off GTK main thread: {font_status:?}"
+                    );
+                    let init_tid = crate::services::app_services::last_async_init_thread_id();
+                    assert!(
+                        init_tid.is_some() && init_tid != Some(gtk_main_tid),
+                        "shared AppServices init must run off GTK main thread"
+                    );
+
+                    // 验证所有已注册窗口在共享唯一 WindowRegistry 中 ID 互不碰撞
+                    let id_a = win_va.inner.state.borrow().window_reg_id.unwrap();
+                    let id_b = win_vb.inner.state.borrow().window_reg_id.unwrap();
+                    let id_sa = sa_win.state.borrow().window_reg_id.unwrap();
+                    let mut ids = std::collections::HashSet::from([id_a, id_b, id_sa]);
+                    assert_eq!(ids.len(), 3, "window_reg_id must never collide");
+                    assert!(
+                        svcs_shared.windows.live_count() >= 4,
+                        "argless + vault_a + vault_b + standalone must all be registered in one WindowRegistry, got {}",
+                        svcs_shared.windows.live_count()
+                    );
+                    ids.clear();
+
+                    eprintln!("f13_f14_subproc_verified=true");
+                    *passed_done.borrow_mut() = true;
+                    win_va.inner.state.borrow_mut().close_approved = true;
+                    win_vb.inner.state.borrow_mut().close_approved = true;
                     sa_win.state.borrow_mut().close_approved = true;
                     for w in app_done.windows() {
                         w.close();

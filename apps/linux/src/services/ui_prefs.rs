@@ -894,4 +894,113 @@ mod tests {
         assert!(updated.contains("other_opt = 1"));
         assert!(load_show_format_toolbar_from(&prefs_path));
     }
+
+    #[test]
+    fn f30_cross_process_flock_preserves_all_fields_and_comments() {
+        if let Ok(child_prefs) = std::env::var("HORTUS_TEST_F30_CHILD_PREFS") {
+            let prefs_path = PathBuf::from(child_prefs);
+            if let Ok(ready) = std::env::var("HORTUS_TEST_F30_READY_FILE") {
+                std::fs::write(&ready, b"ready").expect("write child ready marker");
+            }
+            if let Ok(go) = std::env::var("HORTUS_TEST_F30_GO_FILE") {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !Path::new(&go).exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            for i in 0..40 {
+                save_agent_choices(
+                    &prefs_path,
+                    "child-agent",
+                    &AgentChoices {
+                        model: Some(format!("child-m-{i}")),
+                        thought: Some("high".into()),
+                    },
+                )
+                .expect("child save_agent_choices");
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefs_path = dir.path().join("linux-prefs.toml");
+        let ready_file = dir.path().join("child.ready");
+        let go_file = dir.path().join("start.go");
+        std::fs::write(
+            &prefs_path,
+            "# cross-process user comment preserved\nother_custom_key = 42\nshow_format_toolbar = true\n",
+        )
+        .expect("seed prefs");
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("services::ui_prefs::tests::f30_cross_process_flock_preserves_all_fields_and_comments")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env("HORTUS_TEST_F30_CHILD_PREFS", &prefs_path)
+            .env("HORTUS_TEST_F30_READY_FILE", &ready_file)
+            .env("HORTUS_TEST_F30_GO_FILE", &go_file)
+            .spawn()
+            .expect("spawn child process");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ready_file.exists(),
+            "child test subprocess did not signal readiness"
+        );
+        std::fs::write(&go_file, b"go").expect("write go marker");
+
+        for i in 0..40 {
+            save_show_format_toolbar_to(&prefs_path, i % 2 == 0)
+                .expect("parent save_show_format_toolbar_to");
+            save_agent_choices(
+                &prefs_path,
+                "parent-agent",
+                &AgentChoices {
+                    model: Some(format!("parent-m-{i}")),
+                    thought: Some("medium".into()),
+                },
+            )
+            .expect("parent save_agent_choices");
+        }
+        save_show_format_toolbar_to(&prefs_path, false).expect("parent final toolbar false");
+
+        let status = child.wait().expect("wait child process");
+        assert!(status.success(), "child process exited with {status}");
+
+        let final_raw = std::fs::read_to_string(&prefs_path).expect("read final prefs");
+        assert!(
+            final_raw.contains("# cross-process user comment preserved"),
+            "user comment lost:\n{final_raw}"
+        );
+        assert!(
+            final_raw.contains("other_custom_key = 42"),
+            "custom key lost:\n{final_raw}"
+        );
+        assert_eq!(parse_show_format_toolbar_toml(&final_raw), Ok(false));
+        assert!(!load_show_format_toolbar_from(&prefs_path));
+        assert_eq!(
+            load_agent_choices(&prefs_path, "parent-agent"),
+            AgentChoices {
+                model: Some("parent-m-39".into()),
+                thought: Some("medium".into()),
+            }
+        );
+        assert_eq!(
+            load_agent_choices(&prefs_path, "child-agent"),
+            AgentChoices {
+                model: Some("child-m-39".into()),
+                thought: Some("high".into()),
+            }
+        );
+        let leftover_tmp = std::fs::read_dir(dir.path())
+            .expect("readdir")
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!leftover_tmp, "atomic writes must not leave .tmp files");
+    }
 }
