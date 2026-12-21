@@ -34,7 +34,7 @@ fn find_descendants_matching(
     }
 }
 
-fn run_isolated_window(
+pub(super) fn run_isolated_window(
     app_id: &str,
     width: i32,
     height: i32,
@@ -114,7 +114,7 @@ fn run_isolated_window(
     }
 }
 
-fn close_test_window(win: HortusWindow) {
+pub(super) fn close_test_window(win: HortusWindow) {
     let weak = win.downgrade();
     let gtk_win = win.inner.window.clone();
     drop(win);

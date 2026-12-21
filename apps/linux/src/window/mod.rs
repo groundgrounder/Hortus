@@ -72,4 +72,7 @@ mod l31_pre_a_lifecycle_tests;
 #[cfg(test)]
 mod l31_pre_a_safety_tests;
 
+#[cfg(test)]
+mod l31a_topbar_splits_tests;
+
 pub use shell::HortusWindow;

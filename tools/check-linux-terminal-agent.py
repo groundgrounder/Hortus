@@ -399,6 +399,8 @@ def main() -> int:
                     f"{retired_sec} 不应再保留退役硬编码键 {retired_key}: {data[retired_sec]}",
                 )
             for req_sec, req_key in (
+                ("dock_v3", "split_ok"),
+                ("dock_v3", "merge_ok"),
                 ("settings", "dlg_tracked"),
                 ("settings", "config_subtitle_resolved"),
                 ("settings", "dlg_cleared_after_close"),

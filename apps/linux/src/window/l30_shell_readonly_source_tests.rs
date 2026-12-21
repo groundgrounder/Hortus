@@ -159,7 +159,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
     }
 }
 
-fn capture_window_rgba(
+pub(super) fn capture_window_rgba(
     window: &adw::ApplicationWindow,
     output_path: &Path,
 ) -> Result<(i32, i32, Vec<u8>), String> {

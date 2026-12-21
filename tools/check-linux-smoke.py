@@ -17,6 +17,8 @@ import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+# The demo contains eight Markdown documents and the editable LICENSE.txt.
+DEMO_NOTE_COUNT = 9
 LEGACY_NAME = "mark" + "note"
 LEGACY_TITLE = "Mark" + "Note"
 PRIVATE_PREFIXES = ("arch" + "ive/", "co" + "dex/", "mock" + "ups/")
@@ -324,7 +326,7 @@ def run_cli_smoke(cli_bin: Path):
             return json.loads(res.stdout)
 
         search = run_json(["search", "learning", "--vault", str(vault)], "search")
-        check(search["total_notes"] == 8 and len(search["results"]) >= 1, f"CLI search 结果异常: {search}")
+        check(search["total_notes"] == DEMO_NOTE_COUNT and len(search["results"]) >= 1, f"CLI search 结果异常: {search}")
 
         backlinks = run_json(["backlinks", "Start here.md", "--vault", str(vault)], "backlinks")
         check(backlinks["note"] == "Start here.md" and backlinks["count"] >= 1, f"CLI backlinks 结果异常: {backlinks}")
@@ -479,12 +481,12 @@ def run_gui_smoke(gui_bin: Path, output_dir: Path):
 
         smoke = json.loads(smoke_json.read_text(encoding="utf-8"))
         check(smoke["scan_complete"] is True, "Vault 扫描未完成")
-        check(smoke["note_count"] == 8, f"预期 8 篇笔记，实际 {smoke['note_count']}")
+        check(smoke["note_count"] == DEMO_NOTE_COUNT, f"预期 {DEMO_NOTE_COUNT} 篇笔记，实际 {smoke['note_count']}")
         check(len(smoke["open_tabs"]) >= 2, f"预期打开 >= 2 个标签，实际 {smoke['open_tabs']}")
         check(smoke["tab_overview_opened"] is True and smoke["tab_overview_listed_count"] >= 2, "AdwTabOverview 未正常打开或未列举标签")
         check(smoke["wide_width"] >= 1200 and not smoke["wide_left_collapsed"] and not smoke["wide_right_collapsed"], f"宽屏侧栏状态异常: {smoke}")
         check(smoke["narrow_width"] < 820 and smoke["narrow_left_collapsed"] and smoke["narrow_right_collapsed"], f"窄屏 AdwBreakpoint 折叠状态异常: {smoke}")
-        check(smoke["top_bar_hidden_ok"] and smoke["top_bar_restored_ok"], "AdwToolbarView 顶栏显隐切换失败")
+        check(smoke["top_bar_hidden_ok"] and smoke["top_bar_restored_ok"], "三列顶栏显隐切换失败")
         check(len(smoke["outline_headings"]) >= 3 and smoke["outline_scroll_moved"], f"右侧栏大纲或点击滚动定位失败: {smoke}")
         check(smoke["edit_mode_toggled_on"] and smoke["edit_mode_toggled_off"] and smoke["edit_buffer_modified_in_memory"], "Ctrl+E 只读/内存原型编辑切换失败")
         check(smoke["panel_move_verified"], "占位视图在区域间切换失败")
@@ -719,7 +721,7 @@ def main():
 
     print(
         f"PASS: public_tree={public_audit['tracked_public_files']} files, "
-        f"cli_smoke=6 cmds, gui_smoke=8 notes/{len(gui_smoke['smoke']['open_tabs'])} tabs/"
+        f"cli_smoke=6 cmds, gui_smoke={DEMO_NOTE_COUNT} notes/{len(gui_smoke['smoke']['open_tabs'])} tabs/"
         f"0 net/{gui_smoke['peak_rss_mib']} MiB, screenshots={len(screenshots)}"
     )
     return 0

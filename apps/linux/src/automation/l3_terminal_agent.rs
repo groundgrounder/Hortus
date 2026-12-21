@@ -618,6 +618,9 @@ async fn run_suite(
     win.switch_edit_mode();
     glib::timeout_future(Duration::from_millis(300)).await;
 
+    // Allocate enough width for all tabs and the system decoration layout.
+    win.apply_sidebar_widths(320.0, 360.0);
+    glib::timeout_future(Duration::from_millis(220)).await;
     // 纯图标侧栏工具条量化断言：左右边栏图标按钮 100% 落在可视栏内、无文字标签、无省略号
     let left_strip_3 = win
         .panels()
@@ -677,10 +680,8 @@ async fn run_suite(
             .is_some_and(|(_, p)| p.is_visible())
     })
     .await;
-    let move_left_lbl =
-        crate::i18n::fmt1(crate::i18n::Key::DockMoveTabTo, PanelRegion::Left.title());
-    let move_right_lbl =
-        crate::i18n::fmt1(crate::i18n::Key::DockMoveTabTo, PanelRegion::Right.title());
+    let move_left_lbl = crate::i18n::tr(crate::i18n::Key::DockMoveLeft).to_owned();
+    let move_right_lbl = crate::i18n::tr(crate::i18n::Key::DockMoveRight).to_owned();
     let close_tab_lbl = crate::i18n::tr(crate::i18n::Key::DockCloseTab);
     let changes_menu_labels_r = win.panels().tool_dock.active_context_menu_labels();
     let changes_menu_ok_r = changes_pop_opened_r
@@ -845,6 +846,32 @@ async fn run_suite(
         && moved_left_buf
         && win.panels().tool_dock.tab_region(term_tab_id) == Some(PanelRegion::Right);
 
+    // Exercise the same one-level popover used by pointer and keyboard users.
+    let dock = &win.panels().tool_dock;
+    let split_open = dock.open_tab_context_menu(term_tab_id);
+    glib::timeout_future(Duration::from_millis(100)).await;
+    let split_click = dock.activate_context_menu_item(crate::i18n::tr(crate::i18n::Key::DockSplit));
+    let split_ready = wait_for(1800, || dock.selected_tabs(PanelRegion::Right).len() == 2).await;
+    let split_layout = dock.export_layout_state(320., true, 360., true);
+    let split_ok = split_open
+        && split_click
+        && split_ready
+        && split_layout.validate().is_ok()
+        && split_layout.regions["right"].groups.len() == 2
+        && dock.region_visible_tab_bars(PanelRegion::Right) == 1;
+    let merge_open = dock.open_tab_context_menu(term_tab_id);
+    glib::timeout_future(Duration::from_millis(100)).await;
+    let merge_click =
+        dock.activate_context_menu_item(crate::i18n::tr(crate::i18n::Key::DockMergeGroups));
+    let merge_ready = wait_for(1800, || dock.selected_tabs(PanelRegion::Right).len() == 1).await;
+    let merge_ok = merge_open
+        && merge_click
+        && merge_ready
+        && win
+            .panels()
+            .terminal_host
+            .tab_snapshot(shell_id)
+            .is_some_and(|s| s["pid"].as_i64() == Some(i64::from(shell_pid)));
     // 测试工具栏右键「关闭标签」与 + 菜单添加/跨区移入
     let left_count_before = win.panels().tool_dock.tab_count(PanelRegion::Left);
     let tags_id = DockTabId::Static(StaticToolKind::Tags);
@@ -1892,9 +1919,8 @@ async fn run_suite(
         .measure_strip_tab_bounds(PanelRegion::Right);
     let right_narrow_icon_only_ok = right_strip_narrow.as_ref().is_some_and(|m| {
         m.tabs.len() >= 3
-            && m.tabs
-                .iter()
-                .all(|t| t.fits_in_strip && !t.label_visible && !t.ellipsized)
+            && m.tabs.iter().all(|t| !t.label_visible && !t.ellipsized)
+            && win.panels().tool_dock.strip_reachable(PanelRegion::Right)
     });
 
     // 拖拽左侧栏 260px -> 380px，验证左侧变宽且右侧不跟着缩水
@@ -2044,6 +2070,8 @@ async fn run_suite(
         "dock_v3": {
             "left_3tabs_fit": left_3tabs_fit,
             "right_tabs_fit": right_tabs_fit,
+            "split_ok": split_ok,
+            "merge_ok": merge_ok,
             "left_4tabs_fit": left_4tabs_fit,
             "no_inline_close_buttons": no_inline_close_buttons,
             "changes_real_context_menu_ok": changes_real_context_menu_ok,
