@@ -341,7 +341,9 @@ impl WindowInner {
         let weak = Rc::downgrade(self);
         let find_in_note = gio::SimpleAction::new("find-in-note", None);
         find_in_note.connect_activate(move |_, _| {
-            if let Some(win) = weak.upgrade() {
+            if let Some(win) = weak.upgrade()
+                && !win.focus.is_open()
+            {
                 win.find_open(false);
             }
         });
@@ -350,7 +352,9 @@ impl WindowInner {
         let weak = Rc::downgrade(self);
         let replace_in_note = gio::SimpleAction::new("replace-in-note", None);
         replace_in_note.connect_activate(move |_, _| {
-            if let Some(win) = weak.upgrade() {
+            if let Some(win) = weak.upgrade()
+                && !win.focus.is_open()
+            {
                 win.find_open(true);
             }
         });

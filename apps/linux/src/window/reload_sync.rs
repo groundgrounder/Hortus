@@ -498,6 +498,9 @@ impl WindowInner {
         }
         self.update_tab_title(&path);
         self.update_tab_notice(&path);
+        if !self.is_standalone() && !edit_state.borrow().dirty {
+            self.changes_panel.note_saved_or_reverted(&path);
+        }
         true
     }
 

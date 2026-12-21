@@ -873,6 +873,14 @@ impl FocusController {
         Self::close_inner(&self.inner);
     }
 
+    pub fn active_note_path(&self) -> Option<String> {
+        self.inner
+            .session
+            .borrow()
+            .as_ref()
+            .map(|st| st.note_path.clone())
+    }
+
     pub fn teardown(&self) {
         Self::reset_bar_on_close(&self.inner);
         if let Some(mut st) = self.inner.session.borrow_mut().take()

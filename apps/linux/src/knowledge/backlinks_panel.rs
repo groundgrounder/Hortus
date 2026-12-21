@@ -99,7 +99,18 @@ impl BacklinksPanel {
     }
 
     pub fn set_handle(&self, handle: Arc<VaultHandle>) {
-        self.inner.state.borrow_mut().handle = Some(handle);
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.handle = Some(handle);
+            st.generation = st.generation.wrapping_add(1);
+            st.path = None;
+            st.dirty = true;
+            st.loading = false;
+            st.rows = 0;
+            st.row_buttons.clear();
+        }
+        clear_box(&self.inner.list);
+        self.inner.title.set_label(tr(Key::NoNoteOpen));
     }
 
     pub fn set_on_open(&self, callback: OpenNoteCallback) {

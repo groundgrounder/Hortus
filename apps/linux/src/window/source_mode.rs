@@ -16,6 +16,7 @@ use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
+use libadwaita::prelude::AdwApplicationWindowExt;
 use std::rc::Rc;
 
 impl WindowInner {
@@ -28,6 +29,13 @@ impl WindowInner {
         action.set_enabled(false);
         action.connect_activate(move |_, _| {
             if let Some(win) = weak.upgrade() {
+                if win.focus.is_open()
+                    || win.tab_overview.is_open()
+                    || win.window.visible_dialog().is_some()
+                    || win.is_focus_in_non_editor_input()
+                {
+                    return;
+                }
                 win.send_command(WindowCommand::ToggleSourceMode);
             }
         });
@@ -53,7 +61,10 @@ impl WindowInner {
         if !is_source_mode_shortcut(keyval, state) {
             return glib::Propagation::Proceed;
         }
-        if self.focus.is_open() || self.tab_overview.is_open() {
+        if self.focus.is_open()
+            || self.tab_overview.is_open()
+            || self.window.visible_dialog().is_some()
+        {
             return glib::Propagation::Proceed;
         }
         if self.is_focus_in_non_editor_input() {
@@ -93,6 +104,16 @@ impl WindowInner {
         }
         if focus.type_().name() == "VteTerminal" {
             return true;
+        }
+        let agent_root: &gtk4::Widget = self.agent_panel.root().upcast_ref();
+        if focus == *agent_root || focus.is_ancestor(agent_root) {
+            return true;
+        }
+        for region in crate::core::PanelRegion::ALL {
+            let dock_root: &gtk4::Widget = self.tool_dock.region_widget(region).upcast_ref();
+            if focus == *dock_root || focus.is_ancestor(dock_root) {
+                return true;
+            }
         }
         false
     }

@@ -61,9 +61,11 @@ struct ChangesState {
     summary: Option<Arc<SessionReviewSummary>>,
     restore_buttons: std::collections::HashMap<String, glib::WeakRef<gtk4::Button>>,
     watched_edits: std::collections::HashSet<String>,
+    needs_refresh_on_map: bool,
     detail: Option<Arc<ReviewEntryDetail>>,
     review_gen: u64,
     detail_gen: u64,
+    rollback_gen: u64,
     active_cancel: Option<Arc<ReviewCancellation>>,
     callbacks: Option<ChangesCallbacks>,
     suppress_combo: bool,
@@ -231,6 +233,16 @@ impl ChangesPanel {
         }
         {
             let weak = Rc::downgrade(inner);
+            inner.root.connect_map(move |_| {
+                if let Some(this) = weak.upgrade()
+                    && std::mem::take(&mut this.state.borrow_mut().needs_refresh_on_map)
+                {
+                    Self::refresh_impl(&this);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(inner);
             inner.session_combo.connect_selected_notify(move |combo| {
                 let Some(this) = weak.upgrade() else { return };
                 let idx = combo.selected() as usize;
@@ -279,16 +291,23 @@ impl ChangesPanel {
             st.vault_root = vault_root;
             st.temp_dir = temp_dir;
             st.review_gen = st.review_gen.wrapping_add(1);
+            st.detail_gen = st.detail_gen.wrapping_add(1);
+            st.rollback_gen = st.rollback_gen.wrapping_add(1);
             st.restore_buttons.clear();
             st.watched_edits.clear();
-            st.detail_gen = st.detail_gen.wrapping_add(1);
+            st.needs_refresh_on_map = false;
             st.selected_session_id = None;
             st.reviewed_session_id = None;
             st.selected_entry_id = None;
             st.summary = None;
             st.detail = None;
         }
+        // F-25：切换文件夹时立即清空旧列表行并禁用恢复入口，避免新列表就绪前误点旧库回滚。
+        clear_box(&self.inner.entries_box);
         clear_box(&self.inner.detail_box);
+        self.inner.rollback_all_btn.set_sensitive(false);
+        self.inner.delete_btn.set_sensitive(false);
+        self.inner.title_lbl.set_text(tr(Key::ChangesTitle));
         self.inner
             .detail_title
             .set_text(tr(Key::ChangesDetailTitle));
@@ -303,13 +322,14 @@ impl ChangesPanel {
         *st = ChangesState {
             review_gen: st.review_gen.wrapping_add(1),
             detail_gen: st.detail_gen.wrapping_add(1),
+            rollback_gen: st.rollback_gen.wrapping_add(1),
             ..Default::default()
         };
         drop(st);
         Self::render_no_sessions(&self.inner, tr(Key::ChangesNoFolder));
     }
 
-    // 输入时只更新受影响的按钮，不触发仓库扫描。保存或放弃后再刷新一次。
+    // F-41：事件驱动脏态联动，移除 500 ms 轮询定时器；保存或放弃编辑后由窗口主动通知。
     pub fn note_edited(&self, path: &str) {
         let mut st = self.inner.state.borrow_mut();
         if st.summary.is_none() || st.watched_edits.contains(path) {
@@ -326,7 +346,6 @@ impl ChangesPanel {
         if !(cb.is_dirty)(path) {
             return;
         }
-        let generation = st.review_gen;
         let selected = st
             .detail
             .as_ref()
@@ -343,28 +362,32 @@ impl ChangesPanel {
                 Some(Key::ChangesDirtyEditor),
             );
         }
-        let weak = Rc::downgrade(&self.inner);
-        let path = path.to_string();
-        glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
-            let Some(inner) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let mut st = inner.state.borrow_mut();
-            if st.review_gen != generation || st.callbacks.is_none() {
-                return glib::ControlFlow::Break;
+    }
+
+    /// 笔记保存落盘或放弃改动后由窗口主动推送；面板可见时立刻刷新，隐藏时记脏待重新映射补刷（F-41）。
+    pub fn note_saved_or_reverted(&self, path: &str) {
+        let relevant = {
+            let mut st = self.inner.state.borrow_mut();
+            let was_watched = st.watched_edits.remove(path);
+            let in_summary = st.summary.as_ref().is_some_and(|s| {
+                s.entries
+                    .iter()
+                    .any(|e| affected_paths(e).iter().any(|p| p == path))
+            });
+            if !(was_watched || in_summary) {
+                return;
             }
-            if inner.root.is_mapped()
-                && st.callbacks.as_ref().is_some_and(|cb| (cb.is_dirty)(&path))
-            {
-                return glib::ControlFlow::Continue;
+            if !self.inner.root.is_mapped() {
+                st.needs_refresh_on_map = true;
+                false
+            } else {
+                st.needs_refresh_on_map = false;
+                true
             }
-            st.watched_edits.remove(&path);
-            drop(st);
-            if inner.root.is_mapped() {
-                Self::refresh_impl(&inner);
-            }
-            glib::ControlFlow::Break
-        });
+        };
+        if relevant {
+            Self::refresh_impl(&self.inner);
+        }
     }
 
     pub fn refresh(&self) {
@@ -373,7 +396,8 @@ impl ChangesPanel {
 
     fn refresh_impl(inner: &Rc<ChangesPanelInner>) {
         let (core, vault_root) = {
-            let st = inner.state.borrow();
+            let mut st = inner.state.borrow_mut();
+            st.needs_refresh_on_map = false;
             (st.core.clone(), st.vault_root.clone())
         };
         let Some(core) = core else { return };
@@ -860,8 +884,20 @@ impl ChangesPanel {
         hunk_index: u32,
         hunk: ReviewDiffHunk,
     ) {
-        let Some(core) = inner.state.borrow().core.clone() else {
-            return;
+        let (core, expected_vault, expected_gen) = {
+            let st = inner.state.borrow();
+            let belongs = st.sessions.iter().any(|s| s.id == session_id)
+                || st
+                    .summary
+                    .as_ref()
+                    .is_some_and(|s| s.session_id == session_id);
+            if !belongs {
+                return;
+            }
+            let (Some(core), Some(vault)) = (st.core.clone(), st.vault_root.clone()) else {
+                return;
+            };
+            (core, vault, st.rollback_gen)
         };
         let affected = affected_paths(&entry);
         if !Self::allow_rollback(inner, &session_id, &affected) {
@@ -892,7 +928,13 @@ impl ChangesPanel {
                 })
             });
             let Some(this) = weak.upgrade() else { return };
-            Self::handle_single_rollback_result(&this, res, affected);
+            Self::handle_single_rollback_result(
+                &this,
+                &expected_vault,
+                expected_gen,
+                res,
+                affected,
+            );
         });
     }
 
@@ -901,8 +943,20 @@ impl ChangesPanel {
         session_id: String,
         entry: ReviewEntryInfo,
     ) {
-        let Some(core) = inner.state.borrow().core.clone() else {
-            return;
+        let (core, expected_vault, expected_gen) = {
+            let st = inner.state.borrow();
+            let belongs = st.sessions.iter().any(|s| s.id == session_id)
+                || st
+                    .summary
+                    .as_ref()
+                    .is_some_and(|s| s.session_id == session_id);
+            if !belongs {
+                return;
+            }
+            let (Some(core), Some(vault)) = (st.core.clone(), st.vault_root.clone()) else {
+                return;
+            };
+            (core, vault, st.rollback_gen)
         };
         let affected = affected_paths(&entry);
         if !Self::allow_rollback(inner, &session_id, &affected) {
@@ -924,15 +978,29 @@ impl ChangesPanel {
                 })
             });
             let Some(this) = weak.upgrade() else { return };
-            Self::handle_single_rollback_result(&this, res, affected);
+            Self::handle_single_rollback_result(
+                &this,
+                &expected_vault,
+                expected_gen,
+                res,
+                affected,
+            );
         });
     }
 
     fn handle_single_rollback_result(
         inner: &Rc<ChangesPanelInner>,
+        expected_vault: &str,
+        expected_gen: u64,
         res: Result<(), hortus_ffi::CoreError>,
         affected: Vec<String>,
     ) {
+        {
+            let st = inner.state.borrow();
+            if st.vault_root.as_deref() != Some(expected_vault) || st.rollback_gen != expected_gen {
+                return;
+            }
+        }
         match res {
             Ok(()) => {
                 let cbs = {
@@ -1021,14 +1089,19 @@ impl ChangesPanel {
             expectations,
             paths,
         } = pending;
-        if inner.state.borrow().vault_root.as_ref() != Some(&vault)
-            || !Self::allow_rollback(inner, &session_id, &paths)
-        {
+        let (core, expected_gen) = {
+            let st = inner.state.borrow();
+            if st.vault_root.as_ref() != Some(&vault) {
+                return;
+            }
+            let Some(core) = st.core.clone() else {
+                return;
+            };
+            (core, st.rollback_gen)
+        };
+        if !Self::allow_rollback(inner, &session_id, &paths) {
             return;
         }
-        let Some(core) = inner.state.borrow().core.clone() else {
-            return;
-        };
         let temp = Self::rollback_temp_dir(inner);
         let cancel = ReviewCancellation::new();
         let weak = Rc::downgrade(inner);
@@ -1043,6 +1116,14 @@ impl ChangesPanel {
                 })
             });
             let Some(this) = weak.upgrade() else { return };
+            {
+                let st = this.state.borrow();
+                if st.vault_root.as_deref() != Some(vault.as_str())
+                    || st.rollback_gen != expected_gen
+                {
+                    return;
+                }
+            }
             match res {
                 Ok(report) => Self::handle_session_rollback_report(&this, report),
                 Err(err) => {
@@ -1361,13 +1442,22 @@ mod tests {
                     parent_window: Rc::new(|| None),
                 });
 
+                {
+                    let mut st = panel.inner.state.borrow_mut();
+                    st.vault_root = Some("/tmp/test-vault".into());
+                }
+                let expected_gen = panel.inner.state.borrow().rollback_gen;
                 ChangesPanel::handle_single_rollback_result(
                     &panel.inner,
+                    "/tmp/test-vault",
+                    expected_gen,
                     Ok(()),
                     vec!["note.md".into()],
                 );
                 ChangesPanel::handle_single_rollback_result(
                     &panel.inner,
+                    "/tmp/test-vault",
+                    expected_gen,
                     Err(hortus_ffi::CoreError::Failure {
                         kind: "history.review_stale".into(),
                     }),

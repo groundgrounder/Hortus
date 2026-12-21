@@ -608,6 +608,9 @@ impl WindowInner {
     }
 
     pub fn find_open(&self, replace: bool) {
+        if self.focus.is_open() {
+            return;
+        }
         let Some(path) = self.active_tab_path() else {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastNoNoteOpen));
             return;

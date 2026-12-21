@@ -85,6 +85,7 @@ fn apply_terminal_zoom(vte: &vte4::Terminal, action: TerminalZoomAction) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalPhase {
+    Starting,
     Running,
     Exited(i32),
     Failed(String),
@@ -113,6 +114,7 @@ struct TerminalTab {
     restart_btn: gtk4::Button,
     working_dir: String,
     child_pid: Option<i32>,
+    spawn_gen: u64,
     argv: Vec<String>,
     envv: Vec<String>,
     pending_feeds: Vec<PendingFeed>,
@@ -296,7 +298,7 @@ impl TerminalHost {
     }
 
     pub fn ensure_terminal_in_region(&self, region: PanelRegion) -> (u64, PanelRegion) {
-        if let Some(id) = self.last_active_tab_id()
+        if let Some(id) = self.last_active_live_tab_id()
             && let Some(cur_region) = self.tab_region(id)
         {
             return (id, cur_region);
@@ -328,6 +330,28 @@ impl TerminalHost {
         }
     }
 
+    pub fn last_active_live_tab_id(&self) -> Option<u64> {
+        let st = self.inner.state.borrow();
+        let is_live = |tab: &TerminalTab| {
+            matches!(tab.phase, TerminalPhase::Running | TerminalPhase::Starting)
+        };
+        if let Some(id) = st.last_active_id
+            && st.tabs.get(&id).is_some_and(is_live)
+        {
+            return Some(id);
+        }
+        st.tabs
+            .values()
+            .find(|t| t.phase == TerminalPhase::Running)
+            .or_else(|| {
+                st.tabs
+                    .values()
+                    .find(|t| t.phase == TerminalPhase::Starting)
+            })
+            .map(|t| t.id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn last_active_tab_id(&self) -> Option<u64> {
         let st = self.inner.state.borrow();
         if let Some(id) = st.last_active_id
@@ -337,7 +361,7 @@ impl TerminalHost {
         }
         st.tabs
             .values()
-            .find(|t| t.phase == TerminalPhase::Running)
+            .find(|t| matches!(t.phase, TerminalPhase::Running | TerminalPhase::Starting))
             .or_else(|| st.tabs.values().next())
             .map(|t| t.id)
     }
@@ -349,7 +373,7 @@ impl TerminalHost {
     ) -> (u64, PanelRegion, String) {
         let quoted = shell_quote_relative_path(relpath);
         let (id, region) = self.ensure_terminal_in_region(fallback_region);
-        self.deliver_to_tab(id, PendingFeed::Raw(quoted.clone()));
+        let _ = self.deliver_to_tab(id, PendingFeed::Raw(quoted.clone()));
         (id, region, quoted)
     }
 
@@ -363,21 +387,28 @@ impl TerminalHost {
             return None;
         }
         let (id, region) = self.ensure_terminal_in_region(fallback_region);
-        self.deliver_to_tab(id, PendingFeed::Paste(cleaned.clone()));
-        Some((id, region, cleaned))
+        self.deliver_to_tab(id, PendingFeed::Paste(cleaned.clone()))
+            .then_some((id, region, cleaned))
     }
 
-    fn deliver_to_tab(&self, tab_id: u64, payload: PendingFeed) {
+    fn deliver_to_tab(&self, tab_id: u64, payload: PendingFeed) -> bool {
         let (vte, ready, callbacks) = {
             let mut st = self.inner.state.borrow_mut();
             let cbs = st.callbacks.clone();
             let Some(tab) = st.tabs.get_mut(&tab_id) else {
-                return;
+                return false;
             };
-            let ready = tab.child_pid.is_some() && tab.phase == TerminalPhase::Running;
-            if !ready {
-                tab.pending_feeds.push(payload.clone());
-            }
+            let ready = match tab.phase {
+                TerminalPhase::Running if tab.child_pid.is_some() => true,
+                TerminalPhase::Starting | TerminalPhase::Running => {
+                    tab.pending_feeds.push(payload.clone());
+                    false
+                }
+                TerminalPhase::Exited(_) | TerminalPhase::Failed(_) => {
+                    // F-26：禁止向已退出/失败终端静默入队并在手动重启后补送旧负载。
+                    return false;
+                }
+            };
             let out = (tab.vte.clone(), ready, cbs);
             st.last_active_id = Some(tab_id);
             out
@@ -389,6 +420,7 @@ impl TerminalHost {
         if ready {
             Self::write_payload(&vte, &payload);
         }
+        true
     }
 
     fn write_payload(vte: &vte4::Terminal, payload: &PendingFeed) {
@@ -549,14 +581,19 @@ impl TerminalHost {
         let id = Self::insert_tab(
             inner,
             region,
-            TerminalPhase::Running,
+            TerminalPhase::Starting,
             working_dir.clone(),
             argv.clone(),
             envv.clone(),
         );
-        let vte = inner.state.borrow().tabs.get(&id).map(|t| t.vte.clone());
-        if let Some(vte) = vte {
-            Self::spawn_in_vte(inner, id, &vte, &working_dir, &argv, &envv);
+        let spawn_info = inner
+            .state
+            .borrow()
+            .tabs
+            .get(&id)
+            .map(|t| (t.vte.clone(), t.spawn_gen));
+        if let Some((vte, spawn_gen)) = spawn_info {
+            Self::spawn_in_vte(inner, id, spawn_gen, &vte, &working_dir, &argv, &envv);
             vte.grab_focus();
         }
         id
@@ -770,6 +807,7 @@ impl TerminalHost {
                     restart_btn,
                     working_dir,
                     child_pid: None,
+                    spawn_gen: 1,
                     argv,
                     envv,
                     pending_feeds: Vec::new(),
@@ -787,6 +825,7 @@ impl TerminalHost {
     fn spawn_in_vte(
         inner: &Rc<TerminalHostInner>,
         tab_id: u64,
+        spawn_gen: u64,
         vte: &vte4::Terminal,
         working_dir: &str,
         argv: &[String],
@@ -825,6 +864,11 @@ impl TerminalHost {
                                 terminate_async_with_kill_fallback(pid_i32);
                                 return;
                             };
+                            if tab.spawn_gen != spawn_gen {
+                                drop(st);
+                                terminate_async_with_kill_fallback(pid_i32);
+                                return;
+                            }
                             tab.child_pid = Some(pid_i32);
                             tab.phase = TerminalPhase::Running;
                             tab.status_bar.set_visible(false);
@@ -842,6 +886,10 @@ impl TerminalHost {
                         let Some(tab) = st.tabs.get_mut(&tab_id) else {
                             return;
                         };
+                        if tab.spawn_gen != spawn_gen {
+                            return;
+                        }
+                        tab.pending_feeds.clear();
                         tab.phase = TerminalPhase::Failed(msg.clone());
                         tab.status_label
                             .set_text(&crate::i18n::fmt1(crate::i18n::Key::TermStartFailed, &msg));
@@ -860,6 +908,7 @@ impl TerminalHost {
             return;
         };
         tab.child_pid = None;
+        tab.pending_feeds.clear();
         tab.phase = TerminalPhase::Exited(code);
         // 退出后严禁自动重启，显示显式退出码与按钮。
         tab.status_label
@@ -879,16 +928,19 @@ impl TerminalHost {
             }
             tab.vte.reset(true, true);
             tab.status_bar.set_visible(false);
-            tab.phase = TerminalPhase::Running;
+            tab.pending_feeds.clear();
+            tab.spawn_gen = tab.spawn_gen.wrapping_add(1);
+            tab.phase = TerminalPhase::Starting;
             (
+                tab.spawn_gen,
                 tab.vte.clone(),
                 tab.working_dir.clone(),
                 tab.argv.clone(),
                 tab.envv.clone(),
             )
         };
-        Self::spawn_in_vte(inner, tab_id, &info.0, &info.1, &info.2, &info.3);
-        info.0.grab_focus();
+        Self::spawn_in_vte(inner, tab_id, info.0, &info.1, &info.2, &info.3, &info.4);
+        info.1.grab_focus();
     }
 }
 
@@ -906,6 +958,7 @@ impl TerminalHost {
         let kind_str = "shell";
         let session_id: Option<String> = None;
         let (phase_str, exit_code) = match &tab.phase {
+            TerminalPhase::Starting => ("starting", None),
             TerminalPhase::Running => ("running", None),
             TerminalPhase::Exited(c) => ("exited", Some(*c)),
             TerminalPhase::Failed(_) => ("failed", None),

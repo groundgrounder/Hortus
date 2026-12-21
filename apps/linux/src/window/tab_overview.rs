@@ -74,6 +74,9 @@ impl WindowInner {
         let close_tab = gio::SimpleAction::new("close-tab", None);
         close_tab.connect_activate(move |_, _| {
             if let Some(win) = weak.upgrade() {
+                if win.focus.is_open() {
+                    return;
+                }
                 if win.is_standalone() {
                     win.window.close();
                 } else if let Some(page) = win.tab_view.selected_page() {
@@ -277,6 +280,11 @@ impl WindowInner {
             }
         }
         if let Some(tab) = removed {
+            if self.focus.is_open()
+                && self.focus.active_note_path().as_deref() == Some(tab.path.as_str())
+            {
+                self.focus.close();
+            }
             tab.edit_state.borrow_mut().cancel_timers();
             tab.mode_anchor.cancel();
             tab.reading_viewport.clear_timers();
@@ -291,6 +299,9 @@ impl WindowInner {
                 self.center_stack.set_visible_child_name("empty");
                 self.sync_source_mode_ui();
                 self.render_outline_empty(tr(Key::NoNoteOpen));
+                if !self.is_standalone() {
+                    self.backlinks_panel.update(None, true);
+                }
             } else {
                 self.sync_active_tab_ui();
             }
@@ -475,6 +486,9 @@ impl WindowInner {
             self.center_stack.set_visible_child_name("empty");
             self.sync_source_mode_ui();
             self.render_outline_empty(tr(Key::NoNoteOpen));
+            if !self.is_standalone() {
+                self.backlinks_panel.update(None, true);
+            }
             self.sync_tab_actions_enabled();
             self.persist_window_session();
         } else {
@@ -528,6 +542,9 @@ impl WindowInner {
         let Some(path) = active_path else {
             self.sync_source_mode_ui();
             self.render_outline_empty(tr(Key::NoNoteOpen));
+            if !self.is_standalone() {
+                self.backlinks_panel.update(None, true);
+            }
             return;
         };
         let (editing, headings, loaded) = {

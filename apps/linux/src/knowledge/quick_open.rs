@@ -99,7 +99,16 @@ impl QuickOpen {
     }
 
     pub fn set_handle(&self, handle: Arc<VaultHandle>) {
-        self.inner.state.borrow_mut().handle = Some(handle);
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.handle = Some(handle);
+            st.generation = st.generation.wrapping_add(1);
+            st.hits.clear();
+            st.selected = 0;
+            st.pending = false;
+            st.last_query.clear();
+        }
+        render_quick_hits(&self.inner.list, &[], 0);
     }
 
     pub fn set_on_open(&self, callback: OpenNoteCallback) {
