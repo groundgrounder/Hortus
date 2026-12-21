@@ -831,7 +831,16 @@ async fn run_suite(
     // 截图 2: 终端停靠在右侧栏并与大纲/反链/改动/Agent 纯图标并列
     let shot_right_sidebar_terminal = if let Some(dir) = media_dir {
         let p = dir.join("l3-v3-terminal-in-right-sidebar.png");
-        capture_widget_png(&win.window, &p).is_ok() && p.exists()
+        let mut captured = false;
+        for _ in 0..3 {
+            if capture_widget_png(&win.window, &p).is_ok() && p.exists() {
+                captured = true;
+                break;
+            }
+            win.window.queue_draw();
+            glib::timeout_future(Duration::from_millis(80)).await;
+        }
+        captured
     } else {
         false
     };
