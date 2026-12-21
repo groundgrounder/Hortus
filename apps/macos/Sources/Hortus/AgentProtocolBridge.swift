@@ -12,7 +12,6 @@ struct AgentProtocolPreset: Identifiable, Hashable, Sendable {
     let args: [String]
 
     var profileBaseID: String { id }
-    var protocolTag: String { adapter == "codex" ? "Codex" : "ACP" }
 
     static func all(from corePresets: [AgentProtocolPresetInfo]) -> [Self] {
         corePresets.map { Self(id: $0.id, displayName: $0.displayName, command: $0.binaryName,

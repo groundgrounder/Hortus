@@ -661,7 +661,7 @@ private struct AgentSettingsView: View {
                     Button {
                         _ = model.addPresetProfile(preset)
                     } label: {
-                        Text("\(preset.displayName) (\(preset.protocolTag))")
+                        Text(preset.displayName)
                     }
                 }
                 Divider()
