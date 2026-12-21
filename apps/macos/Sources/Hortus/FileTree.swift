@@ -205,18 +205,34 @@ struct FileTree: NSViewRepresentable {
             }
         }
 
-        /// 右键菜单：笔记项与文件夹项提供新建、重命名与移到废纸篓；
-        /// 空白区域只提供库根的新建。右键先选中目标行，与 ⌘⌫ 保持一致。
+        /// 右键菜单：笔记项提供在新分栏打开、新建、重命名与移到废纸篓；
+        /// 文件夹项提供新建、重命名与移到废纸篓；空白区域只提供库根的新建。
         func menu(for event: NSEvent, outline: NSOutlineView) -> NSMenu? {
             let location = outline.convert(event.locationInWindow, from: nil)
             let row = outline.row(at: location)
             let node = row >= 0 ? outline.item(atRow: row) as? Node : nil
             if row >= 0, node != nil, outline.selectedRow != row {
+                // 右键仅同步高亮目标行（与 ⌘⌫ 对齐），不触发左键单选打开笔记，避免干扰「在新分栏打开」。
+                updating = true
                 outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                updating = false
             }
             let entry = node?.entry
             let parent = entry.map { $0.directory ? $0.path : $0.parent } ?? ""
             let menu = NSMenu()
+            menu.autoenablesItems = false
+            if let entry, !entry.directory {
+                let openSplit = NSMenuItem(
+                    title: L10n.string("Open in New Split"),
+                    action: #selector(openEntryInNewSplit),
+                    keyEquivalent: ""
+                )
+                openSplit.target = self
+                openSplit.representedObject = entry.path
+                openSplit.isEnabled = workspace.canOpenNoteInNewSplit(entry.path)
+                menu.addItem(openSplit)
+                menu.addItem(.separator())
+            }
             let newNote = NSMenuItem(title: L10n.string("New Note"), action: #selector(newNoteUnder), keyEquivalent: "")
             newNote.target = self
             newNote.representedObject = parent
@@ -237,6 +253,11 @@ struct FileTree: NSViewRepresentable {
                 menu.addItem(trash)
             }
             return menu.items.isEmpty ? nil : menu
+        }
+
+        @objc private func openEntryInNewSplit(_ item: NSMenuItem) {
+            guard let path = item.representedObject as? String, !path.isEmpty else { return }
+            workspace.openNoteInNewSplit(path)
         }
 
         @objc private func newNoteUnder(_ item: NSMenuItem) {

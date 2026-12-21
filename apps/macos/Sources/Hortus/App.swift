@@ -432,13 +432,13 @@ private struct HortusCommands: Commands {
             Button("Copy Markdown Source") { format.copyMarkdownSource() }
                 .disabled(!availability.canCopyMarkdownSource)
             Menu("Find") {
-                Button("Find…") { EditorFind.perform(.showFindInterface) }
+                Button("Find…") { EditorFind.perform(.showFindInterface, in: standalone == nil ? workspace : nil, standalone: standalone) }
                     .keyboardShortcut("f", modifiers: .command)
-                Button("Find and Replace…") { EditorFind.perform(.showReplaceInterface) }
+                Button("Find and Replace…") { EditorFind.perform(.showReplaceInterface, in: standalone == nil ? workspace : nil, standalone: standalone) }
                     .keyboardShortcut(MenuShortcutSpec.findAndReplace.shortcut)
-                Button("Find Next") { EditorFind.perform(.nextMatch) }
+                Button("Find Next") { EditorFind.perform(.nextMatch, in: standalone == nil ? workspace : nil, standalone: standalone) }
                     .keyboardShortcut("g", modifiers: .command)
-                Button("Find Previous") { EditorFind.perform(.previousMatch) }
+                Button("Find Previous") { EditorFind.perform(.previousMatch, in: standalone == nil ? workspace : nil, standalone: standalone) }
                     .keyboardShortcut("g", modifiers: [.shift, .command])
                 Divider()
                 Button(L10n.string("Quick Open")) {
@@ -857,13 +857,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var sendToTerminalInspection = false
         terminalFontInspection = TerminalFontInspection.requested
         sendToTerminalInspection = SendToTerminalInspection.requested
-        guard sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || toolTabsInspectionRequested || toolLabelInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || args.contains(where: { $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--about-snapshot=") || $0.hasPrefix("--metrics=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || ($0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top") }) else { return }
+        guard sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || toolTabsInspectionRequested || toolLabelInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || args.contains(where: { $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--about-snapshot=") || $0.hasPrefix("--metrics=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix(M33bInspection.argument) || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || ($0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top") }) else { return }
         // 自检只设置两次一次性唤醒，其余等待由界面状态变更触发。
         let deadline = DispatchWorkItem { fputs("Hortus 自检超时\n", stderr); exit(2) }
         inspectionDeadline = deadline
         application?.inspectionInProgress = true
         let stabilityInspection = args.contains { $0.hasPrefix("--diagram-scroll-stability=") }
-        let deadlineSeconds = embedsInspectionRequested ? 120.0 : (agentInspectionRequested ? 60.0 : (stabilityInspection ? 30 : 15))
+        let splitInspection = args.contains { $0.hasPrefix(M33bInspection.argument) }
+        let deadlineSeconds = embedsInspectionRequested ? 120.0 : ((agentInspectionRequested || splitInspection) ? 60.0 : (stabilityInspection ? 30 : 15))
         DispatchQueue.main.asyncAfter(deadline: .now() + deadlineSeconds, execute: deadline)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.inspectWhenReady() }
         #endif
@@ -1098,7 +1099,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sendToTerminalInspection = SendToTerminalInspection.requested
         #endif
         let visualInspection = sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || toolTabsInspectionRequested || toolLabelInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || ProcessInfo.processInfo.arguments.contains {
-            $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix("--quick-open-query=") || $0.hasPrefix("--search-query=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || $0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top"
+            $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix(M33bInspection.argument) || $0.hasPrefix("--quick-open-query=") || $0.hasPrefix("--search-query=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || $0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top"
         }
         let settled = withObservationTracking {
             ready && !workspace.scanning && !workspace.opening && !workspace.tabs.contains(where: \.loading)
@@ -1313,6 +1314,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                let record = application?.records.first(where: { $0.workspace === workspace }) {
                 let path = String(arg.dropFirst(M33aInspection.argument.count))
                 try await M33aInspection.run(record: record, output: URL(fileURLWithPath: path), arguments: args)
+                NSApp.terminate(nil)
+                return
+            }
+            if let arg = args.first(where: { $0.hasPrefix(M33bInspection.argument) }),
+               let record = application?.records.first(where: { $0.workspace === workspace }) {
+                let path = String(arg.dropFirst(M33bInspection.argument.count))
+                try await M33bInspection.run(record: record, outputDirectory: URL(fileURLWithPath: path, isDirectory: true), arguments: args)
                 NSApp.terminate(nil)
                 return
             }

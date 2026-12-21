@@ -2140,7 +2140,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "关闭全部标签"
+            "value": "关闭所有标签页"
           }
         }
       }
@@ -2156,7 +2156,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "关闭其他标签"
+            "value": "关闭其他标签页"
           }
         }
       }
@@ -9380,6 +9380,86 @@
           "stringUnit": {
             "state": "translated",
             "value": "格式工具栏"
+          }
+        }
+      }
+    },
+    "Split Right": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Split Right"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "向右分栏"
+          }
+        }
+      }
+    },
+    "Move to Split %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Split %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移至分栏 %lld"
+          }
+        }
+      }
+    },
+    "Open in New Split": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open in New Split"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在新分栏打开"
+          }
+        }
+      }
+    },
+    "Drop to Split": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drop to Split"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "松开以新建分栏"
+          }
+        }
+      }
+    },
+    "Not enough width to split": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not enough width to split"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前宽度不足，无法继续分栏"
           }
         }
       }

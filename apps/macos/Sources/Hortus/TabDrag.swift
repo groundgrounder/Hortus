@@ -25,6 +25,9 @@ extension ApplicationWorkspace {
     var draggingDocuments: Set<ObjectIdentifier> { Set(tabDrags.values.map { ObjectIdentifier($0.1) }) }
 
     func cancelTabDrag(_ payload: TabDragPayload) {
+        if let record = records.first(where: { $0.id == payload.window }) {
+            record.workspace.activeTabDropTarget = nil
+        }
         if tabDrags.removeValue(forKey: payload.token) != nil {
             #if DEBUG
             tabDragTrace.append("cancel \(payload.token)")
@@ -33,9 +36,48 @@ extension ApplicationWorkspace {
     }
 
     func cancelTabDrags(in workspace: Workspace, path: String? = nil) {
+        workspace.activeTabDropTarget = nil
         guard let record = records.first(where: { $0.workspace === workspace }) else { return }
         for (payload, _) in tabDrags.values where payload.window == record.id && (path == nil || payload.path == path) {
             cancelTabDrag(payload)
+        }
+    }
+
+    /// 计算同窗拖拽实时落点（另一分栏标签轨合并 / 任意分栏右缘 38% 热区新建分栏）。
+    func resolveTabDropTarget(for payload: TabDragPayload, at screenPoint: NSPoint) -> TabDropTarget? {
+        guard let source = records.first(where: { $0.id == payload.window }), !source.closing,
+              let window = source.window, window.isVisible, !window.isMiniaturized,
+              window.frame.contains(screenPoint),
+              let sourcePane = source.workspace.pane(containing: payload.path),
+              let splitController = (window.windowController as? VaultWindowController)?.splitController
+                  ?? (window.contentViewController as? VaultSplitViewController),
+              let noteSplit = splitController.noteSplitController else { return nil }
+        let geometries = noteSplit.paneGeometriesInWindow()
+        guard !geometries.isEmpty else { return nil }
+        let paneRects = geometries.map { TabDragGeometry.PaneRect(paneID: $0.paneID, rect: $0.frameInWindow) }
+        let toolbarBand = splitController.toolbarController?.editorTabsHostFrameInWindow
+            ?? NSRect(
+                x: paneRects.map(\.rect.minX).min() ?? 0,
+                y: window.contentLayoutRect.maxY - 44,
+                width: (paneRects.map(\.rect.maxX).max() ?? window.frame.width) - (paneRects.map(\.rect.minX).min() ?? 0),
+                height: 44
+            )
+        let windowPoint = window.convertPoint(fromScreen: screenPoint)
+        return TabDragGeometry.resolveTarget(
+            windowPoint: windowPoint,
+            sourcePaneID: sourcePane.id,
+            canSplitRight: source.workspace.canSplitTabRight(payload.path),
+            toolbarBand: toolbarBand,
+            paneRects: paneRects
+        )
+    }
+
+    func updateTabDrag(_ payload: TabDragPayload, at screenPoint: NSPoint) {
+        guard let pending = tabDrags[payload.token], pending.0 == payload,
+              let source = records.first(where: { $0.id == payload.window }), !source.closing else { return }
+        let next = resolveTabDropTarget(for: payload, at: screenPoint)
+        if source.workspace.activeTabDropTarget != next {
+            source.workspace.activeTabDropTarget = next
         }
     }
 
@@ -43,13 +85,35 @@ extension ApplicationWorkspace {
         #if DEBUG
         tabDragTrace.append("release \(payload.token) at \(NSStringFromPoint(point))")
         #endif
+        let sameWindowTarget = resolveTabDropTarget(for: payload, at: point)
+        if let source = records.first(where: { $0.id == payload.window }) {
+            source.workspace.activeTabDropTarget = nil
+        }
         guard let pending = tabDrags.removeValue(forKey: payload.token), pending.0 == payload,
               let source = records.first(where: { $0.id == payload.window }), !source.closing,
-              let context = source.workspace.context,
-              source.workspace.tabs.contains(where: { $0.path == payload.path && $0.document === pending.1 }),
+              source.workspace.tabs.contains(where: { $0.path == payload.path && $0.document === pending.1 }) else { return nil }
+
+        if let sameWindowTarget {
+            switch sameWindowTarget {
+            case let .mergeIntoPane(targetPaneID):
+                _ = source.workspace.moveTab(payload.path, toPane: targetPaneID)
+                #if DEBUG
+                tabDragTrace.append("merge \(payload.token) to pane \(targetPaneID.uuidString)")
+                #endif
+                return nil
+            case let .splitRight(afterPaneID):
+                _ = source.workspace.splitTabRight(payload.path, after: afterPaneID)
+                #if DEBUG
+                tabDragTrace.append("split \(payload.token) after pane \(afterPaneID.uuidString)")
+                #endif
+                return nil
+            }
+        }
+
+        guard let context = source.workspace.context,
               !NSApp.windows.contains(where: { $0.isVisible && !$0.isMiniaturized && $0.frame.contains(point) }),
               let tab = source.workspace.takeTab(payload.path) else { return nil }
-        let target = WindowRecord(layout: makeLayout())
+        let target = WindowRecord(layout: makeLayout(), userDefaults: userDefaults)
         configure(target)
         if let visible = recent.first(where: { $0.path == context.root })?.visible {
             for region in Region.allCases {
@@ -60,8 +124,7 @@ extension ApplicationWorkspace {
         // 附着、转移与注册同步完成；异步 shell 初始化前已经只有一个所有者。
         target.workspace.context = context
         context.attach(target.workspace)
-        target.workspace.tabs = [tab]; target.workspace.selected = tab.path
-        if let document = tab.document { target.workspace.bind(document) }
+        target.workspace.adoptTransferredTab(tab)
         records.append(target)
         #if DEBUG
         tabDragTrace.append("commit \(payload.token) to \(target.id)")
@@ -77,16 +140,20 @@ extension ApplicationWorkspace {
 
 struct TabDragButton: NSViewRepresentable {
     let workspace: Workspace
+    var paneID: UUID? = nil
     let path: String
     let title: String
     let selected: Bool
     var hovered: Bool = false
     var windowActive: Bool = true
     var increasedContrast: Bool = false
+    var showsFocusDot: Bool = false
 
     func makeNSView(context: Context) -> Button { Button() }
     func updateNSView(_ button: Button, context: Context) {
-        button.workspace = workspace; button.path = path
+        button.workspace = workspace
+        button.paneID = paneID
+        button.path = path
         button.title = title
         button.alignment = .center
         button.lineBreakMode = .byTruncatingTail
@@ -95,7 +162,8 @@ struct TabDragButton: NSViewRepresentable {
             selected: selected,
             hovered: hovered,
             windowActive: windowActive,
-            increasedContrast: increasedContrast
+            increasedContrast: increasedContrast,
+            showsFocusDot: showsFocusDot
         )
         button.setAccessibilityLabel(L10n.string("Open note %@", title))
         button.setAccessibilityValue(selected ? 1 : 0)
@@ -150,38 +218,54 @@ struct TabDragButton: NSViewRepresentable {
         }
 
         weak var workspace: Workspace?
+        var paneID: UUID?
         var path = ""
         private(set) var isTabSelected = false
         private(set) var isTabHovered = false
         private(set) var isToolbarWindowActive = true
         private(set) var usesIncreasedContrast = false
+        private(set) var isShowingFocusDot = false
 
         func updateVisualState(
             selected: Bool,
             hovered: Bool,
             windowActive: Bool,
-            increasedContrast: Bool
+            increasedContrast: Bool,
+            showsFocusDot: Bool = false
         ) {
             isTabSelected = selected
             isTabHovered = hovered
             isToolbarWindowActive = windowActive
             usesIncreasedContrast = increasedContrast
+            isShowingFocusDot = showsFocusDot
             contentTintColor = ChromePalette.dynamicTabTitleColor(
                 selected: selected,
                 hovered: hovered,
                 windowActive: windowActive,
                 increasedContrastOverride: increasedContrast
             )
+            if showsFocusDot {
+                image = ChromePalette.focusDotImage(
+                    windowActive: windowActive,
+                    increasedContrast: increasedContrast
+                )
+                imagePosition = .imageLeading
+                imageHugsTitle = true
+            } else {
+                image = nil
+                imagePosition = .noImage
+            }
         }
         override init(frame: NSRect) {
             super.init(frame: frame)
             isBordered = false; bezelStyle = .inline
             alignment = .center
             lineBreakMode = .byTruncatingTail
+            imageHugsTitle = true
             setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             target = self; action = #selector(open)
         }
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             super.viewWillMove(toWindow: newWindow)
@@ -201,26 +285,66 @@ struct TabDragButton: NSViewRepresentable {
             }
         }
 
-        @objc private func open() { workspace?.openNote(path) }
+        @objc private func open() {
+            if let paneID {
+                workspace?.focusPane(paneID, selecting: path)
+            } else {
+                workspace?.openNote(path)
+            }
+        }
 
-        /// 右键菜单固定作用于被点击的标签；与胶囊外层的 SwiftUI `.contextMenu` 保持同组条目。
+        /// 右键菜单固定作用于被点击的标签；与 SwiftUI `TabContextMenu` 共享单一 `TabContextMenuModel` 定义。
         func contextMenu() -> NSMenu {
             let menu = NSMenu()
             menu.autoenablesItems = false
+            let model = workspace.map { TabContextMenuModel.build(for: path, in: $0) }
+                ?? TabContextMenuModel(path: path, canSplitRight: false, moveTargets: [], canCloseOthers: false)
+
+            let splitRight = NSMenuItem(
+                title: L10n.string("Split Right"),
+                action: #selector(splitRightFromMenu),
+                keyEquivalent: ""
+            )
+            splitRight.target = self
+            splitRight.isEnabled = model.canSplitRight
+            menu.addItem(splitRight)
+
+            for target in model.moveTargets {
+                let move = NSMenuItem(
+                    title: L10n.string("Move to Split %lld", Int64(target.displayIndex)),
+                    action: #selector(moveToPaneFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                move.target = self
+                move.representedObject = target.paneID
+                move.isEnabled = true
+                menu.addItem(move)
+            }
+
+            menu.addItem(.separator())
+
             let close = NSMenuItem(title: L10n.string("Close Tab"), action: #selector(closeTabFromMenu), keyEquivalent: "")
             close.target = self
             menu.addItem(close)
+
             let others = NSMenuItem(title: L10n.string("Close Other Tabs"), action: #selector(closeOtherTabsFromMenu), keyEquivalent: "")
             others.target = self
-            others.isEnabled = (workspace?.tabs.count ?? 0) > 1
+            others.isEnabled = model.canCloseOthers
             menu.addItem(others)
+
             menu.addItem(.separator())
+
             let all = NSMenuItem(title: L10n.string("Close All Tabs"), action: #selector(closeAllTabsFromMenu), keyEquivalent: "")
             all.target = self
             menu.addItem(all)
             return menu
         }
 
+        @objc private func splitRightFromMenu() { workspace?.splitTabRight(path) }
+        @objc private func moveToPaneFromMenu(_ sender: NSMenuItem) {
+            guard let targetID = sender.representedObject as? UUID else { return }
+            workspace?.moveTab(path, toPane: targetID)
+        }
         @objc private func closeTabFromMenu() { workspace?.closeTab(path) }
         @objc private func closeOtherTabsFromMenu() { workspace?.closeOtherTabs(keeping: path) }
         @objc private func closeAllTabsFromMenu() { workspace?.closeAllTabs() }
@@ -258,6 +382,9 @@ struct TabDragButton: NSViewRepresentable {
                         moved = true
                         payload = application.beginTabDrag(workspace: workspace, path: path)
                         NSCursor.closedHand.set()
+                    }
+                    if let payload {
+                        application.updateTabDrag(payload, at: NSEvent.mouseLocation)
                     }
                 case .leftMouseUp:
                     if let payload { application.finishTabDrag(payload, at: NSEvent.mouseLocation) }
