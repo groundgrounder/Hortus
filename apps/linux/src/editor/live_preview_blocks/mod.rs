@@ -3087,35 +3087,57 @@ impl LivePreviewBlocksController {
         let Some(view) = inner.view.upgrade() else {
             return;
         };
-        let vis = view.visible_rect();
-        let Ok(mut st) = inner.state.try_borrow_mut() else {
-            return;
+        let visible = view.visible_rect();
+        let (viewport_h, blocks) = {
+            let Ok(st) = inner.state.try_borrow() else {
+                return;
+            };
+            (
+                st.viewport_h,
+                st.blocks
+                    .iter()
+                    .filter(|block| block.folded && block.mounted)
+                    .map(|block| {
+                        (
+                            block.id,
+                            block.block_top,
+                            block.last_size.1,
+                            block.last_pos,
+                            block.slot.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
         };
-        let vh = if st.viewport_h > 0 {
-            st.viewport_h
+        let height = if viewport_h > 0 {
+            viewport_h
         } else {
-            view.height().max(vis.height())
+            view.height().max(visible.height())
         };
-        let max_vh = block_viewport_height(vh);
-        if max_vh <= 0 {
+        let max_height = block_viewport_height(height);
+        if max_height == 0 {
             return;
         }
-        let col_x = view.left_margin().max(0);
-        for blk in &mut st.blocks {
-            if !blk.folded || !blk.mounted || !is_child_of_view(&view, &blk.slot) {
+        let x = view.left_margin().max(0);
+        let mut moved = Vec::new();
+        for (id, top, height, previous, slot) in blocks {
+            if height <= max_height || !is_child_of_view(&view, &slot) {
                 continue;
             }
-            let block_h = blk.last_size.1;
-            if block_h <= max_vh {
-                continue;
+            let y = visible.y().clamp(top, top + height - max_height);
+            slot.set_child_y_offset(top - y);
+            let position = (x, y);
+            if previous != Some(position) {
+                view.move_overlay(&slot, x, y);
+                moved.push((id, position));
             }
-            let block_top = blk.block_top;
-            let max_y = (block_top + block_h - max_vh).max(block_top);
-            let slot_y = vis.y().clamp(block_top, max_y);
-            blk.slot.set_child_y_offset(block_top - slot_y);
-            if blk.last_pos != Some((col_x, slot_y)) {
-                view.move_overlay(&blk.slot, col_x, slot_y);
-                blk.last_pos = Some((col_x, slot_y));
+        }
+        if !moved.is_empty() {
+            let mut st = inner.state.borrow_mut();
+            for (id, position) in moved {
+                if let Some(block) = st.blocks.iter_mut().find(|block| block.id == id) {
+                    block.last_pos = Some(position);
+                }
             }
         }
     }
