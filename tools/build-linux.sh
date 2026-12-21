@@ -92,22 +92,52 @@ sanitize_rpath() {
   fi
 }
 
-cargo build --release --locked -p hortus-cli
-sanitize_rpath "${ROOT}/target/release/hortus"
-cp -f "${ROOT}/target/release/hortus" "${OUT_DIR}/bin/hortus"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  ABS_CARGO_TARGET_DIR="$(python3 -B -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$CARGO_TARGET_DIR")"
+  CLI_TARGET_DIR="${ABS_CARGO_TARGET_DIR}/cli"
+  GUI_PROD_TARGET_DIR="${ABS_CARGO_TARGET_DIR}/linux-prod"
+  GUI_AUTO_TARGET_DIR="${ABS_CARGO_TARGET_DIR}/linux-automation"
+else
+  CLI_TARGET_DIR="${ROOT}/target"
+  GUI_PROD_TARGET_DIR="${ROOT}/apps/linux/target"
+  GUI_AUTO_TARGET_DIR="${ROOT}/apps/linux/target-automation"
+fi
+
+if [[ "$WITH_AUTOMATION" == "1" ]]; then
+  GUI_TARGET_DIR="$GUI_AUTO_TARGET_DIR"
+else
+  GUI_TARGET_DIR="$GUI_PROD_TARGET_DIR"
+fi
+
+cargo build --release --locked -p hortus-cli --target-dir "${CLI_TARGET_DIR}"
+CLI_BIN_SRC="${CLI_TARGET_DIR}/release/hortus"
+sanitize_rpath "${CLI_BIN_SRC}"
+cp -f "${CLI_BIN_SRC}" "${OUT_DIR}/bin/hortus"
 sanitize_rpath "${OUT_DIR}/bin/hortus"
 
 (
   cd "${ROOT}/apps/linux"
   if [[ "$WITH_AUTOMATION" == "1" ]]; then
-    cargo build --release --locked --features automation
+    cargo build --release --locked --target-dir "${GUI_TARGET_DIR}" --features automation
   else
-    cargo build --release --locked --no-default-features
+    cargo build --release --locked --target-dir "${GUI_TARGET_DIR}" --no-default-features
   fi
 )
-sanitize_rpath "${ROOT}/apps/linux/target/release/hortus-gtk"
-cp -f "${ROOT}/apps/linux/target/release/hortus-gtk" "${OUT_DIR}/bin/hortus-gtk"
+GUI_BIN_SRC="${GUI_TARGET_DIR}/release/hortus-gtk"
+sanitize_rpath "${GUI_BIN_SRC}"
+cp -f "${GUI_BIN_SRC}" "${OUT_DIR}/bin/hortus-gtk"
 sanitize_rpath "${OUT_DIR}/bin/hortus-gtk"
+
+if [[ "$WITH_AUTOMATION" == "0" ]]; then
+  REJECT_PROBE="/tmp/hortus-reject-check-$$.json"
+  rm -f "$REJECT_PROBE"
+  if "${OUT_DIR}/bin/hortus-gtk" --smoke-json "$REJECT_PROBE" >/dev/null 2>&1; then
+    rm -f "$REJECT_PROBE"
+    echo "ERROR: production binary ${OUT_DIR}/bin/hortus-gtk unexpectedly accepted --smoke-json" >&2
+    exit 1
+  fi
+  rm -f "$REJECT_PROBE"
+fi
 
 echo "Release 构建完成："
 echo "  CLI: ${OUT_DIR}/bin/hortus"
