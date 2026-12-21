@@ -50,12 +50,7 @@ final class StandaloneWindowController: NSWindowController, NSWindowDelegate {
         window.contentViewController = splitController
         toolbarController.attach(to: window)
         window.setFrame(initialFrame, display: false)
-        let minimum = NSSize(width: StandaloneToolbarLayout.minimumWindowWidth,
-                             height: StandaloneToolbarLayout.minimumWindowHeight)
-        window.minSize = minimum
-        if window.minSize.height > minimum.height {
-            window.minSize.height = minimum.height * 2 - window.minSize.height
-        }
+        updateMinimumFrameSize()
         window.delegate = self
         documentController.bindWindow(window)
         documentController.syncWindowProperties()
@@ -65,6 +60,19 @@ final class StandaloneWindowController: NSWindowController, NSWindowDelegate {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    func updateMinimumFrameSize() {
+        guard let window else { return }
+        let target = NSSize(width: StandaloneToolbarLayout.minimumWindowWidth,
+                            height: StandaloneToolbarLayout.minimumWindowHeight)
+        guard window.minSize != target else { return }
+        window.minSize = target
+        // 统一工具栏可能会把额外行高计入 minSize。按 AppKit 实际回读的差值校正。
+        let extraHeight = window.minSize.height - target.height
+        if extraHeight > 0 {
+            window.minSize = NSSize(width: target.width, height: target.height - extraHeight)
+        }
+    }
 
     func show() {
         guard let window else { return }

@@ -66,6 +66,52 @@ struct EditorTabsTests {
         #expect(workspace.tabs.isEmpty)
     }
 
+    @Test func overflowMiddleSliceOmitsLeadingSeparatorOnFirstVisibleTab() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let paths = (1...12).map { String(format: "Note%02d.md", $0) }
+        let selected = "Note07.md"
+        let maxWidth: CGFloat = 420
+        let innerWidth = max(1, maxWidth - TopbarTabsLayout.outerInset * 2)
+        let visible = TopbarTabsLayout.visibleTabs(paths: paths, selected: selected, availableWidth: innerWidth)
+        #expect(visible.showsOverflow)
+        let firstVisible = try #require(visible.visiblePaths.first)
+        let startIndex = try #require(paths.firstIndex(of: firstVisible))
+        #expect(startIndex > 0)
+        #expect(visible.visiblePaths.count >= 4)
+        #expect(firstVisible != selected)
+
+        let states = TopbarTabsLayout.itemStates(paths: visible.visiblePaths, selected: selected, hovered: nil)
+        #expect(states.first?.showsLeadingSeparator == false)
+        var expectedSeparators = 0
+        for index in 1..<states.count {
+            let expected = !states[index].isActive && !states[index - 1].isActive
+            #expect(states[index].showsLeadingSeparator == expected)
+            if expected { expectedSeparators += 1 }
+        }
+        #expect(expectedSeparators >= 1)
+
+        let workspace = Workspace()
+        workspace.tabs = paths.map { NoteTab(path: $0, loading: false) }
+        workspace.selected = selected
+        let host = NSHostingView(rootView: EditorTabs(maximumWidth: maxWidth).environment(workspace))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: maxWidth, height: 44),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        TestWindowSupport.present(window)
+        defer { window.close() }
+        try await settle(host)
+
+        #expect(findView("editor-tab-separator-" + firstVisible, in: host) == nil)
+        var renderedSeparators = 0
+        for state in states.dropFirst() {
+            let separator = findView("editor-tab-separator-" + state.path, in: host)
+            #expect((separator != nil) == state.showsLeadingSeparator)
+            if separator != nil { renderedSeparators += 1 }
+        }
+        #expect(renderedSeparators == expectedSeparators)
+    }
+
     private func settle(_ host: NSView) async throws {
         // 仅等待一次系统布局提交，不用于收取文件库批次。
         try await Task.sleep(for: .milliseconds(100))

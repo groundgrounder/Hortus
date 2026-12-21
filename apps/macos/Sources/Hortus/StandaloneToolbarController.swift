@@ -53,6 +53,9 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
     private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
     private nonisolated(unsafe) var contrastObserver: NSObjectProtocol?
     private var contrastObservation: NSKeyValueObservation?
+    private var displayModeObservation: NSKeyValueObservation?
+    private var lastDisplayMode: NSToolbar.DisplayMode?
+    private var deferredSyncScheduled = false
     private var titleWidthConstraint: NSLayoutConstraint?
 
     init(controller: StandaloneDocumentController, splitController: StandaloneSplitViewController) {
@@ -73,6 +76,10 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.refreshContrast() } }
         refreshContrast()
+        displayModeObservation = toolbar.observe(\.displayMode, options: [.old, .new]) { [weak self] _, change in
+            guard change.oldValue != change.newValue else { return }
+            MainActor.assumeIsolated { self?.scheduleDeferredSynchronize() }
+        }
     }
 
     deinit {
@@ -86,6 +93,7 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
         windowObservers.removeAll()
         observedWindow = window
         window.toolbar = toolbar
+        lastDisplayMode = toolbar.displayMode
         updateWindowActiveState(window.isKeyWindow)
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             windowObservers.append(NotificationCenter.default.addObserver(
@@ -101,17 +109,32 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
         synchronize()
     }
 
-    private func updateWindowActiveState(_ active: Bool) {
+    func updateWindowActiveState(_ active: Bool) {
         activityState.isActive = active
         for id in [ID.openFolder, ID.source, ID.view, ID.outline] {
             if let button = buttons[id] { update(button, identifier: id) }
         }
     }
 
+    private func scheduleDeferredSynchronize() {
+        guard !deferredSyncScheduled else { return }
+        deferredSyncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.deferredSyncScheduled = false
+            self.synchronize()
+            (self.observedWindow?.windowController as? StandaloneWindowController)?.updateMinimumFrameSize()
+        }
+    }
+
     func synchronize() {
-        guard let controller, observedWindow != nil else { return }
+        guard let controller, let window = observedWindow else { return }
         let mode: NSToolbar.DisplayMode = controller.application?.showToolbarLabels == true ? .iconAndLabel : .iconOnly
         if toolbar.displayMode != mode { toolbar.displayMode = mode }
+        if lastDisplayMode != toolbar.displayMode {
+            lastDisplayMode = toolbar.displayMode
+            (window.windowController as? StandaloneWindowController)?.updateMinimumFrameSize()
+        }
         let reading = controller.document.reading
         ApplicationWorkspace.syncToolbarItemLabels(in: toolbar, isReading: reading)
         let help = reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E")
@@ -147,8 +170,6 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
         button.contentTintColor = ChromePalette.nsToolbarActiveAccentTint(
             active: active, windowActive: activityState.isActive, increasedContrast: titleLayout.highContrast
         )
-        // 原生非活跃窗口可能忽略模板图像的 tint，整枚按钮也跟随统一的失焦状态。
-        button.alphaValue = activityState.isActive ? 1 : (titleLayout.highContrast ? 0.80 : 0.65)
         button.isEnabled = !controller.preparingClose && !controller.closing
             && (!source || controller.canToggleSourceMode)
             && (!outline || controller.canToggleOutline)
@@ -194,7 +215,7 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
         var ids = [ID.openFolder]
         if controller?.canToggleSourceMode == true { ids += [.space, ID.source] }
         ids += [.flexibleSpace, ID.title, .flexibleSpace, ID.view, .inspectorTrackingSeparator]
-        if controller?.canToggleOutline == true { ids.append(ID.outline) }
+        if controller?.canToggleOutline == true { ids += [.flexibleSpace, ID.outline] }
         return ids
     }
 

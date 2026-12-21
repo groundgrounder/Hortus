@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import SwiftUI
 
 /// 应用窗口呈现与激活策略：正常用户交互、后台无干扰自动化、显式前台自检。
 enum InspectionWindowMode: Equatable, Sendable {
@@ -254,23 +253,6 @@ enum InspectionWindowPolicy {
         }
         if window.isVisible {
             window.orderBack(nil)
-        }
-    }
-}
-
-/// 挂载到 SwiftUI 窗口场景的轻量探针：在窗口首次上屏前同步套用后台防抢屏层级。
-struct InspectionWindowProbe: NSViewRepresentable {
-    func makeNSView(context: Context) -> ProbeView { ProbeView() }
-    func updateNSView(_ view: ProbeView, context: Context) { view.applyIfNeeded() }
-
-    final class ProbeView: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            applyIfNeeded()
-        }
-
-        func applyIfNeeded() {
-            InspectionWindowPolicy.prepareWindow(window)
         }
     }
 }

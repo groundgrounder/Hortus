@@ -61,6 +61,11 @@ struct M33ShellTests {
         let split = try #require(shell.splitController.splitView as? HortusSplitView)
         let separator = try #require(toolbar.items.first { $0.itemIdentifier == .inspectorTrackingSeparator }
                                     as? NSTrackingSeparatorToolbarItem)
+        let defaultIDs = shell.toolbarController.toolbarDefaultItemIdentifiers(toolbar)
+        let sepIndex = try #require(defaultIDs.firstIndex(of: .inspectorTrackingSeparator))
+        #expect(defaultIDs.count > sepIndex + 2)
+        #expect(defaultIDs[sepIndex + 1] == .flexibleSpace)
+        #expect(defaultIDs[sepIndex + 2].rawValue == "standalone-toggle-outline")
         #expect(window.delegate === shell && window.contentViewController === shell.splitController)
         #expect(window.minSize == NSSize(width: 620, height: 440))
         #expect(window.frame.size == NSSize(width: 920, height: 760))
@@ -69,12 +74,20 @@ struct M33ShellTests {
         #expect(!window.titlebarAppearsTransparent && window.titlebarSeparatorStyle == .none)
         #expect(shell.splitController.hostingSizingOptions.allSatisfy { $0.isEmpty })
         #expect(document.focusGuard?.mode == .mainWindow)
+        try await settle(window)
+        let outlineButton = try #require(toolbar.visibleItems?.first {
+            $0.itemIdentifier.rawValue == "standalone-toggle-outline"
+        }?.view as? NSButton)
+        let collapsedOutlineMaxX = outlineButton.convert(outlineButton.bounds, to: nil).maxX
+        #expect(window.frame.width - collapsedOutlineMaxX <= 16)
         document.document.sourceMode = true
         document.document.dirty = true
         document.toggleOutline()
         try await settle(window)
         #expect(!shell.splitController.splitViewItems[1].isCollapsed)
         #expect(window.isDocumentEdited)
+        let expandedOutlineMaxX = outlineButton.convert(outlineButton.bounds, to: nil).maxX
+        #expect(abs(expandedOutlineMaxX - collapsedOutlineMaxX) <= 1)
         let title = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == "standalone-title" }?.view)
         #expect(descendants(title).contains { $0.identifier?.rawValue == "standalone-title-dirty-dot" })
         let edge = split.arrangedSubviews[1].frame.minX
@@ -90,23 +103,40 @@ struct M33ShellTests {
         }
         try await settle(window)
         #expect(abs(document.outlineWidth - 290) <= 1)
+        let draggedOutlineMaxX = outlineButton.convert(outlineButton.bounds, to: nil).maxX
+        #expect(abs(draggedOutlineMaxX - collapsedOutlineMaxX) <= 1)
         for active in [true, false] {
             NotificationCenter.default.post(name: active ? NSWindow.didBecomeKeyNotification
                 : NSWindow.didResignKeyNotification, object: window)
             try await settle(window)
             #expect(shell.toolbarController.activityState.isActive == active)
-            for id in ["standalone-source-mode", "standalone-toggle-outline"] {
+            for id in ["standalone-open-folder", "standalone-source-mode", "standalone-toggle-view", "standalone-toggle-outline"] {
                 let button = try #require(toolbar.visibleItems?.first { $0.itemIdentifier.rawValue == id }?.view as? NSButton)
                 #expect(button.refusesFirstResponder && button.bezelStyle == .toolbar)
                 #expect(button.bounds.size == NSSize(width: 36, height: 36))
                 #expect(button.image?.isTemplate == true)
-                let tint = try #require(button.contentTintColor?.usingColorSpace(.sRGB))
-                #expect(active ? tint.alphaComponent > 0.95 : tint.alphaComponent < 0.95)
+                #expect(button.alphaValue == 1.0)
+                if id == "standalone-source-mode" || id == "standalone-toggle-outline" {
+                    let tint = try #require(button.contentTintColor?.usingColorSpace(.sRGB))
+                    #expect(active ? tint.alphaComponent > 0.95 : tint.alphaComponent < 0.95)
+                } else {
+                    #expect(button.contentTintColor == nil)
+                }
             }
         }
+        app.applyShowToolbarLabels(true)
+        try await settle(window)
+        #expect(toolbar.displayMode == .iconAndLabel)
+        #expect(window.minSize == NSSize(width: 620, height: 440))
+        app.applyShowToolbarLabels(false)
+        try await settle(window)
+        #expect(toolbar.displayMode == .iconOnly)
+        #expect(window.minSize == NSSize(width: 620, height: 440))
         document.toggleOutline()
         try await settle(window)
         #expect(shell.splitController.splitViewItems[1].isCollapsed)
+        let recollapsedOutlineMaxX = outlineButton.convert(outlineButton.bounds, to: nil).maxX
+        #expect(abs(recollapsedOutlineMaxX - collapsedOutlineMaxX) <= 1)
         #expect(toolbar.items.first { $0.itemIdentifier == .inspectorTrackingSeparator } === separator)
         #expect(toolbar.items.first { $0.itemIdentifier.rawValue == "standalone-title" }?.view === title)
         document.document.dirty = false

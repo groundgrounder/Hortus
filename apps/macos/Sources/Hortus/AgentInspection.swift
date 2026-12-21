@@ -1934,7 +1934,6 @@ private final class GapRecorder {
         task = nil
     }
 }
-#endif
 
 /// 另一窗口写入的完成状态；轮询在主线程，实际写入在后台任务。
 private final class Measurement: @unchecked Sendable {
@@ -1960,3 +1959,4 @@ private final class Measurement: @unchecked Sendable {
         return Sample(completed: done, elapsed: duration)
     }
 }
+#endif

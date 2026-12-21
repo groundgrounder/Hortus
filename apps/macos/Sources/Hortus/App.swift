@@ -1153,10 +1153,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 standalone.document.sourceMode = true
                 standalone.document.dirty = true
                 try await Task.sleep(for: .milliseconds(120))
-                NotificationCenter.default.post(
-                    name: args.contains("--standalone-active") ? NSWindow.didBecomeKeyNotification
-                        : NSWindow.didResignKeyNotification, object: window
-                )
+                if let toolbar = window.toolbar?.delegate as? StandaloneToolbarController {
+                    toolbar.updateWindowActiveState(args.contains("--standalone-active"))
+                }
             }
             try await Task.sleep(for: .milliseconds(250))
             if let arg = args.first(where: { $0.hasPrefix("--standalone-metrics=") }),

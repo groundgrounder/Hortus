@@ -160,11 +160,13 @@ private struct EditorTabsContent: View {
         let increased = contrast == .increased || contrastOverride
         if mode != .empty {
             let paths = tabs.map(\.path)
-            let states = TopbarTabsLayout.itemStates(paths: paths, selected: workspace.selected, hovered: hoveredPath)
             let horizontalInset = TopbarTabsLayout.outerInset
             let innerWidth = max(1, maximumWidth - horizontalInset * 2)
             Group {
-                if mode == .single, let only = tabs.first, let onlyState = states.first {
+                if mode == .single, let only = tabs.first,
+                   let onlyState = TopbarTabsLayout.itemStates(
+                       paths: paths, selected: workspace.selected, hovered: hoveredPath
+                   ).first {
                     let singleWidth = TopbarTabsLayout.singleTabWidth(
                         availableWidth: innerWidth,
                         titleWidth: measureTitleWidth(only.title)
@@ -182,9 +184,12 @@ private struct EditorTabsContent: View {
                     let visible = TopbarTabsLayout.visibleTabs(
                         paths: paths, selected: workspace.selected, availableWidth: innerWidth
                     )
+                    let visibleStates = TopbarTabsLayout.itemStates(
+                        paths: visible.visiblePaths, selected: workspace.selected, hovered: hoveredPath
+                    )
                     HStack(spacing: ChromeMetrics.topbarRailTabSpacing) {
                         ForEach(tabs.filter { visible.visiblePaths.contains($0.path) }, id: \.id) { tab in
-                            let state = states.first { $0.path == tab.path } ?? TopbarTabItemState(
+                            let state = visibleStates.first { $0.path == tab.path } ?? TopbarTabItemState(
                                 path: tab.path, isActive: false, isHovered: false, showsCapsuleSurface: false,
                                 showsCloseButton: false, showsLeadingSeparator: false
                             )
@@ -432,6 +437,7 @@ private struct EditorRailTabItem: View {
                     .opacity(dividerOpacity)
                     .frame(width: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast), height: 14)
                     .offset(x: -(ChromeMetrics.topbarRailTabSpacing / 2))
+                    .inspectionFrameProbe("editor-tab-separator-" + tab.path)
                     .allowsHitTesting(false)
             }
         }
