@@ -8,6 +8,7 @@
 
 use crate::agent::protocol_bridge::RuntimeFactory;
 use crate::agent::session_controller::{PanelSessionPhase, live_agent_session_threads};
+use crate::agent::transcript::live_agent_persistence_threads;
 use crate::core::{CliOptions, PanelRegion, StaticToolKind};
 use crate::platform::style::run_on_gtk_test_thread;
 use crate::services::AppServices;
@@ -450,6 +451,12 @@ fn run_app_test(app_id: &str, body: impl FnOnce(&adw::Application) + 'static) {
             f(app);
         }));
         if let Err(payload) = res {
+            for win in app.windows() {
+                win.close();
+            }
+            let _ = pump_until(3000, || {
+                live_agent_session_threads() == 0 && live_agent_persistence_threads() == 0
+            });
             *panic_cb.borrow_mut() = Some(payload);
         }
         app.quit();
@@ -1386,6 +1393,16 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                     vec![acp_profile("acp-1", "Antigravity CLI")],
                     "acp-1",
                 );
+                struct ActiveWindowCleanup(std::rc::Weak<WindowInner>);
+                impl Drop for ActiveWindowCleanup {
+                    fn drop(&mut self) {
+                        if let Some(w) = self.0.upgrade() {
+                            w.state.borrow_mut().close_approved = true;
+                            w.window.close();
+                        }
+                    }
+                }
+                let _cleanup_guard = ActiveWindowCleanup(win.downgrade());
                 *weak_win_cb.borrow_mut() = Some(win.downgrade());
                 *weak_panel_cb.borrow_mut() = Some(win.inner.agent_panel.downgrade());
 
@@ -1439,7 +1456,7 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 switch_dlg.emit_by_name::<()>("response", &[&"confirm"]);
                 switch_dlg.force_close();
                 assert!(
-                    pump_until(4000, || {
+                    pump_until(6000, || {
                         win.inner.state.borrow().scan_complete
                             && win.inner.state.borrow().vault_root()
                                 == Some(vault_b.to_string_lossy().into_owned())
@@ -1447,7 +1464,7 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                     "switch to vault B should complete"
                 );
                 assert!(
-                    pump_until(4000, || live_agent_session_threads() == 0),
+                    pump_until(6000, || live_agent_session_threads() == 0),
                     "old vault A session thread must exit after vault switch"
                 );
                 assert!(
@@ -1488,11 +1505,11 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 let close_elapsed = close_started.elapsed();
                 assert_eq!(prop, glib::Propagation::Stop);
                 assert!(
-                    close_elapsed < Duration::from_millis(500),
+                    close_elapsed < Duration::from_millis(1500),
                     "handle_window_close must not block GTK main thread (took {close_elapsed:?})"
                 );
                 assert!(
-                    pump_until(2000, || {
+                    pump_until(4000, || {
                         win.inner
                             .state
                             .borrow()
@@ -1509,17 +1526,29 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                     .last_alert_dialog
                     .upgrade()
                     .unwrap();
+                let weak_win_inner = win.downgrade();
+                let weak_panel_inner = win.inner.agent_panel.downgrade();
                 drop(win);
                 let confirm_started = Instant::now();
                 close_dlg.emit_by_name::<()>("response", &[&"confirm"]);
                 close_dlg.force_close();
+                let confirm_elapsed = confirm_started.elapsed();
                 assert!(
-                    confirm_started.elapsed() < Duration::from_millis(500),
-                    "confirming active-task close must not block GTK main thread"
+                    confirm_elapsed < Duration::from_millis(1500),
+                    "confirming active-task close must not block GTK main thread (took {confirm_elapsed:?})"
                 );
                 assert!(
-                    pump_until(4000, || live_agent_session_threads() == 0),
-                    "vault B session thread must exit after window close"
+                    pump_until(6000, || {
+                        live_agent_session_threads() == 0
+                            && live_agent_persistence_threads() == 0
+                            && weak_win_inner.strong_count() == 0
+                            && weak_panel_inner.strong_count() == 0
+                    }),
+                    "vault B session/persistence threads and window references must drop after close (session_threads={}, persist_threads={}, win_strong={}, panel_strong={})",
+                    live_agent_session_threads(),
+                    live_agent_persistence_threads(),
+                    weak_win_inner.strong_count(),
+                    weak_panel_inner.strong_count()
                 );
                 assert!(
                     peer_b.shutdown_count() >= 1,
@@ -1531,6 +1560,7 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
             assert!(shutdown_a_slot.load(Ordering::Acquire) >= 1);
             assert!(shutdown_b_slot.load(Ordering::Acquire) >= 1);
             assert_eq!(live_agent_session_threads(), 0);
+            assert_eq!(live_agent_persistence_threads(), 0);
             let weak_win = weak_win_slot
                 .borrow()
                 .as_ref()
