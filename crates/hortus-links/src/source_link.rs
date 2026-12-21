@@ -753,10 +753,10 @@ Inline code `[code](ignored.rs#L1)` is ignored.
         assert_eq!(same_heading.anchor.heading.as_deref(), Some("Overview"));
 
         // Fragment split BEFORE percent-decoding keeps `%23` literal `#` in filename.
-        let file_url = parse_source_link("file:///Users/dev/c%23%20notes/a%20b.rs#L12-L24");
+        let file_url = parse_source_link("file:///workspace/c%23%20notes/a%20b.rs#L12-L24");
         assert_eq!(file_url.kind, SourceLinkKind::LocalPath);
         assert!(file_url.is_file_url);
-        assert_eq!(file_url.target, "/Users/dev/c# notes/a b.rs");
+        assert_eq!(file_url.target, "/workspace/c# notes/a b.rs");
         assert_eq!(file_url.anchor.start_line, Some(12));
         assert_eq!(file_url.anchor.end_line, Some(24));
 
