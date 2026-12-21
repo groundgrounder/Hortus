@@ -194,8 +194,21 @@ impl Store {
             .iter()
             .map(|table| {
                 // Deserialize only the declared fields and never surface TOML error text.
+                let mut table = table.clone();
+                if table
+                    .get("proxy")
+                    .and_then(Item::as_table_like)
+                    .is_some_and(|proxy| {
+                        ["mode", "url", "profile"]
+                            .iter()
+                            .all(|key| !proxy.contains_key(key))
+                    })
+                {
+                    // Preserve undocumented proxy settings on disk when clearing the known mode.
+                    table.remove("proxy");
+                }
                 let profile: ApiAgentProfile =
-                    toml_edit::de::from_document(DocumentMut::from(table.clone()))
+                    toml_edit::de::from_document(DocumentMut::from(table))
                         .map_err(|_| invalid())?;
                 profile.normalized()
             })
@@ -579,17 +592,24 @@ extension = "keep this too"
                 .to_string(),
             "config.externally_modified"
         );
+        profile.proxy = None;
         let saved = store
             .save_config_with_all_profiles(
                 &input,
                 &[cli()],
-                &[profile],
+                std::slice::from_ref(&profile),
                 Some("cli"),
                 None,
                 Some(&saved.digest),
             )
             .unwrap();
         assert_eq!(saved.agent_default_profile.as_deref(), Some("cli"));
+        assert_eq!(store.api_agent_profiles().unwrap(), [profile]);
+        assert!(
+            fs::read_to_string(path)
+                .unwrap()
+                .contains("extension = \"keep this too\"")
+        );
     }
 
     #[test]
