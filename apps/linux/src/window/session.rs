@@ -195,10 +195,17 @@ impl WindowBridge for WindowInnerBridge {
 }
 
 impl WindowInner {
+    pub fn is_automation_mode(&self) -> bool {
+        self.options.has_automation_mode()
+            || self.state.borrow().automation_mode
+            || crate::services::ui_prefs::is_process_automation_mode()
+    }
+
     pub fn build_session_entry(&self) -> Option<WindowSessionEntry> {
         if self.is_standalone() {
             return None;
         }
+        let is_auto = self.is_automation_mode();
         let st = self.state.borrow();
         let vault_root = st.vault_root().or_else(|| st.pending_vault_root.clone())?;
         if st.vault_ctx.is_none() {
@@ -217,7 +224,7 @@ impl WindowInner {
                 tabs,
                 selected,
                 views,
-                is_automation: self.options.has_automation_mode(),
+                is_automation: is_auto,
             });
         }
         drop(st);
@@ -246,7 +253,7 @@ impl WindowInner {
             tabs,
             selected,
             views,
-            is_automation: self.options.has_automation_mode(),
+            is_automation: is_auto,
         })
     }
 
@@ -266,6 +273,7 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCannotOpenNewWindow));
             return None;
         };
+        let parent_automation = self.is_automation_mode();
         let (services, vault_root) = {
             let st = self.state.borrow();
             (
@@ -280,6 +288,9 @@ impl WindowInner {
             ..Default::default()
         };
         let win = HortusWindow::new_with_services(&app, opts, services);
+        if parent_automation {
+            win.inner.state.borrow_mut().automation_mode = true;
+        }
         win.present();
         self.persist_window_session();
         Some(win)
@@ -297,7 +308,7 @@ impl WindowInner {
     }
 
     pub fn persist_window_session(&self) {
-        if self.options.has_automation_mode() || self.is_standalone() {
+        if self.is_automation_mode() || self.is_standalone() {
             return;
         }
         let services = {
@@ -318,7 +329,7 @@ impl WindowInner {
     }
 
     pub fn persist_session_before_close(&self) {
-        if self.options.has_automation_mode() || self.is_standalone() {
+        if self.is_automation_mode() || self.is_standalone() {
             return;
         }
         let services = self.state.borrow().services.clone();

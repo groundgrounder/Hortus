@@ -151,6 +151,9 @@ struct ToolDockState {
     entries: HashMap<DockTabId, DockTabEntry>,
     force_close_terminals: std::collections::HashSet<u64>,
     preferred_terminal_region: PanelRegion,
+    /// F-16：在多组视觉 UI 落地前无损记住加载进来的多组 `layout.toml` 结构，
+    /// 仅调宽或切换显隐时原样导出而不压平为单组 `left-main`/`right-main`。
+    preserved_groups: BTreeMap<PanelRegion, Vec<PanelGroup>>,
     callbacks: Option<DockCallbacks>,
     suppress_callbacks: bool,
     disposing: bool,
@@ -206,6 +209,7 @@ impl ToolDock {
                 entries: HashMap::new(),
                 force_close_terminals: std::collections::HashSet::new(),
                 preferred_terminal_region: PanelRegion::Right,
+                preserved_groups: BTreeMap::new(),
                 callbacks: None,
                 suppress_callbacks: false,
                 disposing: false,
@@ -831,15 +835,18 @@ impl ToolDock {
         }
 
         // 旧 layout.toml 的 `"bottom"` 静态工具与 `"terminal"` 无损迁入右侧栏
+        let mut migrated_from_bottom = false;
         let mut migrated_right_selected: Option<StaticToolKind> = None;
         if let Some(bottom_rl) = layout.regions.get("bottom") {
             for group in &bottom_rl.groups {
                 for tab_name in &group.tabs {
                     if tab_name == "terminal" {
                         preferred_term = PanelRegion::Right;
+                        migrated_from_bottom = true;
                         continue;
                     }
                     if let Some(kind) = StaticToolKind::parse(tab_name) {
+                        migrated_from_bottom = true;
                         if self.static_tool_region(kind).is_none() {
                             Self::insert_or_move_static_impl(
                                 &self.inner,
@@ -856,6 +863,19 @@ impl ToolDock {
                         }
                     }
                 }
+            }
+        }
+
+        // F-16：无损记录已加载的合法多组结构（受 bottom 迁移影响的右侧除外）。
+        let mut preserved_groups = BTreeMap::new();
+        for region in PanelRegion::ALL {
+            if region == PanelRegion::Right && migrated_from_bottom {
+                continue;
+            }
+            if let Some(rl) = layout.regions.get(region.id())
+                && rl.groups.len() > 1
+            {
+                preserved_groups.insert(region, rl.groups.clone());
             }
         }
 
@@ -884,8 +904,12 @@ impl ToolDock {
             Self::sync_strip_selection(&self.inner, region);
             Self::sync_region_empty_stack(&self.inner, region);
         }
-        self.inner.state.borrow_mut().preferred_terminal_region = preferred_term;
-        self.inner.state.borrow_mut().suppress_callbacks = false;
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.preferred_terminal_region = preferred_term;
+            st.preserved_groups = preserved_groups;
+            st.suppress_callbacks = false;
+        }
         Self::rebuild_add_menus(&self.inner);
 
         let left = layout.regions.get("left");
@@ -931,7 +955,20 @@ impl ToolDock {
                     selected_tab = Some("terminal".to_string());
                 }
             }
-            let groups = if tabs.is_empty() {
+            let preserved_match = st.preserved_groups.get(&region).and_then(|groups| {
+                if groups.is_empty() {
+                    return None;
+                }
+                let mut expected: Vec<String> =
+                    groups.iter().flat_map(|g| g.tabs.iter().cloned()).collect();
+                let mut current = tabs.clone();
+                expected.sort();
+                current.sort();
+                (expected == current).then(|| groups.clone())
+            });
+            let groups = if let Some(preserved) = preserved_match {
+                preserved
+            } else if tabs.is_empty() {
                 Vec::new()
             } else {
                 let selected = selected_tab.unwrap_or_else(|| tabs[0].clone());
@@ -1049,6 +1086,11 @@ impl ToolDock {
         Self::sync_strip_selection(inner, target_region);
         let suppress = inner.state.borrow().suppress_callbacks;
         if !suppress {
+            inner
+                .state
+                .borrow_mut()
+                .preserved_groups
+                .remove(&target_region);
             Self::rebuild_add_menus(inner);
             let cbs = inner.state.borrow().callbacks.clone();
             if let Some(ref cbs) = cbs {
@@ -1111,6 +1153,11 @@ impl ToolDock {
         }
         if matches!(tab_id, DockTabId::Terminal(_)) {
             inner.state.borrow_mut().preferred_terminal_region = target_region;
+        }
+        {
+            let mut st = inner.state.borrow_mut();
+            st.preserved_groups.remove(&src_region);
+            st.preserved_groups.remove(&target_region);
         }
         target_rw.tab_view.set_selected_page(&page);
         if matches!(tab_id, DockTabId::Terminal(_)) {
@@ -1215,6 +1262,7 @@ impl ToolDock {
 
         if let Some(ref cbs) = cbs {
             if matches!(tab_id, Some(DockTabId::Static(_))) {
+                inner.state.borrow_mut().preserved_groups.remove(&region);
                 (cbs.on_layout_changed)();
             }
             if view.n_pages() == 0 {

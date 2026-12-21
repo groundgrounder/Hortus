@@ -137,7 +137,12 @@ impl WindowInner {
             });
     }
 
-    fn show_tree_context_menu(self: &Rc<Self>, anchor: gtk4::Widget, path: &str, is_dir: bool) {
+    pub(crate) fn show_tree_context_menu(
+        self: &Rc<Self>,
+        anchor: gtk4::Widget,
+        path: &str,
+        is_dir: bool,
+    ) -> gtk4::Popover {
         let popover = gtk4::Popover::new();
         popover.set_has_arrow(true);
         popover.set_parent(&anchor);
@@ -159,9 +164,12 @@ impl WindowInner {
             if let Some(child) = btn.child().and_downcast::<gtk4::Label>() {
                 child.set_xalign(0.0);
             }
-            let pop = popover.clone();
+            // F-18：改用 WeakRef 断开 Popover <-> Button 强引用环。
+            let pop_weak = popover.downgrade();
             btn.connect_clicked(move |_| {
-                pop.popdown();
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
                 handler();
             });
             box_v.append(&btn);
@@ -217,8 +225,12 @@ impl WindowInner {
             }),
         );
         popover.set_child(Some(&box_v));
-        popover.connect_closed(|p| p.unparent());
+        popover.connect_closed(|p| {
+            p.set_child(None::<&gtk4::Widget>);
+            p.unparent();
+        });
         popover.popup();
+        popover
     }
 
     fn current_parent_dir(&self) -> String {

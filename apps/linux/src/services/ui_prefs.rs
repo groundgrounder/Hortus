@@ -11,12 +11,64 @@ use crate::core::ColorSchemeChoice;
 use hortus_ffi::WorkspaceCore;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const LEGACY_UI_PREFS_FILE: &str = "linux-ui.toml";
 const LINUX_PREFS_FILE: &str = "linux-prefs.toml";
 const SHOW_FORMAT_TOOLBAR_KEY: &str = "show_format_toolbar";
 static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+static PROCESS_AUTOMATION_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_process_automation_mode() {
+    PROCESS_AUTOMATION_MODE.store(true, Ordering::Release);
+}
+
+pub fn is_process_automation_mode() -> bool {
+    PROCESS_AUTOMATION_MODE.load(Ordering::Acquire)
+}
+
+/// 自动化运行态配置写盘守卫（F-19）：
+/// 在自动化模式下，若未显式隔离配置目录（如未通过独立临时 `HORTUS_CONFIG_DIR` 或独立 `WorkspaceCore` 指向非默认配置目录），
+/// 禁止覆盖用户真实 `~/.config/hortus/` 下的 `layout.toml`、`config.toml`、`linux-prefs.toml`。
+pub fn should_block_automation_config_write(
+    automation_mode: bool,
+    core: Option<&WorkspaceCore>,
+) -> bool {
+    if !automation_mode {
+        return false;
+    }
+    let target_dir = core
+        .and_then(|c| c.editable_config().ok())
+        .and_then(|info| {
+            PathBuf::from(info.config_path)
+                .parent()
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| config_dir_with(env_path));
+    let Some(target_dir) = target_dir else {
+        return true;
+    };
+    let canon_target = std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
+    if let Some(real_cfg) = std::env::home_dir()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|h| h.join(".config").join("hortus"))
+    {
+        let canon_real = std::fs::canonicalize(&real_cfg).unwrap_or(real_cfg);
+        if canon_target == canon_real {
+            return true;
+        }
+    }
+    if std::env::var_os("HORTUS_CONFIG_DIR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    match config_dir_with(env_path) {
+        Some(default_cfg) => {
+            let canon_default = std::fs::canonicalize(&default_cfg).unwrap_or(default_cfg);
+            canon_target == canon_default
+        }
+        None => true,
+    }
+}
 
 fn env_path(key: &str) -> Option<PathBuf> {
     if key == "HOME" {

@@ -36,7 +36,7 @@ pub(crate) const SUPPORTED_FILE_SUFFIXES: [&str; 13] = [
     "tsv",
 ];
 
-const STANDALONE_DISABLED_ACTIONS: [&str; 25] = [
+pub(crate) const STANDALONE_DISABLED_ACTIONS: [&str; 20] = [
     "open-vault",
     "new-window",
     "quick-open",
@@ -51,15 +51,10 @@ const STANDALONE_DISABLED_ACTIONS: [&str; 25] = [
     "tab-menu-close",
     "tab-menu-close-others",
     "dock-new-shell",
-    "dock-launch-agent",
-    "dock-launch-agent-profile",
-    "dock-launch-custom-agent",
     "dock-add-tool",
     "dock-move-tab",
     "dock-close-tab",
-    "launch-agent",
-    "launch-agent-profile",
-    "launch-custom-agent",
+    "open-agent-panel",
     "send-path-to-terminal",
     "send-selection-to-terminal",
 ];
@@ -833,7 +828,11 @@ impl WindowInner {
                 open_notes: visible_rel.iter().cloned().collect(),
                 ..Default::default()
             };
-            HortusWindow::new_with_services(&app, opts, Some(services)).present();
+            let win = HortusWindow::new_with_services(&app, opts, Some(services));
+            if self.is_automation_mode() {
+                win.inner.state.borrow_mut().automation_mode = true;
+            }
+            win.present();
         }
         if visible_rel.is_some() {
             self.state.borrow_mut().close_approved = true;

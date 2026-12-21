@@ -272,23 +272,76 @@ impl WindowInner {
         ] {
             let weak_show = Rc::downgrade(self);
             split.connect_show_sidebar_notify(move |split_view| {
-                if let Some(win) = weak_show.upgrade()
-                    && !win.state.borrow().disposing
-                {
-                    win.reapply_sidebar_widths();
-                    if split_view.shows_sidebar() && !win.is_standalone() {
-                        win.flush_visible_static_tool(region);
+                let Some(win) = weak_show.upgrade() else {
+                    return;
+                };
+                let (disposing, suppressing, collapsed) = {
+                    let st = win.state.borrow();
+                    (
+                        st.disposing,
+                        st.suppressing_layout_save || st.restoring_collapse_visibility,
+                        split_view.is_collapsed(),
+                    )
+                };
+                if disposing {
+                    return;
+                }
+                win.reapply_sidebar_widths();
+                if split_view.shows_sidebar() && !win.is_standalone() {
+                    win.flush_visible_static_tool(region);
+                }
+                // F-15：窄窗 Breakpoint 临时折叠引起的抽屉显隐变化不改写宽屏用户意图，也不触发 layout.toml 写盘。
+                if !collapsed && !suppressing {
+                    {
+                        let mut st = win.state.borrow_mut();
+                        match region {
+                            PanelRegion::Left => st.left_user_visible = split_view.shows_sidebar(),
+                            PanelRegion::Right => {
+                                st.right_user_visible = split_view.shows_sidebar()
+                            }
+                        }
                     }
                     win.schedule_layout_save();
                 }
             });
             let weak_col = Rc::downgrade(self);
-            split.connect_collapsed_notify(move |_| {
-                if let Some(win) = weak_col.upgrade()
-                    && !win.state.borrow().disposing
-                {
-                    win.reapply_sidebar_widths();
+            split.connect_collapsed_notify(move |split_view| {
+                let Some(win) = weak_col.upgrade() else {
+                    return;
+                };
+                let restore_target = {
+                    let mut st = win.state.borrow_mut();
+                    if st.disposing {
+                        return;
+                    }
+                    let now_collapsed = split_view.is_collapsed();
+                    let was_collapsed = match region {
+                        PanelRegion::Left => {
+                            let prev = st.left_was_collapsed;
+                            st.left_was_collapsed = now_collapsed;
+                            prev
+                        }
+                        PanelRegion::Right => {
+                            let prev = st.right_was_collapsed;
+                            st.right_was_collapsed = now_collapsed;
+                            prev
+                        }
+                    };
+                    if was_collapsed && !now_collapsed && !win.is_standalone() {
+                        Some(match region {
+                            PanelRegion::Left => st.left_user_visible,
+                            PanelRegion::Right => st.right_user_visible,
+                        })
+                    } else {
+                        None
+                    }
+                };
+                if let Some(desired) = restore_target {
+                    win.state.borrow_mut().restoring_collapse_visibility = true;
+                    split_view.set_show_sidebar(desired);
+                    win.state.borrow_mut().restoring_collapse_visibility = false;
                 }
+                win.reapply_sidebar_widths();
             });
         }
     }
@@ -303,13 +356,15 @@ impl WindowInner {
             let weak = Rc::downgrade(self);
             let suppress = Rc::clone(&suppress_drag);
             let origin_ref = Rc::clone(&origin_slot);
-            let h_ref = handle.clone();
+            let h_weak = handle.downgrade();
             double_click.connect_pressed(move |gesture, n_press, _, _| {
                 if n_press == 2 {
                     gesture.set_state(gtk4::EventSequenceState::Claimed);
                     suppress.set(true);
                     *origin_ref.borrow_mut() = None;
-                    h_ref.remove_css_class("dragging");
+                    if let Some(h_ref) = h_weak.upgrade() {
+                        h_ref.remove_css_class("dragging");
+                    }
                     if let Some(win) = weak.upgrade() {
                         win.reset_sidebar_width(region);
                     }
@@ -324,10 +379,12 @@ impl WindowInner {
             let weak = Rc::downgrade(self);
             let origin_ref = Rc::clone(&origin_slot);
             let suppress = Rc::clone(&suppress_drag);
-            let h_ref = handle.clone();
+            let h_weak = handle.downgrade();
             drag.connect_drag_begin(move |_, sx, sy| {
                 suppress.set(false);
-                let Some(win) = weak.upgrade() else { return };
+                let (Some(win), Some(h_ref)) = (weak.upgrade(), h_weak.upgrade()) else {
+                    return;
+                };
                 let Some(pt) =
                     h_ref.compute_point(&win.window, &graphene::Point::new(sx as f32, sy as f32))
                 else {
@@ -350,12 +407,14 @@ impl WindowInner {
             let weak = Rc::downgrade(self);
             let origin_ref = Rc::clone(&origin_slot);
             let suppress = Rc::clone(&suppress_drag);
-            let h_ref = handle.clone();
+            let h_weak = handle.downgrade();
             drag.connect_drag_update(move |_, ox, oy| {
                 if suppress.get() {
                     return;
                 }
-                let Some(win) = weak.upgrade() else { return };
+                let (Some(win), Some(h_ref)) = (weak.upgrade(), h_weak.upgrade()) else {
+                    return;
+                };
                 let Some(mut origin) = *origin_ref.borrow() else {
                     return;
                 };
@@ -384,9 +443,11 @@ impl WindowInner {
             let weak = Rc::downgrade(self);
             let origin_ref = Rc::clone(&origin_slot);
             let suppress = Rc::clone(&suppress_drag);
-            let h_ref = handle.clone();
+            let h_weak = handle.downgrade();
             drag.connect_drag_end(move |_, _, _| {
-                h_ref.remove_css_class("dragging");
+                if let Some(h_ref) = h_weak.upgrade() {
+                    h_ref.remove_css_class("dragging");
+                }
                 let origin = origin_ref.borrow_mut().take();
                 if suppress.replace(false) {
                     return;
@@ -401,9 +462,11 @@ impl WindowInner {
         {
             let origin_ref = Rc::clone(&origin_slot);
             let suppress = Rc::clone(&suppress_drag);
-            let h_ref = handle.clone();
+            let h_weak = handle.downgrade();
             drag.connect_cancel(move |_, _| {
-                h_ref.remove_css_class("dragging");
+                if let Some(h_ref) = h_weak.upgrade() {
+                    h_ref.remove_css_class("dragging");
+                }
                 suppress.set(false);
                 *origin_ref.borrow_mut() = None;
             });

@@ -140,6 +140,12 @@ pub struct WindowState {
     pub desired_right_width: f64,
     pub left_sidebar_width: f64,
     pub right_sidebar_width: f64,
+    /// 用户在宽屏下显式选择的左右侧栏显隐意图；窄窗 `adw::Breakpoint` 临时折叠绝不改写这两项（F-15）。
+    pub left_user_visible: bool,
+    pub right_user_visible: bool,
+    pub left_was_collapsed: bool,
+    pub right_was_collapsed: bool,
+    pub restoring_collapse_visibility: bool,
     pub pending_sidebar_widths: bool,
     pub resize_clamp_source: Option<glib::SourceId>,
     pub suppressing_layout_save: bool,
@@ -148,6 +154,8 @@ pub struct WindowState {
     pub degraded_baseline_left_width: f64,
     pub degraded_baseline_right_width: f64,
     pub layout_save_source: Option<glib::SourceId>,
+    /// 窗口是否运行于自动化模式（继承父窗及进程级标记，F-19）。
+    pub automation_mode: bool,
     /// 用户级底部格式工具栏显隐开关（持久化于 `linux-prefs.toml`，默认 `true`）。
     pub show_format_toolbar: bool,
     pub format_toolbar_pref_user_set: bool,
@@ -309,6 +317,11 @@ impl WindowState {
             desired_right_width: default_w,
             left_sidebar_width: default_w,
             right_sidebar_width: default_w,
+            left_user_visible: true,
+            right_user_visible: true,
+            left_was_collapsed: false,
+            right_was_collapsed: false,
+            restoring_collapse_visibility: false,
             pending_sidebar_widths: false,
             resize_clamp_source: None,
             suppressing_layout_save: false,
@@ -317,6 +330,7 @@ impl WindowState {
             degraded_baseline_left_width: default_w,
             degraded_baseline_right_width: default_w,
             layout_save_source: None,
+            automation_mode: crate::services::ui_prefs::is_process_automation_mode(),
             show_format_toolbar: true,
             format_toolbar_pref_user_set: false,
             #[cfg(feature = "automation")]

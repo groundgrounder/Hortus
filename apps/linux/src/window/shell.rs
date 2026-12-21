@@ -428,6 +428,10 @@ impl HortusWindow {
         );
         init_state.show_format_toolbar = initial_show_format_toolbar;
         init_state.standalone = standalone_ctx;
+        init_state.left_user_visible = !is_standalone;
+        init_state.right_user_visible = !is_standalone;
+        init_state.automation_mode = options.has_automation_mode()
+            || crate::services::ui_prefs::is_process_automation_mode();
         if !is_standalone && let Some(ref vault) = options.vault {
             let canon = std::fs::canonicalize(vault).unwrap_or_else(|_| vault.clone());
             init_state.pending_vault_root = Some(vault.to_string_lossy().into_owned());
@@ -734,15 +738,17 @@ impl WindowInner {
         self.tool_dock.teardown();
         self.changes_panel.teardown();
         self.agent_panel.teardown();
-        // 最后一扇窗口关闭后仍给后台会话回收和转录落盘留出时间，窗口之间并发收尾。
-        if crate::agent::panel::background_work_pending()
+        // 最后一扇窗口关闭后仍给后台会话回收、转录落盘与待写布局留出时间，窗口之间并发收尾。
+        if (crate::agent::panel::background_work_pending()
+            || crate::window::actions::layout_write_pending())
             && let Some(app) = self.window.application()
         {
             let hold = app.hold();
             let start = std::time::Instant::now();
             glib::timeout_add_local(std::time::Duration::from_millis(10), move || {
                 let _keep_alive = &hold;
-                if crate::agent::panel::background_work_pending()
+                if (crate::agent::panel::background_work_pending()
+                    || crate::window::actions::layout_write_pending())
                     && start.elapsed() < std::time::Duration::from_secs(2)
                 {
                     glib::ControlFlow::Continue

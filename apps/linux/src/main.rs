@@ -46,6 +46,9 @@ fn main() -> std::process::ExitCode {
         println!("{}", CliOptions::usage());
         return std::process::ExitCode::SUCCESS;
     }
+    if options.has_automation_mode() {
+        services::ui_prefs::mark_process_automation_mode();
+    }
 
     let wants_non_unique = options.wants_non_unique();
     let initial_open_targets = options.open_targets.clone();

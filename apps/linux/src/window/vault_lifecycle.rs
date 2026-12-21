@@ -952,6 +952,7 @@ impl WindowInner {
             )
         };
         if close_approved {
+            self.flush_pending_layout_save_before_close();
             self.persist_session_before_close();
             self.teardown();
             return glib::Propagation::Proceed;
@@ -989,6 +990,7 @@ impl WindowInner {
         self.state.borrow_mut().close_unsaved =
             (unsaved_jobs.len() + immediate_failed.len()) as u32;
         if unsaved_jobs.is_empty() && immediate_failed.is_empty() {
+            self.flush_pending_layout_save_before_close();
             self.persist_session_before_close();
             self.teardown();
             return glib::Propagation::Proceed;

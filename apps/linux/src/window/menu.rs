@@ -116,7 +116,12 @@ impl WindowInner {
             .services
             .as_ref()
             .map(|s| Arc::clone(&s.core));
-        let digests = if let Some(core) = core {
+        let digests = if crate::services::ui_prefs::should_block_automation_config_write(
+            self.is_automation_mode(),
+            core.as_deref(),
+        ) {
+            None
+        } else if let Some(core) = core {
             crate::services::ui_prefs::save_color_scheme_with_digests(&core, choice).ok()
         } else {
             let _ = crate::services::ui_prefs::save_color_scheme(choice);

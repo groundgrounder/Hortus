@@ -14,8 +14,16 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_ffi::{SaveChoice, VaultHandle};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+static LAYOUT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static PENDING_LAYOUT_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn layout_write_pending() -> bool {
+    PENDING_LAYOUT_WRITES.load(Ordering::Acquire) > 0
+}
 
 impl WindowInner {
     pub fn register_actions(self: &Rc<Self>) {
@@ -53,9 +61,6 @@ impl WindowInner {
                 win.mark_user_layout_changed();
                 let next = !win.left_split.shows_sidebar();
                 win.left_split.set_show_sidebar(next);
-                if next {
-                    win.flush_visible_static_tool(PanelRegion::Left);
-                }
             }
         });
         self.window.add_action(&toggle_left);
@@ -76,9 +81,6 @@ impl WindowInner {
                 win.mark_user_layout_changed();
                 let next = !win.right_split.shows_sidebar();
                 win.right_split.set_show_sidebar(next);
-                if next {
-                    win.flush_visible_static_tool(PanelRegion::Right);
-                }
             }
         });
         self.window.add_action(&toggle_right);
@@ -150,13 +152,18 @@ impl WindowInner {
                 .services
                 .as_ref()
                 .map(|s| Arc::clone(&s.core));
-            let save_res = if let Some(core) = core {
-                crate::services::ui_prefs::save_show_format_toolbar_with_core(&core, next)
-            } else {
-                crate::services::ui_prefs::save_show_format_toolbar(next)
-            };
-            if let Err(err) = save_res {
-                eprintln!("hortus: failed to save linux-prefs.toml: {err}");
+            if !crate::services::ui_prefs::should_block_automation_config_write(
+                win.is_automation_mode(),
+                core.as_deref(),
+            ) {
+                let save_res = if let Some(core) = core {
+                    crate::services::ui_prefs::save_show_format_toolbar_with_core(&core, next)
+                } else {
+                    crate::services::ui_prefs::save_show_format_toolbar(next)
+                };
+                if let Err(err) = save_res {
+                    eprintln!("hortus: failed to save linux-prefs.toml: {err}");
+                }
             }
             if let Some(app) = win.window.application() {
                 let self_win: gtk4::Window = win.window.clone().upcast();
@@ -709,8 +716,19 @@ impl WindowInner {
         let right_show = applied
             .right_visible
             .unwrap_or_else(|| self.tool_dock.tab_count(PanelRegion::Right) > 0);
-        self.left_split.set_show_sidebar(left_show);
-        self.right_split.set_show_sidebar(right_show);
+        {
+            let mut st = self.state.borrow_mut();
+            st.left_user_visible = left_show;
+            st.right_user_visible = right_show;
+            st.left_was_collapsed = self.left_split.is_collapsed();
+            st.right_was_collapsed = self.right_split.is_collapsed();
+        }
+        if !self.left_split.is_collapsed() {
+            self.left_split.set_show_sidebar(left_show);
+        }
+        if !self.right_split.is_collapsed() {
+            self.right_split.set_show_sidebar(right_show);
+        }
         self.apply_sidebar_widths(applied.left_size, applied.right_size);
         self.state.borrow_mut().suppressing_layout_save = false;
     }
@@ -719,7 +737,7 @@ impl WindowInner {
         if self.is_standalone() {
             return;
         }
-        {
+        let core_for_guard = {
             let mut st = self.state.borrow_mut();
             if st.disposing || st.suppressing_layout_save || !st.layout_loaded {
                 return;
@@ -734,9 +752,16 @@ impl WindowInner {
                     return;
                 }
             }
-            if let Some(old) = st.layout_save_source.take() {
-                old.remove();
-            }
+            st.services.as_ref().map(|s| Arc::clone(&s.core))
+        };
+        if crate::services::ui_prefs::should_block_automation_config_write(
+            self.is_automation_mode(),
+            core_for_guard.as_deref(),
+        ) {
+            return;
+        }
+        if let Some(old) = self.state.borrow_mut().layout_save_source.take() {
+            old.remove();
         }
         let weak = Rc::downgrade(self);
         let src = glib::timeout_add_local_once(Duration::from_millis(120), move || {
@@ -748,16 +773,30 @@ impl WindowInner {
         self.state.borrow_mut().layout_save_source = Some(src);
     }
 
+    /// 窗口获准关闭且控件树仍有效时，冲刷尚未到期的 120 ms 布局防抖快照（F-17）。
+    pub fn flush_pending_layout_save_before_close(&self) {
+        if self.is_standalone() {
+            return;
+        }
+        let had_pending = self.state.borrow_mut().layout_save_source.take();
+        if let Some(src) = had_pending {
+            src.remove();
+            self.persist_layout_now();
+        }
+    }
+
     pub fn persist_layout_now(&self) {
         if self.is_standalone() {
             return;
         }
-        let (core, left_w, right_w, blocked) = {
+        let (core, left_w, right_w, left_vis, right_vis, blocked) = {
             let st = self.state.borrow();
             (
                 st.services.as_ref().map(|s| Arc::clone(&s.core)),
                 st.desired_left_width,
                 st.desired_right_width,
+                st.left_user_visible,
+                st.right_user_visible,
                 st.disposing
                     || st.suppressing_layout_save
                     || !st.layout_loaded
@@ -768,14 +807,28 @@ impl WindowInner {
             return;
         }
         let Some(core) = core else { return };
-        let layout = self.tool_dock.export_layout_state(
-            left_w,
-            self.left_split.shows_sidebar(),
-            right_w,
-            self.right_split.shows_sidebar(),
-        );
+        if crate::services::ui_prefs::should_block_automation_config_write(
+            self.is_automation_mode(),
+            Some(core.as_ref()),
+        ) {
+            return;
+        }
+        let layout = self
+            .tool_dock
+            .export_layout_state(left_w, left_vis, right_w, right_vis);
         if let Ok(json) = serde_json::to_string(&layout) {
+            PENDING_LAYOUT_WRITES.fetch_add(1, Ordering::AcqRel);
             gio::spawn_blocking(move || {
+                struct PendingGuard;
+                impl Drop for PendingGuard {
+                    fn drop(&mut self) {
+                        PENDING_LAYOUT_WRITES.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _pending_guard = PendingGuard;
+                let _lock = LAYOUT_WRITE_LOCK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let _ = core.save_layout(json);
             });
         }
