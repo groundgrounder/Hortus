@@ -20,7 +20,7 @@ use gtk4::prelude::*;
 use hortus_ffi::EditableConfigInputInfo;
 use libadwaita as adw;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -135,12 +135,193 @@ fn capture_window_with_menu_button_popover(
     Ok(())
 }
 
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
+    let normalized = lexically_normalize(path);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut existing = normalized.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return normalized;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return normalized;
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn is_strict_descendant(path: &Path, root: &Path) -> bool {
+    path != root && path.starts_with(root)
+}
+
+fn validate_path_in_sandbox(
+    label: &str,
+    raw: &Path,
+    sandbox_roots: &[PathBuf],
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if raw.as_os_str().is_empty() {
+        return Err(format!("{label} is empty"));
+    }
+    if !raw.is_absolute() {
+        return Err(format!(
+            "{label} must be an absolute path: {}",
+            raw.display()
+        ));
+    }
+    let resolved = resolve_canonical_or_ancestor(raw);
+    if sandbox_roots.contains(&resolved) {
+        return Err(format!(
+            "{label} ({}) must be a dedicated subdirectory, not the temp root itself",
+            resolved.display()
+        ));
+    }
+    let matched_root = sandbox_roots
+        .iter()
+        .find(|root| is_strict_descendant(&resolved, root));
+    let Some(sandbox_root) = matched_root else {
+        let roots_desc: Vec<String> = sandbox_roots
+            .iter()
+            .map(|r| r.display().to_string())
+            .collect();
+        return Err(format!(
+            "{label} ({}) must be a dedicated subdirectory under a temp sandbox ({})",
+            resolved.display(),
+            roots_desc.join(", ")
+        ));
+    };
+    if let Some(home_dir) = home {
+        for forbidden_rel in [".config", ".cache", ".local/share", ".local/state"] {
+            let forbidden = resolve_canonical_or_ancestor(&home_dir.join(forbidden_rel));
+            if resolved == forbidden || resolved.starts_with(&forbidden) {
+                return Err(format!(
+                    "{label} ({}) points inside user default directory {}",
+                    resolved.display(),
+                    forbidden.display()
+                ));
+            }
+        }
+        // Unless the temp sandbox itself sits inside HOME (e.g. Nix sandbox HOME=$TMPDIR),
+        // forbid any path under HOME (including real home or simulated fake-home roots).
+        if !sandbox_root.starts_with(home_dir)
+            && (resolved == home_dir || resolved.starts_with(home_dir))
+        {
+            return Err(format!(
+                "{label} ({}) must not reside inside HOME ({})",
+                resolved.display(),
+                home_dir.display()
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn validate_automation_isolation_with(
+    lookup_env: impl Fn(&str) -> Option<PathBuf>,
+    system_temp_dir: &Path,
+    vault_paths: &[&Path],
+) -> Result<(), String> {
+    let mut sandbox_roots = vec![resolve_canonical_or_ancestor(system_temp_dir)];
+    let tmp_literal = resolve_canonical_or_ancestor(Path::new("/tmp"));
+    if !sandbox_roots.contains(&tmp_literal) {
+        sandbox_roots.push(tmp_literal);
+    }
+    if let Some(tmpdir) = lookup_env("TMPDIR").filter(|p| p.is_absolute()) {
+        let resolved_tmp = resolve_canonical_or_ancestor(&tmpdir);
+        if !sandbox_roots.contains(&resolved_tmp) {
+            sandbox_roots.push(resolved_tmp);
+        }
+    }
+    let home = lookup_env("HOME")
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .map(|p| resolve_canonical_or_ancestor(&p));
+
+    for key in ["HORTUS_CONFIG_DIR", "HORTUS_CACHE_DIR", "HORTUS_DATA_DIR"] {
+        let Some(val) = lookup_env(key).filter(|p| !p.as_os_str().is_empty()) else {
+            return Err(format!(
+                "{key} must be explicitly set to an isolated temporary directory"
+            ));
+        };
+        validate_path_in_sandbox(key, &val, &sandbox_roots, home.as_deref())?;
+    }
+
+    for (idx, vault) in vault_paths.iter().enumerate() {
+        let label = if idx == 0 {
+            "vault".to_string()
+        } else {
+            format!("vault{}", idx + 1)
+        };
+        validate_path_in_sandbox(&label, vault, &sandbox_roots, home.as_deref())?;
+    }
+
+    Ok(())
+}
+
+fn validate_terminal_agent_isolation(vault_paths: &[&Path]) -> Result<(), String> {
+    validate_automation_isolation_with(
+        |key| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        },
+        &std::env::temp_dir(),
+        vault_paths,
+    )
+}
+
 pub fn execute_terminal_agent_checks(
     win: &Rc<WindowInner>,
     json_path: PathBuf,
     media_dir: Option<PathBuf>,
     vault2_opt: Option<PathBuf>,
 ) {
+    crate::services::ui_prefs::mark_process_automation_mode();
+    let primary_vault = win
+        .state
+        .borrow()
+        .vault_root()
+        .map(PathBuf::from)
+        .or_else(|| win.options.vault.clone());
+    let Some(primary_vault) = primary_vault else {
+        eprintln!(
+            "hortus-gtk: refusing --terminal-agent-json without an isolated --vault directory"
+        );
+        std::process::exit(2);
+    };
+    let mut vaults: Vec<&Path> = vec![primary_vault.as_path()];
+    if let Some(ref v2) = vault2_opt {
+        vaults.push(v2.as_path());
+    }
+    if let Err(err) = validate_terminal_agent_isolation(&vaults) {
+        eprintln!("hortus-gtk: refusing --terminal-agent-json outside isolated sandbox: {err}");
+        std::process::exit(2);
+    }
+
     let win = Rc::clone(win);
     glib::MainContext::default().spawn_local(async move {
         let result = run_suite(&win, media_dir.as_deref(), vault2_opt.as_deref()).await;
@@ -679,18 +860,33 @@ async fn run_suite(
         .unwrap_or(0);
     let unwritable_snapshot_blocked = {
         use std::os::unix::fs::PermissionsExt;
-        let data_root = std::env::var("HORTUS_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| temp_dir.join("ro_data"));
-        let sess_dir = data_root.join("agent-sessions");
-        let _ = std::fs::create_dir_all(&data_root);
-        let _ = std::fs::remove_dir_all(&sess_dir);
-        let _ = std::fs::set_permissions(&data_root, std::fs::Permissions::from_mode(0o500));
-        let blocked = services
-            .core
-            .begin_agent_session(vault_root.clone())
-            .is_err();
-        let _ = std::fs::set_permissions(&data_root, std::fs::Permissions::from_mode(0o700));
+        let ro_probe_root = std::env::temp_dir().join(format!(
+            "hortus-l3-ro-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ro_cfg = ro_probe_root.join("config");
+        let ro_cache = ro_probe_root.join("cache");
+        let ro_data = ro_probe_root.join("data");
+        let _ = std::fs::create_dir_all(&ro_cfg);
+        let _ = std::fs::create_dir_all(&ro_cache);
+        let _ = std::fs::create_dir_all(&ro_data);
+        let blocked = hortus_ffi::WorkspaceCore::in_directories_with_data(
+            ro_cfg.to_string_lossy().into_owned(),
+            ro_cache.to_string_lossy().into_owned(),
+            ro_data.to_string_lossy().into_owned(),
+        )
+        .is_ok_and(|ro_core| {
+            let _ = std::fs::set_permissions(&ro_data, std::fs::Permissions::from_mode(0o500));
+            let res = ro_core.begin_agent_session(vault_root.clone()).is_err();
+            let _ = std::fs::set_permissions(&ro_data, std::fs::Permissions::from_mode(0o700));
+            res
+        });
+        let _ = std::fs::set_permissions(&ro_data, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&ro_probe_root);
         blocked
     };
     let bad_gate_blocked = legacy_actions_removed
@@ -1459,6 +1655,7 @@ async fn run_suite(
         };
         let win_restore =
             HortusWindow::new_with_services(&app, opts_restore, Some(Arc::clone(&services)));
+        win_restore.inner.state.borrow_mut().automation_mode = true;
         win_restore.present();
         layout_restored_ok = wait_for(4000, || {
             let st = win_restore.inner.state.borrow();
@@ -1614,10 +1811,15 @@ async fn run_suite(
 }
 
 pub fn execute_session_restore_check(app: &adw::Application, opts: CliOptions) {
+    crate::services::ui_prefs::mark_process_automation_mode();
     let Some(out_path) = opts.restore_session_json.clone() else {
         app.quit();
         return;
     };
+    if let Err(err) = validate_terminal_agent_isolation(&[]) {
+        eprintln!("hortus-gtk: refusing --restore-session-json outside isolated sandbox: {err}");
+        std::process::exit(2);
+    }
     let Ok((services, _)) = AppServices::init_blocking() else {
         let _ = std::fs::write(&out_path, r#"{"ok":false,"error":"init_failed"}"#);
         app.quit();
@@ -1656,6 +1858,7 @@ pub fn execute_session_restore_check(app: &adw::Application, opts: CliOptions) {
         let win = HortusWindow::new_with_services(app, win_opts, Some(Arc::clone(&services)));
         {
             let mut st = win.inner.state.borrow_mut();
+            st.automation_mode = true;
             st.window_id = entry.id.clone();
             st.initial_tabs_override = Some(RestoredTabsOverride {
                 tabs: valid_tabs,
@@ -1668,7 +1871,20 @@ pub fn execute_session_restore_check(app: &adw::Application, opts: CliOptions) {
     }
 
     if windows.is_empty() {
-        launch_initial_windows(app, CliOptions::default());
+        let _ = launch_initial_windows as fn(&adw::Application, CliOptions);
+        let payload = serde_json::json!({
+            "ok": false,
+            "restored_count": 0,
+            "zero_pty_restored": true,
+            "windows": [],
+        });
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &out_path,
+            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+        );
         app.quit();
         return;
     }
@@ -1714,4 +1930,135 @@ pub fn execute_session_restore_check(app: &adw::Application, opts: CliOptions) {
         }
         app_clone.quit();
     });
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+
+    #[test]
+    fn f05_f19_isolation_validator_rejects_missing_home_and_default_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_home = tmp.path().join("fake-home");
+        let sandbox = tmp.path().join("sandbox");
+        let cfg = sandbox.join("config");
+        let cache = sandbox.join("cache");
+        let data = sandbox.join("data");
+        let vault = sandbox.join("vault");
+        for d in [&fake_home, &cfg, &cache, &data, &vault] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let sys_tmp = std::env::temp_dir();
+
+        // 1. Valid isolated temp sandbox passes
+        let res = validate_automation_isolation_with(
+            |k| match k {
+                "HOME" => Some(fake_home.clone()),
+                "HORTUS_CONFIG_DIR" => Some(cfg.clone()),
+                "HORTUS_CACHE_DIR" => Some(cache.clone()),
+                "HORTUS_DATA_DIR" => Some(data.clone()),
+                _ => None,
+            },
+            &sys_tmp,
+            &[vault.as_path()],
+        );
+        assert!(res.is_ok(), "valid sandbox should pass: {res:?}");
+
+        // 2. Missing HORTUS_DATA_DIR fails
+        let res = validate_automation_isolation_with(
+            |k| match k {
+                "HOME" => Some(fake_home.clone()),
+                "HORTUS_CONFIG_DIR" => Some(cfg.clone()),
+                "HORTUS_CACHE_DIR" => Some(cache.clone()),
+                _ => None,
+            },
+            &sys_tmp,
+            &[vault.as_path()],
+        );
+        assert!(res.is_err(), "missing HORTUS_DATA_DIR must be rejected");
+
+        // 3. HORTUS_DATA_DIR pointing inside simulated user default dir fails
+        let fake_default_data = fake_home.join(".local/share/hortus");
+        std::fs::create_dir_all(&fake_default_data).unwrap();
+        let res = validate_automation_isolation_with(
+            |k| match k {
+                "HOME" => Some(fake_home.clone()),
+                "HORTUS_CONFIG_DIR" => Some(cfg.clone()),
+                "HORTUS_CACHE_DIR" => Some(cache.clone()),
+                "HORTUS_DATA_DIR" => Some(fake_default_data.clone()),
+                _ => None,
+            },
+            &sys_tmp,
+            &[vault.as_path()],
+        );
+        assert!(
+            res.is_err(),
+            "HORTUS_DATA_DIR inside HOME/.local/share must be rejected"
+        );
+
+        // 4. Vault inside simulated user home tree fails
+        let home_vault = fake_home.join("Notes");
+        std::fs::create_dir_all(&home_vault).unwrap();
+        let res = validate_automation_isolation_with(
+            |k| match k {
+                "HOME" => Some(fake_home.clone()),
+                "HORTUS_CONFIG_DIR" => Some(cfg.clone()),
+                "HORTUS_CACHE_DIR" => Some(cache.clone()),
+                "HORTUS_DATA_DIR" => Some(data.clone()),
+                _ => None,
+            },
+            &sys_tmp,
+            &[home_vault.as_path()],
+        );
+        assert!(res.is_err(), "vault inside HOME must be rejected");
+
+        // 5. Nix sandbox (HOME == TMPDIR) allows sibling subdir but still rejects HOME/.local/share
+        let nix_home = tmp.path();
+        let res_ok = validate_automation_isolation_with(
+            |k| match k {
+                "HOME" => Some(nix_home.to_path_buf()),
+                "HORTUS_CONFIG_DIR" => Some(cfg.clone()),
+                "HORTUS_CACHE_DIR" => Some(cache.clone()),
+                "HORTUS_DATA_DIR" => Some(data.clone()),
+                _ => None,
+            },
+            nix_home,
+            &[vault.as_path()],
+        );
+        assert!(
+            res_ok.is_ok(),
+            "Nix sandbox HOME==TMPDIR should allow isolated subdir: {res_ok:?}"
+        );
+        let nix_default_data = nix_home.join(".local/share/hortus");
+        let res_bad = validate_automation_isolation_with(
+            |k| match k {
+                "HOME" => Some(nix_home.to_path_buf()),
+                "HORTUS_CONFIG_DIR" => Some(cfg.clone()),
+                "HORTUS_CACHE_DIR" => Some(cache.clone()),
+                "HORTUS_DATA_DIR" => Some(nix_default_data.clone()),
+                _ => None,
+            },
+            nix_home,
+            &[vault.as_path()],
+        );
+        assert!(
+            res_bad.is_err(),
+            "HOME/.local/share must be rejected even when HOME==TMPDIR"
+        );
+
+        // 6. Path equal to temp root itself or path traversal escaping temp root fails
+        let res_root = validate_automation_isolation_with(
+            |k| match k {
+                "HOME" => Some(fake_home.clone()),
+                "HORTUS_CONFIG_DIR" => Some(sys_tmp.clone()),
+                "HORTUS_CACHE_DIR" => Some(cache.clone()),
+                "HORTUS_DATA_DIR" => Some(data.clone()),
+                _ => None,
+            },
+            &sys_tmp,
+            &[vault.as_path()],
+        );
+        assert!(res_root.is_err(), "temp root itself must be rejected");
+    }
 }

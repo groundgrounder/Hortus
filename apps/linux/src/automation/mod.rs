@@ -62,6 +62,7 @@ pub fn maybe_schedule_automation(win: &Rc<WindowInner>) {
         && opts.focus_diagram.is_none()
         && !opts.edit_mode
         && opts.scroll_fraction.is_none()
+        && !opts.overview
     {
         if let Some(ms) = opts.quit_after_ms {
             let weak = Rc::downgrade(win);
@@ -100,6 +101,18 @@ pub fn maybe_schedule_automation(win: &Rc<WindowInner>) {
 
     if opts.overview {
         let total = win.tab_view.n_pages();
+        if total == 0 {
+            win.sync_tab_actions_enabled();
+            let weak_run = Rc::downgrade(win);
+            let src = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                if let Some(w2) = weak_run.upgrade() {
+                    w2.automation_source_done();
+                    run_automation(&w2);
+                }
+            });
+            win.state.borrow_mut().automation_source = Some(src);
+            return;
+        }
         let weak = Rc::downgrade(win);
         let index = Rc::new(Cell::new(0i32));
         let ov_src = glib::timeout_add_local(Duration::from_millis(90), move || {
@@ -110,7 +123,8 @@ pub fn maybe_schedule_automation(win: &Rc<WindowInner>) {
                 return glib::ControlFlow::Break;
             }
             let current = index.get();
-            if current < total {
+            let live_total = w.tab_view.n_pages();
+            if current < live_total {
                 let page = w.tab_view.nth_page(current);
                 w.tab_view.set_selected_page(&page);
                 page.child().queue_draw();
@@ -118,11 +132,13 @@ pub fn maybe_schedule_automation(win: &Rc<WindowInner>) {
                 glib::ControlFlow::Continue
             } else {
                 w.state.borrow_mut().overview_source = None;
-                if total > 0 {
+                if live_total > 0 {
                     let first = w.tab_view.nth_page(0);
                     w.tab_view.set_selected_page(&first);
+                    w.tab_overview.set_open(true);
+                } else {
+                    w.sync_tab_actions_enabled();
                 }
-                w.tab_overview.set_open(true);
                 let weak_run = Rc::downgrade(&w);
                 let src = glib::timeout_add_local_once(Duration::from_millis(450), move || {
                     if let Some(w2) = weak_run.upgrade() {
@@ -269,7 +285,7 @@ pub fn run_automation(win: &Rc<WindowInner>) {
         l0_smoke::execute_smoke_checks(win, smoke_path.clone());
         return;
     }
-    if win.options.screenshot.is_some() {
+    if win.options.screenshot.is_some() || win.options.quit_after_ms.is_some() {
         let delay = win.options.quit_after_ms.unwrap_or(80);
         let weak = Rc::downgrade(win);
         let src = glib::timeout_add_local_once(Duration::from_millis(delay), move || {
@@ -279,5 +295,132 @@ pub fn run_automation(win: &Rc<WindowInner>) {
             }
         });
         win.state.borrow_mut().automation_source = Some(src);
+    }
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use crate::core::CliOptions;
+    use crate::platform::style::run_on_gtk_test_thread;
+    use crate::services::AppServices;
+    use crate::window::HortusWindow;
+    use gtk4::glib;
+    use gtk4::prelude::*;
+    use hortus_ffi::WorkspaceCore;
+    use libadwaita as adw;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    async fn wait_until(timeout_ms: u64, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        pred()
+    }
+
+    fn make_services(tmp: &tempfile::TempDir) -> Arc<AppServices> {
+        let cfg = tmp.path().join("cfg");
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let core = WorkspaceCore::in_directories(
+            cfg.to_string_lossy().into_owned(),
+            cache.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        AppServices::init_for_test(core)
+    }
+
+    #[test]
+    fn f39_overview_flag_alone_opens_with_pages_and_respects_zero_page_guard() {
+        run_on_gtk_test_thread(
+            "f39_overview_flag_alone_opens_with_pages_and_respects_zero_page_guard",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("alpha.md"), "# Alpha\n").unwrap();
+                let empty_vault = tmp.path().join("empty-vault");
+                std::fs::create_dir_all(&empty_vault).unwrap();
+
+                let services = make_services(&tmp);
+                let app = adw::Application::builder()
+                    .application_id("io.github.groundgrounder.Hortus.TestF39Overview")
+                    .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+                    .build();
+
+                let svcs = Arc::clone(&services);
+                app.connect_activate(move |app| {
+                    let app_clone = app.clone();
+                    let svcs_run = Arc::clone(&svcs);
+                    let vault_run = vault.clone();
+                    let empty_run = empty_vault.clone();
+                    let hold = app_clone.hold();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _hold = hold;
+                        // 1. 单独 --overview + 已打开笔记：必须触发并打开 TabOverview
+                        let win_with_tab = HortusWindow::new_with_services(
+                            &app_clone,
+                            CliOptions {
+                                vault: Some(vault_run),
+                                open_notes: vec!["alpha.md".into()],
+                                overview: true,
+                                ..Default::default()
+                            },
+                            Some(Arc::clone(&svcs_run)),
+                        );
+                        win_with_tab.present();
+                        let opened = wait_until(4000, || {
+                            win_with_tab.inner.state.borrow().automation_triggered
+                                && win_with_tab.inner.tab_view.n_pages() == 1
+                                && win_with_tab.inner.tab_overview.is_open()
+                        })
+                        .await;
+                        assert!(
+                            opened,
+                            "standalone --overview must open TabOverview when tabs exist"
+                        );
+                        win_with_tab.inner.close_now_clean();
+                        let _ =
+                            wait_until(1500, || win_with_tab.inner.state.borrow().disposing).await;
+
+                        // 2. --overview 零页场景：遵守零页保护，不得打开空 TabOverview
+                        let win_empty = HortusWindow::new_with_services(
+                            &app_clone,
+                            CliOptions {
+                                vault: Some(empty_run),
+                                overview: true,
+                                ..Default::default()
+                            },
+                            Some(Arc::clone(&svcs_run)),
+                        );
+                        win_empty.present();
+                        let triggered = wait_until(4000, || {
+                            win_empty.inner.state.borrow().scan_complete
+                                && win_empty.inner.state.borrow().automation_triggered
+                        })
+                        .await;
+                        assert!(
+                            triggered,
+                            "--overview must trigger automation in empty vault"
+                        );
+                        glib::timeout_future(Duration::from_millis(260)).await;
+                        assert_eq!(win_empty.inner.tab_view.n_pages(), 0);
+                        assert!(
+                            !win_empty.inner.tab_overview.is_open(),
+                            "--overview must not open empty TabOverview when n_pages == 0"
+                        );
+                        win_empty.inner.close_now_clean();
+                        let _ = wait_until(1500, || win_empty.inner.state.borrow().disposing).await;
+                        app_clone.quit();
+                    });
+                });
+                app.run_with_args(&Vec::<String>::new());
+            },
+        );
     }
 }
