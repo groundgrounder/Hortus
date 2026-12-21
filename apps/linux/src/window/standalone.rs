@@ -61,6 +61,20 @@ pub(crate) const STANDALONE_DISABLED_ACTIONS: [&str; 20] = [
 
 static LIVE_STANDALONE_WATCH_THREADS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(test)]
+type StandaloneAfterInitialHook = Box<dyn FnOnce(&Path) + Send>;
+
+#[cfg(test)]
+static TEST_STANDALONE_AFTER_INITIAL_HOOK: std::sync::Mutex<Option<StandaloneAfterInitialHook>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_standalone_after_initial_hook(hook: Option<StandaloneAfterInitialHook>) {
+    *TEST_STANDALONE_AFTER_INITIAL_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
 struct WatchThreadGuard;
 
 impl Drop for WatchThreadGuard {
@@ -455,9 +469,18 @@ impl WindowInner {
                     let p = session.parent_dir();
                     if p.is_empty() { parent_fallback } else { p }
                 };
-                let initial = session.initial().map_err(|e| e.to_string())?;
+                // F-12：在 session.initial() 之前采集初始磁盘戳，确保首读期间或首读后到挂监听前的外部改动均能对账捕获。
                 let initial_stamp =
                     crate::editor::save_sync::read_disk_stamp(&effective_parent, &open_path);
+                let initial = session.initial().map_err(|e| e.to_string())?;
+                #[cfg(test)]
+                if let Some(hook) = TEST_STANDALONE_AFTER_INITIAL_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    hook(Path::new(&open_path));
+                }
                 let text = initial.text.unwrap_or_default();
                 let initial_meta = (
                     initial.issue,

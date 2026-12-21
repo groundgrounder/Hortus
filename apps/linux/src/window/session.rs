@@ -146,6 +146,12 @@ impl WindowBridge for WindowInnerBridge {
                 return false;
             }
             if st.vault_ctx.is_some() && st.scan_complete {
+                if let Some(ref mut snap) = st.restoring_session_snapshot {
+                    if !snap.tabs.iter().any(|t| t == relpath) {
+                        snap.tabs.push(relpath.to_string());
+                    }
+                    snap.selected = Some(relpath.to_string());
+                }
                 true
             } else {
                 let bound_root = st
@@ -208,8 +214,17 @@ impl WindowInner {
         let is_auto = self.is_automation_mode();
         let st = self.state.borrow();
         let vault_root = st.vault_root().or_else(|| st.pending_vault_root.clone())?;
-        if st.vault_ctx.is_none() {
-            let (tabs, selected, views) = if let Some(ref ov) = st.initial_tabs_override {
+        // F-06：恢复抑制期间（含已挂 vault_ctx 但尚未打开全部待恢复标签时），绝不采集空或半残 tab_view。
+        if st.vault_ctx.is_none()
+            || st.suppressing_session_save
+            || st.initial_tabs_override.is_some()
+            || !st.restoring_expected_tabs.is_empty()
+        {
+            let (tabs, selected, views) = if let Some(ov) = st
+                .initial_tabs_override
+                .as_ref()
+                .or(st.restoring_session_snapshot.as_ref())
+            {
                 (ov.tabs.clone(), ov.selected.clone(), ov.views.clone())
             } else {
                 (
@@ -312,9 +327,12 @@ impl WindowInner {
             return;
         }
         let services = {
-            let st = self.state.borrow();
+            let mut st = self.state.borrow_mut();
             if st.disposing || st.suppressing_session_save {
                 return;
+            }
+            if st.restoring_expected_tabs.is_empty() {
+                st.restoring_session_snapshot = None;
             }
             st.services.clone()
         };

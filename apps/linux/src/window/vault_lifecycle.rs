@@ -533,11 +533,20 @@ impl WindowInner {
     ) {
         let (services, inflight, prompt_inflight, tab_busy) = {
             let st = self.state.borrow();
+            let switching_candidate = st.vault_switch_lock_gen.is_some();
+            let non_switch_inflight = st.window_close_inflight && !switching_candidate;
+            let busy_tabs = st.files_busy
+                || st.tabs.values().any(|tab| {
+                    let edit = tab.edit_state.borrow();
+                    edit.save_inflight
+                        || edit.file_op_locked
+                        || (edit.close_inflight && !switching_candidate)
+                });
             (
                 st.services.clone(),
-                st.window_close_inflight,
+                non_switch_inflight,
                 st.active_tasks_prompt_inflight,
-                st.files_busy || st.has_any_tab_close_or_save_inflight(),
+                busy_tabs,
             )
         };
         let Some(services) = services else {
@@ -574,7 +583,7 @@ impl WindowInner {
         let (open_gen, all_tabs) = self.collect_close_tab_snapshots();
         let (unsaved_jobs, immediate_failed) = self.build_unsaved_close_jobs(&all_tabs);
         if unsaved_jobs.is_empty() && immediate_failed.is_empty() {
-            self.finish_open_vault_path(path, services);
+            self.finish_open_vault_path(path, services, false, allow_retry);
             return;
         }
         self.run_close_gate_async(
@@ -587,12 +596,27 @@ impl WindowInner {
         );
     }
 
-    fn finish_open_vault_path(self: &Rc<Self>, path: PathBuf, services: Arc<AppServices>) {
+    fn finish_open_vault_path(
+        self: &Rc<Self>,
+        path: PathBuf,
+        services: Arc<AppServices>,
+        discard_confirmed: bool,
+        allow_retry: bool,
+    ) {
+        // F-04：进入候选库异步加载前锁定全部受影响打开页与占位页，阻止加载窗口期继续接收编辑。
+        let (open_gen_before, all_tabs) = self.collect_close_tab_snapshots();
+        self.lock_tabs_for_close_gate(&all_tabs, true);
+        let tracked: Vec<TrackedCloseTab> = all_tabs
+            .into_iter()
+            .map(|i| (i.tab_id, i.path, i.edit_seq, i.revision, i.session))
+            .collect();
+
         let path_str = path.to_string_lossy().into_owned();
         let target_canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let switch_gen = {
             let mut st = self.state.borrow_mut();
             st.vault_switch_gen = st.vault_switch_gen.wrapping_add(1);
+            st.vault_switch_lock_gen = Some(st.vault_switch_gen);
             st.pending_vault_root = Some(path_str.clone());
             // 若目标根与待开列表/恢复覆盖项绑定的规范根不同，立即作废旧根残留，绝不串到新库同名笔记（F-09）。
             if st
@@ -612,6 +636,7 @@ impl WindowInner {
                 st.initial_tabs_override_root = None;
                 st.suppressing_session_save = false;
                 st.restoring_expected_tabs.clear();
+                st.restoring_session_snapshot = None;
             }
             st.vault_switch_gen
         };
@@ -626,17 +651,67 @@ impl WindowInner {
                 .unwrap_or_else(|_| Err(crate::i18n::tr(crate::i18n::Key::ErrThread).into()));
             let Some(win) = weak.upgrade() else { return };
             {
-                let st = win.state.borrow();
-                if st.disposing || st.vault_switch_gen != switch_gen {
+                let mut st = win.state.borrow_mut();
+                if st.disposing {
+                    return;
+                }
+                if st.vault_switch_gen != switch_gen {
+                    let owns_lock = st.vault_switch_lock_gen == Some(switch_gen);
+                    if owns_lock {
+                        st.vault_switch_lock_gen = None;
+                        st.pending_vault_root = None;
+                    }
+                    drop(st);
+                    if owns_lock {
+                        win.restore_tabs_after_non_closing_gate();
+                    }
                     return;
                 }
             }
             match opened {
                 Ok(ctx) => {
+                    // F-04 最终状态复核：提交切换并强关旧标签前，再次确认无任意脏页、新输入或加载后未保存会话。
+                    let mut still_unsaved = Vec::new();
+                    let tracked_check = win.check_close_gate_tracked(
+                        open_gen_before,
+                        &tracked,
+                        true,
+                        &mut still_unsaved,
+                    );
+                    let needs_reenter_gate = match tracked_check {
+                        None => true,
+                        Some(concurrent_changed) => {
+                            !concurrent_changed.is_empty()
+                                || (!discard_confirmed && !still_unsaved.is_empty())
+                        }
+                    };
+                    if needs_reenter_gate {
+                        {
+                            let mut st = win.state.borrow_mut();
+                            if st.vault_switch_lock_gen == Some(switch_gen) {
+                                st.vault_switch_lock_gen = None;
+                            }
+                            st.pending_vault_root = None;
+                        }
+                        win.restore_tabs_after_non_closing_gate();
+                        if allow_retry && !win.state.borrow().disposing {
+                            win.open_vault_path_inner(path, false, true);
+                        }
+                        return;
+                    }
+
                     let ctx_canon = std::fs::canonicalize(&ctx.root)
                         .unwrap_or_else(|_| PathBuf::from(&ctx.root));
                     win.focus.close();
                     win.force_close_all_tabs();
+                    {
+                        let mut st = win.state.borrow_mut();
+                        if st.vault_switch_lock_gen == Some(switch_gen) {
+                            st.vault_switch_lock_gen = None;
+                        }
+                        st.window_close_inflight = false;
+                        st.close_gate_blocks_new_tabs = false;
+                    }
                     win.agent_panel.reset_for_vault_switch();
                     win.vault_tree.clear();
                     crate::render::media::clear_local_image_cache();
@@ -672,6 +747,7 @@ impl WindowInner {
                             st.initial_tabs_override_root = None;
                             st.suppressing_session_save = false;
                             st.restoring_expected_tabs.clear();
+                            st.restoring_session_snapshot = None;
                         }
                         let old_ctx = st.vault_ctx.replace(Arc::clone(&ctx));
                         let old_sub_id = st.vault_sub_id.replace(sub_id);
@@ -749,7 +825,7 @@ impl WindowInner {
                                 if let Some(restored) = override_state {
                                     {
                                         let mut st = win_ui.state.borrow_mut();
-                                        st.initial_tab_views = restored.views;
+                                        st.initial_tab_views = restored.views.clone();
                                         st.initial_tab_views_open_gen = open_gen;
                                         st.restoring_expected_tabs =
                                             restored.tabs.iter().cloned().collect();
@@ -758,6 +834,9 @@ impl WindowInner {
                                         }
                                         if st.restoring_expected_tabs.is_empty() {
                                             st.suppressing_session_save = false;
+                                            st.restoring_session_snapshot = None;
+                                        } else {
+                                            st.restoring_session_snapshot = Some(restored.clone());
                                         }
                                     }
                                     for rel in &restored.tabs {
@@ -767,7 +846,11 @@ impl WindowInner {
                                         win_ui.open_note_at(&sel, None);
                                     }
                                 } else {
-                                    win_ui.state.borrow_mut().suppressing_session_save = false;
+                                    {
+                                        let mut st = win_ui.state.borrow_mut();
+                                        st.suppressing_session_save = false;
+                                        st.restoring_session_snapshot = None;
+                                    }
                                     for rel in &pending {
                                         win_ui.open_note_at(rel, None);
                                     }
@@ -785,9 +868,13 @@ impl WindowInner {
                 Err(err) => {
                     let has_existing_vault = {
                         let mut st = win.state.borrow_mut();
+                        if st.vault_switch_lock_gen == Some(switch_gen) {
+                            st.vault_switch_lock_gen = None;
+                        }
                         st.pending_vault_root = None;
                         st.suppressing_session_save = false;
                         st.restoring_expected_tabs.clear();
+                        st.restoring_session_snapshot = None;
                         st.vault_ctx.is_some()
                     };
                     // 若原已有打开文件夹，完整保留一致的旧上下文与标签；若无旧文件夹则确保空态彻底干净（F-10）。
@@ -801,7 +888,7 @@ impl WindowInner {
                             PathBuf::new(),
                         );
                     }
-                    win.unlock_tabs_after_window_close();
+                    win.restore_tabs_after_non_closing_gate();
                     win.show_toast(&crate::i18n::fmt1(crate::i18n::Key::OpenFolderFailed, err));
                 }
             }
@@ -1122,10 +1209,11 @@ impl WindowInner {
     }
 
     fn complete_close_gate_action(self: &Rc<Self>, action: CloseGateAction, saved_any: bool) {
-        {
+        if !matches!(action, CloseGateAction::SwitchVault { .. }) {
             let mut st = self.state.borrow_mut();
             st.window_close_inflight = false;
             st.close_gate_blocks_new_tabs = false;
+            st.vault_switch_lock_gen = None;
         }
         match action {
             CloseGateAction::CloseWindow => {
@@ -1143,7 +1231,8 @@ impl WindowInner {
                 let _ = self.finish_open_containing_folder();
             }
             CloseGateAction::SwitchVault { path, services } => {
-                self.finish_open_vault_path(path, services);
+                // saved_any == false 表示用户已在未保存对话框中确认放弃旧脏改动。
+                self.finish_open_vault_path(path, services, !saved_any, saved_any);
             }
             CloseGateAction::CloseTabs {
                 open_gen,
@@ -1167,6 +1256,7 @@ impl WindowInner {
             let mut st = self.state.borrow_mut();
             st.window_close_inflight = false;
             st.close_gate_blocks_new_tabs = false;
+            st.vault_switch_lock_gen = None;
             st.tabs
                 .values()
                 .map(|tab| {

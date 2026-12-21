@@ -100,6 +100,7 @@ impl OpenNoteTab {
     }
 }
 
+#[derive(Clone)]
 pub struct RestoredTabsOverride {
     pub tabs: Vec<String>,
     pub selected: Option<String>,
@@ -117,6 +118,7 @@ pub struct WindowState {
     pub vault_sub_id: Option<u64>,
     pub vault_open_gen: u64,
     pub vault_switch_gen: u64,
+    pub vault_switch_lock_gen: Option<u64>,
     pub window_reg_id: Option<u64>,
     pub window_reg_token: Option<u64>,
     pub window_id: String,
@@ -128,6 +130,7 @@ pub struct WindowState {
     pub initial_tab_views_open_gen: u64,
     pub suppressing_session_save: bool,
     pub restoring_expected_tabs: HashSet<String>,
+    pub restoring_session_snapshot: Option<RestoredTabsOverride>,
     pub math_service: Arc<MathRenderService>,
     pub scan_complete: bool,
     pub scan_micros: u64,
@@ -294,6 +297,7 @@ impl WindowState {
             vault_sub_id: None,
             vault_open_gen: 0,
             vault_switch_gen: 0,
+            vault_switch_lock_gen: None,
             window_reg_id: None,
             window_reg_token: None,
             window_id,
@@ -305,6 +309,7 @@ impl WindowState {
             initial_tab_views_open_gen: 0,
             suppressing_session_save: false,
             restoring_expected_tabs: HashSet::new(),
+            restoring_session_snapshot: None,
             math_service,
             scan_complete: false,
             scan_micros: 0,

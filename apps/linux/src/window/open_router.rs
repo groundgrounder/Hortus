@@ -91,10 +91,15 @@ fn ensure_services(
     preloaded: Option<Arc<AppServices>>,
     opts_template: &CliOptions,
 ) -> Result<Arc<AppServices>, String> {
-    let services = match preloaded {
-        Some(svcs) => svcs,
-        None => AppServices::init_blocking()?.0,
-    };
+    let services =
+        match preloaded.or_else(|| crate::services::app_services::peek_shared_app_services(app)) {
+            Some(svcs) => svcs,
+            None => {
+                let svcs = AppServices::init_blocking()?.0;
+                crate::services::app_services::register_shared_app_services(app, Arc::clone(&svcs));
+                svcs
+            }
+        };
     services.ensure_dark_listener();
     services.config.ensure_monitor_and_css();
     if let Some(scheme) = opts_template.color_scheme {
