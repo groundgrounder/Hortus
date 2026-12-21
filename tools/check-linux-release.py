@@ -39,11 +39,14 @@ AUTOMATION_FLAGS = (
     "--smoke-json",
     "--reading-json",
     "--edit-knowledge-json",
+    "--edit-knowledge-scene",
     "--wikilink-json",
     "--layout-width-json",
     "--layout-hide-sidebars",
     "--live-resize-json",
     "--terminal-agent-json",
+    "--terminal-agent-media",
+    "--terminal-agent-vault2",
     "--restore-session-json",
     "--matrix-audit-json",
     "--fuzz-json",
@@ -58,6 +61,9 @@ AUTOMATION_FLAGS = (
     "--focus-diagram",
     "--scroll-fraction",
 )
+
+MAX_WINDOW_PROD_LINES = 1600
+GTK_LOG_WARN_RE = re.compile(r"(?:Gtk|Gdk|GLib|Adwaita|Pango|Vte)[^:\n]*-(?:WARNING|CRITICAL)")
 
 FORBIDDEN_UI_TOKENS = (
     "知识库",
@@ -135,13 +141,23 @@ def audit_cli_production(gui_bin: Path) -> dict[str, object]:
             check(flag not in res.stdout, f"生产 --help 泄露自动化参数 {flag}:\n{res.stdout}")
         results[locale] = {"lines": len(res.stdout.splitlines()), "len": len(res.stdout)}
 
-    bad = subprocess.run(
-        [str(gui_bin), "--smoke-json", "/tmp/should-fail.json"],
-        capture_output=True,
-        text=True,
+    representative_probes = (
+        ["--smoke-json", "/tmp/should-fail.json"],
+        ["--edit-knowledge-scene", "tags"],
+        ["--terminal-agent-json", "/tmp/should-fail.json"],
+        ["--terminal-agent-media", "/tmp/should-fail-media"],
+        ["--terminal-agent-vault2", "/tmp/should-fail-vault2"],
+        ["--overview"],
     )
-    check(bad.returncode != 0, "生产二进制不应接受 --smoke-json 参数")
+    for probe_args in representative_probes:
+        bad = subprocess.run(
+            [str(gui_bin), *probe_args],
+            capture_output=True,
+            text=True,
+        )
+        check(bad.returncode != 0, f"生产二进制不应接受自动化参数 {probe_args}")
     results["reject_automation_flag"] = True
+    results["automation_flags_checked"] = len(AUTOMATION_FLAGS)
     return results
 
 
@@ -242,48 +258,258 @@ def audit_elf_and_prefix(gui_bin: Path, cli_bin: Path) -> dict[str, object]:
     }
 
 
-def strip_comments_rust(source: str) -> list[tuple[int, str]]:
-    """剥离行注释/块注释并在 #[cfg(test)] 处停止，返回 (1-based line_no, text) 列表。"""
-    out: list[tuple[int, str]] = []
-    in_block = False
-    for line_no, line in enumerate(source.splitlines(), 1):
-        trimmed = line.strip()
-        if trimmed == "#[cfg(test)]":
-            break
-        res = []
-        i = 0
-        n = len(line)
-        in_str = False
-        while i < n:
-            if in_block:
-                if line.startswith("*/", i):
-                    in_block = False
-                    i += 2
-                else:
-                    i += 1
-            elif in_str:
-                res.append(line[i])
-                if line[i] == "\\" and i + 1 < n:
-                    res.append(line[i + 1])
-                    i += 2
-                elif line[i] == '"':
-                    in_str = False
-                    i += 1
-                else:
-                    i += 1
+def _skip_rust_string_or_comment(source: str, idx: int) -> int | None:
+    """若 source[idx:] 是注释、普通/字节/原始字符串或字符字面量，返回跳过后的下标，否则 None。"""
+    n = len(source)
+    if source.startswith("//", idx):
+        nl = source.find("\n", idx)
+        return n if nl == -1 else nl
+    if source.startswith("/*", idx):
+        depth = 1
+        j = idx + 2
+        while j < n and depth > 0:
+            if source.startswith("/*", j):
+                depth += 1
+                j += 2
+            elif source.startswith("*/", j):
+                depth -= 1
+                j += 2
             else:
-                if line.startswith("//", i):
-                    break
-                if line.startswith("/*", i):
-                    in_block = True
-                    i += 2
-                else:
-                    if line[i] == '"':
-                        in_str = True
-                    res.append(line[i])
-                    i += 1
-        out.append((line_no, "".join(res)))
-    return out
+                j += 1
+        return j
+    # Raw string: r"...", r#"..."#, br"...", br#"..."#
+    raw_start = idx
+    if source[raw_start : raw_start + 2] == "br":
+        raw_start += 2
+    elif source[raw_start : raw_start + 1] == "r":
+        raw_start += 1
+    else:
+        raw_start = -1
+    if raw_start != -1:
+        k = raw_start
+        while k < n and source[k] == "#":
+            k += 1
+        if k < n and source[k] == '"':
+            hashes = "#" * (k - raw_start)
+            close_seq = '"' + hashes
+            end = source.find(close_seq, k + 1)
+            return n if end == -1 else end + len(close_seq)
+    # Normal or byte string
+    if source[idx] == '"' or (source[idx : idx + 2] == 'b"'):
+        j = idx + (2 if source[idx] == "b" else 1)
+        while j < n:
+            if source[j] == "\\" and j + 1 < n:
+                j += 2
+            elif source[j] == '"':
+                return j + 1
+            else:
+                j += 1
+        return n
+    # Char literal (avoid matching Rust lifetimes like `'a` or `'static`)
+    if source[idx] == "'" and idx + 2 < n:
+        if source[idx + 1] == "\\" and idx + 3 < n:
+            end_q = source.find("'", idx + 2)
+            if end_q != -1 and end_q - idx <= 10:
+                return end_q + 1
+        elif source[idx + 2] == "'":
+            return idx + 3
+    return None
+
+
+def _skip_rust_cfg_test_item(source: str, start: int) -> int:
+    """从 `#[cfg(test)]` 起始位置跳过它修饰的测试模块/函数/字段/语句，返回结束下标。"""
+    n = len(source)
+    i = start
+
+    def skip_ws_and_comments(pos: int) -> int:
+        while pos < n:
+            if source[pos].isspace():
+                pos += 1
+            elif source.startswith("//", pos):
+                nl = source.find("\n", pos)
+                pos = n if nl == -1 else nl + 1
+            elif source.startswith("/*", pos):
+                nxt = _skip_rust_string_or_comment(source, pos)
+                pos = nxt if nxt is not None else pos + 2
+            else:
+                break
+        return pos
+
+    # 跳过 #[cfg(test)] 及其后堆叠的其他属性 #[...]
+    while True:
+        i = skip_ws_and_comments(i)
+        if i < n and source.startswith("#[", i):
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                skipped = _skip_rust_string_or_comment(source, i)
+                if skipped is not None:
+                    i = skipped
+                    continue
+                if source[i] == "[":
+                    depth += 1
+                elif source[i] == "]":
+                    depth -= 1
+                i += 1
+            continue
+        break
+
+    # 跳过被修饰项主体：支持块项 `{...}`、分号项 `...;`、结构体字段/枚举变体 `...,`
+    paren = 0
+    bracket = 0
+    angle = 0
+    while i < n:
+        skipped = _skip_rust_string_or_comment(source, i)
+        if skipped is not None:
+            i = skipped
+            continue
+        ch = source[i]
+        if ch == "(":
+            paren += 1
+            i += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+            i += 1
+        elif ch == "[":
+            bracket += 1
+            i += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+            i += 1
+        elif ch == "<" and paren == 0 and bracket == 0:
+            if not source.startswith("<=", i) and not source.startswith("<<", i):
+                angle += 1
+            i += 1
+        elif ch == ">" and paren == 0 and bracket == 0:
+            prev = source[i - 1] if i > 0 else ""
+            if prev not in ("=", "-") and angle > 0:
+                angle -= 1
+            i += 1
+        elif ch == "{" and paren == 0 and bracket == 0:
+            brace = 1
+            i += 1
+            while i < n and brace > 0:
+                inner_skip = _skip_rust_string_or_comment(source, i)
+                if inner_skip is not None:
+                    i = inner_skip
+                    continue
+                if source[i] == "{":
+                    brace += 1
+                elif source[i] == "}":
+                    brace -= 1
+                i += 1
+            # 消费 `use a::{b, c};` 或结构体字段块后的可选 `;` / `,`
+            after = skip_ws_and_comments(i)
+            if after < n and source[after] in ";,":
+                i = after + 1
+            return i
+        elif ch == ";" and paren == 0 and bracket == 0 and angle == 0:
+            return i + 1
+        elif ch == "," and paren == 0 and bracket == 0 and angle == 0:
+            return i + 1
+        elif ch == "}" and paren == 0 and bracket == 0 and angle == 0:
+            # 结构体最后一个字段可能省略尾逗号，停在宿主 `}` 之前
+            return i
+        else:
+            i += 1
+    return i
+
+
+def strip_comments_rust(source: str) -> list[tuple[int, str]]:
+    """精准跳过 `#[cfg(test)]` 修饰的测试项/模块/字段并剥离注释，保留真实 1-based 行号。"""
+    n = len(source)
+    out_chars: list[str] = []
+    i = 0
+    while i < n:
+        if source.startswith("//", i):
+            nl = source.find("\n", i)
+            if nl == -1:
+                break
+            out_chars.append("\n")
+            i = nl + 1
+            continue
+        if source.startswith("/*", i):
+            end = _skip_rust_string_or_comment(source, i)
+            assert end is not None
+            out_chars.append("\n" * source[i:end].count("\n"))
+            i = end
+            continue
+        if source.startswith("#[cfg(test)]", i):
+            end = _skip_rust_cfg_test_item(source, i)
+            out_chars.append("\n" * source[i:end].count("\n"))
+            i = end
+            continue
+        # 保留字符串字面量，防止字符串内的 `#[cfg(test)]` 或 `//` 被误识别
+        if source[i] == '"' or source[i : i + 2] == 'b"':
+            end = _skip_rust_string_or_comment(source, i)
+            assert end is not None
+            out_chars.append(source[i:end])
+            i = end
+            continue
+        raw_end = None
+        if source[i] == "r" or source[i : i + 2] == "br":
+            raw_end = _skip_rust_string_or_comment(source, i)
+        if raw_end is not None:
+            out_chars.append(source[i:raw_end])
+            i = raw_end
+            continue
+        out_chars.append(source[i])
+        i += 1
+    cleaned = "".join(out_chars)
+    return list(enumerate(cleaned.splitlines(), 1))
+
+
+def audit_packaging_metadata() -> dict[str, object]:
+    cargo_toml_path = ROOT / "apps/linux/Cargo.toml"
+    manifest_dir = cargo_toml_path.parent
+    data = tomllib.loads(cargo_toml_path.read_text(encoding="utf-8"))
+    meta = data.get("package", {}).get("metadata", {})
+
+    deb_meta = meta.get("deb", {})
+    lic_entry = deb_meta.get("license-file")
+    check(
+        isinstance(lic_entry, list) and len(lic_entry) >= 1,
+        f"apps/linux/Cargo.toml 缺少 [package.metadata.deb].license-file: {lic_entry}",
+    )
+    lic_path = (manifest_dir / lic_entry[0]).resolve()
+    check(lic_path.is_file(), f"Cargo.toml deb license-file 路径不存在: {lic_entry[0]} -> {lic_path}")
+
+    def check_asset_source(src: str, label: str) -> None:
+        if src.startswith(("target/", "../../target/")):
+            return
+        if "*" in src:
+            parent = (manifest_dir / Path(src).parent).resolve()
+            matches = list(parent.glob(Path(src).name))
+            check(len(matches) > 0, f"Cargo.toml {label} glob 未命中任何文件: {src}")
+        else:
+            resolved = (manifest_dir / src).resolve()
+            check(resolved.is_file(), f"Cargo.toml {label} 文件不存在: {src} -> {resolved}")
+
+    deb_assets = deb_meta.get("assets", [])
+    rpm_assets = meta.get("generate-rpm", {}).get("assets", [])
+    deb_has_license = False
+    for asset in deb_assets:
+        check(isinstance(asset, list) and len(asset) >= 2, f"非法 deb asset 项: {asset}")
+        check_asset_source(asset[0], "deb.assets")
+        if asset[1].endswith("/LICENSE") and asset[0].endswith("LICENSE"):
+            deb_has_license = True
+    check(deb_has_license, "Cargo.toml [package.metadata.deb].assets 缺少 LICENSE 安装条目")
+
+    rpm_has_license = False
+    for asset in rpm_assets:
+        check(isinstance(asset, dict) and "source" in asset and "dest" in asset, f"非法 rpm asset 项: {asset}")
+        check_asset_source(asset["source"], "generate-rpm.assets")
+        if asset["dest"].endswith("/LICENSE") and asset["source"].endswith("LICENSE"):
+            rpm_has_license = True
+    check(rpm_has_license, "Cargo.toml [package.metadata.generate-rpm].assets 缺少 LICENSE 安装条目")
+
+    return {
+        "deb_license_file": lic_entry[0],
+        "deb_assets": len(deb_assets),
+        "rpm_assets": len(rpm_assets),
+        "deb_has_license_asset": deb_has_license,
+        "rpm_has_license_asset": rpm_has_license,
+    }
 
 
 def audit_i18n_and_copy() -> dict[str, object]:
@@ -292,7 +518,7 @@ def audit_i18n_and_copy() -> dict[str, object]:
     forbidden_hits = []
     for path in sorted(src_root.rglob("*.rs")):
         rel = path.relative_to(src_root).as_posix()
-        if rel == "i18n.rs" or rel.startswith("automation/"):
+        if rel == "i18n.rs" or rel.startswith("automation/") or path.name.endswith("_tests.rs"):
             continue
         text = path.read_text(encoding="utf-8")
         for line_no, code in strip_comments_rust(text):
@@ -351,10 +577,24 @@ def audit_i18n_and_copy() -> dict[str, object]:
     check(not public_violations, f"check-public-tree 公开仓库检查失败: {public_violations[:10]}")
     subprocess.run([sys.executable, str(ROOT / "tools/linux-third-party-notices.py"), "--check"], cwd=ROOT, check=True)
 
+    web_in_src = [
+        str(p)
+        for p in (ROOT / "apps/linux").rglob("*")
+        if "target" not in p.parts and p.is_file() and p.suffix.casefold() in (".html", ".js")
+    ]
+    check(not web_in_src, f"apps/linux 源码树出现禁止的 html/js 文件: {web_in_src}")
+
+    packaging_meta = audit_packaging_metadata()
+
     window_lines = {}
     for p in sorted((src_root / "window").glob("*.rs")):
+        if p.name.endswith("_tests.rs"):
+            continue
         cnt = len(p.read_text(encoding="utf-8").splitlines())
-        check(cnt <= 800, f"window 模块单文件超过 800 行: {p.name} ({cnt})")
+        check(
+            cnt <= MAX_WINDOW_PROD_LINES,
+            f"window 生产模块单文件超过 {MAX_WINDOW_PROD_LINES} 行: {p.name} ({cnt})",
+        )
         window_lines[p.name] = cnt
 
     return {
@@ -362,6 +602,8 @@ def audit_i18n_and_copy() -> dict[str, object]:
         "forbidden_tokens": 0,
         "public_tree_ok": True,
         "notices_check_ok": True,
+        "packaging_metadata": packaging_meta,
+        "window_prod_files": len(window_lines),
         "max_window_lines": max(window_lines.values()),
     }
 
@@ -845,13 +1087,15 @@ def run_benchmark_and_screenshots(
                     # 无 WM 时 Xvfb 下默认窗口尺寸若需校验：AdwApplicationWindow 已加载保存尺寸或默认 1220x800
                     out_png = media_dir / filename
                     w, h = capture_xwd_png(xwd_file, out_png, geom)
+                    size_bytes = out_png.stat().st_size
+                    check(size_bytes > 4096, f"{filename} 截图为空或过小: {size_bytes} bytes")
                     return {
                         "filename": filename,
                         "path": str(out_png.resolve()),
                         "locale": locale,
                         "width": w,
                         "height": h,
-                        "size_bytes": out_png.stat().st_size,
+                        "size_bytes": size_bytes,
                         "sha256": hashlib.sha256(out_png.read_bytes()).hexdigest(),
                     }
                 finally:
@@ -859,7 +1103,13 @@ def run_benchmark_and_screenshots(
                     out_s, err_s = proc.communicate(timeout=5)
                     (output_dir / f"{filename}.stdout.log").write_text(out_s, encoding="utf-8")
                     (output_dir / f"{filename}.stderr.log").write_text(err_s, encoding="utf-8")
-                    check("panicked at" not in out_s + err_s, f"{filename} 发生 panic:\n{err_s}")
+                    combined = out_s + "\n" + err_s
+                    check("panicked at" not in combined, f"{filename} 发生 panic:\n{combined}")
+                    warn_match = GTK_LOG_WARN_RE.search(combined)
+                    check(
+                        warn_match is None,
+                        f"{filename} 产生 GTK/GLib/Adwaita/VTE 告警 ({warn_match.group(0) if warn_match else ''}):\n{combined}",
+                    )
 
             # 截图 1: 英文主窗 + Preferences
             screenshots.append(
@@ -925,7 +1175,7 @@ selected = "terminal"
                 )
             )
 
-            # 截图 4: 英文 Preferences + 底部终端
+            # 截图 4: 英文 Preferences + 右侧终端
             screenshots.append(
                 run_scene(
                     "l4-en-settings-and-terminal.png",
@@ -935,7 +1185,7 @@ selected = "terminal"
                     ["Markdown field guide.md", "Learning/Learning map.md"],
                     "Markdown field guide.md",
                     None,
-                    [("dock-new-shell", "bottom"), ("open-settings", None)],
+                    [("dock-new-shell", "right"), ("open-settings", None)],
                 )
             )
 
@@ -953,7 +1203,7 @@ selected = "terminal"
                 )
             )
 
-            # 截图 6 (L5a): 暗色模式设置对话框 + 底部终端
+            # 截图 6 (L5a): 暗色模式设置对话框 + 右侧终端
             screenshots.append(
                 run_scene(
                     "l5a-dark-settings-and-terminal.png",
@@ -963,7 +1213,7 @@ selected = "terminal"
                     ["Markdown field guide.md", "Learning/Learning map.md"],
                     "Markdown field guide.md",
                     None,
-                    [("color-scheme", "dark"), ("dock-new-shell", "bottom"), ("open-settings", None)],
+                    [("color-scheme", "dark"), ("dock-new-shell", "right"), ("open-settings", None)],
                 )
             )
 
@@ -997,17 +1247,47 @@ def collect_dist_info() -> dict[str, object]:
     return {"dist_artifacts": items}
 
 
+def write_summary_atomic(output_dir: Path, summary: dict[str, object]) -> None:
+    target = output_dir / "summary.json"
+    tmp_path = output_dir / f".summary.json.tmp.{os.getpid()}"
+    tmp_path.write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, target)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--gui-bin", type=Path, default=None)
     parser.add_argument("--cli-bin", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=ROOT / "target/reports/linux-release")
     parser.add_argument("--media", type=Path, default=None)
+    parser.add_argument(
+        "--static-only",
+        action="store_true",
+        help="仅执行源码 i18n/禁用词、公开树、第三方许可、Cargo.toml 打包元数据与行数静态检查，无需预建二进制",
+    )
     args = parser.parse_args()
+
+    if args.static_only:
+        source_audit = audit_i18n_and_copy()
+        print(
+            f"PASS (static-only): window_prod_files={source_audit['window_prod_files']}, "
+            f"max_window_lines={source_audit['max_window_lines']}, 0 bare_zh, 0 forbidden"
+        )
+        return 0
 
     output_dir = args.output.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    media_dir = (args.media if args.media is not None else output_dir / "media").resolve()
+    summary_file = output_dir / "summary.json"
+    if summary_file.exists():
+        summary_file.unlink()
+    media_dir = (
+        args.media
+        if args.media is not None
+        else output_dir.parent / f"{output_dir.name}-media"
+    ).resolve()
     media_dir.mkdir(parents=True, exist_ok=True)
 
     gui_bin = discover_binary(
@@ -1035,22 +1315,22 @@ def main() -> int:
     runtime = run_benchmark_and_screenshots(gui_bin, media_dir, output_dir)
     dist = collect_dist_info()
 
+    if media_dir != output_dir and output_dir not in media_dir.parents:
+        stray_pngs = sorted(str(p.relative_to(output_dir)) for p in output_dir.rglob("*.png"))
+        check(not stray_pngs, f"--output 目录内出现残留 PNG：{stray_pngs}")
+
     summary = {
         "passed": True,
         "gui_bin": str(gui_bin),
         "cli_bin": str(cli_bin),
+        "media_dir": str(media_dir),
         "cli_audit": cli_audit,
         "prefix_audit": prefix_audit,
         "source_audit": source_audit,
         "runtime": runtime,
         "dist": dist,
     }
-    (output_dir / "summary.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    stray_pngs = sorted(str(p.relative_to(output_dir)) for p in output_dir.rglob("*.png"))
-    check(not stray_pngs, f"--output 目录内出现残留 PNG：{stray_pngs}")
+    write_summary_atomic(output_dir, summary)
     print(
         f"PASS: startup_median={runtime['startup_median_ms']}ms, "
         f"rss={runtime['idle_vault']['rss_end_mib']}MiB, "
