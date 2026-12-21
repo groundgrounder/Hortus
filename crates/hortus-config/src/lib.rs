@@ -1,5 +1,7 @@
 //! 配置、布局和可删除的会话缓存；所有写入都在目标目录原子替换。
+mod external_editor;
 mod sha256;
+pub use external_editor::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -677,7 +679,7 @@ fn resolve_custom_agent_shell(env_shell: Option<&str>) -> String {
         .unwrap_or_else(|| FALLBACK_SHELL.to_string())
 }
 
-fn set_value(table: &mut dyn toml_edit::TableLike, key: &str, value: toml_edit::Value) {
+pub(crate) fn set_value(table: &mut dyn toml_edit::TableLike, key: &str, value: toml_edit::Value) {
     let mut value = value;
     // 沿用旧值的空白与行尾注释；只替换值本身。原位替换保留键前缀里的独立注释。
     if let Some(item) = table.get_mut(key) {
@@ -730,7 +732,7 @@ fn remove_font(document: &mut toml_edit::DocumentMut, key: &str) {
     }
 }
 
-fn set_array(table: &mut toml_edit::Table, key: &str, values: &[String]) {
+pub(crate) fn set_array(table: &mut toml_edit::Table, key: &str, values: &[String]) {
     if table
         .get(key)
         .and_then(toml_edit::Item::as_array)
@@ -1069,7 +1071,7 @@ fn path_entry_is_listable(path: &Path) -> bool {
 }
 
 /// 进程 PATH + 登录 shell PATH + 常见安装目录；`None` 时不启动外部 shell。
-fn default_search_paths(login_path: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+pub(crate) fn default_search_paths(login_path: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
     let home = std::env::home_dir();
     build_search_paths(
         std::env::var_os("PATH").as_deref(),
@@ -1094,7 +1096,10 @@ fn resolve_executable_with_paths(
     }
 }
 
-fn resolve_executable_in(command: &str, search: Option<&std::ffi::OsStr>) -> io::Result<String> {
+pub(crate) fn resolve_executable_in(
+    command: &str,
+    search: Option<&std::ffi::OsStr>,
+) -> io::Result<String> {
     if command.contains('/') {
         let path = Path::new(command);
         if !path.is_absolute() {
@@ -1117,7 +1122,7 @@ fn resolve_executable_in(command: &str, search: Option<&std::ffi::OsStr>) -> io:
 }
 
 /// 只接受常规可执行文件；返回规范化后的绝对路径，保证 exec 的就是校验过的对象。
-fn verified_executable(path: &Path) -> io::Result<String> {
+pub(crate) fn verified_executable(path: &Path) -> io::Result<String> {
     let metadata = fs::metadata(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             io::Error::other("agent.not_found")
@@ -1512,6 +1517,67 @@ impl Store {
         default_profile: Option<&str>,
         expected_digest: Option<&str>,
     ) -> io::Result<EditableConfig> {
+        self.save_config_inner(input, profiles, default_profile, None, expected_digest)
+    }
+
+    /// 读取可选 `[external_editor]` 配置；缺省返回未配置默认值。
+    pub fn external_editor(&self) -> io::Result<ExternalEditorConfig> {
+        let bytes = fs::read(self.config_path())?;
+        let text = String::from_utf8(bytes).map_err(|_| io::Error::other("config.invalid_utf8"))?;
+        let document = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| io::Error::other("config.invalid_toml"))?;
+        external_editor::read_external_editor_from_doc(&document)
+    }
+
+    /// 独立原地更新 `[external_editor]` 配置并校验乐观锁摘要，完整保留注释与未知键。
+    pub fn save_external_editor(
+        &self,
+        config: &ExternalEditorConfig,
+        expected_digest: Option<&str>,
+    ) -> io::Result<EditableConfig> {
+        let path = self.config_path();
+        let bytes = fs::read(&path)?;
+        if let Some(expected) = expected_digest
+            && expected != sha256::digest(&bytes)
+        {
+            return Err(io::Error::other("config.externally_modified"));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| io::Error::other("config.invalid_utf8"))?;
+        let mut document = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| io::Error::other("config.invalid_toml"))?;
+        external_editor::write_external_editor_to_doc(&mut document, config)?;
+        atomic_write(&path, document.to_string().as_bytes())?;
+        self.editable_config()
+    }
+
+    /// 单次原子写入全部设置（基础设置、Agent 多配置档与外部编辑器），保留注释与乐观锁校验。
+    pub fn save_config_with_profiles_and_editor(
+        &self,
+        input: &EditableConfigInput,
+        profiles: &[AgentProfile],
+        default_profile: Option<&str>,
+        external_editor: &ExternalEditorConfig,
+        expected_digest: Option<&str>,
+    ) -> io::Result<EditableConfig> {
+        self.save_config_inner(
+            input,
+            profiles,
+            default_profile,
+            Some(external_editor),
+            expected_digest,
+        )
+    }
+
+    fn save_config_inner(
+        &self,
+        input: &EditableConfigInput,
+        profiles: &[AgentProfile],
+        default_profile: Option<&str>,
+        external_editor: Option<&ExternalEditorConfig>,
+        expected_digest: Option<&str>,
+    ) -> io::Result<EditableConfig> {
         let path = self.config_path();
         let bytes = fs::read(&path)?;
         if let Some(expected) = expected_digest
@@ -1653,6 +1719,9 @@ impl Store {
             table.remove("profiles");
             set_value(table, "command", toml_edit::Value::from(command));
             set_array(table, "args", args);
+        }
+        if let Some(editor) = external_editor {
+            external_editor::write_external_editor_to_doc(&mut document, editor)?;
         }
         atomic_write(&path, document.to_string().as_bytes())?;
         self.editable_config()
