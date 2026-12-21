@@ -225,7 +225,6 @@ struct AgentPanelView: View {
 
     private let externalHistoryPresented: Binding<Bool>?
     private let isTopGroup: Bool
-    @State private var localHistoryPresented = false
     @State private var escapeRouter = AgentPanelEscapeRouter()
     @State private var composerFocused = false
     @State private var composerHasMarkedText = false
@@ -247,11 +246,11 @@ struct AgentPanelView: View {
     }
 
     private var historyPresented: Bool {
-        externalHistoryPresented?.wrappedValue ?? localHistoryPresented
+        externalHistoryPresented?.wrappedValue ?? model.historyPopoverPresented
     }
 
     private var historyPresentedBinding: Binding<Bool> {
-        externalHistoryPresented ?? $localHistoryPresented
+        externalHistoryPresented ?? $model.historyPopoverPresented
     }
 
     private var dark: Bool { colorScheme == .dark }
@@ -313,6 +312,40 @@ struct AgentPanelView: View {
             if abs(panelWidth - newWidth) > 0.5 {
                 panelWidth = newWidth
             }
+        }
+        .alert(
+            model.pendingHistoryDeleteConfirmation?.confirmTitle ?? "",
+            isPresented: Binding(
+                get: { model.pendingHistoryDeleteConfirmation != nil },
+                set: { if !$0 { model.pendingHistoryDeleteConfirmation = nil } }
+            ),
+            presenting: model.pendingHistoryDeleteConfirmation
+        ) { confirmation in
+            Button(confirmation.destructiveLabel, role: .destructive) {
+                Task { await model.confirmDeleteHistorySession(confirmation) }
+            }
+            Button(L10n.string("Cancel"), role: .cancel) {
+                model.pendingHistoryDeleteConfirmation = nil
+            }
+        } message: { confirmation in
+            Text(confirmation.message)
+        }
+        .alert(
+            model.pendingHistoryCleanupConfirmation?.confirmTitle ?? "",
+            isPresented: Binding(
+                get: { model.pendingHistoryCleanupConfirmation != nil },
+                set: { if !$0 { model.pendingHistoryCleanupConfirmation = nil } }
+            ),
+            presenting: model.pendingHistoryCleanupConfirmation
+        ) { confirmation in
+            Button(confirmation.destructiveLabel, role: .destructive) {
+                Task { await model.executeEndedSessionsCleanup(confirmation) }
+            }
+            Button(L10n.string("Cancel"), role: .cancel) {
+                model.pendingHistoryCleanupConfirmation = nil
+            }
+        } message: { confirmation in
+            Text(confirmation.message)
         }
     }
 
@@ -462,85 +495,10 @@ struct AgentPanelView: View {
     }
 
     private var historyPopover: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(L10n.string("Recoverable Sessions"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if model.loadingHistory {
-                    ProgressView().controlSize(.mini)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-
-            Divider()
-
-            if model.loadingHistory && model.recoverableSessions.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(L10n.string("Loading…"))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, minHeight: 80)
-            } else if model.recoverableSessions.isEmpty {
-                Text(L10n.string("No recoverable sessions"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 80)
-                    .padding(.horizontal, 12)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(model.recoverableSessions, id: \.base.id) { record in
-                            Button {
-                                historyPresentedBinding.wrappedValue = false
-                                model.resumeSession(record)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(model.displayTitle(for: record))
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                        Text(model.friendlyTimestamp(for: record))
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 6)
-                                    if let tag = model.profileDisplayName(for: record) {
-                                        Text(tag)
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 2)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                                    .fill(ChromePalette.badgeFill(increasedContrast: increasedContrast))
-                                            )
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .contentShape(.rect)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                .frame(maxHeight: 240)
-            }
-        }
-        .frame(width: 280)
-        .task {
-            await model.loadRecoverableSessions()
-        }
+        AgentHistoryPopoverView(
+            model: model,
+            isPresented: historyPresentedBinding
+        )
     }
 
     // MARK: - Error & Truncation Banners

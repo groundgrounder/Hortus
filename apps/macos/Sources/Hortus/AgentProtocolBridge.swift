@@ -611,6 +611,12 @@ enum AgentProtocolBridge {
             return L10n.string("This session state no longer allows this action.")
         case "history.session_active":
             return L10n.string("Stop the agent before rolling back or deleting this snapshot")
+        case "history.invalid_title":
+            return L10n.string("Enter a session title.")
+        case "history.session_missing":
+            return L10n.string("This session no longer exists.")
+        case "history.invalid_state":
+            return L10n.string("Invalid session state.")
         case "history.rollback_backup_retained":
             return L10n.string("Could not restore the file; your current copy was kept.")
         case "history.invalid_transcript", "history.transcript_too_large":

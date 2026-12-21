@@ -698,6 +698,17 @@ final class AgentPanelModel {
     var sessionResumeBlocked = false
     var recoverableSessions: [AgentSessionDetailInfo] = []
     var loadingHistory = false
+    var historyItems: [AgentHistoryItemInfo] = []
+    var historyQuery: String = ""
+    var historyAdapterFilter: String? = nil
+    var historyStateFilter: AgentHistoryStateFilter = .all
+    var historyError: String? = nil
+    var historyNotice: String? = nil
+    var historyBusy = false
+    var historyAvailableAdapters: [String] = []
+    var historyPopoverPresented = false
+    var pendingHistoryDeleteConfirmation: AgentHistoryDeleteConfirmation? = nil
+    var pendingHistoryCleanupConfirmation: AgentHistoryCleanupConfirmation? = nil
     var focusInputRequest = 0
     var scrollToBottomRequest = 0
     var forceScrollToBottomRequest = 0
@@ -762,6 +773,9 @@ final class AgentPanelModel {
     @ObservationIgnored private var loadedLocalTranscript = false
     @ObservationIgnored private var isResumingExistingSession = false
     @ObservationIgnored private var sessionResumeUnavailable = false
+    @ObservationIgnored var historySearchGeneration: UInt64 = 0
+    @ObservationIgnored var historySearchTask: Task<Void, Never>?
+    @ObservationIgnored var historySearchCancellation: ReviewCancellation?
 
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
@@ -2015,8 +2029,64 @@ final class AgentPanelModel {
         transcriptTruncated = false
         errorMessage = nil
         recoverableSessions = []
+        historyItems = []
+        historyError = nil
+        historyNotice = nil
+        historyPopoverPresented = false
+        pendingHistoryDeleteConfirmation = nil
+        pendingHistoryCleanupConfirmation = nil
+        cancelInFlightHistorySearch()
         phase = .idle
         return gen
+    }
+
+    func cancelInFlightHistorySearch() {
+        historySearchGeneration &+= 1
+        historySearchTask?.cancel()
+        historySearchTask = nil
+        historySearchCancellation?.cancel()
+        historySearchCancellation = nil
+    }
+
+    func applyRenamedCurrentSessionTitleIfNeeded(id: String, title: String?) {
+        guard currentSessionID == id else { return }
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        currentSessionTitle = trimmed?.isEmpty == false ? trimmed : nil
+    }
+
+    /// 当用户在历史列表中删除了当前面板正在展示的已结束会话时，干净复位至空闲态防止悬空引用。
+    func resetDisplayedSessionAfterDeletion(deletedIDs: Set<String>) {
+        guard let currentID = currentSessionID, deletedIDs.contains(currentID), !phase.isBusy else {
+            return
+        }
+        sessionGeneration &+= 1
+        let snapshot = activeBox.takeForTeardown(shutdown: false)
+        currentSessionID = nil
+        Self.enqueueTeardown(snapshot, transcript: nil, persistence: persistence)
+        clearConversationTimeline()
+        currentExternalSessionID = nil
+        currentSessionAdapter = nil
+        currentSessionTitle = nil
+        currentSessionProfileID = nil
+        sessionModel = nil
+        turnModel = nil
+        capabilities = nil
+        activeTurnID = nil
+        sessionPermissionMode = nil
+        sessionControls = Self.emptyControls
+        switchingModel = false
+        switchingThoughtLevel = false
+        userSelectedControlsInSession = false
+        pendingDeferredControlRestore = false
+        appliedDeferredControlRestore = false
+        restoringControlsInFlight = false
+        loadedLocalTranscript = false
+        isResumingExistingSession = false
+        sessionResumeUnavailable = false
+        sessionResumeBlocked = false
+        transcriptTruncated = false
+        errorMessage = nil
+        phase = .idle
     }
 
     /// `TerminationGate` 嵌套退出循环专用回收入口，完成回调直接从持久化队列发出。

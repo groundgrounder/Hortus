@@ -199,6 +199,9 @@ enum AgentInspection {
         if mode == "readme-agent-snapshots" {
             return try await runReadmeAgentSnapshots(workspace: workspace, layout: layout, arguments: arguments)
         }
+        if mode == "agent-hist-01-snapshots" {
+            return try await runAgentHist01Snapshots(workspace: workspace, layout: layout, arguments: arguments)
+        }
         let controller = workspace.terminals
         workspace.showTerminal()
         var result: [String: Any] = ["mode": mode, "root": workspace.root ?? ""]
@@ -2133,6 +2136,195 @@ enum AgentInspection {
             "shots": [lightShot, darkShot],
             "selected": workspace.selected ?? "",
             "tabs": workspace.tabs.map(\.path),
+        ]
+    }
+
+    /// AGENT-HIST-01 视觉取证：采集浅色/深色历史弹出面板（含搜索框、筛选条、正文命中摘要与体积徽标）
+    /// 以及带快照单删与批量清理原生确认弹窗的 Retina 截图。仅在 `#if DEBUG` 构建中存在。
+    private static func runAgentHist01Snapshots(
+        workspace: Workspace,
+        layout: Layout,
+        arguments: [String]
+    ) async throws -> [String: Any] {
+        guard let outputDir = argument("agent-output-dir", in: arguments),
+              let application = workspace.application,
+              let root = workspace.root,
+              let core = workspace.core,
+              let mainWindow = application.records.first(where: { $0.workspace === workspace })?.window
+        else { throw CocoaError(.coderValueNotFound) }
+
+        try FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+
+        let profiles: [StructuredAgentProfileInfo] = [
+            StructuredAgentProfileInfo(
+                id: "demo-codex",
+                name: "Codex",
+                command: "/usr/local/bin/hortus-demo-codex",
+                args: ["app-server", "--stdio"],
+                adapter: "codex",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+            StructuredAgentProfileInfo(
+                id: "demo-acp",
+                name: "ACP CLI",
+                command: "/usr/local/bin/hortus-demo-acp",
+                args: ["acp", "--stdio"],
+                adapter: "acp",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+        ]
+        workspace.agentPanel.autoPreConnectEnabled = false
+        workspace.agentPanel.errorMessage = nil
+        application.applyAgentProfiles(profiles, defaultProfile: "demo-codex")
+
+        let targetHeight = min(820, (mainWindow.screen?.visibleFrame.height ?? 820) - 40)
+        mainWindow.setContentSize(NSSize(width: 1280, height: max(740, targetHeight)))
+        mainWindow.center()
+        layout.visible[.left] = true
+        layout.visible[.right] = true
+        layout.size[.left] = 240
+        layout.size[.right] = 400
+
+        workspace.showAgentPanel(selectingProfileID: "demo-codex")
+        let panel = workspace.agentPanel
+        panel.phase = .idle
+
+        // Seed 4 realistic sessions for visual inspection.
+        let s1 = try core.beginAgentSession(vault: root)
+        _ = try core.bindAgentSessionMeta(
+            id: s1.id,
+            adapter: "codex",
+            externalSessionId: "ext-hist-1",
+            profileId: "demo-codex",
+            title: "Architecture review & Mermaid outline"
+        )
+        try core.saveAgentTranscript(
+            id: s1.id,
+            json: #"{"version":1,"items":[{"user":{"_0":{"text":"Review the Mermaid architecture flow and summarize key modules.","badges":[]}}},{"assistant":{"_0":{"text":"Summarized the layout pipeline and scene rendering steps.","meta":"codex"}}}]}"#
+        )
+        try core.markAgentSession(id: s1.id, state: "running", exitCode: nil)
+        try core.markAgentSession(id: s1.id, state: "exited", exitCode: 0)
+
+        let s2 = try core.beginAgentSession(vault: root)
+        _ = try core.bindAgentSessionMeta(
+            id: s2.id,
+            adapter: "acp",
+            externalSessionId: "ext-hist-2",
+            profileId: "demo-acp",
+            title: "Weekly reading notes cleanup"
+        )
+        try core.saveAgentTranscript(
+            id: s2.id,
+            json: #"{"version":1,"items":[{"user":{"_0":{"text":"Check whether the Mermaid diagram notes have broken links or missing headings.","badges":[]}}},{"assistant":{"_0":{"text":"Found two Mermaid links to update in Study loop.md.","meta":"acp"}}}]}"#
+        )
+        try core.markAgentSession(id: s2.id, state: "running", exitCode: nil)
+        try core.markAgentSession(id: s2.id, state: "exited", exitCode: 0)
+
+        let s3 = try core.beginAgentSession(vault: root)
+        _ = try core.bindAgentSessionMeta(
+            id: s3.id,
+            adapter: "acp",
+            externalSessionId: "ext-hist-3",
+            profileId: "demo-acp",
+            title: "Live Mermaid diagram refactor"
+        )
+        try core.markAgentSession(id: s3.id, state: "running", exitCode: nil)
+
+        let s4 = try core.beginAgentSession(vault: root)
+        _ = try core.bindAgentSessionMeta(
+            id: s4.id,
+            adapter: "codex",
+            externalSessionId: "ext-hist-4",
+            profileId: "demo-codex",
+            title: "Failed snapshot attempt"
+        )
+        try core.markAgentSession(id: s4.id, state: "failed", exitCode: 1)
+
+        func settle(_ window: NSWindow, ms: Int = 450) async throws {
+            InspectionWindowPolicy.present(window)
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(ms))
+        }
+
+        func findPopoverWindow() -> NSWindow? {
+            NSApp.windows.first { win in
+                win !== mainWindow
+                    && win.isVisible
+                    && (NSStringFromClass(type(of: win)).contains("Popover")
+                        || win.frame.width >= 340 && win.frame.width <= 420 && win.frame.height >= 200)
+            }
+        }
+
+        var shots: [String] = []
+        func capture(_ filename: String, window: NSWindow) async throws {
+            let path = URL(fileURLWithPath: outputDir).appendingPathComponent(filename).path
+            try await AppDelegate.snapshot(to: path, window: window)
+            shots.append(path)
+        }
+
+        // 1. Light mode history popover (showing search query "Mermaid", title hit + body snippet hit + running item + size badges)
+        NSApp.appearance = NSAppearance(named: .aqua)
+        panel.historyQuery = "Mermaid"
+        await panel.refreshHistory()
+        panel.historyPopoverPresented = true
+        try await settle(mainWindow, ms: 650)
+        try await wait(seconds: 6, until: "历史弹出面板窗口显示") { findPopoverWindow() != nil }
+        try await Task.sleep(for: .milliseconds(450))
+        try await capture("01-history-popover-light.png", window: mainWindow)
+
+        // 2. Dark mode history popover (showing search query "Mermaid", title hit + body snippet hit + running item + size badges)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        panel.historyQuery = "Mermaid"
+        await panel.refreshHistory()
+        try await settle(mainWindow, ms: 450)
+        try await Task.sleep(for: .milliseconds(350))
+        try await capture("02-history-popover-dark.png", window: mainWindow)
+
+        // 3. Single-delete with usable snapshot confirmation alert (Light mode)
+        panel.historyPopoverPresented = false
+        NSApp.appearance = NSAppearance(named: .aqua)
+        panel.historyQuery = ""
+        await panel.refreshHistory()
+        try await settle(mainWindow, ms: 400)
+        if let snapItem = panel.historyItems.first(where: { $0.detail.base.id == s1.id }) {
+            panel.requestDeleteHistoryItem(snapItem)
+            try await wait(seconds: 6, until: "单删确认弹窗显示") { mainWindow.attachedSheet != nil }
+            try await Task.sleep(for: .milliseconds(450))
+            try await capture("03-delete-snapshot-confirm-light.png", window: mainWindow)
+            if let sheet = mainWindow.attachedSheet {
+                mainWindow.endSheet(sheet)
+            }
+            panel.pendingHistoryDeleteConfirmation = nil
+            try await Task.sleep(for: .milliseconds(300))
+        }
+
+        // 4. Batch cleanup confirmation alert with snapshot warning (Dark mode)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        try await settle(mainWindow, ms: 350)
+        await panel.requestEndedSessionsCleanup()
+        try await wait(seconds: 6, until: "批量清理确认弹窗显示") { mainWindow.attachedSheet != nil }
+        try await Task.sleep(for: .milliseconds(450))
+        try await capture("04-batch-cleanup-confirm-dark.png", window: mainWindow)
+        if let sheet = mainWindow.attachedSheet {
+            mainWindow.endSheet(sheet)
+        }
+        panel.pendingHistoryCleanupConfirmation = nil
+
+        return [
+            "mode": "agent-hist-01-snapshots",
+            "shots": shots,
+            "history_count": panel.historyItems.count,
         ]
     }
 }
