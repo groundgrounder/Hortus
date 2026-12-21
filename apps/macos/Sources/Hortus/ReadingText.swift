@@ -1501,7 +1501,9 @@ struct ReadingText: NSViewRepresentable {
             pendingLineReveal = nil
             input.document.pendingLineReveal = nil
             let computed = SourceLineUtilities.utf16Range(for: reveal, in: source)
+            #if DEBUG
             input.document.lastRevealedLineRange = computed.clampedStartLine...computed.clampedEndLine
+            #endif
             input.document.sourceAnchor = computed.range.location
             input.document.sourceSelectionLength = 0
             input.document.sourceAnchorViewportOffset = nil
@@ -1604,12 +1606,19 @@ struct ReadingText: NSViewRepresentable {
                   let position = view.knowledgeCharacter(at: event),
                   let sourcePos = sourcePosition(at: position) else { return false }
             let mask = SourceStyleMask(rawValue: styling.mask(at: position))
-            if mask.contains(.wiki), let knowledge, let link = knowledge.links.first(where: {
-                !$0.inDiagram && UInt64(sourcePos) >= $0.startUtf16
-                    && UInt64(sourcePos) < $0.startUtf16 + $0.lengthUtf16
-            }) {
-                input.openLink?(link.target, link.heading)
-                return true
+            if mask.contains(.wiki) {
+                let offset = UInt64(sourcePos)
+                if let link = knowledge?.links.first(where: {
+                    !$0.inDiagram && offset >= $0.startUtf16 && offset < $0.startUtf16 + $0.lengthUtf16
+                }) {
+                    input.openLink?(link.target, link.heading)
+                    return true
+                }
+                if input.knowledgeHandle == nil,
+                   let link = extractWikiLinkAtUtf16(text: source, utf16Offset: offset) {
+                    input.openLink?(link.target, link.heading)
+                    return true
+                }
             }
             if mask.contains(.link) {
                 if let hit = extractMarkdownLinkAtUtf16(text: source, utf16Offset: UInt64(sourcePos)) {

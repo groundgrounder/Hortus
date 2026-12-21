@@ -377,53 +377,99 @@ struct NavSrc01Tests {
         #expect(model.conflict)
     }
 
-    @Test func readingAndEditingCommandLinkHitMarkdownAndWikiLinks() async throws {
-        // 验证纯文本标准 Markdown 链接与双链的抽取契约（阅读态单击 / 编辑态 ⌘+单击共用入口）
-        let sample = "Open [code](../src/main.rs#L42-L60) or [spaced](<dir/my file.swift:12:4>) or [[config.toml#L3]]."
-        let codeOffset = (sample as NSString).range(of: "code").location
-        let hit1 = try #require(extractMarkdownLinkAtUtf16(text: sample, utf16Offset: UInt64(codeOffset)))
-        #expect(hit1.destination == "../src/main.rs#L42-L60")
+    private let clickSample = """
+        正文😀 [standard target](<Target Note.md#L2>)
+        [[Target.md#L2|line target]]
+        [[config.toml#L3|settings target]]
+        """
 
-        let spacedOffset = (sample as NSString).range(of: "spaced").location
-        let hit2 = try #require(extractMarkdownLinkAtUtf16(text: sample, utf16Offset: UInt64(spacedOffset)))
-        #expect(hit2.destination == "dir/my file.swift:12:4")
-
-        // 验证编辑态 / 源码态 NoteText.EditorCoordinator 挂载的真实 onCommandLink 命中标准 Markdown 链接
-        let root = try makeTempDir("hortus-nav-src-cmdclick")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let noteURL = root.appendingPathComponent("note.md")
-        try sample.write(to: noteURL, atomically: true, encoding: .utf8)
-
-        let container = NSView(frame: CGRect(x: 0, y: 0, width: 640, height: 320))
-        let host = NoteText.Host()
-        host.container = container
-        var capturedSourceLinks: [String] = []
-        host.update(NoteText(
-            text: sample,
-            path: noteURL.path,
-            vault: root.path,
-            fontSize: 15,
-            service: DiagramService(),
-            core: nil,
-            remember: { _, _ in },
-            openSourceLink: { capturedSourceLinks.append($0) }
-        ))
-        let surface = try #require(host.surface)
-        let textView = try #require(surface.editor.view)
-        let codeRange = (sample as NSString).range(of: "code")
-        _ = surface.editor.styling.apply(
-            [
-                SourceStyleRun(
-                    start: UInt64(codeRange.location),
-                    length: UInt64(codeRange.length),
-                    mask: SourceStyleMask.link.rawValue
-                )
-            ],
-            to: textView
+    private func click(
+        _ label: String, in fixture: EditingTests.Fixture, modifiers: NSEvent.ModifierFlags
+    ) throws {
+        fixture.layoutHost()
+        let labelRange = (fixture.view.string as NSString).range(of: label)
+        try #require(labelRange.location != NSNotFound)
+        let rect = fixture.view.firstRect(
+            forCharacterRange: NSRange(location: labelRange.location + 2, length: 2), actualRange: nil
         )
-        textView.onCommandLink?(codeRange.location + 1)
-        let delivered = await waitUntil { capturedSourceLinks == ["../src/main.rs#L42-L60"] }
-        #expect(delivered)
-        host.destroy()
+        try #require(!rect.isEmpty)
+        let point = fixture.window.convertPoint(fromScreen: CGPoint(x: rect.midX, y: rect.midY))
+        let event = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: point, modifierFlags: modifiers,
+            timestamp: 0, windowNumber: fixture.window.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        fixture.view.suppressSuperMouseDownForTesting = true
+        defer { fixture.view.suppressSuperMouseDownForTesting = false }
+        fixture.view.mouseDown(with: event)
+    }
+
+    private func openClickTestFolder(_ fixture: EditingTests.Fixture) throws -> VaultHandle {
+        try "# Target\nline two\n".write(
+            to: fixture.vault.appendingPathComponent("Target.md"), atomically: true, encoding: .utf8
+        )
+        try "a = 1\nb = 2\nc = 3\n".write(
+            to: fixture.vault.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8
+        )
+        return try fixture.core.openVault(path: fixture.vault.path)
+    }
+
+    private enum LinkClick: Equatable {
+        case markdown(String)
+        case wiki(String, String?)
+    }
+
+    private func verifyLinkClicks(
+        in fixture: EditingTests.Fixture, modifiers: NSEvent.ModifierFlags,
+        hits: () -> [LinkClick]
+    ) async throws {
+        let cases: [(String, LinkClick)] = [
+            ("standard target", .markdown("Target Note.md#L2")),
+            ("line target", .wiki("Target.md", "L2")),
+            ("settings target", .wiki("config.toml", "L3"))
+        ]
+        var expected: [LinkClick] = []
+        for (label, hit) in cases {
+            try click(label, in: fixture, modifiers: modifiers)
+            expected.append(hit)
+            _ = await waitUntil(timeoutSeconds: 1) { hits().count >= expected.count }
+            #expect(hits() == expected)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func readingLinkClicksInStandaloneAndFolderWindows(inFolder: Bool) async throws {
+        let fixture = try ReadingTests.Fixture(clickSample)
+        let handle = inFolder ? try openClickTestFolder(fixture.editing) : nil
+        defer { handle?.close() }
+        try await fixture.start(knowledgeHandle: handle)
+        var hits: [LinkClick] = []
+        var input = try #require(fixture.coordinator.input)
+        input.openLink = { hits.append(.wiki($0, $1)) }
+        input.openSourceLink = { hits.append(.markdown($0)) }
+        fixture.coordinator.update(input)
+        try await fixture.ready()
+        try await verifyLinkClicks(in: fixture.editing, modifiers: [], hits: { hits })
+        await fixture.close()
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func commandLinkClicksInStandaloneAndFolderWindows(inFolder: Bool, sourceMode: Bool) async throws {
+        let fixture = try EditingTests.Fixture(clickSample)
+        try await fixture.ready()
+        let handle = inFolder ? try openClickTestFolder(fixture) : nil
+        defer { handle?.close() }
+        var hits: [LinkClick] = []
+        fixture.coordinator.update(NoteText(
+            text: clickSample, path: fixture.path, vault: fixture.vault.path, fontSize: 15,
+            service: fixture.service, core: inFolder ? fixture.core : nil, document: fixture.document,
+            sourceMode: sourceMode, remember: { _, _ in }, knowledgeHandle: handle,
+            openLink: { hits.append(.wiki($0, $1)) },
+            openSourceLink: { hits.append(.markdown($0)) }
+        ))
+        try await fixture.ready()
+        #expect(fixture.view.sourceMode == sourceMode)
+        try await verifyLinkClicks(in: fixture, modifiers: [.command], hits: { hits })
+        await fixture.close()
     }
 }

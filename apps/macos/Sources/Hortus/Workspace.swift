@@ -1435,7 +1435,9 @@ final class Workspace {
             pendingLineReveals.removeValue(forKey: path)
         }
         let computed = SourceLineUtilities.utf16Range(for: reveal, in: document.text)
+        #if DEBUG
         document.lastRevealedLineRange = computed.clampedStartLine...computed.clampedEndLine
+        #endif
         document.sourceAnchor = computed.range.location
         document.sourceSelectionLength = 0
         document.sourceAnchorViewportOffset = nil
@@ -1561,7 +1563,9 @@ final class Workspace {
                 let document = NoteDocument(io: loaded.0, initial: loaded.1, prepareSourceStyles: !reading)
                 if let lineReveal = pendingLineReveals.removeValue(forKey: path) {
                     let computed = SourceLineUtilities.utf16Range(for: lineReveal, in: document.text)
+                    #if DEBUG
                     document.lastRevealedLineRange = computed.clampedStartLine...computed.clampedEndLine
+                    #endif
                     document.sourceAnchor = computed.range.location
                     document.sourceSelectionLength = 0
                     document.sourceAnchorViewportOffset = nil

@@ -432,22 +432,15 @@ struct NoteText: NSViewRepresentable {
                 let path = input.path
                 let mask = SourceStyleMask(rawValue: self.styling.mask(at: position))
                 if mask.contains(.wiki) {
-                    if let handle = input.knowledgeHandle {
-                        Task { [weak self, weak view] in
-                            let link = await Task.detached {
-                                handle.knowledgeMarkup(path: path, text: text).links.first {
-                                    !$0.inDiagram && UInt64(position) >= $0.startUtf16
-                                        && UInt64(position) < $0.startUtf16 + $0.lengthUtf16
-                                }
-                            }.value
-                            guard let link, let view, view.representedPath == path, view.string == text,
-                                  self?.input?.path == path else { return }
-                            self?.input?.openLink?(link.target, link.heading)
-                        }
-                        return
+                    Task { [weak self, weak view] in
+                        let link = await Task.detached {
+                            extractWikiLinkAtUtf16(text: text, utf16Offset: UInt64(position))
+                        }.value
+                        guard let link, let view, view.representedPath == path, view.string == text,
+                              self?.input?.path == path else { return }
+                        self?.input?.openLink?(link.target, link.heading)
                     }
-                }
-                if mask.contains(.link) {
+                } else if mask.contains(.link) {
                     Task { [weak self, weak view] in
                         let hit = await Task.detached {
                             extractMarkdownLinkAtUtf16(text: text, utf16Offset: UInt64(position))
@@ -596,7 +589,9 @@ struct NoteText: NSViewRepresentable {
             let text = view.string
             let computed = SourceLineUtilities.utf16Range(for: reveal, in: text)
             document?.pendingLineReveal = nil
+            #if DEBUG
             document?.lastRevealedLineRange = computed.clampedStartLine...computed.clampedEndLine
+            #endif
             document?.sourceAnchor = computed.range.location
             document?.sourceSelectionLength = 0
             document?.sourceAnchorViewportOffset = nil
@@ -2616,6 +2611,7 @@ final class DiagramTextView: NSTextView {
     private var linkHoverTrackingArea: NSTrackingArea?
     private var linkHoverCursorActive = false
 
+    #if DEBUG
     var lineHighlightVisible: Bool {
         guard let overlay = lineRevealHighlightView else { return false }
         return !overlay.isHidden && overlay.alphaValue > 0.01
@@ -2628,6 +2624,7 @@ final class DiagramTextView: NSTextView {
     var lineHighlightFrame: CGRect {
         lineRevealHighlightView?.frame ?? .zero
     }
+    #endif
 
     func flashLineHighlight(displayRange: NSRange) {
         let clampedStart = min(max(0, displayRange.location), sourceUTF16Length)
@@ -2655,9 +2652,11 @@ final class DiagramTextView: NSTextView {
             overlay = created
         }
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        #if DEBUG
+        overlay.targetDisplayRange = NSRange(location: clampedStart, length: clampedEnd - clampedStart)
+        #endif
         overlay.show(
             rect: bandRect,
-            displayRange: NSRange(location: clampedStart, length: clampedEnd - clampedStart),
             dark: dark,
             increasedContrast: increasedContrast
         )

@@ -73,7 +73,9 @@ enum SourceLineUtilities {
 final class LineRevealHighlightView: NSView {
     private var fadeTask: Task<Void, Never>?
     private var generation: UInt64 = 0
-    private(set) var targetDisplayRange: NSRange?
+    #if DEBUG
+    var targetDisplayRange: NSRange?
+    #endif
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -95,7 +97,6 @@ final class LineRevealHighlightView: NSView {
 
     func show(
         rect: CGRect,
-        displayRange: NSRange,
         dark: Bool,
         increasedContrast: Bool,
         holdDuration: Duration = .milliseconds(1200),
@@ -104,7 +105,6 @@ final class LineRevealHighlightView: NSView {
         fadeTask?.cancel()
         generation &+= 1
         let token = generation
-        targetDisplayRange = displayRange
 
         let accent = NSColor.controlAccentColor
         let fillAlpha: CGFloat
@@ -143,7 +143,9 @@ final class LineRevealHighlightView: NSView {
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == token else { return }
                     self.isHidden = true
+                    #if DEBUG
                     self.targetDisplayRange = nil
+                    #endif
                 }
             })
         }
@@ -155,7 +157,9 @@ final class LineRevealHighlightView: NSView {
         generation &+= 1
         isHidden = true
         alphaValue = 0
+        #if DEBUG
         targetDisplayRange = nil
+        #endif
     }
 }
 

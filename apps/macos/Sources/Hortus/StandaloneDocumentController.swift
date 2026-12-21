@@ -333,7 +333,9 @@ final class StandaloneDocumentController: Identifiable {
     func revealLineRange(_ reveal: SourceLineReveal) {
         if focusSession != nil { exitFocus(restore: false) }
         let computed = SourceLineUtilities.utf16Range(for: reveal, in: document.text)
+        #if DEBUG
         document.lastRevealedLineRange = computed.clampedStartLine...computed.clampedEndLine
+        #endif
         document.sourceAnchor = computed.range.location
         document.sourceSelectionLength = 0
         document.sourceAnchorViewportOffset = nil
