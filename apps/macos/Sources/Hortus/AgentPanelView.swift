@@ -374,9 +374,6 @@ struct AgentPanelView: View {
                     historyPresentedBinding.wrappedValue.toggle()
                 }
                 .disabled(workspace.root == nil)
-                .popover(isPresented: historyPresentedBinding, arrowEdge: .bottom) {
-                    historyPopover
-                }
 
                 moreActionsMenu
             }
@@ -386,6 +383,9 @@ struct AgentPanelView: View {
         .padding(.trailing, 8)
         .frame(height: 38)
         .modifier(SidebarPanelHeaderMenu())
+        .popover(isPresented: historyPresentedBinding, arrowEdge: .bottom) {
+            historyPopover
+        }
     }
 
     @ViewBuilder

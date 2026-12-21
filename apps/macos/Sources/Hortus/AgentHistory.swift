@@ -41,12 +41,13 @@ enum AgentHistoryStateFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// 单条历史会话删除前的冻结确认上下文（含是否有可用快照与体积警告文案）。
+/// 单条历史会话删除前的冻结确认上下文（含是否有可用快照、真实快照体积与会话总释放体积）。
 struct AgentHistoryDeleteConfirmation: Equatable, Identifiable, Sendable {
     let id: String
     let sessionID: String
     let title: String
     let hasUsableSnapshot: Bool
+    let snapshotBytes: UInt64
     let diskBytes: UInt64
     let confirmTitle: String
     let message: String
@@ -102,6 +103,21 @@ enum AgentHistoryFormatting {
     }
 
     @MainActor
+    static func friendlyRelativeTimestamp(
+        timestampMs: Int64,
+        relativeTo now: Date = Date()
+    ) -> String {
+        let date = Date(timeIntervalSince1970: Double(timestampMs) / 1000.0)
+        let elapsed = now.timeIntervalSince(date)
+        if elapsed > -60 && elapsed < 60 {
+            return L10n.string("Just now")
+        }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter.localizedString(for: date, relativeTo: now)
+    }
+
+    @MainActor
     static func stateLabel(_ state: String) -> String {
         switch state {
         case "preparing": L10n.string("Preparing")
@@ -152,9 +168,9 @@ extension AgentPanelModel {
         return true
     }
 
-    /// 判断历史项是否可原地恢复切换（可用快照 + 已支持的协议适配器 + 外部会话标识）。
+    /// 判断历史项是否可原地恢复切换（可用完整快照 + 已支持的协议适配器 + 外部会话标识）。
     func isHistoryItemRecoverable(_ item: AgentHistoryItemInfo) -> Bool {
-        item.detail.base.usable
+        item.hasUsableSnapshot
             && AgentProtocolBridge.parseAdapter(item.detail.adapter) != nil
             && item.detail.externalSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
@@ -215,7 +231,9 @@ extension AgentPanelModel {
             historyItems = items
             mergeAvailableAdapters(from: items)
             if !hasActiveHistoryFilters {
-                recoverableSessions = Self.deduplicateRecoverableSessions(items.map(\.detail))
+                recoverableSessions = Self.deduplicateRecoverableSessions(
+                    items.filter(\.hasUsableSnapshot).map(\.detail)
+                )
             }
         case let .failure(error):
             if Self.isHistoryCancellation(error) {
@@ -267,6 +285,7 @@ extension AgentPanelModel {
                 historyItems[index] = AgentHistoryItemInfo(
                     detail: updated,
                     hasUsableSnapshot: existing.hasUsableSnapshot,
+                    snapshotBytes: existing.snapshotBytes,
                     diskBytes: existing.diskBytes,
                     matchedInTitle: existing.matchedInTitle,
                     matchedSnippet: existing.matchedSnippet
@@ -287,13 +306,15 @@ extension AgentPanelModel {
             return nil
         }
         let title = displayTitle(for: item.detail)
-        let sizeText = AgentHistoryFormatting.formatBytes(item.diskBytes)
+        let snapshotSizeText = AgentHistoryFormatting.formatBytes(item.snapshotBytes)
+        let totalSizeText = AgentHistoryFormatting.formatBytes(item.diskBytes)
         let message: String
         if item.hasUsableSnapshot {
             message = L10n.string(
-                "Delete \"%@\"? This also removes its snapshot (%@). Changes from this session can no longer be restored.",
+                "Delete \"%@\"? This also removes its snapshot (%@, freeing %@ total). Changes from this session can no longer be restored.",
                 title,
-                sizeText
+                snapshotSizeText,
+                totalSizeText
             )
         } else {
             message = L10n.string(
@@ -306,6 +327,7 @@ extension AgentPanelModel {
             sessionID: item.detail.base.id,
             title: title,
             hasUsableSnapshot: item.hasUsableSnapshot,
+            snapshotBytes: item.snapshotBytes,
             diskBytes: item.diskBytes,
             confirmTitle: L10n.string("Delete Session"),
             message: message,

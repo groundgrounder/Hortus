@@ -1882,10 +1882,7 @@ final class AgentPanelModel {
 
     func friendlyTimestamp(for record: AgentSessionDetailInfo) -> String {
         let ms = record.updatedAtMs ?? record.base.createdAtMs
-        let date = Date(timeIntervalSince1970: Double(ms) / 1000.0)
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: date, relativeTo: Date())
+        return AgentHistoryFormatting.friendlyRelativeTimestamp(timestampMs: ms)
     }
 
     func loadRecoverableSessions() async {

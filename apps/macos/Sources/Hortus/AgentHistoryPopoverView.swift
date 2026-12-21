@@ -41,6 +41,7 @@ struct AgentHistoryPopoverView: View {
             listSection
         }
         .frame(width: 344)
+        .presentationBackground(Color(nsColor: .windowBackgroundColor))
         .task {
             await model.refreshHistory()
         }

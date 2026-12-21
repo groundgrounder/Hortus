@@ -10162,18 +10162,18 @@
         }
       }
     },
-    "Delete \"%@\"? This also removes its snapshot (%@). Changes from this session can no longer be restored.": {
+    "Delete \"%@\"? This also removes its snapshot (%@, freeing %@ total). Changes from this session can no longer be restored.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete \"%@\"? This also removes its snapshot (%@). Changes from this session can no longer be restored."
+            "value": "Delete \"%@\"? This also removes its snapshot (%@, freeing %@ total). Changes from this session can no longer be restored."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "删除「%@」？这将一并清除其快照（%@），之后无法再恢复该会话的改动。"
+            "value": "删除「%@」？这将一并清除其快照（%@，共释放 %@），之后无法再恢复该会话的改动。"
           }
         }
       }
@@ -10350,6 +10350,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "删除"
+          }
+        }
+      }
+    },
+    "Just now": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Just now"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刚刚"
           }
         }
       }

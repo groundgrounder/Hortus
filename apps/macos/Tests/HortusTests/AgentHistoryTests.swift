@@ -154,6 +154,34 @@ struct AgentHistoryTests {
             }
         }
 
+        func directoryRegularBytes(at url: URL) -> UInt64 {
+            var total: UInt64 = 0
+            let fm = FileManager.default
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let type = attrs[.type] as? FileAttributeType else {
+                return 0
+            }
+            if type == .typeSymbolicLink {
+                return 0
+            }
+            if type == .typeRegular {
+                return (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            }
+            if type == .typeDirectory,
+               let children = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                for child in children {
+                    total += directoryRegularBytes(at: child)
+                }
+            }
+            return total
+        }
+
+        func sessionDirectory(id: String) -> URL {
+            dataDir
+                .appendingPathComponent("agent-sessions", isDirectory: true)
+                .appendingPathComponent(id, isDirectory: true)
+        }
+
         func cleanup() {
             if let previousDataDir {
                 setenv("HORTUS_DATA_DIR", previousDataDir, 1)
@@ -292,6 +320,7 @@ struct AgentHistoryTests {
             sessionID: runningID,
             title: "运行中任务",
             hasUsableSnapshot: true,
+            snapshotBytes: runningItem.snapshotBytes,
             diskBytes: runningItem.diskBytes,
             confirmTitle: "Delete Session",
             message: "test",
@@ -339,11 +368,26 @@ struct AgentHistoryTests {
         #expect(snapItem.hasUsableSnapshot == true)
         #expect(failedItem.hasUsableSnapshot == false)
 
-        // Usable snapshot confirmation explicitly warns about snapshot removal & restore loss.
+        let actualSessionDir = fixture.sessionDirectory(id: exitedID)
+        let actualSnapshotBytes = fixture.directoryRegularBytes(
+            at: actualSessionDir.appendingPathComponent("snapshot", isDirectory: true)
+        )
+        let actualTotalBytes = fixture.directoryRegularBytes(at: actualSessionDir)
+        #expect(actualSnapshotBytes > 0)
+        #expect(actualTotalBytes > actualSnapshotBytes)
+        #expect(snapItem.snapshotBytes == actualSnapshotBytes)
+        #expect(snapItem.diskBytes == actualTotalBytes)
+
+        // Usable snapshot confirmation explicitly warns about snapshot removal & restore loss
+        // and distinguishes real snapshot size from total reclaimed session size.
         let snapConfirmation = try #require(model.makeDeleteConfirmation(for: snapItem))
         #expect(snapConfirmation.hasUsableSnapshot == true)
+        #expect(snapConfirmation.snapshotBytes == actualSnapshotBytes)
+        #expect(snapConfirmation.diskBytes == actualTotalBytes)
         #expect(snapConfirmation.message.contains("snapshot") || snapConfirmation.message.contains("快照"))
         #expect(snapConfirmation.message.contains("restored") || snapConfirmation.message.contains("恢复"))
+        #expect(snapConfirmation.message.contains(AgentHistoryFormatting.formatBytes(actualSnapshotBytes)))
+        #expect(snapConfirmation.message.contains(AgentHistoryFormatting.formatBytes(actualTotalBytes)))
 
         // Failed session without usable snapshot gives concise confirmation without snapshot warning.
         let failedConfirmation = try #require(model.makeDeleteConfirmation(for: failedItem))
@@ -486,6 +530,75 @@ struct AgentHistoryTests {
         #expect(model.currentSessionTitle == nil)
         #expect(model.timeline.isEmpty)
         #expect(model.phase == .idle)
+
+        await fixture.shutdown(app)
+    }
+
+    @Test("缺损快照不可触发恢复且相对时间 60 秒内格式化为刚刚 / Just now")
+    func damagedSnapshotIsNotRecoverableAndRecentTimestampsShowJustNow() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let (app, workspace) = try await fixture.makeWorkspace()
+        defer { Task { await fixture.shutdown(app) } }
+
+        let damagedID = try fixture.seedSession(
+            adapter: "codex",
+            externalID: "ext-damaged",
+            profileID: "prof-codex",
+            title: "缺损记录验证",
+            state: "exited"
+        )
+        let model = workspace.agentPanel
+        await model.refreshHistory()
+        let beforeItem = try #require(model.historyItems.first { $0.detail.base.id == damagedID })
+        #expect(beforeItem.hasUsableSnapshot == true)
+        #expect(model.isHistoryItemRecoverable(beforeItem) == true)
+
+        // Delete the snapshot note file while leaving snapshot/ dir and manifest.json intact.
+        let sessionDir = fixture.sessionDirectory(id: damagedID)
+        let snapshotNote = sessionDir
+            .appendingPathComponent("snapshot", isDirectory: true)
+            .appendingPathComponent("Architecture.md")
+        try FileManager.default.removeItem(at: snapshotNote)
+        let expectedTotalBytes = fixture.directoryRegularBytes(at: sessionDir)
+
+        await model.refreshHistory()
+        let damagedItem = try #require(model.historyItems.first { $0.detail.base.id == damagedID })
+        #expect(damagedItem.hasUsableSnapshot == false)
+        #expect(damagedItem.snapshotBytes == 0)
+        #expect(damagedItem.diskBytes == expectedTotalBytes)
+        #expect(model.isHistoryItemRecoverable(damagedItem) == false)
+        #expect(!model.recoverableSessions.contains { $0.base.id == damagedID })
+
+        // Recoverable filter excludes the damaged session.
+        model.historyStateFilter = .recoverable
+        await model.refreshHistory()
+        #expect(model.historyItems.isEmpty)
+
+        // Single delete confirmation treats damaged snapshot as having no usable snapshot.
+        let confirmation = try #require(model.makeDeleteConfirmation(for: damagedItem))
+        #expect(confirmation.hasUsableSnapshot == false)
+        #expect(!confirmation.message.contains("snapshot") && !confirmation.message.contains("快照"))
+
+        // Relative timestamp < 60 seconds always formats as "Just now" / "刚刚" (never "0秒后").
+        let reference = Date(timeIntervalSince1970: 1_750_000_000)
+        let expectedJustNow = L10n.string("Just now")
+        for offsetSeconds: Double in [-5, 0, 1, 59] {
+            let tsMs = Int64((reference.timeIntervalSince1970 - offsetSeconds) * 1000.0)
+            let label = AgentHistoryFormatting.friendlyRelativeTimestamp(
+                timestampMs: tsMs,
+                relativeTo: reference
+            )
+            #expect(label == expectedJustNow)
+            #expect(!label.contains("0秒后"))
+            #expect(!label.contains("in 0 sec"))
+        }
+        let twoMinutesAgoMs = Int64((reference.timeIntervalSince1970 - 120) * 1000.0)
+        let olderLabel = AgentHistoryFormatting.friendlyRelativeTimestamp(
+            timestampMs: twoMinutesAgoMs,
+            relativeTo: reference
+        )
+        #expect(olderLabel != expectedJustNow)
 
         await fixture.shutdown(app)
     }
