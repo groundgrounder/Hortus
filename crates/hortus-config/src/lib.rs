@@ -1,6 +1,8 @@
 //! 配置、布局和可删除的会话缓存；所有写入都在目标目录原子替换。
+mod api_agent;
 mod external_editor;
 mod sha256;
+pub use api_agent::*;
 pub use external_editor::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1277,6 +1279,7 @@ impl Store {
     }
 
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
+        let _guard = config_write_guard();
         if invalid_font_size(settings.font_size) {
             return Err(io::Error::other("config.font_size_invalid"));
         }
@@ -1293,6 +1296,7 @@ impl Store {
             ViewMode::Reading => "reading",
             ViewMode::Editing => "editing",
         });
+        api_agent::strip_api_keys(&mut document);
         atomic_write(&self.config_path(), document.to_string().as_bytes())
     }
 
@@ -1335,6 +1339,7 @@ impl Store {
     /// 原地更新顶层 `color_scheme` 并返回写前/写后摘要 `(before_digest, after_digest)`，
     /// 完整保留用户注释、未知键与既有配置段。
     pub fn save_color_scheme_with_digests(&self, scheme: &str) -> io::Result<(String, String)> {
+        let _guard = config_write_guard();
         let normalized = normalize_color_scheme(scheme)?;
         let bytes = fs::read(self.config_path())?;
         let before_digest = sha256::digest(&bytes);
@@ -1347,6 +1352,7 @@ impl Store {
             "color_scheme",
             toml_edit::Value::from(normalized),
         );
+        api_agent::strip_api_keys(&mut document);
         let updated = document.to_string();
         let after_digest = sha256::digest(updated.as_bytes());
         atomic_write(&self.config_path(), updated.as_bytes())?;
@@ -1599,7 +1605,14 @@ impl Store {
         default_profile: Option<&str>,
         expected_digest: Option<&str>,
     ) -> io::Result<EditableConfig> {
-        self.save_config_inner(input, profiles, default_profile, None, expected_digest)
+        self.save_config_inner(
+            input,
+            profiles,
+            None,
+            default_profile,
+            None,
+            expected_digest,
+        )
     }
 
     /// 读取可选 `[external_editor]` 配置；缺省返回未配置默认值。
@@ -1618,6 +1631,7 @@ impl Store {
         config: &ExternalEditorConfig,
         expected_digest: Option<&str>,
     ) -> io::Result<EditableConfig> {
+        let _guard = config_write_guard();
         let path = self.config_path();
         let bytes = fs::read(&path)?;
         if let Some(expected) = expected_digest
@@ -1630,6 +1644,7 @@ impl Store {
             .parse::<toml_edit::DocumentMut>()
             .map_err(|_| io::Error::other("config.invalid_toml"))?;
         external_editor::write_external_editor_to_doc(&mut document, config)?;
+        api_agent::strip_api_keys(&mut document);
         atomic_write(&path, document.to_string().as_bytes())?;
         self.editable_config()
     }
@@ -1646,6 +1661,7 @@ impl Store {
         self.save_config_inner(
             input,
             profiles,
+            None,
             default_profile,
             Some(external_editor),
             expected_digest,
@@ -1656,10 +1672,12 @@ impl Store {
         &self,
         input: &EditableConfigInput,
         profiles: &[AgentProfile],
+        api_profiles: Option<&[ApiAgentProfile]>,
         default_profile: Option<&str>,
         external_editor: Option<&ExternalEditorConfig>,
         expected_digest: Option<&str>,
     ) -> io::Result<EditableConfig> {
+        let _guard = config_write_guard();
         let path = self.config_path();
         let bytes = fs::read(&path)?;
         if let Some(expected) = expected_digest
@@ -1725,6 +1743,28 @@ impl Store {
         let mut document = text
             .parse::<toml_edit::DocumentMut>()
             .map_err(|_| io::Error::other("config.invalid_toml"))?;
+        let saved_api_default = api_agent::api_default(&document);
+        let explicit_default = default_profile.map(str::trim).filter(|id| !id.is_empty());
+        if let Some(profiles) = api_profiles {
+            let profiles = profiles
+                .iter()
+                .map(ApiAgentProfile::normalized)
+                .collect::<io::Result<Vec<_>>>()?;
+            for profile in &profiles {
+                if !seen_ids.insert(profile.id.clone()) {
+                    return Err(io::Error::other("agent.profile_invalid"));
+                }
+            }
+            if explicit_default.is_some_and(|id| !seen_ids.contains(id)) {
+                return Err(io::Error::other("agent.profile_invalid"));
+            }
+            api_agent::update_api_profiles(&mut document, &profiles)?;
+        }
+        let selected_api = if api_profiles.is_some() || explicit_default.is_some() {
+            explicit_default.filter(|id| api_agent::has_api_profile(&document, id))
+        } else {
+            saved_api_default.as_deref()
+        };
         set_value(
             document.as_table_mut(),
             "font_size",
@@ -1754,15 +1794,13 @@ impl Store {
                 .get_mut("agent")
                 .and_then(toml_edit::Item::as_table_mut)
                 .ok_or_else(|| io::Error::other("agent.config_invalid"))?;
-            let active = default_profile
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
+            let active = explicit_default
                 .and_then(|id| normalized_profiles.iter().find(|p| p.id == id))
                 .unwrap_or(&normalized_profiles[0]);
             set_value(
                 table,
                 "default_profile",
-                toml_edit::Value::from(active.id.as_str()),
+                toml_edit::Value::from(selected_api.unwrap_or(&active.id)),
             );
             // 同步更新 `[agent]` 的 command/args 到默认配置档，保持旧客户端向后兼容。
             set_value(
@@ -1779,7 +1817,9 @@ impl Store {
                     .ok_or_else(|| io::Error::other("agent.config_invalid"))?;
                 table.remove("command");
                 table.remove("args");
-                table.remove("default_profile");
+                if selected_api.is_none() {
+                    table.remove("default_profile");
+                }
                 table.remove("profiles");
             }
             let empty = document
@@ -1797,11 +1837,20 @@ impl Store {
                 .get_mut("agent")
                 .and_then(toml_edit::Item::as_table_mut)
                 .ok_or_else(|| io::Error::other("agent.config_invalid"))?;
-            table.remove("default_profile");
+            if selected_api.is_none() {
+                table.remove("default_profile");
+            }
             table.remove("profiles");
             set_value(table, "command", toml_edit::Value::from(command));
             set_array(table, "args", args);
         }
+        if let Some(id) = selected_api {
+            let table = document["agent"]
+                .as_table_mut()
+                .ok_or_else(|| io::Error::other("agent.config_invalid"))?;
+            set_value(table, "default_profile", toml_edit::Value::from(id));
+        }
+        api_agent::strip_api_keys(&mut document);
         if let Some(editor) = external_editor {
             external_editor::write_external_editor_to_doc(&mut document, editor)?;
         }
@@ -2460,6 +2509,11 @@ fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
 
 fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     toml_edit::de::from_str(&fs::read_to_string(path)?).map_err(io::Error::other)
+}
+
+fn config_write_guard() -> std::sync::MutexGuard<'static, ()> {
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITES.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 fn write_toml(path: &Path, value: &impl Serialize) -> io::Result<()> {
