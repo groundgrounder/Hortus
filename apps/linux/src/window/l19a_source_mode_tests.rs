@@ -270,6 +270,8 @@ fn target_token_fn() -> i32 {
             std::fs::write(vault.join("diagram.mmd"), mmd).unwrap();
 
             TestWindowHarness::run_with_vault(&vault, move |h| {
+                h.win.inner.window.set_default_size(1080, 960);
+                pump_ms(120);
                 let mut xtest = XTestClient::connect();
 
                 h.win.inner.open_note_at("note-a.md", None);
@@ -282,7 +284,7 @@ fn target_token_fn() -> i32 {
                         .get("note-a.md")
                         .is_some_and(|t| t.reading_loaded)
                 }));
-                pump_ms(120);
+                pump_ms(320);
 
                 // 先点击窗口中央确保 X11 键盘焦点落在本窗口上
                 let (wx, wy) = xtest.widget_point_to_root(&h.win.inner.window, 540.0, 360.0);
@@ -290,6 +292,7 @@ fn target_token_fn() -> i32 {
 
                 // 1. 阅读态按真实 XTest Ctrl+/ -> 进入阅读态只读源码模式（editing 保持 false、禁止编辑）
                 xtest.press_ctrl_key(gdk::Key::slash, pump_ms);
+                pump_ms(320);
                 assert!(
                     pump_until(3000, || {
                         h.win
@@ -332,6 +335,7 @@ fn target_token_fn() -> i32 {
 
                 // 2. 源码模式按真实 XTest Ctrl+KP_Divide -> 切回实时预览且块自动折叠
                 xtest.press_ctrl_key(gdk::Key::KP_Divide, pump_ms);
+                pump_ms(320);
                 assert!(
                     pump_until(4000, || {
                         h.win
@@ -364,6 +368,8 @@ fn target_token_fn() -> i32 {
                 view_a.grab_focus();
                 pump_ms(50);
                 xtest.press_ctrl_key(gdk::Key::slash, pump_ms);
+                pump_ms(320);
+                pump_ms(320);
                 assert!(pump_until(2000, || {
                     h.win
                         .inner
@@ -424,6 +430,8 @@ fn target_token_fn() -> i32 {
 
                 // 4. 切回实时预览，激活 CodeBlockCard 编辑并选中一段文本后按真实 XTest Ctrl+/
                 xtest.press_ctrl_key(gdk::Key::slash, pump_ms);
+                pump_ms(320);
+                pump_ms(320);
                 assert!(pump_until(4000, || {
                     h.win
                         .inner
@@ -457,6 +465,7 @@ fn target_token_fn() -> i32 {
                     pump_ms(40);
                 }
                 xtest.press_ctrl_key(gdk::Key::slash, pump_ms);
+                pump_ms(320);
                 assert!(
                     pump_until(2000, || {
                         h.win
@@ -488,6 +497,7 @@ fn target_token_fn() -> i32 {
 
                 // 5. 切回实时预览，激活 EditableTableCard 改字后按真实 XTest Ctrl+/
                 xtest.press_ctrl_key(gdk::Key::slash, pump_ms);
+                pump_ms(320);
                 assert!(pump_until(4000, || {
                     h.win
                         .inner
