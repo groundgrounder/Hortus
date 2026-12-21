@@ -90,3 +90,47 @@ fn encoded_len(value: &Value) -> io::Result<usize> {
 fn too_large() -> io::Error {
     io::Error::other("history.transcript_too_large")
 }
+
+/// Extract human-readable user and assistant messages from either desktop transcript
+/// format (macOS Swift `Codable` or Linux Rust `serde_json`), ignoring JSON field names
+/// and internal trace/approval metadata.
+pub(crate) fn extract_conversation_texts(json: &str) -> Option<Vec<String>> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    let items = value
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())?;
+    let mut texts = Vec::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        if let Some(kind) = object.get("kind").and_then(Value::as_str) {
+            if matches!(kind, "user" | "assistant")
+                && let Some(text) = object.get("text").and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                texts.push(text.to_owned());
+            }
+            continue;
+        }
+        // Swift Codable encodes enum associated values as {"user":{"_0":{"text":...}}}
+        // and {"assistant":{"_0":{"text":...}}}.
+        for variant in ["user", "assistant"] {
+            let Some(payload) = object.get(variant) else {
+                continue;
+            };
+            let text = payload
+                .get("_0")
+                .and_then(|inner| inner.get("text"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("text").and_then(Value::as_str));
+            if let Some(text) = text
+                && !text.trim().is_empty()
+            {
+                texts.push(text.to_owned());
+            }
+        }
+    }
+    Some(texts)
+}

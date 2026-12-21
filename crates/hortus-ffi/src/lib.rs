@@ -369,6 +369,48 @@ pub struct AgentSessionDetailInfo {
     pub has_transcript: bool,
 }
 
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct AgentHistorySearchQueryInfo {
+    pub vault: Option<String>,
+    pub query: String,
+    pub adapter: Option<String>,
+    pub states: Vec<String>,
+    pub only_recoverable: bool,
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct AgentHistoryItemInfo {
+    pub detail: AgentSessionDetailInfo,
+    pub has_usable_snapshot: bool,
+    pub disk_bytes: u64,
+    pub matched_in_title: bool,
+    pub matched_snippet: Option<String>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct AgentHistoryCleanupPreviewInfo {
+    pub session_ids: Vec<String>,
+    pub session_count: u64,
+    pub snapshot_session_count: u64,
+    pub estimated_reclaim_bytes: u64,
+    pub skipped_active_count: u64,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct AgentHistoryCleanupFailureInfo {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct AgentHistoryCleanupReportInfo {
+    pub deleted_ids: Vec<String>,
+    pub skipped_active_ids: Vec<String>,
+    pub failed: Vec<AgentHistoryCleanupFailureInfo>,
+    pub reclaimed_bytes: u64,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ReviewMetadata {
     pub kind: String,
@@ -1973,6 +2015,128 @@ impl WorkspaceCore {
         history::HistoryStore::new(data).delete_session(&id)?;
         Ok(())
     }
+
+    /// 在后台线程中执行纯 Rust 历史会话搜索与筛选；支持取消令牌。
+    pub fn search_agent_history(
+        &self,
+        query: AgentHistorySearchQueryInfo,
+        cancellation: Arc<ReviewCancellation>,
+    ) -> Result<Vec<AgentHistoryItemInfo>, CoreError> {
+        let history = self.agent_history();
+        let states = query
+            .states
+            .iter()
+            .map(|value| {
+                history::SessionState::parse(value)
+                    .ok_or_else(|| CoreError::failure("history.invalid_state"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let normalized_vault = query.vault.map(|vault| {
+            std::fs::canonicalize(&vault)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or(vault)
+        });
+        let hits = history.search_sessions(
+            &history::SessionSearchQuery {
+                vault: normalized_vault,
+                query: query.query,
+                adapter: query.adapter,
+                states,
+                only_recoverable: query.only_recoverable,
+                limit: query.limit.map(|value| value as usize),
+            },
+            Some(cancellation.flag()),
+        )?;
+        hits.into_iter()
+            .map(|hit| {
+                Ok(AgentHistoryItemInfo {
+                    detail: AgentSessionDetailInfo {
+                        base: session_info(history.data_root(), &hit.record)?,
+                        has_transcript: hit.has_transcript,
+                        adapter: hit.record.adapter,
+                        external_session_id: hit.record.external_session_id,
+                        profile_id: hit.record.profile_id,
+                        title: hit.record.title,
+                        updated_at_ms: hit.record.updated_at_ms,
+                    },
+                    has_usable_snapshot: hit.has_usable_snapshot,
+                    disk_bytes: hit.disk_bytes,
+                    matched_in_title: hit.matched_in_title,
+                    matched_snippet: hit.matched_snippet,
+                })
+            })
+            .collect()
+    }
+
+    /// 校验非空并原子重命名历史会话（保留 120 字符上限与 `updated_at_ms` 更新）。
+    pub fn rename_agent_session(
+        &self,
+        id: String,
+        title: String,
+    ) -> Result<AgentSessionDetailInfo, CoreError> {
+        let history = self.agent_history();
+        agent_session_detail_info(&history, history.update_session_title(&id, &title)?)
+    }
+
+    /// 并发锁保护下删除单个非活动历史会话并返回释放字节数。
+    pub fn delete_agent_session_checked(&self, id: String) -> Result<u64, CoreError> {
+        Ok(self.agent_history().delete_session_with_stats(&id)?)
+    }
+
+    /// 只读预览待清理的已结束会话统计与预计释放空间。
+    pub fn preview_cleanup_ended_agent_sessions(
+        &self,
+        vault: Option<String>,
+        exclude_ids: Vec<String>,
+    ) -> Result<AgentHistoryCleanupPreviewInfo, CoreError> {
+        let history = self.agent_history();
+        let normalized_vault = vault.map(|vault| {
+            std::fs::canonicalize(&vault)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or(vault)
+        });
+        let preview = history.preview_cleanup_ended(normalized_vault.as_deref(), &exclude_ids)?;
+        Ok(AgentHistoryCleanupPreviewInfo {
+            session_ids: preview.session_ids,
+            session_count: preview.session_count,
+            snapshot_session_count: preview.snapshot_session_count,
+            estimated_reclaim_bytes: preview.estimated_reclaim_bytes,
+            skipped_active_count: preview.skipped_active_count,
+        })
+    }
+
+    /// 批量清理已结束会话；活动会话（Preparing/Running）强制跳过并记入 `skipped_active_ids`。
+    pub fn cleanup_ended_agent_sessions(
+        &self,
+        vault: Option<String>,
+        session_ids: Option<Vec<String>>,
+        exclude_ids: Vec<String>,
+    ) -> Result<AgentHistoryCleanupReportInfo, CoreError> {
+        let history = self.agent_history();
+        let normalized_vault = vault.map(|vault| {
+            std::fs::canonicalize(&vault)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or(vault)
+        });
+        let report = history.cleanup_ended_sessions(
+            normalized_vault.as_deref(),
+            session_ids.as_deref(),
+            &exclude_ids,
+        )?;
+        Ok(AgentHistoryCleanupReportInfo {
+            deleted_ids: report.deleted_ids,
+            skipped_active_ids: report.skipped_active_ids,
+            failed: report
+                .failed
+                .into_iter()
+                .map(|failure| AgentHistoryCleanupFailureInfo {
+                    id: failure.id,
+                    reason: failure.reason,
+                })
+                .collect(),
+            reclaimed_bytes: report.reclaimed_bytes,
+        })
+    }
 }
 
 fn tree_entry(entry: hortus_vault::Entry) -> TreeEntry {
@@ -2395,5 +2559,130 @@ mod rust_only_workspace_core_tests {
         let found = list.iter().find(|s| s.id == record.id).unwrap();
         assert_eq!(found.adapter.as_deref(), Some("acp"));
         assert_eq!(found.external_session_id.as_deref(), Some("ext-session-42"));
+    }
+
+    #[test]
+    fn agent_history_search_rename_delete_and_batch_cleanup_ffi_roundtrip() {
+        let root = tempfile::TempDir::new().unwrap();
+        let core = test_core(&root);
+        let vault = root.path().join("vault");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join("note.md"), "# Hello\n").unwrap();
+        let vault_str = vault.to_string_lossy().into_owned();
+
+        let running = core.begin_agent_session(vault_str.clone()).unwrap();
+        core.bind_agent_session_meta(
+            running.id.clone(),
+            "acp".into(),
+            "ext-run".into(),
+            Some("prof-1".into()),
+            Some("运行中会话".into()),
+        )
+        .unwrap();
+        core.mark_agent_session(running.id.clone(), "running".into(), None)
+            .unwrap();
+
+        let exited = core.begin_agent_session(vault_str.clone()).unwrap();
+        core.bind_agent_session_meta(
+            exited.id.clone(),
+            "codex".into(),
+            "ext-done".into(),
+            Some("prof-2".into()),
+            Some("旧标题".into()),
+        )
+        .unwrap();
+        core.save_agent_transcript(
+            exited.id.clone(),
+            r#"{"version":1,"items":[{"user":{"_0":{"text":"查找 FFI 检索摘要","badges":[]}}}]}"#
+                .into(),
+        )
+        .unwrap();
+        core.mark_agent_session(exited.id.clone(), "running".into(), None)
+            .unwrap();
+        core.mark_agent_session(exited.id.clone(), "exited".into(), Some(0))
+            .unwrap();
+
+        // Rename rejects blank and updates title cleanly.
+        let blank_err = core
+            .rename_agent_session(exited.id.clone(), "   ".into())
+            .unwrap_err();
+        assert_eq!(blank_err.to_string(), "history.invalid_title");
+
+        let renamed = core
+            .rename_agent_session(exited.id.clone(), "  架构复盘  ".into())
+            .unwrap();
+        assert_eq!(renamed.title.as_deref(), Some("架构复盘"));
+
+        // Search by transcript body returns snippet and snapshot metadata.
+        let hits = core
+            .search_agent_history(
+                AgentHistorySearchQueryInfo {
+                    vault: Some(vault_str.clone()),
+                    query: "ffi 摘要".into(),
+                    adapter: Some("codex".into()),
+                    states: vec!["exited".into()],
+                    only_recoverable: false,
+                    limit: Some(10),
+                },
+                ReviewCancellation::new(),
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].detail.base.id, exited.id);
+        assert!(hits[0].has_usable_snapshot);
+        assert!(hits[0].disk_bytes > 0);
+        assert!(!hits[0].matched_in_title);
+        assert!(hits[0].matched_snippet.as_deref().unwrap().contains("FFI"));
+
+        // Invalid state rejected cleanly.
+        let bad_state = core
+            .search_agent_history(
+                AgentHistorySearchQueryInfo {
+                    vault: Some(vault_str.clone()),
+                    query: String::new(),
+                    adapter: None,
+                    states: vec!["bogus".into()],
+                    only_recoverable: false,
+                    limit: None,
+                },
+                ReviewCancellation::new(),
+            )
+            .unwrap_err();
+        assert_eq!(bad_state.to_string(), "history.invalid_state");
+
+        // Checked single delete refuses running session.
+        let active_err = core
+            .delete_agent_session_checked(running.id.clone())
+            .unwrap_err();
+        assert_eq!(active_err.to_string(), "history.session_active");
+
+        // Preview & batch cleanup delete exited and skip running.
+        let preview = core
+            .preview_cleanup_ended_agent_sessions(Some(vault_str.clone()), vec![])
+            .unwrap();
+        assert_eq!(preview.session_count, 1);
+        assert_eq!(preview.snapshot_session_count, 1);
+        assert_eq!(preview.skipped_active_count, 1);
+        assert!(preview.estimated_reclaim_bytes > 0);
+
+        let report = core
+            .cleanup_ended_agent_sessions(
+                Some(vault_str.clone()),
+                Some(vec![running.id.clone(), exited.id.clone()]),
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(report.deleted_ids, vec![exited.id.clone()]);
+        assert_eq!(report.skipped_active_ids, vec![running.id.clone()]);
+        assert!(report.failed.is_empty());
+        assert!(report.reclaimed_bytes > 0);
+
+        // Existing delete_agent_session signature still works.
+        core.mark_agent_session(running.id.clone(), "exited".into(), Some(0))
+            .unwrap();
+        let reclaimed = core
+            .delete_agent_session_checked(running.id.clone())
+            .unwrap();
+        assert!(reclaimed > 0);
     }
 }

@@ -356,13 +356,14 @@ impl HistoryStore {
     /// 显式删除一个历史会话目录。只清理 `<data>/agent-sessions/<UUID>/`，
     /// 先解除只读权限与 macOS `uchg`/`schg` 标志，绝不触碰用户库。
     pub fn delete_session(&self, id: &str) -> io::Result<()> {
-        let record = self.record(id)?;
-        match record.state {
-            crate::SessionState::Preparing | crate::SessionState::Running => {
-                return Err(key_error("history.session_active"));
-            }
-            _ => {}
-        }
+        self.delete_session_with_stats(id).map(|_| ())
+    }
+
+    /// 并发锁保护下删除单个非活动历史会话并返回释放字节数。
+    ///
+    /// 先获取会话目录文件锁并复核 `SessionState`，严禁删除 `Preparing`/`Running` 会话；
+    /// 仅清理非符号链接的 `<data>/agent-sessions/<UUID>/`，绝不触碰用户文件夹。
+    pub fn delete_session_with_stats(&self, id: &str) -> io::Result<u64> {
         let directory = self.session_directory(id)?;
         let sessions = self.sessions_directory();
         if directory.parent() != Some(sessions.as_path()) {
@@ -382,7 +383,21 @@ impl HistoryStore {
             }
             Err(error) => return Err(error),
         }
-        remove_tree(&directory)
+        // Acquire the session directory lock before re-checking state so delete
+        // serializes cleanly with mark_running, resume_session, and metadata updates.
+        let lock_fd = open_directory(&directory)?;
+        lock_fd.lock()?;
+        let record = self.record(id)?;
+        if matches!(
+            record.state,
+            crate::SessionState::Preparing | crate::SessionState::Running
+        ) {
+            return Err(key_error("history.session_active"));
+        }
+        let reclaimed_bytes = crate::manage::directory_disk_bytes(&directory);
+        remove_tree(&directory)?;
+        drop(lock_fd);
+        Ok(reclaimed_bytes)
     }
 }
 

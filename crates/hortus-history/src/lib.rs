@@ -12,20 +12,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod digest;
+pub mod manage;
 pub mod review;
 pub mod rollback;
 pub mod snapshot;
 mod transcript;
 
+pub use manage::{
+    CleanupFailure, CleanupPreview, CleanupReport, SessionSearchHit, SessionSearchQuery,
+};
 pub use transcript::trim_transcript_json;
 
 pub const FORMAT_VERSION: u32 = 1;
 pub const SESSIONS_DIRECTORY: &str = "agent-sessions";
-const METADATA_FILE: &str = "session.json";
-const MANIFEST_FILE: &str = "manifest.json";
-const SNAPSHOT_DIRECTORY: &str = "snapshot";
-const TRANSCRIPT_FILE: &str = "transcript.json";
-const MAX_TRANSCRIPT_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const METADATA_FILE: &str = "session.json";
+pub(crate) const MANIFEST_FILE: &str = "manifest.json";
+pub(crate) const SNAPSHOT_DIRECTORY: &str = "snapshot";
+pub(crate) const TRANSCRIPT_FILE: &str = "transcript.json";
+pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,8 +323,16 @@ impl HistoryStore {
     }
 
     pub fn update_session_title(&self, id: &str, title: &str) -> io::Result<SessionRecord> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "history.invalid_title",
+            ));
+        }
+        let normalized = bounded_title(trimmed);
         self.update(id, |record| {
-            record.title = Some(bounded_title(title));
+            record.title = Some(normalized);
             record.updated_at_ms = Some(now_ms());
             Ok(true)
         })
@@ -519,7 +531,7 @@ impl HistoryStore {
     }
 }
 
-fn activity_order(a: &SessionRecord, b: &SessionRecord) -> std::cmp::Ordering {
+pub(crate) fn activity_order(a: &SessionRecord, b: &SessionRecord) -> std::cmp::Ordering {
     let active_at = |record: &SessionRecord| {
         record
             .updated_at_ms
