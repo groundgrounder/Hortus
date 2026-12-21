@@ -332,8 +332,17 @@ impl WindowInner {
                 tab.edit_scroll_gen
             };
 
-            // 3. 先停用实时预览（卸载全部 slot、作废旧块池、全缓冲清扫折叠/遮罩/pad 标签），
-            // 再落位精确光标/选区并归还焦点，防止 GTK4 对 live_hidden 字符裁剪选区
+            // 3. 先将外层 edit_buffer 接管 PRIMARY 选区（防止停用 live_preview 卸载内层卡片时
+            // gtk_text_view_unmap 发送异步 XSetSelectionOwner(PRIMARY, None) 回流清空外层选区），
+            // 再停用实时预览（清扫全部 live_hidden 折叠标签与 slot）并落位最终精确光标/选区。
+            if let Some((outer_ins, outer_bound)) = handoff_sel
+                && outer_ins != outer_bound
+            {
+                let total_chars = edit_buffer.char_count().max(0) as usize;
+                let ins_it = edit_buffer.iter_at_offset(outer_ins.min(total_chars) as i32);
+                let bound_it = edit_buffer.iter_at_offset(outer_bound.min(total_chars) as i32);
+                edit_buffer.select_range(&ins_it, &bound_it);
+            }
             live_preview.set_enabled(false);
             if let Some((outer_ins, outer_bound)) = handoff_sel {
                 let total_chars = edit_buffer.char_count().max(0) as usize;
