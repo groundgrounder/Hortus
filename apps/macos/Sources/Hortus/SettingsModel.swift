@@ -46,23 +46,24 @@ final class SettingsModel {
     var terminalFont: String?
     var showToolbarLabels = false
     var externalEditorPresets: [ExternalEditorPresetInfo] = HortusCore.externalEditorPresets()
+    var agentProtocolPresets: [AgentProtocolPreset] = AgentProtocolPreset.all(from: HortusCore.protocolAgentPresets())
     var externalEditorPreset: String = "system"
     var externalEditorCommand: String = ""
     var externalEditorArgs: [String] = []
     var externalEditorArgsText: String = ""
     var externalEditorProbe: ExternalEditorProbeInfo?
     var externalEditorValidationError: String?
-    var agentCommand = ""
-    var agentArgs: [String] = []
+    var agentCommand = "" { didSet { if oldValue != agentCommand { cancelAgentConnectionTest() } } }
+    var agentArgs: [String] = [] { didSet { if oldValue != agentArgs { cancelAgentConnectionTest() } } }
     var agentArgsText = ""
-    var agentAdapter = "acp"
-    var agentProxyMode = "follow"
-    var agentProxyURL = ""
-    var agentEnvText = ""
-    var agentEnvUnsetText = ""
+    var agentAdapter = "acp" { didSet { if oldValue != agentAdapter { cancelAgentConnectionTest() } } }
+    var agentProxyMode = "follow" { didSet { if oldValue != agentProxyMode { cancelAgentConnectionTest() } } }
+    var agentProxyURL = "" { didSet { if oldValue != agentProxyURL { cancelAgentConnectionTest() } } }
+    var agentEnvText = "" { didSet { if oldValue != agentEnvText { cancelAgentConnectionTest() } } }
+    var agentEnvUnsetText = "" { didSet { if oldValue != agentEnvUnsetText { cancelAgentConnectionTest() } } }
     var envValidationError: String?
     var agentProfiles: [EditableAgentProfile] = []
-    var selectedProfileID: String?
+    var selectedProfileID: String? { didSet { if oldValue != selectedProfileID { cancelAgentConnectionTest() } } }
     var agentDefaultProfile: String?
     var cliStatus: CLIHelper.SymlinkStatus = .notInstalled
     var cliMessage: String?
@@ -89,6 +90,11 @@ final class SettingsModel {
     var conflict = false
     @ObservationIgnored var loginPathOverride: String?
     @ObservationIgnored private var probeTask: Task<Void, Never>?
+    @ObservationIgnored private var runtimeFactory: any AgentRuntimeFactory
+    @ObservationIgnored private var agentConnectionTask: Task<Void, Never>?
+    @ObservationIgnored private var agentConnectionCancellation: AgentOpenCancellation?
+    var agentConnectionTesting = false
+    var agentConnectionResult: Result<AgentProtocolProbeInfo, Error>?
     @ObservationIgnored private var externalEditorProbeTask: Task<Void, Never>?
     @ObservationIgnored private var agentScanTask: Task<Void, Never>?
     @ObservationIgnored private var loginPath: String?
@@ -101,8 +107,9 @@ final class SettingsModel {
     /// 保留未通过解析的各配置档环境变量草稿，防止切换/新增/保存时静默丢弃用户输入。
     @ObservationIgnored private var rawEnvDraftByProfile: [String: (env: String, unset: String)] = [:]
 
-    init(application: ApplicationWorkspace) {
+    init(application: ApplicationWorkspace, runtimeFactory: any AgentRuntimeFactory = ProductionAgentRuntimeFactory()) {
         self.application = application
+        self.runtimeFactory = runtimeFactory
         showToolbarLabels = application.showToolbarLabels
     }
 
@@ -173,6 +180,7 @@ final class SettingsModel {
     }
 
     func load() async {
+        cancelAgentConnectionTest()
         guard let core = application.core else {
             loading = false
             statusMessage = L10n.string("Hortus configuration is unavailable")
@@ -251,6 +259,80 @@ final class SettingsModel {
             rawEnvDraftByProfile[id] = (env: agentEnvText, unset: agentEnvUnsetText)
         } else {
             rawEnvDraftByProfile.removeValue(forKey: id)
+        }
+    }
+
+    #if DEBUG
+    func setInspectionRuntimeFactory(_ factory: any AgentRuntimeFactory) {
+        runtimeFactory = factory
+    }
+    #endif
+
+    func cancelAgentConnectionTest() {
+        agentConnectionCancellation?.cancel()
+        agentConnectionTask?.cancel()
+        agentConnectionTask = nil
+        agentConnectionCancellation = nil
+        agentConnectionTesting = false
+        agentConnectionResult = nil
+    }
+
+    func testAgentConnection() {
+        cancelAgentConnectionTest()
+        guard let profile = selectedProfile, let core = application.core else { return }
+        guard case let .success(env) = AgentProtocolBridge.parseEnvOverrides(agentEnvText),
+              case let .success(unset) = AgentProtocolBridge.parseEnvUnset(agentEnvUnsetText) else {
+            envValidationError = envValidationErrorMessage(envText: agentEnvText, unsetText: agentEnvUnsetText)
+            return
+        }
+        guard agentProxyMode != "force_proxy" || AgentProtocolBridge.validateProxyURL(agentProxyURL) != nil else {
+            envValidationError = AgentProtocolBridge.localizeErrorKey("agent.proxy_url_missing")
+            return
+        }
+        envValidationError = nil
+        let current = EditableAgentProfile(id: profile.id, name: profile.name, command: agentCommand,
+            args: agentArgs, adapter: agentAdapter, homeMode: profile.homeMode, env: env,
+            envUnset: unset, proxyMode: agentProxyMode, proxyUrl: agentProxyURL)
+        let cancellation = AgentOpenCancellation()
+        agentConnectionCancellation = cancellation
+        agentConnectionTesting = true
+        let overridePath = loginPathOverride
+        let factory = runtimeFactory
+        agentConnectionTask = Task { [weak self] in
+            let outcome: Result<AgentProtocolProbeInfo, Error>
+            do {
+                let snapshot: LoginShellEnvironment.Snapshot
+                if let override = overridePath {
+                    snapshot = .init(path: override, proxyEnvironment: [:])
+                } else {
+                    snapshot = await LoginShellEnvironment.resolvedEnvironment()
+                }
+                let path = snapshot.path
+                guard !Task.isCancelled else { return }
+                let structured = StructuredAgentProfileInfo(id: current.id, name: current.name,
+                    command: current.command, args: current.args, adapter: current.adapter,
+                    homeMode: current.homeMode, env: current.env, envUnset: current.envUnset,
+                    proxyMode: current.proxyMode ?? "follow", proxyUrl: current.proxyUrl,
+                    proxyProfile: nil)
+                let config = try AgentProtocolBridge.buildSessionStartConfig(profile: structured,
+                    resolvedExecutable: nil, vaultRoot: FileManager.default.temporaryDirectory.path,
+                    effectivePath: core.effectiveAgentPath(loginPath: path), hortusCLIPath: nil,
+                    permissionMode: .interactive, systemProxy: AgentProtocolBridge.readSystemProxySettings(),
+                    processEnvironment: ProcessInfo.processInfo.environment,
+                    loginProxyEnvironment: snapshot.proxyEnvironment)
+                let result = try await Task.detached {
+                    let runtime = try factory.makeRuntime()
+                    return try runtime.probeProtocol(config: config, timeoutMs: 8_000, cancellation: cancellation)
+                }.value
+                outcome = .success(result)
+            } catch {
+                outcome = .failure(error)
+            }
+            guard !Task.isCancelled, let self, agentConnectionCancellation === cancellation else { return }
+            agentConnectionResult = outcome
+            agentConnectionTask = nil
+            agentConnectionTesting = false
+            agentConnectionCancellation = nil
         }
     }
 
@@ -408,6 +490,7 @@ final class SettingsModel {
     }
 
     func deleteProfile(_ id: String) {
+        cancelAgentConnectionTest()
         let deletingSelected = selectedProfileID == id
         if !deletingSelected {
             syncCurrentProfileFromFields()
@@ -484,7 +567,8 @@ final class SettingsModel {
             guard !Task.isCancelled, let self else { return }
             self.loginPath = resolvedLoginPath
             let agents = await Task.detached {
-                core.discoverProtocolAgents(loginPath: resolvedLoginPath)
+                let searchPath = overridePath ?? core.effectiveAgentPath(loginPath: resolvedLoginPath)
+                return core.discoverProtocolAgents(loginPath: searchPath)
             }.value
             guard !Task.isCancelled else { return }
             self.detectedAgents = agents.map { info in

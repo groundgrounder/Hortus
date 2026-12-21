@@ -7457,6 +7457,36 @@
         }
       }
     },
+    "Authentication required. Sign in with this CLI tool first.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Authentication required. Sign in with this CLI tool first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "需要登录认证，请先在该命令行工具中完成登录。" } }
+      }
+    },
+    "Test Connection": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Test Connection" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "测试连接" } }
+      }
+    },
+    "Testing connection…": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Testing connection…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在测试连接…" } }
+      }
+    },
+    "Resume": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Resume" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "恢复" } }
+      }
+    },
+    "Approval": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Approval" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "审批" } }
+      }
+    },
     "Could not connect to the Agent service. Check your network or proxy settings.": {
       "localizations": {
         "en": {

@@ -32,6 +32,14 @@ struct M29Tests {
         }
     }
 
+    @Test func settingsPresetsKeepCodexOnItsNativeProtocol() throws {
+        let model = SettingsModel(application: ApplicationWorkspace())
+        let codex = try #require(model.agentProtocolPresets.first { $0.id == "codex" })
+        let profile = model.addPresetProfile(codex)
+        #expect(profile.adapter == "codex")
+        #expect(profile.args == ["app-server", "--stdio"])
+    }
+
     private final class KeyWindow: NSWindow {
         var acceptsEscapeRouting = true
         override var isKeyWindow: Bool { acceptsEscapeRouting }

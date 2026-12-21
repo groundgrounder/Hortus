@@ -668,7 +668,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var commandAvailabilityObservers: [NSObjectProtocol] = []
     #if DEBUG
     private var agentInspectionRequested: Bool {
-        return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--agent-") }
+        return ProcessInfo.processInfo.arguments.contains {
+            $0.hasPrefix("--agent-") && !$0.hasPrefix(AgentCliInspection.argument)
+        }
     }
 
     private var toolTabsInspectionRequested: Bool {
@@ -950,6 +952,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let arg = args.first(where: { $0.hasPrefix("--settings-inspection=") }) {
             await SettingsInspection.run(application: application, workspace: workspace,
                                          output: String(arg.dropFirst("--settings-inspection=".count)))
+            return
+        }
+        if let arg = args.first(where: { $0.hasPrefix(AgentCliInspection.argument) }) {
+            await AgentCliInspection.run(application: application,
+                outputDirectory: URL(fileURLWithPath: String(arg.dropFirst(AgentCliInspection.argument.count)), isDirectory: true))
             return
         }
         if let arg = args.first(where: { $0.hasPrefix(SourceNavInspection.argument) }) {

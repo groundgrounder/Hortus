@@ -134,6 +134,11 @@ struct SettingsView: View {
             model.application.preferredSettingsTab = nil
         }
         .task {
+            #if DEBUG
+            if let path = SettingsInspectionBridge.loginPathOverride {
+                model.loginPathOverride = path
+            }
+            #endif
             await model.loadFonts()
             let deadline = ProcessInfo.processInfo.systemUptime + 10
             while model.application.core == nil, ProcessInfo.processInfo.systemUptime < deadline {
@@ -183,6 +188,7 @@ struct SettingsView: View {
             }
             Spacer()
             Button(L10n.string("Cancel")) {
+                model.cancelAgentConnectionTest()
                 closeSettingsWindow()
             }
             .keyboardShortcut(.cancelAction)
@@ -508,6 +514,7 @@ private struct AgentSettingsView: View {
                 envExpanded = true
             }
         }
+        .onDisappear { model.cancelAgentConnectionTest() }
     }
 
     // MARK: - Left Inset Master Card (204 pt, Plan A)
@@ -650,7 +657,7 @@ private struct AgentSettingsView: View {
     private var masterBottomBar: some View {
         HStack(spacing: 2) {
             Menu {
-                ForEach(AgentProtocolPreset.allCases) { preset in
+                ForEach(model.agentProtocolPresets) { preset in
                     Button {
                         _ = model.addPresetProfile(preset)
                     } label: {
@@ -725,6 +732,7 @@ private struct AgentSettingsView: View {
                     detailHeader(profile)
                     mainFormCard
                     environmentCard
+                    connectionTestCard
                 }
             }
         } else {
@@ -959,6 +967,67 @@ private struct AgentSettingsView: View {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(cardBorder, lineWidth: hairline)
         )
+    }
+
+    private var connectionTestCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    model.testAgentConnection()
+                } label: {
+                    if model.agentConnectionTesting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(L10n.string("Test Connection"))
+                    }
+                }
+                .disabled(model.agentConnectionTesting || model.agentCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if model.agentConnectionTesting {
+                    Button(L10n.string("Cancel")) { model.cancelAgentConnectionTest() }
+                }
+                Spacer()
+            }
+            if case let .success(result) = model.agentConnectionResult {
+                VStack(alignment: .leading, spacing: 5) {
+                    let name = result.serverName ?? (result.adapter == .acp ? "ACP" : "Codex")
+                    Label([name, result.serverVersion].compactMap { $0 }.joined(separator: " · "),
+                          systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    HStack(spacing: 5) {
+                        if result.capabilities.loadSession || result.capabilities.resumeSession { capability(L10n.string("Resume")) }
+                        if result.capabilities.mcpStdio { capability("MCP") }
+                        if result.capabilities.interactiveApproval { capability(L10n.string("Approval")) }
+                        if result.capabilities.readOnly { capability(L10n.string("Read-Only")) }
+                    }
+                }
+                .font(.caption)
+            } else if model.agentConnectionTesting {
+                Label(L10n.string("Testing connection…"), systemImage: "arrow.trianglehead.2.clockwise")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if case let .failure(error) = model.agentConnectionResult {
+                Label(AgentProtocolBridge.localizeError(error), systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            } else if let error = model.envValidationError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous).fill(cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: hairline)
+        )
+    }
+
+    private func capability(_ title: String) -> some View {
+        Text(title).font(.caption2).padding(.horizontal, 7).padding(.vertical, 3)
+            .background(Color.secondary.opacity(0.1), in: Capsule())
     }
 
     private func formRow<Content: View>(

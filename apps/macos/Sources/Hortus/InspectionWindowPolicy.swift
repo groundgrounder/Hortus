@@ -140,6 +140,7 @@ enum InspectionWindowPolicy {
                 || arg.hasPrefix(M33aInspection.argument)
                 || arg.hasPrefix(M33bInspection.argument)
                 || arg.hasPrefix(SourceNavInspection.argument)
+                || arg.hasPrefix(AgentCliInspection.argument)
                 || arg.hasPrefix("--standalone-metrics=")
                 || arg.hasPrefix("--menubar-inspection=")
                 || arg.hasPrefix("--terminal-inspection=")

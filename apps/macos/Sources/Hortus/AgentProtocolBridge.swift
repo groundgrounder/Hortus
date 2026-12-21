@@ -4,57 +4,19 @@ import HortusApple
 import HortusCore
 
 /// 公开官方协议 Agent 快捷预设（添加独立配置档，绝不覆盖当前编辑项）。
-enum AgentProtocolPreset: String, CaseIterable, Identifiable, Hashable, Sendable {
-    case antigravity
-    case omp
-    case codex
+struct AgentProtocolPreset: Identifiable, Hashable, Sendable {
+    let id: String
+    let displayName: String
+    let command: String
+    let adapter: String
+    let args: [String]
 
-    var id: String { rawValue }
+    var profileBaseID: String { id }
+    var protocolTag: String { adapter == "codex" ? "Codex" : "ACP" }
 
-    var profileBaseID: String {
-        switch self {
-        case .antigravity: "agy"
-        case .omp: "omp"
-        case .codex: "codex"
-        }
-    }
-
-    var displayName: String {
-        switch self {
-        case .antigravity: "Antigravity CLI"
-        case .omp: "OMP"
-        case .codex: "Codex"
-        }
-    }
-
-    var adapter: String {
-        switch self {
-        case .antigravity, .omp: "acp"
-        case .codex: "codex"
-        }
-    }
-
-    var protocolTag: String {
-        switch self {
-        case .antigravity, .omp: "ACP"
-        case .codex: "Codex"
-        }
-    }
-
-    var command: String {
-        switch self {
-        case .antigravity: "agy"
-        case .omp: "omp"
-        case .codex: "codex"
-        }
-    }
-
-    var args: [String] {
-        switch self {
-        case .antigravity: ["acp", "--stdio"]
-        case .omp: ["--mode=acp"]
-        case .codex: ["app-server", "--stdio"]
-        }
+    static func all(from corePresets: [AgentProtocolPresetInfo]) -> [Self] {
+        corePresets.map { Self(id: $0.id, displayName: $0.displayName, command: $0.binaryName,
+                               adapter: $0.adapter, args: $0.suggestedArgs) }
     }
 }
 
@@ -141,7 +103,10 @@ enum AgentProtocolBridge {
               !trimmed.contains("\0"),
               !trimmed.contains("\r"),
               !trimmed.contains("\n"),
-              !trimmed.contains(where: \.isWhitespace) else {
+              !trimmed.contains(where: \.isWhitespace),
+              let url = URLComponents(string: trimmed),
+              let scheme = url.scheme, ["http", "https", "socks4", "socks4a", "socks5", "socks5h"].contains(scheme.lowercased()),
+              let host = url.host, !host.isEmpty else {
             return nil
         }
         return trimmed
@@ -601,6 +566,8 @@ enum AgentProtocolBridge {
             return L10n.string("Invalid Agent profile configuration.")
         case "agent.network_error":
             return L10n.string("Could not connect to the Agent service. Check your network or proxy settings.")
+        case "agent.auth_required":
+            return L10n.string("Authentication required. Sign in with this CLI tool first.")
         case "agent.protocol_error":
             return L10n.string("Agent protocol error.")
         case "history.incomplete_session":

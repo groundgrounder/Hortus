@@ -8,6 +8,7 @@ import ScreenCaptureKit
 @MainActor
 enum SettingsInspectionBridge {
     static weak var current: SettingsModel?
+    static var loginPathOverride: String?
 }
 
 /// 真实设置窗口与双窗口终端：保注释保存、冲突保护、即时传播、指南与截图。
@@ -48,9 +49,13 @@ enum SettingsInspection {
         return nil
     }
 
-    private static func openSettingsWindow(excluding existing: Set<ObjectIdentifier>) async throws -> NSWindow {
+    static func openSettingsWindow(excluding existing: Set<ObjectIdentifier>, application: ApplicationWorkspace? = nil) async throws -> NSWindow {
         stage = "open settings"
-        _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+        if let open = application?.openSettingsHandler {
+            open()
+        } else {
+            _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+        }
         try await Task.sleep(for: .milliseconds(400))
         if settingsWindow(excluding: existing) == nil,
            let item = NSApp.mainMenu.flatMap(settingsMenuItem(in:)), let action = item.action {
