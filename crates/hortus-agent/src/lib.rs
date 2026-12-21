@@ -1,4 +1,5 @@
 //! Session-oriented ACP and Codex app-server clients over bounded stdio.
+pub mod api;
 mod environment;
 mod model;
 mod protocol;
