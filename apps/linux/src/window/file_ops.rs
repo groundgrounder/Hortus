@@ -225,9 +225,17 @@ impl WindowInner {
             }),
         );
         popover.set_child(Some(&box_v));
-        popover.connect_closed(|p| {
-            p.set_child(None::<&gtk4::Widget>);
-            p.unparent();
+        let pop_weak = popover.downgrade();
+        popover.connect_closed(move |_| {
+            let pop_weak = pop_weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.set_child(None::<&gtk4::Widget>);
+                    if pop.parent().is_some() {
+                        pop.unparent();
+                    }
+                }
+            });
         });
         popover.popup();
         popover

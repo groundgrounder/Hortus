@@ -144,6 +144,12 @@ impl QuickOpen {
         }
     }
 
+    #[cfg(test)]
+    pub fn test_generation_and_hits(&self) -> (u64, usize) {
+        let st = self.inner.state.borrow();
+        (st.generation, st.hits.len())
+    }
+
     pub fn open(&self, parent: &gtk4::Window) {
         Self::dismiss_active_dialog(&self.inner);
         let dialog = Self::build_dialog(&self.inner);

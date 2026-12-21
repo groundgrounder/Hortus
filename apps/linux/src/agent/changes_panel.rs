@@ -390,6 +390,33 @@ impl ChangesPanel {
         }
     }
 
+    #[cfg(test)]
+    pub fn test_state_snapshot(&self) -> (Option<String>, u64, bool, bool) {
+        let st = self.inner.state.borrow();
+        (
+            st.vault_root.clone(),
+            st.rollback_gen,
+            st.needs_refresh_on_map,
+            self.inner.rollback_all_btn.is_sensitive(),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn test_simulate_rollback_result(
+        &self,
+        expected_vault: &str,
+        expected_gen: u64,
+        affected: Vec<String>,
+    ) {
+        Self::handle_single_rollback_result(
+            &self.inner,
+            expected_vault,
+            expected_gen,
+            Ok(()),
+            affected,
+        );
+    }
+
     pub fn refresh(&self) {
         Self::refresh_impl(&self.inner);
     }

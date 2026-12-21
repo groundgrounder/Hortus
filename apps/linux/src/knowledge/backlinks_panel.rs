@@ -137,6 +137,12 @@ impl BacklinksPanel {
         self.inner.state.borrow().path.clone()
     }
 
+    #[cfg(test)]
+    pub fn test_snapshot(&self) -> (Option<String>, usize, u64) {
+        let st = self.inner.state.borrow();
+        (st.path.clone(), st.rows, st.generation)
+    }
+
     pub fn mark_dirty(&self) {
         self.inner.state.borrow_mut().dirty = true;
     }

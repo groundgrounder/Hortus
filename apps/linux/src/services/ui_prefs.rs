@@ -34,6 +34,14 @@ pub fn should_block_automation_config_write(
     automation_mode: bool,
     core: Option<&WorkspaceCore>,
 ) -> bool {
+    should_block_automation_config_write_with(automation_mode, core, env_path)
+}
+
+pub fn should_block_automation_config_write_with(
+    automation_mode: bool,
+    core: Option<&WorkspaceCore>,
+    lookup: impl Fn(&str) -> Option<PathBuf>,
+) -> bool {
     if !automation_mode {
         return false;
     }
@@ -44,12 +52,12 @@ pub fn should_block_automation_config_write(
                 .parent()
                 .map(Path::to_path_buf)
         })
-        .or_else(|| config_dir_with(env_path));
+        .or_else(|| config_dir_with(&lookup));
     let Some(target_dir) = target_dir else {
         return true;
     };
     let canon_target = std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
-    if let Some(real_cfg) = std::env::home_dir()
+    if let Some(real_cfg) = lookup("HOME")
         .filter(|p| !p.as_os_str().is_empty())
         .map(|h| h.join(".config").join("hortus"))
     {
@@ -58,10 +66,10 @@ pub fn should_block_automation_config_write(
             return true;
         }
     }
-    if std::env::var_os("HORTUS_CONFIG_DIR").is_some_and(|v| !v.is_empty()) {
+    if lookup("HORTUS_CONFIG_DIR").is_some_and(|v| !v.as_os_str().is_empty()) {
         return false;
     }
-    match config_dir_with(env_path) {
+    match config_dir_with(&lookup) {
         Some(default_cfg) => {
             let canon_default = std::fs::canonicalize(&default_cfg).unwrap_or(default_cfg);
             canon_target == canon_default

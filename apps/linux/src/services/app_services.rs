@@ -152,6 +152,17 @@ pub fn peek_shared_app_services(app: &adw::Application) -> Option<Arc<AppService
     })
 }
 
+#[cfg(test)]
+static LAST_ASYNC_INIT_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub fn last_async_init_thread_id() -> Option<std::thread::ThreadId> {
+    *LAST_ASYNC_INIT_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// 应用级单飞异步服务初始化：
 /// - 始终在后台线程池执行 `AppServices::init_blocking()`（含 KaTeX 字体后台注册），绝不阻塞 GTK 主线程；
 /// - 并发请求（冷启动恢复、`connect_open`、初始化期间 `Ctrl+Shift+N` 新建窗口）全部汇聚到同一份 `Arc<AppServices>` 与唯一 `WindowRegistry`；
@@ -210,11 +221,17 @@ pub fn request_shared_app_services(
         Action::StartSpawn => {
             bind_slot_cleanup(app, key);
             glib::MainContext::default().spawn_local(async move {
-                let res = gio::spawn_blocking(AppServices::init_blocking)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(crate::i18n::tr(crate::i18n::Key::ErrThread).to_string())
-                    });
+                let res = gio::spawn_blocking(|| {
+                    #[cfg(test)]
+                    {
+                        *LAST_ASYNC_INIT_THREAD
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
+                    }
+                    AppServices::init_blocking()
+                })
+                .await
+                .unwrap_or_else(|_| Err(crate::i18n::tr(crate::i18n::Key::ErrThread).to_string()));
                 match res {
                     Ok((svcs, warn)) => {
                         svcs.ensure_dark_listener();

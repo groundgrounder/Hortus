@@ -2731,11 +2731,18 @@ fn check_virtual_screen_env(
     gdk_backend: Option<&str>,
     virtual_screen: Option<&str>,
     allow_real_display: Option<&str>,
+    require_gtk_tests: Option<&str>,
 ) -> Result<bool, String> {
     let has_display = display.is_some_and(|v| !v.is_empty());
     let has_wayland = wayland_display.is_some_and(|v| !v.is_empty());
     if !has_display && !has_wayland {
-        // 纯无头构建环境（如 nix flake check 沙箱）：保持静默跳过，不报错。
+        if require_gtk_tests == Some("1") {
+            return Err(
+                "HORTUS_REQUIRE_GTK_TESTS=1 forbids skipping GTK4 tests in a headless environment without DISPLAY/WAYLAND_DISPLAY. Run inside isolated Xvfb via `./tools/test-linux.sh`."
+                    .to_string(),
+            );
+        }
+        // 纯无头构建环境（如未要求强制执行 GTK 测试的沙箱）：保持静默跳过，不报错。
         return Ok(false);
     }
     if allow_real_display == Some("1") {
@@ -2751,7 +2758,8 @@ fn check_virtual_screen_env(
     Ok(true)
 }
 
-/// 统一虚拟屏防呆护栏：仅允许纯无头跳过或经 `./tools/test-linux.sh` 隔离后的 Xvfb 虚拟屏初始化 GTK4 / XTest。
+/// 统一虚拟屏防呆护栏：仅允许纯无头跳过或经 `./tools/test-linux.sh` 隔离后的 Xvfb 虚拟屏初始化 GTK4 / XTest；
+/// 设置 `HORTUS_REQUIRE_GTK_TESTS=1` 时禁止无头静默跳过。
 #[cfg(test)]
 pub fn ensure_virtual_screen_for_gtk_tests() -> bool {
     let display = std::env::var("DISPLAY").ok();
@@ -2759,12 +2767,14 @@ pub fn ensure_virtual_screen_for_gtk_tests() -> bool {
     let backend = std::env::var("GDK_BACKEND").ok();
     let vscreen = std::env::var("HORTUS_VIRTUAL_SCREEN").ok();
     let allow_real = std::env::var("HORTUS_ALLOW_REAL_DISPLAY").ok();
+    let require_gtk = std::env::var("HORTUS_REQUIRE_GTK_TESTS").ok();
     match check_virtual_screen_env(
         display.as_deref(),
         wayland.as_deref(),
         backend.as_deref(),
         vscreen.as_deref(),
         allow_real.as_deref(),
+        require_gtk.as_deref(),
     ) {
         Ok(ready) => ready,
         Err(msg) => panic!("{msg}"),
@@ -2848,19 +2858,26 @@ mod tests {
     #[test]
     fn virtual_screen_guard_rules_reject_real_desktop_and_allow_headless_or_xvfb() {
         assert_eq!(
-            check_virtual_screen_env(None, None, None, None, None),
+            check_virtual_screen_env(None, None, None, None, None, None),
             Ok(false)
         );
         assert_eq!(
-            check_virtual_screen_env(Some(""), Some(""), None, None, None),
+            check_virtual_screen_env(Some(""), Some(""), None, None, None, None),
             Ok(false)
         );
+        let err_required_headless =
+            check_virtual_screen_env(None, None, None, None, None, Some("1")).unwrap_err();
+        assert!(err_required_headless.contains("HORTUS_REQUIRE_GTK_TESTS=1"));
         assert_eq!(
-            check_virtual_screen_env(Some(":99"), None, Some("x11"), Some("1"), None),
+            check_virtual_screen_env(Some(":99"), None, Some("x11"), Some("1"), None, Some("1")),
             Ok(true)
         );
         assert_eq!(
-            check_virtual_screen_env(Some(":0"), Some("wayland-1"), None, None, Some("1")),
+            check_virtual_screen_env(Some(":99"), None, Some("x11"), Some("1"), None, None),
+            Ok(true)
+        );
+        assert_eq!(
+            check_virtual_screen_env(Some(":0"), Some("wayland-1"), None, None, Some("1"), None),
             Ok(true)
         );
 
@@ -2870,16 +2887,17 @@ mod tests {
             Some("x11"),
             Some("1"),
             None,
+            None,
         )
         .unwrap_err();
         assert!(err_wayland.contains("./tools/test-linux.sh"));
 
         let err_real_x11 =
-            check_virtual_screen_env(Some(":0"), None, Some("x11"), None, None).unwrap_err();
+            check_virtual_screen_env(Some(":0"), None, Some("x11"), None, None, None).unwrap_err();
         assert!(err_real_x11.contains("./tools/test-linux.sh"));
 
         let err_wrong_backend =
-            check_virtual_screen_env(Some(":99"), None, Some("wayland"), Some("1"), None)
+            check_virtual_screen_env(Some(":99"), None, Some("wayland"), Some("1"), None, None)
                 .unwrap_err();
         assert!(err_wrong_backend.contains("./tools/test-linux.sh"));
     }

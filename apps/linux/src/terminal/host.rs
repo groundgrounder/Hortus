@@ -423,6 +423,26 @@ impl TerminalHost {
         true
     }
 
+    #[cfg(test)]
+    pub fn test_tab_state(&self, tab_id: u64) -> Option<(TerminalPhase, usize)> {
+        self.inner
+            .state
+            .borrow()
+            .tabs
+            .get(&tab_id)
+            .map(|t| (t.phase.clone(), t.pending_feeds.len()))
+    }
+
+    #[cfg(test)]
+    pub fn test_simulate_exited(&self, tab_id: u64, code: i32) {
+        Self::handle_child_exited(&self.inner, tab_id, code << 8);
+    }
+
+    #[cfg(test)]
+    pub fn test_restart_tab(&self, tab_id: u64) {
+        Self::restart_tab(&self.inner, tab_id);
+    }
+
     fn write_payload(vte: &vte4::Terminal, payload: &PendingFeed) {
         match payload {
             PendingFeed::Raw(s) => vte.feed_child(s.as_bytes()),

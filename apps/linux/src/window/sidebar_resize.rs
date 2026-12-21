@@ -327,7 +327,7 @@ impl WindowInner {
                             prev
                         }
                     };
-                    if was_collapsed && !now_collapsed && !win.is_standalone() {
+                    if was_collapsed && !now_collapsed && st.standalone.is_none() {
                         Some(match region {
                             PanelRegion::Left => st.left_user_visible,
                             PanelRegion::Right => st.right_user_visible,
