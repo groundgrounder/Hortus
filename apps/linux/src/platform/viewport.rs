@@ -561,9 +561,14 @@ impl HortusEditHost {
     }
 
     pub fn set_min_overlay_size(&self, width: i32, height: i32) {
-        self.imp()
-            .min_overlay_size
-            .set((width.max(0), height.max(0)));
+        let size = (width.max(0), height.max(0));
+        let old = self.imp().min_overlay_size.replace(size);
+        if (size.0 < old.0 || size.1 < old.1)
+            && let Some(child) = self.first_child()
+            && (child.width() > self.width() || child.height() > self.height())
+        {
+            self.queue_allocate();
+        }
     }
 
     pub fn min_overlay_size(&self) -> (i32, i32) {

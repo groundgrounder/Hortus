@@ -313,6 +313,7 @@ pub fn apply_restyle_if_current(
         edit_state.borrow_mut().pending_restyle_after_preedit = true;
         return None;
     }
+    live_preview.preserve_viewport();
     let mut prev_runs = std::mem::take(&mut edit_state.borrow_mut().last_applied_runs);
     let micros = apply_edit_buffer_styles_for_kind(
         file_kind,

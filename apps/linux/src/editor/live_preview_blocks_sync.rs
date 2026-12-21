@@ -265,6 +265,7 @@ pub fn refresh_edit_blocks_now(win: &Rc<WindowInner>, path: &str) {
     let font_size = services.config.snapshot().font_size;
     let theme = ThemeContext::current();
     let expected_revision = edit_state.borrow().revision;
+    blocks_ctrl.set_current_revision(expected_revision);
     let rel_bg = path.to_string();
     let core_bg = Arc::clone(&services.core);
     let diag_bg = Arc::clone(&services.diagram_engine);
@@ -312,6 +313,7 @@ pub fn refresh_edit_blocks_now(win: &Rc<WindowInner>, path: &str) {
         if !still_valid {
             return;
         }
+        live_preview.preserve_viewport();
         let inline_math = std::mem::take(&mut payload.inline_math);
         live_preview.set_inline_math(inline_math);
         blocks_ctrl.apply_prepared_blocks(payload);

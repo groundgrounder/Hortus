@@ -549,10 +549,15 @@ impl EditableTableCard {
             let weak_inner = Rc::downgrade(&self.inner);
             let weak_tv = tv.downgrade();
             let pre_flag = Rc::clone(&preedit_active);
-            key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
+            key_ctrl.connect_key_pressed(move |controller, keyval, _, state| {
                 let (Some(inner), Some(tv)) = (weak_inner.upgrade(), weak_tv.upgrade()) else {
                     return glib::Propagation::Proceed;
                 };
+                if pre_flag.get()
+                    && super::code_block_editor::is_undo_or_redo_shortcut(keyval, state)
+                {
+                    return super::code_block_editor::offer_history_key_to_ime(controller, &tv);
+                }
                 if pre_flag.get()
                     && matches!(
                         keyval,

@@ -95,7 +95,7 @@ pub fn escape_cell_for_gfm(raw: &str) -> String {
 }
 
 /// 与 `crates/hortus-document/src/media.rs::source_columns` 一致的单行管道切分逻辑。
-pub fn source_columns(line: &str) -> Vec<&str> {
+fn split_source_columns(line: &str) -> impl Iterator<Item = &str> {
     let line = line.trim();
     let line = line.strip_prefix('|').unwrap_or(line);
     let line = if line.ends_with('|')
@@ -122,7 +122,20 @@ pub fn source_columns(line: &str) -> Vec<&str> {
         escaped = character == '\\' && !escaped;
     }
     cells.push(line[start..].trim());
-    cells
+    cells.into_iter()
+}
+
+pub fn source_columns(line: &str) -> Vec<&str> {
+    split_source_columns(line).collect()
+}
+
+/// Map an edit cell to the trimmed source span, keeping an empty cell at
+/// its original delimiter and ignoring quote and indentation prefixes.
+pub(crate) fn source_cell_span(line: &str, column: usize) -> Option<(usize, &str)> {
+    let prefix = leading_table_prefix(line);
+    let cell = split_source_columns(&line[prefix.len()..]).nth(column)?;
+    let byte_start = cell.as_ptr() as usize - line.as_ptr() as usize;
+    Some((line[..byte_start].chars().count(), cell))
 }
 
 fn parse_delimiter_cell(cell: &str) -> Option<TableAlign> {

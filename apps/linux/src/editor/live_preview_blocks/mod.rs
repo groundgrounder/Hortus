@@ -53,6 +53,7 @@ pub use slot::LiveBlockSlot;
 
 type DiagramCollapseCallback = Rc<dyn Fn(u32, Vec<String>, hortus_ffi::SceneData)>;
 type DiagramSceneCallback = Rc<dyn Fn(u32, hortus_ffi::SceneData)>;
+type PauseCursorReflow = Rc<dyn Fn(bool)>;
 type OwnedRangesCallback = Rc<dyn Fn(Vec<(usize, usize)>)>;
 type FormatWidgetCheckCb = Rc<dyn Fn(&gtk4::Widget) -> bool>;
 type FormatPopoverActiveCb = Rc<dyn Fn() -> bool>;
@@ -103,6 +104,7 @@ struct ActiveTableSession {
     last_line: usize,
     anchor_mark: gtk4::TextMark,
     source_fingerprint: u64,
+    synced_source: String,
     same_kind_ordinal: usize,
     model: TableEditorModel,
     synced_model: TableEditorModel,
@@ -121,6 +123,7 @@ struct ActiveCodeSession {
     last_line: usize,
     anchor_mark: gtk4::TextMark,
     source_fingerprint: u64,
+    synced_source: String,
     same_kind_ordinal: usize,
     model: FencedCodeModel,
     synced_body: String,
@@ -136,6 +139,7 @@ struct BlocksState {
     find_exposed: Option<(usize, usize)>,
     applied_revision: Option<u64>,
     min_valid_revision: Option<u64>,
+    current_revision: Option<u64>,
     deferred_payload: Option<PreparedEditBlocksPayload>,
     deferred_force_refold: bool,
     font_size: f64,
@@ -158,7 +162,6 @@ struct BlocksState {
     context_menu_gen: u64,
     table_focus_out_source: Option<glib::SourceId>,
     table_idle_sync_source: Option<glib::SourceId>,
-    table_scroll_pin_source: Option<glib::SourceId>,
     code_session: Option<ActiveCodeSession>,
     writing_code_block_id: Option<u64>,
     code_focus_out_source: Option<glib::SourceId>,
@@ -175,6 +178,7 @@ impl Default for BlocksState {
             find_exposed: None,
             applied_revision: None,
             min_valid_revision: None,
+            current_revision: None,
             deferred_payload: None,
             deferred_force_refold: false,
             font_size: crate::platform::typography::BASE_FONT_SIZE,
@@ -197,7 +201,6 @@ impl Default for BlocksState {
             context_menu_gen: 0,
             table_focus_out_source: None,
             table_idle_sync_source: None,
-            table_scroll_pin_source: None,
             code_session: None,
             writing_code_block_id: None,
             code_focus_out_source: None,
@@ -265,7 +268,8 @@ struct LivePreviewBlocksInner {
     state: RefCell<BlocksState>,
     handlers: RefCell<BlocksHandlers>,
     repositioning: Cell<bool>,
-    applying_scroll_pin: Cell<bool>,
+    viewport_anchor: RefCell<Rc<super::viewport_anchor::EditViewportAnchor>>,
+    pause_cursor_reflow: RefCell<Option<PauseCursorReflow>>,
 }
 
 impl Drop for LivePreviewBlocksInner {
@@ -298,9 +302,6 @@ impl Drop for LivePreviewBlocksInner {
             src.remove();
         }
         if let Some(src) = st.table_idle_sync_source.take() {
-            src.remove();
-        }
-        if let Some(src) = st.table_scroll_pin_source.take() {
             src.remove();
         }
         if let Some(src) = st.code_focus_out_source.take() {
@@ -430,7 +431,8 @@ impl LivePreviewBlocksController {
                 state: RefCell::new(BlocksState::default()),
                 handlers: RefCell::new(BlocksHandlers::default()),
                 repositioning: Cell::new(false),
-                applying_scroll_pin: Cell::new(false),
+                viewport_anchor: RefCell::new(Rc::default()),
+                pause_cursor_reflow: RefCell::new(None),
             }),
         }
     }
@@ -464,6 +466,11 @@ impl LivePreviewBlocksController {
             st.find_exposed = exposed;
         }
 
+        *self.inner.viewport_anchor.borrow_mut() = live_preview.viewport_anchor().clone();
+        let preview = live_preview.clone();
+        *self.inner.pause_cursor_reflow.borrow_mut() =
+            Some(Rc::new(move |pause| preview.pause_cursor_reflow(pause)));
+
         // L10a -> L10b：仅通过弱引用传递事件，严禁形成循环引用
         {
             let lp_owned = live_preview.clone();
@@ -492,47 +499,127 @@ impl LivePreviewBlocksController {
             click.set_propagation_phase(gtk4::PropagationPhase::Capture);
             let weak = Rc::downgrade(&self.inner);
             let weak_view = view.downgrade();
-            click.connect_pressed(move |_, _, x, y| {
+            click.connect_pressed(move |gesture, presses, x, y| {
                 let (Some(inner), Some(view)) = (weak.upgrade(), weak_view.upgrade()) else {
                     return;
                 };
-                let (active_table_info, active_code_info) = {
-                    let st = inner.state.borrow();
-                    let table_info = st.table_session.as_ref().and_then(|sess| {
-                        st.blocks
-                            .iter()
-                            .find(|b| b.id == sess.block_id)
-                            .and_then(|b| b.table_card.clone().map(|card| (card, b.slot.clone())))
-                    });
-                    let code_info = st.code_session.as_ref().and_then(|sess| {
-                        st.blocks
-                            .iter()
-                            .find(|b| b.id == sess.block_id)
-                            .and_then(|b| b.code_editor.clone().map(|ed| (ed, b.slot.clone())))
-                    });
-                    (table_info, code_info)
-                };
-                if active_table_info.is_none() && active_code_info.is_none() {
-                    return;
-                }
                 let picked = view.pick(x, y, gtk4::PickFlags::DEFAULT);
-                if let Some((ref card, ref slot)) = active_table_info {
-                    let slot_w: &gtk4::Widget = slot.upcast_ref();
-                    let inside = picked.as_ref().is_some_and(|w| {
-                        card.contains_widget(w) || w == slot_w || w.is_ancestor(slot_w)
-                    });
-                    if !inside {
-                        Self::close_table_editor_inner(&inner, true, false);
+                let (table_id, code_id, slots, occupied) = {
+                    let st = inner.state.borrow();
+                    if !st.enabled {
+                        return;
+                    }
+                    (
+                        st.table_session.as_ref().map(|s| s.block_id),
+                        st.code_session.as_ref().map(|s| s.block_id),
+                        st.blocks
+                            .iter()
+                            .filter(|b| b.folded)
+                            .map(|b| (b.id, b.kind, b.first_line, b.last_line, b.slot.clone()))
+                            .collect::<Vec<_>>(),
+                        st.blocks
+                            .iter()
+                            .filter(|b| b.folded)
+                            .map(|b| (b.first_line, b.last_line))
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let on_slot = slots
+                    .iter()
+                    .find(|(_, _, _, _, slot)| {
+                        picked.as_ref().is_some_and(|w| {
+                            w == slot.upcast_ref::<gtk4::Widget>() || w.is_ancestor(slot)
+                        })
+                    })
+                    .map(|(id, ..)| *id);
+
+                let (bx, by) =
+                    view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+                let hit = view
+                    .iter_at_position(bx, by)
+                    .map(|(it, trailing)| {
+                        let mut it = it;
+                        it.forward_chars(trailing);
+                        it
+                    })
+                    .unwrap_or_else(|| view.line_at_y(by).0);
+                let plain_click = presses == 1
+                    && gesture.current_button() == 1
+                    && !gesture.current_event_state().intersects(
+                        gdk::ModifierType::SHIFT_MASK
+                            | gdk::ModifierType::CONTROL_MASK
+                            | gdk::ModifierType::ALT_MASK
+                            | gdk::ModifierType::SUPER_MASK,
+                    );
+                let hit_line = view.line_at_y(by).0.line() as usize;
+                let slot_covers_hit = on_slot.is_some_and(|id| {
+                    slots.iter().any(|(slot_id, _, first, last, _)| {
+                        *slot_id == id && (*first..=*last).contains(&hit_line)
+                    })
+                });
+                let at_slot_tail = plain_click
+                    && !slot_covers_hit
+                    && on_slot.is_some_and(|id| Some(id) == table_id || Some(id) == code_id)
+                    && picked
+                        .as_ref()
+                        .is_some_and(|widget| widget.is::<LiveBlockSlot>());
+                let target_slot = if at_slot_tail { None } else { on_slot };
+                let close_table = table_id.filter(|id| target_slot != Some(*id));
+                let close_code = code_id.filter(|id| target_slot != Some(*id));
+                if target_slot.is_none() && plain_click {
+                    let buffer = view.buffer();
+                    let neighbor = slots
+                        .iter()
+                        .find(|(_, kind, first, last, _)| {
+                            matches!(kind, EditBlockKind::CodeBlock | EditBlockKind::Table)
+                                && (*first..=*last).contains(&hit_line)
+                        })
+                        .and_then(|(_, _, first, last, _)| {
+                            Self::outside_block_iter(&inner, &buffer, false, *first, *last).or_else(
+                                || Self::outside_block_iter(&inner, &buffer, true, *first, *last),
+                            )
+                        });
+                    let target = neighbor.as_ref().unwrap_or(&hit);
+                    let anchor = inner.viewport_anchor.borrow().clone();
+                    anchor.preserve(Some(target), &occupied);
+                    if at_slot_tail || neighbor.is_some() {
+                        buffer.place_cursor(target);
+                        view.grab_focus();
+                        gesture.set_state(gtk4::EventSequenceState::Claimed);
                     }
                 }
-                if let Some((ref ed, ref slot)) = active_code_info {
-                    let slot_w: &gtk4::Widget = slot.upcast_ref();
-                    let inside = picked.as_ref().is_some_and(|w| {
-                        ed.contains_widget(w) || w == slot_w || w.is_ancestor(slot_w)
+                if close_table.is_some() || close_code.is_some() {
+                    let buffer = view.buffer();
+                    let point = (target_slot.is_none() && plain_click).then_some(hit);
+                    let mark = point.map(|it| buffer.create_mark(None, &it, false));
+                    let weak = Rc::downgrade(&inner);
+                    glib::idle_add_local_once(move || {
+                        if let Some(inner) = weak.upgrade() {
+                            let (table, code) = {
+                                let st = inner.state.borrow();
+                                (
+                                    st.table_session.as_ref().map(|s| s.block_id),
+                                    st.code_session.as_ref().map(|s| s.block_id),
+                                )
+                            };
+                            // Restore the intended prose position after the
+                            // text view has processed the pointer event.
+                            let focus_is_outer =
+                                inner.view.upgrade().is_some_and(|view| view.has_focus());
+                            if focus_is_outer && let Some(mark) = &mark {
+                                buffer.place_cursor(&buffer.iter_at_mark(mark));
+                            }
+                            if close_table.is_some() && close_table == table {
+                                Self::close_table_editor_inner(&inner, true, false);
+                            }
+                            if close_code.is_some() && close_code == code {
+                                Self::close_code_editor_inner(&inner, true, false);
+                            }
+                        }
+                        if let Some(mark) = mark {
+                            buffer.delete_mark(&mark);
+                        }
                     });
-                    if !inside {
-                        Self::close_code_editor_inner(&inner, true, false);
-                    }
                 }
             });
             view.add_controller(click.clone());
@@ -599,12 +686,6 @@ impl LivePreviewBlocksController {
             let weak = Rc::downgrade(&self.inner);
             let id = vadj.connect_value_changed(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    if !inner.applying_scroll_pin.get()
-                        && let Ok(mut st) = inner.state.try_borrow_mut()
-                        && let Some(src) = st.table_scroll_pin_source.take()
-                    {
-                        src.remove();
-                    }
                     Self::sync_tall_blocks_for_scroll(&inner);
                     Self::queue_floating_bar_reposition(&inner);
                 }
@@ -870,12 +951,9 @@ impl LivePreviewBlocksController {
         pin_scroll: bool,
     ) -> bool {
         let block_id = {
-            let mut st = self.inner.state.borrow_mut();
+            let st = self.inner.state.borrow();
             if !st.enabled {
                 return false;
-            }
-            if !pin_scroll && let Some(src) = st.table_scroll_pin_source.take() {
-                src.remove();
             }
             st.blocks
                 .iter()
@@ -926,12 +1004,9 @@ impl LivePreviewBlocksController {
         pin_scroll: bool,
     ) -> bool {
         let block_id = {
-            let mut st = self.inner.state.borrow_mut();
+            let st = self.inner.state.borrow();
             if !st.enabled {
                 return false;
-            }
-            if !pin_scroll && let Some(src) = st.table_scroll_pin_source.take() {
-                src.remove();
             }
             st.blocks
                 .iter()
@@ -1133,6 +1208,18 @@ impl LivePreviewBlocksController {
         }
     }
 
+    pub(crate) fn set_current_revision(&self, revision: u64) {
+        let mut st = self.inner.state.borrow_mut();
+        st.current_revision = Some(revision);
+        if st
+            .deferred_payload
+            .as_ref()
+            .is_some_and(|payload| payload.revision != revision)
+        {
+            st.deferred_payload = None;
+        }
+    }
+
     /// 统一提交并退出所有活动块级原位编辑器（用于切标签、切阅读态、外部对齐等切换时机）。
     pub fn commit_and_close_inline_editors(&self, return_focus_to_edit_view: bool) {
         Self::close_table_editor_inner(&self.inner, true, return_focus_to_edit_view);
@@ -1204,6 +1291,9 @@ impl LivePreviewBlocksController {
             if st
                 .min_valid_revision
                 .is_some_and(|min_rev| payload.revision < min_rev)
+                || st
+                    .current_revision
+                    .is_some_and(|revision| payload.revision != revision)
             {
                 return;
             }
@@ -1220,11 +1310,7 @@ impl LivePreviewBlocksController {
         let total_lines = buffer.line_count().max(1) as usize;
         let col_w = compute_effective_column_width(&view, payload.content_width);
         let host_cbs = self.inner.state.borrow().host_callbacks.clone();
-        let saved_vscroll = self
-            .inner
-            .scrolled
-            .upgrade()
-            .map(|s| s.vadjustment().value());
+        Self::preserve_viewport_inner(&self.inner);
 
         // 记录活动表格与活动代码块编辑会话的稳定源身份（GTK TextMark 锚点行 + 源指纹 + 同类序号），
         // 避免脆弱的行重叠启发式在行漂移时误匹配或未提交即丢弃活跃草稿（B-CB6）。
@@ -1418,8 +1504,24 @@ impl LivePreviewBlocksController {
             let reused_idx = old_blocks
                 .iter()
                 .enumerate()
-                .find(|(idx, old)| {
-                    !used_old[*idx] && old.kind == item.kind && old.fingerprint == item.fingerprint
+                .filter(|(idx, old)| {
+                    if used_old[*idx] || old.kind != item.kind {
+                        return false;
+                    }
+                    if let PreparedEditBlockData::CodeBlock { code, language } = &item.data
+                        && let Some(editor) = &old.code_editor
+                        && (editor.current_code() != *code
+                            || editor.card().language() != language.as_deref())
+                    {
+                        return false;
+                    }
+                    old.fingerprint == item.fingerprint
+                })
+                .min_by_key(|(_, old)| {
+                    (
+                        old.first_line.abs_diff(item.first_line),
+                        old.last_line.abs_diff(item.last_line),
+                    )
                 })
                 .map(|(idx, _)| idx);
 
@@ -1665,13 +1767,8 @@ impl LivePreviewBlocksController {
         Self::reconcile_visibility_inner(&self.inner, false);
         Self::schedule_reposition_inner(&self.inner);
 
-        if (active_table_matched || active_code_matched)
-            && let Some(scroll_y) = saved_vscroll
-        {
-            Self::pin_outer_scroll(&self.inner, scroll_y);
-            if active_table_matched {
-                Self::queue_floating_bar_reposition(&self.inner);
-            }
+        if active_table_matched {
+            Self::queue_floating_bar_reposition(&self.inner);
         }
     }
 
@@ -1973,9 +2070,6 @@ impl LivePreviewBlocksController {
             if let Some(src) = st.table_idle_sync_source.take() {
                 src.remove();
             }
-            if let Some(src) = st.table_scroll_pin_source.take() {
-                src.remove();
-            }
             if let Some(src) = st.code_focus_out_source.take() {
                 src.remove();
             }
@@ -2005,6 +2099,7 @@ impl LivePreviewBlocksController {
             st.deferred_payload = None;
             st.deferred_force_refold = false;
             st.min_valid_revision = None;
+            st.current_revision = None;
             if let Some(ref buf) = buffer {
                 let start = buf.start_iter();
                 let end = buf.end_iter();
@@ -2069,6 +2164,7 @@ impl LivePreviewBlocksController {
         Self::notify_owned_ranges(&self.inner, Vec::new());
         *self.inner.set_owned_ranges_cb.borrow_mut() = None;
         *self.inner.queue_overlay_draw_cb.borrow_mut() = None;
+        *self.inner.pause_cursor_reflow.borrow_mut() = None;
         *self.inner.on_repositioned_cb.borrow_mut() = None;
         *self.inner.is_completion_open_cb.borrow_mut() = None;
         *self.inner.format_toolbar_widget_check.borrow_mut() = None;
@@ -2153,6 +2249,7 @@ impl LivePreviewBlocksController {
                     Self::reconcile_visibility_inner(inner, true);
                 }
             }
+            LivePreviewBlockEvent::InlineLayoutChanged => Self::schedule_reposition_inner(inner),
             LivePreviewBlockEvent::BufferLinesEdited {
                 first_line,
                 last_affected_line,
@@ -2172,7 +2269,6 @@ impl LivePreviewBlocksController {
         let Some(buffer) = inner.buffer.upgrade() else {
             return;
         };
-        let view = inner.view.upgrade();
         let hidden = inner.live_hidden.upgrade();
         let masked = inner.live_masked.upgrade();
         let max_line = buffer.line_count().max(1) as usize - 1;
@@ -2335,14 +2431,22 @@ impl LivePreviewBlocksController {
                 sess.first_line = f;
                 sess.last_line = l;
             }
-            if owned.is_empty()
-                && let Some(ref v) = view
-            {
-                let BlocksState {
-                    blocks, free_slots, ..
-                } = &mut *st;
-                detach_overlay_container(v, blocks, free_slots);
-            }
+        }
+        if owned.is_empty() && changed_any {
+            let weak = Rc::downgrade(inner);
+            glib::idle_add_local_once(move || {
+                let Some(inner) = weak.upgrade() else { return };
+                let Some(view) = inner.view.upgrade() else {
+                    return;
+                };
+                let mut st = inner.state.borrow_mut();
+                if st.blocks.iter().all(|block| !block.folded) {
+                    let BlocksState {
+                        blocks, free_slots, ..
+                    } = &mut *st;
+                    detach_overlay_container(&view, blocks, free_slots);
+                }
+            });
         }
         // F01 & F02：在释放 `inner.state` 借用后再关闭右键菜单与停用子编辑器，避免同步 GTK 信号重入 panic
         if let Some(pop) = popover_to_close {
@@ -2581,7 +2685,6 @@ impl LivePreviewBlocksController {
         Self::notify_owned_ranges(inner, owned_ranges);
 
         if need_reposition || force_reapply_tags {
-            Self::reposition_all_inner(inner);
             Self::schedule_reposition_inner(inner);
         } else if any_changed {
             Self::queue_overlay_draw(inner);
@@ -2604,232 +2707,206 @@ impl LivePreviewBlocksController {
         let col_w = compute_effective_column_width(&view, 640.0);
         let col_x = view.left_margin().max(0);
         let vis = view.visible_rect();
-        let mut active_pad_values: HashSet<i32> = HashSet::new();
-
-        // 第 1 阶段：按列宽测量每个折叠块的真实完整自然高度，并按相邻空行实测高度精确标定上下留白与 live_block_pad_<px>
-        let blank_tag = buffer.tag_table().lookup("blank_line");
-        let mut measured_heights: Vec<(usize, i32, i32)> = Vec::new();
-        let (max_vw, max_vh, effective_w, diagrams_to_relayout) = {
-            let mut st = inner.state.borrow_mut();
-            let font_size = st.font_size;
-            let (host_w, host_h) = inner
-                .host
-                .upgrade()
-                .map(|h| {
-                    let (lw, lh) = h.last_allocated_size();
-                    (h.width().max(lw), h.height().max(lh))
+        let (cached_w, cached_h, old_width, font_size, rows, mut pad_tags) = {
+            let st = inner.state.borrow();
+            let rows = st
+                .blocks
+                .iter()
+                .filter(|block| block.folded)
+                .map(|block| {
+                    (
+                        block.id,
+                        block.kind,
+                        block.first_line,
+                        block.last_line,
+                        block.applied_pad_px,
+                        block.slot.clone(),
+                        block.diagram_card.clone(),
+                        block.last_pos,
+                    )
                 })
-                .unwrap_or((0, 0));
-            let scrolled_h = inner.scrolled.upgrade().map_or(0, |s| s.height());
-            let vw = if st.viewport_w > 0 {
-                st.viewport_w
-            } else if host_w > 0 {
-                host_w
-            } else {
-                view.width()
-            };
-            let vh = if st.viewport_h > 0 {
-                st.viewport_h
-            } else if host_h > 0 {
-                host_h
-            } else if scrolled_h > 0 {
-                scrolled_h
-            } else {
-                vis.height()
-            };
-            let max_vw = if vw > 0 { (vw - 2).max(1) } else { 0 };
-            let max_vh = if vh > 0 { (vh - 8).max(1) } else { 0 };
-            let effective_w = if max_vw > 0 { col_w.min(max_vw) } else { col_w };
-            let width_jumped =
-                st.last_col_w == 0 || (effective_w - st.last_col_w).abs() >= WIDTH_BUCKET_PX;
-            st.last_col_w = effective_w;
-
-            let mut prev_block_end_and_bot: Option<(usize, i32)> = None;
-            let mut diagrams_to_relayout: Vec<DiagramCard> = Vec::new();
-            let desired_card_gap = crate::platform::typography::BLOCK_CARD_SPACING_PX;
-            let desired_fm_below =
-                crate::platform::typography::frontmatter_below_px(font_size, false);
-
-            for idx in 0..st.blocks.len() {
-                if !st.blocks[idx].folded {
-                    continue;
-                }
-                if width_jumped && let Some(ref card) = st.blocks[idx].diagram_card {
-                    diagrams_to_relayout.push(card.clone());
-                }
-                let kind = st.blocks[idx].kind;
-                let first_line = st.blocks[idx].first_line;
-                let last_line = st.blocks[idx].last_line;
-                if first_line >= total_lines || last_line >= total_lines {
-                    continue;
-                }
-                st.blocks[idx]
-                    .slot
-                    .set_viewport_bounds(effective_w, max_vw, max_vh);
-                let block_h = st.blocks[idx].slot.measure_full_height(effective_w);
-                let old_pad = st.blocks[idx].applied_pad_px.unwrap_or(0);
-                // 实测 first_line..=last_line 在折叠行高压缩标签下的真实垂直占用高度（扣除当前已挂的 old_pad 避免反馈震荡）
-                let occupied_h = match (
-                    buffer.iter_at_line(first_line as i32),
-                    buffer.iter_at_line(last_line as i32),
-                ) {
-                    (Some(first_it), Some(last_it)) => {
-                        let (y0, h0) = view.line_yrange(&first_it);
-                        let (y1, h1) = view.line_yrange(&last_it);
-                        let total_with_pad = (y1 + h1 - y0).max(h0).max(0);
-                        (total_with_pad - old_pad).max(0)
-                    }
-                    _ => 20,
-                };
-
-                let (top_gap, bottom_gap) = if kind == EditBlockKind::Frontmatter {
-                    let bot = if last_line + 1 >= total_lines {
-                        0
-                    } else if let Some(h_blank) =
-                        measure_blank_line_height(&view, &buffer, blank_tag.as_ref(), last_line + 1)
-                    {
-                        (desired_fm_below - h_blank).max(0)
-                    } else {
-                        desired_fm_below
-                    };
-                    (0, bot)
-                } else {
-                    let top = if first_line == 0 {
-                        0
-                    } else if let Some(h_blank) = measure_blank_line_height(
-                        &view,
-                        &buffer,
-                        blank_tag.as_ref(),
-                        first_line - 1,
-                    ) {
-                        if let Some((prev_last, prev_bot)) = prev_block_end_and_bot
-                            && prev_last + 2 == first_line
-                        {
-                            (desired_card_gap - prev_bot - h_blank).max(0)
-                        } else {
-                            (desired_card_gap - h_blank).max(0)
-                        }
-                    } else if let Some((prev_last, prev_bot)) = prev_block_end_and_bot
-                        && prev_last + 1 == first_line
-                    {
-                        (desired_card_gap - prev_bot).max(0)
-                    } else {
-                        desired_card_gap
-                    };
-                    let bot = if last_line + 1 >= total_lines {
-                        0
-                    } else if let Some(h_blank) =
-                        measure_blank_line_height(&view, &buffer, blank_tag.as_ref(), last_line + 1)
-                    {
-                        (desired_card_gap - h_blank).max(0)
-                    } else {
-                        desired_card_gap
-                    };
-                    (top, bot)
-                };
-
-                let extra_below = (block_h + top_gap + bottom_gap - occupied_h).max(0);
-                let pad_px = quantize_pad_px(extra_below);
-                active_pad_values.insert(pad_px);
-
-                if st.blocks[idx].applied_pad_px != Some(pad_px) {
-                    if let Some(old_px) = st.blocks[idx].applied_pad_px
-                        && let Some(old_tag) = st.pad_tags.get(&old_px).cloned()
-                    {
-                        apply_or_remove_tag_on_lines(
-                            &buffer, &old_tag, last_line, last_line, false,
-                        );
-                    }
-                    let new_tag = get_or_create_pad_tag(&buffer, &mut st.pad_tags, pad_px);
-                    apply_or_remove_tag_on_lines(&buffer, &new_tag, last_line, last_line, true);
-                    st.blocks[idx].applied_pad_px = Some(pad_px);
-                }
-                let actual_bot = (occupied_h + pad_px - top_gap - block_h).max(bottom_gap);
-                prev_block_end_and_bot = Some((last_line, actual_bot));
-                st.blocks[idx].last_size = (effective_w, block_h);
-                measured_heights.push((idx, block_h, top_gap));
-            }
-            prune_unused_pad_tags(&buffer, &mut st.pad_tags, &active_pad_values);
-            (max_vw, max_vh, effective_w, diagrams_to_relayout)
+                .collect::<Vec<_>>();
+            (
+                st.viewport_w,
+                st.viewport_h,
+                st.last_col_w,
+                st.font_size,
+                rows,
+                st.pad_tags.clone(),
+            )
         };
-        let _ = max_vw;
-        for card in diagrams_to_relayout {
-            card.relayout_to_width(f64::from(effective_w));
-        }
+        let host = inner.host.upgrade();
+        let (host_w, host_h) = host
+            .as_ref()
+            .map_or((0, 0), |host| host.last_allocated_size());
+        let vw = [cached_w, host_w, view.width()]
+            .into_iter()
+            .find(|&v| v > 0)
+            .unwrap_or(0);
+        let vh = [cached_h, host_h, view.height(), vis.height()]
+            .into_iter()
+            .find(|&v| v > 0)
+            .unwrap_or(0);
+        let max_vw = if vw > 0 { (vw - 2).max(1) } else { 0 };
+        let max_vh = block_viewport_height(vh);
+        let effective_w = if max_vw > 0 { col_w.min(max_vw) } else { col_w };
+        let width_changed = old_width == 0 || (effective_w - old_width).abs() >= WIDTH_BUCKET_PX;
+        let desired_gap = crate::platform::typography::BLOCK_CARD_SPACING_PX;
+        let frontmatter_gap = crate::platform::typography::frontmatter_below_px(font_size, false);
+        let blank_tag = buffer.tag_table().lookup("blank_line");
+        let mut previous = None;
+        let mut active_pad_values = HashSet::new();
+        let mut measurements = Vec::with_capacity(rows.len());
+        let mut changed_pad = false;
 
-        // 第 2 阶段：所有前置块的垂直占位已写入，再统一查询最新缓冲坐标并 add_overlay / move_overlay
+        for (id, kind, first, last, old_pad, slot, diagram, last_pos) in rows {
+            if first >= total_lines || last >= total_lines {
+                continue;
+            }
+            if width_changed && let Some(card) = diagram {
+                card.relayout_to_width(f64::from(effective_w));
+            }
+            slot.set_viewport_bounds(effective_w, max_vw, max_vh);
+            let height = slot.measure_full_height(effective_w);
+            let first_iter = buffer
+                .iter_at_line(first as i32)
+                .expect("checked first line");
+            let last_iter = buffer.iter_at_line(last as i32).expect("checked last line");
+            let (first_y, first_h) = view.line_yrange(&first_iter);
+            let (last_y, last_h) = view.line_yrange(&last_iter);
+            let line_count = (last - first + 1) as i32;
+            let existing_pad = old_pad.unwrap_or(0);
+            let measured = last_y + last_h - first_y - existing_pad;
+            // A collapsed paragraph has a zero-height line box on GTK 4.22.
+            // Reject stale expanded geometry and measurements missing the pad.
+            let occupied = if last_h >= existing_pad
+                && first_h <= existing_pad + 6
+                && (0..=(line_count * 6).max(24)).contains(&measured)
+            {
+                measured
+            } else {
+                0
+            };
+            let top_gap = if first == 0 || kind == EditBlockKind::Frontmatter {
+                0
+            } else {
+                let blank =
+                    measure_blank_line_height(&view, &buffer, blank_tag.as_ref(), first - 1);
+                let previous_gap = previous
+                    .filter(|&(end, _)| end + 1 + usize::from(blank.is_some()) == first)
+                    .map_or(0, |(_, gap)| gap);
+                (desired_gap - previous_gap - blank.unwrap_or(0)).max(0)
+            };
+            let bottom_gap = if last + 1 == total_lines {
+                0
+            } else {
+                let desired = if kind == EditBlockKind::Frontmatter {
+                    frontmatter_gap
+                } else {
+                    desired_gap
+                };
+                (desired
+                    - measure_blank_line_height(&view, &buffer, blank_tag.as_ref(), last + 1)
+                        .unwrap_or(0))
+                .max(0)
+            };
+            let pad = quantize_pad_px((height + top_gap + bottom_gap - occupied).max(0));
+            active_pad_values.insert(pad);
+            if old_pad != Some(pad) {
+                if !changed_pad {
+                    let first_visible = view.line_at_y(vis.y()).0.line() as usize;
+                    if first < first_visible && !Self::any_inline_session(inner) {
+                        Self::preserve_viewport_inner(inner);
+                    }
+                }
+                if let Some(tag) = old_pad.and_then(|px| pad_tags.get(&px)) {
+                    apply_or_remove_tag_on_lines(&buffer, tag, last, last, false);
+                }
+                let tag = get_or_create_pad_tag(&buffer, &mut pad_tags, pad);
+                apply_or_remove_tag_on_lines(&buffer, &tag, last, last, true);
+                changed_pad = true;
+            }
+            previous = Some((last, (occupied + pad - top_gap - height).max(bottom_gap)));
+            measurements.push((id, first, height, top_gap, pad, slot, last_pos));
+        }
+        prune_unused_pad_tags(&buffer, &mut pad_tags, &active_pad_values);
         {
             let mut st = inner.state.borrow_mut();
-            let mut max_overlay_right = 0i32;
-            let mut max_overlay_height = 0i32;
-            for (idx, block_h, top_gap) in measured_heights {
-                let Some(blk) = st.blocks.get_mut(idx) else {
-                    continue;
-                };
-                if !blk.folded || blk.first_line >= total_lines {
-                    continue;
+            st.last_col_w = effective_w;
+            st.pad_tags = pad_tags;
+            for (id, _, height, _, pad, _, _) in &measurements {
+                if let Some(block) = st
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.id == *id && block.folded)
+                {
+                    block.applied_pad_px = Some(*pad);
+                    block.last_size = (effective_w, *height);
                 }
-                let Some(anchor_iter) = buffer.iter_at_line(blk.first_line as i32) else {
-                    continue;
-                };
-                let (anchor_y, _) = view.line_yrange(&anchor_iter);
-                let xpos = col_x;
-                let block_top = (anchor_y + top_gap).max(0);
-                blk.block_top = block_top;
+            }
+        }
+        if changed_pad {
+            inner.repositioning.set(false);
+            Self::queue_overlay_draw(inner);
+            Self::schedule_reposition_inner(inner);
+            return;
+        }
 
-                // 超高块（如高度超过视口的巨型树图）按当前可视窗口切片定位，确保 GtkTextViewChild 高度不超视口
-                let (slot_y, child_y_off) = if max_vh > 0 && block_h > max_vh {
-                    let max_y = (block_top + block_h - max_vh).max(block_top);
-                    let clamped_y = vis.y().clamp(block_top, max_y);
-                    (clamped_y, block_top - clamped_y)
-                } else {
-                    (block_top, 0)
-                };
-                blk.slot.set_child_y_offset(child_y_off);
-                blk.slot.set_visible(true);
-                if is_child_of_view(&view, &blk.slot) {
-                    if !blk.mounted || blk.last_pos != Some((xpos, slot_y)) {
-                        view.move_overlay(&blk.slot, xpos, slot_y);
-                        blk.mounted = true;
-                        blk.last_pos = Some((xpos, slot_y));
-                    }
-                } else {
-                    if blk.slot.parent().is_some() {
-                        blk.slot.unparent();
-                    }
-                    view.add_overlay(&blk.slot, xpos, slot_y);
-                    blk.mounted = true;
-                    blk.last_pos = Some((xpos, slot_y));
+        // Coordinate queries run after the pad changes have reached the layout.
+        let mut safe_h = 0;
+        let mut safe_w = 0;
+        let mut positions = Vec::with_capacity(measurements.len());
+        for (id, first, height, top_gap, _, slot, last_pos) in measurements {
+            let first_iter = buffer
+                .iter_at_line(first as i32)
+                .expect("checked first line");
+            let (anchor_y, _) = view.line_yrange(&first_iter);
+            let block_top = (anchor_y + top_gap).max(0);
+            let slot_y = if max_vh > 0 && height > max_vh {
+                vis.y().clamp(block_top, block_top + height - max_vh)
+            } else {
+                block_top
+            };
+            let pos = (col_x, slot_y);
+            slot.set_child_y_offset(block_top - slot_y);
+            slot.set_visible(true);
+            if is_child_of_view(&view, &slot) {
+                if last_pos != Some(pos) {
+                    view.move_overlay(&slot, pos.0, pos.1);
                 }
-                let clamped_h = if max_vh > 0 {
-                    block_h.min(max_vh)
-                } else {
-                    block_h
-                };
-                max_overlay_right = max_overlay_right.max(xpos + st.last_col_w);
-                max_overlay_height = max_overlay_height.max(clamped_h);
+            } else {
+                if slot.parent().is_some() {
+                    slot.unparent();
+                }
+                view.add_overlay(&slot, pos.0, pos.1);
             }
-            if let Some(host) = inner.host.upgrade() {
-                let safe_w = if max_overlay_right > 0 {
-                    max_overlay_right + 2
-                } else {
-                    0
-                };
-                let safe_h = if max_overlay_height > 0 {
-                    let bound = if max_vh > 0 {
-                        max_vh.max(max_overlay_height)
-                    } else {
-                        max_overlay_height
-                    };
-                    bound + 4
-                } else {
-                    0
-                };
-                host.set_min_overlay_size(safe_w, safe_h);
+            safe_w = safe_w.max(col_x + effective_w + 2);
+            safe_h = safe_h.max(height.min(if max_vh > 0 { max_vh } else { 236 }) + 4);
+            positions.push((id, block_top, pos));
+        }
+        {
+            let mut st = inner.state.borrow_mut();
+            for (id, block_top, pos) in positions {
+                if let Some(block) = st
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.id == id && block.folded)
+                {
+                    block.block_top = block_top;
+                    block.last_pos = Some(pos);
+                    block.mounted = true;
+                }
             }
+        }
+        if let Some(host) = host {
+            host.set_min_overlay_size(
+                if vw > 0 { safe_w.min(vw) } else { safe_w },
+                if vh > 0 { safe_h.min(vh) } else { safe_h },
+            );
         }
 
         inner.repositioning.set(false);
+        inner.viewport_anchor.borrow().settle_soon();
         Self::queue_overlay_draw(inner);
         Self::queue_floating_bar_reposition(inner);
         let on_repositioned = inner.on_repositioned_cb.borrow().clone();
@@ -2842,7 +2919,7 @@ impl LivePreviewBlocksController {
     fn on_host_viewport_allocated(inner: &Rc<LivePreviewBlocksInner>, width: i32, height: i32) {
         let side_offset = crate::platform::viewport::expected_edit_side_offset(width);
         let max_vw = (width - 2).max(1);
-        let max_vh = (height - 8).max(1);
+        let max_vh = block_viewport_height(height);
         let col_w = (width - side_offset * 2).clamp(1, max_vw);
         let changed = {
             let Ok(mut st) = inner.state.try_borrow_mut() else {
@@ -3019,7 +3096,7 @@ impl LivePreviewBlocksController {
         } else {
             view.height().max(vis.height())
         };
-        let max_vh = if vh > 0 { (vh - 4).max(1) } else { 0 };
+        let max_vh = block_viewport_height(vh);
         if max_vh <= 0 {
             return;
         }
@@ -3048,10 +3125,12 @@ impl LivePreviewBlocksController {
             return;
         }
         let weak = Rc::downgrade(inner);
-        let src = glib::idle_add_local_once(move || {
-            let Some(inner) = weak.upgrade() else { return };
-            inner.state.borrow_mut().reposition_source = None;
-            Self::reposition_all_inner(&inner);
+        let src = glib::idle_add_local_full(glib::Priority::LOW, move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.state.borrow_mut().reposition_source = None;
+                Self::reposition_all_inner(&inner);
+            }
+            glib::ControlFlow::Break
         });
         inner.state.borrow_mut().reposition_source = Some(src);
     }
@@ -3633,40 +3712,22 @@ impl LivePreviewBlocksController {
         }
     }
 
-    fn pin_outer_scroll(inner: &Rc<LivePreviewBlocksInner>, target_scroll: f64) {
-        let Some(scrolled) = inner.scrolled.upgrade() else {
-            return;
-        };
-        let vadj = scrolled.vadjustment();
-        let max_y = (vadj.upper() - vadj.page_size()).max(0.0);
-        let clamped = target_scroll.clamp(0.0, max_y);
-        if (vadj.value() - clamped).abs() > 0.5 {
-            inner.applying_scroll_pin.set(true);
-            vadj.set_value(clamped);
-            inner.applying_scroll_pin.set(false);
-        }
-        let mut st = inner.state.borrow_mut();
-        if let Some(old) = st.table_scroll_pin_source.take() {
-            old.remove();
-        }
-        let weak = Rc::downgrade(inner);
-        let src = glib::idle_add_local_once(move || {
-            let Some(inner) = weak.upgrade() else { return };
-            inner.state.borrow_mut().table_scroll_pin_source = None;
-            let Some(scrolled) = inner.scrolled.upgrade() else {
-                return;
-            };
-            let vadj = scrolled.vadjustment();
-            let max_y = (vadj.upper() - vadj.page_size()).max(0.0);
-            let clamped = target_scroll.clamp(0.0, max_y);
-            if (vadj.value() - clamped).abs() > 0.5 {
-                inner.applying_scroll_pin.set(true);
-                vadj.set_value(clamped);
-                inner.applying_scroll_pin.set(false);
-            }
-            Self::queue_floating_bar_reposition(&inner);
-        });
-        st.table_scroll_pin_source = Some(src);
+    fn any_inline_session(inner: &LivePreviewBlocksInner) -> bool {
+        let state = inner.state.borrow();
+        state.code_session.is_some() || state.table_session.is_some()
+    }
+
+    fn preserve_viewport_inner(inner: &Rc<LivePreviewBlocksInner>) {
+        let occupied = inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .filter(|b| b.folded)
+            .map(|b| (b.first_line, b.last_line))
+            .collect::<Vec<_>>();
+        let anchor = inner.viewport_anchor.borrow().clone();
+        anchor.preserve(None, &occupied);
     }
 
     fn read_buffer_line_slice(
@@ -3689,7 +3750,7 @@ impl LivePreviewBlocksController {
 
     /// 表格与代码块原位编辑器共用的外层缓冲原子写回事务：
     /// 统一处理旧 pad 清理、外层 undo 回退对齐、封口 GTK 撤销组、`delete`/`insert`、
-    /// 重贴折叠标签、重测高度、`reposition_all_inner` 与 `pin_outer_scroll`。
+    /// 重贴折叠标签、重测高度与视口保锚。
     #[allow(clippy::too_many_arguments)]
     fn writeback_folded_block_source(
         inner: &Rc<LivePreviewBlocksInner>,
@@ -3702,10 +3763,33 @@ impl LivePreviewBlocksController {
         undo_steps: Option<usize>,
         on_committed: impl FnOnce(&mut BlocksState, usize, u64, bool),
     ) -> FoldedWritebackResult {
-        let Some((_, _, old_slice)) = Self::read_buffer_line_slice(buffer, first_line, last_line)
+        let Some((old_start, old_end, old_slice)) =
+            Self::read_buffer_line_slice(buffer, first_line, last_line)
         else {
             return FoldedWritebackResult::Aborted;
         };
+        let owns_source = {
+            let st = inner.state.borrow();
+            let session = match kind {
+                WritebackSessionKind::Table => st
+                    .table_session
+                    .as_ref()
+                    .map(|s| (s.block_id, &s.anchor_mark, s.synced_source.as_str())),
+                WritebackSessionKind::Code => st
+                    .code_session
+                    .as_ref()
+                    .map(|s| (s.block_id, &s.anchor_mark, s.synced_source.as_str())),
+            };
+            session.is_some_and(|(id, mark, source)| {
+                id == block_id
+                    && source == old_slice
+                    && !mark.is_deleted()
+                    && buffer.iter_at_mark(mark).line() == first_line as i32
+            })
+        };
+        if !owns_source {
+            return FoldedWritebackResult::Aborted;
+        }
         if serialized == old_slice {
             return FoldedWritebackResult::Unchanged;
         }
@@ -3715,11 +3799,38 @@ impl LivePreviewBlocksController {
             WritebackSessionKind::Code => st.writing_code_block_id = val,
         };
 
-        let saved_vscroll = inner.scrolled.upgrade().map(|s| s.vadjustment().value());
+        Self::preserve_viewport_inner(inner);
         let old_line_count = last_line - first_line + 1;
         let new_line_count = serialized.bytes().filter(|&b| b == b'\n').count() + 1;
         let line_count_changed = new_line_count != old_line_count;
 
+        let insert = buffer.iter_at_mark(&buffer.get_insert());
+        let bound = buffer.iter_at_mark(&buffer.selection_bound());
+        let saved_insert = (insert < old_start || insert > old_end)
+            .then(|| buffer.create_mark(None, &insert, false));
+        let saved_bound =
+            (bound < old_start || bound > old_end).then(|| buffer.create_mark(None, &bound, false));
+        let restore_selection = |new_last_line: usize| {
+            let restore = |saved: &Option<gtk4::TextMark>, mark: &gtk4::TextMark| {
+                let current = buffer.iter_at_mark(mark);
+                if let Some(saved) = saved
+                    && (first_line..=new_last_line).contains(&(current.line() as usize))
+                {
+                    return buffer.iter_at_mark(saved);
+                }
+                current
+            };
+            let insert = restore(&saved_insert, &buffer.get_insert());
+            let bound = restore(&saved_bound, &buffer.selection_bound());
+            if insert != buffer.iter_at_mark(&buffer.get_insert())
+                || bound != buffer.iter_at_mark(&buffer.selection_bound())
+            {
+                buffer.select_range(&insert, &bound);
+            }
+            for mark in [&saved_insert, &saved_bound].into_iter().flatten() {
+                buffer.delete_mark(mark);
+            }
+        };
         let old_pad_px = {
             let mut st = inner.state.borrow_mut();
             set_writing(&mut st, Some(block_id));
@@ -3743,10 +3854,10 @@ impl LivePreviewBlocksController {
         // 若本地 Ctrl+Z 退回到空闲同步之前的已同步状态，通过撤销外层对应步数回退，
         // 避免把旧文本当作一笔新编辑重复压入外层撤销栈。
         if let Some(steps) = undo_steps {
-            for _ in 0..steps {
-                if buffer.can_undo() {
-                    buffer.undo();
-                }
+            let mut applied_steps = 0;
+            while applied_steps < steps && buffer.can_undo() {
+                buffer.undo();
+                applied_steps += 1;
             }
             let new_last_line = inner
                 .state
@@ -3755,6 +3866,22 @@ impl LivePreviewBlocksController {
                 .iter()
                 .find(|b| b.id == block_id)
                 .map_or(first_line + new_line_count - 1, |b| b.last_line);
+            if applied_steps != steps
+                || Self::read_buffer_line_slice(buffer, first_line, new_last_line)
+                    .is_none_or(|(_, _, source)| source != serialized)
+            {
+                for _ in 0..applied_steps {
+                    if !buffer.can_redo() {
+                        break;
+                    }
+                    buffer.redo();
+                }
+                restore_selection(last_line);
+                set_writing(&mut inner.state.borrow_mut(), None);
+                Self::reconcile_visibility_inner(inner, true);
+                return FoldedWritebackResult::Aborted;
+            }
+            restore_selection(new_last_line);
             let hidden = inner.live_hidden.upgrade();
             let masked = inner.live_masked.upgrade();
             {
@@ -3775,25 +3902,21 @@ impl LivePreviewBlocksController {
                 if let Some(blk) = st.blocks.iter_mut().find(|b| b.id == block_id) {
                     blk.last_line = new_last_line;
                     blk.folded = true;
+                    blk.fingerprint = 0;
                 }
             }
             Self::reposition_all_inner(inner);
-            if let Some(y) = saved_vscroll {
-                Self::pin_outer_scroll(inner, y);
-            }
             return FoldedWritebackResult::Committed;
         }
 
         // 原子单步原生用户动作写回：支持单步 Ctrl+Z 完整撤销与 Ctrl+Shift+Z 重做；
         // 在写入前封口 GTK4 `GtkTextHistory`（避免紧接 `redo()` 后的程序化改动被合并进上一撤销组）。
+        let pause_cursor_reflow = inner.pause_cursor_reflow.borrow().clone();
+        if let Some(pause) = &pause_cursor_reflow {
+            pause(true);
+        }
         seal_gtk_undo_group(buffer);
-        let Some((mut range_start, mut range_end, _)) =
-            Self::read_buffer_line_slice(buffer, first_line, last_line)
-        else {
-            let mut st = inner.state.borrow_mut();
-            set_writing(&mut st, None);
-            return FoldedWritebackResult::Aborted;
-        };
+        let (mut range_start, mut range_end) = (old_start, old_end);
         buffer.begin_user_action();
         buffer.delete(&mut range_start, &mut range_end);
         buffer.insert(&mut range_start, serialized);
@@ -3823,6 +3946,7 @@ impl LivePreviewBlocksController {
         }
 
         let new_last_line = first_line + new_line_count - 1;
+        restore_selection(new_last_line);
         let hidden = inner.live_hidden.upgrade();
         let masked = inner.live_masked.upgrade();
         let mut need_reposition = line_count_changed;
@@ -3851,6 +3975,7 @@ impl LivePreviewBlocksController {
             if let Some(blk) = st.blocks.iter_mut().find(|b| b.id == block_id) {
                 blk.last_line = new_last_line;
                 blk.folded = true;
+                blk.fingerprint = 0;
                 let measured_h = blk.slot.measure_full_height(col_w);
                 if (measured_h - blk.last_size.1).abs() > 1 {
                     need_reposition = true;
@@ -3858,13 +3983,45 @@ impl LivePreviewBlocksController {
             }
         }
 
+        if let Some(pause) = &pause_cursor_reflow {
+            pause(false);
+        }
+        {
+            let active = crate::editor::live_preview::current_active_line_range(buffer);
+            inner.state.borrow_mut().active_lines = Some(active);
+        }
+        Self::reconcile_visibility_inner(inner, false);
         if need_reposition {
             Self::reposition_all_inner(inner);
         }
-        if let Some(y) = saved_vscroll {
-            Self::pin_outer_scroll(inner, y);
-        }
         FoldedWritebackResult::Committed
+    }
+
+    fn outside_block_iter(
+        inner: &LivePreviewBlocksInner,
+        buffer: &gtk4::TextBuffer,
+        above: bool,
+        first_line: usize,
+        last_line: usize,
+    ) -> Option<gtk4::TextIter> {
+        let st = inner.state.borrow();
+        let in_block = |line| {
+            st.blocks
+                .iter()
+                .any(|b| (b.first_line..=b.last_line).contains(&line))
+        };
+        if above {
+            let line = (0..first_line).rev().find(|line| !in_block(*line))?;
+            let mut iter = buffer.iter_at_line(line as i32)?;
+            if !iter.ends_line() {
+                iter.forward_to_line_end();
+            }
+            Some(iter)
+        } else {
+            let line =
+                (last_line + 1..buffer.line_count() as usize).find(|line| !in_block(*line))?;
+            buffer.iter_at_line(line as i32)
+        }
     }
 
     fn place_cursor_outside_block(
@@ -3876,22 +4033,74 @@ impl LivePreviewBlocksController {
         let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
             return;
         };
-        let total_lines = buffer.line_count().max(1) as usize;
-        if above {
-            if first_line > 0
-                && let Some(mut it) = buffer.iter_at_line((first_line - 1) as i32)
-            {
-                if !it.ends_line() {
-                    let _ = it.forward_to_line_end();
-                }
-                buffer.place_cursor(&it);
-            }
-        } else if last_line + 1 < total_lines
-            && let Some(it) = buffer.iter_at_line((last_line + 1) as i32)
-        {
-            buffer.place_cursor(&it);
+        if let Some(iter) = Self::outside_block_iter(inner, &buffer, above, first_line, last_line) {
+            buffer.place_cursor(&iter);
+            view.grab_focus();
         }
-        view.grab_focus();
+    }
+
+    fn inline_exit_iter(
+        inner: &LivePreviewBlocksInner,
+        buffer: &gtk4::TextBuffer,
+        first: usize,
+        last: usize,
+    ) -> Option<gtk4::TextIter> {
+        let next = Self::outside_block_iter(inner, buffer, false, first, last);
+        if let Some(iter) = next
+            && iter.ends_line()
+            && let Some(following) =
+                Self::outside_block_iter(inner, buffer, false, first, iter.line() as usize)
+            && following.line() == iter.line() + 1
+            && !following.ends_line()
+        {
+            return Some(following);
+        }
+        next.or_else(|| Self::outside_block_iter(inner, buffer, true, first, last))
+    }
+
+    fn preserve_inline_height_change(inner: &Rc<LivePreviewBlocksInner>, block_id: u64) {
+        let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
+            return;
+        };
+        let first = inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .find(|block| block.id == block_id)
+            .map(|block| block.first_line);
+        if let Some(line) = first
+            && let Some(iter) = buffer.iter_at_line(line as i32)
+        {
+            let anchor = inner.viewport_anchor.borrow().clone();
+            anchor.preserve_block_top(&view, &iter);
+        }
+    }
+
+    fn preserve_inline_exit(inner: &Rc<LivePreviewBlocksInner>, first: usize, last: usize) {
+        let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
+            return;
+        };
+        if let Some(iter) = Self::inline_exit_iter(inner, &buffer, first, last) {
+            let rect = view.iter_location(&iter);
+            let visible = view.visible_rect();
+            if rect.y() >= visible.y() && rect.y() < visible.y() + visible.height() {
+                inner.viewport_anchor.borrow().preserve_iter(&view, &iter);
+            }
+        }
+    }
+
+    fn focus_after_inline_close(inner: &Rc<LivePreviewBlocksInner>, first: usize, last: usize) {
+        let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
+            return;
+        };
+        let iter = Self::inline_exit_iter(inner, &buffer, first, last)
+            .or_else(|| Self::read_buffer_line_slice(&buffer, first, last).map(|(_, end, _)| end));
+        if let Some(iter) = iter {
+            buffer.place_cursor(&iter);
+            view.grab_focus();
+            inner.viewport_anchor.borrow().apply();
+        }
     }
 }
 
@@ -3911,9 +4120,10 @@ enum FoldedWritebackResult {
 /// 通过一次空内容用户动作内触发 `place_cursor`，封口 GTK4 `GtkTextHistory` 在 `redo()` 后残留的未封口分组，
 /// 确保下一次表格原子写回独立入栈且支持单步撤销，同时不移动光标也不增加多余撤销步。
 fn seal_gtk_undo_group(buffer: &gtk4::TextBuffer) {
-    let cur = buffer.iter_at_mark(&buffer.get_insert());
+    let cursor = buffer.iter_at_mark(&buffer.get_insert());
+    let bound = buffer.iter_at_mark(&buffer.selection_bound());
     buffer.begin_user_action();
-    buffer.place_cursor(&cur);
+    buffer.select_range(&cursor, &bound);
     buffer.end_user_action();
 }
 
@@ -4046,6 +4256,10 @@ fn select_stable_active_block_match(
         }
     }
     best.map(|(_, _, _, idx)| idx)
+}
+
+fn block_viewport_height(height: i32) -> i32 {
+    if height > 0 { (height - 8).max(1) } else { 0 }
 }
 
 fn compute_effective_column_width(view: &gtk4::TextView, fallback: f64) -> i32 {

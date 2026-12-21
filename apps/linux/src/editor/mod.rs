@@ -12,6 +12,8 @@ pub mod format_toolbar;
 mod l19a_pointer_ime_tests;
 #[cfg(test)]
 pub(crate) mod l19a_xtest_helper;
+#[cfg(test)]
+mod l31_long_doc_stability_tests;
 pub mod live_preview;
 pub mod live_preview_blocks;
 pub mod live_preview_blocks_sync;
@@ -25,6 +27,8 @@ pub mod table_editor;
 pub mod table_editor_model;
 #[cfg(test)]
 mod table_editor_tests;
+
+pub(crate) mod viewport_anchor;
 
 pub use completion::LinkCompletion;
 pub use findbar::FindBar;

@@ -59,9 +59,9 @@ impl LivePreviewBlocksController {
         if inner.state.borrow().code_session.is_some() {
             Self::close_code_editor_inner(inner, true, false);
         }
-        let saved_vscroll = pin_scroll
-            .then(|| inner.scrolled.upgrade().map(|s| s.vadjustment().value()))
-            .flatten();
+        if pin_scroll {
+            Self::preserve_viewport_inner(inner);
+        }
 
         let existing_bid = inner
             .state
@@ -102,9 +102,6 @@ impl LivePreviewBlocksController {
                     card.activate_cell(r, c, &src, align);
                     Self::sync_action_bar_state(inner);
                     Self::notify_format_context_changed(inner, true);
-                    if let Some(y) = saved_vscroll {
-                        Self::pin_outer_scroll(inner, y);
-                    }
                 }
                 return;
             }
@@ -166,6 +163,7 @@ impl LivePreviewBlocksController {
                 last_line,
                 anchor_mark,
                 source_fingerprint,
+                synced_source: raw_slice,
                 same_kind_ordinal,
                 synced_model: model.clone(),
                 model,
@@ -186,9 +184,6 @@ impl LivePreviewBlocksController {
         }
         Self::sync_action_bar_state(inner);
         Self::notify_format_context_changed(inner, true);
-        if let Some(y) = saved_vscroll {
-            Self::pin_outer_scroll(inner, y);
-        }
     }
 
     pub(super) fn sync_draft_into_model(
@@ -299,6 +294,7 @@ impl LivePreviewBlocksController {
                     && sess.block_id == block_id
                     && let Some(model) = model_opt.take()
                 {
+                    sess.synced_source = serialized.clone();
                     if via_undo {
                         sess.last_line = new_last_line;
                         sess.synced_model = model;
@@ -326,7 +322,14 @@ impl LivePreviewBlocksController {
                 false
             }
             FoldedWritebackResult::Committed => true,
-            FoldedWritebackResult::Aborted => false,
+            FoldedWritebackResult::Aborted => {
+                if let Some(sess) = inner.state.borrow_mut().table_session.as_mut()
+                    && sess.block_id == block_id
+                {
+                    sess.model_dirty = true;
+                }
+                false
+            }
         }
     }
 
@@ -411,14 +414,35 @@ impl LivePreviewBlocksController {
         commit_draft: bool,
         return_focus_to_edit_view: bool,
     ) {
-        if inner.state.borrow().table_session.is_none() {
-            return;
+        let range = inner
+            .state
+            .borrow()
+            .table_session
+            .as_ref()
+            .map(|s| (s.first_line, s.last_line));
+        let Some((first, last)) = range else { return };
+        if return_focus_to_edit_view {
+            Self::preserve_inline_exit(inner, first, last);
         }
-        let saved_vscroll = inner.scrolled.upgrade().map(|s| s.vadjustment().value());
 
         if commit_draft {
-            Self::commit_active_cell_draft_inner(inner, true);
+            Self::commit_active_cell_draft_inner(inner, false);
+            let id = inner
+                .state
+                .borrow()
+                .table_session
+                .as_ref()
+                .map(|s| s.block_id);
+            if id.is_some_and(|id| Self::table_has_uncommitted_draft(inner, id)) {
+                return;
+            }
         }
+        let exit_range = inner
+            .state
+            .borrow()
+            .table_session
+            .as_ref()
+            .map(|s| (s.first_line, s.last_line));
 
         let (card, popover_to_close, anchor_mark) = {
             let mut st = inner.state.borrow_mut();
@@ -453,11 +477,8 @@ impl LivePreviewBlocksController {
             card.deactivate_cell(None);
         }
 
-        if return_focus_to_edit_view && let Some(view) = inner.view.upgrade() {
-            view.grab_focus();
-            if let Some(y) = saved_vscroll {
-                Self::pin_outer_scroll(inner, y);
-            }
+        if return_focus_to_edit_view && let Some((first, last)) = exit_range {
+            Self::focus_after_inline_close(inner, first, last);
         }
         Self::notify_format_context_changed(inner, true);
     }
@@ -469,7 +490,7 @@ impl LivePreviewBlocksController {
         col: usize,
         action: TableCellKeyAction,
     ) -> bool {
-        let saved_vscroll = inner.scrolled.upgrade().map(|s| s.vadjustment().value());
+        Self::preserve_viewport_inner(inner);
 
         match action {
             TableCellKeyAction::Escape => {
@@ -546,9 +567,6 @@ impl LivePreviewBlocksController {
                         card.apply_optimistic_model(&model, Some((nr, 0)));
                         Self::writeback_active_table_if_changed(inner);
                         Self::sync_action_bar_state(inner);
-                        if let Some(y) = saved_vscroll {
-                            Self::pin_outer_scroll(inner, y);
-                        }
                     }
                     return true;
                 }
@@ -557,7 +575,7 @@ impl LivePreviewBlocksController {
                 } else {
                     ((row + 1).min(rows.saturating_sub(1)), 0)
                 };
-                Self::switch_active_table_cell_after_sync(inner, block_id, nr, nc, saved_vscroll);
+                Self::switch_active_table_cell_after_sync(inner, block_id, nr, nc);
                 true
             }
             TableCellKeyAction::TabBackward => {
@@ -583,7 +601,7 @@ impl LivePreviewBlocksController {
                     Self::writeback_active_table_if_changed(inner);
                     return true;
                 }
-                Self::switch_active_table_cell_after_sync(inner, block_id, pr, pc, saved_vscroll);
+                Self::switch_active_table_cell_after_sync(inner, block_id, pr, pc);
                 true
             }
             TableCellKeyAction::ReturnNextRow | TableCellKeyAction::DownEdge => {
@@ -599,14 +617,16 @@ impl LivePreviewBlocksController {
                     (sess.model.row_count(), sess.first_line, sess.last_line)
                 };
                 if row + 1 < rows {
-                    Self::switch_active_table_cell_after_sync(
-                        inner,
-                        block_id,
-                        row + 1,
-                        col,
-                        saved_vscroll,
-                    );
+                    Self::switch_active_table_cell_after_sync(inner, block_id, row + 1, col);
                 } else {
+                    let Some(buffer) = inner.buffer.upgrade() else {
+                        return false;
+                    };
+                    if Self::outside_block_iter(inner, &buffer, false, first_line, last_line)
+                        .is_none()
+                    {
+                        return true;
+                    }
                     Self::writeback_active_table_if_changed(inner);
                     let final_last = inner
                         .state
@@ -632,14 +652,16 @@ impl LivePreviewBlocksController {
                     (sess.first_line, sess.last_line)
                 };
                 if row > 0 {
-                    Self::switch_active_table_cell_after_sync(
-                        inner,
-                        block_id,
-                        row - 1,
-                        col,
-                        saved_vscroll,
-                    );
+                    Self::switch_active_table_cell_after_sync(inner, block_id, row - 1, col);
                 } else {
+                    let Some(buffer) = inner.buffer.upgrade() else {
+                        return false;
+                    };
+                    if Self::outside_block_iter(inner, &buffer, true, first_line, last_line)
+                        .is_none()
+                    {
+                        return true;
+                    }
                     Self::writeback_active_table_if_changed(inner);
                     Self::close_table_editor_inner(inner, false, false);
                     Self::place_cursor_outside_block(inner, true, first_line, last_line);
@@ -654,7 +676,6 @@ impl LivePreviewBlocksController {
         block_id: u64,
         next_row: usize,
         next_col: usize,
-        saved_vscroll: Option<f64>,
     ) {
         let prev_and_next = {
             let mut st = inner.state.borrow_mut();
@@ -699,9 +720,6 @@ impl LivePreviewBlocksController {
         Self::writeback_active_table_if_changed(inner);
         Self::sync_action_bar_state(inner);
         Self::notify_format_context_changed(inner, true);
-        if let Some(y) = saved_vscroll {
-            Self::pin_outer_scroll(inner, y);
-        }
     }
 
     pub(super) fn handle_table_action(inner: &Rc<LivePreviewBlocksInner>, action: TableAction) {
@@ -714,7 +732,7 @@ impl LivePreviewBlocksController {
         if inner.state.borrow().code_session.is_some() {
             Self::close_code_editor_inner(inner, true, false);
         }
-        let saved_vscroll = inner.scrolled.upgrade().map(|s| s.vadjustment().value());
+        Self::preserve_viewport_inner(inner);
 
         let Some(block_id) = inner
             .state
@@ -775,9 +793,6 @@ impl LivePreviewBlocksController {
             card.apply_optimistic_model(&model, Some((nr, nc)));
             Self::writeback_active_table_if_changed(inner);
             Self::sync_action_bar_state(inner);
-            if let Some(y) = saved_vscroll {
-                Self::pin_outer_scroll(inner, y);
-            }
         }
     }
 
@@ -1261,40 +1276,14 @@ fn map_table_cell_cursor_to_outer(
         let _ = line_end_it.forward_to_line_end();
     }
     let line_text = buffer.text(&line_start_it, &line_end_it, true);
-    let chars: Vec<char> = line_text.chars().collect();
-    let mut pipes: Vec<usize> = Vec::new();
-    let mut escaped = false;
-    for (i, &ch) in chars.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '|' {
-            pipes.push(i);
-        }
-    }
-    let cell_span = if pipes.len() >= 2 && col + 1 < pipes.len() {
-        let raw_start = pipes[col] + 1;
-        let raw_end = pipes[col + 1];
-        let mut s = raw_start;
-        while s < raw_end && chars[s].is_whitespace() {
-            s += 1;
-        }
-        let mut e = raw_end;
-        while e > s && chars[e - 1].is_whitespace() {
-            e -= 1;
-        }
-        (s, e)
-    } else {
-        (0, chars.len())
+    let Some((cell_start, cell)) =
+        crate::editor::table_editor_model::source_cell_span(&line_text, col)
+    else {
+        return (line_start_char, line_start_char);
     };
-    let max_len = cell_span.1.saturating_sub(cell_span.0);
-    let total_chars = buffer.char_count().max(0) as usize;
-    let outer_ins = (line_start_char + cell_span.0 + ins_off.min(max_len)).min(total_chars);
-    let outer_bound = (line_start_char + cell_span.0 + bound_off.min(max_len)).min(total_chars);
-    (outer_ins, outer_bound)
+    // The native editor holds raw GFM (including escapes and <br>) so its
+    // character offsets already correspond to the trimmed source cell.
+    let length = cell.chars().count();
+    let to_outer = |offset: usize| line_start_char + cell_start + offset.min(length);
+    (to_outer(ins_off), to_outer(bound_off))
 }

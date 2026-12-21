@@ -26,6 +26,31 @@ const FAST_HIGHLIGHT_DEBOUNCE_MS: u64 = 45;
 const SLOW_HIGHLIGHT_DEBOUNCE_MS: u64 = 180;
 
 /// 无损围栏代码块纯文本模型（严格只接受顶级 0–3 空格缩进的 ```` ``` ```` / `~~~` 围栏块，豁免缩进代码块）。
+pub(crate) fn is_undo_or_redo_shortcut(keyval: gdk::Key, state: gdk::ModifierType) -> bool {
+    state.contains(gdk::ModifierType::CONTROL_MASK)
+        && !state.intersects(
+            gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK
+                | gdk::ModifierType::META_MASK,
+        )
+        && matches!(
+            keyval,
+            gdk::Key::z | gdk::Key::Z | gdk::Key::y | gdk::Key::Y
+        )
+}
+
+pub(crate) fn offer_history_key_to_ime(
+    controller: &gtk4::EventControllerKey,
+    view: &gtk4::TextView,
+) -> glib::Propagation {
+    if let Some(event) = controller.current_event() {
+        view.im_context_filter_keypress(&event);
+    }
+    // If the IME declines the key, GTK would otherwise bubble a failed
+    // inner undo to the outer TextView's native history action.
+    glib::Propagation::Stop
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FencedCodeModel {
     fence_char: char,
@@ -603,10 +628,13 @@ impl InlineCodeBlockEditor {
             key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
             let weak_inner = Rc::downgrade(&inner);
             let weak_tv = tv.downgrade();
-            key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
+            key_ctrl.connect_key_pressed(move |controller, keyval, _, state| {
                 let (Some(inner), Some(tv)) = (weak_inner.upgrade(), weak_tv.upgrade()) else {
                     return glib::Propagation::Proceed;
                 };
+                if inner.preedit_active.get() && is_undo_or_redo_shortcut(keyval, state) {
+                    return offer_history_key_to_ime(controller, &tv);
+                }
                 Self::handle_key_pressed_inner(&inner, &tv, keyval, state)
             });
             tv.add_controller(key_ctrl.clone());
@@ -875,6 +903,9 @@ impl InlineCodeBlockEditor {
         if ctrl && !alt && !super_or_meta {
             let is_z = matches!(keyval, gdk::Key::z | gdk::Key::Z);
             let is_y = matches!(keyval, gdk::Key::y | gdk::Key::Y);
+            if inner.preedit_active.get() && (is_z || is_y) {
+                return glib::Propagation::Proceed;
+            }
             if is_z && !shift && !buf.can_undo() {
                 if let Some(cb) = inner.callbacks.borrow().as_ref().map(|c| c.on_key.clone())
                     && cb(inner.block_id, CodeBlockKeyAction::UndoExternal)

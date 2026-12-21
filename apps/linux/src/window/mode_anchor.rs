@@ -74,9 +74,10 @@ impl EditAnchorGuard {
         Rc::new(Self::default())
     }
 
-    #[cfg(test)]
-    pub fn is_active(&self) -> bool {
-        self.active.borrow().is_some()
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+            .try_borrow()
+            .map_or(true, |active| active.is_some())
     }
 
     pub fn cancel(&self) {

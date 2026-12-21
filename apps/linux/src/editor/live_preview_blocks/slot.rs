@@ -22,7 +22,8 @@ mod slot_imp {
         pub target_width: Cell<i32>,
         pub max_viewport_width: Cell<i32>,
         pub max_viewport_height: Cell<i32>,
-        pub full_height: Cell<i32>,
+        pub measured_full_height: Cell<i32>,
+        pub notified_full_height: Cell<i32>,
         pub child_y_offset: Cell<i32>,
         pub on_height_changed: RefCell<Option<Rc<dyn Fn()>>>,
     }
@@ -34,7 +35,8 @@ mod slot_imp {
                 target_width: Cell::new(640),
                 max_viewport_width: Cell::new(0),
                 max_viewport_height: Cell::new(0),
-                full_height: Cell::new(24),
+                measured_full_height: Cell::new(24),
+                notified_full_height: Cell::new(24),
                 child_y_offset: Cell::new(0),
                 on_height_changed: RefCell::new(None),
             }
@@ -78,7 +80,7 @@ mod slot_imp {
                 _ => {
                     let (min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, w);
                     let full_h = nat_h.max(min_h).max(20);
-                    self.full_height.set(full_h);
+                    self.measured_full_height.set(full_h);
                     let max_vh = self.max_viewport_height.get();
                     let clamped_nat = if max_vh > 0 {
                         full_h.min(max_vh).max(1)
@@ -103,9 +105,10 @@ mod slot_imp {
                 let _ = child.measure(gtk4::Orientation::Horizontal, -1);
                 let (min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, width);
                 let full_h = nat_h.max(min_h).max(height);
-                let prev_h = self.full_height.replace(full_h);
+                self.measured_full_height.set(full_h);
+                let prev_h = self.notified_full_height.replace(full_h);
                 if prev_h != full_h
-                    && let Some(cb) = self.on_height_changed.borrow().as_ref()
+                    && let Some(cb) = self.on_height_changed.borrow().clone()
                 {
                     cb();
                 }
@@ -153,7 +156,8 @@ impl LiveBlockSlot {
             old.unparent();
         }
         imp.child_y_offset.set(0);
-        imp.full_height.set(0);
+        imp.measured_full_height.set(0);
+        imp.notified_full_height.set(0);
         self.set_visible(false);
     }
 
@@ -225,7 +229,7 @@ impl LiveBlockSlot {
         };
         let (min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, w);
         let full_h = nat_h.max(min_h).max(20);
-        self.imp().full_height.set(full_h);
+        self.imp().measured_full_height.set(full_h);
         full_h
     }
 }

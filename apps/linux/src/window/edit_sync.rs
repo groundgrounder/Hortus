@@ -58,6 +58,7 @@ impl WindowInner {
             session,
             completion,
             live_preview,
+            live_preview_blocks,
             readonly_source,
         ) = {
             let st = self.state.borrow();
@@ -73,6 +74,7 @@ impl WindowInner {
                 tab.session.clone(),
                 tab.completion.clone(),
                 tab.live_preview.clone(),
+                tab.live_preview_blocks.clone(),
                 tab.is_readonly_source(),
             )
         };
@@ -171,6 +173,7 @@ impl WindowInner {
 
         {
             let weak = Rc::downgrade(self);
+            let live_blocks_ins = live_preview_blocks.clone();
             let edit_state_ins = edit_state.clone();
             let session_ins = Arc::clone(&session);
             let weak_buf = edit_buffer.downgrade();
@@ -194,6 +197,7 @@ impl WindowInner {
                     let res =
                         commit_insert_to_session(&mut edit, &session_ins, location.offset(), text);
                     if matches!(res, EditCommitOutcome::Committed) {
+                        live_blocks_ins.set_current_revision(edit.revision);
                         schedule_note_edited(&win, &edit_state_ins, &mut edit);
                     }
                     res
@@ -228,6 +232,7 @@ impl WindowInner {
 
         {
             let weak = Rc::downgrade(self);
+            let live_blocks_del = live_preview_blocks.clone();
             let edit_state_del = edit_state.clone();
             let session_del = Arc::clone(&session);
             let weak_buf = edit_buffer.downgrade();
@@ -243,6 +248,7 @@ impl WindowInner {
                         end.offset(),
                     );
                     if matches!(res, EditCommitOutcome::Committed) {
+                        live_blocks_del.set_current_revision(edit.revision);
                         schedule_note_edited(&win, &edit_state_del, &mut edit);
                     }
                     res

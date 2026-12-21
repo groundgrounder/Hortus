@@ -14,10 +14,15 @@ use gtk4::graphene;
 use gtk4::prelude::*;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once, Weak};
 use std::time::Duration;
 
 /// 在测试区间内监听 GTK / GDK / GLib / Adwaita 的 Warning 与 Critical 日志，结束时可断言零告警。
+type LogMessages = Mutex<Vec<String>>;
+static STRUCTURED_LOGS: Mutex<Vec<Weak<LogMessages>>> = Mutex::new(Vec::new());
+static STRUCTURED_LOG_WRITER: Once = Once::new();
+const LOG_DOMAINS: [&str; 6] = ["Gtk", "Gdk", "GLib", "GLib-GObject", "Adwaita", "Pango"];
+
 pub(crate) struct GtkLogGuard {
     messages: Arc<Mutex<Vec<String>>>,
     handlers: Vec<(&'static str, glib::LogHandlerId)>,
@@ -26,12 +31,46 @@ pub(crate) struct GtkLogGuard {
 impl GtkLogGuard {
     pub(crate) fn install() -> Self {
         let messages = Arc::new(Mutex::new(Vec::new()));
-        let domains = ["Gtk", "Gdk", "GLib", "GLib-GObject", "Adwaita", "Pango"];
+        STRUCTURED_LOG_WRITER.call_once(|| {
+            glib::log_set_writer_func(|level, fields| {
+                if matches!(
+                    level,
+                    glib::LogLevel::Warning | glib::LogLevel::Critical | glib::LogLevel::Error
+                ) {
+                    let field = |key| {
+                        fields
+                            .iter()
+                            .find(|field| field.key() == key)
+                            .and_then(|field| field.value_str())
+                    };
+                    if let Some(domain) =
+                        field("GLIB_DOMAIN").filter(|domain| LOG_DOMAINS.contains(domain))
+                    {
+                        let message = field("MESSAGE").unwrap_or_default();
+                        let mut listeners = STRUCTURED_LOGS.lock().unwrap();
+                        listeners.retain(|listener| {
+                            let Some(sink) = listener.upgrade() else {
+                                return false;
+                            };
+                            sink.lock()
+                                .unwrap()
+                                .push(format!("[{domain}:{level:?}] {message}"));
+                            true
+                        });
+                    }
+                }
+                glib::log_writer_default(level, fields)
+            });
+        });
+        STRUCTURED_LOGS
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&messages));
         let levels = glib::LogLevels::LEVEL_CRITICAL
             | glib::LogLevels::LEVEL_WARNING
             | glib::LogLevels::LEVEL_ERROR;
-        let mut handlers = Vec::with_capacity(domains.len());
-        for domain in domains {
+        let mut handlers = Vec::with_capacity(LOG_DOMAINS.len());
+        for domain in LOG_DOMAINS {
             let sink = Arc::clone(&messages);
             let id =
                 glib::log_set_handler(Some(domain), levels, false, false, move |dom, lvl, msg| {

@@ -37,9 +37,9 @@ impl LivePreviewBlocksController {
         if !view.is_editable() {
             return;
         }
-        let saved_vscroll = pin_scroll
-            .then(|| inner.scrolled.upgrade().map(|s| s.vadjustment().value()))
-            .flatten();
+        if pin_scroll {
+            Self::preserve_inline_height_change(inner, block_id);
+        }
 
         if inner.state.borrow().table_session.is_some() {
             Self::close_table_editor_inner(inner, true, false);
@@ -61,9 +61,6 @@ impl LivePreviewBlocksController {
                     .and_then(|b| b.code_editor.clone());
                 if let Some(ed) = editor {
                     ed.activate(cursor_char_offset);
-                    if let Some(y) = saved_vscroll {
-                        Self::pin_outer_scroll(inner, y);
-                    }
                 }
                 return;
             }
@@ -105,7 +102,10 @@ impl LivePreviewBlocksController {
         let Some(model) = FencedCodeModel::parse(&raw_slice) else {
             return;
         };
-        let synced_body = editor.current_code();
+        let synced_body = model.body().to_owned();
+        if editor.current_code() != synced_body {
+            editor.reset_code_and_rehighlight(&synced_body);
+        }
         let anchor_mark = buffer.create_mark(None, &start_iter, true);
 
         {
@@ -123,6 +123,7 @@ impl LivePreviewBlocksController {
                 last_line,
                 anchor_mark,
                 source_fingerprint,
+                synced_source: raw_slice,
                 same_kind_ordinal,
                 model,
                 synced_body,
@@ -133,9 +134,6 @@ impl LivePreviewBlocksController {
         }
         editor.activate(cursor_char_offset);
         Self::notify_format_context_changed(inner, true);
-        if let Some(y) = saved_vscroll {
-            Self::pin_outer_scroll(inner, y);
-        }
     }
 
     pub(super) fn writeback_active_code_if_changed(inner: &Rc<LivePreviewBlocksInner>) -> bool {
@@ -210,6 +208,7 @@ impl LivePreviewBlocksController {
                     && sess.block_id == block_id
                     && let Some(body) = body_opt.take()
                 {
+                    sess.synced_source = serialized.clone();
                     if via_undo {
                         sess.last_line = new_last_line;
                         sess.synced_body = body;
@@ -313,14 +312,35 @@ impl LivePreviewBlocksController {
         commit_draft: bool,
         return_focus_to_edit_view: bool,
     ) {
-        if inner.state.borrow().code_session.is_none() {
-            return;
+        let range = inner
+            .state
+            .borrow()
+            .code_session
+            .as_ref()
+            .map(|s| (s.first_line, s.last_line));
+        let Some((first, last)) = range else { return };
+        if return_focus_to_edit_view {
+            Self::preserve_inline_exit(inner, first, last);
         }
-        let saved_vscroll = inner.scrolled.upgrade().map(|s| s.vadjustment().value());
 
         if commit_draft {
             Self::writeback_active_code_if_changed(inner);
+            let id = inner
+                .state
+                .borrow()
+                .code_session
+                .as_ref()
+                .map(|s| s.block_id);
+            if id.is_some_and(|id| Self::code_has_uncommitted_draft(inner, id)) {
+                return;
+            }
         }
+        let exit_range = inner
+            .state
+            .borrow()
+            .code_session
+            .as_ref()
+            .map(|s| (s.first_line, s.last_line));
 
         let (editor_and_synced, anchor_mark) = {
             let mut st = inner.state.borrow_mut();
@@ -353,11 +373,8 @@ impl LivePreviewBlocksController {
             }
         }
 
-        if return_focus_to_edit_view && let Some(view) = inner.view.upgrade() {
-            view.grab_focus();
-            if let Some(y) = saved_vscroll {
-                Self::pin_outer_scroll(inner, y);
-            }
+        if return_focus_to_edit_view && let Some((first, last)) = exit_range {
+            Self::focus_after_inline_close(inner, first, last);
         }
         Self::notify_format_context_changed(inner, true);
     }
@@ -504,6 +521,7 @@ impl LivePreviewBlocksController {
         line_count_changed: bool,
     ) {
         if line_count_changed {
+            Self::preserve_inline_height_change(inner, block_id);
             Self::schedule_reposition_inner(inner);
         }
         Self::schedule_code_idle_sync(inner, block_id);

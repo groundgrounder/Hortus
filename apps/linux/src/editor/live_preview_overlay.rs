@@ -137,6 +137,7 @@ pub(crate) struct OverlayLayoutKey {
     pub(crate) right_margin: i32,
     pub(crate) top_margin: i32,
     pub(crate) vadj_upper_px: i32,
+    pub(crate) layout_gen: u64,
 }
 
 /// 预采样缓存的可视区（含上下半屏过扫描）装饰几何，全部采用缓冲坐标以便滚动帧零开销平移绘制。
@@ -256,6 +257,7 @@ pub(crate) fn sample_live_preview_overlay_cache(
         right_margin,
         top_margin,
         vadj_upper_px,
+        layout_gen: 0,
     };
 
     let mut active_callout_kind = detect_preceding_callout_kind(buffer, runs, first_line);
@@ -499,6 +501,7 @@ pub(crate) fn draw_live_preview_overlay_cached(
     height: i32,
     view: &gtk4::TextView,
     cache: &CachedOverlayGeometry,
+    layout_gen: u64,
 ) -> bool {
     #[cfg(test)]
     {
@@ -534,6 +537,10 @@ pub(crate) fn draw_live_preview_overlay_cached(
         || cache.layout_key.left_margin != left_margin
         || cache.layout_key.right_margin != right_margin
         || cache.layout_key.top_margin != top_margin
+        || cache.layout_key.layout_gen != layout_gen
+        || view.vadjustment().is_some_and(|adj| {
+            (adj.upper() - f64::from(cache.layout_key.vadj_upper_px)).abs() > 1.0
+        })
     {
         #[cfg(test)]
         OVERLAY_SKIPPED_STALE_COUNT.with(|c| c.set(c.get().saturating_add(1)));

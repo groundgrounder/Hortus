@@ -18,6 +18,7 @@ use crate::editor::live_preview_math::{
 use crate::editor::live_preview_overlay::{
     CachedOverlayGeometry, draw_live_preview_overlay_cached, sample_live_preview_overlay_cache,
 };
+use crate::editor::viewport_anchor::EditViewportAnchor;
 use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
 use crate::platform::style::shift_applied_runs_for_delete;
 use crate::platform::typography::{
@@ -93,6 +94,7 @@ pub enum LivePreviewBlockEvent {
         active_lines: Option<(usize, usize)>,
         find_exposed: Option<(usize, usize)>,
     },
+    InlineLayoutChanged,
     BufferLinesEdited {
         first_line: usize,
         last_affected_line: usize,
@@ -110,11 +112,12 @@ struct LivePreviewState {
     preedit_gen: u64,
     preedit_line_range: Option<(usize, usize)>,
     preedit_sync_source: Option<glib::SourceId>,
-    pending_deferred_runs: bool,
+    pending_deferred_dirty_lines: Option<(usize, usize)>,
     pending_deferred_inline_math: bool,
     pending_deferred_refold: bool,
     preedit_listeners: Vec<PreeditListener>,
     overlay_cache: CachedOverlayGeometry,
+    overlay_layout_gen: u64,
     overlay_resample_source: Option<glib::SourceId>,
     typography_resample_source: Option<glib::SourceId>,
     runs: Vec<(usize, usize, u32)>,
@@ -145,11 +148,12 @@ impl Default for LivePreviewState {
             preedit_gen: 0,
             preedit_line_range: None,
             preedit_sync_source: None,
-            pending_deferred_runs: false,
+            pending_deferred_dirty_lines: None,
             pending_deferred_inline_math: false,
             pending_deferred_refold: false,
             preedit_listeners: Vec::new(),
             overlay_cache: CachedOverlayGeometry::default(),
+            overlay_layout_gen: 0,
             overlay_resample_source: None,
             typography_resample_source: None,
             runs: Vec::new(),
@@ -225,10 +229,14 @@ struct LivePreviewInner {
     state: RefCell<LivePreviewState>,
     handlers: RefCell<LivePreviewHandlers>,
     reentrant_guard: Cell<bool>,
+    viewport_anchor: Rc<EditViewportAnchor>,
+    pause_cursor_reflow: Cell<bool>,
     #[cfg(test)]
     in_preedit_callback: Cell<bool>,
     #[cfg(test)]
     preedit_sync_reentrant_ops: Cell<usize>,
+    #[cfg(test)]
+    last_preedit_dirty_line_count: Cell<usize>,
 }
 
 impl Drop for LivePreviewInner {
@@ -330,6 +338,10 @@ impl LiveLineTagSet {
     }
 }
 
+fn merge_dirty_lines(range: &mut Option<(usize, usize)>, first: usize, last: usize) {
+    *range = Some(range.map_or((first, last), |(a, b)| (a.min(first), b.max(last))));
+}
+
 fn shift_line_range_for_insert(
     range: &mut Option<(usize, usize)>,
     edited_line: usize,
@@ -404,10 +416,14 @@ impl LivePreviewController {
                 state: RefCell::new(LivePreviewState::default()),
                 handlers: RefCell::new(LivePreviewHandlers::default()),
                 reentrant_guard: Cell::new(false),
+                viewport_anchor: Rc::new(EditViewportAnchor::default()),
+                pause_cursor_reflow: Cell::new(false),
                 #[cfg(test)]
                 in_preedit_callback: Cell::new(false),
                 #[cfg(test)]
                 preedit_sync_reentrant_ops: Cell::new(0),
+                #[cfg(test)]
+                last_preedit_dirty_line_count: Cell::new(0),
             }),
         }
     }
@@ -422,6 +438,7 @@ impl LivePreviewController {
         self.teardown();
 
         self.inner.view.set(Some(view));
+        self.inner.viewport_anchor.bind(view, scrolled);
         self.inner.buffer.set(Some(buffer));
         self.inner.overlay_area.set(Some(overlay_area));
         let table = buffer.tag_table();
@@ -652,6 +669,7 @@ impl LivePreviewController {
                     if let Some(area) = inner.overlay_area.upgrade() {
                         area.queue_draw();
                     }
+                    inner.viewport_anchor.settle_soon();
                     Self::schedule_overlay_resample_inner(&inner);
                 }
             });
@@ -659,8 +677,14 @@ impl LivePreviewController {
         }
         {
             let weak = Rc::downgrade(&self.inner);
-            let id = vadj.connect_changed(move |_| {
+            let upper = Cell::new(vadj.upper());
+            let id = vadj.connect_changed(move |adj| {
                 if let Some(inner) = weak.upgrade() {
+                    if (adj.upper() - upper.get()).abs() > 1.0 {
+                        upper.set(adj.upper());
+                        Self::invalidate_overlay_cache_inner(&inner, true);
+                    }
+                    inner.viewport_anchor.settle_soon();
                     Self::schedule_overlay_resample_inner(&inner);
                 }
             });
@@ -689,6 +713,7 @@ impl LivePreviewController {
                         height,
                         &view,
                         &st.overlay_cache,
+                        st.overlay_layout_gen,
                     )
                 };
                 if needs_resample {
@@ -711,6 +736,7 @@ impl LivePreviewController {
         if !changed {
             return;
         }
+        self.inner.viewport_anchor.cancel();
         // 切入/退出源码模式时强制归零 preedit_active，防止组合态滞留
         Self::clear_preedit_flag_now(&self.inner);
         if !enabled {
@@ -720,7 +746,7 @@ impl LivePreviewController {
                 st.find_exposed = None;
                 st.folded_any = false;
                 st.owned_block_ranges.clear();
-                st.pending_deferred_runs = false;
+                st.pending_deferred_dirty_lines = None;
                 st.pending_deferred_inline_math = false;
                 st.pending_deferred_refold = false;
                 st.overlay_cache.clear();
@@ -820,6 +846,11 @@ impl LivePreviewController {
     }
 
     #[cfg(test)]
+    pub(crate) fn last_preedit_dirty_line_count(&self) -> usize {
+        self.inner.last_preedit_dirty_line_count.get()
+    }
+
+    #[cfg(test)]
     pub fn resample_overlay_now_for_test(&self) {
         Self::rebuild_overlay_cache_inner(&self.inner);
     }
@@ -840,9 +871,6 @@ impl LivePreviewController {
             };
             st.runs.clear();
             st.runs.extend_from_slice(new_runs);
-            if st.enabled && st.preedit_active {
-                st.pending_deferred_runs = true;
-            }
             (st.enabled, st.preedit_active, st.folded_any, dirty)
         };
         if !enabled {
@@ -850,7 +878,14 @@ impl LivePreviewController {
             return;
         }
         if preedit {
-            // F-IME2：组合态活跃期间暂缓对缓冲标签的破坏性改写，待组合结束合并补刷一次
+            if let Some((first, last)) = dirty_char_span {
+                let line_at = |offset| buffer.iter_at_offset(offset as i32).line() as usize;
+                merge_dirty_lines(
+                    &mut self.inner.state.borrow_mut().pending_deferred_dirty_lines,
+                    line_at(first.min(total_chars)),
+                    line_at(last.min(total_chars)),
+                );
+            }
             return;
         }
         sync_first_line_no_top_pad(&buffer);
@@ -1065,7 +1100,29 @@ impl LivePreviewController {
         Self::queue_draw_inner(&self.inner);
     }
 
-    /// 判断鼠标点击坐标（`edit_view` 控件坐标）是否命中任务列表复选框（兼容非活动行绘制的 `☐`/`☑` 与活动行源码 `- [ ]`）。
+    pub(crate) fn viewport_anchor(&self) -> &Rc<EditViewportAnchor> {
+        &self.inner.viewport_anchor
+    }
+
+    pub(crate) fn preserve_viewport(&self) {
+        if self.is_enabled() {
+            Self::preserve_viewport_inner(&self.inner, None);
+        }
+    }
+
+    pub(crate) fn pause_cursor_reflow(&self, pause: bool) {
+        self.inner.pause_cursor_reflow.set(pause);
+        if !pause {
+            Self::sync_active_lines_inner(&self.inner);
+        }
+    }
+
+    fn preserve_viewport_inner(inner: &Rc<LivePreviewInner>, iter: Option<&gtk4::TextIter>) {
+        let occupied = inner.state.borrow().owned_block_ranges.clone();
+        inner.viewport_anchor.preserve(iter, &occupied);
+    }
+
+    /// 命中首视觉行的任务框，源码模式和保护区交给原生光标处理。
     pub fn hit_test_task_checkbox(&self, x: f64, y: f64) -> Option<usize> {
         let view = self.inner.view.upgrade()?;
         let buffer = self.inner.buffer.upgrade()?;
@@ -1085,19 +1142,22 @@ impl LivePreviewController {
             .position(|c| c == '[')
             .map(|rel| start_local + rel)?;
 
-        let (enabled, active, exposed, owned_by_block) = {
+        let (active, exposed) = {
             let st = self.inner.state.borrow();
-            (
-                st.enabled,
-                st.active_lines,
-                st.find_exposed,
-                is_line_in_ranges(line_idx, &st.owned_block_ranges),
-            )
+            if !st.enabled
+                || is_line_in_ranges(line_idx, &st.owned_block_ranges)
+                || is_line_in_protected_block(
+                    runs_for_line(&st.runs, line_start, line_start + line_text.chars().count()),
+                    &line_iter,
+                    self.inner.codeblock_tag.upgrade().as_ref(),
+                    self.inner.frontmatter_tag.upgrade().as_ref(),
+                )
+            {
+                return None;
+            }
+            (st.active_lines, st.find_exposed)
         };
-        if owned_by_block {
-            return None;
-        }
-        let expanded = !enabled || is_line_expanded(line_idx, active, exposed);
+        let expanded = is_line_expanded(line_idx, active, exposed);
         let (left_char, right_char) = if expanded {
             (
                 line_start + start_local,
@@ -1127,7 +1187,9 @@ impl LivePreviewController {
         } else {
             r_left.x() + r_left.height().max(18) + 6
         };
-        if bx >= min_x && bx <= max_x {
+        if (min_x..=max_x).contains(&bx)
+            && (r_left.y() - 2..=r_left.y() + r_left.height() + 2).contains(&by)
+        {
             Some(line_start + box_local)
         } else {
             None
@@ -1151,6 +1213,7 @@ impl LivePreviewController {
     }
 
     pub fn teardown(&self) {
+        self.inner.viewport_anchor.unbind();
         self.inner.handlers.borrow_mut().disconnect_all();
         if let Some(area) = self.inner.overlay_area.upgrade() {
             area.unset_draw_func();
@@ -1211,7 +1274,7 @@ impl LivePreviewController {
         }
         st.preedit_active = false;
         st.preedit_line_range = None;
-        st.pending_deferred_runs = false;
+        st.pending_deferred_dirty_lines = None;
         st.pending_deferred_inline_math = false;
         st.pending_deferred_refold = false;
         st.preedit_listeners.clear();
@@ -1259,6 +1322,7 @@ impl LivePreviewController {
         let was_valid = {
             let mut st = inner.state.borrow_mut();
             let prev = st.overlay_cache.valid;
+            st.overlay_layout_gen = st.overlay_layout_gen.wrapping_add(1);
             st.overlay_cache.invalidate();
             prev
         };
@@ -1301,30 +1365,38 @@ impl LivePreviewController {
         let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
             return;
         };
-        let mut st = inner.state.borrow_mut();
-        if !st.enabled {
-            st.overlay_cache.clear();
-            return;
-        }
-        let LivePreviewState {
-            ref mut overlay_cache,
-            ref runs,
-            ref inline_math,
-            active_lines,
-            find_exposed,
-            ref owned_block_ranges,
-            ..
-        } = *st;
+        let (mut cache, runs, inline_math, active_lines, find_exposed, owned, generation) = {
+            let mut st = inner.state.borrow_mut();
+            if !st.enabled {
+                st.overlay_cache.clear();
+                return;
+            }
+            let cache = std::mem::take(&mut st.overlay_cache);
+            (
+                cache,
+                st.runs.clone(),
+                st.inline_math.clone(),
+                st.active_lines,
+                st.find_exposed,
+                st.owned_block_ranges.clone(),
+                st.overlay_layout_gen,
+            )
+        };
         sample_live_preview_overlay_cache(
-            overlay_cache,
+            &mut cache,
             &view,
             &buffer,
-            runs,
-            inline_math,
+            &runs,
+            &inline_math,
             active_lines,
             find_exposed,
-            owned_block_ranges,
+            &owned,
         );
+        cache.layout_key.layout_gen = generation;
+        let mut st = inner.state.borrow_mut();
+        if st.enabled && generation == st.overlay_layout_gen {
+            st.overlay_cache = cache;
+        }
     }
 
     fn emit_block_event(inner: &Rc<LivePreviewInner>, event: LivePreviewBlockEvent) {
@@ -1448,12 +1520,12 @@ impl LivePreviewController {
             };
             let (dr, dm, dref) = if !active {
                 (
-                    std::mem::take(&mut st.pending_deferred_runs),
+                    st.pending_deferred_dirty_lines.take(),
                     std::mem::take(&mut st.pending_deferred_inline_math),
                     std::mem::take(&mut st.pending_deferred_refold),
                 )
             } else {
-                (false, false, false)
+                (None, false, false)
             };
             (active, st.enabled, range, dr, dm, dref)
         };
@@ -1499,15 +1571,25 @@ impl LivePreviewController {
                     find_exposed,
                 },
             );
+            #[cfg(test)]
+            inner.last_preedit_dirty_line_count.set(if deferred_refold {
+                buffer.line_count() as usize
+            } else {
+                deferred_runs.map_or(0, |(first, last)| last - first + 1)
+            });
             if deferred_refold {
                 Self::refold_all_non_active(inner);
             } else {
                 Self::sync_active_lines_inner(inner);
-                if deferred_runs {
-                    let total_lines = buffer.line_count().max(1) as usize;
-                    sync_first_line_no_top_pad(&buffer);
-                    Self::refresh_non_active_line_range(inner, &buffer, 0, total_lines - 1);
-                } else if deferred_math {
+                if let Some((first, last)) = deferred_runs {
+                    Self::preserve_viewport_inner(inner, None);
+                    if first == 0 {
+                        sync_first_line_no_top_pad(&buffer);
+                    }
+                    Self::refresh_non_active_line_range(inner, &buffer, first, last);
+                    Self::emit_block_event(inner, LivePreviewBlockEvent::InlineLayoutChanged);
+                }
+                if deferred_math {
                     Self::refresh_inline_math_lines(inner, &buffer);
                 }
             }
@@ -1535,7 +1617,16 @@ impl LivePreviewController {
             shift_line_range_for_insert(&mut st.active_lines, edited_line, added_nl);
             shift_line_range_for_insert(&mut st.find_exposed, edited_line, added_nl);
             if st.enabled && st.preedit_active {
-                st.pending_deferred_runs = true;
+                shift_line_range_for_insert(
+                    &mut st.pending_deferred_dirty_lines,
+                    edited_line,
+                    added_nl,
+                );
+                merge_dirty_lines(
+                    &mut st.pending_deferred_dirty_lines,
+                    edited_line,
+                    edited_line + added_nl,
+                );
             }
             let non_active_edit =
                 st.enabled && !is_line_expanded(edited_line, st.active_lines, st.find_exposed);
@@ -1615,8 +1706,18 @@ impl LivePreviewController {
                     }
                 }
             }
-            if st.enabled && st.preedit_active {
-                st.pending_deferred_runs = true;
+            if st.enabled
+                && st.preedit_active
+                && let Some((line, _, delta)) = span
+            {
+                let max_line = buffer.line_count().max(1) as usize - 1;
+                shift_line_range_for_delete(
+                    &mut st.pending_deferred_dirty_lines,
+                    line,
+                    delta.unsigned_abs(),
+                    max_line,
+                );
+                merge_dirty_lines(&mut st.pending_deferred_dirty_lines, line, line);
             }
             (st.enabled, st.preedit_active, span)
         };
@@ -1657,7 +1758,7 @@ impl LivePreviewController {
     }
 
     fn sync_active_lines_inner(inner: &Rc<LivePreviewInner>) {
-        if inner.reentrant_guard.get() {
+        if inner.reentrant_guard.get() || inner.pause_cursor_reflow.get() {
             return;
         }
         let Some(buffer) = inner.buffer.upgrade() else {
@@ -1691,6 +1792,8 @@ impl LivePreviewController {
             return;
         }
         if !preedit {
+            let caret = buffer.iter_at_mark(&buffer.get_insert());
+            Self::preserve_viewport_inner(inner, Some(&caret));
             Self::invalidate_overlay_cache_inner(inner, true);
         }
         inner.reentrant_guard.set(true);
@@ -1770,6 +1873,8 @@ impl LivePreviewController {
         }
 
         inner.reentrant_guard.set(false);
+        Self::emit_block_event(inner, LivePreviewBlockEvent::InlineLayoutChanged);
+        inner.viewport_anchor.settle_soon();
         Self::queue_draw_inner(inner);
     }
 
@@ -6042,6 +6147,7 @@ Tail paragraph for cursor parking.
                         480,
                         &view,
                         &st.overlay_cache,
+                        st.overlay_layout_gen,
                     )
                 };
                 assert!(drew, "valid cache matching view geometry must draw");
@@ -6167,6 +6273,7 @@ Tail paragraph for cursor parking.
                         480,
                         &view,
                         &st.overlay_cache,
+                        st.overlay_layout_gen,
                     );
                     assert!(
                         !drew,
@@ -6285,6 +6392,7 @@ Tail paragraph for cursor parking.
                         480,
                         &view,
                         &st.overlay_cache,
+                        st.overlay_layout_gen,
                     )
                 };
                 assert!(drew_after_map);

@@ -412,6 +412,14 @@ impl WindowInner {
         edit_pane.append(format_toolbar.root());
         let mode_anchor = crate::window::mode_anchor::EditAnchorGuard::new();
         mode_anchor.bind_user_detectors(&edit_view, &edit_scrolled, &live_preview_blocks);
+        {
+            let guard = Rc::downgrade(&mode_anchor);
+            live_preview
+                .viewport_anchor()
+                .set_mode_switch_check(move || {
+                    guard.upgrade().is_some_and(|guard| guard.is_active())
+                });
+        }
         content_stack.add_named(&edit_pane, Some("edit"));
         content_stack.set_visible_child_name("reading");
 
@@ -779,7 +787,7 @@ impl WindowInner {
                     rel,
                     crate::window::mode_anchor::ModeSwitchAnchor::TOP,
                     scroll_gen,
-                    true,
+                    false,
                     8,
                 );
             }
