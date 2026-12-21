@@ -72,6 +72,10 @@ final class NoteDocument {
     var sourceAnchorViewportOffset: CGFloat?
     /// 阅读态双击切入编辑态时的待激活落点目标（消费后立即清空）。
     var pendingEditingEntryTarget: EditingEntryTarget?
+    /// 源码行号跳转后待消费的行高亮定位请求（异步加载或视图挂载就绪后自动落位并清空，绝不置脏）。
+    var pendingLineReveal: SourceLineReveal?
+    /// 最近一次行号跳转实际钳位后的 1-based 行区间（只读观测，绝不置脏）。
+    var lastRevealedLineRange: ClosedRange<Int>?
     var marked = false
     var knowledgeRenameLocked = false { didSet { if knowledgeRenameLocked != oldValue { syncFormatToolbarLocks() } } }
     @ObservationIgnored private var completingLink = false

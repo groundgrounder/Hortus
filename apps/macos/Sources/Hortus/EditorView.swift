@@ -877,6 +877,10 @@ struct EditorView: View {
                                     workspace.focusPane(effectivePaneID, selecting: path)
                                     workspace.openResolvedLink(path: targetPath, heading: heading)
                                 },
+                                openSourceLink: { rawLink in
+                                    workspace.focusPane(effectivePaneID, selecting: path)
+                                    workspace.openSourceLink(source: path, rawLink: rawLink)
+                                },
                                 showTag: { tag in
                                     workspace.focusPane(effectivePaneID, selecting: path)
                                     workspace.showTag(tag)
@@ -914,6 +918,10 @@ struct EditorView: View {
                          openResolvedLink: { targetPath, heading in
                              workspace.focusPane(effectivePaneID, selecting: path)
                              workspace.openResolvedLink(path: targetPath, heading: heading)
+                         },
+                         openSourceLink: { rawLink in
+                             workspace.focusPane(effectivePaneID, selecting: path)
+                             workspace.openSourceLink(source: path, rawLink: rawLink)
                          },
                          openSourceEntry: readable?.document.map { document in
                              { start, length, viewportOffset, entryTarget in

@@ -318,6 +318,61 @@ final class StandaloneDocumentController: Identifiable {
         }
     }
 
+    func revealHeadingTitle(_ title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let heading = document.headings.first(where: {
+            $0.title.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame
+        }) {
+            revealHeading(heading)
+        } else {
+            showNotice(L10n.string("No heading found for “%@”", trimmed))
+        }
+    }
+
+    func revealLineRange(_ reveal: SourceLineReveal) {
+        if focusSession != nil { exitFocus(restore: false) }
+        let computed = SourceLineUtilities.utf16Range(for: reveal, in: document.text)
+        document.lastRevealedLineRange = computed.clampedStartLine...computed.clampedEndLine
+        document.sourceAnchor = computed.range.location
+        document.sourceSelectionLength = 0
+        document.sourceAnchorViewportOffset = nil
+        document.pendingLineReveal = reveal
+        guard let view = document.mountedTextView else { return }
+        if let coordinator = view.readingCoordinator {
+            coordinator.revealLineRange(reveal)
+        } else if let coordinator = view.editingCoordinator {
+            coordinator.revealLineRange(reveal)
+        }
+    }
+
+    func openSourceLink(_ rawLink: String) {
+        guard let application else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await SourceNavigator.openSourceLink(
+                rawLink: rawLink,
+                sourceFilePath: self.displayPath,
+                standaloneController: self,
+                application: application
+            )
+        }
+    }
+
+    func openWikiLink(target: String, heading: String?) {
+        guard let application else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await SourceNavigator.openWikiLink(
+                sourcePath: self.displayPath,
+                target: target,
+                heading: heading,
+                standaloneController: self,
+                application: application
+            )
+        }
+    }
+
     func toggleView() {
         if focusSession != nil { exitFocus(restore: false) }
         enqueueViewSwitch { [weak self] in await self?.toggleCurrentView() }

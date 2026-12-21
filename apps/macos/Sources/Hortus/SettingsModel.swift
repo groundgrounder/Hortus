@@ -45,6 +45,13 @@ final class SettingsModel {
     var codeFont: String?
     var terminalFont: String?
     var showToolbarLabels = false
+    var externalEditorPresets: [ExternalEditorPresetInfo] = HortusCore.externalEditorPresets()
+    var externalEditorPreset: String = "system"
+    var externalEditorCommand: String = ""
+    var externalEditorArgs: [String] = []
+    var externalEditorArgsText: String = ""
+    var externalEditorProbe: ExternalEditorProbeInfo?
+    var externalEditorValidationError: String?
     var agentCommand = ""
     var agentArgs: [String] = []
     var agentArgsText = ""
@@ -82,6 +89,7 @@ final class SettingsModel {
     var conflict = false
     @ObservationIgnored var loginPathOverride: String?
     @ObservationIgnored private var probeTask: Task<Void, Never>?
+    @ObservationIgnored private var externalEditorProbeTask: Task<Void, Never>?
     @ObservationIgnored private var agentScanTask: Task<Void, Never>?
     @ObservationIgnored private var loginPath: String?
     @ObservationIgnored private var loaded = false
@@ -174,12 +182,16 @@ final class SettingsModel {
         loading = true
         defer { loading = false }
         do {
-            let info = try await Task.detached { try core.editableConfigStructured() }.value
+            let (info, editorConfig) = try await Task.detached {
+                (try core.editableConfigStructured(), try core.externalEditorConfig())
+            }.value
             apply(info)
+            applyExternalEditor(editorConfig)
             loaded = true
             statusMessage = nil
             statusIsError = false
             envValidationError = nil
+            externalEditorValidationError = nil
             conflict = false
         } catch {
             statusMessage = AgentProtocolBridge.localizeError(error)
@@ -189,6 +201,7 @@ final class SettingsModel {
         refreshCLIStatus()
         refreshDetectedAgents()
         scheduleProbe()
+        scheduleExternalEditorProbe()
     }
 
     var selectedProfileName: String {
@@ -501,6 +514,134 @@ final class SettingsModel {
         fontsLoading = false
     }
 
+    func selectExternalEditorPreset(_ id: String) {
+        externalEditorPreset = id
+        externalEditorValidationError = nil
+        if id == "system" {
+            externalEditorCommand = ""
+            externalEditorArgs = []
+            externalEditorArgsText = ""
+            externalEditorProbe = nil
+            return
+        }
+        if let preset = externalEditorPresets.first(where: { $0.id == id }) {
+            externalEditorCommand = preset.command
+            externalEditorArgs = preset.args
+            externalEditorArgsText = AgentProtocolBridge.formatArguments(preset.args)
+        } else if id == "custom" {
+            if externalEditorArgs.isEmpty {
+                externalEditorArgs = ["{file}"]
+                externalEditorArgsText = "{file}"
+            }
+        }
+        scheduleExternalEditorProbe()
+    }
+
+    func updateExternalEditorArgsFromText(_ raw: String) {
+        externalEditorArgsText = raw
+        externalEditorArgs = AgentProtocolBridge.parseArguments(raw)
+        externalEditorValidationError = nil
+        scheduleExternalEditorProbe()
+    }
+
+    func currentExternalEditorConfig() -> ExternalEditorConfigInfo {
+        if externalEditorPreset == "system" {
+            return ExternalEditorConfigInfo(preset: nil, command: nil, args: [], configured: false)
+        }
+        let trimmedCmd = externalEditorCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ExternalEditorConfigInfo(
+            preset: externalEditorPreset,
+            command: trimmedCmd.isEmpty ? nil : trimmedCmd,
+            args: externalEditorArgs,
+            configured: true
+        )
+    }
+
+    func validateExternalEditorForSave() -> Result<ExternalEditorConfigInfo, ValidationError> {
+        let config = currentExternalEditorConfig()
+        guard config.configured else {
+            return .success(config)
+        }
+        guard let cmd = config.command, !cmd.isEmpty else {
+            return .failure(ValidationError(message: L10n.macErrorKey("external_editor.command_missing")))
+        }
+        if cmd.contains("\0") || config.args.contains(where: { $0.contains("\0") }) {
+            return .failure(ValidationError(message: L10n.macErrorKey("external_editor.invalid_argument")))
+        }
+        if cmd.contains("/") && !cmd.hasPrefix("/") {
+            return .failure(ValidationError(message: L10n.macErrorKey("external_editor.command_not_absolute")))
+        }
+        if !config.args.contains(where: { $0.contains("{file}") }) {
+            return .failure(ValidationError(message: L10n.macErrorKey("external_editor.file_placeholder_missing")))
+        }
+        return .success(config)
+    }
+
+    func scheduleExternalEditorProbe() {
+        externalEditorProbeTask?.cancel()
+        let config = currentExternalEditorConfig()
+        guard config.configured else {
+            externalEditorProbe = nil
+            return
+        }
+        let currentLoginPath = loginPath ?? loginPathOverride
+        externalEditorProbeTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self, let core = application.core else { return }
+            let status = await Task.detached {
+                core.probeExternalEditor(config: config, loginPath: currentLoginPath)
+            }.value
+            guard !Task.isCancelled else { return }
+            externalEditorProbe = status
+        }
+    }
+
+    func chooseExternalEditorCommand() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = L10n.string("Choose")
+        panel.message = L10n.string("Choose an external editor executable")
+        if panel.runModal() == .OK, let url = panel.url {
+            if externalEditorPreset == "system" {
+                externalEditorPreset = "custom"
+            }
+            externalEditorCommand = url.path
+            if externalEditorArgs.isEmpty {
+                externalEditorArgs = ["{file}"]
+                externalEditorArgsText = "{file}"
+            }
+            externalEditorValidationError = nil
+            scheduleExternalEditorProbe()
+        }
+    }
+
+    private func applyExternalEditor(_ config: ExternalEditorConfigInfo) {
+        if !config.configured {
+            externalEditorPreset = "system"
+            externalEditorCommand = ""
+            externalEditorArgs = []
+            externalEditorArgsText = ""
+            externalEditorProbe = nil
+            return
+        }
+        let presetID = config.preset?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "custom"
+        if presetID == "custom" || externalEditorPresets.contains(where: { $0.id == presetID }) {
+            externalEditorPreset = presetID
+        } else {
+            externalEditorPreset = "custom"
+        }
+        if let preset = externalEditorPresets.first(where: { $0.id == externalEditorPreset }) {
+            externalEditorCommand = config.command ?? preset.command
+            externalEditorArgs = config.args.isEmpty ? preset.args : config.args
+        } else {
+            externalEditorCommand = config.command ?? ""
+            externalEditorArgs = config.args
+        }
+        externalEditorArgsText = AgentProtocolBridge.formatArguments(externalEditorArgs)
+    }
+
     private func apply(_ info: EditableConfigFullInfo) {
         configPath = info.configPath
         digest = info.digest
@@ -677,6 +818,17 @@ final class SettingsModel {
             statusIsError = true
             return false
         }
+        let editorToSave: ExternalEditorConfigInfo
+        switch validateExternalEditorForSave() {
+        case let .success(editor):
+            editorToSave = editor
+            externalEditorValidationError = nil
+        case let .failure(err):
+            externalEditorValidationError = err.message
+            statusMessage = err.message
+            statusIsError = true
+            return false
+        }
         // 当原配置含有协议配置档且全部协议配置档与旧配置档均已清空时，不再把 `[agent]` 兼容镜像当作旧单命令写回。
         let clearLegacyMirror = profilesToSave.isEmpty && loadedHadProtocolProfiles
         let input = EditableConfigInputInfo(
@@ -692,27 +844,34 @@ final class SettingsModel {
         do {
             let expected = force ? nil : digest
             let pendingShowToolbarLabels = showToolbarLabels
-            let info = try await Task.detached {
-                try core.saveEditableConfigStructured(
+            let (info, savedEditor) = try await Task.detached {
+                let saved = try core.saveEditableConfigWithEditor(
                     input: input,
                     agentProfiles: profilesToSave,
                     agentDefaultProfile: defaultProfileToSave,
+                    externalEditor: editorToSave,
                     expectedDigest: expected
                 )
+                let reloadedEditor = try core.externalEditorConfig()
+                return (saved, reloadedEditor)
             }.value
             application.applyShowToolbarLabels(pendingShowToolbarLabels)
             apply(info)
+            applyExternalEditor(savedEditor)
             application.applySettings(fontSize: info.fontSize,
                                       defaultView: info.defaultView,
                                       bodyFont: info.bodyFont,
                                       codeFont: info.codeFont,
                                       terminalFont: info.terminalFont)
             application.applyAgentProfiles(info.agentProfiles, defaultProfile: info.agentDefaultProfile)
+            application.applyExternalEditor(savedEditor)
             statusMessage = L10n.string("Settings saved")
             statusIsError = false
             envValidationError = nil
+            externalEditorValidationError = nil
             conflict = false
             scheduleProbe()
+            scheduleExternalEditorProbe()
             return true
         } catch {
             if Self.kind(of: error) == "config.externally_modified" {
@@ -720,7 +879,8 @@ final class SettingsModel {
                 statusMessage = L10n.macErrorKey("config.externally_modified")
                 statusIsError = true
             } else {
-                statusMessage = AgentProtocolBridge.localizeError(error)
+                let msg = Self.kind(of: error).map(L10n.macErrorKey) ?? AgentProtocolBridge.localizeError(error)
+                statusMessage = msg
                 statusIsError = true
             }
             return false

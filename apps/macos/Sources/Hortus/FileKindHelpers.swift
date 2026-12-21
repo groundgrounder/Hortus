@@ -177,6 +177,22 @@ extension L10n {
             return string("The body font name is invalid")
         case "config.code_font_invalid":
             return string("The code font name is invalid")
+        case "external_editor.preset_invalid":
+            return string("External editor preset is invalid.")
+        case "external_editor.command_missing":
+            return string("Enter an editor command.")
+        case "external_editor.command_not_absolute":
+            return string("Editor command with a path must be absolute.")
+        case "external_editor.file_placeholder_missing":
+            return string("Arguments must include {file}.")
+        case "external_editor.invalid_argument":
+            return string("Editor arguments contain invalid characters.")
+        case "external_editor.not_found":
+            return string("Editor command was not found.")
+        case "external_editor.not_executable":
+            return string("Editor command is not executable.")
+        case "external_editor.not_configured":
+            return string("Using system default for unsupported code files")
         default:
             return L10n.errorKey(key)
         }

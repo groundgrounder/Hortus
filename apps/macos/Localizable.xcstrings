@@ -9172,8 +9172,18 @@
     "Open Note List": {
       "comment": "Toolbar menu for choosing an open note",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Open Note List" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "打开笔记列表" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Note List"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开笔记列表"
+          }
+        }
       }
     },
     "Source": {
@@ -9460,6 +9470,358 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前宽度不足，无法继续分栏"
+          }
+        }
+      }
+    },
+    "External Editor": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "External Editor"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部编辑器"
+          }
+        }
+      }
+    },
+    "Editor": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑器"
+          }
+        }
+      }
+    },
+    "System Default": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System Default"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统默认"
+          }
+        }
+      }
+    },
+    "Using system default for unsupported code files": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Using system default for unsupported code files"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他代码文件将使用系统默认应用打开"
+          }
+        }
+      }
+    },
+    "Supports {file}, {line}, {end_line}, and {col} placeholders.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supports {file}, {line}, {end_line}, and {col} placeholders."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支持 {file}、{line}、{end_line}、{col} 占位符。"
+          }
+        }
+      }
+    },
+    "Available: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Available: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可用：%@"
+          }
+        }
+      }
+    },
+    "Choose an external editor executable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an external editor executable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择外部编辑器可执行文件"
+          }
+        }
+      }
+    },
+    "External editor preset is invalid.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "External editor preset is invalid."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部编辑器预设无效。"
+          }
+        }
+      }
+    },
+    "Enter an editor command.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter an editor command."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入编辑器命令。"
+          }
+        }
+      }
+    },
+    "Editor command with a path must be absolute.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor command with a path must be absolute."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "包含路径的编辑器命令必须是绝对路径。"
+          }
+        }
+      }
+    },
+    "Arguments must include {file}.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arguments must include {file}."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "参数模板必须包含 {file}。"
+          }
+        }
+      }
+    },
+    "Editor arguments contain invalid characters.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor arguments contain invalid characters."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑器参数包含无效字符。"
+          }
+        }
+      }
+    },
+    "Editor command was not found.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor command was not found."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "找不到外部编辑器命令。"
+          }
+        }
+      }
+    },
+    "Editor command is not executable.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Editor command is not executable."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部编辑器命令不可执行。"
+          }
+        }
+      }
+    },
+    "Executable files cannot be opened directly. Configure an external editor in Settings.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Executable files cannot be opened directly. Configure an external editor in Settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法直接打开可执行文件，请在设置中配置外部编辑器。"
+          }
+        }
+      }
+    },
+    "Binary or application files cannot be opened from links.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Binary or application files cannot be opened from links."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法从链接打开二进制或应用程序文件。"
+          }
+        }
+      }
+    },
+    "This link scheme is not supported.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This link scheme is not supported."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不支持打开此类链接。"
+          }
+        }
+      }
+    },
+    "File not found: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File not found: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "找不到文件：%@"
+          }
+        }
+      }
+    },
+    "This link points to a folder, not a file.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This link points to a folder, not a file."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该链接指向文件夹，而非文件。"
+          }
+        }
+      }
+    },
+    "Unable to open link": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to open link"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法打开链接"
+          }
+        }
+      }
+    },
+    "Unable to open file in external editor: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to open file in external editor: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法在外部编辑器中打开文件：%@"
+          }
+        }
+      }
+    },
+    "Unable to open file with system default application": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to open file with system default application"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法使用系统默认应用打开文件"
           }
         }
       }

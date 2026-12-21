@@ -493,6 +493,8 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
 
     var onHeightChange: ((CGFloat, UInt64) -> Void)?
     var onOpenResolvedLink: ((String, String?) -> Void)?
+    var onOpenSourceLink: ((String) -> Void)?
+    var onOpenWikiLink: ((String, String?) -> Void)?
     var onShowTag: ((String) -> Void)?
     var onShowMessage: ((String) -> Void)?
     var onOpenExternalURL: ((URL) -> Void)?
@@ -1066,10 +1068,14 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
 
         if mask.contains(.wiki),
            let link = info.links.first(where: {
-               !$0.inDiagram && !$0.attachment
+               !$0.inDiagram
                    && UInt64(source) >= $0.startUtf16
                    && UInt64(source) < $0.startUtf16 + $0.lengthUtf16
            }) {
+            if let onOpenWikiLink {
+                onOpenWikiLink(link.target, link.heading)
+                return true
+            }
             if let path = link.resolvedPath {
                 onOpenResolvedLink?(path, link.heading)
             } else if link.resolutionKind == "ambiguous" {
@@ -1093,10 +1099,21 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
             return true
         }
 
-        if mask.contains(.link),
-           let url = AgentMarkdownLinks.extractExternalURL(in: info.content as NSString, around: source) {
-            onOpenExternalURL?(url)
-            return true
+        if mask.contains(.link) {
+            if let hit = extractMarkdownLinkAtUtf16(text: info.content, utf16Offset: UInt64(source)) {
+                if let onOpenSourceLink {
+                    onOpenSourceLink(hit.destination)
+                    return true
+                }
+                if let url = AgentMarkdownLinks.validatedExternalURL(hit.destination) {
+                    onOpenExternalURL?(url)
+                    return true
+                }
+            }
+            if let url = AgentMarkdownLinks.extractExternalURL(in: info.content as NSString, around: source) {
+                onOpenExternalURL?(url)
+                return true
+            }
         }
 
         return false
@@ -1206,6 +1223,8 @@ struct AgentMarkdownRepresentable: NSViewRepresentable {
     let generation: UInt64
     let onHeightChange: (CGFloat, UInt64) -> Void
     let onOpenResolvedLink: (String, String?) -> Void
+    var onOpenSourceLink: ((String) -> Void)? = nil
+    var onOpenWikiLink: ((String, String?) -> Void)? = nil
     let onShowTag: (String) -> Void
     let onShowMessage: (String) -> Void
     let onOpenExternalURL: (URL) -> Void
@@ -1251,6 +1270,8 @@ struct AgentMarkdownRepresentable: NSViewRepresentable {
     private func bindCallbacks(to view: AgentMarkdownContentView) {
         view.onHeightChange = onHeightChange
         view.onOpenResolvedLink = onOpenResolvedLink
+        view.onOpenSourceLink = onOpenSourceLink
+        view.onOpenWikiLink = onOpenWikiLink
         view.onShowTag = onShowTag
         view.onShowMessage = onShowMessage
         view.onOpenExternalURL = onOpenExternalURL
@@ -1348,6 +1369,12 @@ struct AgentMessageBodyView: View {
                     },
                     onOpenResolvedLink: { path, heading in
                         workspace.openResolvedLink(path: path, heading: heading)
+                    },
+                    onOpenSourceLink: { rawLink in
+                        workspace.openSourceLink(source: "", rawLink: rawLink)
+                    },
+                    onOpenWikiLink: { target, heading in
+                        workspace.openLink(source: "__agent_msg__.md", target: target, heading: heading)
                     },
                     onShowTag: { tag in
                         workspace.showTag(tag)

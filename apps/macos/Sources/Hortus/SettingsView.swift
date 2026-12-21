@@ -307,6 +307,79 @@ private struct GeneralSettingsView: View {
                 Toggle(L10n.string("Show toolbar text labels"), isOn: $model.showToolbarLabels)
                     .accessibilityIdentifier("settings-show-toolbar-labels")
             }
+            Section(L10n.string("External Editor")) {
+                Picker(L10n.string("Editor"), selection: Binding(
+                    get: { model.externalEditorPreset },
+                    set: { model.selectExternalEditorPreset($0) }
+                )) {
+                    Text(L10n.string("System Default")).tag("system")
+                    Divider()
+                    ForEach(model.externalEditorPresets, id: \.id) { preset in
+                        Text(verbatim: preset.displayName).tag(preset.id)
+                    }
+                    Divider()
+                    Text(L10n.string("Custom…")).tag("custom")
+                }
+                .accessibilityIdentifier("settings-external-editor-picker")
+
+                if model.externalEditorPreset == "system" {
+                    Text(L10n.string("Using system default for unsupported code files"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LabeledContent(L10n.string("Command")) {
+                        HStack(spacing: 8) {
+                            TextField("", text: Binding(
+                                get: { model.externalEditorCommand },
+                                set: {
+                                    model.externalEditorCommand = $0
+                                    model.externalEditorValidationError = nil
+                                    model.scheduleExternalEditorProbe()
+                                }
+                            ), prompt: Text(verbatim: "code"))
+                            .font(.system(.body, design: .monospaced))
+                            .accessibilityIdentifier("settings-external-editor-command")
+                            Button(L10n.string("Choose…")) {
+                                model.chooseExternalEditorCommand()
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent(L10n.string("Arguments")) {
+                            TextField("", text: Binding(
+                                get: { model.externalEditorArgsText },
+                                set: { model.updateExternalEditorArgsFromText($0) }
+                            ), prompt: Text(verbatim: "--goto {file}:{line}:{col}"))
+                            .font(.system(.body, design: .monospaced))
+                            .accessibilityIdentifier("settings-external-editor-args")
+                        }
+                        Text(L10n.string("Supports {file}, {line}, {end_line}, and {col} placeholders."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let validationError = model.externalEditorValidationError {
+                        Label(validationError, systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                    } else if let probe = model.externalEditorProbe, probe.configured {
+                        if probe.available, let executable = probe.executable {
+                            Label(L10n.string("Available: %@", executable), systemImage: "checkmark.circle")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .accessibilityIdentifier("settings-external-editor-probe-ok")
+                        } else if let errorKey = probe.error {
+                            Label(L10n.macErrorKey(errorKey), systemImage: "exclamationmark.triangle")
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                                .accessibilityIdentifier("settings-external-editor-probe-warn")
+                        }
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
     }

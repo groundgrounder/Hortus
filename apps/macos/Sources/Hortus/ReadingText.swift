@@ -31,6 +31,7 @@ struct ReadingText: NSViewRepresentable {
     var knowledgeVersion = 0
     var openLink: ((String, String?) -> Void)? = nil
     var openResolvedLink: ((String, String?) -> Void)? = nil
+    var openSourceLink: ((String) -> Void)? = nil
     var showTag: ((String) -> Void)? = nil
     var bodyFont: String? = nil
     var codeFont: String? = nil
@@ -133,6 +134,7 @@ struct ReadingText: NSViewRepresentable {
         private var initial = true
         private var pendingInitialSource: Int?
         private var pendingRevealSource: Int?
+        private var pendingLineReveal: SourceLineReveal?
         private var revealGeneration = 0
         private var pendingAnchor: (id: UInt64, source: Int, offset: Double)?
         var revealPending: Bool { pendingRevealSource != nil }
@@ -532,7 +534,16 @@ struct ReadingText: NSViewRepresentable {
             DiagramInspection.recordScrollStability(event: "reading_render", view: view)
             #endif
             let layoutStart = ProcessInfo.processInfo.systemUptime
-            if let pending = pendingRevealSource {
+            if let pendingLine = pendingLineReveal ?? input.document.pendingLineReveal {
+                pendingLineReveal = nil
+                input.document.pendingLineReveal = nil
+                pendingRevealSource = nil
+                pendingRevealViewportOffset = nil
+                pendingInitialSource = nil
+                input.document.sourceAnchorViewportOffset = nil
+                view.layoutSubtreeIfNeeded()
+                revealLineRange(pendingLine)
+            } else if let pending = pendingRevealSource {
                 // 模型就绪前到达的更新 reveal 优先于初始锚点，较早的请求不能覆盖它。
                 let preservedOffset = pendingRevealViewportOffset
                 pendingRevealSource = nil
@@ -1479,10 +1490,44 @@ struct ReadingText: NSViewRepresentable {
             }
             #endif
         }
+        func revealLineRange(_ reveal: SourceLineReveal) {
+            guard let view, let input else { return }
+            guard model != nil, !ranges.isEmpty, view.window != nil,
+                  view.enclosingScrollView?.contentView != nil else {
+                pendingLineReveal = reveal
+                input.document.pendingLineReveal = reveal
+                return
+            }
+            pendingLineReveal = nil
+            input.document.pendingLineReveal = nil
+            let computed = SourceLineUtilities.utf16Range(for: reveal, in: source)
+            input.document.lastRevealedLineRange = computed.clampedStartLine...computed.clampedEndLine
+            input.document.sourceAnchor = computed.range.location
+            input.document.sourceSelectionLength = 0
+            input.document.sourceAnchorViewportOffset = nil
+            let targetViewportOffset = max(60, min(160, view.effectiveVisibleRect.height * 0.25))
+            self.reveal(source: computed.range.location, length: 0, viewportOffset: targetViewportOffset)
+            let displayStart = min(displayPosition(source: computed.range.location), view.sourceUTF16Length)
+            let sourceEnd = NSMaxRange(computed.range)
+            let displayEnd = min(
+                view.sourceUTF16Length,
+                max(displayStart, displayPosition(source: sourceEnd))
+            )
+            view.flashLineHighlight(displayRange: NSRange(location: displayStart, length: max(0, displayEnd - displayStart)))
+        }
+
         func didMoveToWindow() {
             guard let view, view.window != nil else { return }
             if model == nil, view.hasSettledContentWidth {
                 refresh()
+                return
+            }
+            if let pendingLine = pendingLineReveal ?? input?.document.pendingLineReveal {
+                let request = revealGeneration
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.revealGeneration == request, self.view?.window != nil else { return }
+                    self.revealLineRange(pendingLine)
+                }
                 return
             }
             guard pendingRevealSource != nil else { return }
@@ -1554,20 +1599,26 @@ struct ReadingText: NSViewRepresentable {
 
         func clickKnowledge(_ event: NSEvent) -> Bool {
             guard event.clickCount == 1 else { return false }
-            guard let view, let input, !pending, let knowledge,
+            guard let view, let input, !pending,
                   model?.revision == input.document.revision,
                   let position = view.knowledgeCharacter(at: event),
-                  let source = sourcePosition(at: position) else { return false }
+                  let sourcePos = sourcePosition(at: position) else { return false }
             let mask = SourceStyleMask(rawValue: styling.mask(at: position))
-            if mask.contains(.wiki), let link = knowledge.links.first(where: {
-                !$0.inDiagram && !$0.attachment && UInt64(source) >= $0.startUtf16
-                    && UInt64(source) < $0.startUtf16 + $0.lengthUtf16
+            if mask.contains(.wiki), let knowledge, let link = knowledge.links.first(where: {
+                !$0.inDiagram && UInt64(sourcePos) >= $0.startUtf16
+                    && UInt64(sourcePos) < $0.startUtf16 + $0.lengthUtf16
             }) {
                 input.openLink?(link.target, link.heading)
                 return true
             }
-            if mask.contains(.tag), let tag = knowledge.tags.first(where: {
-                UInt64(source) >= $0.startUtf16 && UInt64(source) < $0.startUtf16 + $0.lengthUtf16
+            if mask.contains(.link) {
+                if let hit = extractMarkdownLinkAtUtf16(text: source, utf16Offset: UInt64(sourcePos)) {
+                    input.openSourceLink?(hit.destination)
+                    return true
+                }
+            }
+            if mask.contains(.tag), let knowledge, let tag = knowledge.tags.first(where: {
+                UInt64(sourcePos) >= $0.startUtf16 && UInt64(sourcePos) < $0.startUtf16 + $0.lengthUtf16
             }) {
                 input.showTag?(tag.tag)
                 return true

@@ -93,6 +93,7 @@ struct NoteText: NSViewRepresentable {
     var knowledgeLocked = false
     var openLink: ((String, String?) -> Void)? = nil
     var openResolvedLink: ((String, String?) -> Void)? = nil
+    var openSourceLink: ((String) -> Void)? = nil
     var openSourceEntry: ((Int, Int, CGFloat?, EditingEntryTarget) -> Void)? = nil
     var showTag: ((String) -> Void)? = nil
     var mathService: MathService = .shared
@@ -426,20 +427,35 @@ struct NoteText: NSViewRepresentable {
             }
             view.onLinkCompletionState = { [weak self] active in self?.document?.linkCompletionChanged(active) }
             view.onCommandLink = { [weak self] position in
-                guard let self, let input = self.input, let handle = input.knowledgeHandle,
-                      let view = self.view else { return }
+                guard let self, let input = self.input, let view = self.view else { return }
                 let text = view.string
                 let path = input.path
-                Task { [weak self, weak view] in
-                    let link = await Task.detached {
-                        handle.knowledgeMarkup(path: path, text: text).links.first {
-                            !$0.inDiagram && UInt64(position) >= $0.startUtf16
-                                && UInt64(position) < $0.startUtf16 + $0.lengthUtf16
+                let mask = SourceStyleMask(rawValue: self.styling.mask(at: position))
+                if mask.contains(.wiki) {
+                    if let handle = input.knowledgeHandle {
+                        Task { [weak self, weak view] in
+                            let link = await Task.detached {
+                                handle.knowledgeMarkup(path: path, text: text).links.first {
+                                    !$0.inDiagram && UInt64(position) >= $0.startUtf16
+                                        && UInt64(position) < $0.startUtf16 + $0.lengthUtf16
+                                }
+                            }.value
+                            guard let link, let view, view.representedPath == path, view.string == text,
+                                  self?.input?.path == path else { return }
+                            self?.input?.openLink?(link.target, link.heading)
                         }
-                    }.value
-                    guard let link, let view, view.representedPath == path, view.string == text,
-                          self?.input?.path == path else { return }
-                    self?.input?.openLink?(link.target, link.heading)
+                        return
+                    }
+                }
+                if mask.contains(.link) {
+                    Task { [weak self, weak view] in
+                        let hit = await Task.detached {
+                            extractMarkdownLinkAtUtf16(text: text, utf16Offset: UInt64(position))
+                        }.value
+                        guard let hit, let view, view.representedPath == path, view.string == text,
+                              self?.input?.path == path else { return }
+                        self?.input?.openSourceLink?(hit.destination)
+                    }
                 }
             }
             view.onCommit = { [weak self] in self?.textDidChange(Notification(name: NSText.didChangeNotification)) }
@@ -565,6 +581,33 @@ struct NoteText: NSViewRepresentable {
             schedule(force: true)
             scheduleStyles(force: true)
             scheduleFormatContextRefresh(immediate: true)
+            if !preserve, let pending = document?.pendingLineReveal {
+                revealLineRange(pending)
+            }
+        }
+
+        /// 将目标 1-based 行区间精准滚入可视区并展示柔和短时行高亮（绝不修改文档内容或置脏）。
+        func revealLineRange(_ reveal: SourceLineReveal) {
+            guard let view else { return }
+            if loading {
+                document?.pendingLineReveal = reveal
+                return
+            }
+            let text = view.string
+            let computed = SourceLineUtilities.utf16Range(for: reveal, in: text)
+            document?.pendingLineReveal = nil
+            document?.lastRevealedLineRange = computed.clampedStartLine...computed.clampedEndLine
+            document?.sourceAnchor = computed.range.location
+            document?.sourceSelectionLength = 0
+            document?.sourceAnchorViewportOffset = nil
+            document?.updateActiveHeading(for: computed.range.location)
+            guard view.window != nil else {
+                document?.pendingLineReveal = reveal
+                return
+            }
+            let targetViewportOffset = max(60, min(160, view.effectiveVisibleRect.height * 0.25))
+            view.revealCharacter(at: computed.range.location, length: 0, alignTop: false, viewportOffset: targetViewportOffset)
+            view.flashLineHighlight(displayRange: computed.range)
         }
         private func computeIsEditable() -> Bool {
             guard let input, let document = input.document else { return false }
@@ -617,6 +660,14 @@ struct NoteText: NSViewRepresentable {
             guard let view, view.window != nil else { return }
             if !loading && view.hasSettledContentWidth && lastWidth == 0 {
                 schedule(force: true)
+            }
+            if !loading, document?.pendingLineReveal != nil {
+                let token = initialAnchorToken
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.initialAnchorToken == token,
+                          let currentPending = self.document?.pendingLineReveal else { return }
+                    self.revealLineRange(currentPending)
+                }
             }
             applyPendingInitialAnchorIfReady()
             guard pendingInitialAnchor != nil else { return }
@@ -2561,6 +2612,129 @@ final class DiagramTextView: NSTextView {
     let linkCompletion = LinkCompletion()
     var onLinkCompletionState: ((Bool) -> Void)?
     var onCommandLink: ((Int) -> Void)?
+    private var lineRevealHighlightView: LineRevealHighlightView?
+    private var linkHoverTrackingArea: NSTrackingArea?
+    private var linkHoverCursorActive = false
+
+    var lineHighlightVisible: Bool {
+        guard let overlay = lineRevealHighlightView else { return false }
+        return !overlay.isHidden && overlay.alphaValue > 0.01
+    }
+
+    var activeLineHighlightRange: NSRange? {
+        lineRevealHighlightView?.targetDisplayRange
+    }
+
+    var lineHighlightFrame: CGRect {
+        lineRevealHighlightView?.frame ?? .zero
+    }
+
+    func flashLineHighlight(displayRange: NSRange) {
+        let clampedStart = min(max(0, displayRange.location), sourceUTF16Length)
+        let clampedEnd = min(max(clampedStart, NSMaxRange(displayRange)), sourceUTF16Length)
+        let endProbe = clampedEnd > clampedStart ? clampedEnd - 1 : clampedStart
+        guard let startRect = characterLineRect(at: clampedStart, ensureLayout: true) else { return }
+        let endRect = characterLineRect(at: endProbe, ensureLayout: true) ?? startRect
+        let minY = min(startRect.minY, endRect.minY)
+        let maxY = max(startRect.maxY, endRect.maxY)
+        let contentX = max(4, textContainerInset.width - 8)
+        let contentWidth = max(24, bounds.width - contentX * 2)
+        let bandRect = CGRect(
+            x: contentX,
+            y: max(0, minY - 2),
+            width: contentWidth,
+            height: max(18, (maxY - minY) + 4)
+        )
+        let overlay: LineRevealHighlightView
+        if let existing = lineRevealHighlightView {
+            overlay = existing
+        } else {
+            let created = LineRevealHighlightView(frame: bandRect)
+            addSubview(created)
+            lineRevealHighlightView = created
+            overlay = created
+        }
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        overlay.show(
+            rect: bandRect,
+            displayRange: NSRange(location: clampedStart, length: clampedEnd - clampedStart),
+            dark: dark,
+            increasedContrast: increasedContrast
+        )
+    }
+
+    func cancelLineHighlight() {
+        lineRevealHighlightView?.cancel()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = linkHoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        linkHoverTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        updateInteractiveLinkCursor(for: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        if linkHoverCursorActive {
+            linkHoverCursorActive = false
+            NSCursor.iBeam.set()
+        }
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        updateInteractiveLinkCursor(for: event)
+    }
+
+    /// 统一悬停光标反馈：阅读态悬停 `.wiki`/`.link`/`.tag` 与编辑/源码态按住 `⌘` 悬停 `.wiki`/`.link` 均呈手形光标。
+    func updateInteractiveLinkCursor(for event: NSEvent) {
+        guard !isPlainTextDocument, !compositionActive, window != nil else {
+            if linkHoverCursorActive {
+                linkHoverCursorActive = false
+                NSCursor.iBeam.set()
+            }
+            return
+        }
+        let shouldShowHand: Bool
+        if isReading {
+            if let pos = knowledgeCharacter(at: event) {
+                let mask = SourceStyleMask(rawValue: sourceStyling?.mask(at: pos) ?? 0)
+                shouldShowHand = mask.containsAny([.wiki, .link, .tag])
+            } else {
+                shouldShowHand = false
+            }
+        } else if event.modifierFlags.contains(.command) {
+            if let pos = knowledgeCharacter(at: event) {
+                let mask = SourceStyleMask(rawValue: sourceStyling?.mask(at: pos) ?? 0)
+                shouldShowHand = mask.containsAny([.wiki, .link])
+            } else {
+                shouldShowHand = false
+            }
+        } else {
+            shouldShowHand = false
+        }
+        if shouldShowHand {
+            linkHoverCursorActive = true
+            NSCursor.pointingHand.set()
+        } else if linkHoverCursorActive {
+            linkHoverCursorActive = false
+            NSCursor.iBeam.set()
+        }
+    }
 
     override func moveUp(_ sender: Any?) {
         if !enterHiddenTypographyLine(up: true) { super.moveUp(sender) }
@@ -4460,6 +4634,7 @@ final class DiagramTextView: NSTextView {
         diagramStorage?.diagrams = []
         diagramStorage?.inlineMedia = []
         readingFinder?.invalidate()
+        cancelLineHighlight()
     }
 
     /// 彻底销毁前的收尾：清空附加内容，并解除存储、委托、回调、查找栏与通知观察者。

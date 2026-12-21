@@ -129,8 +129,13 @@ struct StandaloneEditorPane: View {
                         refreshToken: controller.diagramRefreshToken,
                         knowledgeHandle: nil,
                         knowledgeVersion: 0,
-                        openLink: { _, _ in },
+                        openLink: { target, heading in
+                            controller.openWikiLink(target: target, heading: heading)
+                        },
                         openResolvedLink: { _, _ in },
+                        openSourceLink: { rawLink in
+                            controller.openSourceLink(rawLink)
+                        },
                         showTag: { _ in },
                         bodyFont: controller.bodyFont,
                         codeFont: controller.codeFont
@@ -157,8 +162,13 @@ struct StandaloneEditorPane: View {
                         knowledgeHandle: nil,
                         knowledgeVersion: 0,
                         knowledgeLocked: controller.preparingClose || controller.closing,
-                        openLink: { _, _ in },
+                        openLink: { target, heading in
+                            controller.openWikiLink(target: target, heading: heading)
+                        },
                         openResolvedLink: { _, _ in },
+                        openSourceLink: { rawLink in
+                            controller.openSourceLink(rawLink)
+                        },
                         openSourceEntry: { start, length, viewportOffset, entryTarget in
                             controller.switchToEditing(
                                 anchor: start,
@@ -184,7 +194,10 @@ struct StandaloneEditorPane: View {
                         onJump: { controller.jumpFromFocus(range: $0) },
                         onCollapse: { _ in controller.refreshDiagramBodies() },
                         onPersist: { _, _, _ in },
-                        onOpenLink: { _, _ in }
+                        onOpenLink: { target, heading in
+                            controller.exitFocus(restore: false)
+                            controller.openWikiLink(target: target, heading: heading)
+                        }
                     )
                     .id(session.id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

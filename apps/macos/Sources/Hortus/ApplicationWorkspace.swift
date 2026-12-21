@@ -62,6 +62,14 @@ final class ApplicationWorkspace {
     var showFormatToolbar = true
     var agentProfiles: [StructuredAgentProfileInfo] = []
     var agentDefaultProfile: String?
+    var externalEditor: ExternalEditorConfigInfo = ExternalEditorConfigInfo(
+        preset: nil,
+        command: nil,
+        args: [],
+        configured: false
+    )
+    var externalEditorConfigured: Bool { externalEditor.configured }
+    @ObservationIgnored let sourceNavigation = SourceNavigationDispatcher()
     var preferredSettingsTab: SettingsModel.Tab?
     @ObservationIgnored var revealInFinderHandler: (URL) -> Void = {
         NSWorkspace.shared.activateFileViewerSelecting([$0])
@@ -213,7 +221,8 @@ final class ApplicationWorkspace {
                     bodyFont: Result<String?, Error> { try service.bodyFont() },
                     codeFont: Result<String?, Error> { try service.codeFont() },
                     terminalFont: Result<String?, Error> { try service.terminalFont() },
-                    editable: try? service.editableConfigStructured()
+                    editable: try? service.editableConfigStructured(),
+                    externalEditor: try? service.externalEditorConfig()
                 )
             }.value
 
@@ -250,6 +259,9 @@ final class ApplicationWorkspace {
             if let editable = loaded.editable {
                 self.agentProfiles = editable.agentProfiles
                 self.agentDefaultProfile = editable.agentDefaultProfile
+            }
+            if let externalEditor = loaded.externalEditor {
+                self.externalEditor = externalEditor
             }
 
             var sessionDefaultVisible: [String: Bool]?
@@ -716,6 +728,10 @@ final class ApplicationWorkspace {
         for record in records where !record.closing {
             record.workspace.agentPanel.syncProfiles(profiles, defaultProfile: defaultProfile)
         }
+    }
+
+    func applyExternalEditor(_ config: ExternalEditorConfigInfo) {
+        self.externalEditor = config
     }
 
     func applyShowToolbarLabels(_ enabled: Bool) {

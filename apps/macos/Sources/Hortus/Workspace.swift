@@ -191,6 +191,7 @@ final class Workspace {
     @ObservationIgnored private var knowledgeNavigation: Task<Void, Never>?
     @ObservationIgnored private var knowledgeMessageTask: Task<Void, Never>?
     @ObservationIgnored private var pendingLinkHeading: (path: String, heading: String)?
+    @ObservationIgnored private var pendingLineReveals: [String: SourceLineReveal] = [:]
     @ObservationIgnored var core: WorkspaceCore?
     @ObservationIgnored private var epoch = UUID()
     @ObservationIgnored private var loads: [String: UUID] = [:]
@@ -1345,6 +1346,20 @@ final class Workspace {
 
     func openLink(source: String, target: String, heading: String?) {
         guard let context else { return }
+        if let application {
+            knowledgeNavigation?.cancel()
+            knowledgeNavigation = Task { [weak self] in
+                guard let self, self.context === context else { return }
+                _ = await SourceNavigator.openWikiLink(
+                    sourcePath: source,
+                    target: target,
+                    heading: heading,
+                    vaultWorkspace: self,
+                    application: application
+                )
+            }
+            return
+        }
         let handle = context.handle
         knowledgeNavigation?.cancel()
         knowledgeNavigation = Task { [weak self] in
@@ -1358,6 +1373,78 @@ final class Workspace {
             } else if link.resolutionKind == "broken" {
                 showKnowledgeMessage(L10n.string("No note found for “%@”", target))
             }
+        }
+    }
+
+    func openSourceLink(source: String, rawLink: String) {
+        guard let application else { return }
+        let sourceFilePath: String
+        if let root, !source.isEmpty {
+            sourceFilePath = URL(fileURLWithPath: root).appendingPathComponent(source).path
+        } else {
+            sourceFilePath = root ?? ""
+        }
+        knowledgeNavigation?.cancel()
+        knowledgeNavigation = Task { [weak self] in
+            guard let self else { return }
+            _ = await SourceNavigator.openSourceLink(
+                rawLink: rawLink,
+                sourceFilePath: sourceFilePath,
+                vaultWorkspace: self,
+                application: application
+            )
+        }
+    }
+
+    /// 打开或聚焦库内笔记并精准滚至 `reveal` 行区间与高亮闪烁（支持多栏跨栏聚焦与异步加载 `pendingLineReveal`）。
+    func openNoteAtLine(path: String, reveal: SourceLineReveal, savePrevious: Bool = true) {
+        if let owner = application?.owner(of: path, from: self), owner.workspace !== self {
+            owner.workspace.openNoteAtLine(path: path, reveal: reveal, savePrevious: savePrevious)
+            application?.activate(owner)
+            return
+        }
+        if focusSession != nil { exitFocus(restore: false) }
+        knowledgeMessage = nil
+        pendingLinkHeading = nil
+        pendingLineReveals[path] = reveal
+        if selected == path, let document = current?.document {
+            revealLine(document: document, reveal: reveal)
+        } else {
+            if let existing = tabs.first(where: { $0.path == path })?.document {
+                existing.pendingLineReveal = reveal
+            }
+            openNote(path, savePrevious: savePrevious)
+            if let document = tabs.first(where: { $0.path == path })?.document {
+                let expectedEpoch = epoch
+                let expectedContext = context
+                Task { @MainActor [weak self, weak document] in
+                    await Task.yield()
+                    guard let self, let document,
+                          self.epoch == expectedEpoch,
+                          self.context === expectedContext,
+                          self.selected == path,
+                          self.current?.document === document else { return }
+                    self.revealLine(document: document, reveal: reveal)
+                }
+            }
+        }
+    }
+
+    private func revealLine(document: NoteDocument, reveal: SourceLineReveal) {
+        if let path = tabs.first(where: { $0.document === document })?.path {
+            pendingLineReveals.removeValue(forKey: path)
+        }
+        let computed = SourceLineUtilities.utf16Range(for: reveal, in: document.text)
+        document.lastRevealedLineRange = computed.clampedStartLine...computed.clampedEndLine
+        document.sourceAnchor = computed.range.location
+        document.sourceSelectionLength = 0
+        document.sourceAnchorViewportOffset = nil
+        document.pendingLineReveal = reveal
+        guard let view = document.mountedTextView else { return }
+        if let coordinator = view.readingCoordinator {
+            coordinator.revealLineRange(reveal)
+        } else if let coordinator = view.editingCoordinator {
+            coordinator.revealLineRange(reveal)
         }
     }
 
@@ -1472,7 +1559,14 @@ final class Workspace {
                 // 新建笔记直接进入编辑视图，不读取历史视图记录。
                 let reading = pendingEditingPaths.remove(path) == nil && stored != "editing"
                 let document = NoteDocument(io: loaded.0, initial: loaded.1, prepareSourceStyles: !reading)
-                if let reveal = pendingSearchReveals.removeValue(forKey: path) {
+                if let lineReveal = pendingLineReveals.removeValue(forKey: path) {
+                    let computed = SourceLineUtilities.utf16Range(for: lineReveal, in: document.text)
+                    document.lastRevealedLineRange = computed.clampedStartLine...computed.clampedEndLine
+                    document.sourceAnchor = computed.range.location
+                    document.sourceSelectionLength = 0
+                    document.sourceAnchorViewportOffset = nil
+                    document.pendingLineReveal = lineReveal
+                } else if let reveal = pendingSearchReveals.removeValue(forKey: path) {
                     document.sourceAnchor = reveal.start
                     document.sourceSelectionLength = reveal.length
                     document.sourceAnchorViewportOffset = nil

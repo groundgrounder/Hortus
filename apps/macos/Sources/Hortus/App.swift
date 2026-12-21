@@ -952,6 +952,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                          output: String(arg.dropFirst("--settings-inspection=".count)))
             return
         }
+        if let arg = args.first(where: { $0.hasPrefix(SourceNavInspection.argument) }) {
+            await SourceNavInspection.run(
+                application: application,
+                record: record,
+                outputDirectory: URL(fileURLWithPath: String(arg.dropFirst(SourceNavInspection.argument.count)), isDirectory: true)
+            )
+            return
+        }
         if let arg = args.first(where: { $0.hasPrefix("--multi-window-inspection=") }) {
             await MultiWindowInspection.baseline(workspace: workspace, output: String(arg.dropFirst("--multi-window-inspection=".count)))
             return
