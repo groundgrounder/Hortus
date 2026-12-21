@@ -174,7 +174,8 @@ fn l17b_f03_request_close_tab_missing_entry_no_refcell_panic() {
                 assert!(removed.is_some());
                 h.win.inner.tab_view.close_page(&page);
                 pump_ms(40);
-                assert_eq!(h.win.inner.tab_view.n_pages(), 0);
+                // 脱离索引的未知页在非销毁期应拒绝无条件放行，且不触发 RefCell 重入崩溃。
+                assert_eq!(h.win.inner.tab_view.n_pages(), 1);
                 h.cleanup();
             });
         },

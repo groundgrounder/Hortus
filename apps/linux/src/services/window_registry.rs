@@ -175,8 +175,27 @@ impl WindowRegistry {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn broadcast_dark_changed(&self) {
         for bridge in self.live_bridges() {
+            if bridge.is_alive() {
+                bridge.on_dark_changed();
+            }
+        }
+    }
+
+    /// 进程级全局主题/暗色变更广播：覆盖同一 GTK 线程上所有活跃 `WindowRegistry` 实例。
+    pub fn broadcast_dark_changed_all() {
+        let bridges: Vec<Rc<dyn WindowBridge>> = WINDOW_REGISTRIES.with(|map| {
+            let mut guard = map.borrow_mut();
+            let mut out = Vec::new();
+            for entries in guard.values_mut() {
+                entries.retain(|e| e.bridge.is_alive());
+                out.extend(entries.iter().map(|e| Rc::clone(&e.bridge)));
+            }
+            out
+        });
+        for bridge in bridges {
             if bridge.is_alive() {
                 bridge.on_dark_changed();
             }

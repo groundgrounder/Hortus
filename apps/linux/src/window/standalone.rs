@@ -531,6 +531,7 @@ impl WindowInner {
                         (!canonical.is_empty()).then_some(canonical.as_str()),
                         actual_kind,
                     );
+                    let reconcile_parent = effective_parent.clone();
                     {
                         let mut st = win.state.borrow_mut();
                         if let Some(ref mut ctx) = st.standalone {
@@ -583,8 +584,12 @@ impl WindowInner {
                     if !watch_attached {
                         win.start_standalone_disk_poll_timer();
                     }
-                    // 挂监听/降级轮询完成后立即对账一次磁盘，捕获加载空窗内的外部替换（F-12）。
-                    let _ = win.maybe_refresh_tab(&display_bg);
+                    // 挂监听/降级轮询完成后仅在磁盘戳已变化时立即对账，捕获加载空窗内的外部替换（F-12）且不误增 refreshes。
+                    let now_stamp =
+                        crate::editor::save_sync::read_disk_stamp(&reconcile_parent, &display_bg);
+                    if now_stamp != initial_stamp {
+                        let _ = win.maybe_refresh_tab_with_stamp(&display_bg, now_stamp, false);
+                    }
                     win.sync_standalone_chrome_ui();
                     win.sync_active_tab_ui();
                     #[cfg(feature = "automation")]

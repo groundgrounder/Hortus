@@ -900,11 +900,10 @@ impl WindowInner {
                     && tab.session.as_ref().is_some_and(|s| {
                         s.persistence() == DocumentPersistence::Unsaved || edit.dirty
                     });
-                let unsaved_now = tab
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.persistence() == DocumentPersistence::Unsaved)
-                    || edit.dirty;
+                let unsaved_now = match tab.session.as_ref() {
+                    Some(s) => s.persistence() == DocumentPersistence::Unsaved,
+                    None => edit.dirty,
+                };
                 if changed || loaded_dirty {
                     concurrent_changed.push(tab.path.clone());
                 } else if unsaved_now
@@ -922,11 +921,10 @@ impl WindowInner {
                     continue;
                 }
                 let edit = tab.edit_state.borrow();
-                let unsaved_now = tab
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.persistence() == DocumentPersistence::Unsaved)
-                    || edit.dirty;
+                let unsaved_now = match tab.session.as_ref() {
+                    Some(s) => s.persistence() == DocumentPersistence::Unsaved,
+                    None => edit.dirty,
+                };
                 if unsaved_now && !concurrent_changed.contains(&tab.path) {
                     concurrent_changed.push(tab.path.clone());
                 }

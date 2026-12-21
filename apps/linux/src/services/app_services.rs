@@ -65,25 +65,20 @@ impl AppServices {
 
     /// 全局单点注册暗色、强调色、高对比度与 GTK 主题变更监听，通过弱注册表广播给存活窗口。
     pub fn ensure_dark_listener(&self) {
-        let windows = Arc::clone(&self.windows);
         DARK_NOTIFY_ONCE.call_once(move || {
             let style_mgr = adw::StyleManager::default();
-            let w_dark = Arc::clone(&windows);
             style_mgr.connect_dark_notify(move |_| {
-                w_dark.broadcast_dark_changed();
+                WindowRegistry::broadcast_dark_changed_all();
             });
-            let w_accent = Arc::clone(&windows);
             style_mgr.connect_accent_color_rgba_notify(move |_| {
-                w_accent.broadcast_dark_changed();
+                WindowRegistry::broadcast_dark_changed_all();
             });
-            let w_hc = Arc::clone(&windows);
             style_mgr.connect_high_contrast_notify(move |_| {
-                w_hc.broadcast_dark_changed();
+                WindowRegistry::broadcast_dark_changed_all();
             });
             if let Some(settings) = gtk4::Settings::default() {
-                let w_theme = Arc::clone(&windows);
                 settings.connect_gtk_theme_name_notify(move |_| {
-                    w_theme.broadcast_dark_changed();
+                    WindowRegistry::broadcast_dark_changed_all();
                 });
             }
         });
