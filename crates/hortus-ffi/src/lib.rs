@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
 mod agent;
+mod api_agent;
 mod diagram;
 mod document;
 mod format;
@@ -17,6 +18,7 @@ mod media;
 mod scene;
 mod source_nav;
 pub use agent::*;
+pub use api_agent::*;
 pub use diagram::*;
 pub use document::*;
 pub use format::*;
