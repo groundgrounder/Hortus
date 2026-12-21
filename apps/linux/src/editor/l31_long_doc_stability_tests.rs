@@ -703,6 +703,14 @@ fn l31_long_doc_stability_06_ime_revision_and_outer_undo() {
         assert!((after - before).abs() <= 2);
         assert!(editor.buffer.can_undo());
 
+        for next in [gdk::Key::x, gdk::Key::y, gdk::Key::z] {
+            key(xtest, next);
+            let key_y = editor.screen_y(&editor.cursor());
+            pump(280);
+            assert!((editor.screen_y(&editor.cursor()) - key_y).abs() <= 2);
+            pump(145);
+            assert!((editor.screen_y(&editor.cursor()) - key_y).abs() <= 2);
+        }
         let before = editor.source();
         let inner = editor.click_code(xtest, 1);
         assert!(
@@ -741,6 +749,28 @@ fn l31_long_doc_stability_07_slot_height_and_borderless_table_selection() {
         pump(220);
         assert!(editor.scrolled.width() <= editor.host.width());
         assert!(editor.scrolled.height() <= editor.host.height());
+
+        let tall = editor.snapshots(EditBlockKind::CodeBlock)[0].clone();
+        let (_, slot) = editor
+            .blocks
+            .block_slots()
+            .into_iter()
+            .find(|(kind, _)| *kind == EditBlockKind::CodeBlock)
+            .unwrap();
+        let clip = (editor.host.height() - 8).max(1);
+        assert!(tall.size.1 > clip);
+        assert_eq!(slot.height(), clip);
+        let block_top = tall.pos.unwrap().1;
+        let adjustment = editor.scrolled.vadjustment();
+        adjustment.set_value(f64::from(block_top + tall.size.1));
+        pump(90);
+        let last_slice = editor.snapshots(EditBlockKind::CodeBlock)[0].pos.unwrap().1;
+        assert_eq!(last_slice + slot.height(), block_top + tall.size.1);
+        eprintln!(
+            "LD-07 tall card: full={}, viewport slice={clip}, last bottom={}",
+            tall.size.1,
+            last_slice + clip
+        );
 
         let last_prose = editor.iter(editor.line("Paragraph 679"));
         editor.buffer.place_cursor(&last_prose);
