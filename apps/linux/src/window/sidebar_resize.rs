@@ -10,7 +10,6 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::graphene;
 use gtk4::prelude::*;
-use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -64,16 +63,22 @@ pub fn wrap_sidebar_with_resize_handle(
     (overlay, handle)
 }
 
-pub fn compute_sidebar_max_width(window_w: f64, other_visible_w: f64, collapsed: bool) -> f64 {
+pub fn compute_sidebar_max_width(
+    window_w: f64,
+    other_visible_w: f64,
+    collapsed: bool,
+    min_center_width: f64,
+) -> f64 {
     let room = if collapsed {
         (window_w - COLLAPSED_CENTER_RESERVE).max(MIN_SIDEBAR_WIDTH)
     } else {
-        (window_w - other_visible_w - MIN_CENTER_CONTENT_WIDTH).max(MIN_SIDEBAR_WIDTH)
+        (window_w - other_visible_w - min_center_width).max(MIN_SIDEBAR_WIDTH)
     };
     MAX_SIDEBAR_WIDTH.min(room).max(MIN_SIDEBAR_WIDTH)
 }
 
 /// 根据容器总宽计算左右边栏的真实夹紧宽度与互不挤压的 `OverlaySplitView` 比例。
+#[allow(clippy::too_many_arguments)]
 pub fn compute_split_fractions(
     total_w: f64,
     left_w: f64,
@@ -82,26 +87,38 @@ pub fn compute_split_fractions(
     right_visible: bool,
     left_collapsed: bool,
     right_collapsed: bool,
+    min_center_width: f64,
 ) -> (f64, f64, f64, f64) {
     let safe_total = total_w.max(MIN_SIDEBAR_WIDTH * 2.0);
     let clamped_left = left_w.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
     let clamped_right = right_w.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
 
-    let right_occupied_for_left = if right_visible && !right_collapsed && !left_collapsed {
-        clamped_right
+    let both = left_visible && right_visible && !left_collapsed && !right_collapsed;
+    // Distribute the deficit over the portions that can actually shrink.
+    let available = (safe_total - min_center_width - 2.0 * MIN_SIDEBAR_WIDTH).max(0.0);
+    let extra = clamped_left + clamped_right - 2.0 * MIN_SIDEBAR_WIDTH;
+    let (eff_left, eff_right) = if both && extra > available {
+        let fit = |w| MIN_SIDEBAR_WIDTH + (w - MIN_SIDEBAR_WIDTH) * available / extra;
+        (fit(clamped_left), fit(clamped_right))
     } else {
-        0.0
+        let fit = |w: f64, collapsed| {
+            w.min(compute_sidebar_max_width(
+                safe_total,
+                0.0,
+                collapsed,
+                min_center_width,
+            ))
+        };
+        (
+            fit(clamped_left, left_collapsed),
+            fit(clamped_right, right_collapsed),
+        )
     };
-    let left_max = compute_sidebar_max_width(safe_total, right_occupied_for_left, left_collapsed);
-    let eff_left = clamped_left.min(left_max);
     let left_occupied = if left_visible && !left_collapsed {
         eff_left
     } else {
         0.0
     };
-    let right_max = compute_sidebar_max_width(safe_total, left_occupied, right_collapsed);
-    let eff_right = clamped_right.min(right_max);
-
     let left_fraction = (eff_left / safe_total).clamp(0.05, 0.90);
     let right_container_w = (safe_total - left_occupied).max(MIN_SIDEBAR_WIDTH);
     let right_fraction = (eff_right / right_container_w).clamp(0.05, 0.90);
@@ -120,40 +137,34 @@ struct DragOrigin {
 
 impl WindowInner {
     pub fn current_sidebar_width(&self, region: PanelRegion) -> f64 {
-        let (split, widget, fallback): (&adw::OverlaySplitView, &gtk4::Widget, f64) = match region {
-            PanelRegion::Left => (
-                &self.left_split,
-                self.tool_dock.region_widget(PanelRegion::Left).upcast_ref(),
-                self.state.borrow().left_sidebar_width,
-            ),
-            PanelRegion::Right => (
-                &self.right_split,
-                self.standalone_chrome
-                    .outline_pane
-                    .as_ref()
-                    .map(|b| b.upcast_ref::<gtk4::Widget>())
-                    .unwrap_or_else(|| {
-                        self.tool_dock
-                            .region_widget(PanelRegion::Right)
-                            .upcast_ref()
-                    }),
-                self.state.borrow().right_sidebar_width,
-            ),
+        let (split, fallback) = match region {
+            PanelRegion::Left => (&self.left_split, self.state.borrow().left_sidebar_width),
+            PanelRegion::Right => (&self.right_split, self.state.borrow().right_sidebar_width),
         };
-        if split.shows_sidebar() && widget.width() > 0 {
-            f64::from(widget.width()).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+        split
+            .sidebar()
+            .filter(|widget| split.shows_sidebar() && widget.width() > 0)
+            .map(|w| f64::from(w.width()))
+            .unwrap_or(fallback)
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+    }
+
+    fn min_center_width(&self) -> f64 {
+        MIN_CENTER_CONTENT_WIDTH
+    }
+
+    fn sidebar_container_width(&self) -> f64 {
+        let w = self.left_split.width();
+        f64::from(if w > 0 {
+            w
         } else {
-            fallback.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
-        }
+            self.window.default_width()
+        })
     }
 
     pub fn apply_sidebar_widths(self: &Rc<Self>, desired_left_w: f64, desired_right_w: f64) {
         let split_w = self.left_split.width();
-        let total_w = if split_w > 0 {
-            f64::from(split_w)
-        } else {
-            f64::from(self.window.default_width().max(720))
-        };
+        let total_w = self.sidebar_container_width();
         let desired_left = desired_left_w.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         let desired_right = desired_right_w.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         let left_visible = self.left_split.shows_sidebar();
@@ -169,6 +180,7 @@ impl WindowInner {
             right_visible,
             left_collapsed,
             right_collapsed,
+            self.min_center_width(),
         );
         {
             let mut st = self.state.borrow_mut();
@@ -176,7 +188,6 @@ impl WindowInner {
             st.desired_right_width = desired_right;
             st.left_sidebar_width = eff_left;
             st.right_sidebar_width = eff_right;
-            st.pending_sidebar_widths = split_w <= 0;
         }
         if (self.left_split.sidebar_width_fraction() - left_frac).abs() > 1e-4 {
             self.left_split.set_sidebar_width_fraction(left_frac);
@@ -230,19 +241,19 @@ impl WindowInner {
     }
 
     fn schedule_pending_sidebar_widths(self: &Rc<Self>) {
+        if std::mem::replace(&mut self.state.borrow_mut().pending_sidebar_widths, true) {
+            return;
+        }
         let weak = Rc::downgrade(self);
         self.left_split.add_tick_callback(move |split, _| {
             let Some(win) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            let pending = {
-                let st = win.state.borrow();
-                !st.disposing && st.pending_sidebar_widths
-            };
-            if !pending {
+            if win.state.borrow().disposing {
                 return glib::ControlFlow::Break;
             }
             if split.width() > 0 {
+                win.state.borrow_mut().pending_sidebar_widths = false;
                 win.reapply_sidebar_widths();
                 return glib::ControlFlow::Break;
             }
@@ -481,7 +492,7 @@ impl WindowInner {
         start_right_w: f64,
         delta: f64,
     ) {
-        let window_w = f64::from(self.left_split.width().max(self.window.width()).max(720));
+        let window_w = self.sidebar_container_width();
         match region {
             PanelRegion::Left => {
                 let collapsed = self.left_split.is_collapsed();
@@ -493,7 +504,12 @@ impl WindowInner {
                 } else {
                     0.0
                 };
-                let max_allowed = compute_sidebar_max_width(window_w, other_visible, collapsed);
+                let max_allowed = compute_sidebar_max_width(
+                    window_w,
+                    other_visible,
+                    collapsed,
+                    self.min_center_width(),
+                );
                 let next_left = (start_left_w + delta).clamp(MIN_SIDEBAR_WIDTH, max_allowed);
                 let desired_right = self.state.borrow().desired_right_width;
                 self.apply_sidebar_widths(next_left, desired_right);
@@ -508,7 +524,12 @@ impl WindowInner {
                 } else {
                     0.0
                 };
-                let max_allowed = compute_sidebar_max_width(window_w, other_visible, collapsed);
+                let max_allowed = compute_sidebar_max_width(
+                    window_w,
+                    other_visible,
+                    collapsed,
+                    self.min_center_width(),
+                );
                 let next_right = (start_right_w - delta).clamp(MIN_SIDEBAR_WIDTH, max_allowed);
                 let desired_left = self.state.borrow().desired_left_width;
                 self.apply_sidebar_widths(desired_left, next_right);
@@ -555,39 +576,80 @@ mod tests {
 
     #[test]
     fn split_fractions_keep_opposite_sidebar_stable_and_center_min_width() {
-        let (l1, r1, lf1, rf1) =
-            compute_split_fractions(1280.0, 260.0, 220.0, true, true, false, false);
+        let (l1, r1, lf1, rf1) = compute_split_fractions(
+            1280.0,
+            260.0,
+            220.0,
+            true,
+            true,
+            false,
+            false,
+            MIN_CENTER_CONTENT_WIDTH,
+        );
         assert!((l1 - 260.0).abs() < 0.01);
         assert!((r1 - 220.0).abs() < 0.01);
         assert!((1280.0 * lf1 - 260.0).abs() < 0.5);
         assert!(((1280.0 - 260.0) * rf1 - 220.0).abs() < 0.5);
 
         // 左侧栏拉宽至 380px 时，右侧栏实际分配像素保持 220px 不随左侧缩水。
-        let (l2, r2, lf2, rf2) =
-            compute_split_fractions(1280.0, 380.0, 220.0, true, true, false, false);
+        let (l2, r2, lf2, rf2) = compute_split_fractions(
+            1280.0,
+            380.0,
+            220.0,
+            true,
+            true,
+            false,
+            false,
+            MIN_CENTER_CONTENT_WIDTH,
+        );
         assert!((l2 - 380.0).abs() < 0.01);
         assert!((r2 - 220.0).abs() < 0.01);
         assert!((1280.0 * lf2 - 380.0).abs() < 0.5);
         assert!(((1280.0 - 380.0) * rf2 - 220.0).abs() < 0.5);
 
         // 相反侧栏隐藏时，不占用主栏预算。
-        let (l_only, _, _, _) =
-            compute_split_fractions(900.0, 420.0, 360.0, true, false, false, false);
+        let (l_only, _, _, _) = compute_split_fractions(
+            900.0,
+            420.0,
+            360.0,
+            true,
+            false,
+            false,
+            false,
+            MIN_CENTER_CONTENT_WIDTH,
+        );
         assert!((l_only - 420.0).abs() < 0.01);
 
         // 窄窗口双栏互相夹紧时不超正文下限；窗口放宽后可按同一期望值恢复。
-        let (narrow_l, narrow_r, _, _) =
-            compute_split_fractions(880.0, 380.0, 360.0, true, true, false, false);
+        let (narrow_l, narrow_r, _, _) = compute_split_fractions(
+            880.0,
+            380.0,
+            360.0,
+            true,
+            true,
+            false,
+            false,
+            MIN_CENTER_CONTENT_WIDTH,
+        );
         assert!(880.0 - narrow_l - narrow_r >= MIN_CENTER_CONTENT_WIDTH - 0.1);
-        let (wide_l, wide_r, _, _) =
-            compute_split_fractions(1280.0, 380.0, 360.0, true, true, false, false);
+        let (wide_l, wide_r, _, _) = compute_split_fractions(
+            1280.0,
+            380.0,
+            360.0,
+            true,
+            true,
+            false,
+            false,
+            MIN_CENTER_CONTENT_WIDTH,
+        );
         assert!((wide_l - 380.0).abs() < 0.01);
         assert!((wide_r - 360.0).abs() < 0.01);
 
         // 中间正文区至少保留 320px。
-        let max_left_on_900 = compute_sidebar_max_width(900.0, 350.0, false);
+        let max_left_on_900 =
+            compute_sidebar_max_width(900.0, 350.0, false, MIN_CENTER_CONTENT_WIDTH);
         assert!((max_left_on_900 - 230.0).abs() < 0.01);
-        let max_collapsed = compute_sidebar_max_width(420.0, 0.0, true);
+        let max_collapsed = compute_sidebar_max_width(420.0, 0.0, true, MIN_CENTER_CONTENT_WIDTH);
         assert!((max_collapsed - 356.0).abs() < 0.01);
     }
 
