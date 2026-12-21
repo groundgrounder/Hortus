@@ -16,7 +16,7 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
             win.left_split.set_show_sidebar(true);
             win.right_split.set_show_sidebar(true);
             win.activate_static_tool(StaticToolKind::Search);
-            win.search_panel.set_query("Hortus");
+            win.panels().search_panel.set_query("Hortus");
             win.activate_static_tool(StaticToolKind::Backlinks);
             win.refresh_backlinks(true);
             win.focus_search_panel();
@@ -30,12 +30,12 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 .vault_handle()
                 .and_then(|handle| handle.tags().into_iter().next());
             if let Some(tag) = first_tag {
-                win.tags_panel.select_tag(&tag.tag);
+                win.panels().tags_panel.select_tag(&tag.tag);
             }
         }
         "quick-open" => {
             win.open_quick_open();
-            win.quick_open.set_query("Start");
+            win.panels().quick_open.set_query("Start");
         }
         "edit-find-completion" => {
             let editing = win
@@ -110,15 +110,17 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         "terminal-theme" => {
             win.left_split.set_show_sidebar(true);
             win.right_split.set_show_sidebar(true);
-            win.terminal_host.open_shell_in_region(PanelRegion::Right);
-            win.terminal_host.apply_theme();
+            win.panels()
+                .terminal_host
+                .open_shell_in_region(PanelRegion::Right);
+            win.panels().terminal_host.apply_theme();
             let weak = Rc::downgrade(win);
             gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
                 if let Some(w) = weak.upgrade()
-                    && let Some(tid) = w.terminal_host.tab_ids().first().copied()
+                    && let Some(tid) = w.panels().terminal_host.tab_ids().first().copied()
                 {
                     let demo_cmd = "printf '\\033[1;34mhortus\\033[0m \\033[32m✓\\033[0m theme-sync  \\033[33mwarn\\033[0m  \\033[31merr\\033[0m  \\033[35mtag\\033[0m  \\033[36minfo\\033[0m\\n'\n";
-                    w.terminal_host.feed_tab_command(tid, demo_cmd);
+                    w.panels().terminal_host.feed_tab_command(tid, demo_cmd);
                 }
             });
         }
@@ -440,12 +442,14 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         "l23-terminal-dark" => {
             win.left_split.set_show_sidebar(false);
             win.right_split.set_show_sidebar(true);
-            win.terminal_host.open_shell_in_region(PanelRegion::Right);
-            win.terminal_host.apply_theme();
+            win.panels()
+                .terminal_host
+                .open_shell_in_region(PanelRegion::Right);
+            win.panels().terminal_host.apply_theme();
             let weak = Rc::downgrade(win);
             gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(380), move || {
                 if let Some(w) = weak.upgrade()
-                    && let Some(tid) = w.terminal_host.tab_ids().first().copied()
+                    && let Some(tid) = w.panels().terminal_host.tab_ids().first().copied()
                 {
                     let cmd = concat!(
                         "clear && printf '",
@@ -468,19 +472,21 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                         "  Zoom        | Ctrl+= / - / 0      | 终端内快捷缩放\\n",
                         "'\n"
                     );
-                    let _ = w.terminal_host.feed_tab_command(tid, cmd);
+                    let _ = w.panels().terminal_host.feed_tab_command(tid, cmd);
                 }
             });
         }
         "l23-terminal-code-light" => {
             win.left_split.set_show_sidebar(true);
             win.right_split.set_show_sidebar(true);
-            win.terminal_host.open_shell_in_region(PanelRegion::Right);
-            win.terminal_host.apply_theme();
+            win.panels()
+                .terminal_host
+                .open_shell_in_region(PanelRegion::Right);
+            win.panels().terminal_host.apply_theme();
             let weak = Rc::downgrade(win);
             gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(380), move || {
                 if let Some(w) = weak.upgrade()
-                    && let Some(tid) = w.terminal_host.tab_ids().first().copied()
+                    && let Some(tid) = w.panels().terminal_host.tab_ids().first().copied()
                 {
                     let cmd = concat!(
                         "clear && printf '",
@@ -491,7 +497,7 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                         "  |状态: 等宽字体一致  |  OK\\n",
                         "'\n"
                     );
-                    let _ = w.terminal_host.feed_tab_command(tid, cmd);
+                    let _ = w.panels().terminal_host.feed_tab_command(tid, cmd);
                 }
             });
         }
@@ -511,8 +517,10 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         "l26-folder-live-preview-light" => {
             win.left_split.set_show_sidebar(true);
             win.right_split.set_show_sidebar(true);
-            win.terminal_host.open_shell_in_region(PanelRegion::Right);
-            win.terminal_host.apply_theme();
+            win.panels()
+                .terminal_host
+                .open_shell_in_region(PanelRegion::Right);
+            win.panels().terminal_host.apply_theme();
             let editing = win
                 .state
                 .borrow()
@@ -547,9 +555,9 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
             let weak = Rc::downgrade(win);
             gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(320), move || {
                 if let Some(w) = weak.upgrade() {
-                    if let Some(tid) = w.terminal_host.tab_ids().first().copied() {
+                    if let Some(tid) = w.panels().terminal_host.tab_ids().first().copied() {
                         let cmd = "export PS1='$ ' && clear && printf '\\033[1;34mhortus\\033[0m  workspace ready · Live Preview + Bottom Format Toolbar\\n'\n";
-                        let _ = w.terminal_host.feed_tab_command(tid, cmd);
+                        let _ = w.panels().terminal_host.feed_tab_command(tid, cmd);
                     }
                     if let Some(path) = w.active_tab_path() {
                         w.sync_format_toolbar_for_tab(&path, true);
@@ -726,8 +734,8 @@ pub fn capture_scene_pngs(win: &WindowInner, output_path: &Path) -> Result<Vec<P
         win.options.edit_knowledge_scene.as_deref(),
         Some("terminal-theme" | "l23-terminal-dark" | "l23-terminal-code-light")
     ) {
-        for tid in win.terminal_host.tab_ids() {
-            if let Some(snap) = win.terminal_host.tab_snapshot(tid) {
+        for tid in win.panels().terminal_host.tab_ids() {
+            if let Some(snap) = win.panels().terminal_host.tab_snapshot(tid) {
                 println!("HORTUS_TERMINAL_THEME_METRICS={snap}");
             }
         }

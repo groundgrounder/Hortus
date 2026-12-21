@@ -253,7 +253,9 @@ impl WindowInner {
     }
 
     pub fn refresh_all_reading_tabs(self: &Rc<Self>) {
-        self.terminal_host.apply_theme();
+        if let Some(folder) = &self.folder {
+            folder.terminal_host.apply_theme();
+        }
         let theme_ctx = crate::platform::style::ThemeContext::current();
         let dark = theme_ctx.is_dark;
         let targets: Vec<(String, Option<ReadingScrollTarget>)> = {
@@ -296,8 +298,12 @@ impl WindowInner {
             self.refresh_reading_tab(&p, target);
         }
         self.focus.refresh_theme();
-        self.search_panel.refresh_theme();
-        self.tags_panel.refresh_theme();
+        if let Some(folder) = &self.folder {
+            folder.search_panel.refresh_theme();
+        }
+        if let Some(folder) = &self.folder {
+            folder.tags_panel.refresh_theme();
+        }
     }
 
     pub fn refresh_reading_tab(

@@ -210,6 +210,7 @@ fn l26_a1_visibility_policy_responsive_layout_and_real_window_geometry() {
                 h.win.inner.right_split.set_show_sidebar(true);
                 h.win
                     .inner
+                    .panels()
                     .terminal_host
                     .open_shell_in_region(crate::core::PanelRegion::Right);
                 pump_ms(120);

@@ -1108,7 +1108,7 @@ async fn run_fuzz(
                 1 => {
                     win.open_quick_open();
                     glib::timeout_future(Duration::from_millis(220)).await;
-                    win.quick_open.close_if_open();
+                    win.panels().quick_open.close_if_open();
                     glib::timeout_future(Duration::from_millis(180)).await;
                     detail = "quick_open".into();
                 }

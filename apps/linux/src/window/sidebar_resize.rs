@@ -297,6 +297,7 @@ impl WindowInner {
                 if disposing {
                     return;
                 }
+                win.sync_chrome_slots();
                 win.reapply_sidebar_widths();
                 if split_view.shows_sidebar() && !win.is_standalone() {
                     win.flush_visible_static_tool(region);
@@ -352,6 +353,7 @@ impl WindowInner {
                     split_view.set_show_sidebar(desired);
                     win.state.borrow_mut().restoring_collapse_visibility = false;
                 }
+                win.sync_chrome_slots();
                 win.reapply_sidebar_widths();
             });
         }

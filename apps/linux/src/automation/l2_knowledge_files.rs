@@ -46,21 +46,21 @@ pub async fn run_knowledge_files_and_misc(
     stage!("E-knowledge");
     let mut knowledge = serde_json::Map::new();
     win.activate_static_tool(StaticToolKind::Search);
-    win.search_panel.run_query_now("Hortus");
+    win.panels().search_panel.run_query_now("Hortus");
     let _ = wait_for(6000, || {
-        let stats = win.search_panel.stats();
+        let stats = win.panels().search_panel.stats();
         !stats.pending && stats.groups > 0
     })
     .await;
-    let first_search = win.search_panel.stats();
-    win.search_panel.run_query_now("Learning");
-    win.search_panel.run_query_now("Hortus");
+    let first_search = win.panels().search_panel.stats();
+    win.panels().search_panel.run_query_now("Learning");
+    win.panels().search_panel.run_query_now("Hortus");
     let _ = wait_for(6000, || {
-        let stats = win.search_panel.stats();
+        let stats = win.panels().search_panel.stats();
         !stats.pending && stats.last_query == "Hortus" && stats.groups > 0
     })
     .await;
-    let final_search = win.search_panel.stats();
+    let final_search = win.panels().search_panel.stats();
     let handle_search = win.state.borrow().vault_handle();
     let expected_groups = match handle_search {
         Some(handle) => gio::spawn_blocking(move || {
@@ -72,7 +72,7 @@ pub async fn run_knowledge_files_and_misc(
         .unwrap_or(0),
         None => 0,
     };
-    let clicked_group = win.search_panel.click_group(0);
+    let clicked_group = win.panels().search_panel.click_group(0);
     let _ = wait_for(4000, || win.state.borrow().tabs.len() > 2).await;
     glib::timeout_future(Duration::from_millis(250)).await;
     knowledge.insert(
@@ -92,29 +92,30 @@ pub async fn run_knowledge_files_and_misc(
     );
 
     win.activate_static_tool(StaticToolKind::Tags);
-    win.tags_panel.refresh();
+    win.panels().tags_panel.refresh();
     let _ = wait_for(6000, || {
-        !win.tags_panel.is_loading() && win.tags_panel.stats().total_tags > 0
+        !win.panels().tags_panel.is_loading() && win.panels().tags_panel.stats().total_tags > 0
     })
     .await;
-    let tags_stats = win.tags_panel.stats();
-    let tag_labels = win.tags_panel.tag_labels();
+    let tags_stats = win.panels().tags_panel.stats();
+    let tag_labels = win.panels().tags_panel.tag_labels();
     let first_tag = tag_labels.first().cloned();
-    let tag_clicked = win.tags_panel.click_tag(0);
+    let tag_clicked = win.panels().tags_panel.click_tag(0);
     let _ = wait_for(6000, || {
-        !win.tags_panel.is_loading() && win.tags_panel.stats().visible_notes > 0
+        !win.panels().tags_panel.is_loading() && win.panels().tags_panel.stats().visible_notes > 0
     })
     .await;
-    let tag_stats_after_click = win.tags_panel.stats();
+    let tag_stats_after_click = win.panels().tags_panel.stats();
     let tag_notes = tag_stats_after_click.visible_notes;
-    let clicked_note = win.tags_panel.click_note(0);
+    let clicked_note = win.panels().tags_panel.click_note(0);
     let _ = wait_for(3000, || win.state.borrow().tabs.len() > 2).await;
     let reading_tag_note = win.active_tab_path();
     if let Some(tag) = first_tag {
         win.open_tag_from_reading(&tag);
-        let _ = wait_for(4000, || !win.tags_panel.is_loading()).await;
+        let _ = wait_for(4000, || !win.panels().tags_panel.is_loading()).await;
     }
     let tags_view_active = win
+        .panels()
         .tool_dock
         .active_tab_in_region(PanelRegion::Left)
         .is_some_and(|id| id == DockTabId::Static(StaticToolKind::Tags));
@@ -130,7 +131,7 @@ pub async fn run_knowledge_files_and_misc(
             "visible_tags": tag_stats_after_click.visible_tags,
             "clicked_note": clicked_note,
             "reading_click_switches_panel": tags_view_active,
-            "filter_after_reading_click": win.tags_panel.filter_text(),
+            "filter_after_reading_click": win.panels().tags_panel.filter_text(),
             "note_after_click": reading_tag_note,
         }),
     );
@@ -150,12 +151,12 @@ pub async fn run_knowledge_files_and_misc(
     let _ = wait_for(2000, || win.active_path_is("Start here.md")).await;
     win.refresh_backlinks(true);
     let _ = wait_for(4000, || {
-        !win.backlinks_panel.is_loading()
-            && win.backlinks_panel.current_path().as_deref() == Some("Start here.md")
+        !win.panels().backlinks_panel.is_loading()
+            && win.panels().backlinks_panel.current_path().as_deref() == Some("Start here.md")
     })
     .await;
-    let backlinks_first = win.backlinks_panel.stats();
-    let clicked_backlink = win.backlinks_panel.click_row(0);
+    let backlinks_first = win.panels().backlinks_panel.stats();
+    let clicked_backlink = win.panels().backlinks_panel.click_row(0);
     let _ = wait_for(4000, || {
         clicked_backlink
             .as_ref()
@@ -164,17 +165,17 @@ pub async fn run_knowledge_files_and_misc(
     .await;
     win.open_note_at("README.md", None);
     let _ = wait_for(4000, || {
-        !win.backlinks_panel.is_loading()
-            && win.backlinks_panel.stats().path.as_deref() == Some("README.md")
+        !win.panels().backlinks_panel.is_loading()
+            && win.panels().backlinks_panel.stats().path.as_deref() == Some("README.md")
     })
     .await;
-    let backlinks_second = win.backlinks_panel.stats();
+    let backlinks_second = win.panels().backlinks_panel.stats();
     knowledge.insert(
         "backlinks".into(),
         serde_json::json!({
             "first_path": "Start here.md",
             "first_rows": backlinks_first.rows,
-            "second_path": win.backlinks_panel.current_path(),
+            "second_path": win.panels().backlinks_panel.current_path(),
             "second_rows": backlinks_second.rows,
             "updates": backlinks_second.updates,
             "clicked_row": clicked_backlink.as_ref().map(|(s, o)| serde_json::json!({"source": s, "offset": o})),
@@ -183,22 +184,22 @@ pub async fn run_knowledge_files_and_misc(
     );
 
     win.open_quick_open();
-    let pending_snap = win.quick_open.stats();
+    let pending_snap = win.panels().quick_open.stats();
     if pending_snap.pending {
-        win.quick_open.activate_selected();
+        win.panels().quick_open.activate_selected();
     }
     let pending_blocked_enter =
-        pending_snap.pending && pending_snap.hits == 0 && win.quick_open.is_open();
-    win.quick_open.set_query("Start");
+        pending_snap.pending && pending_snap.hits == 0 && win.panels().quick_open.is_open();
+    win.panels().quick_open.set_query("Start");
     let _ = wait_for(4000, || {
-        let stats = win.quick_open.stats();
+        let stats = win.panels().quick_open.stats();
         !stats.pending && stats.last_query == "Start" && stats.hits > 0
     })
     .await;
-    let quick_stats = win.quick_open.stats();
-    let quick_hits = win.quick_open.hits();
-    win.quick_open.activate_selected();
-    let quick_closed = wait_for(3000, || !win.quick_open.is_open()).await;
+    let quick_stats = win.panels().quick_open.stats();
+    let quick_hits = win.panels().quick_open.hits();
+    win.panels().quick_open.activate_selected();
+    let quick_closed = wait_for(3000, || !win.panels().quick_open.is_open()).await;
     let _ = wait_for(4000, || {
         quick_hits
             .first()

@@ -300,7 +300,7 @@ impl WindowInner {
                 self.sync_source_mode_ui();
                 self.render_outline_empty(tr(Key::NoNoteOpen));
                 if !self.is_standalone() {
-                    self.backlinks_panel.update(None, true);
+                    self.panels().backlinks_panel.update(None, true);
                 }
             } else {
                 self.sync_active_tab_ui();
@@ -487,7 +487,7 @@ impl WindowInner {
             self.sync_source_mode_ui();
             self.render_outline_empty(tr(Key::NoNoteOpen));
             if !self.is_standalone() {
-                self.backlinks_panel.update(None, true);
+                self.panels().backlinks_panel.update(None, true);
             }
             self.sync_tab_actions_enabled();
             self.persist_window_session();
@@ -543,7 +543,7 @@ impl WindowInner {
             self.sync_source_mode_ui();
             self.render_outline_empty(tr(Key::NoNoteOpen));
             if !self.is_standalone() {
-                self.backlinks_panel.update(None, true);
+                self.panels().backlinks_panel.update(None, true);
             }
             return;
         };
@@ -562,7 +562,7 @@ impl WindowInner {
             "document-edit-symbolic"
         });
         if !self.is_standalone() {
-            self.vault_tree.select_path(&path);
+            self.panels().vault_tree.select_path(&path);
         }
         if loaded {
             self.render_outline(&path, &headings);

@@ -16,7 +16,7 @@ use crate::services::ui_prefs::load_saved_color_scheme;
 use crate::terminal::TerminalHost;
 use crate::window::actions::{apply_color_scheme, build_primary_menu};
 use crate::window::commands::WindowCommand;
-use crate::window::menu::build_folder_header_bar;
+
 use crate::window::sidebar_resize::{
     DEFAULT_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, wrap_sidebar_with_resize_handle,
 };
@@ -25,6 +25,7 @@ use crate::window::standalone::{
     build_standalone_chrome,
 };
 use crate::window::state::WindowState;
+use crate::window::topbar_chrome::TopbarChrome;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -51,14 +52,100 @@ pub fn bump_next_window_id(window_id: &str) {
     bump_next_window_id_with(&NEXT_WINDOW_ID, window_id);
 }
 
+pub struct FolderPanels {
+    pub vault_tree: VaultTree,
+    pub folder_name_label: gtk4::Label,
+    pub tool_dock: ToolDock,
+    pub terminal_host: TerminalHost,
+    pub changes_panel: ChangesPanel,
+    pub agent_panel: AgentPanel,
+    pub search_panel: SearchPanel,
+    pub tags_panel: TagsPanel,
+    pub backlinks_panel: BacklinksPanel,
+    pub quick_open: QuickOpen,
+}
+
+impl FolderPanels {
+    fn new(outline_scroll: &gtk4::ScrolledWindow) -> Self {
+        // 静态工具视图：文件 / 搜索 / 标签 / 大纲 / 反链 / 改动
+        let vault_tree = VaultTree::new();
+        let search_panel = SearchPanel::new();
+        let tags_panel = TagsPanel::new();
+
+        let files_page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let files_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        files_header.add_css_class("hortus-files-actions");
+        let folder_name_label = gtk4::Label::builder()
+            .hexpand(true)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .width_chars(4)
+            .visible(false)
+            .build();
+        folder_name_label.add_css_class("heading");
+        files_header.append(&folder_name_label);
+        let new_note_btn = gtk4::Button::builder()
+            .icon_name("document-new-symbolic")
+            .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipNewNote))
+            .action_name("win.new-note")
+            .build();
+        new_note_btn.add_css_class("flat");
+        let new_folder_btn = gtk4::Button::builder()
+            .icon_name("folder-new-symbolic")
+            .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipNewFolder))
+            .action_name("win.new-folder")
+            .build();
+        new_folder_btn.add_css_class("flat");
+        files_header.append(&new_note_btn);
+        files_header.append(&new_folder_btn);
+        files_page.append(&files_header);
+        files_page.append(vault_tree.widget());
+
+        let backlinks_panel = BacklinksPanel::new();
+        let changes_panel = ChangesPanel::new();
+        let agent_panel = AgentPanel::new();
+        let terminal_host = TerminalHost::new();
+
+        let static_widgets = HashMap::from([
+            (StaticToolKind::Files, files_page.upcast::<gtk4::Widget>()),
+            (StaticToolKind::Search, search_panel.root().clone().upcast()),
+            (StaticToolKind::Tags, tags_panel.root().clone().upcast()),
+            (StaticToolKind::Outline, outline_scroll.clone().upcast()),
+            (
+                StaticToolKind::Backlinks,
+                backlinks_panel.root().clone().upcast(),
+            ),
+            (
+                StaticToolKind::Changes,
+                changes_panel.root().clone().upcast(),
+            ),
+            (StaticToolKind::Agent, agent_panel.root().clone().upcast()),
+        ]);
+
+        let tool_dock = ToolDock::new(static_widgets);
+        tool_dock.apply_default_layout();
+
+        Self {
+            vault_tree,
+            folder_name_label,
+            tool_dock,
+            terminal_host,
+            changes_panel,
+            agent_panel,
+            search_panel,
+            tags_panel,
+            backlinks_panel,
+            quick_open: QuickOpen::new(),
+        }
+    }
+}
+
 pub struct WindowInner {
     pub window: adw::ApplicationWindow,
     pub toast_overlay: adw::ToastOverlay,
     pub focus: FocusController,
     pub tab_overview: adw::TabOverview,
-    pub toolbar_view: adw::ToolbarView,
-    #[cfg(test)]
-    pub header_bar: adw::HeaderBar,
+    pub chrome: TopbarChrome,
     pub window_title: adw::WindowTitle,
     pub left_split: adw::OverlaySplitView,
     pub right_split: adw::OverlaySplitView,
@@ -70,19 +157,11 @@ pub struct WindowInner {
     pub tab_bar: adw::TabBar,
     pub tab_view: adw::TabView,
     pub standalone_chrome: StandaloneChrome,
-    pub vault_tree: VaultTree,
+    pub folder: Option<FolderPanels>,
     pub outline_box: gtk4::Box,
     pub source_mode_toggle: gtk4::ToggleButton,
     pub mode_toggle_btn: gtk4::Button,
     pub primary_menu_button: gtk4::MenuButton,
-    pub tool_dock: ToolDock,
-    pub terminal_host: TerminalHost,
-    pub changes_panel: ChangesPanel,
-    pub agent_panel: AgentPanel,
-    pub search_panel: SearchPanel,
-    pub tags_panel: TagsPanel,
-    pub backlinks_panel: BacklinksPanel,
-    pub quick_open: QuickOpen,
     pub state: Rc<RefCell<WindowState>>,
     pub outline_sync_pending: std::cell::Cell<bool>,
     pub commands: CommandQueue<WindowCommand>,
@@ -168,14 +247,8 @@ impl HortusWindow {
         let root_overlay = gtk4::Overlay::new();
         let focus = FocusController::new();
         let tab_overview = adw::TabOverview::new();
-        let toolbar_view = adw::ToolbarView::new();
-        toolbar_view.set_top_bar_style(adw::ToolbarStyle::Flat);
-
+        let chrome = TopbarChrome::new(is_standalone);
         let window_title = adw::WindowTitle::new("Hortus", "");
-        let header_bar = adw::HeaderBar::new();
-        header_bar.add_css_class("hortus-header-bar");
-        header_bar.set_title_widget(Some(&window_title));
-
         let mode_toggle_btn = gtk4::Button::builder()
             .icon_name("document-edit-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipSwitchToEditing))
@@ -193,39 +266,6 @@ impl HortusWindow {
             .primary(true)
             .menu_model(&build_primary_menu())
             .build();
-        toolbar_view.add_top_bar(&header_bar);
-
-        #[cfg(feature = "automation")]
-        if options.hide_top_bar {
-            toolbar_view.set_reveal_top_bars(false);
-        }
-
-        // 静态工具视图：文件 / 搜索 / 标签 / 大纲 / 反链 / 改动
-        let vault_tree = VaultTree::new();
-        let search_panel = SearchPanel::new();
-        let tags_panel = TagsPanel::new();
-
-        let files_page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        let files_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-        files_actions.add_css_class("hortus-files-actions");
-        files_actions.set_halign(gtk4::Align::End);
-        let new_note_btn = gtk4::Button::builder()
-            .icon_name("document-new-symbolic")
-            .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipNewNote))
-            .action_name("win.new-note")
-            .build();
-        new_note_btn.add_css_class("flat");
-        let new_folder_btn = gtk4::Button::builder()
-            .icon_name("folder-new-symbolic")
-            .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipNewFolder))
-            .action_name("win.new-folder")
-            .build();
-        new_folder_btn.add_css_class("flat");
-        files_actions.append(&new_note_btn);
-        files_actions.append(&new_folder_btn);
-        files_page.append(&files_actions);
-        files_page.append(vault_tree.widget());
-
         let outline_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -238,43 +278,7 @@ impl HortusWindow {
         outline_box.set_margin_end(6);
         outline_scroll.set_child(Some(&outline_box));
 
-        let backlinks_panel = BacklinksPanel::new();
-        let changes_panel = ChangesPanel::new();
-        let agent_panel = AgentPanel::new();
-        let terminal_host = TerminalHost::new();
-
-        let dock_outline_widget: gtk4::Widget = if is_standalone {
-            gtk4::Box::new(gtk4::Orientation::Vertical, 0).upcast()
-        } else {
-            outline_scroll.clone().upcast()
-        };
-        let static_widgets = HashMap::from([
-            (StaticToolKind::Files, files_page.upcast::<gtk4::Widget>()),
-            (StaticToolKind::Search, search_panel.root().clone().upcast()),
-            (StaticToolKind::Tags, tags_panel.root().clone().upcast()),
-            (StaticToolKind::Outline, dock_outline_widget),
-            (
-                StaticToolKind::Backlinks,
-                backlinks_panel.root().clone().upcast(),
-            ),
-            (
-                StaticToolKind::Changes,
-                changes_panel.root().clone().upcast(),
-            ),
-            (StaticToolKind::Agent, agent_panel.root().clone().upcast()),
-        ]);
-
-        let tool_dock = ToolDock::new(static_widgets);
-        tool_dock.apply_default_layout();
-
-        let folder_toggles = (!is_standalone).then(|| {
-            build_folder_header_bar(
-                &header_bar,
-                &source_mode_toggle,
-                &mode_toggle_btn,
-                &menu_button,
-            )
-        });
+        let folder = (!is_standalone).then(|| FolderPanels::new(&outline_scroll));
 
         // 中央阅读/编辑标签区
         let tab_view = adw::TabView::new();
@@ -291,7 +295,7 @@ impl HortusWindow {
         tabs_container.add_css_class("hortus-content-surface");
         tabs_container.set_vexpand(true);
         tabs_container.set_hexpand(true);
-        tabs_container.append(&tab_bar);
+        tab_bar.set_hexpand(true);
         tabs_container.append(&tab_view);
 
         let open_empty_btn = gtk4::Button::builder()
@@ -318,8 +322,13 @@ impl HortusWindow {
         center_stack.add_named(&tabs_container, Some("tabs"));
         center_stack.set_visible_child_name("empty");
 
+        let center = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        if !is_standalone {
+            center.append(&chrome.center.revealer);
+        }
+        center.append(&center_stack);
         let right_split = adw::OverlaySplitView::builder()
-            .content(&center_stack)
+            .content(&center)
             .sidebar_position(gtk4::PackType::End)
             .min_sidebar_width(MIN_SIDEBAR_WIDTH)
             .max_sidebar_width(MAX_SIDEBAR_WIDTH)
@@ -328,7 +337,7 @@ impl HortusWindow {
             .build();
         let standalone_chrome = if let Some(ref ctx) = standalone_ctx {
             build_standalone_chrome(
-                &header_bar,
+                &chrome,
                 &window_title,
                 &source_mode_toggle,
                 &mode_toggle_btn,
@@ -340,17 +349,28 @@ impl HortusWindow {
         } else {
             StandaloneChrome::none()
         };
-        let right_sidebar_target: &gtk4::Widget = standalone_chrome
-            .outline_pane
-            .as_ref()
-            .map(|b| b.upcast_ref::<gtk4::Widget>())
-            .unwrap_or_else(|| tool_dock.region_widget(PanelRegion::Right).upcast_ref());
-        let (right_sidebar_wrap, right_resize_handle) =
-            wrap_sidebar_with_resize_handle(right_sidebar_target, PanelRegion::Right);
+        let folder_toggles = folder.as_ref().map(|panels| {
+            chrome.build_folder(
+                &panels.tool_dock,
+                &source_mode_toggle,
+                &tab_bar,
+                &mode_toggle_btn,
+                &menu_button,
+            )
+        });
+        let placeholder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let sidebar = |region| folder.as_ref().map(|p| p.tool_dock.region_widget(region));
+        let (right_sidebar_wrap, right_resize_handle) = wrap_sidebar_with_resize_handle(
+            standalone_chrome
+                .outline_pane
+                .as_ref()
+                .or_else(|| sidebar(PanelRegion::Right))
+                .expect("outline or tools"),
+            PanelRegion::Right,
+        );
         right_split.set_sidebar(Some(&right_sidebar_wrap));
-
         let (left_sidebar_wrap, left_resize_handle) = wrap_sidebar_with_resize_handle(
-            tool_dock.region_widget(PanelRegion::Left),
+            sidebar(PanelRegion::Left).unwrap_or(&placeholder),
             PanelRegion::Left,
         );
         let left_split = adw::OverlaySplitView::builder()
@@ -393,8 +413,14 @@ impl HortusWindow {
                 .build();
         }
 
-        toolbar_view.set_content(Some(&left_split));
-        tab_overview.set_child(Some(&toolbar_view));
+        if is_standalone {
+            let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            column.append(&chrome.center.revealer);
+            column.append(&left_split);
+            tab_overview.set_child(Some(&column));
+        } else {
+            tab_overview.set_child(Some(&left_split));
+        }
         tab_overview.set_view(Some(&tab_view));
 
         let resize_probe = gtk4::DrawingArea::new();
@@ -446,9 +472,7 @@ impl HortusWindow {
             toast_overlay,
             focus,
             tab_overview,
-            toolbar_view,
-            #[cfg(test)]
-            header_bar,
+            chrome,
             window_title,
             left_split,
             right_split,
@@ -460,19 +484,11 @@ impl HortusWindow {
             tab_bar,
             tab_view,
             standalone_chrome,
-            vault_tree,
+            folder,
             outline_box,
             source_mode_toggle,
             mode_toggle_btn,
             primary_menu_button: menu_button,
-            tool_dock,
-            terminal_host,
-            changes_panel,
-            agent_panel,
-            search_panel,
-            tags_panel,
-            backlinks_panel,
-            quick_open: QuickOpen::new(),
             state,
             outline_sync_pending: std::cell::Cell::new(false),
             commands: CommandQueue::new(),
@@ -489,7 +505,12 @@ impl HortusWindow {
             inner.state.borrow_mut().window_reg_id = Some(reg_id);
         }
 
+        #[cfg(feature = "automation")]
+        if inner.options.hide_top_bar {
+            inner.set_topbars_revealed(false);
+        }
         inner.bind_signals();
+        inner.sync_chrome_slots();
         if let Some((left_toggle, right_toggle)) = folder_toggles {
             for toggle in [left_toggle, right_toggle] {
                 let weak = Rc::downgrade(&inner);
@@ -542,16 +563,23 @@ impl HortusWindow {
 }
 
 impl WindowInner {
+    /// For callbacks installed exclusively on folder windows.
+    pub(crate) fn panels(&self) -> &FolderPanels {
+        self.folder.as_ref().expect("folder window")
+    }
+
     fn bind_signals(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        self.vault_tree.set_on_open_note(move |path| {
-            if let Some(win) = weak.upgrade() {
-                win.send_command(WindowCommand::OpenNote {
-                    relpath: path,
-                    heading: None,
-                });
-            }
-        });
+        if let Some(folder) = &self.folder {
+            let weak = Rc::downgrade(self);
+            folder.vault_tree.set_on_open_note(move |path| {
+                if let Some(win) = weak.upgrade() {
+                    win.send_command(WindowCommand::OpenNote {
+                        relpath: path,
+                        heading: None,
+                    });
+                }
+            });
+        }
 
         let weak = Rc::downgrade(self);
         self.tab_view.connect_selected_page_notify(move |_| {
@@ -604,7 +632,7 @@ impl WindowInner {
         self.window.connect_fullscreened_notify(move |win| {
             let Some(this) = weak.upgrade() else { return };
             let fs = win.is_fullscreen();
-            this.toolbar_view.set_reveal_top_bars(!fs);
+            this.sync_topbars_revealed();
             if fs {
                 this.show_toast(crate::i18n::tr(
                     crate::i18n::Key::ToastFullscreenTopBarHidden,
@@ -643,20 +671,20 @@ impl WindowInner {
             || self.focus.is_open()
             || self.window.visible_dialog().is_some()
             || !self.is_static_tool_visible(StaticToolKind::Agent)
-            || self.agent_panel.has_visible_popover()
-            || self.agent_panel.is_ime_preediting()
-            || !self.agent_panel.can_cancel_with_escape()
+            || self.panels().agent_panel.has_visible_popover()
+            || self.panels().agent_panel.is_ime_preediting()
+            || !self.panels().agent_panel.can_cancel_with_escape()
         {
             return glib::Propagation::Proceed;
         }
         let Some(focus_widget) = gtk4::prelude::GtkWindowExt::focus(&self.window) else {
             return glib::Propagation::Proceed;
         };
-        let agent_root: &gtk4::Widget = self.agent_panel.root().upcast_ref();
+        let agent_root: &gtk4::Widget = self.panels().agent_panel.root().upcast_ref();
         if focus_widget != *agent_root && !focus_widget.is_ancestor(agent_root) {
             return glib::Propagation::Proceed;
         }
-        self.agent_panel.stop_or_cancel();
+        self.panels().agent_panel.stop_or_cancel();
         glib::Propagation::Stop
     }
 
@@ -734,10 +762,14 @@ impl WindowInner {
             tab.format_toolbar.teardown();
         }
         self.focus.teardown();
-        self.quick_open.close_if_open();
-        self.tool_dock.teardown();
-        self.changes_panel.teardown();
-        self.agent_panel.teardown();
+        if let Some(folder) = &self.folder {
+            folder.quick_open.close_if_open();
+            folder.tool_dock.teardown();
+            folder.changes_panel.teardown();
+            folder.agent_panel.teardown();
+            folder.terminal_host.teardown();
+            folder.vault_tree.clear();
+        }
         // 最后一扇窗口关闭后仍给后台会话回收、转录落盘与待写布局留出时间，窗口之间并发收尾。
         if (crate::agent::panel::background_work_pending()
             || crate::window::actions::layout_write_pending())
@@ -757,8 +789,6 @@ impl WindowInner {
                 }
             });
         }
-        self.terminal_host.teardown();
-        self.vault_tree.clear();
         drop(keepalive);
     }
 

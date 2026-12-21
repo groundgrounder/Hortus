@@ -758,7 +758,7 @@ fn l30c_a5_window_modal_freezes_paths_rechecks_editor_and_cancels_scan() {
             core.mark_agent_session(record.id.clone(), "running".into(), None)
                 .unwrap();
             std::fs::write(&file, "after\n").unwrap();
-            let changes = win.inner.changes_panel.clone();
+            let changes = win.inner.panels().changes_panel.clone();
             changes.refresh();
             assert!(pump_until(4000, || changes
                 .detail_snapshot()

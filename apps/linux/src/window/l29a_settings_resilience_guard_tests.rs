@@ -195,9 +195,10 @@ fn l29a_a1_legacy_terminal_agent_removed_and_140_config_preserved() {
                 }
 
                 // 2. Agent 面板 ⋯ 菜单仅含「查看改动」与「Agent 设置…」，无终端回退项
-                let (chg_btn, set_btn) = win.inner.agent_panel.more_menu_buttons();
+                let (chg_btn, set_btn) = win.inner.panels().agent_panel.more_menu_buttons();
                 let pop_box = win
                     .inner
+                    .panels()
                     .agent_panel
                     .more_popover()
                     .child()
@@ -624,10 +625,12 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                 // 打开并激活 Agent 面板，验证停止按钮 tooltip 含 Esc
                 win.inner.activate_static_tool(StaticToolKind::Agent);
                 win.inner
+                    .panels()
                     .agent_panel
                     .set_phase_for_test(PanelSessionPhase::Running);
                 let stop_tip = win
                     .inner
+                    .panels()
                     .agent_panel
                     .send_stop_button()
                     .tooltip_text()
@@ -639,11 +642,15 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                 );
 
                 // 1. input_view 有 IME 预编辑时放行 Esc；无预编辑时中止
-                win.inner.agent_panel.input_view().grab_focus();
+                win.inner.panels().agent_panel.input_view().grab_focus();
                 pump_ms(40);
-                win.inner.agent_panel.set_ime_preediting_for_test(true);
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .set_ime_preediting_for_test(true);
                 assert_eq!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .handle_input_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                     glib::Propagation::Proceed
@@ -653,26 +660,41 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                         .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                     glib::Propagation::Proceed
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Running
+                );
 
-                win.inner.agent_panel.set_ime_preediting_for_test(false);
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .set_ime_preediting_for_test(false);
                 // 修饰键组合不得误触发
                 assert_eq!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .handle_input_escape_key(gdk::Key::Escape, gdk::ModifierType::CONTROL_MASK),
                     glib::Propagation::Proceed
                 );
                 assert_eq!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .handle_input_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                     glib::Propagation::Stop
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Idle);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Idle
+                );
 
                 // 2. 面板子树内其他控件（停止按钮）在 Running / AwaitingApproval / Snapshotting / Connecting 按 Esc 均触发中止
-                win.inner.agent_panel.send_stop_button().grab_focus();
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .send_stop_button()
+                    .grab_focus();
                 pump_ms(40);
                 for phase in [
                     PanelSessionPhase::Running,
@@ -680,14 +702,17 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                     PanelSessionPhase::Snapshotting,
                     PanelSessionPhase::Connecting,
                 ] {
-                    win.inner.agent_panel.set_phase_for_test(phase);
+                    win.inner.panels().agent_panel.set_phase_for_test(phase);
                     assert_eq!(
                         win.inner
                             .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                         glib::Propagation::Stop,
                         "Esc inside AgentPanel subtree must cancel {phase:?}"
                     );
-                    assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Idle);
+                    assert_eq!(
+                        win.inner.panels().agent_panel.phase(),
+                        PanelSessionPhase::Idle
+                    );
                 }
 
                 // 3. 空闲 / Ready / Exited / Failed / Cancelling 不重复触发
@@ -698,33 +723,41 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                     PanelSessionPhase::Failed,
                     PanelSessionPhase::Cancelling,
                 ] {
-                    win.inner.agent_panel.set_phase_for_test(phase);
+                    win.inner.panels().agent_panel.set_phase_for_test(phase);
                     assert_eq!(
                         win.inner
                             .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                         glib::Propagation::Proceed,
                         "Esc must be a no-op in {phase:?}"
                     );
-                    assert_eq!(win.inner.agent_panel.phase(), phase);
+                    assert_eq!(win.inner.panels().agent_panel.phase(), phase);
                 }
 
                 // 4. 零误伤检查：Popover / QuickOpen / Focus / VTE4 终端 / 正文阅读 / 正文编辑 / 查找栏 / 搜索框
                 win.inner
+                    .panels()
                     .agent_panel
                     .set_phase_for_test(PanelSessionPhase::Running);
 
                 // 4a. Agent 面板内 Popover 打开时放行
-                win.inner.agent_panel.send_stop_button().grab_focus();
-                win.inner.agent_panel.more_popover().popup();
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .send_stop_button()
+                    .grab_focus();
+                win.inner.panels().agent_panel.more_popover().popup();
                 pump_ms(40);
-                assert!(win.inner.agent_panel.has_visible_popover());
+                assert!(win.inner.panels().agent_panel.has_visible_popover());
                 assert_eq!(
                     win.inner
                         .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                     glib::Propagation::Proceed
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
-                win.inner.agent_panel.more_popover().popdown();
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Running
+                );
+                win.inner.panels().agent_panel.more_popover().popdown();
                 pump_ms(30);
 
                 // 4b. QuickOpen 打开时放行
@@ -736,8 +769,11 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                         .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                     glib::Propagation::Proceed
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
-                win.inner.quick_open.close_if_open();
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Running
+                );
+                win.inner.panels().quick_open.close_if_open();
                 pump_ms(50);
 
                 // 4c. 专注模式打开时放行
@@ -752,17 +788,21 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                         .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                     glib::Propagation::Proceed
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Running
+                );
                 win.inner.focus.close();
                 pump_ms(40);
 
                 // 4d. 焦点在 VTE4 终端时放行
                 let tid = win
                     .inner
+                    .panels()
                     .terminal_host
                     .open_shell_in_region(PanelRegion::Right);
                 pump_ms(60);
-                let vte = win.inner.terminal_host.tab_vte(tid).unwrap();
+                let vte = win.inner.panels().terminal_host.tab_vte(tid).unwrap();
                 vte.grab_focus();
                 pump_ms(40);
                 assert_eq!(
@@ -770,9 +810,12 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                         .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                     glib::Propagation::Proceed
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
-                win.inner.tool_dock.force_close_terminal_tab(tid);
-                win.inner.terminal_host.close_tab_from_dock(tid);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Running
+                );
+                win.inner.panels().tool_dock.force_close_terminal_tab(tid);
+                win.inner.panels().terminal_host.close_tab_from_dock(tid);
 
                 // 4e. 焦点在正文阅读视图时放行
                 if let Some(tv) = win
@@ -792,7 +835,10 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                             .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                         glib::Propagation::Proceed
                     );
-                    assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
+                    assert_eq!(
+                        win.inner.panels().agent_panel.phase(),
+                        PanelSessionPhase::Running
+                    );
                 }
 
                 // 4f. 焦点在正文编辑视图 & 查找栏时放行
@@ -818,7 +864,10 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                         .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                     glib::Propagation::Proceed
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Running
+                );
 
                 win.inner.find_open(false);
                 pump_ms(40);
@@ -827,7 +876,10 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                         .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                     glib::Propagation::Proceed
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Running
+                );
 
                 // 4g. 焦点在搜索面板输入框时放行
                 win.inner.focus_search_panel();
@@ -837,7 +889,10 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                         .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
                     glib::Propagation::Proceed
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Running
+                );
 
                 close_window_zero_leaks(win);
             });
@@ -880,43 +935,86 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
 
                 let tid = win
                     .inner
+                    .panels()
                     .terminal_host
                     .open_shell_in_region(PanelRegion::Right);
                 assert!(
                     pump_until(4000, || {
                         win.inner
+                            .panels()
                             .terminal_host
                             .tab_child_pid_for_test(tid)
                             .is_some()
                     }),
                     "real PTY shell must spawn with a valid child PID"
                 );
-                let shell_pid = win.inner.terminal_host.tab_child_pid_for_test(tid).unwrap();
+                let shell_pid = win
+                    .inner
+                    .panels()
+                    .terminal_host
+                    .tab_child_pid_for_test(tid)
+                    .unwrap();
                 pump_ms(200);
                 assert!(
-                    !win.inner.terminal_host.has_foreground_task(tid),
+                    !win.inner.panels().terminal_host.has_foreground_task(tid),
                     "idle shell at prompt must report has_foreground_task == false"
                 );
-                assert_eq!(win.inner.terminal_host.active_foreground_task_count(), 0);
+                assert_eq!(
+                    win.inner
+                        .panels()
+                        .terminal_host
+                        .active_foreground_task_count(),
+                    0
+                );
 
                 // 在真实 PTY 启动前台 sleep 30
-                assert!(win.inner.terminal_host.feed_raw_for_test(tid, "sleep 30\n"));
                 assert!(
-                    pump_until(4000, || win.inner.terminal_host.has_foreground_task(tid)),
+                    win.inner
+                        .panels()
+                        .terminal_host
+                        .feed_raw_for_test(tid, "sleep 30\n")
+                );
+                assert!(
+                    pump_until(4000, || win
+                        .inner
+                        .panels()
+                        .terminal_host
+                        .has_foreground_task(tid)),
                     "foreground `sleep 30` in real PTY must report has_foreground_task == true"
                 );
-                assert_eq!(win.inner.terminal_host.active_foreground_task_count(), 1);
+                assert_eq!(
+                    win.inner
+                        .panels()
+                        .terminal_host
+                        .active_foreground_task_count(),
+                    1
+                );
 
                 // 发送 Ctrl+C 结束前台 sleep，探测回落 false
-                assert!(win.inner.terminal_host.feed_raw_for_test(tid, "\x03"));
                 assert!(
-                    pump_until(4000, || !win.inner.terminal_host.has_foreground_task(tid)),
+                    win.inner
+                        .panels()
+                        .terminal_host
+                        .feed_raw_for_test(tid, "\x03")
+                );
+                assert!(
+                    pump_until(4000, || !win
+                        .inner
+                        .panels()
+                        .terminal_host
+                        .has_foreground_task(tid)),
                     "after Ctrl+C, shell must return to idle has_foreground_task == false"
                 );
-                assert_eq!(win.inner.terminal_host.active_foreground_task_count(), 0);
+                assert_eq!(
+                    win.inner
+                        .panels()
+                        .terminal_host
+                        .active_foreground_task_count(),
+                    0
+                );
 
                 // 关闭标签并确认 shell 进程完全回收无残留
-                win.inner.tool_dock.close_terminal_tab(tid);
+                win.inner.panels().tool_dock.close_terminal_tab(tid);
                 assert!(
                     pump_until(3000, || !is_pid_alive(shell_pid)),
                     "shell pid {shell_pid} must exit cleanly without lingering"
@@ -953,28 +1051,33 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                 // 2a. 单终端标签关闭：空闲直接关闭零弹窗；有前台任务时弹「终端任务仍在运行」
                 let idle_tid = win
                     .inner
+                    .panels()
                     .terminal_host
                     .open_shell_in_region(PanelRegion::Right);
                 assert!(pump_until(3000, || {
                     win.inner
+                        .panels()
                         .terminal_host
                         .tab_child_pid_for_test(idle_tid)
                         .is_some()
                 }));
                 win.inner
+                    .panels()
                     .terminal_host
                     .set_foreground_detector_for_test(Some(Rc::new(|_, _| false)));
-                win.inner.tool_dock.close_terminal_tab(idle_tid);
+                win.inner.panels().tool_dock.close_terminal_tab(idle_tid);
                 pump_ms(60);
-                assert_eq!(win.inner.terminal_host.tab_count_for_test(), 0);
+                assert_eq!(win.inner.panels().terminal_host.tab_count_for_test(), 0);
                 assert!(win.inner.state.borrow().active_task_guard_log.is_empty());
 
                 let busy_tid = win
                     .inner
+                    .panels()
                     .terminal_host
                     .open_shell_in_region(PanelRegion::Right);
                 assert!(pump_until(3000, || {
                     win.inner
+                        .panels()
                         .terminal_host
                         .tab_child_pid_for_test(busy_tid)
                         .is_some()
@@ -982,12 +1085,13 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                 let term_busy = Rc::new(std::cell::Cell::new(true));
                 let term_busy_cb = Rc::clone(&term_busy);
                 win.inner
+                    .panels()
                     .terminal_host
                     .set_foreground_detector_for_test(Some(Rc::new(move |_, _| {
                         term_busy_cb.get()
                     })));
 
-                win.inner.tool_dock.close_terminal_tab(busy_tid);
+                win.inner.panels().tool_dock.close_terminal_tab(busy_tid);
                 assert!(pump_until(2000, || {
                     win.inner
                         .state
@@ -1018,10 +1122,10 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                 dlg.emit_by_name::<()>("response", &[&"cancel"]);
                 dlg.force_close();
                 pump_ms(80);
-                assert_eq!(win.inner.terminal_host.tab_count_for_test(), 1);
+                assert_eq!(win.inner.panels().terminal_host.tab_count_for_test(), 1);
 
                 // 再次关闭并点「仍然关闭」-> 关闭标签
-                win.inner.tool_dock.close_terminal_tab(busy_tid);
+                win.inner.panels().tool_dock.close_terminal_tab(busy_tid);
                 assert!(pump_until(2000, || {
                     win.inner
                         .state
@@ -1040,16 +1144,18 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                 dlg.emit_by_name::<()>("response", &[&"confirm"]);
                 dlg.force_close();
                 assert!(pump_until(2000, || {
-                    win.inner.terminal_host.tab_count_for_test() == 0
+                    win.inner.panels().terminal_host.tab_count_for_test() == 0
                 }));
 
                 // 2b. 切换文件夹：覆盖 仅 Agent / 仅终端 / 两者 × 取消，以及确认切库 + 空闲零弹窗切回
                 let tid_sw = win
                     .inner
+                    .panels()
                     .terminal_host
                     .open_shell_in_region(PanelRegion::Right);
                 assert!(pump_until(3000, || {
                     win.inner
+                        .panels()
                         .terminal_host
                         .tab_child_pid_for_test(tid_sw)
                         .is_some()
@@ -1080,7 +1186,10 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                         },
                     ),
                 ] {
-                    win.inner.agent_panel.set_phase_for_test(agent_phase);
+                    win.inner
+                        .panels()
+                        .agent_panel
+                        .set_phase_for_test(agent_phase);
                     term_busy.set(term_active);
                     win.inner.open_vault_path(vb.clone());
                     assert!(pump_until(2000, || {
@@ -1145,6 +1254,7 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
 
                 // 空闲切回 vault A -> 零弹窗直接切换
                 win.inner
+                    .panels()
                     .agent_panel
                     .set_phase_for_test(PanelSessionPhase::Idle);
                 term_busy.set(false);
@@ -1210,6 +1320,7 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                 }
 
                 win.inner
+                    .panels()
                     .agent_panel
                     .set_phase_for_test(PanelSessionPhase::Running);
                 let log_before_close = win.inner.state.borrow().active_task_guard_log.len();
@@ -1248,7 +1359,10 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                 dlg.emit_by_name::<()>("response", &[&"cancel"]);
                 dlg.force_close();
                 pump_ms(80);
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Running
+                );
 
                 // 第二轮：点「仍然关闭」-> 进入未保存确认框（绝不重复弹活跃任务框），再点「取消」-> 重置确认标记
                 assert_eq!(win.inner.handle_window_close(), glib::Propagation::Stop);
@@ -1305,7 +1419,10 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                     !win.inner.state.borrow().active_tasks_close_confirmed,
                     "cancelling unsaved-doc dialog must reset active_tasks_close_confirmed"
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Running);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Running
+                );
 
                 // 第三轮：再次关闭 -> 重新弹活跃任务确认 -> 确认 -> 未保存确认 -> 放弃并退出 -> 零重复弹窗且零 Rc 泄漏
                 let weak = win.downgrade();
@@ -1391,25 +1508,29 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                     assert!(pump_until(5000, || win.inner.state.borrow().scan_complete));
                     let tid = win
                         .inner
+                        .panels()
                         .terminal_host
                         .open_shell_in_region(PanelRegion::Right);
                     assert!(pump_until(3000, || {
                         win.inner
+                            .panels()
                             .terminal_host
                             .tab_child_pid_for_test(tid)
                             .is_some()
                     }));
                     win.inner
+                        .panels()
                         .terminal_host
                         .set_foreground_detector_for_test(Some(Rc::new(|_, _| true)));
                     win.inner
+                        .panels()
                         .agent_panel
                         .set_phase_for_test(PanelSessionPhase::Running);
 
                     // 单终端关闭零弹窗
-                    win.inner.tool_dock.close_terminal_tab(tid);
+                    win.inner.panels().tool_dock.close_terminal_tab(tid);
                     pump_ms(60);
-                    assert_eq!(win.inner.terminal_host.tab_count_for_test(), 0);
+                    assert_eq!(win.inner.panels().terminal_host.tab_count_for_test(), 0);
                     assert!(win.inner.state.borrow().active_task_guard_log.is_empty());
 
                     // 切换文件夹零弹窗
@@ -1423,6 +1544,7 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
 
                     // 关闭主窗零弹窗
                     win.inner
+                        .panels()
                         .agent_panel
                         .set_phase_for_test(PanelSessionPhase::Running);
                     let weak = win.downgrade();

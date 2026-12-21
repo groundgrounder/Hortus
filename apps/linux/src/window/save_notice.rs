@@ -412,7 +412,9 @@ impl WindowInner {
         self.update_tab_title(path);
         self.update_tab_notice(path);
         if saved_clean && !self.is_standalone() {
-            self.changes_panel.note_saved_or_reverted(path);
+            if let Some(folder) = &self.folder {
+                folder.changes_panel.note_saved_or_reverted(path);
+            }
             self.refresh_knowledge_after_write();
             self.notify_sibling_windows_written(&[path.to_string()]);
         }
@@ -685,7 +687,9 @@ impl WindowInner {
                 edit.last_saved_stamp = Some(stamp);
             }
             if persisted && !self.is_standalone() {
-                self.changes_panel.note_saved_or_reverted(&path);
+                if let Some(folder) = &self.folder {
+                    folder.changes_panel.note_saved_or_reverted(&path);
+                }
             }
             self.update_tab_title(&path);
             self.update_tab_notice(&path);

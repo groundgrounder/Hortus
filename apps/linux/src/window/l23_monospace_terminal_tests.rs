@@ -256,6 +256,7 @@ fn l23_04_real_vte_cell_aspect_and_terminal_zoom_shortcuts() {
                     let tab_id = h
                         .win
                         .inner
+                        .panels()
                         .terminal_host
                         .open_shell_in_region(PanelRegion::Right);
                     h.win.inner.set_region_revealed(PanelRegion::Right, true);
@@ -264,6 +265,7 @@ fn l23_04_real_vte_cell_aspect_and_terminal_zoom_shortcuts() {
                     let resolved = h
                         .win
                         .inner
+                        .panels()
                         .terminal_host
                         .last_resolved_font()
                         .expect("terminal_host should resolve font");
@@ -275,6 +277,7 @@ fn l23_04_real_vte_cell_aspect_and_terminal_zoom_shortcuts() {
                     let vte = h
                         .win
                         .inner
+                        .panels()
                         .terminal_host
                         .tab_vte(tab_id)
                         .expect("vte widget");
@@ -324,7 +327,11 @@ fn l23_04_real_vte_cell_aspect_and_terminal_zoom_shortcuts() {
                         .find(|f| !f.eq_ignore_ascii_case(&resolved.resolved_family))
                         .cloned()
                         .unwrap_or_else(|| resolved.resolved_family.clone());
-                    h.win.inner.terminal_host.apply_font(Some(alt_family));
+                    h.win
+                        .inner
+                        .panels()
+                        .terminal_host
+                        .apply_font(Some(alt_family));
                     pump_ms(60);
                     assert!(
                         (vte.font_scale() - 1.2).abs() < 1e-6,
@@ -624,6 +631,7 @@ fn l23_06_settings_terminal_font_selector_roundtrip_and_zero_leaks() {
                     let tab_id = h
                         .win
                         .inner
+                        .panels()
                         .terminal_host
                         .open_shell_in_region(PanelRegion::Right);
                     h.win.inner.set_region_revealed(PanelRegion::Right, true);
@@ -714,7 +722,7 @@ fn l23_06_settings_terminal_font_selector_roundtrip_and_zero_leaks() {
                         saved_toml.contains("# L23-PRESERVED-COMMENT"),
                         "config.toml comments must be preserved"
                     );
-                    let vte = h.win.inner.terminal_host.tab_vte(tab_id).unwrap();
+                    let vte = h.win.inner.panels().terminal_host.tab_vte(tab_id).unwrap();
                     assert_eq!(
                         vte.font().and_then(|f| f.family()).as_deref(),
                         Some(chosen_family.as_str()),

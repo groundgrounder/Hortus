@@ -290,7 +290,7 @@ fn core03_02_folder_routes_markdown_aliases_to_tree_and_tabs() {
             assert!(pump_until(5000, || {
                 folder_win.inner.state.borrow().scan_complete
             }));
-            let tree_paths = folder_win.inner.vault_tree.test_entry_paths();
+            let tree_paths = folder_win.inner.panels().vault_tree.test_entry_paths();
             for (rel, _) in aliases {
                 assert!(
                     tree_paths.iter().any(|path| path == rel),

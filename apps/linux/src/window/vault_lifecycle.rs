@@ -289,12 +289,12 @@ impl WindowInner {
                         win.open_initial_standalone_file();
                         return;
                     }
-                    win.terminal_host.apply_font(term_font);
+                    win.panels().terminal_host.apply_font(term_font);
                     win.sync_agent_profiles_menus(&cfg_snap);
                     let resolved_code = crate::platform::monospace::resolve_code_font(
                         cfg_snap.code_font.as_deref(),
                     );
-                    win.agent_panel.set_render_services(
+                    win.panels().agent_panel.set_render_services(
                         Arc::clone(&services.diagram_engine),
                         Arc::clone(&services.math_service),
                         cfg_snap.font_size,
@@ -310,7 +310,7 @@ impl WindowInner {
                             st.login_proxy_env.clone(),
                         )
                     };
-                    win.agent_panel.set_vault_context(
+                    win.panels().agent_panel.set_vault_context(
                         Arc::clone(&services.core),
                         vault_root,
                         vault_handle,
@@ -319,7 +319,7 @@ impl WindowInner {
                     );
                     win.load_saved_layout();
                     if win.is_static_tool_visible(crate::core::StaticToolKind::Agent) {
-                        win.agent_panel.preconnect_if_needed();
+                        win.panels().agent_panel.preconnect_if_needed();
                     }
                     if let Some(warn) = font_warning {
                         win.show_toast(&crate::i18n::fmt1(
@@ -418,14 +418,16 @@ impl WindowInner {
             return ActiveTasksSummary::default();
         }
         ActiveTasksSummary {
-            active_agents: usize::from(self.agent_panel.has_active_turn()),
-            active_terminals: self.terminal_host.active_foreground_task_count(),
+            active_agents: usize::from(self.panels().agent_panel.has_active_turn()),
+            active_terminals: self.panels().terminal_host.active_foreground_task_count(),
         }
     }
 
     pub fn request_close_terminal_tab(self: &Rc<Self>, tid: u64) -> bool {
-        if self.options.has_automation_mode() || !self.terminal_host.has_foreground_task(tid) {
-            self.terminal_host.close_tab_from_dock(tid);
+        if self.options.has_automation_mode()
+            || !self.panels().terminal_host.has_foreground_task(tid)
+        {
+            self.panels().terminal_host.close_tab_from_dock(tid);
             return true;
         }
         if self.state.borrow().active_tasks_prompt_inflight {
@@ -446,8 +448,8 @@ impl WindowInner {
                     if let Some(win) = weak.upgrade()
                         && !win.state.borrow().disposing
                     {
-                        win.tool_dock.force_close_terminal_tab(tid);
-                        win.terminal_host.close_tab_from_dock(tid);
+                        win.panels().tool_dock.force_close_terminal_tab(tid);
+                        win.panels().terminal_host.close_tab_from_dock(tid);
                     }
                 });
             },
@@ -693,8 +695,8 @@ impl WindowInner {
                         st.window_close_inflight = false;
                         st.close_gate_blocks_new_tabs = false;
                     }
-                    win.agent_panel.reset_for_vault_switch();
-                    win.vault_tree.clear();
+                    win.panels().agent_panel.reset_for_vault_switch();
+                    win.panels().vault_tree.clear();
                     crate::render::media::clear_local_image_cache();
                     win.render_outline_empty(crate::i18n::tr(crate::i18n::Key::ScanningFolder));
 
@@ -747,13 +749,19 @@ impl WindowInner {
                         .and_then(|n| n.to_str())
                         .unwrap_or("Hortus")
                         .to_string();
-                    win.window_title.set_subtitle(&folder_name);
+                    let label = &win.panels().folder_name_label;
+                    label.set_tooltip_text(Some(&ctx.root));
+                    label.set_visible(true);
+                    win.window.set_title(Some(&folder_name));
+                    label.set_label(&folder_name);
                     win.empty_status.set_description(Some(crate::i18n::tr(
                         crate::i18n::Key::EmptySelectNoteHint,
                     )));
                     win.attach_vault_to_panels(&ctx.handle);
-                    win.terminal_host.set_vault_root(Some(ctx.root.clone()));
-                    win.changes_panel.set_context(
+                    win.panels()
+                        .terminal_host
+                        .set_vault_root(Some(ctx.root.clone()));
+                    win.panels().changes_panel.set_context(
                         Arc::clone(&services.core),
                         Some(ctx.root.clone()),
                         temp_dir,
@@ -762,7 +770,7 @@ impl WindowInner {
                         let st = win.state.borrow();
                         (st.login_path.clone(), st.login_proxy_env.clone())
                     };
-                    win.agent_panel.set_vault_context(
+                    win.panels().agent_panel.set_vault_context(
                         Arc::clone(&services.core),
                         Some(ctx.root.clone()),
                         Some(Arc::clone(&ctx.handle)),
@@ -770,7 +778,7 @@ impl WindowInner {
                         login_proxy_env,
                     );
                     if win.is_static_tool_visible(crate::core::StaticToolKind::Agent) {
-                        win.agent_panel.preconnect_if_needed();
+                        win.panels().agent_panel.preconnect_if_needed();
                     }
 
                     let weak_ui = Rc::downgrade(&win);
@@ -784,7 +792,8 @@ impl WindowInner {
                             {
                                 break;
                             }
-                            let (complete, micros) = win_ui.vault_tree.apply_batches(&batches);
+                            let (complete, micros) =
+                                win_ui.panels().vault_tree.apply_batches(&batches);
                             win_ui.handle_vault_batches(&batches);
                             if complete {
                                 {
@@ -821,10 +830,14 @@ impl WindowInner {
                     };
                     // 若原已有打开文件夹，完整保留一致的旧上下文与待恢复状态；若无旧文件夹则确保空态彻底干净（F-06/F-10）。
                     if !has_existing_vault {
-                        win.window_title.set_subtitle("");
-                        win.backlinks_panel.update(None, true);
-                        win.terminal_host.set_vault_root(None);
-                        win.changes_panel.set_context(
+                        win.window.set_title(Some("Hortus"));
+                        let label = &win.panels().folder_name_label;
+                        label.set_visible(false);
+                        label.set_label("");
+                        label.set_tooltip_text(None);
+                        win.panels().backlinks_panel.update(None, true);
+                        win.panels().terminal_host.set_vault_root(None);
+                        win.panels().changes_panel.set_context(
                             Arc::clone(&services.core),
                             None,
                             PathBuf::new(),

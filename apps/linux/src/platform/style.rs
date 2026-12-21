@@ -18,36 +18,70 @@ pub use crate::platform::source_styles::{
 pub use crate::platform::source_styles::{apply_source_styles_timed, apply_source_styles_with};
 
 pub(crate) const BASE_CSS: &str = r#"
-.hortus-header-bar {
-    border-bottom: 1px solid alpha(currentColor, 0.07);
+.hortus-col-topbar {
+    padding: 0 3px;
+    box-shadow: inset 0 -1px alpha(currentColor, 0.12);
 }
 
-.hortus-header-bar button.toggle.hortus-source-mode-toggle {
+.hortus-col-topbar > button.image-button,
+.hortus-col-topbar > box > button.image-button,
+.hortus-col-topbar menubutton > button {
+    min-width: 28px;
+    min-height: 30px;
+    padding: 0;
+    margin: 5px 0;
+    border-radius: 8px;
+    background-color: transparent;
+}
+
+.hortus-col-topbar button.image-button:hover,
+.hortus-col-topbar menubutton > button:hover {
+    background-color: alpha(currentColor, 0.08);
+}
+
+.hortus-col-topbar button.image-button:checked {
+    background-color: alpha(@accent_bg_color, 0.15);
+    color: @accent_color;
+}
+
+.hortus-col-topbar windowcontrols {
+    margin: 0;
+    padding: 0;
+    border-spacing: 1px;
+}
+
+.hortus-col-topbar windowcontrols button {
+    margin: 0;
+    padding: 0;
+    min-width: 24px;
+}
+
+.hortus-col-topbar button.toggle.hortus-source-mode-toggle {
     color: inherit;
     background-color: transparent;
     background-image: none;
 }
 
-.hortus-header-bar button.toggle.hortus-source-mode-toggle > image {
+.hortus-col-topbar button.toggle.hortus-source-mode-toggle > image {
     color: inherit;
 }
 
-.hortus-header-bar button.toggle.hortus-source-mode-toggle:hover {
+.hortus-col-topbar button.toggle.hortus-source-mode-toggle:hover {
     background-color: alpha(currentColor, 0.08);
     color: inherit;
 }
 
-.hortus-header-bar button.toggle.hortus-source-mode-toggle:active {
+.hortus-col-topbar button.toggle.hortus-source-mode-toggle:active {
     background-color: alpha(currentColor, 0.14);
     color: inherit;
 }
 
-.hortus-header-bar button.toggle.hortus-source-mode-toggle:checked {
+.hortus-col-topbar button.toggle.hortus-source-mode-toggle:checked {
     background-color: alpha(@accent_bg_color, 0.15);
     color: @accent_color;
 }
 
-.hortus-header-bar button.toggle.hortus-source-mode-toggle:checked:hover {
+.hortus-col-topbar button.toggle.hortus-source-mode-toggle:checked:hover {
     background-color: alpha(@accent_bg_color, 0.22);
     color: @accent_color;
 }
@@ -60,8 +94,7 @@ pub(crate) const BASE_CSS: &str = r#"
 }
 
 .hortus-tab-bar {
-    background-color: @window_bg_color;
-    border-bottom: 1px solid alpha(currentColor, 0.08);
+    background-color: transparent;
 }
 
 .hortus-tab-bar .box {
@@ -73,8 +106,8 @@ pub(crate) const BASE_CSS: &str = r#"
 
 .hortus-tab-bar tabbox {
     min-height: 27px;
-    padding-top: 4px;
-    padding-bottom: 4px;
+    padding-top: 0px;
+    padding-bottom: 0px;
 }
 
 .hortus-tab-bar tab {
@@ -94,15 +127,6 @@ pub(crate) const BASE_CSS: &str = r#"
 
 .hortus-sidebar-region separator {
     background-color: alpha(currentColor, 0.08);
-}
-
-.hortus-sidebar-switcher {
-    padding: 6px 8px;
-}
-
-.hortus-sidebar-switcher button {
-    font-size: 0.92em;
-    padding: 4px 8px;
 }
 
 .hortus-tree-list {
@@ -133,12 +157,6 @@ pub(crate) const BASE_CSS: &str = r#"
     line-height: 1.58;
     background-color: @view_bg_color;
     color: @view_fg_color;
-}
-
-.hortus-outline-row {
-    padding: 4px 10px;
-    border-radius: 7px;
-    font-size: 0.94em;
 }
 
 .hortus-outline-h1,
@@ -438,14 +456,6 @@ pub(crate) const BASE_CSS: &str = r#"
     border: 1px solid alpha(currentColor, 0.11);
 }
 
-.hortus-code-tools-floating {
-    margin: 6px 8px 0px 0px;
-    padding: 1px 2px;
-    border-radius: 8px;
-    background-color: alpha(@view_bg_color, 0.86);
-    border: 1px solid alpha(currentColor, 0.11);
-}
-
 .hortus-code-scroll {
     background-color: transparent;
 }
@@ -682,14 +692,24 @@ pub(crate) const BASE_CSS: &str = r#"
 }
 
 .hortus-tool-strip {
-    min-height: 28px;
-    padding: 4px 6px;
+    padding: 0;
     background-color: transparent;
-    border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+
+.hortus-dock-group-sep {
+    min-width: 1px;
+    min-height: 18px;
+    margin: 0 2px;
+    background-color: alpha(currentColor, 0.24);
+}
+
+.hortus-tool-tab:focus-visible {
+    outline: 2px solid @accent_color;
+    outline-offset: -2px;
 }
 
 .hortus-tool-tab {
-    min-width: 28px;
+    min-width: 25px;
     min-height: 26px;
     padding: 0px;
     border-radius: 7px;
@@ -811,10 +831,6 @@ button.hortus-tool-action-btn,
     min-height: 24px;
 }
 
-.hortus-terminal-preparing {
-    padding: 20px 24px;
-}
-
 .hortus-diff-hunk-header {
     padding: 4px 8px;
     border-radius: 6px;
@@ -841,38 +857,6 @@ button.hortus-tool-action-btn,
     font-family: monospace;
     font-size: 0.88em;
     opacity: 0.85;
-}
-
-.hortus-agent-badge-ok {
-    padding: 2px 8px;
-    border-radius: 999px;
-    background-color: alpha(@success_color, 0.16);
-    color: @success_color;
-    font-size: 0.84em;
-}
-
-.hortus-agent-badge-err {
-    padding: 2px 8px;
-    border-radius: 999px;
-    background-color: alpha(@error_color, 0.16);
-    color: @error_color;
-    font-size: 0.84em;
-}
-
-.hortus-agent-badge-muted {
-    padding: 2px 8px;
-    border-radius: 999px;
-    background-color: alpha(currentColor, 0.08);
-    color: alpha(@window_fg_color, 0.72);
-    font-size: 0.82em;
-}
-
-.hortus-agent-badge-warn {
-    padding: 2px 8px;
-    border-radius: 999px;
-    background-color: alpha(@warning_bg_color, 0.22);
-    color: @warning_color;
-    font-size: 0.82em;
 }
 
 .hortus-settings-default-pill {
@@ -952,15 +936,14 @@ row.hortus-settings-selected-row {
     border-bottom: 1px solid alpha(currentColor, 0.06);
 }
 
-dropdown.hortus-agent-profile-combo,
-dropdown.hortus-agent-profile-combo > button,
-dropdown.flat.hortus-agent-profile-combo > button {
+dropdown.hortus-agent-profile-combo {
     min-height: 28px;
     min-width: 0px;
 }
 
-dropdown.hortus-agent-profile-combo > button,
-dropdown.flat.hortus-agent-profile-combo > button {
+dropdown.hortus-agent-profile-combo > button {
+    min-height: 28px;
+    min-width: 0px;
     padding: 3px 6px;
     border-radius: 7px;
     border: none;
@@ -1808,7 +1791,7 @@ menubutton.hortus-format-more-btn {
 /// 不使用 GTK 4.20 新增的 `@media (prefers-contrast: more)` 语法，以便兼容 Debian 13 等 GTK 4.18 运行时，
 /// 由 `install_css()` 通过 `adw::StyleManager::is_high_contrast()` 与 `connect_high_contrast_notify` 动态加载。
 pub(crate) const HIGH_CONTRAST_CSS: &str = r#"
-.hortus-header-bar button.toggle.hortus-source-mode-toggle:checked {
+.hortus-col-topbar button.toggle.hortus-source-mode-toggle:checked {
     background-color: alpha(@accent_bg_color, 0.24);
     color: @accent_color;
     box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.65);
@@ -1818,9 +1801,21 @@ pub(crate) const HIGH_CONTRAST_CSS: &str = r#"
     background-color: alpha(currentColor, 0.35);
 }
 
-.hortus-tab-bar,
-.hortus-tool-strip {
-    border-bottom: 1px solid alpha(currentColor, 0.28);
+.hortus-col-topbar {
+    box-shadow: inset 0 -1px alpha(currentColor, 0.72);
+}
+
+.hortus-sidebar-region .hortus-dock-group-sep,
+.hortus-sidebar-region paned > separator {
+    background-color: alpha(currentColor, 0.72);
+}
+
+.hortus-tool-tab.selected,
+.hortus-tree-list row:selected,
+.hortus-outline-btn.hortus-outline-active {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .hortus-format-toolbar {
@@ -3019,7 +3014,7 @@ mod tests {
         );
         // 严禁覆盖应用壳层 UI 选择器
         for chrome_sel in [
-            ".hortus-header-bar",
+            ".hortus-col-topbar",
             ".hortus-tab-bar",
             ".hortus-sidebar-region",
             ".hortus-bottom-panel",

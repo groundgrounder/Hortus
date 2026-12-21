@@ -24,6 +24,7 @@ pub mod state;
 pub mod tab_manager;
 pub mod tab_overview;
 pub mod terminal_agent;
+mod topbar_chrome;
 pub mod vault_lifecycle;
 
 #[cfg(test)]

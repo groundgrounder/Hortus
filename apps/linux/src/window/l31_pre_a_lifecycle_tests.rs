@@ -324,7 +324,7 @@ fn f06_f09_f10_f43_session_restore_vault_isolation_failure_consistency_and_cli_o
 
                     // F-10：切到不存在文件夹失败后，窗口保持一致的 vault_b 上下文（不出现无 vault_ctx 却挂旧标题/旧面板的撕裂态）
                     let prev_root = inner.state.borrow().vault_root();
-                    let prev_subtitle = inner.window_title.subtitle().to_string();
+                    let prev_subtitle = inner.panels().folder_name_label.label().to_string();
                     inner.open_vault_path(missing_done);
                     assert!(
                         wait_until(4000, || {
@@ -334,7 +334,10 @@ fn f06_f09_f10_f43_session_restore_vault_isolation_failure_consistency_and_cli_o
                         .await
                     );
                     assert_eq!(inner.state.borrow().vault_root(), prev_root);
-                    assert_eq!(inner.window_title.subtitle().as_str(), prev_subtitle);
+                    assert_eq!(
+                        inner.panels().folder_name_label.label().as_str(),
+                        prev_subtitle
+                    );
                     assert!(inner.state.borrow().tabs.contains_key("b-only.md"));
 
                     *passed_done.borrow_mut() = true;
@@ -646,7 +649,7 @@ fn f15_f16_f17_f18_f19_breakpoint_multigroup_close_flush_ref_cycles_and_automati
                     // F-18：文件树右键 Popover 多轮创建并关闭后 WeakRef::upgrade().is_none()（零强引用环）
                     for round in 0..3 {
                         let pop = inner.show_tree_context_menu(
-                            inner.vault_tree.widget().clone().upcast(),
+                            inner.panels().vault_tree.widget().clone().upcast(),
                             "a.md",
                             false,
                         );
@@ -807,15 +810,15 @@ fn f23_f24_f25_f26_f41_f42_panels_focus_changes_terminal_and_diagram_overlay_gua
                     );
 
                     // F-23：反链加载出 Vault A 的 README.md 反链，切去 Vault B 同名 README.md 后绝不残留旧反链
-                    inner.backlinks_panel.update(Some("README.md".into()), true);
+                    inner.panels().backlinks_panel.update(Some("README.md".into()), true);
                     assert!(
-                        wait_until(4000, || inner.backlinks_panel.test_snapshot().1 >= 1).await,
+                        wait_until(4000, || inner.panels().backlinks_panel.test_snapshot().1 >= 1).await,
                         "Vault A README.md must have backlink from linker.md"
                     );
-                    let (qo_gen_before, _) = inner.quick_open.test_generation_and_hits();
+                    let (qo_gen_before, _) = inner.panels().quick_open.test_generation_and_hits();
 
                     // F-24：焦点在 AgentPanel 输入框或模态对话框时，Ctrl+/ 捕获器与 win.toggle-source-mode 均放行不切换源码态
-                    inner.agent_panel.set_profiles(
+                    inner.panels().agent_panel.set_profiles(
                         vec![hortus_config::AgentProfile {
                             id: "test-agent".into(),
                             name: "Test Agent".into(),
@@ -831,11 +834,11 @@ fn f23_f24_f25_f26_f41_f42_panels_focus_changes_terminal_and_diagram_overlay_gua
                     );
                     inner.activate_static_tool(StaticToolKind::Agent);
                     glib::timeout_future(Duration::from_millis(40)).await;
-                    inner.agent_panel.focus_input();
+                    inner.panels().agent_panel.focus_input();
                     glib::timeout_future(Duration::from_millis(40)).await;
                     let focused_in_agent = gtk4::prelude::GtkWindowExt::focus(&inner.window)
                         .is_some_and(|f| {
-                            let root: &gtk4::Widget = inner.agent_panel.root().upcast_ref();
+                            let root: &gtk4::Widget = inner.panels().agent_panel.root().upcast_ref();
                             f == *root || f.is_ancestor(root)
                         });
                     assert!(
@@ -930,47 +933,47 @@ fn f23_f24_f25_f26_f41_f42_panels_focus_changes_terminal_and_diagram_overlay_gua
                         "closing source tab must close FocusController"
                     );
                     // F-23：最后一页关闭后反链清空
-                    assert_eq!(inner.backlinks_panel.test_snapshot().0, None);
-                    assert_eq!(inner.backlinks_panel.test_snapshot().1, 0);
+                    assert_eq!(inner.panels().backlinks_panel.test_snapshot().0, None);
+                    assert_eq!(inner.panels().backlinks_panel.test_snapshot().1, 0);
 
                     // F-26：向已退出终端发送内容绝不入队旧终端也不在重启后补送，而是新建运行中终端
-                    let tid1 = inner.terminal_host.open_shell_in_region(PanelRegion::Right);
+                    let tid1 = inner.panels().terminal_host.open_shell_in_region(PanelRegion::Right);
                     assert!(
                         wait_until(4000, || {
                             inner
-                                .terminal_host
+                                .panels().terminal_host
                                 .test_tab_state(tid1)
                                 .is_some_and(|(p, _)| p == TerminalPhase::Running)
                         })
                         .await
                     );
-                    inner.terminal_host.test_simulate_exited(tid1, 0);
+                    inner.panels().terminal_host.test_simulate_exited(tid1, 0);
                     assert_eq!(
-                        inner.terminal_host.test_tab_state(tid1),
+                        inner.panels().terminal_host.test_tab_state(tid1),
                         Some((TerminalPhase::Exited(0), 0))
                     );
                     let (sent_id, _, _) = inner
-                        .terminal_host
+                        .panels().terminal_host
                         .send_note_path("README.md", PanelRegion::Right);
                     assert_ne!(
                         sent_id, tid1,
                         "sending to terminal when only exited terminal exists must open a fresh terminal"
                     );
                     assert_eq!(
-                        inner.terminal_host.test_tab_state(tid1).map(|(_, q)| q),
+                        inner.panels().terminal_host.test_tab_state(tid1).map(|(_, q)| q),
                         Some(0),
                         "exited terminal must have zero queued pending_feeds"
                     );
                     // 手动重启旧终端后仍零旧负载
-                    inner.terminal_host.test_restart_tab(tid1);
+                    inner.panels().terminal_host.test_restart_tab(tid1);
                     assert_eq!(
-                        inner.terminal_host.test_tab_state(tid1).map(|(_, q)| q),
+                        inner.panels().terminal_host.test_tab_state(tid1).map(|(_, q)| q),
                         Some(0)
                     );
 
                     // F-25 + F-23：切换到 Vault B 后，旧库回滚结果不污染新库，且 QuickOpen/Backlinks 代号递增
                     let (old_vault_opt, old_rb_gen, _, _) =
-                        inner.changes_panel.test_state_snapshot();
+                        inner.panels().changes_panel.test_state_snapshot();
                     let old_vault = old_vault_opt.unwrap();
                     inner.open_vault_path(vb_done.clone());
                     assert!(
@@ -982,7 +985,7 @@ fn f23_f24_f25_f26_f41_f42_panels_focus_changes_terminal_and_diagram_overlay_gua
                         .await
                     );
                     assert!(
-                        inner.quick_open.test_generation_and_hits().0 > qo_gen_before,
+                        inner.panels().quick_open.test_generation_and_hits().0 > qo_gen_before,
                         "QuickOpen::set_handle must bump generation on vault switch"
                     );
                     inner.open_note_at("README.md", None);
@@ -997,16 +1000,16 @@ fn f23_f24_f25_f26_f41_f42_panels_focus_changes_terminal_and_diagram_overlay_gua
                         })
                         .await
                     );
-                    inner.backlinks_panel.update(Some("README.md".into()), false);
+                    inner.panels().backlinks_panel.update(Some("README.md".into()), false);
                     glib::timeout_future(Duration::from_millis(80)).await;
                     assert_eq!(
-                        inner.backlinks_panel.test_snapshot().1,
+                        inner.panels().backlinks_panel.test_snapshot().1,
                         0,
                         "Vault B README.md must NOT show stale Vault A backlinks"
                     );
 
                     // 模拟 Vault A 迟到的回滚结果：因 vault_root 与 rollback_gen 不匹配，绝不得关闭或污染 Vault B 的 README.md
-                    inner.changes_panel.test_simulate_rollback_result(
+                    inner.panels().changes_panel.test_simulate_rollback_result(
                         &old_vault,
                         old_rb_gen,
                         vec!["README.md".into()],
@@ -1019,11 +1022,11 @@ fn f23_f24_f25_f26_f41_f42_panels_focus_changes_terminal_and_diagram_overlay_gua
 
                     // F-41：ChangesPanel 隐藏时保存笔记置 needs_refresh_on_map，重新显示时清零并刷新
                     inner.activate_static_tool(StaticToolKind::Outline);
-                    inner.changes_panel.note_saved_or_reverted("README.md");
+                    inner.panels().changes_panel.note_saved_or_reverted("README.md");
                     // 切回 Changes 面板触发刷新并清除标记
                     inner.activate_static_tool(StaticToolKind::Changes);
                     glib::timeout_future(Duration::from_millis(50)).await;
-                    assert!(!inner.changes_panel.test_state_snapshot().2);
+                    assert!(!inner.panels().changes_panel.test_state_snapshot().2);
 
                     *passed_done.borrow_mut() = true;
                     inner.state.borrow_mut().close_approved = true;
@@ -1336,8 +1339,8 @@ fn f06_close_fast_sibling_during_slow_restore_preserves_tabs_and_layout() {
                     let weak_slow = Rc::downgrade(&slow.inner);
                     let fast_window = fast.inner.window.clone();
                     let app_on_attach = app.clone();
-                    slow.inner.window_title.connect_notify_local(
-                        Some("subtitle"),
+                    slow.inner.panels().folder_name_label.connect_notify_local(
+                        Some("label"),
                         move |_, _| {
                             let slow = weak_slow.upgrade().unwrap();
                             {
@@ -1513,8 +1516,8 @@ fn f06_close_sibling_while_missing_vault_switch_is_pending() {
                     let fast_window = fast.inner.window.clone();
                     let app_on_attach = app.clone();
                     let slow_root_on_attach = slow_root.clone();
-                    slow.inner.window_title.connect_notify_local(
-                        Some("subtitle"),
+                    slow.inner.panels().folder_name_label.connect_notify_local(
+                        Some("label"),
                         move |_, _| {
                             let slow = weak_slow.upgrade().unwrap();
                             {

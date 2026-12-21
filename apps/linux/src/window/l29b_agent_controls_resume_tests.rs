@@ -686,17 +686,18 @@ pub(super) fn open_window_with_vault(
         Some(services),
     );
     win.inner
+        .panels()
         .agent_panel
         .set_auto_preconnect_enabled(auto_preconnect);
     if let Some(factory) = factory {
-        win.inner.agent_panel.set_runtime_factory(factory);
+        win.inner.panels().agent_panel.set_runtime_factory(factory);
     }
     win.present();
     win.inner.open_vault_path(vault_dir.to_path_buf());
     assert!(
         pump_until(4000, || {
             win.inner.state.borrow().scan_complete
-                && win.inner.agent_panel.visible_stack_page() == "chat"
+                && win.inner.panels().agent_panel.visible_stack_page() == "chat"
         }),
         "vault should finish opening"
     );
@@ -706,7 +707,7 @@ pub(super) fn open_window_with_vault(
             st.login_proxy_env = login_proxy_env.clone();
             (st.vault_root(), st.vault_handle(), st.login_path.clone())
         };
-        win.inner.agent_panel.set_vault_context(
+        win.inner.panels().agent_panel.set_vault_context(
             Arc::clone(&core),
             vault_root,
             vault_handle,
@@ -837,16 +838,17 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                 win.inner.activate_static_tool(StaticToolKind::Agent);
                 assert!(
                     pump_until(4000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
-                            && win.inner.agent_panel.model_label_text() == "gpt-5.3-codex"
-                            && win.inner.agent_panel.thought_label_text() == "high"
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
+                            && win.inner.panels().agent_panel.model_label_text() == "gpt-5.3-codex"
+                            && win.inner.panels().agent_panel.thought_label_text() == "high"
                     }),
                     "auto-preconnect must converge to Ready and populate model + thought controls"
                 );
-                assert!(!win.inner.agent_panel.has_active_turn());
-                assert!(!win.inner.agent_panel.can_cancel_with_escape());
+                assert!(!win.inner.panels().agent_panel.has_active_turn());
+                assert!(!win.inner.panels().agent_panel.can_cancel_with_escape());
                 assert!(
                     !win.inner
+                        .panels()
                         .agent_panel
                         .send_stop_button()
                         .has_css_class("destructive-action")
@@ -906,18 +908,26 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                 assert_eq!(auto_reply["result"]["decision"], json!("decline"));
                 pump_ms(120);
                 assert!(
-                    win.inner.agent_panel.approval_cards().is_empty(),
+                    win.inner.panels().agent_panel.approval_cards().is_empty(),
                     "unexpected approval during preconnect must not render any approval card"
                 );
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Ready);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Ready
+                );
 
                 // 3. 切配置档与点新建会话：自动预连接新配置档，仍维持 0 快照。
-                win.inner.agent_panel.profile_combo().set_selected(1);
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .profile_combo()
+                    .set_selected(1);
                 assert!(
                     pump_until(4000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
-                            && win.inner.agent_panel.model_label_text() == "Claude Opus 4.6"
-                            && win.inner.agent_panel.thought_label_text() == "High"
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
+                            && win.inner.panels().agent_panel.model_label_text()
+                                == "Claude Opus 4.6"
+                            && win.inner.panels().agent_panel.thought_label_text() == "High"
                     }),
                     "switching profile while idle must auto-preconnect the new profile"
                 );
@@ -929,10 +939,10 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                 );
                 assert!(pump_until(2000, || codex_peer.shutdown_count() >= 1));
 
-                win.inner.agent_panel.new_session();
+                win.inner.panels().agent_panel.new_session();
                 assert!(
                     pump_until(4000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
                             && factory.spawn_count() == 3
                     }),
                     "new_session must preconnect cleanly with 0 snapshots"
@@ -951,16 +961,17 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                 acp_peer2.drain_outbound();
 
                 win.inner
+                    .panels()
                     .agent_panel
                     .input_view()
                     .buffer()
                     .set_text("First prompt under hard gate");
-                win.inner.agent_panel.submit_from_composer();
+                win.inner.panels().agent_panel.submit_from_composer();
 
                 assert!(
                     pump_until(3000, || {
-                        win.inner.agent_panel.error_banner_visible()
-                            && win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                        win.inner.panels().agent_panel.error_banner_visible()
+                            && win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
                     }),
                     "snapshot failure on preconnected handle must show error and stay Ready"
                 );
@@ -971,7 +982,7 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                     0,
                     "session/prompt must NEVER be sent when snapshot hard gate fails"
                 );
-                let buf = win.inner.agent_panel.input_view().buffer();
+                let buf = win.inner.panels().agent_panel.input_view().buffer();
                 let (s, e) = buf.bounds();
                 assert_eq!(
                     buf.text(&s, &e, true).as_str(),
@@ -979,13 +990,13 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                     "composer draft must be restored on snapshot failure"
                 );
                 assert!(
-                    win.inner.agent_panel.user_card_texts().is_empty(),
+                    win.inner.panels().agent_panel.user_card_texts().is_empty(),
                     "optimistic user card must be rolled back on snapshot failure"
                 );
 
                 // 解除快照阻塞后重发：同一预连接句柄先落盘快照并绑定 profile_id+title，再发 session/prompt。
                 std::fs::remove_file(&sessions_blocker).unwrap();
-                win.inner.agent_panel.submit_from_composer();
+                win.inner.panels().agent_panel.submit_from_composer();
                 let prompt_req = acp_peer2.expect_call("session/prompt");
                 assert_eq!(
                     factory.spawn_count(),
@@ -1005,9 +1016,10 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                 acp_peer2.acp_text("Hard gate passed cleanly.");
                 acp_peer2.acp_finish(&prompt_req, "claude-opus-4-6", 120, 40);
                 assert!(pump_until(3000, || {
-                    win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                    win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
                         && win
                             .inner
+                            .panels()
                             .agent_panel
                             .assistant_cards_snapshot()
                             .first()
@@ -1090,12 +1102,18 @@ fn l29b_a2_frameless_model_thought_controls_attach_menu_and_narrow_breakpoints()
 
                 assert!(
                     pump_until(4000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
-                            && !win.inner.agent_panel.session_controls().models.is_empty()
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
+                            && !win
+                                .inner
+                                .panels()
+                                .agent_panel
+                                .session_controls()
+                                .models
+                                .is_empty()
                     }),
                     "Codex model/list must populate session_controls"
                 );
-                let panel = &win.inner.agent_panel;
+                let panel = &win.inner.panels().agent_panel;
 
                 // 1. 引擎原名 100% 透传，绝不翻译。
                 assert_eq!(panel.model_label_text(), "gpt-5.3-codex");
@@ -1287,7 +1305,7 @@ fn l29b_a3_codex_network_error_localization_and_inline_retry() {
                     Some(factory.clone()),
                     BTreeMap::new(),
                 );
-                let panel = &win.inner.agent_panel;
+                let panel = &win.inner.panels().agent_panel;
                 win.inner.activate_static_tool(StaticToolKind::Agent);
 
                 // 1. 预连接失败展示错误横幅与「重试连接」按钮，且绝不自动死循环重试。
@@ -1398,7 +1416,7 @@ fn l29b_a4_in_place_history_resume_dual_replay_serial_persistence_and_autoscroll
                 );
                 win.inner.apply_sidebar_widths(220.0, 380.0);
                 win.inner.activate_static_tool(StaticToolKind::Agent);
-                let panel = &win.inner.agent_panel;
+                let panel = &win.inner.panels().agent_panel;
                 let vault_str = vault_dir.to_string_lossy().into_owned();
 
                 // 1. 用 omp 完成一轮长对话（含思考+工具+多段回复），触发本地 transcript.json 落盘。
@@ -1720,7 +1738,7 @@ fn l29b_a5_l29a_guard_and_escape_compatibility() {
                 BTreeMap::new(),
             );
             win.inner.activate_static_tool(StaticToolKind::Agent);
-            let panel = &win.inner.agent_panel;
+            let panel = &win.inner.panels().agent_panel;
 
             // 1. 纯 Preconnecting 阶段：非活跃任务，不触发 Esc 中止，不触发防误关弹窗。
             panel.set_phase_for_test(PanelSessionPhase::Preconnecting);
@@ -1868,7 +1886,7 @@ fn l29b_a6_capture_public_demo_visual_evidence() {
                     .is_some_and(|t| t.source_loaded)
             }));
 
-            let panel = &win.inner.agent_panel;
+            let panel = &win.inner.panels().agent_panel;
             assert!(pump_until(4000, || {
                 panel.phase() == PanelSessionPhase::Ready
                     && panel.model_label_text() == "gpt-5.3-codex"
@@ -2259,7 +2277,7 @@ fn l29b_v2_large_model_list_popover_bounded_scrollable_searchable_and_disambigua
                 );
                 win.inner.apply_sidebar_widths(220.0, 380.0);
                 win.inner.activate_static_tool(StaticToolKind::Agent);
-                let panel = &win.inner.agent_panel;
+                let panel = &win.inner.panels().agent_panel;
 
                 assert!(
                     pump_until(4000, || {

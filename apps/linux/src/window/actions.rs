@@ -118,8 +118,8 @@ impl WindowInner {
         let toggle_top_bar = gio::SimpleAction::new("toggle-top-bar", None);
         toggle_top_bar.connect_activate(move |_, _| {
             if let Some(win) = weak.upgrade() {
-                let next = !win.toolbar_view.reveals_top_bars();
-                win.toolbar_view.set_reveal_top_bars(next);
+                let next = !win.chrome.manual_topbars_revealed.get();
+                win.set_topbars_revealed(next);
                 win.show_toast(if next {
                     crate::i18n::tr(crate::i18n::Key::ToastTopBarShown)
                 } else {
@@ -247,7 +247,7 @@ impl WindowInner {
             let Some(win) = weak.upgrade() else { return };
             let target_str = param.and_then(|v| v.str()).unwrap_or("");
             let reg = if target_str.is_empty() || target_str == "preferred" {
-                Some(win.tool_dock.preferred_terminal_region())
+                Some(win.panels().tool_dock.preferred_terminal_region())
             } else {
                 PanelRegion::parse(target_str)
             };
@@ -497,28 +497,8 @@ impl WindowInner {
 
     pub fn init_knowledge_panels(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.search_panel.set_on_open(Rc::new(move |path, start| {
-            if let Some(win) = weak.upgrade() {
-                win.send_command(WindowCommand::OpenNote {
-                    relpath: path.clone(),
-                    heading: None,
-                });
-                if let Some(start) = start {
-                    win.pending_scroll_to(&path, start);
-                }
-            }
-        }));
-        let weak = Rc::downgrade(self);
-        self.tags_panel.set_on_open(Rc::new(move |path, _| {
-            if let Some(win) = weak.upgrade() {
-                win.send_command(WindowCommand::OpenNote {
-                    relpath: path,
-                    heading: None,
-                });
-            }
-        }));
-        let weak = Rc::downgrade(self);
-        self.backlinks_panel
+        self.panels()
+            .search_panel
             .set_on_open(Rc::new(move |path, start| {
                 if let Some(win) = weak.upgrade() {
                     win.send_command(WindowCommand::OpenNote {
@@ -531,21 +511,48 @@ impl WindowInner {
                 }
             }));
         let weak = Rc::downgrade(self);
-        self.quick_open.set_on_open(Rc::new(move |path, _| {
-            if let Some(win) = weak.upgrade() {
-                win.send_command(WindowCommand::OpenNote {
-                    relpath: path,
-                    heading: None,
-                });
-            }
-        }));
+        self.panels()
+            .tags_panel
+            .set_on_open(Rc::new(move |path, _| {
+                if let Some(win) = weak.upgrade() {
+                    win.send_command(WindowCommand::OpenNote {
+                        relpath: path,
+                        heading: None,
+                    });
+                }
+            }));
+        let weak = Rc::downgrade(self);
+        self.panels()
+            .backlinks_panel
+            .set_on_open(Rc::new(move |path, start| {
+                if let Some(win) = weak.upgrade() {
+                    win.send_command(WindowCommand::OpenNote {
+                        relpath: path.clone(),
+                        heading: None,
+                    });
+                    if let Some(start) = start {
+                        win.pending_scroll_to(&path, start);
+                    }
+                }
+            }));
+        let weak = Rc::downgrade(self);
+        self.panels()
+            .quick_open
+            .set_on_open(Rc::new(move |path, _| {
+                if let Some(win) = weak.upgrade() {
+                    win.send_command(WindowCommand::OpenNote {
+                        relpath: path,
+                        heading: None,
+                    });
+                }
+            }));
     }
 
     pub fn attach_vault_to_panels(&self, handle: &Arc<VaultHandle>) {
-        self.search_panel.set_handle(Arc::clone(handle));
-        self.tags_panel.set_handle(Arc::clone(handle));
-        self.backlinks_panel.set_handle(Arc::clone(handle));
-        self.quick_open.set_handle(Arc::clone(handle));
+        self.panels().search_panel.set_handle(Arc::clone(handle));
+        self.panels().tags_panel.set_handle(Arc::clone(handle));
+        self.panels().backlinks_panel.set_handle(Arc::clone(handle));
+        self.panels().quick_open.set_handle(Arc::clone(handle));
         for tab in self.state.borrow().tabs.values() {
             tab.completion.set_handle(Arc::clone(handle));
         }
@@ -566,7 +573,10 @@ impl WindowInner {
     }
 
     pub fn activate_static_tool(&self, kind: StaticToolKind) {
-        self.tool_dock.activate_static_tool(kind);
+        if self.folder.is_none() {
+            return;
+        }
+        self.panels().tool_dock.activate_static_tool(kind);
     }
 
     pub fn open_tag_from_reading(&self, tag: &str) {
@@ -574,69 +584,90 @@ impl WindowInner {
             return;
         }
         self.activate_static_tool(StaticToolKind::Tags);
-        self.tags_panel.select_tag(tag);
+        self.panels().tags_panel.select_tag(tag);
     }
 
     pub fn focus_search_panel(&self) {
+        if self.folder.is_none() {
+            return;
+        }
         self.activate_static_tool(StaticToolKind::Search);
-        self.search_panel.focus_entry();
+        self.panels().search_panel.focus_entry();
     }
 
     pub fn open_quick_open(&self) {
-        self.quick_open
+        if self.folder.is_none() {
+            return;
+        }
+        self.panels()
+            .quick_open
             .open(self.window.upcast_ref::<gtk4::Window>());
     }
 
     pub fn refresh_backlinks(&self, force: bool) {
+        if self.folder.is_none() {
+            return;
+        }
         let path = self.active_tab_path();
-        self.backlinks_panel.update(path, force);
+        self.panels().backlinks_panel.update(path, force);
     }
 
     pub fn is_static_tool_visible(&self, kind: StaticToolKind) -> bool {
-        let Some(region) = self.tool_dock.static_tool_region(kind) else {
+        if self.folder.is_none() {
+            return false;
+        }
+        let Some(region) = self.panels().tool_dock.static_tool_region(kind) else {
             return false;
         };
         let revealed = match region {
             PanelRegion::Left => self.left_split.shows_sidebar(),
             PanelRegion::Right => self.right_split.shows_sidebar(),
         };
-        revealed && self.tool_dock.active_tab_in_region(region) == Some(DockTabId::Static(kind))
+        revealed
+            && self.panels().tool_dock.active_tab_in_region(region) == Some(DockTabId::Static(kind))
     }
 
     pub fn handle_static_tool_shown(&self, kind: StaticToolKind) {
         match kind {
-            StaticToolKind::Changes => self.changes_panel.refresh(),
-            StaticToolKind::Tags => self.tags_panel.refresh_if_dirty(),
-            StaticToolKind::Search => self.search_panel.refresh_if_dirty(),
-            StaticToolKind::Backlinks if self.backlinks_panel.is_dirty() => {
+            StaticToolKind::Changes => self.panels().changes_panel.refresh(),
+            StaticToolKind::Tags => self.panels().tags_panel.refresh_if_dirty(),
+            StaticToolKind::Search => self.panels().search_panel.refresh_if_dirty(),
+            StaticToolKind::Backlinks if self.panels().backlinks_panel.is_dirty() => {
                 self.refresh_backlinks(true);
             }
-            StaticToolKind::Agent => self.agent_panel.preconnect_if_needed(),
+            StaticToolKind::Agent => self.panels().agent_panel.preconnect_if_needed(),
             _ => {}
         }
     }
 
     pub fn flush_visible_static_tool(&self, region: PanelRegion) {
-        if let Some(DockTabId::Static(kind)) = self.tool_dock.active_tab_in_region(region) {
+        if self.folder.is_none() {
+            return;
+        }
+        if let Some(DockTabId::Static(kind)) = self.panels().tool_dock.active_tab_in_region(region)
+        {
             self.handle_static_tool_shown(kind);
         }
     }
 
     pub fn refresh_knowledge_after_write(&self) {
+        if self.folder.is_none() {
+            return;
+        }
         if self.is_static_tool_visible(StaticToolKind::Tags) {
-            self.tags_panel.refresh();
+            self.panels().tags_panel.refresh();
         } else {
-            self.tags_panel.mark_dirty();
+            self.panels().tags_panel.mark_dirty();
         }
         if self.is_static_tool_visible(StaticToolKind::Search) {
-            self.search_panel.rerun_now();
+            self.panels().search_panel.rerun_now();
         } else {
-            self.search_panel.mark_dirty();
+            self.panels().search_panel.mark_dirty();
         }
         if self.is_static_tool_visible(StaticToolKind::Backlinks) {
             self.refresh_backlinks(true);
         } else {
-            self.backlinks_panel.mark_dirty();
+            self.panels().backlinks_panel.mark_dirty();
         }
     }
 
@@ -713,13 +744,13 @@ impl WindowInner {
                 old.remove();
             }
         }
-        let applied = self.tool_dock.apply_layout_state(&layout);
+        let applied = self.panels().tool_dock.apply_layout_state(&layout);
         let left_show = applied
             .left_visible
-            .unwrap_or_else(|| self.tool_dock.tab_count(PanelRegion::Left) > 0);
+            .unwrap_or_else(|| self.panels().tool_dock.tab_count(PanelRegion::Left) > 0);
         let right_show = applied
             .right_visible
-            .unwrap_or_else(|| self.tool_dock.tab_count(PanelRegion::Right) > 0);
+            .unwrap_or_else(|| self.panels().tool_dock.tab_count(PanelRegion::Right) > 0);
         {
             let mut st = self.state.borrow_mut();
             st.left_user_visible = left_show;
@@ -818,6 +849,7 @@ impl WindowInner {
             return;
         }
         let layout = self
+            .panels()
             .tool_dock
             .export_layout_state(left_w, left_vis, right_w, right_vis);
         if let Ok(json) = serde_json::to_string(&layout) {

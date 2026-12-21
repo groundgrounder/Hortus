@@ -100,13 +100,15 @@ impl WindowInner {
                 announce,
             } => self.request_save(&path, choice, announce),
             WindowCommand::DockNewShell(region) => {
-                self.terminal_host.open_shell_in_region(region);
+                self.panels().terminal_host.open_shell_in_region(region);
             }
             WindowCommand::DockAddTool { region, tool } => {
-                self.tool_dock.open_or_move_static_tool(tool, region, true);
+                self.panels()
+                    .tool_dock
+                    .open_or_move_static_tool(tool, region, true);
             }
             WindowCommand::DockMoveTab { tab_id, region } => {
-                self.tool_dock.move_tab(tab_id, region);
+                self.panels().tool_dock.move_tab(tab_id, region);
                 if let DockTabId::Static(tool) = tab_id {
                     self.show_toast(&crate::i18n::fmt2(
                         crate::i18n::Key::ToastMovedTool,
@@ -115,7 +117,7 @@ impl WindowInner {
                     ));
                 }
             }
-            WindowCommand::DockCloseTab(tab_id) => self.tool_dock.close_tab(tab_id),
+            WindowCommand::DockCloseTab(tab_id) => self.panels().tool_dock.close_tab(tab_id),
             WindowCommand::CloseTabPage(page) => self.request_close_tab(page),
             WindowCommand::CloseAllTabs => self.request_close_all_tabs(),
             WindowCommand::CloseOtherTabs(page) => self.request_close_other_tabs(page),
@@ -125,7 +127,7 @@ impl WindowInner {
             WindowCommand::OpenAgentPanel => {
                 if !self.is_standalone() {
                     self.activate_static_tool(StaticToolKind::Agent);
-                    self.agent_panel.focus_input();
+                    self.panels().agent_panel.focus_input();
                 }
             }
             WindowCommand::SendPathToTerminal => self.send_path_to_terminal(),

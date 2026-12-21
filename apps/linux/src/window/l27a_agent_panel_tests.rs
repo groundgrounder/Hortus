@@ -493,12 +493,15 @@ fn open_window_with_vault(
         Some(services),
     );
     win.present();
-    win.inner.agent_panel.set_auto_preconnect_enabled(false);
+    win.inner
+        .panels()
+        .agent_panel
+        .set_auto_preconnect_enabled(false);
     win.inner.open_vault_path(vault_dir.to_path_buf());
     assert!(
         pump_until(4000, || {
             win.inner.state.borrow().scan_complete
-                && win.inner.agent_panel.visible_stack_page() == "chat"
+                && win.inner.panels().agent_panel.visible_stack_page() == "chat"
         }),
         "vault scan and agent panel initialization should converge"
     );
@@ -608,6 +611,7 @@ size = 200.0
                 );
                 assert_eq!(
                     win.inner
+                        .panels()
                         .tool_dock
                         .static_tool_region(StaticToolKind::Agent),
                     Some(PanelRegion::Right)
@@ -652,16 +656,20 @@ fn l27a_a4_snapshot_hard_gate_blocks_spawn_on_failure_and_cancel() {
                 std::fs::write(&blocker, b"not-a-directory").expect("write blocker");
 
                 let factory = ScriptedRuntimeFactory::new([]);
-                win.inner.agent_panel.set_runtime_factory(factory.clone());
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .set_runtime_factory(factory.clone());
 
                 assert!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .submit_prompt_text("Should fail before spawn".into())
                 );
                 assert!(
                     pump_until(3000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Failed
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Failed
                     }),
                     "snapshot failure should transition panel to Failed"
                 );
@@ -677,6 +685,7 @@ fn l27a_a4_snapshot_hard_gate_blocks_spawn_on_failure_and_cancel() {
                 );
                 assert!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .last_error()
                         .as_deref()
@@ -690,7 +699,7 @@ fn l27a_a4_snapshot_hard_gate_blocks_spawn_on_failure_and_cancel() {
 
                 // 2. 移除阻断后立刻在 Snapshotting 态调用 stop_or_cancel，面板应干净回到 Idle 且不留线程。
                 std::fs::remove_file(&blocker).expect("remove blocker");
-                win.inner.agent_panel.new_session();
+                win.inner.panels().agent_panel.new_session();
                 let (mock_unused, _peer) = make_mock(MockHandshake::Acp {
                     session_id: "never-used".into(),
                     model_id: "m".into(),
@@ -699,11 +708,15 @@ fn l27a_a4_snapshot_hard_gate_blocks_spawn_on_failure_and_cancel() {
                 factory.push_transport(mock_unused);
                 assert!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .submit_prompt_text("Cancel immediately".into())
                 );
-                win.inner.agent_panel.stop_or_cancel();
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Idle);
+                win.inner.panels().agent_panel.stop_or_cancel();
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Idle
+                );
                 assert!(
                     pump_until(3000, || live_agent_session_threads() == 0),
                     "cancelled startup actor thread must exit cleanly"
@@ -766,6 +779,7 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
                         .expect("chmod fake hortus");
                 }
                 win.inner
+                    .panels()
                     .agent_panel
                     .set_hortus_cli_command_for_test(fake_hortus.to_string_lossy().into_owned());
 
@@ -775,10 +789,14 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
                     resumed_model: "confirmed-acp-v1".into(),
                 });
                 let factory = ScriptedRuntimeFactory::new([mock]);
-                win.inner.agent_panel.set_runtime_factory(factory.clone());
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .set_runtime_factory(factory.clone());
 
                 assert!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .submit_prompt_text("Edit note.md please".into())
                 );
@@ -832,7 +850,7 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
 
                 assert!(
                     pump_until(2000, || {
-                        win.inner.agent_panel.confirmed_model_text() == "confirmed-acp-v1"
+                        win.inner.panels().agent_panel.confirmed_model_text() == "confirmed-acp-v1"
                     }),
                     "panel statusbar should show confirmed model"
                 );
@@ -875,9 +893,10 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
 
                 assert!(
                     pump_until(4000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
                             && win
                                 .inner
+                                .panels()
                                 .agent_panel
                                 .assistant_cards_snapshot()
                                 .first()
@@ -889,11 +908,11 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
                 );
 
                 assert_eq!(
-                    win.inner.agent_panel.user_card_texts(),
+                    win.inner.panels().agent_panel.user_card_texts(),
                     vec!["Edit note.md please"]
                 );
 
-                let thoughts = win.inner.agent_panel.thought_cards();
+                let thoughts = win.inner.panels().agent_panel.thought_cards();
                 assert_eq!(
                     thoughts.len(),
                     1,
@@ -907,7 +926,7 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
                 thoughts[0].set_expanded(true);
                 assert!(thoughts[0].is_expanded());
 
-                let tools = win.inner.agent_panel.tool_cards();
+                let tools = win.inner.panels().agent_panel.tool_cards();
                 assert_eq!(
                     tools.len(),
                     1,
@@ -921,7 +940,7 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
                     tools[0].output_text()
                 );
 
-                let assistants = win.inner.agent_panel.assistant_cards_snapshot();
+                let assistants = win.inner.panels().agent_panel.assistant_cards_snapshot();
                 assert_eq!(assistants.len(), 1);
                 assert_eq!(assistants[0].0, "Done updating note.md.");
                 assert!(
@@ -937,7 +956,7 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
                     pump_until(4000, || {
                         let mut labels = Vec::new();
                         collect_label_texts(
-                            win.inner.changes_panel.root().upcast_ref(),
+                            win.inner.panels().changes_panel.root().upcast_ref(),
                             &mut labels,
                         );
                         labels.iter().any(|s| s.contains("note.md"))
@@ -998,13 +1017,15 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
                 resumed_model: "m-a6".into(),
             });
             let factory = ScriptedRuntimeFactory::new([mock]);
-            win.inner.agent_panel.set_runtime_factory(factory);
+            win.inner.panels().agent_panel.set_runtime_factory(factory);
             win.inner
+                .panels()
                 .agent_panel
                 .set_permission_mode_for_test(PermissionMode::Interactive);
 
             assert!(
                 win.inner
+                    .panels()
                     .agent_panel
                     .submit_prompt_text("Run privileged step".into())
             );
@@ -1016,12 +1037,12 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
             peer.acp_approval(json!("req-allow"), "tool-1", "Write note");
             assert!(
                 pump_until(3000, || {
-                    win.inner.agent_panel.phase() == PanelSessionPhase::AwaitingApproval
-                        && win.inner.agent_panel.approval_cards().len() == 1
+                    win.inner.panels().agent_panel.phase() == PanelSessionPhase::AwaitingApproval
+                        && win.inner.panels().agent_panel.approval_cards().len() == 1
                 }),
                 "first approval card should render and pause session"
             );
-            let card1 = win.inner.agent_panel.approval_cards()[0].clone();
+            let card1 = win.inner.panels().agent_panel.approval_cards()[0].clone();
             assert_eq!(card1.button_labels(), vec!["Allow", "Deny"]);
             assert!(card1.any_button_sensitive());
             assert!(card1.actions_visible());
@@ -1045,7 +1066,7 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
             assert!(
                 pump_until(3000, || {
                     card1.disposition() == Some(ApprovalDisposition::Allowed)
-                        && win.inner.agent_panel.phase() == PanelSessionPhase::Running
+                        && win.inner.panels().agent_panel.phase() == PanelSessionPhase::Running
                 }),
                 "first approval card should resolve to Allowed and return to Running"
             );
@@ -1058,12 +1079,12 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
             peer.acp_approval(json!("req-deny"), "tool-2", "Delete file");
             assert!(
                 pump_until(3000, || {
-                    win.inner.agent_panel.phase() == PanelSessionPhase::AwaitingApproval
-                        && win.inner.agent_panel.approval_cards().len() == 2
+                    win.inner.panels().agent_panel.phase() == PanelSessionPhase::AwaitingApproval
+                        && win.inner.panels().agent_panel.approval_cards().len() == 2
                 }),
                 "second approval card should render"
             );
-            let card2 = win.inner.agent_panel.approval_cards()[1].clone();
+            let card2 = win.inner.panels().agent_panel.approval_cards()[1].clone();
             assert!(card2.actions_visible());
             card2.trigger_option(1);
             assert!(!card2.any_button_sensitive());
@@ -1080,7 +1101,7 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
             assert!(
                 pump_until(3000, || {
                     card2.disposition() == Some(ApprovalDisposition::Denied)
-                        && win.inner.agent_panel.phase() == PanelSessionPhase::Running
+                        && win.inner.panels().agent_panel.phase() == PanelSessionPhase::Running
                 }),
                 "second approval card should resolve to Denied"
             );
@@ -1093,7 +1114,7 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
             peer.acp_finish(&prompt, "end_turn", None, None);
             assert!(
                 pump_until(3000, || {
-                    win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                    win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
                 }),
                 "turn should complete after approvals"
             );
@@ -1138,10 +1159,14 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
                     resumed_model: "m-a7-resumed".into(),
                 });
                 let factory = ScriptedRuntimeFactory::new([mock1]);
-                win.inner.agent_panel.set_runtime_factory(factory.clone());
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .set_runtime_factory(factory.clone());
 
                 assert!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .submit_prompt_text("Long running turn".into())
                 );
@@ -1151,39 +1176,48 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
 
                 assert!(
                     pump_until(3000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Running
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Running
                     }),
                     "panel should enter Running"
                 );
                 // 点击停止按钮触发取消
-                win.inner.agent_panel.send_stop_button().emit_clicked();
-                assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Cancelling);
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .send_stop_button()
+                    .emit_clicked();
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Cancelling
+                );
                 let cancel_frame = peer1.call_while_pumping("session/cancel");
                 assert_eq!(cancel_frame["params"]["sessionId"], "acp-session-a7");
 
                 peer1.acp_finish(&prompt1, "cancelled", None, None);
                 assert!(
                     pump_until(3000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
                     }),
                     "cancelled turn must settle back to Ready"
                 );
 
                 // 同会话继续发送下一轮追问
                 win.inner
+                    .panels()
                     .agent_panel
                     .input_view()
                     .buffer()
                     .set_text("Follow-up after cancel");
-                win.inner.agent_panel.submit_from_composer();
+                win.inner.panels().agent_panel.submit_from_composer();
                 let prompt2 = peer1.call_while_pumping("session/prompt");
                 peer1.acp_text("Recovered cleanly.");
                 peer1.acp_finish(&prompt2, "end_turn", None, None);
                 assert!(
                     pump_until(3000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
                             && win
                                 .inner
+                                .panels()
                                 .agent_panel
                                 .assistant_cards_snapshot()
                                 .iter()
@@ -1201,10 +1235,11 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
                     1
                 );
 
-                win.inner.agent_panel.history_popover().reload();
+                win.inner.panels().agent_panel.history_popover().reload();
                 assert!(
                     pump_until(3000, || {
                         win.inner
+                            .panels()
                             .agent_panel
                             .history_popover()
                             .records()
@@ -1215,6 +1250,7 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
                 );
                 let rec = win
                     .inner
+                    .panels()
                     .agent_panel
                     .history_popover()
                     .records()
@@ -1229,7 +1265,7 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
                 });
                 factory.push_transport(mock2);
 
-                win.inner.agent_panel.resume_session(rec);
+                win.inner.panels().agent_panel.resume_session(rec);
                 peer2.call_while_pumping("initialize");
                 let resume_frame = peer2.next_frame_while_pumping();
                 let resume_method = resume_frame["method"].as_str().unwrap_or_default();
@@ -1241,8 +1277,9 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
 
                 assert!(
                     pump_until(3000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
-                            && win.inner.agent_panel.confirmed_model_text() == "m-a7-resumed"
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
+                            && win.inner.panels().agent_panel.confirmed_model_text()
+                                == "m-a7-resumed"
                     }),
                     "resumed session should converge to Ready with resumed model"
                 );
@@ -1289,8 +1326,8 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
                     updated_at_ms: None,
                     has_transcript: false,
                 };
-                win.inner.agent_panel.resume_session(codex_rec);
-                assert!(win.inner.agent_panel.error_banner_visible());
+                win.inner.panels().agent_panel.resume_session(codex_rec);
+                assert!(win.inner.panels().agent_panel.error_banner_visible());
                 assert_eq!(
                     core.list_agent_sessions_full(Some(vault_str.clone()))
                         .unwrap()
@@ -1307,15 +1344,16 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
                         None,
                     )
                     .unwrap();
-                win.inner.agent_panel.resume_session(detail);
+                win.inner.panels().agent_panel.resume_session(detail);
                 codex_peer.call_while_pumping("initialize");
                 codex_peer.call_while_pumping("initialized");
                 let thread_resume = codex_peer.call_while_pumping("thread/resume");
                 assert_eq!(thread_resume["params"]["threadId"], "codex-thread-a7");
                 assert!(
                     pump_until(3000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
-                            && win.inner.agent_panel.confirmed_model_text() == "codex-confirmed-v1"
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
+                            && win.inner.panels().agent_panel.confirmed_model_text()
+                                == "codex-confirmed-v1"
                     }),
                     "Codex session should converge to Ready"
                 );
@@ -1329,6 +1367,7 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
                 );
                 assert!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .submit_prompt_text("Ping Codex".into())
                 );
@@ -1338,9 +1377,10 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
                 codex_peer.codex_finish("ct-1", "completed");
                 assert!(
                     pump_until(3000, || {
-                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
                             && win
                                 .inner
+                                .panels()
                                 .agent_panel
                                 .assistant_cards_snapshot()
                                 .iter()
@@ -1404,7 +1444,7 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 }
                 let _cleanup_guard = ActiveWindowCleanup(win.downgrade());
                 *weak_win_cb.borrow_mut() = Some(win.downgrade());
-                *weak_panel_cb.borrow_mut() = Some(win.inner.agent_panel.downgrade());
+                *weak_panel_cb.borrow_mut() = Some(win.inner.panels().agent_panel.downgrade());
 
                 // 1. 在库 A 启动活跃会话，然后切换至库 B，必须关闭旧会话、回收线程并推进历史状态至 exited。
                 let (mock_a, peer_a) = make_mock(MockHandshake::Acp {
@@ -1418,10 +1458,11 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                     resumed_model: "m-b".into(),
                 });
                 let factory = ScriptedRuntimeFactory::new([mock_a, mock_b]);
-                win.inner.agent_panel.set_runtime_factory(factory);
+                win.inner.panels().agent_panel.set_runtime_factory(factory);
 
                 assert!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .submit_prompt_text("Working in vault A".into())
                 );
@@ -1429,7 +1470,7 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 peer_a.call_while_pumping("session/new");
                 let _prompt_a = peer_a.call_while_pumping("session/prompt");
                 assert!(pump_until(3000, || {
-                    win.inner.agent_panel.phase() == PanelSessionPhase::Running
+                    win.inner.panels().agent_panel.phase() == PanelSessionPhase::Running
                 }));
                 assert_eq!(live_agent_session_threads(), 1);
 
@@ -1473,7 +1514,7 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 );
                 shutdown_a_cb.store(peer_a.shutdown_count(), Ordering::Release);
                 assert!(
-                    win.inner.agent_panel.user_card_texts().is_empty(),
+                    win.inner.panels().agent_panel.user_card_texts().is_empty(),
                     "conversation cards must clear on vault switch"
                 );
                 let vault_a_sessions = core
@@ -1489,6 +1530,7 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 // 2. 在库 B 启动活跃会话，然后关闭窗口：GTK 主线程非阻塞返回、后台线程归零、WindowInner 与 AgentPanel 零引用环。
                 assert!(
                     win.inner
+                        .panels()
                         .agent_panel
                         .submit_prompt_text("Working in vault B".into())
                 );
@@ -1496,7 +1538,7 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 peer_b.call_while_pumping("session/new");
                 let _prompt_b = peer_b.call_while_pumping("session/prompt");
                 assert!(pump_until(3000, || {
-                    win.inner.agent_panel.phase() == PanelSessionPhase::Running
+                    win.inner.panels().agent_panel.phase() == PanelSessionPhase::Running
                 }));
                 assert_eq!(live_agent_session_threads(), 1);
 
@@ -1527,7 +1569,7 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                     .upgrade()
                     .unwrap();
                 let weak_win_inner = win.downgrade();
-                let weak_panel_inner = win.inner.agent_panel.downgrade();
+                let weak_panel_inner = win.inner.panels().agent_panel.downgrade();
                 drop(win);
                 let confirm_started = Instant::now();
                 close_dlg.emit_by_name::<()>("response", &[&"confirm"]);

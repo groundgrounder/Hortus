@@ -83,17 +83,19 @@ fn close_window_and_verify_zero_leaks(win: HortusWindow) {
     let weak = win.downgrade();
     let gtk_win = win.inner.window.clone();
     // 清理可能打开的终端标签页，避免关闭时触发前台任务确认框。
-    let term_ids: Vec<u64> = PanelRegion::ALL
-        .into_iter()
-        .flat_map(|r| win.inner.tool_dock.tabs_in_region(r))
-        .filter_map(|id| match id {
-            DockTabId::Terminal(tid) => Some(tid),
-            DockTabId::Static(_) => None,
-        })
-        .collect();
-    for tid in term_ids {
-        win.inner.tool_dock.force_close_terminal_tab(tid);
-        win.inner.terminal_host.close_tab_from_dock(tid);
+    if let Some(folder) = &win.inner.folder {
+        let term_ids: Vec<u64> = PanelRegion::ALL
+            .into_iter()
+            .flat_map(|r| folder.tool_dock.tabs_in_region(r))
+            .filter_map(|id| match id {
+                DockTabId::Terminal(tid) => Some(tid),
+                DockTabId::Static(_) => None,
+            })
+            .collect();
+        for tid in term_ids {
+            folder.tool_dock.force_close_terminal_tab(tid);
+            folder.terminal_host.close_tab_from_dock(tid);
+        }
     }
     pump_ms(40);
     drop(win);
@@ -1036,7 +1038,10 @@ fn l30_a3_bottom_removed_legacy_migration_and_right_terminal() {
                         .is_none()
                 );
                 assert_eq!(
-                    win.inner.tool_dock.tabs_in_region(PanelRegion::Left),
+                    win.inner
+                        .panels()
+                        .tool_dock
+                        .tabs_in_region(PanelRegion::Left),
                     vec![
                         DockTabId::Static(StaticToolKind::Files),
                         DockTabId::Static(StaticToolKind::Search),
@@ -1044,7 +1049,10 @@ fn l30_a3_bottom_removed_legacy_migration_and_right_terminal() {
                     ]
                 );
                 assert_eq!(
-                    win.inner.tool_dock.tabs_in_region(PanelRegion::Right),
+                    win.inner
+                        .panels()
+                        .tool_dock
+                        .tabs_in_region(PanelRegion::Right),
                     vec![
                         DockTabId::Static(StaticToolKind::Outline),
                         DockTabId::Static(StaticToolKind::Backlinks),
@@ -1053,15 +1061,21 @@ fn l30_a3_bottom_removed_legacy_migration_and_right_terminal() {
                     ]
                 );
                 assert_eq!(
-                    win.inner.tool_dock.preferred_terminal_region(),
+                    win.inner.panels().tool_dock.preferred_terminal_region(),
                     PanelRegion::Right
                 );
                 assert_eq!(
-                    win.inner.tool_dock.active_tab_in_region(PanelRegion::Left),
+                    win.inner
+                        .panels()
+                        .tool_dock
+                        .active_tab_in_region(PanelRegion::Left),
                     Some(DockTabId::Static(StaticToolKind::Files))
                 );
                 assert_eq!(
-                    win.inner.tool_dock.active_tab_in_region(PanelRegion::Right),
+                    win.inner
+                        .panels()
+                        .tool_dock
+                        .active_tab_in_region(PanelRegion::Right),
                     Some(DockTabId::Static(StaticToolKind::Outline))
                 );
 
@@ -1107,10 +1121,17 @@ fn l30_a3_bottom_removed_legacy_migration_and_right_terminal() {
                     regions: legacy_regions,
                 };
                 legacy_layout.validate().unwrap();
-                win.inner.tool_dock.apply_layout_state(&legacy_layout);
+                win.inner
+                    .panels()
+                    .tool_dock
+                    .apply_layout_state(&legacy_layout);
                 pump_ms(60);
 
-                let right_after = win.inner.tool_dock.tabs_in_region(PanelRegion::Right);
+                let right_after = win
+                    .inner
+                    .panels()
+                    .tool_dock
+                    .tabs_in_region(PanelRegion::Right);
                 assert!(right_after.contains(&DockTabId::Static(StaticToolKind::Changes)));
                 assert!(
                     right_after
@@ -1119,12 +1140,15 @@ fn l30_a3_bottom_removed_legacy_migration_and_right_terminal() {
                     "legacy migration must not auto-spawn startup terminals"
                 );
                 assert_eq!(
-                    win.inner.tool_dock.active_tab_in_region(PanelRegion::Right),
+                    win.inner
+                        .panels()
+                        .tool_dock
+                        .active_tab_in_region(PanelRegion::Right),
                     Some(DockTabId::Static(StaticToolKind::Outline)),
                     "existing valid right selection must be preserved"
                 );
                 assert_eq!(
-                    win.inner.tool_dock.preferred_terminal_region(),
+                    win.inner.panels().tool_dock.preferred_terminal_region(),
                     PanelRegion::Right
                 );
 
@@ -1162,19 +1186,26 @@ fn l30_a3_bottom_removed_legacy_migration_and_right_terminal() {
                         size: 230.0,
                     },
                 );
-                win.inner.tool_dock.apply_layout_state(&LayoutState {
-                    regions: legacy_empty_right,
-                });
+                win.inner
+                    .panels()
+                    .tool_dock
+                    .apply_layout_state(&LayoutState {
+                        regions: legacy_empty_right,
+                    });
                 pump_ms(60);
                 assert_eq!(
-                    win.inner.tool_dock.active_tab_in_region(PanelRegion::Right),
+                    win.inner
+                        .panels()
+                        .tool_dock
+                        .active_tab_in_region(PanelRegion::Right),
                     Some(DockTabId::Static(StaticToolKind::Changes))
                 );
 
                 // 恢复默认布局并验证 export_layout_state 经共享 WorkspaceCore::save_layout 往返合法
-                win.inner.tool_dock.apply_default_layout();
+                win.inner.panels().tool_dock.apply_default_layout();
                 let exported = win
                     .inner
+                    .panels()
                     .tool_dock
                     .export_layout_state(280.0, true, 280.0, true);
                 exported
@@ -1209,6 +1240,7 @@ fn l30_a3_bottom_removed_legacy_migration_and_right_terminal() {
                 assert!(
                     pump_until(3000, || {
                         win.inner
+                            .panels()
                             .tool_dock
                             .tabs_in_region(PanelRegion::Right)
                             .iter()
@@ -1241,6 +1273,7 @@ fn l30_a3_bottom_removed_legacy_migration_and_right_terminal() {
                 pump_ms(80);
                 assert!(
                     win.inner
+                        .panels()
                         .tool_dock
                         .tabs_in_region(PanelRegion::Left)
                         .iter()
@@ -1300,11 +1333,13 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 assert!(win.inner.tab_bar.expands_tabs());
                 let left_strip = win
                     .inner
+                    .panels()
                     .tool_dock
                     .strip_bar_widget(PanelRegion::Left)
                     .unwrap();
                 let right_strip = win
                     .inner
+                    .panels()
                     .tool_dock
                     .strip_bar_widget(PanelRegion::Right)
                     .unwrap();
@@ -1325,14 +1360,19 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
 
                 // 2. 纯单图标芯片：无文字标签、完整 tooltip、在 280px 与 180px 下宽度无跳动
                 for region in PanelRegion::ALL {
-                    for id in win.inner.tool_dock.tabs_in_region(region) {
+                    for id in win.inner.panels().tool_dock.tabs_in_region(region) {
                         assert!(
-                            !win.inner.tool_dock.tab_has_visible_text_label(id),
+                            !win.inner.panels().tool_dock.tab_has_visible_text_label(id),
                             "{id:?} must render pure icon without visible text label"
                         );
-                        let tip = win.inner.tool_dock.tab_tooltip(id).unwrap_or_default();
+                        let tip = win
+                            .inner
+                            .panels()
+                            .tool_dock
+                            .tab_tooltip(id)
+                            .unwrap_or_default();
                         assert!(!tip.is_empty(), "{id:?} must expose full tooltip");
-                        let chip = win.inner.tool_dock.tab_chip_widget(id).unwrap();
+                        let chip = win.inner.panels().tool_dock.tab_chip_widget(id).unwrap();
                         let w = chip.width();
                         assert!(
                             (24..=36).contains(&w),
@@ -1344,6 +1384,7 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 // 3. 右键菜单仅保留左/右迁移与关闭，并验证实迁往返
                 let ctx_labels = win
                     .inner
+                    .panels()
                     .tool_dock
                     .context_menu_labels_for(DockTabId::Static(StaticToolKind::Changes));
                 assert!(
@@ -1352,22 +1393,24 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                         .all(|l| !l.contains("底栏") && !l.to_lowercase().contains("bottom")),
                     "context menu must have zero bottom entries: {ctx_labels:?}"
                 );
-                win.inner.tool_dock.move_tab(
+                win.inner.panels().tool_dock.move_tab(
                     DockTabId::Static(StaticToolKind::Changes),
                     PanelRegion::Left,
                 );
                 assert_eq!(
                     win.inner
+                        .panels()
                         .tool_dock
                         .tab_region(DockTabId::Static(StaticToolKind::Changes)),
                     Some(PanelRegion::Left)
                 );
-                win.inner.tool_dock.move_tab(
+                win.inner.panels().tool_dock.move_tab(
                     DockTabId::Static(StaticToolKind::Changes),
                     PanelRegion::Right,
                 );
                 assert_eq!(
                     win.inner
+                        .panels()
                         .tool_dock
                         .tab_region(DockTabId::Static(StaticToolKind::Changes)),
                     Some(PanelRegion::Right)
@@ -1381,6 +1424,7 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 );
                 assert!(pump_until(3000, || {
                     win.inner
+                        .panels()
                         .tool_dock
                         .tabs_in_region(PanelRegion::Right)
                         .iter()
@@ -1390,14 +1434,18 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 }));
                 let t1 = win
                     .inner
+                    .panels()
                     .tool_dock
                     .tabs_in_region(PanelRegion::Right)
                     .into_iter()
                     .find(|t| matches!(t, DockTabId::Terminal(_)))
                     .unwrap();
-                assert_eq!(win.inner.tool_dock.tab_terminal_badge_text(t1), None);
                 assert_eq!(
-                    win.inner.tool_dock.tab_tooltip(t1).as_deref(),
+                    win.inner.panels().tool_dock.tab_terminal_badge_text(t1),
+                    None
+                );
+                assert_eq!(
+                    win.inner.panels().tool_dock.tab_tooltip(t1).as_deref(),
                     Some(tr(Key::TermTabSingleTitle))
                 );
 
@@ -1408,6 +1456,7 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 );
                 assert!(pump_until(3000, || {
                     win.inner
+                        .panels()
                         .tool_dock
                         .tabs_in_region(PanelRegion::Right)
                         .iter()
@@ -1417,6 +1466,7 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 }));
                 let terms: Vec<DockTabId> = win
                     .inner
+                    .panels()
                     .tool_dock
                     .tabs_in_region(PanelRegion::Right)
                     .into_iter()
@@ -1424,54 +1474,88 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                     .collect();
                 let (t1, t2) = (terms[0], terms[1]);
                 assert_eq!(
-                    win.inner.tool_dock.tab_terminal_badge_text(t1).as_deref(),
+                    win.inner
+                        .panels()
+                        .tool_dock
+                        .tab_terminal_badge_text(t1)
+                        .as_deref(),
                     Some("1")
                 );
                 assert_eq!(
-                    win.inner.tool_dock.tab_terminal_badge_text(t2).as_deref(),
+                    win.inner
+                        .panels()
+                        .tool_dock
+                        .tab_terminal_badge_text(t2)
+                        .as_deref(),
                     Some("2")
                 );
                 assert_eq!(
-                    win.inner.tool_dock.tab_tooltip(t1).as_deref(),
+                    win.inner.panels().tool_dock.tab_tooltip(t1).as_deref(),
                     Some(fmt1(Key::TermTabShellTitle, 1).as_str())
                 );
                 assert_eq!(
-                    win.inner.tool_dock.tab_tooltip(t2).as_deref(),
+                    win.inner.panels().tool_dock.tab_tooltip(t2).as_deref(),
                     Some(fmt1(Key::TermTabShellTitle, 2).as_str())
                 );
 
                 // 迁 1 个终端至左栏 -> 左右各 1 个均隐藏角标
-                win.inner.tool_dock.move_tab(t2, PanelRegion::Left);
-                pump_ms(60);
-                assert_eq!(win.inner.tool_dock.tab_terminal_badge_text(t1), None);
-                assert_eq!(win.inner.tool_dock.tab_terminal_badge_text(t2), None);
-
-                // 迁回右栏 -> 重新显示 1 / 2；关闭 t1 -> 剩余 t2 自动隐藏角标恢复纯图标
-                win.inner.tool_dock.move_tab(t2, PanelRegion::Right);
+                win.inner.panels().tool_dock.move_tab(t2, PanelRegion::Left);
                 pump_ms(60);
                 assert_eq!(
-                    win.inner.tool_dock.tab_terminal_badge_text(t1).as_deref(),
+                    win.inner.panels().tool_dock.tab_terminal_badge_text(t1),
+                    None
+                );
+                assert_eq!(
+                    win.inner.panels().tool_dock.tab_terminal_badge_text(t2),
+                    None
+                );
+
+                // 迁回右栏 -> 重新显示 1 / 2；关闭 t1 -> 剩余 t2 自动隐藏角标恢复纯图标
+                win.inner
+                    .panels()
+                    .tool_dock
+                    .move_tab(t2, PanelRegion::Right);
+                pump_ms(60);
+                assert_eq!(
+                    win.inner
+                        .panels()
+                        .tool_dock
+                        .tab_terminal_badge_text(t1)
+                        .as_deref(),
                     Some("1")
                 );
                 assert_eq!(
-                    win.inner.tool_dock.tab_terminal_badge_text(t2).as_deref(),
+                    win.inner
+                        .panels()
+                        .tool_dock
+                        .tab_terminal_badge_text(t2)
+                        .as_deref(),
                     Some("2")
                 );
                 if let DockTabId::Terminal(tid1) = t1 {
-                    win.inner.tool_dock.force_close_terminal_tab(tid1);
-                    win.inner.terminal_host.close_tab_from_dock(tid1);
+                    win.inner.panels().tool_dock.force_close_terminal_tab(tid1);
+                    win.inner.panels().terminal_host.close_tab_from_dock(tid1);
                 }
                 pump_ms(60);
-                assert_eq!(win.inner.tool_dock.tab_terminal_badge_text(t2), None);
                 assert_eq!(
-                    win.inner.tool_dock.tab_tooltip(t2).as_deref(),
+                    win.inner.panels().tool_dock.tab_terminal_badge_text(t2),
+                    None
+                );
+                assert_eq!(
+                    win.inner.panels().tool_dock.tab_tooltip(t2).as_deref(),
                     Some(tr(Key::TermTabSingleTitle))
                 );
 
                 // 5. 内联 `+` 固定在左右侧栏末尾，缩窄至 180px 时零裁切且侧栏保持不自动收回（遵守 1.3 边界）
-                assert!(win.inner.tool_dock.region_has_add_button(PanelRegion::Left));
                 assert!(
                     win.inner
+                        .panels()
+                        .tool_dock
+                        .region_has_add_button(PanelRegion::Left)
+                );
+                assert!(
+                    win.inner
+                        .panels()
                         .tool_dock
                         .region_has_add_button(PanelRegion::Right)
                 );
@@ -1483,8 +1567,18 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                     "sidebar_resize must keep 180px clamp without auto-collapsing"
                 );
                 for region in PanelRegion::ALL {
-                    let strip = win.inner.tool_dock.strip_bar_widget(region).unwrap();
-                    let add_btn = win.inner.tool_dock.add_button_widget(region).unwrap();
+                    let strip = win
+                        .inner
+                        .panels()
+                        .tool_dock
+                        .strip_bar_widget(region)
+                        .unwrap();
+                    let add_btn = win
+                        .inner
+                        .panels()
+                        .tool_dock
+                        .add_button_widget(region)
+                        .unwrap();
                     let sb = add_btn.compute_bounds(&strip).unwrap();
                     assert!(
                         sb.x() >= 0.0
@@ -1493,8 +1587,8 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                         "{region:?} inline + clipped at 180px: bounds={sb:?} strip_w={}",
                         strip.width()
                     );
-                    for id in win.inner.tool_dock.tabs_in_region(region) {
-                        let chip = win.inner.tool_dock.tab_chip_widget(id).unwrap();
+                    for id in win.inner.panels().tool_dock.tabs_in_region(region) {
+                        let chip = win.inner.panels().tool_dock.tab_chip_widget(id).unwrap();
                         assert!(
                             (24..=36).contains(&chip.width()),
                             "{id:?} chip width changed at 180px: {}",
@@ -1509,7 +1603,7 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 // 6. 顶栏精简收口检查：仅 1 个 MenuButton（主菜单），无左右 +，无底栏开关
                 let mut menu_buttons = Vec::new();
                 find_descendants_matching(
-                    win.inner.header_bar.upcast_ref(),
+                    win.inner.chrome.right_chrome_slot.upcast_ref(),
                     &|w| w.is::<gtk4::MenuButton>(),
                     &mut menu_buttons,
                 );
@@ -1519,14 +1613,20 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                     "folder HeaderBar must only contain primary menu button (no dock + buttons)"
                 );
                 let mut toggle_buttons = Vec::new();
-                find_descendants_matching(
-                    win.inner.header_bar.upcast_ref(),
-                    &|w| {
-                        w.is::<gtk4::ToggleButton>()
-                            && !w.parent().is_some_and(|p| p.is::<gtk4::MenuButton>())
-                    },
-                    &mut toggle_buttons,
-                );
+                for slot in [
+                    &win.inner.chrome.left_chrome_slot,
+                    &win.inner.chrome.center.row,
+                    &win.inner.chrome.right_chrome_slot,
+                ] {
+                    find_descendants_matching(
+                        slot.upcast_ref(),
+                        &|w| {
+                            w.is::<gtk4::ToggleButton>()
+                                && !w.parent().is_some_and(|p| p.is::<gtk4::MenuButton>())
+                        },
+                        &mut toggle_buttons,
+                    );
+                }
                 assert_eq!(
                     toggle_buttons.len(),
                     3,
@@ -1536,7 +1636,7 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 // 7. 保留 Agent 卡片风（未改为细线风）
                 let mut composer_cards = Vec::new();
                 find_descendants_matching(
-                    win.inner.agent_panel.root().upcast_ref(),
+                    win.inner.panels().agent_panel.root().upcast_ref(),
                     &|w| w.has_css_class("hortus-agent-composer-card"),
                     &mut composer_cards,
                 );
@@ -1647,6 +1747,7 @@ fn l30_a5_capture_demo_vault_screenshots() {
             }));
             // 右侧栏切至 Agent 面板展示保留的 L29b 卡片风与纯单图标工具条
             win1.inner
+                .panels()
                 .tool_dock
                 .activate_static_tool(StaticToolKind::Agent);
             pump_ms(220);
@@ -1689,6 +1790,7 @@ fn l30_a5_capture_demo_vault_screenshots() {
             }
             assert!(pump_until(4000, || {
                 win1.inner
+                    .panels()
                     .tool_dock
                     .tabs_in_region(PanelRegion::Right)
                     .iter()
@@ -1698,6 +1800,7 @@ fn l30_a5_capture_demo_vault_screenshots() {
             }));
             let right_terms: Vec<DockTabId> = win1
                 .inner
+                .panels()
                 .tool_dock
                 .tabs_in_region(PanelRegion::Right)
                 .into_iter()
@@ -1705,6 +1808,7 @@ fn l30_a5_capture_demo_vault_screenshots() {
                 .collect();
             assert_eq!(
                 win1.inner
+                    .panels()
                     .tool_dock
                     .tab_terminal_badge_text(right_terms[0])
                     .as_deref(),
@@ -1712,6 +1816,7 @@ fn l30_a5_capture_demo_vault_screenshots() {
             );
             assert_eq!(
                 win1.inner
+                    .panels()
                     .tool_dock
                     .tab_terminal_badge_text(right_terms[1])
                     .as_deref(),
@@ -1721,7 +1826,7 @@ fn l30_a5_capture_demo_vault_screenshots() {
             pump_ms(220);
             for term_tab in &right_terms {
                 if let DockTabId::Terminal(tid) = term_tab
-                    && let Some(vte) = win1.inner.terminal_host.tab_vte(*tid)
+                    && let Some(vte) = win1.inner.panels().terminal_host.tab_vte(*tid)
                 {
                     vte.reset(true, true);
                     vte.feed(
@@ -1981,8 +2086,8 @@ fn l30b_a1_source_mode_toggle_visibility_across_themes_and_windows() {
         !css.contains("togglebutton.hortus-source-mode-toggle"),
         "BASE_CSS must not use invalid GTK4 `togglebutton.hortus-source-mode-toggle` selector"
     );
-    assert!(css.contains(".hortus-header-bar button.toggle.hortus-source-mode-toggle"));
-    assert!(css.contains(".hortus-header-bar button.toggle.hortus-source-mode-toggle:checked"));
+    assert!(css.contains(".hortus-col-topbar button.toggle.hortus-source-mode-toggle"));
+    assert!(css.contains(".hortus-col-topbar button.toggle.hortus-source-mode-toggle:checked"));
     assert!(
         !css.contains("@media"),
         "BASE_CSS must remain compatible with GTK 4.18 (no @media rules)"
@@ -1993,7 +2098,7 @@ fn l30b_a1_source_mode_toggle_visibility_across_themes_and_windows() {
         "HIGH_CONTRAST_CSS must not use invalid GTK4 `togglebutton.hortus-source-mode-toggle` selector"
     );
     assert!(
-        hc_css.contains(".hortus-header-bar button.toggle.hortus-source-mode-toggle:checked"),
+        hc_css.contains(".hortus-col-topbar button.toggle.hortus-source-mode-toggle:checked"),
         "HIGH_CONTRAST_CSS must style checked source mode toggle"
     );
 
@@ -2235,21 +2340,25 @@ fn l30b_a2_agent_permission_pure_text_wide_and_vector_shield_narrow() {
                     },
                     Some(services),
                 );
-                win.inner.agent_panel.set_auto_preconnect_enabled(false);
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .set_auto_preconnect_enabled(false);
                 win.present();
                 win.inner.open_vault_path(vault);
                 assert!(pump_until(4000, || {
                     win.inner.state.borrow().scan_complete
-                        && win.inner.agent_panel.visible_stack_page() == "chat"
+                        && win.inner.panels().agent_panel.visible_stack_page() == "chat"
                 }));
                 win.inner.open_note_at("Guide.md", None);
                 win.inner
+                    .panels()
                     .tool_dock
                     .activate_static_tool(StaticToolKind::Agent);
                 win.inner.apply_sidebar_widths(220.0, 360.0);
                 pump_ms(180);
 
-                let panel = &win.inner.agent_panel;
+                let panel = &win.inner.panels().agent_panel;
                 let perm_btn = panel.perm_button();
                 let perm_icon = panel.perm_icon();
                 let perm_label = panel.perm_label();
@@ -2445,12 +2554,15 @@ fn l30b_a3_agent_attach_icon_scale_alignment_and_actions() {
                     },
                     Some(services),
                 );
-                win.inner.agent_panel.set_auto_preconnect_enabled(false);
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .set_auto_preconnect_enabled(false);
                 win.present();
                 win.inner.open_vault_path(vault);
                 assert!(pump_until(4000, || {
                     win.inner.state.borrow().scan_complete
-                        && win.inner.agent_panel.visible_stack_page() == "chat"
+                        && win.inner.panels().agent_panel.visible_stack_page() == "chat"
                 }));
                 win.inner.open_note_at("Guide.md", None);
                 assert!(pump_until(4000, || {
@@ -2462,12 +2574,13 @@ fn l30b_a3_agent_attach_icon_scale_alignment_and_actions() {
                         .is_some_and(|t| t.source_loaded && t.reading_loaded)
                 }));
                 win.inner
+                    .panels()
                     .tool_dock
                     .activate_static_tool(StaticToolKind::Agent);
                 win.inner.apply_sidebar_widths(220.0, 360.0);
                 pump_ms(180);
 
-                let panel = &win.inner.agent_panel;
+                let panel = &win.inner.panels().agent_panel;
                 let attach_btn = panel.attach_button();
                 let perm_btn = panel.perm_button();
                 let send_btn = panel.send_stop_button();
@@ -2627,12 +2740,15 @@ fn l30b_a4_capture_demo_vault_screenshots() {
                 },
                 Some(services),
             );
-            win.inner.agent_panel.set_auto_preconnect_enabled(false);
+            win.inner
+                .panels()
+                .agent_panel
+                .set_auto_preconnect_enabled(false);
             win.present();
             win.inner.open_vault_path(demo_copy);
             assert!(pump_until(5000, || {
                 win.inner.state.borrow().scan_complete
-                    && win.inner.agent_panel.visible_stack_page() == "chat"
+                    && win.inner.panels().agent_panel.visible_stack_page() == "chat"
             }));
             for rel in ["Start here.md", "Markdown field guide.md"] {
                 win.inner.open_note_at(rel, None);
@@ -2646,6 +2762,7 @@ fn l30b_a4_capture_demo_vault_screenshots() {
                     && win.inner.window.width() >= 1280
             }));
             win.inner
+                .panels()
                 .tool_dock
                 .activate_static_tool(StaticToolKind::Agent);
             win.inner.apply_sidebar_widths(240.0, 380.0);
@@ -2680,11 +2797,12 @@ fn l30b_a4_capture_demo_vault_screenshots() {
             apply_color_scheme(ColorSchemeChoice::Light);
             win.inner.apply_sidebar_widths(240.0, 380.0);
             win.inner
+                .panels()
                 .agent_panel
                 .set_permission_mode_for_test(hortus_agent::PermissionMode::Interactive);
             pump_ms(240);
 
-            let panel = &win.inner.agent_panel;
+            let panel = &win.inner.panels().agent_panel;
             assert!(!panel.perm_icon().is_visible());
             assert!(panel.perm_label().is_visible());
             assert!(panel.perm_chevron().is_visible());

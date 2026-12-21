@@ -229,7 +229,7 @@ pub fn format_friendly_parent_dir(parent: &Path) -> String {
 /// 组装轻量编辑模式的极简顶栏与纯净单文大纲抽屉（不含左侧文件树、标签栏、底栏与多工具 Dock）。
 #[allow(clippy::too_many_arguments)]
 pub fn build_standalone_chrome(
-    header_bar: &adw::HeaderBar,
+    chrome: &crate::window::topbar_chrome::TopbarChrome,
     window_title: &adw::WindowTitle,
     source_mode_toggle: &gtk4::ToggleButton,
     mode_toggle_btn: &gtk4::Button,
@@ -249,7 +249,7 @@ pub fn build_standalone_chrome(
         .action_name("win.open-containing-folder")
         .build();
     open_folder_btn.add_css_class("flat");
-    header_bar.pack_start(&open_folder_btn);
+    chrome.left_chrome_slot.append(&open_folder_btn);
 
     let outline_toggle = gtk4::ToggleButton::builder()
         .icon_name("view-list-symbolic")
@@ -269,11 +269,14 @@ pub fn build_standalone_chrome(
 
     menu_button.set_menu_model(Some(&build_standalone_primary_menu()));
 
-    header_bar.pack_end(menu_button);
-    header_bar.pack_end(&outline_toggle);
-    header_bar.pack_end(&header_sep);
-    header_bar.pack_end(mode_toggle_btn);
-    header_bar.pack_end(source_mode_toggle);
+    window_title.set_hexpand(true);
+    chrome.center.row.append(window_title);
+    chrome.center.row.append(source_mode_toggle);
+    chrome.center.row.append(mode_toggle_btn);
+    chrome.center.row.append(&header_sep);
+    chrome.right_chrome_slot.prepend(menu_button);
+    chrome.right_chrome_slot.prepend(&outline_toggle);
+    chrome.place_slots(&chrome.center.row, &chrome.center.row);
 
     let outline_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     outline_pane.add_css_class("hortus-sidebar");
@@ -291,7 +294,7 @@ pub fn build_standalone_chrome(
 
 impl WindowInner {
     pub fn is_standalone(&self) -> bool {
-        self.state.borrow().standalone.is_some()
+        self.folder.is_none()
     }
 
     pub fn disable_folder_only_actions_for_standalone(&self) {

@@ -59,7 +59,7 @@ struct SmokeReport {
 }
 
 pub fn execute_smoke_checks(win: &Rc<WindowInner>, smoke_path: PathBuf) {
-    let (entry_count, note_count, note_paths) = win.vault_tree.stats();
+    let (entry_count, note_count, note_paths) = win.panels().vault_tree.stats();
     let (vault_root, scan_complete, scan_micros, startup_ms) = {
         let st = win.state.borrow();
         (
@@ -135,10 +135,10 @@ pub fn execute_smoke_checks(win: &Rc<WindowInner>, smoke_path: PathBuf) {
     let tab_overview_listed_count = win.tab_view.n_pages() as usize;
     win.tab_overview.set_open(false);
 
-    win.toolbar_view.set_reveal_top_bars(false);
-    let top_bar_hidden_ok = !win.toolbar_view.reveals_top_bars();
-    win.toolbar_view.set_reveal_top_bars(true);
-    let top_bar_restored_ok = win.toolbar_view.reveals_top_bars();
+    win.set_topbars_revealed(false);
+    let top_bar_hidden_ok = !win.topbars_revealed();
+    win.set_topbars_revealed(true);
+    let top_bar_restored_ok = win.topbars_revealed();
 
     win.toggle_active_tab_edit_mode();
     let edit_mode_toggled_on = active_note
@@ -183,19 +183,25 @@ pub fn execute_smoke_checks(win: &Rc<WindowInner>, smoke_path: PathBuf) {
         gtk4::prelude::WidgetExt::activate_action(&win.window, "win.toggle-right-sidebar", None);
     let right_restored = win.right_split.shows_sidebar() == prev_right;
 
-    win.tool_dock.move_tab(
+    win.panels().tool_dock.move_tab(
         DockTabId::Static(StaticToolKind::Backlinks),
         PanelRegion::Left,
     );
-    let moved_to_left = win.tool_dock.static_tool_region(StaticToolKind::Backlinks)
+    let moved_to_left = win
+        .panels()
+        .tool_dock
+        .static_tool_region(StaticToolKind::Backlinks)
         == Some(PanelRegion::Left)
         && win.left_split.shows_sidebar();
-    win.tool_dock.move_tab(
+    win.panels().tool_dock.move_tab(
         DockTabId::Static(StaticToolKind::Backlinks),
         PanelRegion::Right,
     );
-    let moved_back_to_right =
-        win.tool_dock.static_tool_region(StaticToolKind::Backlinks) == Some(PanelRegion::Right);
+    let moved_back_to_right = win
+        .panels()
+        .tool_dock
+        .static_tool_region(StaticToolKind::Backlinks)
+        == Some(PanelRegion::Right);
     let panel_move_verified =
         moved_to_left && moved_back_to_right && right_toggled && right_restored;
 

@@ -450,6 +450,7 @@ fn l26_a3_guards_ime_table_cell_code_block_shortcuts_and_standalone() {
                 let tab_id = h
                     .win
                     .inner
+                    .panels()
                     .terminal_host
                     .open_shell_in_region(PanelRegion::Right);
                 h.win.inner.set_region_revealed(PanelRegion::Right, true);
@@ -457,6 +458,7 @@ fn l26_a3_guards_ime_table_cell_code_block_shortcuts_and_standalone() {
                 let vte = h
                     .win
                     .inner
+                    .panels()
                     .terminal_host
                     .tab_vte(tab_id)
                     .expect("vte widget");

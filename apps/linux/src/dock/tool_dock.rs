@@ -129,7 +129,6 @@ struct DockTabEntry {
 
 struct RegionWidgets {
     root: gtk4::Box,
-    #[cfg(any(test, feature = "automation"))]
     strip_bar: gtk4::Box,
     strip_scroll: gtk4::ScrolledWindow,
     tabs_box: gtk4::Box,
@@ -240,10 +239,14 @@ impl ToolDock {
         strip_bar.set_widget_name(&format!("hortus-tool-strip-{}", region.id()));
         strip_bar.set_hexpand(true);
 
-        let tabs_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        let tabs_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 1);
         tabs_box.add_css_class("hortus-tool-tabs-box");
         tabs_box.set_hexpand(false);
-        tabs_box.set_halign(gtk4::Align::Start);
+        tabs_box.set_halign(if region == PanelRegion::Left {
+            gtk4::Align::Start
+        } else {
+            gtk4::Align::End
+        });
         tabs_box.set_valign(gtk4::Align::Center);
 
         let strip_scroll = gtk4::ScrolledWindow::new();
@@ -272,7 +275,11 @@ impl ToolDock {
         add_btn.set_widget_name(&format!("hortus-tool-add-{}", region.id()));
 
         strip_bar.append(&strip_scroll);
-        strip_bar.append(&add_btn);
+        if region == PanelRegion::Left {
+            strip_bar.append(&add_btn);
+        } else {
+            strip_bar.prepend(&add_btn);
+        }
 
         let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         empty_box.set_valign(gtk4::Align::Center);
@@ -318,7 +325,6 @@ impl ToolDock {
 
         RegionWidgets {
             root,
-            #[cfg(any(test, feature = "automation"))]
             strip_bar,
             strip_scroll,
             tabs_box,
@@ -1442,7 +1448,6 @@ impl ToolDock {
         out
     }
 
-    #[cfg(test)]
     pub fn strip_bar_widget(&self, region: PanelRegion) -> Option<gtk4::Box> {
         self.inner
             .regions

@@ -316,12 +316,9 @@ pub fn build_standalone_primary_menu() -> gio::Menu {
     menu
 }
 
-/// 组装文件夹模式的精简顶栏控件与侧栏绑定：
-/// 左侧 `[左栏切换][打开文件夹][标签概览]`，右侧 `[</>][编辑/阅读] | [右栏切换][主菜单]`。
-pub fn build_folder_header_bar(
-    header_bar: &adw::HeaderBar,
-    source_mode_toggle: &gtk4::ToggleButton,
-    mode_toggle_btn: &gtk4::Button,
+pub fn build_folder_slots(
+    left: &gtk4::Box,
+    right: &gtk4::Box,
     menu_button: &gtk4::MenuButton,
 ) -> (gtk4::ToggleButton, gtk4::ToggleButton) {
     let left_toggle = gtk4::ToggleButton::builder()
@@ -341,9 +338,9 @@ pub fn build_folder_header_bar(
         .action_name("win.toggle-tab-overview")
         .build();
     overview_btn.add_css_class("flat");
-    header_bar.pack_start(&left_toggle);
-    header_bar.pack_start(&open_vault_btn);
-    header_bar.pack_start(&overview_btn);
+    left.append(&left_toggle);
+    left.append(&open_vault_btn);
+    left.append(&overview_btn);
 
     let right_toggle = gtk4::ToggleButton::builder()
         .icon_name("sidebar-show-right-symbolic")
@@ -355,10 +352,12 @@ pub fn build_folder_header_bar(
     header_sep.add_css_class("hortus-header-sep");
     header_sep.set_valign(gtk4::Align::Center);
 
-    header_bar.pack_end(menu_button);
-    header_bar.pack_end(&right_toggle);
-    header_bar.pack_end(&header_sep);
-    header_bar.pack_end(mode_toggle_btn);
-    header_bar.pack_end(source_mode_toggle);
+    let left_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
+    left_sep.add_css_class("hortus-header-sep");
+    left_sep.set_valign(gtk4::Align::Center);
+    left.append(&left_sep);
+    right.prepend(menu_button);
+    right.prepend(&right_toggle);
+    right.prepend(&header_sep);
     (left_toggle, right_toggle)
 }

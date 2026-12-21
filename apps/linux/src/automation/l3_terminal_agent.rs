@@ -462,11 +462,19 @@ async fn run_suite(
     // -------------------------------------------------------------------------
     // Part 0 (L3b D1/D2/D3): 单层工具标签栏结构、+ 添加、× 关闭、自动收起与布局持久化
     // -------------------------------------------------------------------------
-    let single_bar_left = win.tool_dock.region_visible_tab_bars(PanelRegion::Left) == 1;
-    let single_bar_right = win.tool_dock.region_visible_tab_bars(PanelRegion::Right) == 1;
+    let single_bar_left = win
+        .panels()
+        .tool_dock
+        .region_visible_tab_bars(PanelRegion::Left)
+        == 1;
+    let single_bar_right = win
+        .panels()
+        .tool_dock
+        .region_visible_tab_bars(PanelRegion::Right)
+        == 1;
     let all_regions_have_add = PanelRegion::ALL
         .iter()
-        .all(|r| win.tool_dock.region_has_add_button(*r));
+        .all(|r| win.panels().tool_dock.region_has_add_button(*r));
     let sidebar_max_480_ok = (win.left_split.max_sidebar_width() - 480.0).abs() < 0.1
         && (win.right_split.max_sidebar_width() - 480.0).abs() < 0.1
         && (win.left_split.min_sidebar_width() - 180.0).abs() < 0.1
@@ -485,25 +493,35 @@ async fn run_suite(
     })
     .await;
 
-    win.terminal_host.open_shell_in_region(PanelRegion::Right);
+    win.panels()
+        .terminal_host
+        .open_shell_in_region(PanelRegion::Right);
     let shell_ready = wait_for(4000, || {
-        let ids = win.terminal_host.tab_ids();
+        let ids = win.panels().terminal_host.tab_ids();
         ids.len() == 1
             && win
+                .panels()
                 .terminal_host
                 .tab_snapshot(ids[0])
                 .is_some_and(|s| s["pid"].as_i64().is_some())
     })
     .await;
 
-    let shell_id = win.terminal_host.tab_ids().first().copied().unwrap_or(0);
-    let right_titles_init = win.tool_dock.region_tab_titles(PanelRegion::Right);
+    let shell_id = win
+        .panels()
+        .terminal_host
+        .tab_ids()
+        .first()
+        .copied()
+        .unwrap_or(0);
+    let right_titles_init = win.panels().tool_dock.region_tab_titles(PanelRegion::Right);
     let right_single_bar_titles_ok = !right_titles_init.is_empty()
         && win
+            .panels()
             .terminal_host
             .tab_snapshot(shell_id)
             .is_some_and(|s| s["kind"] == "shell");
-    let shell_snap_init = win.terminal_host.tab_snapshot(shell_id);
+    let shell_snap_init = win.panels().terminal_host.tab_snapshot(shell_id);
     let shell_pid = shell_snap_init
         .as_ref()
         .and_then(|s| s["pid"].as_i64())
@@ -515,15 +533,22 @@ async fn run_suite(
         "printf 'PWD=%s\\nLANG=%s\\nHORTUS=%s\\n' \"$PWD\" \"${{LANG:-}}\" \"$(command -v hortus || true)\" > '{}' && echo 'PTY_APPEND_LINE' >> alpha.md && echo '__L3B_MIGRATION_MARKER__'\n",
         probe_file.to_string_lossy()
     );
-    let _ = win.terminal_host.feed_tab_command(shell_id, &probe_cmd);
+    let _ = win
+        .panels()
+        .terminal_host
+        .feed_tab_command(shell_id, &probe_cmd);
 
     let probe_done = wait_for(6000, || {
         probe_file.exists()
-            && win.terminal_host.tab_snapshot(shell_id).is_some_and(|s| {
-                s["screen_text"]
-                    .as_str()
-                    .is_some_and(|txt| txt.contains("__L3B_MIGRATION_MARKER__"))
-            })
+            && win
+                .panels()
+                .terminal_host
+                .tab_snapshot(shell_id)
+                .is_some_and(|s| {
+                    s["screen_text"]
+                        .as_str()
+                        .is_some_and(|txt| txt.contains("__L3B_MIGRATION_MARKER__"))
+                })
     })
     .await;
     let probe_txt = std::fs::read_to_string(&probe_file).unwrap_or_default();
@@ -548,6 +573,7 @@ async fn run_suite(
     // 测试发送笔记路径（含带空格路径引用）
     win.send_path_to_terminal();
     let (_, _, quoted_space_path) = win
+        .panels()
         .terminal_host
         .send_note_path("folder/sub note.md", PanelRegion::Right);
 
@@ -593,8 +619,14 @@ async fn run_suite(
     glib::timeout_future(Duration::from_millis(300)).await;
 
     // 纯图标侧栏工具条量化断言：左右边栏图标按钮 100% 落在可视栏内、无文字标签、无省略号
-    let left_strip_3 = win.tool_dock.measure_strip_tab_bounds(PanelRegion::Left);
-    let right_strip_init = win.tool_dock.measure_strip_tab_bounds(PanelRegion::Right);
+    let left_strip_3 = win
+        .panels()
+        .tool_dock
+        .measure_strip_tab_bounds(PanelRegion::Left);
+    let right_strip_init = win
+        .panels()
+        .tool_dock
+        .measure_strip_tab_bounds(PanelRegion::Right);
     let left_3tabs_fit = left_strip_3.as_ref().is_some_and(|m| {
         m.tabs.len() == 3
             && m.strip_width > 120.0
@@ -629,14 +661,18 @@ async fn run_suite(
     } else {
         false
     };
-    let _ = win.terminal_host.feed_tab_command(shell_id, "\x03\x15\n");
+    let _ = win
+        .panels()
+        .terminal_host
+        .feed_tab_command(shell_id, "\x03\x15\n");
     glib::timeout_future(Duration::from_millis(120)).await;
 
     // 真实右键 PopoverMenu 迁移测试（改动 Right -> Left -> Right）
     let changes_id = DockTabId::Static(StaticToolKind::Changes);
-    let changes_pop_opened_r = win.tool_dock.open_tab_context_menu(changes_id);
+    let changes_pop_opened_r = win.panels().tool_dock.open_tab_context_menu(changes_id);
     let changes_pop_visible_r = wait_for(1500, || {
-        win.tool_dock
+        win.panels()
+            .tool_dock
             .active_context_menu_popover()
             .is_some_and(|(_, p)| p.is_visible())
     })
@@ -646,39 +682,48 @@ async fn run_suite(
     let move_right_lbl =
         crate::i18n::fmt1(crate::i18n::Key::DockMoveTabTo, PanelRegion::Right.title());
     let close_tab_lbl = crate::i18n::tr(crate::i18n::Key::DockCloseTab);
-    let changes_menu_labels_r = win.tool_dock.active_context_menu_labels();
+    let changes_menu_labels_r = win.panels().tool_dock.active_context_menu_labels();
     let changes_menu_ok_r = changes_pop_opened_r
         && changes_pop_visible_r
         && changes_menu_labels_r.iter().any(|l| l == &move_left_lbl)
         && !changes_menu_labels_r.iter().any(|l| l == &move_right_lbl)
         && changes_menu_labels_r.iter().any(|l| l == close_tab_lbl);
-    let changes_click_to_left = win.tool_dock.activate_context_menu_item(&move_left_lbl);
+    let changes_click_to_left = win
+        .panels()
+        .tool_dock
+        .activate_context_menu_item(&move_left_lbl);
     let changes_moved_to_left = wait_for(2000, || {
-        win.tool_dock
+        win.panels()
+            .tool_dock
             .active_context_menu_popover()
             .is_none_or(|(_, p)| !p.is_visible())
-            && win.tool_dock.tab_region(changes_id) == Some(PanelRegion::Left)
+            && win.panels().tool_dock.tab_region(changes_id) == Some(PanelRegion::Left)
     })
     .await;
 
-    let changes_pop_opened_l = win.tool_dock.open_tab_context_menu(changes_id);
+    let changes_pop_opened_l = win.panels().tool_dock.open_tab_context_menu(changes_id);
     let changes_pop_visible_l = wait_for(1500, || {
-        win.tool_dock
+        win.panels()
+            .tool_dock
             .active_context_menu_popover()
             .is_some_and(|(_, p)| p.is_visible())
     })
     .await;
-    let changes_menu_labels_l = win.tool_dock.active_context_menu_labels();
+    let changes_menu_labels_l = win.panels().tool_dock.active_context_menu_labels();
     let changes_menu_ok_l = changes_pop_opened_l
         && changes_pop_visible_l
         && changes_menu_labels_l.iter().any(|l| l == &move_right_lbl)
         && !changes_menu_labels_l.iter().any(|l| l == &move_left_lbl);
-    let changes_click_to_right = win.tool_dock.activate_context_menu_item(&move_right_lbl);
+    let changes_click_to_right = win
+        .panels()
+        .tool_dock
+        .activate_context_menu_item(&move_right_lbl);
     let changes_moved_back_right = wait_for(2000, || {
-        win.tool_dock
+        win.panels()
+            .tool_dock
             .active_context_menu_popover()
             .is_none_or(|(_, p)| !p.is_visible())
-            && win.tool_dock.tab_region(changes_id) == Some(PanelRegion::Right)
+            && win.panels().tool_dock.tab_region(changes_id) == Some(PanelRegion::Right)
     })
     .await;
     let changes_real_context_menu_ok = changes_menu_ok_r
@@ -690,42 +735,52 @@ async fn run_suite(
 
     // 终端真实右键菜单检查与跨左右双区无损迁移（右 -> 左 -> 右，全程 PID 与缓冲不变）
     let term_tab_id = DockTabId::Terminal(shell_id);
-    let term_pop_opened = win.tool_dock.open_tab_context_menu(term_tab_id);
+    let term_pop_opened = win.panels().tool_dock.open_tab_context_menu(term_tab_id);
     let term_pop_visible = wait_for(1500, || {
-        win.tool_dock
+        win.panels()
+            .tool_dock
             .active_context_menu_popover()
             .is_some_and(|(_, p)| p.is_visible())
     })
     .await;
-    let ctx_labels_right = win.tool_dock.active_context_menu_labels();
+    let ctx_labels_right = win.panels().tool_dock.active_context_menu_labels();
     let ctx_menu_right_ok = term_pop_opened
         && term_pop_visible
         && ctx_labels_right.iter().any(|l| l == &move_left_lbl)
         && !ctx_labels_right.iter().any(|l| l == &move_right_lbl)
         && ctx_labels_right.iter().any(|l| l == close_tab_lbl);
 
-    let term_click_to_left = win.tool_dock.activate_context_menu_item(&move_left_lbl);
+    let term_click_to_left = win
+        .panels()
+        .tool_dock
+        .activate_context_menu_item(&move_left_lbl);
     let term_moved_to_left = wait_for(2000, || {
-        win.tool_dock
+        win.panels()
+            .tool_dock
             .active_context_menu_popover()
             .is_none_or(|(_, p)| !p.is_visible())
-            && win.tool_dock.tab_region(term_tab_id) == Some(PanelRegion::Left)
+            && win.panels().tool_dock.tab_region(term_tab_id) == Some(PanelRegion::Left)
     })
     .await;
     glib::timeout_future(Duration::from_millis(200)).await;
     let moved_left_pid = win
+        .panels()
         .terminal_host
         .tab_snapshot(shell_id)
         .and_then(|s| s["pid"].as_i64())
         .unwrap_or(-1) as i32;
     let moved_left_buf = win
+        .panels()
         .terminal_host
         .tab_snapshot(shell_id)
         .and_then(|s| s["screen_text"].as_str().map(str::to_string))
         .unwrap_or_default()
         .contains("__L3B_MIGRATION_MARKER__");
 
-    let left_strip_4 = win.tool_dock.measure_strip_tab_bounds(PanelRegion::Left);
+    let left_strip_4 = win
+        .panels()
+        .tool_dock
+        .measure_strip_tab_bounds(PanelRegion::Left);
     let left_4tabs_fit = left_strip_4.as_ref().is_some_and(|m| {
         m.tabs.len() == 4
             && m.tabs.iter().all(|t| {
@@ -748,20 +803,25 @@ async fn run_suite(
             })
         });
 
-    let _ = win.tool_dock.open_tab_context_menu(term_tab_id);
+    let _ = win.panels().tool_dock.open_tab_context_menu(term_tab_id);
     let _ = wait_for(1500, || {
-        win.tool_dock
+        win.panels()
+            .tool_dock
             .active_context_menu_popover()
             .is_some_and(|(_, p)| p.is_visible())
     })
     .await;
-    let term_click_to_right = win.tool_dock.activate_context_menu_item(&move_right_lbl);
+    let term_click_to_right = win
+        .panels()
+        .tool_dock
+        .activate_context_menu_item(&move_right_lbl);
     let _ = wait_for(2000, || {
-        win.tool_dock.tab_region(term_tab_id) == Some(PanelRegion::Right)
+        win.panels().tool_dock.tab_region(term_tab_id) == Some(PanelRegion::Right)
     })
     .await;
     glib::timeout_future(Duration::from_millis(120)).await;
     let moved_back_pid = win
+        .panels()
         .terminal_host
         .tab_snapshot(shell_id)
         .and_then(|s| s["pid"].as_i64())
@@ -783,22 +843,27 @@ async fn run_suite(
         && moved_back_pid == shell_pid
         && is_pid_alive(shell_pid)
         && moved_left_buf
-        && win.tool_dock.tab_region(term_tab_id) == Some(PanelRegion::Right);
+        && win.panels().tool_dock.tab_region(term_tab_id) == Some(PanelRegion::Right);
 
     // 测试工具栏右键「关闭标签」与 + 菜单添加/跨区移入
-    let left_count_before = win.tool_dock.tab_count(PanelRegion::Left);
+    let left_count_before = win.panels().tool_dock.tab_count(PanelRegion::Left);
     let tags_id = DockTabId::Static(StaticToolKind::Tags);
-    let tags_ctx_opened = win.tool_dock.open_tab_context_menu(tags_id);
+    let tags_ctx_opened = win.panels().tool_dock.open_tab_context_menu(tags_id);
     let tags_ctx_visible = wait_for(1500, || {
-        win.tool_dock
+        win.panels()
+            .tool_dock
             .active_context_menu_popover()
             .is_some_and(|(_, p)| p.is_visible())
     })
     .await;
-    let tags_ctx_close_clicked = win.tool_dock.activate_context_menu_item(close_tab_lbl);
+    let tags_ctx_close_clicked = win
+        .panels()
+        .tool_dock
+        .activate_context_menu_item(close_tab_lbl);
     let tags_closed = wait_for(2000, || {
-        win.tool_dock.tab_count(PanelRegion::Left) + 1 == left_count_before
+        win.panels().tool_dock.tab_count(PanelRegion::Left) + 1 == left_count_before
             && win
+                .panels()
                 .tool_dock
                 .static_tool_region(StaticToolKind::Tags)
                 .is_none()
@@ -808,7 +873,7 @@ async fn run_suite(
         && tags_ctx_visible
         && tags_ctx_close_clicked;
 
-    let right_add_labels = win.tool_dock.add_menu_labels(PanelRegion::Right);
+    let right_add_labels = win.panels().tool_dock.add_menu_labels(PanelRegion::Right);
     let move_files_lbl = crate::i18n::fmt1(
         crate::i18n::Key::DockToolMoveHere,
         StaticToolKind::Files.title(),
@@ -825,8 +890,8 @@ async fn run_suite(
         && right_add_labels.iter().any(|l| l == &move_files_lbl);
 
     // 弹出右侧栏 + 菜单截图展示工具添加与关闭效果
-    win.tool_dock.popup_add_menu(PanelRegion::Right);
-    if let Some(btn) = win.tool_dock.add_button_widget(PanelRegion::Right) {
+    win.panels().tool_dock.popup_add_menu(PanelRegion::Right);
+    if let Some(btn) = win.panels().tool_dock.add_button_widget(PanelRegion::Right) {
         let _ = wait_for(1500, || {
             btn.popover()
                 .is_some_and(|p| p.is_visible() && p.width() > 0 && p.height() > 0)
@@ -836,7 +901,7 @@ async fn run_suite(
     glib::timeout_future(Duration::from_millis(150)).await;
     let shot_tool_add_menu = if let Some(dir) = media_dir {
         let p = dir.join("l3-v3-tool-add-menu-and-close.png");
-        let btn = win.tool_dock.add_button_widget(PanelRegion::Right);
+        let btn = win.panels().tool_dock.add_button_widget(PanelRegion::Right);
         let mut ok = false;
         for _ in 0..3 {
             let res = if let Some(ref btn) = btn {
@@ -855,7 +920,7 @@ async fn run_suite(
     } else {
         false
     };
-    win.tool_dock.popdown_add_menu(PanelRegion::Right);
+    win.panels().tool_dock.popdown_add_menu(PanelRegion::Right);
     glib::timeout_future(Duration::from_millis(120)).await;
 
     let _ = gtk4::prelude::WidgetExt::activate_action(
@@ -864,8 +929,11 @@ async fn run_suite(
         Some(&"right:tags".to_variant()),
     );
     glib::timeout_future(Duration::from_millis(150)).await;
-    let tags_reopened_right =
-        win.tool_dock.static_tool_region(StaticToolKind::Tags) == Some(PanelRegion::Right);
+    let tags_reopened_right = win
+        .panels()
+        .tool_dock
+        .static_tool_region(StaticToolKind::Tags)
+        == Some(PanelRegion::Right);
 
     // 移回左侧并立即持久化 layout.toml 验证不含动态终端 UUID
     let _ = gtk4::prelude::WidgetExt::activate_action(
@@ -886,61 +954,72 @@ async fn run_suite(
     });
 
     // 测试从右侧栏 `+` 新建终端（win.dock-new-shell('right')）
-    let right_shell_before = win.terminal_host.tab_ids().len();
+    let right_shell_before = win.panels().terminal_host.tab_ids().len();
     let _ = gtk4::prelude::WidgetExt::activate_action(
         &win.window,
         "win.dock-new-shell",
         Some(&"right".to_variant()),
     );
     let right_shell_spawned = wait_for(3000, || {
-        win.terminal_host.tab_ids().len() > right_shell_before
-            && win.terminal_host.tab_ids().iter().any(|id| {
-                win.terminal_host
+        win.panels().terminal_host.tab_ids().len() > right_shell_before
+            && win.panels().terminal_host.tab_ids().iter().any(|id| {
+                win.panels()
+                    .terminal_host
                     .tab_snapshot(*id)
                     .is_some_and(|s| s["region"] == "right" && s["pid"].as_i64().is_some())
             })
     })
     .await;
-    if let Some(right_sid) =
-        win.terminal_host.tab_ids().into_iter().find(|id| {
-            win.tool_dock.tab_region(DockTabId::Terminal(*id)) == Some(PanelRegion::Right)
-        })
-    {
-        win.terminal_host.close_tab_by_id(right_sid);
+    if let Some(right_sid) = win.panels().terminal_host.tab_ids().into_iter().find(|id| {
+        win.panels().tool_dock.tab_region(DockTabId::Terminal(*id)) == Some(PanelRegion::Right)
+    }) {
+        win.panels().terminal_host.close_tab_by_id(right_sid);
     }
 
     // 测试 Shell 退出非自动重启 + 关闭回收
-    let shell2_id = win.terminal_host.open_shell_in_region(PanelRegion::Right);
+    let shell2_id = win
+        .panels()
+        .terminal_host
+        .open_shell_in_region(PanelRegion::Right);
     let shell2_spawned = wait_for(3000, || {
-        win.terminal_host
+        win.panels()
+            .terminal_host
             .tab_snapshot(shell2_id)
             .is_some_and(|s| s["pid"].as_i64().is_some())
     })
     .await;
-    let _ = win.terminal_host.feed_tab_command(shell2_id, "exit 42\n");
+    let _ = win
+        .panels()
+        .terminal_host
+        .feed_tab_command(shell2_id, "exit 42\n");
     let shell2_exited = wait_for(4000, || {
-        win.terminal_host.tab_snapshot(shell2_id).is_some_and(|s| {
-            s["phase"].as_str() == Some("exited")
-                && s["exit_code"].as_i64() == Some(42)
-                && s["status_visible"].as_bool() == Some(true)
-        })
+        win.panels()
+            .terminal_host
+            .tab_snapshot(shell2_id)
+            .is_some_and(|s| {
+                s["phase"].as_str() == Some("exited")
+                    && s["exit_code"].as_i64() == Some(42)
+                    && s["status_visible"].as_bool() == Some(true)
+            })
     })
     .await;
     glib::timeout_future(Duration::from_millis(350)).await;
     let shell2_no_autorestart = win
+        .panels()
         .terminal_host
         .tab_snapshot(shell2_id)
         .is_some_and(|s| s["phase"].as_str() == Some("exited") && s["pid"].is_null());
-    win.terminal_host.restart_tab_by_id(shell2_id);
+    win.panels().terminal_host.restart_tab_by_id(shell2_id);
     let shell2_restarted = wait_for(3000, || {
-        win.terminal_host
+        win.panels()
+            .terminal_host
             .tab_snapshot(shell2_id)
             .is_some_and(|s| s["phase"].as_str() == Some("running") && s["pid"].as_i64().is_some())
     })
     .await;
     let shell2_no_autorestart = shell2_no_autorestart && shell2_restarted;
-    win.terminal_host.close_tab_by_id(shell2_id);
-    win.terminal_host.close_tab_by_id(shell_id);
+    win.panels().terminal_host.close_tab_by_id(shell2_id);
+    win.panels().terminal_host.close_tab_by_id(shell_id);
     let shell1_reaped = wait_for(2000, || shell_pid > 0 && !is_pid_alive(shell_pid)).await;
 
     // -------------------------------------------------------------------------
@@ -1189,13 +1268,15 @@ async fn run_suite(
             .core
             .mark_agent_session(sid.clone(), "exited".into(), Some(0));
     }
-    win.changes_panel.refresh();
+    win.panels().changes_panel.refresh();
     let agent_exited = wait_for(10000, || {
-        win.changes_panel
+        win.panels()
+            .changes_panel
             .sessions()
             .iter()
             .any(|s| s.state == "exited" && s.usable)
             && win
+                .panels()
                 .changes_panel
                 .summary_snapshot()
                 .is_some_and(|sum| sum.entries.len() >= 3)
@@ -1203,46 +1284,54 @@ async fn run_suite(
     .await;
     let right_agent_launched_ok = seeded_session.is_some();
 
-    let agent_tab_ids = win.terminal_host.tab_ids();
+    let agent_tab_ids = win.panels().terminal_host.tab_ids();
     let agent_session_id = win
+        .panels()
         .changes_panel
         .sessions()
         .first()
         .map(|s| s.id.clone())
         .unwrap_or_default();
-    win.changes_panel.select_session(&agent_session_id);
+    win.panels().changes_panel.select_session(&agent_session_id);
     let _ = wait_for(3000, || {
-        win.changes_panel
+        win.panels()
+            .changes_panel
             .summary_snapshot()
             .is_some_and(|sum| sum.session_id == agent_session_id && sum.entries.len() >= 3)
     })
     .await;
     win.activate_static_tool(StaticToolKind::Changes);
-    let selected_ok = win.changes_panel.select_entry("multi-hunk.md");
+    let selected_ok = win.panels().changes_panel.select_entry("multi-hunk.md");
     let detail_loaded = wait_for(4000, || {
-        win.changes_panel
+        win.panels()
+            .changes_panel
             .detail_snapshot()
             .is_some_and(|d| d.entry.id == "multi-hunk.md" && d.hunks.len() >= 2)
     })
     .await;
     glib::timeout_future(Duration::from_millis(300)).await;
-    let changes_title = win.changes_panel.title_text();
+    let changes_title = win.panels().changes_panel.title_text();
 
     // 截图 3: 通过真实右键菜单将「改动」移入左侧栏并验证 diff/回滚界面完好
-    let changes_live_ctx_open = win.tool_dock.open_tab_context_menu(changes_id);
+    let changes_live_ctx_open = win.panels().tool_dock.open_tab_context_menu(changes_id);
     let _ = wait_for(1500, || {
-        win.tool_dock
+        win.panels()
+            .tool_dock
             .active_context_menu_popover()
             .is_some_and(|(_, p)| p.is_visible())
     })
     .await;
-    let changes_live_ctx_move_left = win.tool_dock.activate_context_menu_item(&move_left_lbl);
+    let changes_live_ctx_move_left = win
+        .panels()
+        .tool_dock
+        .activate_context_menu_item(&move_left_lbl);
     let changes_live_moved_left = wait_for(2000, || {
-        win.tool_dock.tab_region(changes_id) == Some(PanelRegion::Left)
+        win.panels().tool_dock.tab_region(changes_id) == Some(PanelRegion::Left)
     })
     .await;
     glib::timeout_future(Duration::from_millis(220)).await;
     let changes_detail_after_ctx_move = win
+        .panels()
         .changes_panel
         .detail_snapshot()
         .is_some_and(|d| d.entry.id == "multi-hunk.md" && d.hunks.len() >= 2);
@@ -1252,16 +1341,20 @@ async fn run_suite(
     } else {
         false
     };
-    let changes_live_ctx_open2 = win.tool_dock.open_tab_context_menu(changes_id);
+    let changes_live_ctx_open2 = win.panels().tool_dock.open_tab_context_menu(changes_id);
     let _ = wait_for(1500, || {
-        win.tool_dock
+        win.panels()
+            .tool_dock
             .active_context_menu_popover()
             .is_some_and(|(_, p)| p.is_visible())
     })
     .await;
-    let changes_live_ctx_move_right = win.tool_dock.activate_context_menu_item(&move_right_lbl);
+    let changes_live_ctx_move_right = win
+        .panels()
+        .tool_dock
+        .activate_context_menu_item(&move_right_lbl);
     let changes_live_moved_back_right = wait_for(2000, || {
-        win.tool_dock.tab_region(changes_id) == Some(PanelRegion::Right)
+        win.panels().tool_dock.tab_region(changes_id) == Some(PanelRegion::Right)
     })
     .await;
     let changes_ctx_with_diff_ok = changes_live_ctx_open
@@ -1431,28 +1524,35 @@ async fn run_suite(
                 })
                 .await;
                 win2.inner
+                    .panels()
                     .terminal_host
                     .open_shell_in_region(PanelRegion::Right);
                 let win2_term_ok = wait_for(3000, || {
-                    !win2.inner.terminal_host.all_child_pids().is_empty()
+                    !win2
+                        .inner
+                        .panels()
+                        .terminal_host
+                        .all_child_pids()
+                        .is_empty()
                 })
                 .await;
                 let win2_term_dir = win2
                     .inner
+                    .panels()
                     .terminal_host
                     .tab_ids()
                     .first()
-                    .and_then(|id| win2.inner.terminal_host.tab_snapshot(*id))
+                    .and_then(|id| win2.inner.panels().terminal_host.tab_snapshot(*id))
                     .and_then(|s| s["working_dir"].as_str().map(str::to_string))
                     .unwrap_or_default();
                 isolated_vault_ok = v2_ready
                     && win2_term_ok
                     && win2_term_dir == v2.to_string_lossy()
                     && win.state.borrow().vault_root().as_deref() == Some(vault_root.as_str())
-                    && win2.inner.changes_panel.sessions().is_empty();
+                    && win2.inner.panels().changes_panel.sessions().is_empty();
             }
 
-            let win2_pids = win2.inner.terminal_host.all_child_pids();
+            let win2_pids = win2.inner.panels().terminal_host.all_child_pids();
             let weak2 = win2.downgrade();
             win2.inner.close_now_clean();
             drop(win2);
@@ -1466,15 +1566,16 @@ async fn run_suite(
     }
 
     // 执行三级安全回滚（单 hunk -> review_stale -> 单文件 -> 整会话 -> 删除快照）
-    let hunk_rb_started = win.changes_panel.rollback_hunk_now(0);
+    let hunk_rb_started = win.panels().changes_panel.rollback_hunk_now(0);
     let hunk_rb_ok = wait_for(4000, || {
-        win.changes_panel.last_rollback_report().as_deref() == Some("reverted")
+        win.panels().changes_panel.last_rollback_report().as_deref() == Some("reverted")
             && std::fs::read_to_string(vault_path.join("multi-hunk.md"))
                 .is_ok_and(|c| c.contains("TOP_ORIGINAL") && c.contains("BOT_AGENT_EDIT"))
     })
     .await;
     let _ = wait_for(3000, || {
-        win.changes_panel
+        win.panels()
+            .changes_panel
             .summary_snapshot()
             .is_some_and(|s| s.entries.iter().any(|e| e.id == "multi-hunk.md"))
     })
@@ -1486,32 +1587,40 @@ async fn run_suite(
         &multi_path,
         format!("{before_stale}\nSTALE_EXTERNAL_MARKER\n"),
     );
-    let _ = win.changes_panel.rollback_entry_now("multi-hunk.md");
+    let _ = win
+        .panels()
+        .changes_panel
+        .rollback_entry_now("multi-hunk.md");
     let stale_blocked = wait_for(3000, || {
-        win.changes_panel.last_error().as_deref() == Some("history.review_stale")
+        win.panels().changes_panel.last_error().as_deref() == Some("history.review_stale")
     })
     .await;
     let stale_untouched =
         std::fs::read_to_string(&multi_path).is_ok_and(|c| c.contains("STALE_EXTERNAL_MARKER"));
     let _ = std::fs::write(&multi_path, &before_stale);
-    win.changes_panel.refresh();
+    win.panels().changes_panel.refresh();
     let _ = wait_for(3000, || {
-        win.changes_panel
+        win.panels()
+            .changes_panel
             .summary_snapshot()
             .is_some_and(|s| s.entries.iter().any(|e| e.id == "agent-created.md"))
     })
     .await;
 
-    let _ = win.changes_panel.rollback_entry_now("agent-created.md");
+    let _ = win
+        .panels()
+        .changes_panel
+        .rollback_entry_now("agent-created.md");
     let entry_rb_ok = wait_for(3500, || !vault_path.join("agent-created.md").exists()).await;
     let _ = wait_for(3000, || {
-        win.changes_panel
+        win.panels()
+            .changes_panel
             .summary_snapshot()
             .is_some_and(|s| !s.entries.iter().any(|e| e.id == "agent-created.md"))
     })
     .await;
 
-    let _ = win.changes_panel.rollback_session_now();
+    let _ = win.panels().changes_panel.rollback_session_now();
     let session_rb_ok = wait_for(4000, || {
         vault_path.join("to-delete.md").exists()
             && std::fs::read_to_string(&multi_path)
@@ -1519,9 +1628,12 @@ async fn run_suite(
     })
     .await;
 
-    win.changes_panel.delete_session_now(&agent_session_id);
+    win.panels()
+        .changes_panel
+        .delete_session_now(&agent_session_id);
     let session_deleted = wait_for(3000, || {
-        !win.changes_panel
+        !win.panels()
+            .changes_panel
             .sessions()
             .iter()
             .any(|s| s.id == agent_session_id)
@@ -1529,7 +1641,7 @@ async fn run_suite(
     .await;
     let vault_intact_after_delete = vault_path.join("to-delete.md").exists();
     for id in agent_tab_ids {
-        win.terminal_host.close_tab_by_id(id);
+        win.panels().terminal_host.close_tab_by_id(id);
     }
 
     let mut running_agent_close_interrupted = false;
@@ -1554,7 +1666,7 @@ async fn run_suite(
         })
         .await;
         if guard_ready {
-            win_guard.inner.agent_panel.set_profiles(
+            win_guard.inner.panels().agent_panel.set_profiles(
                 vec![hortus_config::AgentProfile {
                     id: "sleep-guard-acp".into(),
                     name: "Sleep Guard Mock".into(),
@@ -1568,10 +1680,14 @@ async fn run_suite(
             );
             let submitted = win_guard
                 .inner
+                .panels()
                 .agent_panel
                 .submit_prompt_text("verify active agent close guard".into());
-            let turn_active =
-                submitted && wait_for(3000, || win_guard.inner.agent_panel.has_active_turn()).await;
+            let turn_active = submitted
+                && wait_for(3000, || {
+                    win_guard.inner.panels().agent_panel.has_active_turn()
+                })
+                .await;
             let summary_active = win_guard.inner.active_tasks_summary().active_agents == 1;
             let close_stopped = turn_active
                 && summary_active
@@ -1600,15 +1716,19 @@ async fn run_suite(
                         && !win_guard.inner.state.borrow().disposing
                 })
                 .await;
-                let still_active_after_cancel = win_guard.inner.agent_panel.has_active_turn();
+                let still_active_after_cancel =
+                    win_guard.inner.panels().agent_panel.has_active_turn();
                 running_agent_close_interrupted = heading_matches
                     && body_matches
                     && default_cancel
                     && cancel_preserved
                     && still_active_after_cancel;
             }
-            win_guard.inner.agent_panel.stop_or_cancel();
-            let _ = wait_for(2000, || !win_guard.inner.agent_panel.has_active_turn()).await;
+            win_guard.inner.panels().agent_panel.stop_or_cancel();
+            let _ = wait_for(2000, || {
+                !win_guard.inner.panels().agent_panel.has_active_turn()
+            })
+            .await;
         }
         win_guard.inner.close_now_clean();
         drop(win_guard);
@@ -1766,7 +1886,10 @@ async fn run_suite(
         .get("alpha.md")
         .map(|t| t.reading_viewport.last_allocated_width())
         .unwrap_or(0);
-    let right_strip_narrow = win.tool_dock.measure_strip_tab_bounds(PanelRegion::Right);
+    let right_strip_narrow = win
+        .panels()
+        .tool_dock
+        .measure_strip_tab_bounds(PanelRegion::Right);
     let right_narrow_icon_only_ok = right_strip_narrow.as_ref().is_some_and(|m| {
         m.tabs.len() >= 3
             && m.tabs
@@ -1809,7 +1932,10 @@ async fn run_suite(
         .get("alpha.md")
         .map(|t| t.reading_viewport.last_allocated_width())
         .unwrap_or(0);
-    let right_strip_wide = win.tool_dock.measure_strip_tab_bounds(PanelRegion::Right);
+    let right_strip_wide = win
+        .panels()
+        .tool_dock
+        .measure_strip_tab_bounds(PanelRegion::Right);
     let right_wide_restored_labels_ok = right_strip_wide.as_ref().is_some_and(|m| {
         m.tabs.len() >= 3
             && m.tabs
@@ -2122,13 +2248,13 @@ pub fn execute_session_restore_check(app: &adw::Application, opts: CliOptions) {
                 serde_json::json!({
                     "vault": st.vault_root(),
                     "tabs": tab_names,
-                    "terminal_tabs": w.inner.terminal_host.tab_count(),
+                    "terminal_tabs": w.inner.panels().terminal_host.tab_count(),
                 })
             })
             .collect();
         let zero_pty = windows
             .iter()
-            .all(|w| w.inner.terminal_host.tab_count() == 0);
+            .all(|w| w.inner.panels().terminal_host.tab_count() == 0);
         let payload = serde_json::json!({
             "ok": settled && zero_pty,
             "restored_count": windows.len(),

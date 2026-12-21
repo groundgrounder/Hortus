@@ -130,10 +130,12 @@ fn close_test_window(win: HortusWindow) {
 
 fn measure_three_column_bottom_ys(inner: &Rc<WindowInner>) -> (f32, f32, f32) {
     let left_strip = inner
+        .panels()
         .tool_dock
         .strip_bar_widget(PanelRegion::Left)
         .expect("left strip bar");
     let right_strip = inner
+        .panels()
         .tool_dock
         .strip_bar_widget(PanelRegion::Right)
         .expect("right strip bar");
@@ -169,11 +171,18 @@ fn measure_strip_chips(
     inner: &Rc<WindowInner>,
     region: PanelRegion,
 ) -> (f32, Vec<StripChipMetrics>) {
-    let strip = inner.tool_dock.strip_bar_widget(region).expect("strip bar");
-    let scroll = strip
-        .first_child()
-        .and_downcast::<gtk4::ScrolledWindow>()
-        .expect("first child of strip bar should be ScrolledWindow");
+    let strip = inner
+        .panels()
+        .tool_dock
+        .strip_bar_widget(region)
+        .expect("strip bar");
+    let scroll = (if region == PanelRegion::Left {
+        strip.first_child()
+    } else {
+        strip.last_child()
+    })
+    .and_downcast::<gtk4::ScrolledWindow>()
+    .expect("strip scroller");
     let scroll_w = scroll.width() as f32;
     let mut tabs_boxes = Vec::new();
     find_descendants_matching(
@@ -313,7 +322,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 // 1. 左侧顶栏控件（自左向右 3 枚）：left_toggle -> open_vault_btn -> overview_btn（无 + 按钮）
                 let mut left_toggles = Vec::new();
                 find_descendants_matching(
-                    win.inner.header_bar.upcast_ref(),
+                    win.inner.chrome.left_chrome_slot.upcast_ref(),
                     &|w| {
                         w.downcast_ref::<gtk4::ToggleButton>().is_some_and(|b| {
                             b.icon_name().as_deref() == Some("sidebar-show-symbolic")
@@ -333,7 +342,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
 
                 let mut header_add_btns = Vec::new();
                 find_descendants_matching(
-                    win.inner.header_bar.upcast_ref(),
+                    win.inner.chrome.left_chrome_slot.upcast_ref(),
                     &|w| {
                         w.downcast_ref::<gtk4::MenuButton>()
                             .is_some_and(|b| b.icon_name().as_deref() == Some("list-add-symbolic"))
@@ -347,7 +356,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
 
                 let mut open_btns = Vec::new();
                 find_descendants_matching(
-                    win.inner.header_bar.upcast_ref(),
+                    win.inner.chrome.left_chrome_slot.upcast_ref(),
                     &|w| {
                         w.downcast_ref::<gtk4::Button>()
                             .is_some_and(|b| b.action_name().as_deref() == Some("win.open-vault"))
@@ -377,7 +386,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
 
                 let mut overview_btns = Vec::new();
                 find_descendants_matching(
-                    win.inner.header_bar.upcast_ref(),
+                    win.inner.chrome.left_chrome_slot.upcast_ref(),
                     &|w| {
                         w.downcast_ref::<gtk4::Button>().is_some_and(|b| {
                             b.action_name().as_deref() == Some("win.toggle-tab-overview")
@@ -396,15 +405,15 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     Some(tr(Key::TooltipTabOverview))
                 );
 
-                let header_mid = win.inner.header_bar.width() as f32 * 0.5;
+                let header_mid = win.inner.window.width() as f32 * 0.5;
                 let left_toggle_b = left_toggle
-                    .compute_bounds(&win.inner.header_bar)
+                    .compute_bounds(&win.inner.window)
                     .expect("left_toggle bounds");
                 let open_b = open_btn
-                    .compute_bounds(&win.inner.header_bar)
+                    .compute_bounds(&win.inner.window)
                     .expect("open_vault_btn bounds");
                 let overview_b = overview_btn
-                    .compute_bounds(&win.inner.header_bar)
+                    .compute_bounds(&win.inner.window)
                     .expect("overview_btn bounds");
                 assert!(
                     left_toggle_b.x() + left_toggle_b.width() <= open_b.x() + 0.5
@@ -437,7 +446,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 // 2. 右侧存在 .hortus-header-sep 分组分割线，位于文档模式组与右侧工作区面板组之间，主菜单 ☰ 保持最右
                 let mut seps = Vec::new();
                 find_descendants_matching(
-                    win.inner.header_bar.upcast_ref(),
+                    win.inner.chrome.right_chrome_slot.upcast_ref(),
                     &|w| w.has_css_class("hortus-header-sep"),
                     &mut seps,
                 );
@@ -450,7 +459,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
 
                 let mut right_toggles = Vec::new();
                 find_descendants_matching(
-                    win.inner.header_bar.upcast_ref(),
+                    win.inner.chrome.right_chrome_slot.upcast_ref(),
                     &|w| {
                         w.downcast_ref::<gtk4::ToggleButton>().is_some_and(|b| {
                             b.icon_name().as_deref() == Some("sidebar-show-right-symbolic")
@@ -471,18 +480,18 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 let mode_b = win
                     .inner
                     .mode_toggle_btn
-                    .compute_bounds(&win.inner.header_bar)
+                    .compute_bounds(&win.inner.window)
                     .expect("mode_toggle_btn bounds");
                 let sep_b = sep
-                    .compute_bounds(&win.inner.header_bar)
+                    .compute_bounds(&win.inner.window)
                     .expect("header_sep bounds");
                 let right_toggle_b = right_toggle
-                    .compute_bounds(&win.inner.header_bar)
+                    .compute_bounds(&win.inner.window)
                     .expect("right_toggle bounds");
                 let menu_b = win
                     .inner
                     .primary_menu_button
-                    .compute_bounds(&win.inner.header_bar)
+                    .compute_bounds(&win.inner.window)
                     .expect("primary_menu_button bounds");
                 assert!(
                     mode_b.x() > header_mid
@@ -499,11 +508,13 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 ] {
                     let strip = win
                         .inner
+                        .panels()
                         .tool_dock
                         .strip_bar_widget(region)
                         .expect("sidebar strip bar");
                     let add_btn = win
                         .inner
+                        .panels()
                         .tool_dock
                         .add_button_widget(region)
                         .expect("inline strip add button");
@@ -516,15 +527,17 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     assert!(add_btn.has_css_class("hortus-tool-action-btn"));
                 }
                 assert!(
-                    PanelRegion::ALL
-                        .iter()
-                        .all(|r| win.inner.tool_dock.region_has_add_button(*r)),
+                    PanelRegion::ALL.iter().all(|r| win
+                        .inner
+                        .panels()
+                        .tool_dock
+                        .region_has_add_button(*r)),
                     "all regions must keep their live inline add MenuButton mounted"
                 );
 
                 // 4. 弹出左右侧栏内联 + 菜单并验证菜单项与 win.dock-add-tool / win.dock-new-shell 动作生效
                 for region in [PanelRegion::Left, PanelRegion::Right] {
-                    let labels = win.inner.tool_dock.add_menu_labels(region);
+                    let labels = win.inner.panels().tool_dock.add_menu_labels(region);
                     assert!(
                         labels.iter().any(|l| l == tr(Key::DockNewTerminal)),
                         "{region:?} add menu should list New Terminal: {labels:?}"
@@ -541,10 +554,11 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                             .any(|l| l.contains(StaticToolKind::Outline.title())),
                         "{region:?} add menu should list Outline tool: {labels:?}"
                     );
-                    assert!(win.inner.tool_dock.popup_add_menu(region));
+                    assert!(win.inner.panels().tool_dock.popup_add_menu(region));
                     pump_ms(60);
                     let btn = win
                         .inner
+                        .panels()
                         .tool_dock
                         .add_button_widget(region)
                         .expect("inline strip add button");
@@ -552,7 +566,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                         btn.popover().is_some_and(|p| p.is_visible()),
                         "{region:?} inline strip add button popover should open"
                     );
-                    win.inner.tool_dock.popdown_add_menu(region);
+                    win.inner.panels().tool_dock.popdown_add_menu(region);
                     pump_ms(40);
                 }
 
@@ -565,6 +579,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 assert!(
                     pump_until(2000, || {
                         win.inner
+                            .panels()
                             .tool_dock
                             .static_tool_region(StaticToolKind::Outline)
                             == Some(PanelRegion::Left)
@@ -579,6 +594,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 assert!(
                     pump_until(2000, || {
                         win.inner
+                            .panels()
                             .tool_dock
                             .static_tool_region(StaticToolKind::Outline)
                             == Some(PanelRegion::Right)
@@ -595,28 +611,35 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 assert!(
                     pump_until(3000, || {
                         matches!(
-                            win.inner.tool_dock.active_tab_in_region(PanelRegion::Right),
+                            win.inner
+                                .panels()
+                                .tool_dock
+                                .active_tab_in_region(PanelRegion::Right),
                             Some(crate::dock::DockTabId::Terminal(_))
                         ) && win
                             .inner
+                            .panels()
                             .terminal_host
                             .last_active_tab_id()
-                            .and_then(|id| win.inner.terminal_host.tab_region(id))
+                            .and_then(|id| win.inner.panels().terminal_host.tab_region(id))
                             == Some(PanelRegion::Right)
                     }),
                     "win.dock-new-shell('right') should open a terminal tab in Right"
                 );
-                if let Some(crate::dock::DockTabId::Terminal(term_id)) =
-                    win.inner.tool_dock.active_tab_in_region(PanelRegion::Right)
+                if let Some(crate::dock::DockTabId::Terminal(term_id)) = win
+                    .inner
+                    .panels()
+                    .tool_dock
+                    .active_tab_in_region(PanelRegion::Right)
                 {
-                    win.inner.tool_dock.close_terminal_tab(term_id);
+                    win.inner.panels().tool_dock.close_terminal_tab(term_id);
                 }
                 pump_ms(80);
 
                 // 5. 顶栏不渲染冗余 .hortus-mode-badge，切换编辑态与源码态时按钮图标与开关语义完好
                 let mut mode_badges = Vec::new();
                 find_descendants_matching(
-                    win.inner.header_bar.upcast_ref(),
+                    win.inner.chrome.center.row.upcast_ref(),
                     &|w| w.has_css_class("hortus-mode-badge"),
                     &mut mode_badges,
                 );
@@ -677,7 +700,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
 
                 let mut solo_add_btns = Vec::new();
                 find_descendants_matching(
-                    solo_win.inner.header_bar.upcast_ref(),
+                    solo_win.inner.chrome.center.row.upcast_ref(),
                     &|w| {
                         w.downcast_ref::<gtk4::MenuButton>()
                             .is_some_and(|b| b.icon_name().as_deref() == Some("list-add-symbolic"))
@@ -690,7 +713,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 );
                 let mut solo_overview_btns = Vec::new();
                 find_descendants_matching(
-                    solo_win.inner.header_bar.upcast_ref(),
+                    solo_win.inner.chrome.center.row.upcast_ref(),
                     &|w| {
                         w.downcast_ref::<gtk4::Button>().is_some_and(|b| {
                             b.action_name().as_deref() == Some("win.toggle-tab-overview")
@@ -723,12 +746,14 @@ fn l20b_02_files_page_compact_actions_without_redundant_title() {
             let log_guard = GtkLogGuard::install();
             run_isolated_window("org.hortus.test.L20bFiles", 1320, 840, |win| {
                 win.inner
+                    .panels()
                     .tool_dock
                     .activate_static_tool(StaticToolKind::Files);
                 pump_ms(60);
 
                 let files_page = win
                     .inner
+                    .panels()
                     .vault_tree
                     .widget()
                     .parent()
@@ -773,7 +798,7 @@ fn l20b_02_files_page_compact_actions_without_redundant_title() {
                 );
                 assert_eq!(actions_rows.len(), 1);
                 let actions_row = &actions_rows[0];
-                assert_eq!(actions_row.halign(), gtk4::Align::End);
+                assert!(win.inner.panels().folder_name_label.hexpands());
                 let row_h = actions_row.height();
                 assert!(
                     row_h > 0 && row_h <= 36,

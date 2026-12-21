@@ -331,13 +331,17 @@ impl WindowInner {
 
     pub fn handle_external_vault_refresh(self: &Rc<Self>, paths: &[String]) {
         self.sync_paths_with_disk(paths, false);
-        self.changes_panel.refresh();
+        if let Some(folder) = &self.folder {
+            folder.changes_panel.refresh();
+        }
     }
 
     pub fn handle_external_vault_rename(self: &Rc<Self>, renames: &[VaultRenameEvent]) {
         self.migrate_renamed_tabs(renames);
         self.refresh_knowledge_after_write();
-        self.changes_panel.refresh();
+        if let Some(folder) = &self.folder {
+            folder.changes_panel.refresh();
+        }
     }
 
     pub fn persist_window_session(&self) {

@@ -254,7 +254,7 @@ fn l21_01_file_tree_icons_search_quick_open_too_large_changes_create_rename() {
                 }
 
                 // 2. 文件树准入 7 种伴随后缀，排除非受支持后缀、隐藏文件与超 4 MiB 文件
-                let entries = h.win.inner.vault_tree.test_entry_paths();
+                let entries = h.win.inner.panels().vault_tree.test_entry_paths();
                 for (name, _) in supported_files {
                     assert!(entries.iter().any(|p| p == name), "missing {name}");
                 }
@@ -288,7 +288,7 @@ fn l21_01_file_tree_icons_search_quick_open_too_large_changes_create_rename() {
                 pump_ms(120);
                 let mut rendered_icons = Vec::new();
                 collect_tree_row_icons(
-                    h.win.inner.vault_tree.widget().upcast_ref(),
+                    h.win.inner.panels().vault_tree.widget().upcast_ref(),
                     &mut rendered_icons,
                 );
                 let icon_of = |name: &str| {
@@ -375,9 +375,14 @@ fn l21_01_file_tree_icons_search_quick_open_too_large_changes_create_rename() {
                         ("image.png", false),
                     ],
                 );
-                h.win.inner.changes_panel.test_render_summary(summary);
-                let open_btns =
-                    collect_changes_open_buttons(&h.win.inner.changes_panel.test_entries_box());
+                h.win
+                    .inner
+                    .panels()
+                    .changes_panel
+                    .test_render_summary(summary);
+                let open_btns = collect_changes_open_buttons(
+                    &h.win.inner.panels().changes_panel.test_entries_box(),
+                );
                 for allowed in ["roadmap.yaml", "data.json", "notes.txt"] {
                     assert!(open_btns.contains_key(allowed), "missing {allowed}");
                 }

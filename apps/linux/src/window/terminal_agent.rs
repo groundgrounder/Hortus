@@ -31,24 +31,27 @@ impl WindowInner {
         let weak_create = Rc::downgrade(self);
         let weak_select = Rc::downgrade(self);
         let weak_close = Rc::downgrade(self);
-        self.terminal_host.set_callbacks(TerminalHostCallbacks {
-            on_tab_created: Rc::new(move |id, region, widget, title, icon| {
-                if let Some(win) = weak_create.upgrade() {
-                    win.tool_dock
-                        .insert_terminal_tab(id, region, &widget, &title, icon);
-                }
-            }),
-            on_request_select_tab: Rc::new(move |id| {
-                if let Some(win) = weak_select.upgrade() {
-                    win.tool_dock.select_terminal_tab(id);
-                }
-            }),
-            on_request_close_tab: Rc::new(move |id| {
-                if let Some(win) = weak_close.upgrade() {
-                    win.tool_dock.close_terminal_tab(id);
-                }
-            }),
-        });
+        self.panels()
+            .terminal_host
+            .set_callbacks(TerminalHostCallbacks {
+                on_tab_created: Rc::new(move |id, region, widget, title, icon| {
+                    if let Some(win) = weak_create.upgrade() {
+                        win.panels()
+                            .tool_dock
+                            .insert_terminal_tab(id, region, &widget, &title, icon);
+                    }
+                }),
+                on_request_select_tab: Rc::new(move |id| {
+                    if let Some(win) = weak_select.upgrade() {
+                        win.panels().tool_dock.select_terminal_tab(id);
+                    }
+                }),
+                on_request_close_tab: Rc::new(move |id| {
+                    if let Some(win) = weak_close.upgrade() {
+                        win.panels().tool_dock.close_terminal_tab(id);
+                    }
+                }),
+            });
 
         let weak_close_t = Rc::downgrade(self);
         let weak_emptied = Rc::downgrade(self);
@@ -57,7 +60,7 @@ impl WindowInner {
         let weak_term_mov = Rc::downgrade(self);
         let weak_chg = Rc::downgrade(self);
         let weak_layout = Rc::downgrade(self);
-        self.tool_dock.set_callbacks(DockCallbacks {
+        self.panels().tool_dock.set_callbacks(DockCallbacks {
             on_request_close_terminal: Rc::new(move |tid| {
                 weak_close_t
                     .upgrade()
@@ -76,12 +79,12 @@ impl WindowInner {
             }),
             on_terminal_selected: Rc::new(move |tid| {
                 if let Some(win) = weak_term_sel.upgrade() {
-                    win.terminal_host.mark_active_tab(tid);
+                    win.panels().terminal_host.mark_active_tab(tid);
                 }
             }),
             on_terminal_moved: Rc::new(move |tid, region| {
                 if let Some(win) = weak_term_mov.upgrade() {
-                    win.terminal_host.set_tab_region(tid, region);
+                    win.panels().terminal_host.set_tab_region(tid, region);
                 }
             }),
             on_static_tool_shown: Rc::new(move |kind| {
@@ -102,7 +105,7 @@ impl WindowInner {
         let weak_c_toast = Rc::downgrade(self);
         let weak_win = Rc::downgrade(self);
         let weak_dirty = Rc::downgrade(self);
-        self.changes_panel.set_callbacks(ChangesCallbacks {
+        self.panels().changes_panel.set_callbacks(ChangesCallbacks {
             is_dirty: Rc::new(move |path| {
                 weak_dirty.upgrade().is_some_and(|win| {
                     win.state.borrow().tabs.get(path).is_some_and(|tab| {
@@ -147,83 +150,85 @@ impl WindowInner {
         let weak_ag_query_note = Rc::downgrade(self);
         let weak_ag_query_sel = Rc::downgrade(self);
         let weak_ag_insert = Rc::downgrade(self);
-        self.agent_panel.set_callbacks(AgentPanelCallbacks {
-            on_open_settings: Rc::new(move || {
-                if let Some(win) = weak_ag_settings.upgrade() {
-                    win.send_command(WindowCommand::OpenSettings(Some(SettingsPage::Agent)));
-                }
-            }),
-            on_open_changes: Rc::new(move || {
-                if let Some(win) = weak_ag_changes.upgrade() {
-                    win.activate_static_tool(StaticToolKind::Changes);
-                }
-            }),
-            on_changes_dirty: Rc::new(move || {
-                if let Some(win) = weak_ag_dirty.upgrade() {
-                    win.changes_panel.refresh();
-                }
-            }),
-            on_turn_settled: Rc::new(move || {
-                if let Some(win) = weak_ag_settled.upgrade() {
-                    win.changes_panel.refresh();
-                    win.refresh_vault_tabs_and_broadcast();
-                }
-            }),
-            on_toast: Rc::new(move |msg: String| {
-                if let Some(win) = weak_ag_toast.upgrade() {
-                    win.show_toast(&msg);
-                }
-            }),
-            on_open_note: Rc::new(move |target: String, heading: Option<String>| {
-                if let Some(win) = weak_ag_note.upgrade() {
-                    win.send_command(WindowCommand::ResolveWikilink {
-                        source_note: crate::agent::message_renderer::VIRTUAL_AGENT_DOC_ID
-                            .to_string(),
-                        raw_target: target,
-                        heading,
-                    });
-                }
-            }),
-            on_open_tag: Rc::new(move |tag: String| {
-                if let Some(win) = weak_ag_tag.upgrade() {
-                    win.send_command(WindowCommand::OpenTagFromReading(tag));
-                }
-            }),
-            on_open_external: Rc::new(move |url: String| {
-                if let Some(win) = weak_ag_ext.upgrade()
-                    && external_agent_link(&url)
-                {
-                    let launcher = gtk4::UriLauncher::new(&url);
-                    launcher.launch(Some(&win.window), gio::Cancellable::NONE, |_| {});
-                }
-            }),
-            on_export_diagram: Rc::new(move |kind, meta| {
-                if let Some(win) = weak_ag_exp.upgrade() {
-                    win.prompt_and_export_diagram(kind, meta);
-                }
-            }),
-            on_query_active_note: Rc::new(move || {
-                weak_ag_query_note
-                    .upgrade()
-                    .and_then(|win| win.active_tab_path())
-            }),
-            on_query_active_selection: Rc::new(move || {
-                let win = weak_ag_query_sel.upgrade()?;
-                let text = win.active_note_selection()?;
-                let source_path = win.active_tab_path();
-                let lines = win.active_selection_lines(&text);
-                Some(crate::agent::context_chips::NoteSelection {
-                    source_path,
-                    text,
-                    lines,
-                })
-            }),
-            on_insert_reply: Rc::new(move |raw_md: String| {
-                if let Some(win) = weak_ag_insert.upgrade() {
-                    let _ = win.insert_text_at_active_editor_cursor(&raw_md);
-                }
-            }),
-        });
+        self.panels()
+            .agent_panel
+            .set_callbacks(AgentPanelCallbacks {
+                on_open_settings: Rc::new(move || {
+                    if let Some(win) = weak_ag_settings.upgrade() {
+                        win.send_command(WindowCommand::OpenSettings(Some(SettingsPage::Agent)));
+                    }
+                }),
+                on_open_changes: Rc::new(move || {
+                    if let Some(win) = weak_ag_changes.upgrade() {
+                        win.activate_static_tool(StaticToolKind::Changes);
+                    }
+                }),
+                on_changes_dirty: Rc::new(move || {
+                    if let Some(win) = weak_ag_dirty.upgrade() {
+                        win.panels().changes_panel.refresh();
+                    }
+                }),
+                on_turn_settled: Rc::new(move || {
+                    if let Some(win) = weak_ag_settled.upgrade() {
+                        win.panels().changes_panel.refresh();
+                        win.refresh_vault_tabs_and_broadcast();
+                    }
+                }),
+                on_toast: Rc::new(move |msg: String| {
+                    if let Some(win) = weak_ag_toast.upgrade() {
+                        win.show_toast(&msg);
+                    }
+                }),
+                on_open_note: Rc::new(move |target: String, heading: Option<String>| {
+                    if let Some(win) = weak_ag_note.upgrade() {
+                        win.send_command(WindowCommand::ResolveWikilink {
+                            source_note: crate::agent::message_renderer::VIRTUAL_AGENT_DOC_ID
+                                .to_string(),
+                            raw_target: target,
+                            heading,
+                        });
+                    }
+                }),
+                on_open_tag: Rc::new(move |tag: String| {
+                    if let Some(win) = weak_ag_tag.upgrade() {
+                        win.send_command(WindowCommand::OpenTagFromReading(tag));
+                    }
+                }),
+                on_open_external: Rc::new(move |url: String| {
+                    if let Some(win) = weak_ag_ext.upgrade()
+                        && external_agent_link(&url)
+                    {
+                        let launcher = gtk4::UriLauncher::new(&url);
+                        launcher.launch(Some(&win.window), gio::Cancellable::NONE, |_| {});
+                    }
+                }),
+                on_export_diagram: Rc::new(move |kind, meta| {
+                    if let Some(win) = weak_ag_exp.upgrade() {
+                        win.prompt_and_export_diagram(kind, meta);
+                    }
+                }),
+                on_query_active_note: Rc::new(move || {
+                    weak_ag_query_note
+                        .upgrade()
+                        .and_then(|win| win.active_tab_path())
+                }),
+                on_query_active_selection: Rc::new(move || {
+                    let win = weak_ag_query_sel.upgrade()?;
+                    let text = win.active_note_selection()?;
+                    let source_path = win.active_tab_path();
+                    let lines = win.active_selection_lines(&text);
+                    Some(crate::agent::context_chips::NoteSelection {
+                        source_path,
+                        text,
+                        lines,
+                    })
+                }),
+                on_insert_reply: Rc::new(move |raw_md: String| {
+                    if let Some(win) = weak_ag_insert.upgrade() {
+                        let _ = win.insert_text_at_active_editor_cursor(&raw_md);
+                    }
+                }),
+            });
     }
 
     pub fn send_path_to_terminal(self: &Rc<Self>) {
@@ -231,8 +236,11 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastSendPathNoNote));
             return;
         };
-        let fallback = self.tool_dock.preferred_terminal_region();
-        let (_id, region, quoted) = self.terminal_host.send_note_path(&relpath, fallback);
+        let fallback = self.panels().tool_dock.preferred_terminal_region();
+        let (_id, region, quoted) = self
+            .panels()
+            .terminal_host
+            .send_note_path(&relpath, fallback);
         self.set_region_revealed(region, true);
         self.show_toast(&crate::i18n::fmt1(crate::i18n::Key::ToastSentPath, quoted));
     }
@@ -269,8 +277,9 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastSendSelEmpty));
             return;
         };
-        let fallback = self.tool_dock.preferred_terminal_region();
-        if let Some((_id, region, _)) = self.terminal_host.send_selection(&text, fallback) {
+        let fallback = self.panels().tool_dock.preferred_terminal_region();
+        if let Some((_id, region, _)) = self.panels().terminal_host.send_selection(&text, fallback)
+        {
             self.set_region_revealed(region, true);
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastSentSelection));
         } else {
@@ -286,12 +295,12 @@ impl WindowInner {
         }
         self.primary_menu_button
             .set_menu_model(Some(&build_primary_menu()));
-        self.agent_panel.set_profiles(
+        self.panels().agent_panel.set_profiles(
             cfg.agent_profiles_full.clone(),
             cfg.agent_default_profile.clone(),
         );
         if self.is_static_tool_visible(StaticToolKind::Agent) {
-            self.agent_panel.preconnect_if_needed();
+            self.panels().agent_panel.preconnect_if_needed();
         }
     }
 
@@ -373,9 +382,12 @@ impl WindowInner {
             resolved_body.resolved_family.as_deref(),
             &resolved_code.code_family,
         );
-        self.terminal_host.apply_font(cfg.terminal_font.clone());
-        self.agent_panel
-            .apply_typography(cfg.font_size, &resolved_code.code_family);
+        if let Some(folder) = &self.folder {
+            folder.terminal_host.apply_font(cfg.terminal_font.clone());
+            folder
+                .agent_panel
+                .apply_typography(cfg.font_size, &resolved_code.code_family);
+        }
         self.sync_agent_profiles_menus(cfg);
         let (live_previews, live_blocks, edit_tables, readings) = {
             let st = self.state.borrow();

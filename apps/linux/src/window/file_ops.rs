@@ -129,7 +129,8 @@ impl WindowInner {
 
     pub fn install_tree_context_menu(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.vault_tree
+        self.panels()
+            .vault_tree
             .set_on_context_menu(move |widget, path, is_dir| {
                 if let Some(win) = weak.upgrade() {
                     win.show_tree_context_menu(widget, &path, is_dir);
@@ -242,7 +243,7 @@ impl WindowInner {
     }
 
     fn current_parent_dir(&self) -> String {
-        if let Some((dir, _)) = self.vault_tree.selected_directory() {
+        if let Some((dir, _)) = self.panels().vault_tree.selected_directory() {
             return dir;
         }
         self.active_tab_path()
@@ -382,7 +383,9 @@ impl WindowInner {
                 edit.last_saved_stamp = Some(stamp);
             }
             if persisted && !self.is_standalone() {
-                self.changes_panel.note_saved_or_reverted(&path_now);
+                if let Some(folder) = &self.folder {
+                    folder.changes_panel.note_saved_or_reverted(&path_now);
+                }
             }
             self.update_tab_title(&path_now);
             self.update_tab_notice(&path_now);

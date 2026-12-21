@@ -105,12 +105,16 @@ impl WindowInner {
         if focus.type_().name() == "VteTerminal" {
             return true;
         }
-        let agent_root: &gtk4::Widget = self.agent_panel.root().upcast_ref();
+        if self.folder.is_none() {
+            return false;
+        }
+        let agent_root: &gtk4::Widget = self.panels().agent_panel.root().upcast_ref();
         if focus == *agent_root || focus.is_ancestor(agent_root) {
             return true;
         }
         for region in crate::core::PanelRegion::ALL {
-            let dock_root: &gtk4::Widget = self.tool_dock.region_widget(region).upcast_ref();
+            let dock_root: &gtk4::Widget =
+                self.panels().tool_dock.region_widget(region).upcast_ref();
             if focus == *dock_root || focus.is_ancestor(dock_root) {
                 return true;
             }
