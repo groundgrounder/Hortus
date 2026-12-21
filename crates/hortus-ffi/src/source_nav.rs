@@ -26,6 +26,12 @@ pub struct MarkdownLinkHitInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WikiLinkHitInfo {
+    pub target: String,
+    pub heading: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SourceLinkResolutionInfo {
     /// `"external_url"` | `"same_document"` | `"vault_note"` | `"standalone_file"` |
     /// `"external_file"` | `"blocked_executable"` | `"unsafe_scheme"` | `"not_found"` |
@@ -90,6 +96,16 @@ pub fn extract_markdown_link_at_utf16(
         .into(),
         start_utf16: hit.start_utf16 as u64,
         end_utf16: hit.end_utf16 as u64,
+    })
+}
+
+#[uniffi::export]
+pub fn extract_wiki_link_at_utf16(text: String, utf16_offset: u64) -> Option<WikiLinkHitInfo> {
+    let offset = usize::try_from(utf16_offset).ok()?;
+    let link = hortus_links::extract_wiki_link_at_utf16(&text, offset)?;
+    Some(WikiLinkHitInfo {
+        target: link.raw_target,
+        heading: link.heading,
     })
 }
 
@@ -212,18 +228,7 @@ impl VaultHandle {
         match resolution {
             LinkResolution::Note(rel_path) => {
                 let abs = self.vault.root().join(&rel_path);
-                let canonical = fs::canonicalize(&abs).unwrap_or(abs);
-                SourceLinkResolutionInfo {
-                    kind: "vault_note".into(),
-                    resolved_path: Some(canonical.to_string_lossy().into_owned()),
-                    vault_relative_path: Some(rel_path),
-                    heading: anchor.heading,
-                    start_line: anchor.start_line,
-                    end_line: anchor.end_line,
-                    column: anchor.column,
-                    reason: None,
-                    candidates: Vec::new(),
-                }
+                classify_local_target(&abs, Some(&root_str), anchor, external_editor_configured)
             }
             LinkResolution::Ambiguous(candidates) => SourceLinkResolutionInfo {
                 kind: "ambiguous".into(),
@@ -544,12 +549,17 @@ fn classify_local_target(
         }
     };
 
-    // macOS application/installer/workflow bundles are directories on disk — block before `not_a_file`.
-    if is_bundle_or_binary_extension(candidate) {
-        let canonical = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let canonical = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let canonical_str = canonical.to_string_lossy().into_owned();
+
+    // Check package names and executable headers before using the text extension.
+    if is_bundle_or_binary_extension(candidate)
+        || is_bundle_or_binary_extension(&canonical)
+        || (metadata.is_file() && has_binary_executable_magic(&canonical, &metadata))
+    {
         return SourceLinkResolutionInfo {
             kind: "blocked_executable".into(),
-            resolved_path: Some(canonical.to_string_lossy().into_owned()),
+            resolved_path: Some(canonical_str),
             vault_relative_path: None,
             heading: anchor.heading,
             start_line: anchor.start_line,
@@ -561,10 +571,9 @@ fn classify_local_target(
     }
 
     if !metadata.is_file() {
-        let canonical = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
         return SourceLinkResolutionInfo {
             kind: "not_a_file".into(),
-            resolved_path: Some(canonical.to_string_lossy().into_owned()),
+            resolved_path: Some(canonical_str),
             vault_relative_path: None,
             heading: anchor.heading,
             start_line: anchor.start_line,
@@ -574,9 +583,6 @@ fn classify_local_target(
             candidates: Vec::new(),
         };
     }
-
-    let canonical = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    let canonical_str = canonical.to_string_lossy().into_owned();
 
     // Plan B 10-format boundary (13 extensions, single source of truth from `hortus-vault`).
     if hortus_vault::standalone_file_kind(candidate).is_some()
@@ -606,23 +612,6 @@ fn classify_local_target(
             end_line: anchor.end_line,
             column: anchor.column,
             reason: None,
-            candidates: Vec::new(),
-        };
-    }
-
-    // Non-supported formats: always block binaries/installers/bundles; block scripts/executables when no external editor is configured.
-    if is_bundle_or_binary_extension(&canonical)
-        || has_binary_executable_magic(&canonical, &metadata)
-    {
-        return SourceLinkResolutionInfo {
-            kind: "blocked_executable".into(),
-            resolved_path: Some(canonical_str),
-            vault_relative_path: None,
-            heading: anchor.heading,
-            start_line: anchor.start_line,
-            end_line: anchor.end_line,
-            column: anchor.column,
-            reason: Some("binary_or_bundle".into()),
             candidates: Vec::new(),
         };
     }
@@ -930,6 +919,28 @@ mod tests {
     }
 
     #[test]
+    fn rejects_binary_headers_before_classifying_supported_text_formats() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("note.md");
+        fs::write(&source, "# Test\n").unwrap();
+        fs::write(dir.path().join("native.txt"), [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        fs::write(dir.path().join("linux.md"), b"\x7fELF").unwrap();
+        let source = source.to_string_lossy().into_owned();
+        let root = dir.path().to_string_lossy().into_owned();
+
+        for name in ["native.txt", "linux.md"] {
+            for configured in [false, true] {
+                for vault in [None, Some(root.clone())] {
+                    let resolution =
+                        resolve_source_link(name.into(), source.clone(), vault, configured);
+                    assert_eq!(resolution.kind, "blocked_executable", "{name}");
+                    assert_eq!(resolution.reason.as_deref(), Some("binary_or_bundle"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn enforces_executable_security_guardrail_matrix() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("note.md");
@@ -1062,6 +1073,19 @@ mod tests {
         assert_eq!(colon_note.kind, "vault_note");
         assert_eq!(colon_note.vault_relative_path.as_deref(), Some("guide.md"));
         assert_eq!(colon_note.start_line, Some(8));
+
+        // An indexed note can be replaced on disk before the index refreshes.
+        fs::write(vault_dir.join("guide.md"), b"\x7fELF").unwrap();
+        for configured in [false, true] {
+            let replaced = handle.resolve_wiki_source_link(
+                "index.md".into(),
+                "guide".into(),
+                Some("L8".into()),
+                configured,
+            );
+            assert_eq!(replaced.kind, "blocked_executable");
+            assert_eq!(replaced.reason.as_deref(), Some("binary_or_bundle"));
+        }
 
         let companion = handle.resolve_wiki_source_link(
             "index.md".into(),

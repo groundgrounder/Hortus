@@ -162,6 +162,15 @@ pub fn extract_markdown_link_at_utf16(text: &str, utf16_offset: usize) -> Option
     })
 }
 
+/// Finds an inline wiki link at a UTF-16 offset without consulting a vault index.
+pub fn extract_wiki_link_at_utf16(text: &str, utf16_offset: usize) -> Option<crate::Link> {
+    let byte = utf16_to_byte_offset(text, utf16_offset)?;
+    crate::parse_note(text)
+        .links
+        .into_iter()
+        .find(|link| !link.in_diagram && (link.start..link.end).contains(&byte))
+}
+
 /// Parses a raw link destination into scheme/path/anchor components.
 pub fn parse_source_link(raw: &str) -> ParsedSourceLink {
     let mut trimmed = raw.trim();
@@ -611,6 +620,18 @@ fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_wiki_link_at_utf16_without_an_index() {
+        let text = "😀 [[Other.md#L2]] [[config.toml#L3|settings]] `[[code]]` \\[[escaped]]";
+        let offset = |needle| text[..text.find(needle).unwrap()].encode_utf16().count();
+        let hit = extract_wiki_link_at_utf16(text, offset("settings")).unwrap();
+        assert_eq!(hit.raw_target, "config.toml");
+        assert_eq!(hit.heading.as_deref(), Some("L3"));
+        for outside in ["😀", "code", "escaped"] {
+            assert!(extract_wiki_link_at_utf16(text, offset(outside)).is_none());
+        }
+    }
 
     #[test]
     fn extracts_inline_angle_reference_and_autolinks_ignoring_code() {

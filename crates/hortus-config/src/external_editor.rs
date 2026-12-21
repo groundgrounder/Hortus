@@ -289,22 +289,45 @@ pub fn expand_external_editor_args(
     if let Some(start_line) = valid_line {
         let line_str = start_line.to_string();
         let end_str = valid_end_line.unwrap_or(start_line).to_string();
-        let mut expanded = Vec::with_capacity(normalized.args.len());
-        for template in &normalized.args {
-            let mut value = template.clone();
-            if valid_col.is_none() {
-                // Avoid emitting `:1` when caller didn't supply a column in `{file}:{line}:{col}` style.
-                value = value.replace(":{col}", "");
-            }
-            let col_str = valid_col.unwrap_or(1).to_string();
-            value = value
-                .replace("{file}", file)
-                .replace("{line}", &line_str)
-                .replace("{end_line}", &end_str)
-                .replace("{col}", &col_str);
-            expanded.push(value);
-        }
-        return Ok(expanded);
+        let col_str = valid_col.unwrap_or(1).to_string();
+        let replacements = [
+            ("{file}", file),
+            ("{line}", line_str.as_str()),
+            ("{end_line}", end_str.as_str()),
+            ("{col}", col_str.as_str()),
+        ];
+        return Ok(normalized
+            .args
+            .iter()
+            .map(|template| {
+                let mut expanded = String::with_capacity(template.len());
+                let mut rest = template.as_str();
+                while let Some(start) = rest.find('{') {
+                    let (prefix, placeholder) = rest.split_at(start);
+                    if valid_col.is_none()
+                        && placeholder.starts_with("{col}")
+                        && let Some(prefix) = prefix.strip_suffix(':')
+                    {
+                        // Omit the optional column suffix and its separator.
+                        expanded.push_str(prefix);
+                        rest = &placeholder["{col}".len()..];
+                    } else {
+                        expanded.push_str(prefix);
+                        if let Some((value, tail)) = replacements.iter().find_map(|(key, value)| {
+                            placeholder.strip_prefix(key).map(|tail| (*value, tail))
+                        }) {
+                            expanded.push_str(value);
+                            rest = tail;
+                        } else {
+                            expanded.push('{');
+                            rest = &placeholder[1..];
+                        }
+                    }
+                }
+                expanded.push_str(rest);
+                expanded
+            })
+            .collect());
     }
 
     // No line number: strip line-only args, dangling flags, and line suffixes attached to `{file}`.
@@ -577,22 +600,7 @@ pub(crate) fn write_external_editor_to_doc(
 ) -> io::Result<()> {
     let normalized = validate_external_editor_config(config).map_err(io::Error::other)?;
     if !normalized.is_configured() {
-        if let Some(item) = document.get_mut("external_editor") {
-            let table = item
-                .as_table_mut()
-                .ok_or_else(|| io::Error::other("external_editor.config_invalid"))?;
-            table.remove("preset");
-            table.remove("command");
-            table.remove("args");
-        }
-        let empty = document
-            .get("external_editor")
-            .and_then(toml_edit::Item::as_table)
-            .is_some_and(toml_edit::Table::is_empty);
-        if empty {
-            document.remove("external_editor");
-        }
-        return Ok(());
+        return clear_external_editor_table(document);
     }
 
     if document.get("external_editor").is_none() {
@@ -616,6 +624,82 @@ pub(crate) fn write_external_editor_to_doc(
         table.remove("command");
     }
     crate::set_array(table, "args", &normalized.args);
+    Ok(())
+}
+
+fn clear_external_editor_table(document: &mut toml_edit::DocumentMut) -> io::Result<()> {
+    fn append_comments(comments: &mut String, raw: Option<&toml_edit::RawString>) {
+        for line in raw
+            .and_then(toml_edit::RawString::as_str)
+            .unwrap_or_default()
+            .lines()
+        {
+            if line.trim_start().starts_with('#') {
+                comments.push_str(line);
+                comments.push('\n');
+            }
+        }
+    }
+
+    fn append_value_comments(comments: &mut String, value: &toml_edit::Value) {
+        append_comments(comments, value.decor().prefix());
+        if let Some(array) = value.as_array() {
+            for value in array.iter() {
+                append_value_comments(comments, value);
+            }
+            append_comments(comments, Some(array.trailing()));
+        }
+        append_comments(comments, value.decor().suffix());
+    }
+
+    let Some(item) = document.get_mut("external_editor") else {
+        return Ok(());
+    };
+    let table = item
+        .as_table_mut()
+        .ok_or_else(|| io::Error::other("external_editor.config_invalid"))?;
+    let keys: Vec<_> = table
+        .iter()
+        .filter(|(key, _)| matches!(*key, "preset" | "command" | "args"))
+        .map(|(key, _)| key.to_owned())
+        .collect();
+    let mut comments = String::new();
+    let remove_table = table.len() == keys.len();
+    if remove_table {
+        append_comments(&mut comments, table.decor().prefix());
+        append_comments(&mut comments, table.decor().suffix());
+    }
+    for key in keys {
+        if let Some((key, item)) = table.remove_entry(&key) {
+            append_comments(&mut comments, key.leaf_decor().prefix());
+            if let Some(value) = item.as_value() {
+                append_value_comments(&mut comments, value);
+            }
+        }
+    }
+    if remove_table {
+        document.remove("external_editor");
+    } else if !comments.is_empty() {
+        let next_key = table
+            .iter()
+            .find(|(_, item)| item.is_value())
+            .map(|(key, _)| key.to_owned());
+        if let Some(mut key) = next_key.as_deref().and_then(|key| table.key_mut(key)) {
+            let decor = key.leaf_decor_mut();
+            comments.push_str(
+                decor
+                    .prefix()
+                    .and_then(|raw| raw.as_str())
+                    .unwrap_or_default(),
+            );
+            decor.set_prefix(comments);
+            return Ok(());
+        }
+    }
+    if !comments.is_empty() {
+        comments.push_str(document.trailing().as_str().unwrap_or_default());
+        document.set_trailing(comments);
+    }
     Ok(())
 }
 
@@ -728,6 +812,100 @@ mod tests {
         assert_eq!(args.len(), 2);
         assert_eq!(args[0], "--goto");
         assert_eq!(args[1], format!("{evil_path}:7"));
+    }
+
+    #[test]
+    fn expands_only_placeholders_in_the_template() {
+        let config = ExternalEditorConfig {
+            preset: Some("vscode".into()),
+            ..Default::default()
+        };
+        let file = "/sample/{file}/{col}/{end_line}/target{line}.rs";
+        assert_eq!(
+            expand_external_editor_args(&config, file, Some(42), Some(60), Some(7)).unwrap(),
+            ["--goto".to_owned(), format!("{file}:42:7")]
+        );
+        assert_eq!(
+            expand_external_editor_args(&config, file, Some(42), None, None).unwrap(),
+            ["--goto".to_owned(), format!("{file}:42")]
+        );
+    }
+
+    #[test]
+    fn clears_external_editor_comments_through_both_save_entry_points() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(Directories {
+            config: dir.path().join("config"),
+            cache: dir.path().join("cache"),
+            data: dir.path().join("data"),
+        })
+        .unwrap();
+        let config_path = dir.path().join("config/config.toml");
+        let fixture = r#"
+# editor section comment
+[external_editor] # editor section inline comment
+# preset comment
+preset = "vscode" # preset inline comment
+command = "code" # command inline comment
+args = [
+    # file argument
+    "{file}",
+] # args inline comment
+
+[other]
+untouched = true
+"#;
+        for atomic_save in [false, true] {
+            for unknown_key in ["", "keep = true # unknown inline comment\n"] {
+                let raw = fixture.replace("\n[other]", &format!("\n{unknown_key}\n[other]"));
+                fs::write(&config_path, raw).unwrap();
+                let initial = store.editable_config().unwrap();
+                let editor = ExternalEditorConfig::default();
+                if atomic_save {
+                    store
+                        .save_config_with_profiles_and_editor(
+                            &EditableConfigInput {
+                                settings: initial.settings,
+                                agent_command: None,
+                                agent_args: vec![],
+                            },
+                            &[],
+                            None,
+                            &editor,
+                            Some(&initial.digest),
+                        )
+                        .unwrap();
+                } else {
+                    store
+                        .save_external_editor(&editor, Some(&initial.digest))
+                        .unwrap();
+                }
+                assert_eq!(store.external_editor().unwrap(), editor);
+                let raw = fs::read_to_string(&config_path).unwrap();
+                let parsed = raw.parse::<toml_edit::DocumentMut>().unwrap();
+                assert_eq!(parsed["other"]["untouched"].as_bool(), Some(true));
+                assert_eq!(
+                    parsed.get("external_editor").is_some(),
+                    !unknown_key.is_empty()
+                );
+                assert!(raw.contains(unknown_key));
+                for comment in [
+                    "# editor section comment",
+                    "# editor section inline comment",
+                    "# preset comment",
+                    "# preset inline comment",
+                    "# command inline comment",
+                    "# file argument",
+                    "# args inline comment",
+                ] {
+                    assert_eq!(
+                        raw.matches(comment).count(),
+                        1,
+                        "{comment} missing or duplicated in {raw}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
