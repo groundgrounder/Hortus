@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -52,25 +53,35 @@ class PrivateDisplay:
         xvfb = shutil.which("Xvfb")
         check(xvfb is not None, "需要 Xvfb 以在私有离屏显示运行测试")
         assert xvfb is not None
-        for num in range(95, 130):
-            socket = Path(f"/tmp/.X11-unix/X{num}")
-            if socket.exists():
-                continue
-            disp = f":{num}"
+        r_fd, w_fd = os.pipe()
+        try:
             proc = subprocess.Popen(
-                [xvfb, disp, "-screen", "0", "1440x960x24", "-nolisten", "tcp"],
+                [xvfb, "-displayfd", str(w_fd), "-screen", "0", "1440x960x24", "-nolisten", "tcp"],
+                pass_fds=(w_fd,),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            for _ in range(80):
-                if socket.exists():
-                    self.proc = proc
-                    self.display = disp
-                    return disp
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.1)
+            os.close(w_fd)
+            w_fd = -1
+            buf = b""
+            deadline = time.monotonic() + 10.0
+            while b"\n" not in buf and time.monotonic() < deadline:
+                ready, _, _ = select.select([r_fd], [], [], 0.1)
+                if ready:
+                    chunk = os.read(r_fd, 64)
+                    if not chunk:
+                        break
+                    buf += chunk
+            disp_text = buf.decode("ascii", errors="replace").strip()
+            if disp_text.isdigit():
+                self.proc = proc
+                self.display = f":{disp_text}"
+                return self.display
             proc.kill()
+        finally:
+            os.close(r_fd)
+            if w_fd != -1:
+                os.close(w_fd)
         raise RuntimeError("无法启动私有 Xvfb 显示")
 
     def stop(self) -> None:

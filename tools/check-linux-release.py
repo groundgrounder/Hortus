@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import statistics
 import struct
@@ -919,21 +920,47 @@ def run_benchmark_and_screenshots(
         tmp_path = Path(tmp)
         fbdir = tmp_path / "fb"
         fbdir.mkdir(parents=True, exist_ok=True)
-        disp_num = next(
-            n for n in range(110, 150) if not Path(f"/tmp/.X11-unix/X{n}").exists()
-        )
+        r_fd, w_fd = os.pipe()
+        try:
+            xvfb = subprocess.Popen(
+                [
+                    xvfb_bin,
+                    "-displayfd",
+                    str(w_fd),
+                    "-screen",
+                    "0",
+                    "1440x900x24",
+                    "-fbdir",
+                    str(fbdir),
+                    "-nolisten",
+                    "tcp",
+                    "-ac",
+                ],
+                pass_fds=(w_fd,),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            os.close(w_fd)
+            w_fd = -1
+            buf = b""
+            deadline = time.monotonic() + 10.0
+            while b"\n" not in buf and time.monotonic() < deadline:
+                ready, _, _ = select.select([r_fd], [], [], 0.1)
+                if ready:
+                    chunk = os.read(r_fd, 64)
+                    if not chunk:
+                        break
+                    buf += chunk
+            disp_text = buf.decode("ascii", errors="replace").strip()
+            check(disp_text.isdigit(), f"私有 Xvfb 分配显示号失败: {disp_text!r}")
+            disp_num = int(disp_text)
+        finally:
+            os.close(r_fd)
+            if w_fd != -1:
+                os.close(w_fd)
         display_str = f":{disp_num}"
-        xvfb = subprocess.Popen(
-            [xvfb_bin, display_str, "-screen", "0", "1440x900x24", "-fbdir", str(fbdir), "-nolisten", "tcp", "-ac"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
         x_sock = Path(f"/tmp/.X11-unix/X{disp_num}")
-        for _ in range(100):
-            if x_sock.exists():
-                break
-            time.sleep(0.05)
-        check(x_sock.exists(), "私有 Xvfb 启动失败")
+        check(x_sock.exists(), f"私有 Xvfb 套接字缺失: {x_sock}")
 
         dbus_cfg = tmp_path / "dbus.conf"
         dbus_cfg.write_text(
