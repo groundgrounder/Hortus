@@ -15,6 +15,7 @@ mod links;
 mod math;
 mod media;
 mod scene;
+mod source_nav;
 pub use agent::*;
 pub use diagram::*;
 pub use document::*;
@@ -22,6 +23,7 @@ pub use format::*;
 pub use links::*;
 pub use math::*;
 pub use scene::*;
+pub use source_nav::*;
 
 uniffi::setup_scaffolding!();
 
