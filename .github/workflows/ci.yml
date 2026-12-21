@@ -50,6 +50,76 @@ jobs:
       - name: Check UI copy across platforms
         run: python3 -B tools/check-ui-copy.py
 
+  linux-gtk-tests:
+    name: Linux GTK4 tests and release static checks
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    timeout-minutes: 45
+    steps:
+      - name: Install system build and runtime dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            curl \
+            ca-certificates \
+            git \
+            python3 \
+            dbus-daemon \
+            xauth \
+            xvfb \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libvte-2.91-gtk4-dev \
+            libpango1.0-dev \
+            libcairo2-dev \
+            libfontconfig-dev \
+            libglib2.0-dev \
+            librsvg2-common \
+            webp-pixbuf-loader \
+            gsettings-desktop-schemas \
+            adwaita-icon-theme \
+            hicolor-icon-theme
+
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.95.0 toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.95.0 --component rustfmt,clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Cargo dependencies
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo fetch --locked --manifest-path Cargo.toml
+          cargo fetch --locked --manifest-path apps/linux/Cargo.toml
+
+      - name: Check Linux formatting, dual-feature Clippy, and release static gates
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path apps/linux/Cargo.toml -- --check
+          cargo clippy --manifest-path apps/linux/Cargo.toml --locked --no-default-features --all-targets -- -D warnings
+          cargo clippy --manifest-path apps/linux/Cargo.toml --locked --features automation --all-targets -- -D warnings
+          python3 -B tools/check-linux-release.py --static-only
+
+      - name: Build production tests and run full isolated GTK4 test suite
+        run: |
+          set -euo pipefail
+          ./tools/test-linux.sh --no-default-features --no-run
+          HORTUS_REQUIRE_GTK_TESTS=1 ./tools/test-linux.sh
+
   macos-and-public-tree:
     name: macOS app and public tree
     runs-on: xcode-27

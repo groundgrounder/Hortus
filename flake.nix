@@ -237,6 +237,10 @@
               pkg-config
               clippy
               rustfmt
+              xvfb
+              xvfb-run
+              dbus
+              xauth
             ];
 
             buildInputs = with pkgs; [
@@ -257,6 +261,7 @@
             preCheck = ''
               export HOME="$TMPDIR"
               export FONTCONFIG_FILE="${mkTestFontsConf pkgs}"
+              export XDG_DATA_DIRS="${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}:${pkgs.adwaita-icon-theme}/share:${pkgs.hicolor-icon-theme}/share:''${XDG_DATA_DIRS:-/usr/share}"
               if [ -d "$PWD/apps/macos/Resources/Fonts/KaTeX" ]; then
                 export HORTUS_KATEX_FONTS_DIR="$PWD/apps/macos/Resources/Fonts/KaTeX"
               elif [ -d "$PWD/../macos/Resources/Fonts/KaTeX" ]; then
@@ -264,13 +269,34 @@
               fi
             '';
 
-            postCheck = ''
+            checkPhase = ''
+              runHook preCheck
               pushd apps/linux
               cargo fmt --check
               cargo clippy --no-default-features --all-targets --offline -- -D warnings
               cargo clippy --features automation --all-targets --offline -- -D warnings
-              cargo test --features automation --offline
+              cargo test --no-default-features --offline --no-run
+              mkdir -p "$TMPDIR/gtk-check/config" "$TMPDIR/gtk-check/cache" "$TMPDIR/gtk-check/data"
+              unset DISPLAY WAYLAND_DISPLAY XAUTHORITY
+              export XDG_CONFIG_HOME="$TMPDIR/gtk-check/config"
+              export XDG_CACHE_HOME="$TMPDIR/gtk-check/cache"
+              export XDG_DATA_HOME="$TMPDIR/gtk-check/data"
+              export HORTUS_CONFIG_DIR="$TMPDIR/gtk-check/config/hortus"
+              export HORTUS_CACHE_DIR="$TMPDIR/gtk-check/cache/hortus"
+              export HORTUS_DATA_DIR="$TMPDIR/gtk-check/data/hortus"
+              export GDK_BACKEND=x11
+              export GSK_RENDERER=cairo
+              export GSETTINGS_BACKEND=memory
+              export NO_AT_BRIDGE=1
+              export GTK_A11Y=none
+              export GTK_USE_PORTAL=0
+              export GIO_USE_VFS=local
+              export HORTUS_VIRTUAL_SCREEN=1
+              export HORTUS_REQUIRE_GTK_TESTS=1
+              xvfb-run -a -s "-screen 0 1600x1000x24" \
+                cargo test --features automation --offline -- --test-threads=1
               popd
+              runHook postCheck
             '';
 
             installPhase = ''

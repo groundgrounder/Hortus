@@ -150,6 +150,7 @@ jobs:
             exit 1
           fi
           bash tools/package-linux.sh --smoke-single-file
+          bash tools/package-linux.sh --smoke-folder-vault
 
           cli_tgz="build/linux/dist/hortus-cli-${expected_version}-x86_64-linux.tar.gz"
           tmp_cli="$(mktemp -d)"
@@ -265,6 +266,7 @@ jobs:
             exit 1
           fi
           bash tools/package-linux.sh --smoke-single-file
+          bash tools/package-linux.sh --smoke-folder-vault
 
       - name: Upload .rpm artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

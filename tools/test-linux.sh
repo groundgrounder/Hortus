@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
+# 在隔离 Xvfb 虚拟屏与临时 XDG 目录中运行 Linux GTK4 测试。
+# 用法：
+#   ./tools/test-linux.sh                                 # 默认运行 --features automation 全量测试
+#   ./tools/test-linux.sh --no-default-features --no-run  # 仅编译生产无特性测试目标
+#   ./tools/test-linux.sh --all-gates                     # 依次校验 --no-default-features --no-run 与强制全量 GTK 测试
+#   ./tools/test-linux.sh --exec <command> [args...]      # 在隔离 Xvfb 虚拟屏内执行指定命令
+#   ./tools/test-linux.sh [cargo test args...] [-- libtest args...]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -56,6 +63,15 @@ if [[ "${1:-}" == "--exec" ]]; then
     exit 2
   fi
   xvfb-run "${xvfb_args[@]}" "$@"
+  exit $?
+fi
+
+if [[ "${1:-}" == "--all-gates" ]]; then
+  shift
+  cd "$ROOT"
+  cargo test --manifest-path "${ROOT}/apps/linux/Cargo.toml" --locked --no-default-features --no-run
+  export HORTUS_REQUIRE_GTK_TESTS=1
+  xvfb-run "${xvfb_args[@]}" cargo test --manifest-path "${ROOT}/apps/linux/Cargo.toml" --locked --features automation -- --test-threads=1 "$@"
   exit $?
 fi
 
