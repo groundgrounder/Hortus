@@ -191,6 +191,54 @@ enum ChromePalette {
         return Color.white.opacity(increasedContrast ? 0.98 : 0.95)
     }
 
+    /// 多栏模式下非焦点分栏激活标签的柔和弱化内浮填充。
+    nonisolated static func topbarUnfocusedActiveTabFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.14 : 0.08)
+        }
+        return Color.white.opacity(increasedContrast ? 0.78 : 0.58)
+    }
+
+    /// 多栏模式下焦点分栏玻璃标签轨的轻强调色描边。
+    nonisolated static func topbarFocusedPaneBorder(
+        dark: Bool,
+        increasedContrast: Bool,
+        windowActive: Bool
+    ) -> Color {
+        let base: Double = increasedContrast ? 0.55 : (dark ? 0.30 : 0.24)
+        let factor = toolbarActiveAccentOpacity(windowActive: windowActive, increasedContrast: increasedContrast)
+        return Color.accentColor.opacity(base * factor)
+    }
+
+    /// 多栏模式下非焦点分栏标签轨整体柔化不透明度（保持增强对比度清晰可读）。
+    nonisolated static func topbarUnfocusedPaneOpacity(increasedContrast: Bool) -> Double {
+        increasedContrast ? 0.82 : 0.68
+    }
+
+    /// 多栏焦点栏激活标签标题前的 5.5 pt 强调色焦点圆点矢量图（随外观与失焦态统一变暗）。
+    nonisolated static func focusDotImage(windowActive: Bool, increasedContrast: Bool) -> NSImage {
+        let diameter: CGFloat = 5.5
+        let size = NSSize(width: 7.5, height: 10.0)
+        let tint = nsToolbarActiveAccentTint(
+            active: true,
+            windowActive: windowActive,
+            increasedContrast: increasedContrast
+        ) ?? .controlAccentColor
+        let image = NSImage(size: size, flipped: false) { _ in
+            tint.setFill()
+            let rect = NSRect(
+                x: 0.5,
+                y: (size.height - diameter) / 2,
+                width: diameter,
+                height: diameter
+            )
+            NSBezierPath(ovalIn: rect).fill()
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
     /// 顶栏多标签轨道内激活标签的细腻微描边。
     nonisolated static func topbarRailActiveTabBorder(dark: Bool, increasedContrast: Bool) -> Color {
         if dark {

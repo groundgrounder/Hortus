@@ -26,6 +26,7 @@ private final class ToolbarToolsHostModel {
 @Observable @MainActor
 private final class ToolbarTabsHostModel {
     var maximumWidth: CGFloat = 240
+    var paneSlots: [ToolbarPaneSlot] = []
     var contrastOverride = false
 }
 
@@ -54,7 +55,7 @@ private struct HostedToolbarTabsView: View {
     let workspace: Workspace
 
     var body: some View {
-        EditorTabs(maximumWidth: model.maximumWidth)
+        EditorTabs(maximumWidth: model.maximumWidth, paneSlots: model.paneSlots)
             .inspectionFrameProbe("editor-tabs-probe")
             .environment(\.toolbarWindowActivityState, activity)
             .environment(\.sidebarContrastOverride, model.contrastOverride)
@@ -199,6 +200,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         let showsEditorTabs: Bool
         let showsReadEditToggle: Bool
         let editorTabsWidth: CGFloat
+        let paneSlots: [ToolbarPaneSlot]
+        let needsPostLayoutSlotSync: Bool
         let isReading: Bool
         let isSourceMode: Bool
     }
@@ -317,6 +320,23 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         updateSourceModeButtonAppearance()
     }
 
+    func scheduleGeometrySynchronize() {
+        scheduleDeferredSynchronize()
+    }
+
+    private func windowRect(of view: NSView) -> NSRect? {
+        guard let observedWindow, let hostWindow = view.window, !view.bounds.isEmpty else { return nil }
+        let frame = view.convert(view.bounds, to: nil)
+        return hostWindow === observedWindow
+            ? frame
+            : observedWindow.convertFromScreen(hostWindow.convertToScreen(frame))
+    }
+
+    var editorTabsHostFrameInWindow: NSRect? {
+        guard let host = hostViews[ItemID.editorTabs] else { return nil }
+        return windowRect(of: host)
+    }
+
     private func scheduleDeferredSynchronize() {
         guard !deferredSyncScheduled else { return }
         deferredSyncScheduled = true
@@ -331,6 +351,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         _ = workspace?.root
         _ = workspace?.tabs
         _ = workspace?.selected
+        _ = workspace?.panes
+        _ = workspace?.focusedPaneID
         _ = workspace?.current?.document?.fileKind
         _ = workspace?.current?.document?.reading
         _ = workspace?.current?.document?.sourceMode
@@ -348,9 +370,11 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
                 toolbar.displayMode = desiredMode
             }
         }
+        var displayModeChanged = false
         if let window = observedWindow {
             if lastDisplayMode != toolbar.displayMode {
                 lastDisplayMode = toolbar.displayMode
+                displayModeChanged = true
                 (window.windowController as? VaultWindowController)?.updateMinimumFrameSize()
             }
             updateWindowActiveState(window.isKeyWindow)
@@ -359,11 +383,14 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         applyHostedModels(desired)
         reconcileToolbarItems(desired)
         updateDynamicButtonStates(desired)
-        updateHostWidths(desired)
+        let editorTabsWidthChanged = updateHostWidths(desired)
         ApplicationWorkspace.syncToolbarItemLabels(
             in: toolbar, isReading: desired.isReading,
             compactLeft: desired.leftShown && desired.leftWidth < 200 && toolbar.displayMode == .iconAndLabel
         )
+        if desired.needsPostLayoutSlotSync || displayModeChanged || (editorTabsWidthChanged && !desired.paneSlots.isEmpty) {
+            scheduleDeferredSynchronize()
+        }
     }
 
     // MARK: - 预算与宽度计算（仅依赖永久锚点 `left-panel` / `right-panel`，零阈值正反馈）
@@ -439,7 +466,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
                 leftShown: leftShown,
                 rightShown: rightShown,
                 requestedLeft: layout?.size[.left] ?? Layout.defaultSidebarWidth,
-                requestedRight: layout?.size[.right] ?? Layout.defaultSidebarWidth
+                requestedRight: layout?.size[.right] ?? Layout.defaultSidebarWidth,
+                minimumDetailWidth: splitViewController?.preferredMinimumDetailWidth ?? VaultSplitViewController.minimumDetailWidth
             )
             leftWidth = resolved.left
             rightWidth = resolved.right
@@ -486,6 +514,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         }()
 
         let tabs = workspace?.tabs ?? []
+        let panes = workspace?.panes ?? []
+        let isMultiPane = panes.count > 1
         let hasTabs = !tabs.isEmpty
         let document = workspace?.current?.document
         let showsSourceMode = hasTabs && document?.isMarkdown == true
@@ -504,7 +534,82 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             : 0
         let availableTabsSpace = floor(centerSpan - sourceSlot - readEditSlot - 16)
         let maxTabsBudget = max(1, availableTabsSpace)
-        let editorTabsWidth = Self.computeEditorTabsWidth(tabs: tabs, maxBudget: maxTabsBudget)
+
+        let editorTabsWidth: CGFloat
+        let paneSlots: [ToolbarPaneSlot]
+        var needsPostLayoutSlotSync = false
+
+        if isMultiPane && hasTabs {
+            let sourceTrailingEdge: CGFloat = {
+                guard showsSourceMode else { return centerLeading }
+                if let button = buttons[ItemID.sourceMode],
+                   let rect = windowRect(of: button.superview ?? button),
+                   rect.width > 1, rect.maxX >= centerLeading - 12, rect.maxX < centerTrailing {
+                    return rect.maxX + 6
+                }
+                return centerLeading + sourceSlot + 4
+            }()
+            let readEditLeadingEdge: CGFloat = {
+                guard showsReadEditToggle else { return centerTrailing }
+                if let button = buttons[ItemID.readEditToggle],
+                   let rect = windowRect(of: button.superview ?? button),
+                   rect.width > 1, rect.minX > sourceTrailingEdge, rect.minX <= centerTrailing + 12 {
+                    return rect.minX - 6
+                }
+                return centerTrailing - readEditSlot - 4
+            }()
+            let liveSpan = floor(readEditLeadingEdge - sourceTrailingEdge - 4)
+            editorTabsWidth = max(1, min(maxTabsBudget, liveSpan > 1 ? liveSpan : maxTabsBudget))
+
+            let liveGeometries = splitViewController?.noteSplitController?.paneGeometriesInWindow() ?? []
+            let paneFramesInWindow: [(paneID: UUID, minX: CGFloat, maxX: CGFloat)]
+            if liveGeometries.count == panes.count,
+               liveGeometries.allSatisfy({ $0.frameInWindow.width > 1 }) {
+                paneFramesInWindow = liveGeometries.map { ($0.paneID, $0.frameInWindow.minX, $0.frameInWindow.maxX) }
+            } else {
+                let divider = splitViewController?.splitView.dividerThickness ?? 1
+                let detailLeft = leftShown ? (leftWidth + divider) : 0
+                let detailRight = windowWidth - (rightShown ? (rightWidth + divider) : 0)
+                let detailWidth = max(1, detailRight - detailLeft)
+                let widths = NoteSplitPolicy.paneWidths(
+                    ratios: panes.map(\.ratio),
+                    totalWidth: detailWidth,
+                    dividerThickness: divider
+                )
+                var cursor = detailLeft
+                paneFramesInWindow = zip(panes, widths).map { pane, width in
+                    let entry = (pane.id, cursor, cursor + width)
+                    cursor += width + divider
+                    return entry
+                }
+                if observedWindow != nil {
+                    needsPostLayoutSlotSync = true
+                }
+            }
+
+            let hostMinX: CGFloat
+            let hostWidth: CGFloat
+            if let actualHost = editorTabsHostFrameInWindow,
+               abs(actualHost.width - editorTabsWidth) <= 2.0 {
+                hostMinX = actualHost.minX
+                hostWidth = actualHost.width
+            } else {
+                let centeredOffset = max(0, (readEditLeadingEdge - sourceTrailingEdge - editorTabsWidth) / 2)
+                hostMinX = sourceTrailingEdge + centeredOffset
+                hostWidth = editorTabsWidth
+                if observedWindow != nil {
+                    needsPostLayoutSlotSync = true
+                }
+            }
+            paneSlots = NoteSplitToolbarLayout.mapPaneSlots(
+                paneFramesInWindow: paneFramesInWindow,
+                hostMinX: hostMinX,
+                hostWidth: hostWidth
+            )
+        } else {
+            editorTabsWidth = Self.computeEditorTabsWidth(tabs: tabs, maxBudget: maxTabsBudget)
+            paneSlots = []
+        }
 
         return DesiredState(
             leftShown: leftShown,
@@ -519,6 +624,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             showsEditorTabs: hasTabs,
             showsReadEditToggle: showsReadEditToggle,
             editorTabsWidth: editorTabsWidth,
+            paneSlots: paneSlots,
+            needsPostLayoutSlotSync: needsPostLayoutSlotSync,
             isReading: isReading,
             isSourceMode: isSourceMode
         )
@@ -637,32 +744,43 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
                 rightToolsModel.resolution = rightRes
             }
         }
-        if desired.showsEditorTabs, abs(editorTabsModel.maximumWidth - desired.editorTabsWidth) > 0.25 {
-            editorTabsModel.maximumWidth = desired.editorTabsWidth
+        if desired.showsEditorTabs {
+            if abs(editorTabsModel.maximumWidth - desired.editorTabsWidth) > 0.25 {
+                editorTabsModel.maximumWidth = desired.editorTabsWidth
+            }
+            if editorTabsModel.paneSlots != desired.paneSlots {
+                editorTabsModel.paneSlots = desired.paneSlots
+            }
+        } else if !editorTabsModel.paneSlots.isEmpty {
+            editorTabsModel.paneSlots = []
         }
     }
 
-    private func updateHostWidths(_ desired: DesiredState) {
+    @discardableResult
+    private func updateHostWidths(_ desired: DesiredState) -> Bool {
         if let leftRes = desired.leftResolution {
-            updateHostWidth(for: ItemID.leftTools, width: max(Self.buttonSize, leftRes.capsuleWidth))
+            _ = updateHostWidth(for: ItemID.leftTools, width: max(Self.buttonSize, leftRes.capsuleWidth))
         }
         if let rightRes = desired.rightResolution {
-            updateHostWidth(for: ItemID.rightTools, width: max(Self.buttonSize, rightRes.capsuleWidth))
+            _ = updateHostWidth(for: ItemID.rightTools, width: max(Self.buttonSize, rightRes.capsuleWidth))
         }
         if desired.showsEditorTabs {
-            updateHostWidth(for: ItemID.editorTabs, width: max(1, desired.editorTabsWidth))
+            return updateHostWidth(for: ItemID.editorTabs, width: max(1, desired.editorTabsWidth))
         }
+        return false
     }
 
-    private func updateHostWidth(for id: NSToolbarItem.Identifier, width: CGFloat) {
+    @discardableResult
+    private func updateHostWidth(for id: NSToolbarItem.Identifier, width: CGFloat) -> Bool {
         guard let constraint = hostWidthConstraints[id],
-              abs(constraint.constant - width) > 0.25 else { return }
+              abs(constraint.constant - width) > 0.25 else { return false }
         constraint.constant = width
         if let host = hostViews[id] {
             host.invalidateIntrinsicContentSize()
             host.needsUpdateConstraints = true
             host.needsLayout = true
         }
+        return true
     }
 
     private func updateDynamicButtonStates(_ desired: DesiredState) {

@@ -23,28 +23,13 @@ private struct ShellSidebarPane: View {
     }
 }
 
-private struct ShellDetailPane: View {
-    let application: ApplicationWorkspace
-    let layout: Layout
-    let workspace: Workspace
-    let appearance: ShellAppearance
-
-    var body: some View {
-        EditorView()
-            .background(Color(nsColor: .textBackgroundColor))
-            .environment(\.sidebarContrastOverride, appearance.increasedContrast)
-            .environment(application)
-            .environment(layout)
-            .environment(workspace)
-    }
-}
-
 @MainActor
 final class VaultSplitViewController: NSSplitViewController {
     nonisolated static let minimumDetailWidth: CGFloat = 260
     let appearance: ShellAppearance
     private let leftHost: NSHostingController<AnyView>
-    private let detailHost: NSHostingController<AnyView>
+    private let legacyDetailHost: NSHostingController<AnyView>?
+    private(set) var noteSplitController: NoteSplitViewController?
     private let rightHost: NSHostingController<AnyView>
     private let model: Layout
     private var applyingState = false
@@ -52,6 +37,7 @@ final class VaultSplitViewController: NSSplitViewController {
     var isUserDraggingDivider: Bool { activeDragDividerIndex != nil }
     private struct Placement: Equatable {
         let width, left, right: CGFloat
+        let paneCount: Int
     }
     private var placement: Placement?
     var isReadyForLiveGeometry: Bool {
@@ -60,6 +46,10 @@ final class VaultSplitViewController: NSSplitViewController {
     var requiredMinWidth: CGFloat {
         let side = SidebarResizePolicy.minWidth + splitView.dividerThickness
         return (model.isShown(.left) ? side : 0) + Self.minimumDetailWidth + (model.isShown(.right) ? side : 0)
+    }
+    var preferredMinimumDetailWidth: CGFloat {
+        let count = max(1, noteSplitController?.paneCount ?? 1)
+        return NoteSplitPolicy.requiredWidth(paneCount: count, dividerThickness: splitView.dividerThickness)
     }
     private lazy var bridge = ObservationBridge(read: { [weak self] in
         guard let self else { return }
@@ -79,7 +69,7 @@ final class VaultSplitViewController: NSSplitViewController {
         let layout = record.layout, workspace = record.workspace
         let appearance = ShellAppearance()
         #if DEBUG
-        let contrast = M33aInspection.requestsIncreasedContrast
+        let contrast = M33aInspection.requestsIncreasedContrast || M33bInspection.requestsIncreasedContrast
         #else
         let contrast = false
         #endif
@@ -87,17 +77,30 @@ final class VaultSplitViewController: NSSplitViewController {
             AnyView(ShellSidebarPane(region: region, application: application, layout: layout,
                                      workspace: workspace, appearance: appearance))
         }
-        self.init(left: sidebar(.left),
-                  detail: AnyView(ShellDetailPane(application: application, layout: layout,
-                                                  workspace: workspace, appearance: appearance)),
-                  right: sidebar(.right), layout: layout, application: application, workspace: workspace,
-                  contrastOverride: contrast, appearance: appearance)
+        let noteSplit = NoteSplitViewController(
+            application: application,
+            layout: layout,
+            workspace: workspace,
+            appearance: appearance
+        )
+        self.init(
+            left: sidebar(.left),
+            noteSplit: noteSplit,
+            right: sidebar(.right),
+            layout: layout,
+            application: application,
+            workspace: workspace,
+            contrastOverride: contrast,
+            appearance: appearance
+        )
     }
 
     private(set) var toolbarController: ShellToolbarController?
 
     var hostingSizingOptions: [NSHostingSizingOptions] {
-        [leftHost.sizingOptions, detailHost.sizingOptions, rightHost.sizingOptions]
+        let detailOptions = noteSplitController?.hostingSizingOptions
+            ?? (legacyDetailHost.map { [$0.sizingOptions] } ?? [])
+        return [leftHost.sizingOptions] + detailOptions + [rightHost.sizingOptions]
     }
 
     nonisolated static func resolveSidebarWidths(
@@ -106,7 +109,8 @@ final class VaultSplitViewController: NSSplitViewController {
         leftShown: Bool,
         rightShown: Bool,
         requestedLeft: CGFloat,
-        requestedRight: CGFloat
+        requestedRight: CGFloat,
+        minimumDetailWidth: CGFloat = minimumDetailWidth
     ) -> (left: CGFloat, right: CGFloat) {
         let minW = SidebarResizePolicy.minWidth
         let maxW = SidebarResizePolicy.maxWidth
@@ -142,7 +146,7 @@ final class VaultSplitViewController: NSSplitViewController {
         return (left, right)
     }
 
-    init(
+    convenience init(
         left: AnyView,
         detail: AnyView,
         right: AnyView,
@@ -152,11 +156,64 @@ final class VaultSplitViewController: NSSplitViewController {
         contrastOverride: Bool = false,
         appearance: ShellAppearance = ShellAppearance()
     ) {
+        let detailHost = NSHostingController(rootView: detail)
+        detailHost.sizingOptions = []
+        self.init(
+            left: left,
+            detailController: detailHost,
+            legacyDetailHost: detailHost,
+            noteSplit: nil,
+            right: right,
+            layout: layout,
+            application: application,
+            workspace: workspace,
+            contrastOverride: contrastOverride,
+            appearance: appearance
+        )
+    }
+
+    private convenience init(
+        left: AnyView,
+        noteSplit: NoteSplitViewController,
+        right: AnyView,
+        layout: Layout,
+        application: ApplicationWorkspace,
+        workspace: Workspace,
+        contrastOverride: Bool,
+        appearance: ShellAppearance
+    ) {
+        let container = NoteSplitContainerViewController(noteSplitController: noteSplit)
+        self.init(
+            left: left,
+            detailController: container,
+            legacyDetailHost: nil,
+            noteSplit: noteSplit,
+            right: right,
+            layout: layout,
+            application: application,
+            workspace: workspace,
+            contrastOverride: contrastOverride,
+            appearance: appearance
+        )
+    }
+
+    private init(
+        left: AnyView,
+        detailController: NSViewController,
+        legacyDetailHost: NSHostingController<AnyView>?,
+        noteSplit: NoteSplitViewController?,
+        right: AnyView,
+        layout: Layout,
+        application: ApplicationWorkspace?,
+        workspace: Workspace?,
+        contrastOverride: Bool,
+        appearance: ShellAppearance
+    ) {
         leftHost = NSHostingController(rootView: left)
-        detailHost = NSHostingController(rootView: detail)
+        self.legacyDetailHost = legacyDetailHost
+        noteSplitController = noteSplit
         rightHost = NSHostingController(rootView: right)
         leftHost.sizingOptions = []
-        detailHost.sizingOptions = []
         rightHost.sizingOptions = []
         self.appearance = appearance
         model = layout
@@ -181,7 +238,7 @@ final class VaultSplitViewController: NSSplitViewController {
         sidebar.titlebarSeparatorStyle = .none
         sidebar.holdingPriority = .defaultLow + 10
 
-        let detailItem = NSSplitViewItem(viewController: detailHost)
+        let detailItem = NSSplitViewItem(viewController: detailController)
         detailItem.minimumThickness = Self.minimumDetailWidth
         detailItem.automaticallyAdjustsSafeAreaInsets = true
         detailItem.titlebarSeparatorStyle = .none
@@ -211,6 +268,13 @@ final class VaultSplitViewController: NSSplitViewController {
                 workspace: workspace,
                 contrastOverride: contrastOverride
             )
+        }
+        noteSplitController?.onPaneFramesChanged = { [weak self] in
+            self?.toolbarController?.scheduleGeometrySynchronize()
+        }
+        noteSplitController?.onPaneCountChanged = { [weak self] in
+            self?.placement = nil
+            self?.requestSync()
         }
     }
 
@@ -260,6 +324,7 @@ final class VaultSplitViewController: NSSplitViewController {
         let totalWidth = splitView.bounds.width
         guard totalWidth >= requiredMinWidth else { return proposedPosition }
         let divider = splitView.dividerThickness
+        let preferredDetail = preferredMinimumDetailWidth
         if dividerIndex == 0 {
             if !applyingState, isUserDraggingDivider,
                proposedPosition < SidebarResizePolicy.collapseThreshold {
@@ -268,7 +333,12 @@ final class VaultSplitViewController: NSSplitViewController {
             let rightOccupied: CGFloat = splitViewItems[2].isCollapsed
                 ? 0
                 : (splitView.arrangedSubviews.count == 3 ? max(SidebarResizePolicy.minWidth, splitView.arrangedSubviews[2].frame.width) + divider : SidebarResizePolicy.minWidth + divider)
-            let upper = min(SidebarResizePolicy.maxWidth, max(SidebarResizePolicy.minWidth, totalWidth - rightOccupied - Self.minimumDetailWidth - divider))
+            // 总宽允许时优先保护多栏 260 pt 最小宽；极端窄窗平滑让步至单栏下限，避免锁死或约束冲突。
+            let maxWithPreferred = totalWidth - rightOccupied - preferredDetail - divider
+            let detailFloor = maxWithPreferred >= SidebarResizePolicy.minWidth
+                ? preferredDetail
+                : max(Self.minimumDetailWidth, totalWidth - rightOccupied - SidebarResizePolicy.minWidth - divider)
+            let upper = min(SidebarResizePolicy.maxWidth, max(SidebarResizePolicy.minWidth, totalWidth - rightOccupied - detailFloor - divider))
             return min(max(proposedPosition, SidebarResizePolicy.minWidth), upper)
         } else {
             let proposedRight = totalWidth - proposedPosition - divider
@@ -279,7 +349,11 @@ final class VaultSplitViewController: NSSplitViewController {
             let leftOccupied: CGFloat = splitViewItems[0].isCollapsed
                 ? 0
                 : (splitView.arrangedSubviews.count == 3 ? max(SidebarResizePolicy.minWidth, splitView.arrangedSubviews[0].frame.width) + divider : SidebarResizePolicy.minWidth + divider)
-            let maxRight = min(SidebarResizePolicy.maxWidth, max(SidebarResizePolicy.minWidth, totalWidth - leftOccupied - Self.minimumDetailWidth - divider))
+            let maxWithPreferred = totalWidth - leftOccupied - preferredDetail - divider
+            let detailFloor = maxWithPreferred >= SidebarResizePolicy.minWidth
+                ? preferredDetail
+                : max(Self.minimumDetailWidth, totalWidth - leftOccupied - SidebarResizePolicy.minWidth - divider)
+            let maxRight = min(SidebarResizePolicy.maxWidth, max(SidebarResizePolicy.minWidth, totalWidth - leftOccupied - detailFloor - divider))
             let clampedRight = min(max(proposedRight, SidebarResizePolicy.minWidth), maxRight)
             return totalWidth - clampedRight - divider
         }
@@ -292,13 +366,15 @@ final class VaultSplitViewController: NSSplitViewController {
         let divider = splitView.dividerThickness
         let wantLeftCollapsed = !model.isShown(.left)
         let wantRightCollapsed = !model.isShown(.right)
+        let paneCount = max(1, noteSplitController?.paneCount ?? 1)
         let resolved = Self.resolveSidebarWidths(
             totalWidth: totalWidth,
             dividerThickness: divider,
             leftShown: !wantLeftCollapsed,
             rightShown: !wantRightCollapsed,
             requestedLeft: model.size[.left] ?? Layout.defaultSidebarWidth,
-            requestedRight: model.size[.right] ?? Layout.defaultSidebarWidth
+            requestedRight: model.size[.right] ?? Layout.defaultSidebarWidth,
+            minimumDetailWidth: preferredMinimumDetailWidth
         )
         let leftTarget = resolved.left
         let rightTarget = resolved.right
@@ -311,7 +387,7 @@ final class VaultSplitViewController: NSSplitViewController {
         let leftDelta = !wantLeftCollapsed && abs(currentLeft - leftTarget) > 0.5
         let rightDelta = !wantRightCollapsed && abs(currentRight - rightTarget) > 0.5
 
-        let next = Placement(width: totalWidth, left: leftTarget, right: rightTarget)
+        let next = Placement(width: totalWidth, left: leftTarget, right: rightTarget, paneCount: paneCount)
         guard placement != next || collapseChanged else { return }
         placement = next
         guard collapseChanged || leftDelta || rightDelta else { return }
@@ -341,5 +417,6 @@ final class VaultSplitViewController: NSSplitViewController {
             applyRight()
             applyLeft()
         }
+        noteSplitController?.requestSync()
     }
 }
