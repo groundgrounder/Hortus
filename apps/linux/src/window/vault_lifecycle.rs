@@ -226,33 +226,20 @@ impl WindowInner {
 
     pub fn initialize_services_async(self: &Rc<Self>) {
         let preloaded = self.state.borrow().services.clone();
+        let app_opt = self
+            .window
+            .application()
+            .and_then(|a| a.downcast::<adw::Application>().ok());
+        if let (Some(app), Some(svcs)) = (&app_opt, &preloaded) {
+            crate::services::app_services::register_shared_app_services(app, Arc::clone(svcs));
+        }
         let is_standalone = self.is_standalone();
         let weak = Rc::downgrade(self);
-        glib::MainContext::default().spawn_local(async move {
-            let init_res = if let Some(svcs) = preloaded {
-                if is_standalone {
-                    Ok((svcs, None, LoginShellEnvironment::default()))
-                } else {
-                    gio::spawn_blocking(resolve_login_shell_env)
-                        .await
-                        .map(|env| (svcs, None, env))
-                        .map_err(|_| crate::i18n::tr(crate::i18n::Key::ErrThread).to_string())
-                }
-            } else {
-                gio::spawn_blocking(move || {
-                    let (svcs, warn) = AppServices::init_blocking()?;
-                    let env = if is_standalone {
-                        LoginShellEnvironment::default()
-                    } else {
-                        resolve_login_shell_env()
-                    };
-                    Ok::<_, String>((svcs, warn, env))
-                })
-                .await
-                .unwrap_or_else(|_| Err(crate::i18n::tr(crate::i18n::Key::ErrThread).into()))
-            };
-            let _ = ensure_katex_fonts_registered_async().await;
-            let Some(win) = weak.upgrade() else { return };
+        let finish_with_services = move |win: Rc<WindowInner>,
+                                         init_res: Result<
+            (Arc<AppServices>, Option<String>, LoginShellEnvironment),
+            String,
+        >| {
             if win.state.borrow().disposing {
                 return;
             }
@@ -260,16 +247,18 @@ impl WindowInner {
                 Ok((services, font_warning, login_env)) => {
                     services.ensure_dark_listener();
                     services.config.ensure_monitor_and_css();
-                    let reg_id = {
-                        let existing = win.state.borrow().window_reg_id;
-                        if let Some(id) = existing {
-                            id
+                    let (reg_id, reg_token) = {
+                        let st = win.state.borrow();
+                        if let Some(id) = st.window_reg_id {
+                            (id, st.window_reg_token)
                         } else {
+                            drop(st);
                             let id = services.windows.allocate_id();
-                            services
-                                .windows
-                                .register(id, WindowInnerBridge::new(Rc::downgrade(&win)));
-                            id
+                            let token = services.windows.register_with_token(
+                                id,
+                                WindowInnerBridge::new(Rc::downgrade(&win)),
+                            );
+                            (id, Some(token))
                         }
                     };
                     let cfg_snap = services.config.snapshot();
@@ -279,6 +268,7 @@ impl WindowInner {
                         st.math_service = Arc::clone(&services.math_service);
                         st.services = Some(Arc::clone(&services));
                         st.window_reg_id = Some(reg_id);
+                        st.window_reg_token = reg_token;
                         st.login_path = login_env.path;
                         st.login_proxy_env = login_env.proxy_env;
                     }
@@ -348,7 +338,63 @@ impl WindowInner {
                     win.show_toast(&crate::i18n::fmt1(crate::i18n::Key::ToastInitFailed, err));
                 }
             }
-        });
+        };
+
+        if let Some(svcs) = preloaded {
+            glib::MainContext::default().spawn_local(async move {
+                let init_res = if is_standalone {
+                    Ok((svcs, None, LoginShellEnvironment::default()))
+                } else {
+                    gio::spawn_blocking(resolve_login_shell_env)
+                        .await
+                        .map(|env| (svcs, None, env))
+                        .map_err(|_| crate::i18n::tr(crate::i18n::Key::ErrThread).to_string())
+                };
+                let _ = ensure_katex_fonts_registered_async().await;
+                let Some(win) = weak.upgrade() else { return };
+                finish_with_services(win, init_res);
+            });
+        } else if let Some(app) = app_opt {
+            crate::services::app_services::request_shared_app_services(&app, move |svcs_res| {
+                glib::MainContext::default().spawn_local(async move {
+                    let init_res = match svcs_res {
+                        Ok((svcs, warn)) => {
+                            if is_standalone {
+                                Ok((svcs, warn, LoginShellEnvironment::default()))
+                            } else {
+                                gio::spawn_blocking(resolve_login_shell_env)
+                                    .await
+                                    .map(|env| (svcs, warn, env))
+                                    .map_err(|_| {
+                                        crate::i18n::tr(crate::i18n::Key::ErrThread).to_string()
+                                    })
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                    let _ = ensure_katex_fonts_registered_async().await;
+                    let Some(win) = weak.upgrade() else { return };
+                    finish_with_services(win, init_res);
+                });
+            });
+        } else {
+            glib::MainContext::default().spawn_local(async move {
+                let init_res = gio::spawn_blocking(move || {
+                    let (svcs, warn) = AppServices::init_blocking()?;
+                    let env = if is_standalone {
+                        LoginShellEnvironment::default()
+                    } else {
+                        resolve_login_shell_env()
+                    };
+                    Ok::<_, String>((svcs, warn, env))
+                })
+                .await
+                .unwrap_or_else(|_| Err(crate::i18n::tr(crate::i18n::Key::ErrThread).into()));
+                let _ = ensure_katex_fonts_registered_async().await;
+                let Some(win) = weak.upgrade() else { return };
+                finish_with_services(win, init_res);
+            });
+        }
     }
 
     pub fn prompt_open_vault(self: &Rc<Self>) {
@@ -542,44 +588,102 @@ impl WindowInner {
     }
 
     fn finish_open_vault_path(self: &Rc<Self>, path: PathBuf, services: Arc<AppServices>) {
-        self.force_close_all_tabs();
-        self.agent_panel.reset_for_vault_switch();
-
-        let (old_ctx, old_sub_id, open_gen) = {
+        let path_str = path.to_string_lossy().into_owned();
+        let target_canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let switch_gen = {
             let mut st = self.state.borrow_mut();
-            st.vault_open_gen = st.vault_open_gen.wrapping_add(1);
-            st.scan_complete = false;
-            st.scan_micros = 0;
-            st.pending_vault_root = Some(path.to_string_lossy().into_owned());
-            (
-                st.vault_ctx.take(),
-                st.vault_sub_id.take(),
-                st.vault_open_gen,
-            )
+            st.vault_switch_gen = st.vault_switch_gen.wrapping_add(1);
+            st.pending_vault_root = Some(path_str.clone());
+            // 若目标根与待开列表/恢复覆盖项绑定的规范根不同，立即作废旧根残留，绝不串到新库同名笔记（F-09）。
+            if st
+                .pending_open_notes_root
+                .as_ref()
+                .is_some_and(|bound| bound != &target_canon)
+            {
+                st.pending_open_notes.clear();
+                st.pending_open_notes_root = None;
+            }
+            if st
+                .initial_tabs_override_root
+                .as_ref()
+                .is_some_and(|bound| bound != &target_canon)
+            {
+                st.initial_tabs_override = None;
+                st.initial_tabs_override_root = None;
+                st.suppressing_session_save = false;
+                st.restoring_expected_tabs.clear();
+            }
+            st.vault_switch_gen
         };
-        if let (Some(ctx), Some(sub_id)) = (&old_ctx, old_sub_id) {
-            ctx.unsubscribe(sub_id);
-        }
-        drop(old_ctx);
-
-        self.vault_tree.clear();
-        crate::render::media::clear_local_image_cache();
-        self.render_outline_empty(crate::i18n::tr(crate::i18n::Key::ScanningFolder));
 
         let weak = Rc::downgrade(self);
-        let path_str = path.to_string_lossy().into_owned();
         let core = Arc::clone(&services.core);
         let vaults = Arc::clone(&services.vaults);
         glib::MainContext::default().spawn_local(async move {
-            let opened = gio::spawn_blocking(move || vaults.open_or_reuse(&core, &path_str))
+            let path_bg = path_str.clone();
+            let opened = gio::spawn_blocking(move || vaults.open_or_reuse(&core, &path_bg))
                 .await
                 .unwrap_or_else(|_| Err(crate::i18n::tr(crate::i18n::Key::ErrThread).into()));
             let Some(win) = weak.upgrade() else { return };
-            if win.state.borrow().disposing || win.state.borrow().vault_open_gen != open_gen {
-                return;
+            {
+                let st = win.state.borrow();
+                if st.disposing || st.vault_switch_gen != switch_gen {
+                    return;
+                }
             }
             match opened {
                 Ok(ctx) => {
+                    let ctx_canon = std::fs::canonicalize(&ctx.root)
+                        .unwrap_or_else(|_| PathBuf::from(&ctx.root));
+                    win.focus.close();
+                    win.force_close_all_tabs();
+                    win.agent_panel.reset_for_vault_switch();
+                    win.vault_tree.clear();
+                    crate::render::media::clear_local_image_cache();
+                    win.render_outline_empty(crate::i18n::tr(crate::i18n::Key::ScanningFolder));
+
+                    let resolved_temp = crate::files::operations::prepare_edit_temp_dir_for_vault(
+                        Path::new(&ctx.root),
+                    )
+                    .unwrap_or_default();
+                    let (sub_id, queue) = ctx.subscribe();
+                    let (old_ctx, old_sub_id, open_gen, temp_dir) = {
+                        let mut st = win.state.borrow_mut();
+                        st.vault_open_gen = st.vault_open_gen.wrapping_add(1);
+                        st.scan_complete = false;
+                        st.scan_micros = 0;
+                        st.initial_tab_views.clear();
+                        st.initial_tab_views_open_gen = st.vault_open_gen;
+                        st.queued_open_notes.clear();
+                        if st
+                            .pending_open_notes_root
+                            .as_ref()
+                            .is_some_and(|bound| bound != &ctx_canon)
+                        {
+                            st.pending_open_notes.clear();
+                            st.pending_open_notes_root = None;
+                        }
+                        if st
+                            .initial_tabs_override_root
+                            .as_ref()
+                            .is_some_and(|bound| bound != &ctx_canon)
+                        {
+                            st.initial_tabs_override = None;
+                            st.initial_tabs_override_root = None;
+                            st.suppressing_session_save = false;
+                            st.restoring_expected_tabs.clear();
+                        }
+                        let old_ctx = st.vault_ctx.replace(Arc::clone(&ctx));
+                        let old_sub_id = st.vault_sub_id.replace(sub_id);
+                        st.pending_vault_root = None;
+                        st.temp_dir = resolved_temp;
+                        (old_ctx, old_sub_id, st.vault_open_gen, st.temp_dir.clone())
+                    };
+                    if let (Some(old), Some(old_sub)) = (&old_ctx, old_sub_id) {
+                        old.unsubscribe(old_sub);
+                    }
+                    drop(old_ctx);
+
                     let folder_name = Path::new(&ctx.root)
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -589,19 +693,6 @@ impl WindowInner {
                     win.empty_status.set_description(Some(crate::i18n::tr(
                         crate::i18n::Key::EmptySelectNoteHint,
                     )));
-                    let resolved_temp = crate::files::operations::prepare_edit_temp_dir_for_vault(
-                        Path::new(&ctx.root),
-                    )
-                    .unwrap_or_default();
-                    let (sub_id, queue) = ctx.subscribe();
-                    let temp_dir = {
-                        let mut st = win.state.borrow_mut();
-                        st.vault_ctx = Some(Arc::clone(&ctx));
-                        st.pending_vault_root = None;
-                        st.vault_sub_id = Some(sub_id);
-                        st.temp_dir = resolved_temp;
-                        st.temp_dir.clone()
-                    };
                     win.attach_vault_to_panels(&ctx.handle);
                     win.terminal_host.set_vault_root(Some(ctx.root.clone()));
                     win.changes_panel.set_context(
@@ -645,6 +736,8 @@ impl WindowInner {
                                     st.scan_micros = micros;
                                     if !initial_notes_opened {
                                         initial_notes_opened = true;
+                                        st.pending_open_notes_root = None;
+                                        st.initial_tabs_override_root = None;
                                         (
                                             std::mem::take(&mut st.pending_open_notes),
                                             st.initial_tabs_override.take(),
@@ -654,7 +747,19 @@ impl WindowInner {
                                     }
                                 };
                                 if let Some(restored) = override_state {
-                                    win_ui.state.borrow_mut().initial_tab_views = restored.views;
+                                    {
+                                        let mut st = win_ui.state.borrow_mut();
+                                        st.initial_tab_views = restored.views;
+                                        st.initial_tab_views_open_gen = open_gen;
+                                        st.restoring_expected_tabs =
+                                            restored.tabs.iter().cloned().collect();
+                                        if let Some(ref sel) = restored.selected {
+                                            st.restoring_expected_tabs.insert(sel.clone());
+                                        }
+                                        if st.restoring_expected_tabs.is_empty() {
+                                            st.suppressing_session_save = false;
+                                        }
+                                    }
                                     for rel in &restored.tabs {
                                         win_ui.open_note_at(rel, None);
                                     }
@@ -662,6 +767,7 @@ impl WindowInner {
                                         win_ui.open_note_at(&sel, None);
                                     }
                                 } else {
+                                    win_ui.state.borrow_mut().suppressing_session_save = false;
                                     for rel in &pending {
                                         win_ui.open_note_at(rel, None);
                                     }
@@ -677,7 +783,25 @@ impl WindowInner {
                     });
                 }
                 Err(err) => {
-                    win.state.borrow_mut().pending_vault_root = None;
+                    let has_existing_vault = {
+                        let mut st = win.state.borrow_mut();
+                        st.pending_vault_root = None;
+                        st.suppressing_session_save = false;
+                        st.restoring_expected_tabs.clear();
+                        st.vault_ctx.is_some()
+                    };
+                    // 若原已有打开文件夹，完整保留一致的旧上下文与标签；若无旧文件夹则确保空态彻底干净（F-10）。
+                    if !has_existing_vault {
+                        win.window_title.set_subtitle("");
+                        win.backlinks_panel.update(None, true);
+                        win.terminal_host.set_vault_root(None);
+                        win.changes_panel.set_context(
+                            Arc::clone(&services.core),
+                            None,
+                            PathBuf::new(),
+                        );
+                    }
+                    win.unlock_tabs_after_window_close();
                     win.show_toast(&crate::i18n::fmt1(crate::i18n::Key::OpenFolderFailed, err));
                 }
             }

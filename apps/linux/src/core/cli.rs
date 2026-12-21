@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::core::model::ColorSchemeChoice;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 /// L2 截图场景：由 `--edit-knowledge-scene` 在截图前装配真实界面状态。
 #[cfg(feature = "automation")]
@@ -165,26 +166,50 @@ impl CliOptions {
         false
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse<I, S>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        Self::parse_os(args.into_iter().map(|s| OsString::from(s.into())))
+    }
+
+    pub fn parse_os<I, S>(args: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
         enum OpenArgument {
             Target(PathBuf),
-            Note(String),
+            Note(OsString),
         }
 
         let mut options = Self::default();
         let mut open_arguments = Vec::new();
         let mut iter = args.into_iter().map(Into::into).skip(1);
         let mut positional_only = false;
-        while let Some(arg) = iter.next() {
+        let require_utf8_value = |val: OsString, flag: &str| -> Result<String, String> {
+            val.into_string().map_err(|raw| {
+                format!(
+                    "{flag}: {}",
+                    crate::i18n::fmt1(
+                        crate::i18n::Key::ErrInvalidUtf8Path,
+                        Path::new(&raw).display()
+                    )
+                )
+            })
+        };
+        while let Some(arg_os) = iter.next() {
             if positional_only {
-                open_arguments.push(OpenArgument::Target(parse_open_target(&arg)?));
+                open_arguments.push(OpenArgument::Target(parse_open_target_os(&arg_os)?));
                 continue;
             }
-            match arg.as_str() {
+            let Some(arg) = arg_os.to_str() else {
+                open_arguments.push(OpenArgument::Target(parse_open_target_os(&arg_os)?));
+                continue;
+            };
+            match arg {
                 "--" => {
                     positional_only = true;
                 }
@@ -208,6 +233,7 @@ impl CliOptions {
                     let value = iter.next().ok_or_else(|| {
                         crate::i18n::tr(crate::i18n::Key::CliMissingWidthArg).to_string()
                     })?;
+                    let value = require_utf8_value(value, "--width")?;
                     let parsed = value.parse::<i32>().map_err(|_| {
                         crate::i18n::fmt1(crate::i18n::Key::CliInvalidWidthArg, &value)
                     })?;
@@ -223,6 +249,7 @@ impl CliOptions {
                     let value = iter.next().ok_or_else(|| {
                         crate::i18n::tr(crate::i18n::Key::CliMissingHeightArg).to_string()
                     })?;
+                    let value = require_utf8_value(value, "--height")?;
                     let parsed = value.parse::<i32>().map_err(|_| {
                         crate::i18n::fmt1(crate::i18n::Key::CliInvalidHeightArg, &value)
                     })?;
@@ -238,6 +265,7 @@ impl CliOptions {
                     let value = iter.next().ok_or_else(|| {
                         crate::i18n::tr(crate::i18n::Key::CliMissingColorSchemeArg).to_string()
                     })?;
+                    let value = require_utf8_value(value, "--color-scheme")?;
                     options.color_scheme = Some(ColorSchemeChoice::parse(&value)?);
                 }
                 "--new-instance" => {
@@ -254,6 +282,7 @@ impl CliOptions {
                     let value = iter
                         .next()
                         .ok_or("--focus-diagram requires a 1-based integer")?;
+                    let value = require_utf8_value(value, "--focus-diagram")?;
                     let parsed = value
                         .parse::<u32>()
                         .map_err(|_| format!("invalid --focus-diagram value: {value}"))?;
@@ -267,6 +296,7 @@ impl CliOptions {
                     let value = iter
                         .next()
                         .ok_or("--scroll-fraction requires a float in 0..1")?;
+                    let value = require_utf8_value(value, "--scroll-fraction")?;
                     let parsed = value
                         .parse::<f64>()
                         .map_err(|_| format!("invalid --scroll-fraction value: {value}"))?;
@@ -290,6 +320,7 @@ impl CliOptions {
                 #[cfg(feature = "automation")]
                 "--quit-after-ms" => {
                     let value = iter.next().ok_or("--quit-after-ms requires milliseconds")?;
+                    let value = require_utf8_value(value, "--quit-after-ms")?;
                     let parsed = value
                         .parse::<u64>()
                         .map_err(|_| format!("invalid --quit-after-ms value: {value}"))?;
@@ -305,6 +336,7 @@ impl CliOptions {
                     let value = iter
                         .next()
                         .ok_or("--edit-knowledge-scene requires a scene name")?;
+                    let value = require_utf8_value(value, "--edit-knowledge-scene")?;
                     if !L2_SCENES.contains(&value.as_str()) {
                         return Err(format!("unknown L2 scene: {value}"));
                     }
@@ -368,6 +400,7 @@ impl CliOptions {
                 #[cfg(feature = "automation")]
                 "--fuzz-seed" => {
                     let value = iter.next().ok_or("--fuzz-seed requires a u64")?;
+                    let value = require_utf8_value(value, "--fuzz-seed")?;
                     let parsed = value
                         .parse::<u64>()
                         .map_err(|_| format!("invalid --fuzz-seed value: {value}"))?;
@@ -376,6 +409,7 @@ impl CliOptions {
                 #[cfg(feature = "automation")]
                 "--fuzz-steps" => {
                     let value = iter.next().ok_or("--fuzz-steps requires an integer")?;
+                    let value = require_utf8_value(value, "--fuzz-steps")?;
                     let parsed = value
                         .parse::<usize>()
                         .map_err(|_| format!("invalid --fuzz-steps value: {value}"))?;
@@ -401,9 +435,17 @@ impl CliOptions {
             match argument {
                 OpenArgument::Target(path) => options.open_targets.push(path),
                 OpenArgument::Note(note) if options.vault.is_some() => {
-                    options.open_notes.push(note)
+                    let note_str = note.into_string().map_err(|raw| {
+                        crate::i18n::fmt1(
+                            crate::i18n::Key::ErrInvalidUtf8Path,
+                            Path::new(&raw).display(),
+                        )
+                    })?;
+                    options.open_notes.push(note_str);
                 }
-                OpenArgument::Note(path) => options.open_targets.push(parse_open_target(&path)?),
+                OpenArgument::Note(path) => {
+                    options.open_targets.push(parse_open_target_os(&path)?);
+                }
             }
         }
         Ok(options)
@@ -433,6 +475,42 @@ pub fn parse_open_target(raw: &str) -> Result<PathBuf, String> {
         PathBuf::from(raw)
     };
     std::path::absolute(&path).map_err(|err| err.to_string())
+}
+
+/// 将任意 `OsStr` 参数（含非 UTF-8 原始字节路径）无损转为绝对路径。
+pub fn parse_open_target_os(raw: &OsStr) -> Result<PathBuf, String> {
+    if let Some(text) = raw.to_str() {
+        return parse_open_target(text);
+    }
+    let path = PathBuf::from(raw);
+    std::path::absolute(&path).map_err(|err| err.to_string())
+}
+
+/// 将本地绝对路径无损编码为纯 ASCII `file://` URI，用于单实例经 `GApplication` 传递任意 Unix 字节路径。
+pub fn encode_local_file_uri(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(unix)]
+    let raw_bytes: &[u8] = {
+        use std::os::unix::ffi::OsStrExt;
+        abs.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let owned = abs.to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let raw_bytes: &[u8] = owned.as_bytes();
+
+    let mut out = String::with_capacity(raw_bytes.len() + 16);
+    out.push_str("file://");
+    for &b in raw_bytes {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// 解码本地 `file://` URI（兼容 `file:///path`、`file://localhost/path` 与百分号编码 UTF-8）。

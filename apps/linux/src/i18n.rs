@@ -623,6 +623,8 @@ pub enum Key {
     ErrFileMissing,
     ErrNotFile,
     ErrPermissionDenied,
+    ErrNonLocalUri,
+    ErrInvalidUtf8Path,
     OpenFileErrorHeading,
     OpenFileErrorCloseBtn,
 
@@ -1502,6 +1504,14 @@ fn pair(key: Key) -> (&'static str, &'static str) {
             "Permission denied when reading the file",
             "没有读取该文件的权限",
         ),
+        Key::ErrNonLocalUri => (
+            "Only local files or folders are supported: {0}",
+            "仅支持本地文件或文件夹：{0}",
+        ),
+        Key::ErrInvalidUtf8Path => (
+            "File path is not valid UTF-8: {0}",
+            "文件路径不是有效的 UTF-8 编码：{0}",
+        ),
         Key::OpenFileErrorHeading => ("Unable to Open File", "无法打开文件"),
         Key::OpenFileErrorCloseBtn => ("Close", "关闭"),
         Key::FormatToolbarLabel => ("Format Toolbar", "格式工具栏"),
@@ -2263,6 +2273,8 @@ mod tests {
         Key::ErrFileMissing,
         Key::ErrNotFile,
         Key::ErrPermissionDenied,
+        Key::ErrNonLocalUri,
+        Key::ErrInvalidUtf8Path,
         Key::OpenFileErrorHeading,
         Key::OpenFileErrorCloseBtn,
         Key::FormatToolbarLabel,

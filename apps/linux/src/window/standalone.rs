@@ -111,6 +111,10 @@ impl StandaloneWatchBridge {
         )
     }
 
+    pub fn is_active(&self) -> bool {
+        self.waiter.is_some()
+    }
+
     pub fn close(&mut self) {
         self.queue.close();
         self.handle.close();
@@ -447,6 +451,8 @@ impl WindowInner {
         glib::MainContext::default().spawn_local(async move {
             let open_path = display_bg.clone();
             let load_result = gio::spawn_blocking(move || {
+                // F-12：先建立单文件非递归监听，再执行 session.initial()，彻底消除首读与建监听间的更新空窗。
+                let watch_handle = core_bg.watch_standalone_file(open_path.clone()).ok();
                 let session = core_bg
                     .open_standalone_document(open_path.clone())
                     .map_err(|e| e.to_string())?;
@@ -455,6 +461,8 @@ impl WindowInner {
                     if p.is_empty() { parent_fallback } else { p }
                 };
                 let initial = session.initial().map_err(|e| e.to_string())?;
+                let initial_stamp =
+                    crate::editor::save_sync::read_disk_stamp(&effective_parent, &open_path);
                 let text = initial.text.unwrap_or_default();
                 let initial_meta = (
                     initial.issue,
@@ -484,7 +492,6 @@ impl WindowInner {
                     dark,
                     main_thread,
                 })?;
-                let watch_handle = core_bg.watch_standalone_file(open_path).ok();
                 Ok::<_, String>((
                     session,
                     effective_parent,
@@ -494,6 +501,7 @@ impl WindowInner {
                     styles.packed_runs,
                     prepared,
                     watch_handle,
+                    initial_stamp,
                 ))
             })
             .await
@@ -518,6 +526,7 @@ impl WindowInner {
                     packed_runs,
                     prepared,
                     watch_handle,
+                    initial_stamp,
                 )) => {
                     let actual_kind = session_file_kind(&session);
                     let canonical = session.canonical_path();
@@ -567,9 +576,20 @@ impl WindowInner {
                         prepared,
                         content_width,
                     );
-                    if let Some(watch_handle) = watch_handle {
-                        win.attach_standalone_watch(watch_handle);
+                    if let Some(stamp) = initial_stamp
+                        && let Some(tab) = win.state.borrow().tabs.get(&display_bg)
+                    {
+                        tab.edit_state.borrow_mut().disk_stamp = Some(stamp);
                     }
+                    let watch_attached = match watch_handle {
+                        Some(handle) => win.attach_standalone_watch(handle),
+                        None => false,
+                    };
+                    if !watch_attached {
+                        win.start_standalone_disk_poll_timer();
+                    }
+                    // 挂监听/降级轮询完成后立即对账一次磁盘，捕获加载空窗内的外部替换（F-12）。
+                    let _ = win.maybe_refresh_tab(&display_bg);
                     win.sync_standalone_chrome_ui();
                     win.sync_active_tab_ui();
                     #[cfg(feature = "automation")]
@@ -608,8 +628,16 @@ impl WindowInner {
         });
     }
 
-    pub fn attach_standalone_watch(self: &Rc<Self>, handle: Arc<StandaloneFileWatchHandle>) {
+    pub fn attach_standalone_watch(
+        self: &Rc<Self>,
+        handle: Arc<StandaloneFileWatchHandle>,
+    ) -> bool {
         let (bridge, queue) = StandaloneWatchBridge::from_handle(handle);
+        if !bridge.is_active() {
+            let mut dead = bridge;
+            dead.close();
+            return false;
+        }
         let old = {
             let mut st = self.state.borrow_mut();
             if st.disposing {
@@ -635,6 +663,85 @@ impl WindowInner {
                 win.send_command(WindowCommand::StandaloneFileChanged);
             }
         });
+        true
+    }
+
+    /// 单文件监听或等待线程创建失败时的安全降级：仅轮询当前单文件元数据，绝不扫描父目录树（F-12）。
+    pub fn start_standalone_disk_poll_timer(self: &Rc<Self>) {
+        if !self.is_standalone() || self.state.borrow().disk_poll_source.is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let source_id = glib::timeout_add_seconds_local(2, move || {
+            let Some(win) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let (path, root, open_gen, disposing, inflight) = {
+                let st = win.state.borrow();
+                let Some(ref ctx) = st.standalone else {
+                    return glib::ControlFlow::Break;
+                };
+                (
+                    ctx.display_path_str(),
+                    ctx.parent_dir_str(),
+                    st.vault_open_gen,
+                    st.disposing,
+                    st.disk_poll_inflight,
+                )
+            };
+            if disposing {
+                return glib::ControlFlow::Break;
+            }
+            if inflight || path.is_empty() {
+                return glib::ControlFlow::Continue;
+            }
+            win.state.borrow_mut().disk_poll_inflight = true;
+            let weak_done = Rc::downgrade(&win);
+            glib::MainContext::default().spawn_local(async move {
+                let path_bg = path.clone();
+                let stamp = gio::spawn_blocking(move || {
+                    crate::editor::save_sync::read_disk_stamp(&root, &path_bg)
+                })
+                .await
+                .ok()
+                .flatten();
+                let Some(win) = weak_done.upgrade() else {
+                    return;
+                };
+                win.state.borrow_mut().disk_poll_inflight = false;
+                if win.state.borrow().disposing || win.state.borrow().vault_open_gen != open_gen {
+                    return;
+                }
+                let (known, issue, loaded) = {
+                    let st = win.state.borrow();
+                    let Some(tab) = st.tabs.get(&path) else {
+                        return;
+                    };
+                    let edit = tab.edit_state.borrow();
+                    (
+                        edit.disk_stamp,
+                        edit.issue,
+                        tab.source_loaded && tab.session.is_some(),
+                    )
+                };
+                if !loaded {
+                    return;
+                }
+                if crate::editor::save_sync::poll_detected_disk_change(known, stamp, issue) {
+                    let _ = win.maybe_refresh_tab_with_stamp(&path, stamp, true);
+                } else if known.is_none()
+                    && stamp.is_some()
+                    && let Some(tab) = win.state.borrow().tabs.get(&path)
+                {
+                    let mut edit = tab.edit_state.borrow_mut();
+                    if edit.disk_stamp.is_none() {
+                        edit.disk_stamp = stamp;
+                    }
+                }
+            });
+            glib::ControlFlow::Continue
+        });
+        self.state.borrow_mut().disk_poll_source = Some(source_id);
     }
 
     pub fn handle_standalone_file_changed(self: &Rc<Self>) {

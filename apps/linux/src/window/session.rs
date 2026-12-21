@@ -148,13 +148,26 @@ impl WindowBridge for WindowInnerBridge {
             if st.vault_ctx.is_some() && st.scan_complete {
                 true
             } else {
+                let bound_root = st
+                    .vault_root()
+                    .or_else(|| st.pending_vault_root.clone())
+                    .map(|r| {
+                        let p = PathBuf::from(&r);
+                        std::fs::canonicalize(&p).unwrap_or(p)
+                    });
                 if let Some(ref mut ov) = st.initial_tabs_override {
                     if !ov.tabs.iter().any(|t| t == relpath) {
                         ov.tabs.push(relpath.to_string());
                     }
                     ov.selected = Some(relpath.to_string());
-                } else if !st.pending_open_notes.iter().any(|p| p == relpath) {
-                    st.pending_open_notes.push(relpath.to_string());
+                    if st.initial_tabs_override_root.is_none() {
+                        st.initial_tabs_override_root = bound_root;
+                    }
+                } else {
+                    if !st.pending_open_notes.iter().any(|p| p == relpath) {
+                        st.pending_open_notes.push(relpath.to_string());
+                    }
+                    st.pending_open_notes_root = bound_root;
                 }
                 false
             }
@@ -172,6 +185,13 @@ impl WindowBridge for WindowInnerBridge {
             win.show_toast(message);
         }
     }
+
+    fn is_suppressing_session_save(&self) -> bool {
+        self.weak.upgrade().is_some_and(|win| {
+            let st = win.state.borrow();
+            !st.disposing && st.suppressing_session_save
+        })
+    }
 }
 
 impl WindowInner {
@@ -179,7 +199,28 @@ impl WindowInner {
         if self.is_standalone() {
             return None;
         }
-        let vault_root = self.state.borrow().vault_root()?;
+        let st = self.state.borrow();
+        let vault_root = st.vault_root().or_else(|| st.pending_vault_root.clone())?;
+        if st.vault_ctx.is_none() {
+            let (tabs, selected, views) = if let Some(ref ov) = st.initial_tabs_override {
+                (ov.tabs.clone(), ov.selected.clone(), ov.views.clone())
+            } else {
+                (
+                    st.pending_open_notes.clone(),
+                    st.pending_open_notes.first().cloned(),
+                    HashMap::new(),
+                )
+            };
+            return Some(WindowSessionEntry {
+                id: st.window_id.clone(),
+                path: vault_root,
+                tabs,
+                selected,
+                views,
+                is_automation: self.options.has_automation_mode(),
+            });
+        }
+        drop(st);
         let selected = self.active_tab_path();
         let n_pages = self.tab_view.n_pages();
         let st = self.state.borrow();
@@ -227,7 +268,12 @@ impl WindowInner {
         };
         let (services, vault_root) = {
             let st = self.state.borrow();
-            (st.services.clone(), st.vault_root())
+            (
+                st.services
+                    .clone()
+                    .or_else(|| crate::services::app_services::peek_shared_app_services(&app)),
+                st.vault_root().or_else(|| st.pending_vault_root.clone()),
+            )
         };
         let opts = CliOptions {
             vault: vault_override.or_else(|| vault_root.map(PathBuf::from)),
@@ -264,6 +310,9 @@ impl WindowInner {
         let Some(services) = services else {
             return;
         };
+        if services.windows.any_window_suppressing_session_save() {
+            return;
+        }
         let entries = services.windows.collect_session_entries();
         write_session_entries_to_core(&services.core, &entries);
     }
@@ -304,18 +353,43 @@ pub fn write_session_entries_to_core(
     let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&existing_json) else {
         return;
     };
+    let existing_by_id: HashMap<String, serde_json::Value> = root
+        .get("windows")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.to_string();
+                    Some((id, item.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let saved_windows: Vec<serde_json::Value> = entries
         .iter()
         .map(|entry| {
+            let prev = existing_by_id.get(&entry.id);
+            let frame = prev
+                .and_then(|p| p.get("frame"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let visible = prev
+                .and_then(|p| p.get("visible"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let layout = prev
+                .and_then(|p| p.get("layout"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
             serde_json::json!({
                 "id": entry.id,
                 "path": entry.path,
                 "tabs": entry.tabs,
                 "selected": entry.selected,
                 "views": entry.views,
-                "frame": serde_json::Value::Null,
-                "visible": serde_json::Value::Null,
-                "layout": serde_json::Value::Null,
+                "frame": frame,
+                "visible": visible,
+                "layout": layout,
             })
         })
         .collect();
@@ -334,27 +408,65 @@ pub fn launch_initial_windows(app: &adw::Application, opts: CliOptions) {
     launch_initial_windows_with_shared(app, opts, &shared);
 }
 
-pub fn launch_initial_windows_with_shared(
+fn launch_initial_windows_with_ready_services(
     app: &adw::Application,
     opts: CliOptions,
-    shared_services: &RefCell<Option<Arc<AppServices>>>,
+    services: Arc<AppServices>,
+    font_warning: Option<String>,
 ) {
-    #[cfg(feature = "automation")]
-    if opts.restore_session_json.is_some() {
-        crate::automation::l3_terminal_agent::execute_session_restore_check(app, opts);
+    services.ensure_dark_listener();
+    services.config.ensure_monitor_and_css();
+
+    if let Some(scheme) = opts.color_scheme {
+        crate::window::actions::apply_color_scheme(scheme);
+    } else if app.windows().is_empty() {
+        crate::window::actions::apply_color_scheme(
+            crate::services::ui_prefs::load_color_scheme_with_core(&services.core),
+        );
+    }
+
+    if opts.vault.is_some() || opts.has_automation_mode() {
+        let mut vault_opts = opts.clone();
+        vault_opts.open_targets.clear();
+        let win = HortusWindow::new_with_services(app, vault_opts, Some(Arc::clone(&services)));
+        win.present();
+        if let Some(warn) = font_warning {
+            win.inner
+                .show_toast(&crate::i18n::fmt1(crate::i18n::Key::ToastKatexNotice, warn));
+        }
+        if !opts.open_targets.is_empty() {
+            let mut target_opts = opts.clone();
+            target_opts.vault = None;
+            target_opts.open_notes.clear();
+            let report = crate::window::open_router::route_open_targets(
+                app,
+                &opts.open_targets,
+                Some(Arc::clone(&services)),
+                &target_opts,
+            );
+            crate::window::open_router::present_routing_errors(
+                app,
+                &report,
+                !opts.has_automation_mode(),
+            );
+        }
         return;
     }
 
     if !opts.open_targets.is_empty() {
-        let existing = shared_services.borrow().clone();
         let report = crate::window::open_router::route_open_targets(
             app,
             &opts.open_targets,
-            existing,
+            Some(Arc::clone(&services)),
             &opts,
         );
-        if let Some(svcs) = report.services.as_ref() {
-            *shared_services.borrow_mut() = Some(Arc::clone(svcs));
+        if let Some(warn) = font_warning {
+            let _ = services
+                .windows
+                .show_toast_on_any_window(&crate::i18n::fmt1(
+                    crate::i18n::Key::ToastKatexNotice,
+                    warn,
+                ));
         }
         crate::window::open_router::present_routing_errors(
             app,
@@ -364,37 +476,14 @@ pub fn launch_initial_windows_with_shared(
         return;
     }
 
-    if opts.vault.is_some() || opts.has_automation_mode() {
-        let existing = shared_services.borrow().clone();
-        let win = HortusWindow::new_with_services(app, opts, existing);
-        win.present();
-        return;
-    }
-
-    let services = if let Some(existing) = shared_services.borrow().clone() {
-        existing
-    } else {
-        let Ok((svcs, _)) = AppServices::init_blocking() else {
-            let win = HortusWindow::new(app, opts);
-            win.present();
-            return;
-        };
-        *shared_services.borrow_mut() = Some(Arc::clone(&svcs));
-        svcs
-    };
-    services.ensure_dark_listener();
-    services.config.ensure_monitor_and_css();
-
-    if opts.color_scheme.is_none() {
-        crate::window::actions::apply_color_scheme(
-            crate::services::ui_prefs::load_color_scheme_with_core(&services.core),
-        );
-    }
-
     let saved = parse_restorable_entries(&services.core);
     if saved.is_empty() {
-        let win = HortusWindow::new_with_services(app, opts, Some(services));
+        let win = HortusWindow::new_with_services(app, opts, Some(Arc::clone(&services)));
         win.present();
+        if let Some(warn) = font_warning {
+            win.inner
+                .show_toast(&crate::i18n::fmt1(crate::i18n::Key::ToastKatexNotice, warn));
+        }
         return;
     }
 
@@ -402,10 +491,15 @@ pub fn launch_initial_windows_with_shared(
         crate::window::shell::bump_next_window_id(&entry.id);
     }
 
+    let mut restored_windows = Vec::with_capacity(saved.len());
     for entry in saved {
         let vault_path = PathBuf::from(&entry.path);
+        let canon_vault = std::fs::canonicalize(&vault_path).unwrap_or_else(|_| vault_path.clone());
         let win_opts = CliOptions {
             vault: Some(vault_path.clone()),
+            width: opts.width,
+            height: opts.height,
+            color_scheme: opts.color_scheme,
             ..Default::default()
         };
         let valid_tabs: Vec<String> = entry
@@ -420,14 +514,68 @@ pub fn launch_initial_windows_with_shared(
         {
             let mut st = win.inner.state.borrow_mut();
             st.window_id = entry.id;
+            st.pending_vault_root = Some(entry.path);
+            st.suppressing_session_save = true;
+            st.initial_tabs_override_root = Some(canon_vault);
             st.initial_tabs_override = Some(RestoredTabsOverride {
                 tabs: valid_tabs,
                 selected,
                 views: entry.views,
             });
         }
-        win.present();
+        restored_windows.push(win);
     }
+
+    for (idx, win) in restored_windows.into_iter().enumerate() {
+        win.present();
+        if idx == 0
+            && let Some(ref warn) = font_warning
+        {
+            win.inner
+                .show_toast(&crate::i18n::fmt1(crate::i18n::Key::ToastKatexNotice, warn));
+        }
+    }
+}
+
+pub fn launch_initial_windows_with_shared(
+    app: &adw::Application,
+    opts: CliOptions,
+    shared_services: &RefCell<Option<Arc<AppServices>>>,
+) {
+    #[cfg(feature = "automation")]
+    if opts.restore_session_json.is_some() {
+        crate::automation::l3_terminal_agent::execute_session_restore_check(app, opts);
+        return;
+    }
+
+    let existing = shared_services
+        .borrow()
+        .clone()
+        .or_else(|| crate::services::app_services::peek_shared_app_services(app));
+    if let Some(svcs) = existing {
+        crate::services::app_services::register_shared_app_services(app, Arc::clone(&svcs));
+        launch_initial_windows_with_ready_services(app, opts, svcs, None);
+        return;
+    }
+
+    if (opts.vault.is_some() || opts.has_automation_mode()) && opts.open_targets.is_empty() {
+        let win = HortusWindow::new_with_services(app, opts, None);
+        win.present();
+        return;
+    }
+
+    let app_clone = app.clone();
+    crate::services::app_services::request_shared_app_services(app, move |res| match res {
+        Ok((svcs, font_warning)) => {
+            launch_initial_windows_with_ready_services(&app_clone, opts, svcs, font_warning);
+        }
+        Err(err) => {
+            let win = HortusWindow::new(&app_clone, opts);
+            win.present();
+            win.inner
+                .show_toast(&crate::i18n::fmt1(crate::i18n::Key::ToastInitFailed, err));
+        }
+    });
 }
 
 pub fn parse_restorable_entries(core: &hortus_ffi::WorkspaceCore) -> Vec<SavedWindowEntry> {

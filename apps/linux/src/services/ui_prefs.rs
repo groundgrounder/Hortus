@@ -200,6 +200,76 @@ fn format_linux_prefs_with_show_format_toolbar(existing: Option<&str>, show: boo
 const AGENT_PREFIX: &str = "agent_controls_";
 static PREFS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+struct PrefsFileLock<'a> {
+    _in_process: std::sync::MutexGuard<'a, ()>,
+    #[cfg(unix)]
+    lock_file: std::fs::File,
+}
+
+impl<'a> PrefsFileLock<'a> {
+    fn acquire(path: &Path) -> Result<Self, String> {
+        let in_process = PREFS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let parent = path
+                .parent()
+                .ok_or_else(|| format!("invalid prefs path: {}", path.display()))?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let lock_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| format!(".{n}.lock"))
+                .unwrap_or_else(|| format!(".{LINUX_PREFS_FILE}.lock"));
+            let lock_path = parent.join(lock_name);
+            let lock_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| e.to_string())?;
+            let fd = lock_file.as_raw_fd();
+            loop {
+                // SAFETY: `fd` is an open file descriptor owned by `lock_file`.
+                let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err.to_string());
+            }
+            Ok(Self {
+                _in_process: in_process,
+                lock_file,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Ok(Self {
+                _in_process: in_process,
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrefsFileLock<'_> {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `self.lock_file` is open and locked with `LOCK_EX`.
+        unsafe {
+            let _ = libc::flock(self.lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct AgentChoices {
     pub model: Option<String>,
@@ -258,7 +328,7 @@ pub fn load_agent_choices(path: &Path, id: &str) -> AgentChoices {
 }
 
 pub fn save_agent_choices(path: &Path, id: &str, choices: &AgentChoices) -> Result<(), String> {
-    let _guard = PREFS_WRITE.lock().unwrap();
+    let _guard = PrefsFileLock::acquire(path)?;
     let raw = read_valid_prefs(path)?;
     let values = serde_json::to_string(&[
         choices.model.as_deref().unwrap_or_default(),
@@ -276,7 +346,7 @@ pub fn save_agent_choices(path: &Path, id: &str, choices: &AgentChoices) -> Resu
 }
 
 pub fn save_show_format_toolbar_to(path: &Path, show: bool) -> Result<(), String> {
-    let _guard = PREFS_WRITE.lock().unwrap();
+    let _guard = PrefsFileLock::acquire(path)?;
     let raw = read_valid_prefs(path)?;
     let content = format_linux_prefs_with_show_format_toolbar(Some(&raw), show);
     atomic_write_prefs(path, &content)

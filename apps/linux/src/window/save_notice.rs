@@ -297,10 +297,11 @@ impl WindowInner {
             else {
                 return;
             };
-            let queued = {
+            let (queued, needs_external_recheck) = {
                 let mut edit = edit_state.borrow_mut();
                 edit.save_inflight = false;
-                edit.save_queued.take()
+                let recheck = std::mem::take(&mut edit.pending_external_recheck);
+                (edit.save_queued.take(), recheck)
             };
             match outcome {
                 Ok((Ok(mut update), saved_stamp)) => {
@@ -326,6 +327,8 @@ impl WindowInner {
                         win.request_save(&path_now, q_choice, q_announce);
                     } else if !seq_matches {
                         win.request_save(&path_now, SaveChoice::Normal, false);
+                    } else if needs_external_recheck {
+                        let _ = win.maybe_refresh_tab(&path_now);
                     }
                 }
                 Ok((Err(err), _)) => {
@@ -337,6 +340,8 @@ impl WindowInner {
                     win.update_tab_notice(&path_now);
                     if let Some((q_choice, q_announce)) = queued {
                         win.request_save(&path_now, q_choice, q_announce);
+                    } else if needs_external_recheck {
+                        let _ = win.maybe_refresh_tab(&path_now);
                     }
                 }
                 Err(_) => {
@@ -348,6 +353,8 @@ impl WindowInner {
                     win.update_tab_notice(&path_now);
                     if let Some((q_choice, q_announce)) = queued {
                         win.request_save(&path_now, q_choice, q_announce);
+                    } else if needs_external_recheck {
+                        let _ = win.maybe_refresh_tab(&path_now);
                     }
                 }
             }

@@ -59,54 +59,124 @@ pub trait WindowBridge {
     }
 
     fn show_toast_message(&self, _message: &str) {}
+
+    fn is_suppressing_session_save(&self) -> bool {
+        false
+    }
 }
 
 struct WindowEntry {
     id: u64,
+    token: u64,
     bridge: Rc<dyn WindowBridge>,
 }
 
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WINDOW_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WINDOW_TOKEN: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
-    static WINDOW_ENTRIES: RefCell<Vec<WindowEntry>> = const { RefCell::new(Vec::new()) };
+    static WINDOW_REGISTRIES: RefCell<HashMap<u64, Vec<WindowEntry>>> =
+        RefCell::new(HashMap::new());
 }
 
-/// 存活窗口弱注册表：仅保存弱桥接，窗口关闭/析构时自动注销并回收。
-#[derive(Default)]
+/// 存活窗口弱注册表：每个实例拥有独立存储槽与单调令牌，避免多注册表 ID 碰撞；
+/// 仅保存弱桥接，窗口关闭/析构时自动注销并回收。
 pub struct WindowRegistry {
-    next_id: AtomicU64,
+    registry_id: u64,
+}
+
+impl Default for WindowRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for WindowRegistry {
+    fn drop(&mut self) {
+        let reg_id = self.registry_id;
+        let _ = WINDOW_REGISTRIES.try_with(|map| {
+            map.borrow_mut().remove(&reg_id);
+        });
+    }
 }
 
 impl WindowRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            registry_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+        }
     }
 
     pub fn allocate_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+        NEXT_WINDOW_ENTRY_ID.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn register(&self, id: u64, bridge: impl WindowBridge + 'static) {
+        let _ = self.register_with_token(id, bridge);
+    }
+
+    pub fn register_with_token(&self, id: u64, bridge: impl WindowBridge + 'static) -> u64 {
+        let token = NEXT_WINDOW_TOKEN.fetch_add(1, Ordering::Relaxed);
         let bridge: Rc<dyn WindowBridge> = Rc::new(bridge);
-        WINDOW_ENTRIES.with(|list| {
-            let mut entries = list.borrow_mut();
+        let reg_id = self.registry_id;
+        WINDOW_REGISTRIES.with(|map| {
+            let mut guard = map.borrow_mut();
+            let entries = guard.entry(reg_id).or_default();
             entries.retain(|e| e.bridge.is_alive() && e.id != id);
-            entries.push(WindowEntry { id, bridge });
+            entries.push(WindowEntry { id, token, bridge });
         });
+        token
     }
 
     pub fn unregister(&self, id: u64) {
-        WINDOW_ENTRIES.with(|list| {
-            list.borrow_mut().retain(|e| e.id != id);
+        let reg_id = self.registry_id;
+        WINDOW_REGISTRIES.with(|map| {
+            if let Some(entries) = map.borrow_mut().get_mut(&reg_id) {
+                entries.retain(|e| e.id != id);
+            }
         });
     }
 
-    pub fn broadcast_dark_changed(&self) {
-        let bridges: Vec<Rc<dyn WindowBridge>> = WINDOW_ENTRIES.with(|list| {
-            let mut entries = list.borrow_mut();
+    pub fn unregister_checked(&self, id: u64, token: u64) {
+        let reg_id = self.registry_id;
+        WINDOW_REGISTRIES.with(|map| {
+            if let Some(entries) = map.borrow_mut().get_mut(&reg_id) {
+                entries.retain(|e| !(e.id == id && e.token == token));
+            }
+        });
+    }
+
+    fn live_bridges(&self) -> Vec<Rc<dyn WindowBridge>> {
+        let reg_id = self.registry_id;
+        WINDOW_REGISTRIES.with(|map| {
+            let mut guard = map.borrow_mut();
+            let Some(entries) = guard.get_mut(&reg_id) else {
+                return Vec::new();
+            };
             entries.retain(|e| e.bridge.is_alive());
             entries.iter().map(|e| Rc::clone(&e.bridge)).collect()
-        });
-        for bridge in bridges {
+        })
+    }
+
+    fn live_bridges_except(&self, exclude_id: Option<u64>) -> Vec<Rc<dyn WindowBridge>> {
+        let reg_id = self.registry_id;
+        WINDOW_REGISTRIES.with(|map| {
+            let mut guard = map.borrow_mut();
+            let Some(entries) = guard.get_mut(&reg_id) else {
+                return Vec::new();
+            };
+            entries.retain(|e| e.bridge.is_alive());
+            entries
+                .iter()
+                .filter(|e| Some(e.id) != exclude_id)
+                .map(|e| Rc::clone(&e.bridge))
+                .collect()
+        })
+    }
+
+    pub fn broadcast_dark_changed(&self) {
+        for bridge in self.live_bridges() {
             if bridge.is_alive() {
                 bridge.on_dark_changed();
             }
@@ -114,12 +184,7 @@ impl WindowRegistry {
     }
 
     pub fn broadcast_config_changed(&self, config: &ConfigSnapshot) {
-        let bridges: Vec<Rc<dyn WindowBridge>> = WINDOW_ENTRIES.with(|list| {
-            let mut entries = list.borrow_mut();
-            entries.retain(|e| e.bridge.is_alive());
-            entries.iter().map(|e| Rc::clone(&e.bridge)).collect()
-        });
-        for bridge in bridges {
+        for bridge in self.live_bridges() {
             if bridge.is_alive() {
                 bridge.on_config_changed(config);
             }
@@ -132,16 +197,7 @@ impl WindowRegistry {
         vault_root: &str,
         paths: &[String],
     ) {
-        let bridges: Vec<Rc<dyn WindowBridge>> = WINDOW_ENTRIES.with(|list| {
-            let mut entries = list.borrow_mut();
-            entries.retain(|e| e.bridge.is_alive());
-            entries
-                .iter()
-                .filter(|e| Some(e.id) != source_window_id)
-                .map(|e| Rc::clone(&e.bridge))
-                .collect()
-        });
-        for bridge in bridges {
+        for bridge in self.live_bridges_except(source_window_id) {
             if bridge.is_alive() {
                 bridge.on_vault_written(vault_root, paths);
             }
@@ -157,16 +213,7 @@ impl WindowRegistry {
         if renames.is_empty() {
             return;
         }
-        let bridges: Vec<Rc<dyn WindowBridge>> = WINDOW_ENTRIES.with(|list| {
-            let mut entries = list.borrow_mut();
-            entries.retain(|e| e.bridge.is_alive());
-            entries
-                .iter()
-                .filter(|e| Some(e.id) != source_window_id)
-                .map(|e| Rc::clone(&e.bridge))
-                .collect()
-        });
-        for bridge in bridges {
+        for bridge in self.live_bridges_except(source_window_id) {
             if bridge.is_alive() {
                 bridge.on_vault_renamed(vault_root, renames);
             }
@@ -188,25 +235,18 @@ impl WindowRegistry {
         false
     }
 
+    pub fn any_window_suppressing_session_save(&self) -> bool {
+        self.live_bridges()
+            .into_iter()
+            .any(|bridge| bridge.is_suppressing_session_save())
+    }
+
     pub fn collect_session_entries(&self) -> Vec<WindowSessionEntry> {
-        let bridges: Vec<Rc<dyn WindowBridge>> = WINDOW_ENTRIES.with(|list| {
-            let mut entries = list.borrow_mut();
-            entries.retain(|e| e.bridge.is_alive());
-            entries.iter().map(|e| Rc::clone(&e.bridge)).collect()
-        });
-        bridges
+        self.live_bridges()
             .into_iter()
             .filter_map(|bridge| bridge.session_entry())
             .filter(|entry| !entry.is_automation)
             .collect()
-    }
-
-    fn live_bridges(&self) -> Vec<Rc<dyn WindowBridge>> {
-        WINDOW_ENTRIES.with(|list| {
-            let mut entries = list.borrow_mut();
-            entries.retain(|e| e.bridge.is_alive());
-            entries.iter().map(|e| Rc::clone(&e.bridge)).collect()
-        })
     }
 
     /// 激活已打开指定规范目录的文件夹窗口（可选打开库内相对路径笔记）。
@@ -267,13 +307,10 @@ impl WindowRegistry {
         }
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
+    #[cfg_attr(not(feature = "automation"), allow(dead_code))]
     pub fn live_count(&self) -> usize {
-        WINDOW_ENTRIES.with(|list| {
-            let mut entries = list.borrow_mut();
-            entries.retain(|e| e.bridge.is_alive());
-            entries.len()
-        })
+        self.live_bridges().len()
     }
 }
 

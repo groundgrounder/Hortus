@@ -153,7 +153,9 @@ impl HortusWindow {
             .build();
 
         if let Some(scheme) = options.color_scheme {
-            apply_color_scheme(scheme);
+            if crate::window::actions::current_color_scheme() != scheme {
+                apply_color_scheme(scheme);
+            }
         } else if app.windows().is_empty() {
             let saved = preloaded_services
                 .as_ref()
@@ -426,11 +428,12 @@ impl HortusWindow {
         );
         init_state.show_format_toolbar = initial_show_format_toolbar;
         init_state.standalone = standalone_ctx;
-        if !is_standalone {
-            init_state.pending_vault_root = options
-                .vault
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned());
+        if !is_standalone && let Some(ref vault) = options.vault {
+            let canon = std::fs::canonicalize(vault).unwrap_or_else(|_| vault.clone());
+            init_state.pending_vault_root = Some(vault.to_string_lossy().into_owned());
+            if !init_state.pending_open_notes.is_empty() {
+                init_state.pending_open_notes_root = Some(canon);
+            }
         }
         let state = Rc::new(RefCell::new(init_state));
 
@@ -671,6 +674,7 @@ impl WindowInner {
                 st.self_keepalive.take(),
                 st.services.take(),
                 st.window_reg_id.take(),
+                st.window_reg_token.take(),
                 st.vault_ctx.take(),
                 st.vault_sub_id.take(),
                 std::mem::take(&mut st.tabs),
@@ -683,6 +687,7 @@ impl WindowInner {
             keepalive,
             services,
             reg_id,
+            reg_token,
             vault_ctx,
             vault_sub_id,
             tabs,
@@ -706,7 +711,11 @@ impl WindowInner {
         }
         drop(vault_ctx);
         if let (Some(svcs), Some(id)) = (services, reg_id) {
-            svcs.windows.unregister(id);
+            if let Some(token) = reg_token {
+                svcs.windows.unregister_checked(id, token);
+            } else {
+                svcs.windows.unregister(id);
+            }
         }
         for (_, tab) in tabs {
             tab.mode_anchor.cancel();

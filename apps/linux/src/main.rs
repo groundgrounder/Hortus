@@ -30,10 +30,11 @@ use std::sync::Arc;
 
 fn main() -> std::process::ExitCode {
     platform::fonts::mark_main_thread();
-    let argv0 = std::env::args()
+    let argv0 = std::env::args_os()
         .next()
+        .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "hortus-gtk".to_string());
-    let options = match CliOptions::parse(std::env::args()) {
+    let options = match CliOptions::parse_os(std::env::args_os()) {
         Ok(opts) => opts,
         Err(err) => {
             eprintln!("{err}");
@@ -83,30 +84,69 @@ fn main() -> std::process::ExitCode {
         app.connect_open(move |app, files, _hint| {
             platform::style::install_css();
             let opts_template = opts_open.borrow_mut().take().unwrap_or_default();
-            let targets: Vec<std::path::PathBuf> = files
-                .iter()
-                .filter_map(|file| {
-                    file.path()
-                        .or_else(|| core::cli::parse_open_target(file.uri().as_str()).ok())
-                })
-                .collect();
-            if targets.is_empty() {
+            let (targets, rejected_uris) = window::open_router::classify_open_files(files);
+            if targets.is_empty() && rejected_uris.is_empty() {
                 if let Some(win) = app.active_window() {
                     win.present();
                 }
                 return;
             }
-            let existing = svcs_open.borrow().clone();
-            let report =
-                window::open_router::route_open_targets(app, &targets, existing, &opts_template);
-            if let Some(svcs) = report.services.as_ref() {
-                *svcs_open.borrow_mut() = Some(Arc::clone(svcs));
+            let existing = svcs_open
+                .borrow()
+                .clone()
+                .or_else(|| services::app_services::peek_shared_app_services(app));
+            if let Some(svcs) = existing {
+                let mut report = window::open_router::route_open_targets(
+                    app,
+                    &targets,
+                    Some(Arc::clone(&svcs)),
+                    &opts_template,
+                );
+                window::open_router::append_rejected_uris(&mut report, &rejected_uris);
+                window::open_router::present_routing_errors(
+                    app,
+                    &report,
+                    !opts_template.has_automation_mode(),
+                );
+                return;
             }
-            window::open_router::present_routing_errors(
-                app,
-                &report,
-                !opts_template.has_automation_mode(),
-            );
+            let app_clone = app.clone();
+            let svcs_done = Rc::clone(&svcs_open);
+            services::app_services::request_shared_app_services(app, move |res| match res {
+                Ok((svcs, font_warning)) => {
+                    *svcs_done.borrow_mut() = Some(Arc::clone(&svcs));
+                    let mut report = window::open_router::route_open_targets(
+                        &app_clone,
+                        &targets,
+                        Some(Arc::clone(&svcs)),
+                        &opts_template,
+                    );
+                    window::open_router::append_rejected_uris(&mut report, &rejected_uris);
+                    if let Some(warn) = font_warning {
+                        let _ = svcs.windows.show_toast_on_any_window(&crate::i18n::fmt1(
+                            crate::i18n::Key::ToastKatexNotice,
+                            warn,
+                        ));
+                    }
+                    window::open_router::present_routing_errors(
+                        &app_clone,
+                        &report,
+                        !opts_template.has_automation_mode(),
+                    );
+                }
+                Err(err) => {
+                    let mut report = window::open_router::OpenRoutingReport::failed_init(
+                        &targets,
+                        crate::i18n::fmt1(crate::i18n::Key::ToastInitFailed, err),
+                    );
+                    window::open_router::append_rejected_uris(&mut report, &rejected_uris);
+                    window::open_router::present_routing_errors(
+                        &app_clone,
+                        &report,
+                        !opts_template.has_automation_mode(),
+                    );
+                }
+            });
         });
     }
 
@@ -117,7 +157,7 @@ fn main() -> std::process::ExitCode {
         gtk_args.push(argv0);
         gtk_args.push("--".to_string());
         for target in initial_open_targets {
-            gtk_args.push(target.to_string_lossy().into_owned());
+            gtk_args.push(core::cli::encode_local_file_uri(&target));
         }
         app.run_with_args(&gtk_args);
     }

@@ -205,6 +205,19 @@ impl WindowInner {
                         crate::i18n::Key::OpenNoteFailed,
                         &localized_err,
                     ));
+                    let finished_restore = {
+                        let mut st = win.state.borrow_mut();
+                        st.restoring_expected_tabs.remove(&rel);
+                        if st.suppressing_session_save && st.restoring_expected_tabs.is_empty() {
+                            st.suppressing_session_save = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if finished_restore {
+                        win.persist_window_session();
+                    }
                     #[cfg(feature = "automation")]
                     crate::automation::maybe_schedule_automation(&win);
                 }
@@ -690,7 +703,15 @@ impl WindowInner {
         let default_edit = services.config.snapshot().default_view == "editing";
         let (pending_heading, pending_scroll, viewport, old, edit_launch) = {
             let mut st = self.state.borrow_mut();
-            let view_override = st.initial_tab_views.remove(rel);
+            let view_override = if st.initial_tab_views_open_gen == vault_open_gen {
+                st.initial_tab_views.remove(rel)
+            } else {
+                None
+            };
+            st.restoring_expected_tabs.remove(rel);
+            if st.suppressing_session_save && st.restoring_expected_tabs.is_empty() {
+                st.suppressing_session_save = false;
+            }
             let want_edit = if is_standalone {
                 true
             } else {

@@ -8,6 +8,7 @@
 use crate::core::CliOptions;
 use crate::services::AppServices;
 use crate::window::HortusWindow;
+use gtk4::gio;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use std::path::{Path, PathBuf};
@@ -42,9 +43,46 @@ impl OpenRoutingReport {
         }
     }
 
-    fn push_error(&mut self, target: PathBuf, message: String) {
+    pub fn failed_init(targets: &[PathBuf], msg: String) -> Self {
+        let mut report = Self::new(None);
+        for target in targets {
+            report.push_error(target.clone(), msg.clone());
+        }
+        report
+    }
+
+    pub(crate) fn push_error(&mut self, target: PathBuf, message: String) {
         self.errors.push(message.clone());
         self.outcomes.push(RouteOutcome::Failed { target, message });
+    }
+}
+
+/// 将 `GApplication::open` 传入的一批 `GFile` 分流为本地路径与被拒绝的非本地 URI（如 `smb://`/`sftp://`/`http://`）。
+pub fn classify_open_files(files: &[gio::File]) -> (Vec<PathBuf>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut rejected = Vec::new();
+    for file in files {
+        if let Some(path) = file.path() {
+            targets.push(path);
+            continue;
+        }
+        let uri = file.uri();
+        if uri.starts_with("file://")
+            && let Ok(path) = crate::core::cli::decode_file_uri(uri.as_str())
+        {
+            targets.push(path);
+        } else if !uri.is_empty() {
+            rejected.push(uri.to_string());
+        }
+    }
+    (targets, rejected)
+}
+
+/// 将被拒绝的非本地 URI 合并进 `OpenRoutingReport.errors`，确保界面明确提示用户。
+pub fn append_rejected_uris(report: &mut OpenRoutingReport, rejected_uris: &[String]) {
+    for uri in rejected_uris {
+        let msg = crate::i18n::fmt1(crate::i18n::Key::ErrNonLocalUri, uri);
+        report.push_error(PathBuf::from(uri), msg);
     }
 }
 
@@ -105,6 +143,12 @@ pub fn route_open_targets(
     let mut report = OpenRoutingReport::new(Some(Arc::clone(&services)));
     for raw_target in targets {
         let display_path = std::path::absolute(raw_target).unwrap_or_else(|_| raw_target.clone());
+        if display_path.to_str().is_none() {
+            let msg =
+                crate::i18n::fmt1(crate::i18n::Key::ErrInvalidUtf8Path, display_path.display());
+            report.push_error(display_path, msg);
+            continue;
+        }
         let meta = match std::fs::metadata(&display_path) {
             Ok(meta) => meta,
             Err(err) => {
@@ -126,6 +170,12 @@ pub fn route_open_targets(
         if meta.is_dir() {
             let canonical_dir =
                 std::fs::canonicalize(&display_path).unwrap_or_else(|_| display_path.clone());
+            if canonical_dir.to_str().is_none() {
+                let msg =
+                    crate::i18n::fmt1(crate::i18n::Key::ErrInvalidUtf8Path, display_path.display());
+                report.push_error(display_path, msg);
+                continue;
+            }
             if services
                 .windows
                 .activate_folder_window(&canonical_dir, None)
@@ -136,6 +186,7 @@ pub fn route_open_targets(
             } else {
                 let mut win_opts = opts_template.clone();
                 win_opts.vault = Some(display_path.clone());
+                win_opts.open_notes.clear();
                 win_opts.open_targets.clear();
                 let win =
                     HortusWindow::new_with_services(app, win_opts, Some(Arc::clone(&services)));
@@ -175,6 +226,12 @@ pub fn route_open_targets(
                 continue;
             }
         };
+        if target.canonical_path.to_str().is_none() || target.parent_dir.to_str().is_none() {
+            let msg =
+                crate::i18n::fmt1(crate::i18n::Key::ErrInvalidUtf8Path, display_path.display());
+            report.push_error(display_path, msg);
+            continue;
+        }
 
         // 3. 校验可读权限（只读文件可读应正常进入只读锁定态，不可读文件拒绝并明确提示）
         if let Err(err) = std::fs::File::open(&target.canonical_path) {
@@ -204,6 +261,7 @@ pub fn route_open_targets(
         // 5. 独立轻量编辑窗口（一文件一窗）
         let mut win_opts = opts_template.clone();
         win_opts.vault = None;
+        win_opts.open_notes.clear();
         win_opts.open_targets.clear();
         let canonical = target.canonical_path.clone();
         let win = HortusWindow::new_standalone(app, target, win_opts, Some(Arc::clone(&services)));

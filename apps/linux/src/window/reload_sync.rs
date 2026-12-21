@@ -724,6 +724,9 @@ impl WindowInner {
                 current_stamp,
             );
             if !refresh {
+                if edit.save_inflight {
+                    edit.pending_external_recheck = true;
+                }
                 if current_stamp.is_some() && edit.last_saved_stamp == current_stamp {
                     edit.disk_stamp = current_stamp;
                 }
