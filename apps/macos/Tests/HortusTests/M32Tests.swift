@@ -199,8 +199,8 @@ struct M32Tests {
         // 5. 触发笔记标签右键「关闭标签页」只关被点笔记，不动任何侧栏工具
         let toolsBeforeNoteClose = Set(layout.staticTools)
         let betaMenu = betaButton.contextMenu()
-        #expect(betaMenu.items[0].title == L10n.string("Close Tab"))
-        betaMenu.performActionForItem(at: 0)
+        let closeTabIndex = try #require(betaMenu.items.firstIndex { $0.title == L10n.string("Close Tab") })
+        betaMenu.performActionForItem(at: closeTabIndex)
         for _ in 0..<200 where workspace.tabs.count > 1 {
             try await Task.sleep(for: .milliseconds(10))
         }

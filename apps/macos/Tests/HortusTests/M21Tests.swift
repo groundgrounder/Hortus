@@ -330,13 +330,20 @@ struct M21Tests {
 
         let menu = try #require(button.menu(for: rightClickEvent()))
         let titles = menu.items.filter { !$0.isSeparatorItem }.map(\.title)
-        #expect(titles == [L10n.string("Close Tab"), L10n.string("Close Other Tabs"), L10n.string("Close All Tabs")])
-        #expect(menu.items[1].isEnabled)
+        #expect(titles == [
+            L10n.string("Split Right"),
+            L10n.string("Close Tab"),
+            L10n.string("Close Other Tabs"),
+            L10n.string("Close All Tabs"),
+        ])
+        let closeIndex = try #require(menu.items.firstIndex { $0.title == L10n.string("Close Tab") })
+        let closeOthersIndex = try #require(menu.items.firstIndex { $0.title == L10n.string("Close Other Tabs") })
+        #expect(menu.items[closeOthersIndex].isEnabled)
         // 右键本身不选中、不拖拽标签。
         #expect(workspace.selected == "a.md")
         #expect(application.tabDrags.isEmpty)
 
-        menu.performActionForItem(at: 0)
+        menu.performActionForItem(at: closeIndex)
         try await settle { workspace.tabs.map(\.path) == ["a.md", "b.md"] && !workspace.preparingClose }
         #expect(workspace.tabs.map(\.path) == ["a.md", "b.md"])
         #expect(workspace.selected == "a.md")
@@ -349,8 +356,9 @@ struct M21Tests {
         workspace.selected = "a.md"
         let button = tabButton(workspace, path: "c.md")
         let menu = try #require(button.menu(for: rightClickEvent()))
+        let closeOthersIndex = try #require(menu.items.firstIndex { $0.title == L10n.string("Close Other Tabs") })
 
-        menu.performActionForItem(at: 1)
+        menu.performActionForItem(at: closeOthersIndex)
         try await settle { workspace.tabs.map(\.path) == ["c.md"] && !workspace.preparingClose }
         #expect(workspace.tabs.map(\.path) == ["c.md"])
         #expect(workspace.selected == "c.md")
@@ -363,15 +371,22 @@ struct M21Tests {
         let button = tabButton(workspace, path: "only.md")
         let menu = try #require(button.menu(for: rightClickEvent()))
         menu.update()
-        #expect(!menu.items[1].isEnabled)
-        #expect(menu.items[1].title == L10n.string("Close Other Tabs"))
-        #expect(menu.items[0].isEnabled)
-        #expect(menu.items[3].isEnabled)
+        let splitItem = try #require(menu.items.first { $0.title == L10n.string("Split Right") })
+        let closeItem = try #require(menu.items.first { $0.title == L10n.string("Close Tab") })
+        let closeOthersItem = try #require(menu.items.first { $0.title == L10n.string("Close Other Tabs") })
+        let closeAllItem = try #require(menu.items.first { $0.title == L10n.string("Close All Tabs") })
+        #expect(!splitItem.isEnabled)
+        #expect(!closeOthersItem.isEnabled)
+        #expect(closeItem.isEnabled)
+        #expect(closeAllItem.isEnabled)
 
         workspace.tabs.append(NoteTab(path: "another.md", loading: false))
         let multiTabMenu = try #require(button.menu(for: rightClickEvent()))
         multiTabMenu.update()
-        #expect(multiTabMenu.items[1].isEnabled)
+        let multiSplit = try #require(multiTabMenu.items.first { $0.title == L10n.string("Split Right") })
+        let multiCloseOthers = try #require(multiTabMenu.items.first { $0.title == L10n.string("Close Other Tabs") })
+        #expect(multiSplit.isEnabled)
+        #expect(multiCloseOthers.isEnabled)
     }
 
     // MARK: - 未保存保护夹具

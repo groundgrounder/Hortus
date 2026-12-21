@@ -228,9 +228,14 @@ struct M33aTests {
             let splitController = try #require(
                 walkViews(content).compactMap { $0.nextResponder as? VaultSplitViewController }.first
             )
-            let hostingControllers = splitController.splitViewItems.compactMap { $0.viewController as? NSHostingController<AnyView> }
-            #expect(hostingControllers.count == 3)
-            #expect(hostingControllers.allSatisfy { $0.sizingOptions == [] })
+            let sideHosts = [splitController.splitViewItems[0], splitController.splitViewItems[2]]
+                .compactMap { $0.viewController as? NSHostingController<AnyView> }
+            let noteSplit = try #require(splitController.noteSplitController)
+            let paneHosts = noteSplit.splitViewItems.compactMap { $0.viewController as? NSHostingController<AnyView> }
+            #expect(sideHosts.count == 2)
+            #expect(paneHosts.count == 1)
+            #expect(sideHosts.allSatisfy { $0.sizingOptions == [] })
+            #expect(paneHosts.allSatisfy { $0.sizingOptions == [] })
             #expect(splitController.hostingSizingOptions == [[], [], []])
         }
 
@@ -238,8 +243,10 @@ struct M33aTests {
         #expect(window.titlebarAppearsTransparent == false, "主窗必须保持原生顶栏非透明以启用 NSTitlebarBackgroundView 与 NSScrollPocket 柔边模糊")
         #expect(baseline["titlebar_appears_transparent"] as? Bool == false)
         #expect((baseline["visible_titlebar_background_count"] as? Int ?? 0) >= 1)
-        #expect(baseline["split_view_controllers"] as? Int == 1)
+        #expect(baseline["split_view_controllers"] as? Int == 2)
+        #expect(baseline["note_split_controller_count"] as? Int == 1)
         #expect(baseline["split_item_behaviors"] as? [String] == ["sidebar", "default", "inspector"])
+        #expect(baseline["note_split_pane_behaviors"] as? [String] == ["default"])
         #expect((baseline["split_view_shadow_count"] as? Int ?? 0) >= 2)
         #expect((baseline["split_divider_count"] as? Int ?? 0) >= 2)
         #expect((baseline["sidebar_glass_effect_count"] as? Int ?? 0) >= 2)
@@ -468,7 +475,7 @@ struct M33aTests {
             .deletingLastPathComponent()
             .appendingPathComponent("Sources/Hortus", isDirectory: true)
 
-        let shellSource = try ["ShellView", "VaultWindowController", "VaultSplitViewController", "ShellToolbarController"]
+        let shellSource = try ["ShellView", "VaultWindowController", "VaultSplitViewController", "NoteSplitViewController", "ShellToolbarController"]
             .map { try String(contentsOf: sourcesDir.appendingPathComponent($0 + ".swift"), encoding: .utf8) }
             .joined(separator: "\n")
         #expect(!shellSource.contains(".toolbar {"), "ShellView 不得挂载 SwiftUI .toolbar 跨层抢权")
@@ -479,6 +486,7 @@ struct M33aTests {
         #expect(shellSource.contains("leftHost.sizingOptions = []"))
         #expect(shellSource.contains("detailHost.sizingOptions = []"))
         #expect(shellSource.contains("rightHost.sizingOptions = []"))
+        #expect(shellSource.contains("final class NoteSplitViewController: NSSplitViewController"))
         #expect(VaultSplitViewController.minimumDetailWidth == 260)
         #expect(shellSource.contains("final class ShellToolbarController: NSObject, NSToolbarDelegate"))
         #expect(shellSource.contains("NSTrackingSeparatorToolbarItem("))

@@ -120,7 +120,7 @@ struct M22Tests {
         #expect(shrunkTwelve.visiblePaths == Array(twelve.suffix(8)))
         #expect(shrunkTwelve.tabWidth == 56)
 
-        // 4. M21 右键菜单与 TabDragButton 契约零退化
+        // 4. M21/M33b 右键菜单与 TabDragButton 契约零退化
         let workspace = Workspace()
         workspace.tabs = [NoteTab(path: "only.md", loading: false)]
         workspace.selected = "only.md"
@@ -128,15 +128,22 @@ struct M22Tests {
         button.workspace = workspace
         button.path = "only.md"
         let singleMenu = button.contextMenu()
-        #expect(singleMenu.items.count == 4)
-        #expect(singleMenu.items[0].isEnabled)
-        #expect(!singleMenu.items[1].isEnabled, "单标签时应禁用「关闭其他标签」")
-        #expect(singleMenu.items[2].isSeparatorItem)
-        #expect(singleMenu.items[3].isEnabled)
+        #expect(singleMenu.items.count == 6)
+        #expect(singleMenu.items[0].title == L10n.string("Split Right"))
+        #expect(!singleMenu.items[0].isEnabled, "单标签时应禁用「向右分栏」")
+        #expect(singleMenu.items[1].isSeparatorItem)
+        #expect(singleMenu.items[2].title == L10n.string("Close Tab"))
+        #expect(singleMenu.items[2].isEnabled)
+        #expect(singleMenu.items[3].title == L10n.string("Close Other Tabs"))
+        #expect(!singleMenu.items[3].isEnabled, "单标签时应禁用「关闭其他标签页」")
+        #expect(singleMenu.items[4].isSeparatorItem)
+        #expect(singleMenu.items[5].title == L10n.string("Close All Tabs"))
+        #expect(singleMenu.items[5].isEnabled)
 
         workspace.tabs.append(NoteTab(path: "second.md", loading: false))
         let multiMenu = button.contextMenu()
-        #expect(multiMenu.items[1].isEnabled, "多标签时应启用「关闭其他标签」")
+        #expect(multiMenu.items[0].isEnabled, "多标签且宽足时应启用「向右分栏」")
+        #expect(multiMenu.items[3].isEnabled, "多标签时应启用「关闭其他标签页」")
         #expect(button.alignment == .center)
         #expect(button.lineBreakMode == .byTruncatingTail)
     }

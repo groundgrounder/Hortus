@@ -99,6 +99,7 @@ enum OpenTargetParser {
             if arg == "--empty" || arg.hasPrefix("--vault=") || arg.hasPrefix("--note=") { return true }
             #if DEBUG
             if arg.hasPrefix("--settings-inspection=") || arg.hasPrefix("--sidebar-inspection=")
+                || arg.hasPrefix("--split-inspection=")
                 || arg.hasPrefix("--reading-inspection=") || arg.hasPrefix("--edit-inspection=")
                 || arg.hasPrefix("--diagram-inspection=") || arg.hasPrefix("--diagram-scroll-stability=")
                 || arg.hasPrefix("--toolbar-inspection=") || arg.hasPrefix("--terminal-inspection=")

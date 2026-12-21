@@ -344,7 +344,10 @@ enum M33aInspection {
             return (ObjectIdentifier(view), text, frame)
         }
         let splits = splitViewControllers(in: window)
-        let splitBehaviors = splits.flatMap { $0.splitViewItems.map { behaviorName($0.behavior) } }
+        let outerSplit = splits.first
+        let splitBehaviors = outerSplit?.splitViewItems.map { behaviorName($0.behavior) } ?? []
+        let noteSplit = splits.compactMap { $0 as? NoteSplitViewController }.first
+        let noteSplitBehaviors = noteSplit?.splitViewItems.map { behaviorName($0.behavior) } ?? []
         let shadowCount = themeViews.filter { String(describing: type(of: $0)).contains("_NSSplitViewShadowView") }.count
         let dividerCount = themeViews.filter { String(describing: type(of: $0)).contains("NSSplitDividerView") }.count
         let sidebarGlassCount = content.filter {
@@ -461,6 +464,8 @@ enum M33aInspection {
             "items": itemMetrics,
             "split_view_controllers": splits.count,
             "split_item_behaviors": splitBehaviors,
+            "note_split_controller_count": noteSplit == nil ? 0 : 1,
+            "note_split_pane_behaviors": noteSplitBehaviors,
             "split_view_shadow_count": shadowCount,
             "split_divider_count": dividerCount,
             "sidebar_glass_effect_count": sidebarGlassCount,
