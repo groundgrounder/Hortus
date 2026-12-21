@@ -12,12 +12,17 @@ pub mod layout_width;
 pub mod matrix_fuzz;
 pub mod scenes;
 
+use crate::core::CliOptions;
 use crate::window::shell::WindowInner;
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
+
+pub fn preflight_cli_isolation(opts: &CliOptions) -> Result<(), String> {
+    l3_terminal_agent::preflight_cli_isolation(opts)
+}
 
 pub fn maybe_schedule_automation(win: &Rc<WindowInner>) {
     let ready = {

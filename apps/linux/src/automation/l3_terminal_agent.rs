@@ -242,11 +242,10 @@ fn validate_path_in_sandbox(
     Ok(resolved)
 }
 
-pub(crate) fn validate_automation_isolation_with(
-    lookup_env: impl Fn(&str) -> Option<PathBuf>,
+fn build_sandbox_context(
+    lookup_env: &impl Fn(&str) -> Option<PathBuf>,
     system_temp_dir: &Path,
-    vault_paths: &[&Path],
-) -> Result<(), String> {
+) -> (Vec<PathBuf>, Option<PathBuf>) {
     let mut sandbox_roots = vec![resolve_canonical_or_ancestor(system_temp_dir)];
     let tmp_literal = resolve_canonical_or_ancestor(Path::new("/tmp"));
     if !sandbox_roots.contains(&tmp_literal) {
@@ -261,6 +260,15 @@ pub(crate) fn validate_automation_isolation_with(
     let home = lookup_env("HOME")
         .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
         .map(|p| resolve_canonical_or_ancestor(&p));
+    (sandbox_roots, home)
+}
+
+pub(crate) fn validate_automation_isolation_with(
+    lookup_env: impl Fn(&str) -> Option<PathBuf>,
+    system_temp_dir: &Path,
+    vault_paths: &[&Path],
+) -> Result<(), String> {
+    let (sandbox_roots, home) = build_sandbox_context(&lookup_env, system_temp_dir);
 
     for key in ["HORTUS_CONFIG_DIR", "HORTUS_CACHE_DIR", "HORTUS_DATA_DIR"] {
         let Some(val) = lookup_env(key).filter(|p| !p.as_os_str().is_empty()) else {
@@ -283,16 +291,107 @@ pub(crate) fn validate_automation_isolation_with(
     Ok(())
 }
 
-fn validate_terminal_agent_isolation(vault_paths: &[&Path]) -> Result<(), String> {
-    validate_automation_isolation_with(
-        |key| {
-            std::env::var_os(key)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
+fn read_session_vault_paths_readonly(cache_dir: &Path) -> Vec<PathBuf> {
+    let store = hortus_config::Store {
+        directories: hortus_config::Directories {
+            config: cache_dir.to_path_buf(),
+            cache: cache_dir.to_path_buf(),
+            data: cache_dir.to_path_buf(),
         },
-        &std::env::temp_dir(),
-        vault_paths,
-    )
+    };
+    let Ok(state) = store.session() else {
+        return Vec::new();
+    };
+    state
+        .windows
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| !entry.path.is_empty())
+        .map(|entry| PathBuf::from(entry.path))
+        .collect()
+}
+
+pub(crate) fn validate_restore_session_isolation_with(
+    lookup_env: impl Fn(&str) -> Option<PathBuf>,
+    system_temp_dir: &Path,
+    extra_vaults: &[&Path],
+) -> Result<(), String> {
+    validate_automation_isolation_with(&lookup_env, system_temp_dir, extra_vaults)?;
+    let (sandbox_roots, home) = build_sandbox_context(&lookup_env, system_temp_dir);
+    let Some(cache_dir) = lookup_env("HORTUS_CACHE_DIR").filter(|p| !p.as_os_str().is_empty())
+    else {
+        return Err(
+            "HORTUS_CACHE_DIR must be explicitly set to an isolated temporary directory"
+                .to_string(),
+        );
+    };
+    let session_vaults = read_session_vault_paths_readonly(&cache_dir);
+    for (idx, vault_path) in session_vaults.iter().enumerate() {
+        let label = format!("session.windows[{idx}].path");
+        validate_path_in_sandbox(&label, vault_path, &sandbox_roots, home.as_deref())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight_cli_isolation_with(
+    opts: &CliOptions,
+    lookup_env: impl Fn(&str) -> Option<PathBuf>,
+    system_temp_dir: &Path,
+) -> Result<(), String> {
+    if opts.terminal_agent_json.is_some() {
+        let Some(ref primary_vault) = opts.vault else {
+            return Err(
+                "refusing --terminal-agent-json without an isolated --vault directory".to_string(),
+            );
+        };
+        let mut vaults: Vec<&Path> = vec![primary_vault.as_path()];
+        if let Some(ref v2) = opts.terminal_agent_vault2 {
+            vaults.push(v2.as_path());
+        }
+        validate_automation_isolation_with(&lookup_env, system_temp_dir, &vaults).map_err(
+            |err| format!("refusing --terminal-agent-json outside isolated sandbox: {err}"),
+        )?;
+    } else if let Some(ref v2) = opts.terminal_agent_vault2 {
+        let mut vaults: Vec<&Path> = Vec::new();
+        if let Some(ref v1) = opts.vault {
+            vaults.push(v1.as_path());
+        }
+        vaults.push(v2.as_path());
+        validate_automation_isolation_with(&lookup_env, system_temp_dir, &vaults).map_err(
+            |err| format!("refusing --terminal-agent-vault2 outside isolated sandbox: {err}"),
+        )?;
+    }
+
+    if opts.restore_session_json.is_some() {
+        let mut extra_vaults: Vec<&Path> = Vec::new();
+        if let Some(ref v1) = opts.vault {
+            extra_vaults.push(v1.as_path());
+        }
+        validate_restore_session_isolation_with(&lookup_env, system_temp_dir, &extra_vaults)
+            .map_err(|err| {
+                format!("refusing --restore-session-json outside isolated sandbox: {err}")
+            })?;
+    }
+
+    Ok(())
+}
+
+fn env_path_lookup(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn preflight_cli_isolation(opts: &CliOptions) -> Result<(), String> {
+    preflight_cli_isolation_with(opts, env_path_lookup, &std::env::temp_dir())
+}
+
+fn validate_terminal_agent_isolation(vault_paths: &[&Path]) -> Result<(), String> {
+    validate_automation_isolation_with(env_path_lookup, &std::env::temp_dir(), vault_paths)
+}
+
+fn validate_restore_session_isolation(extra_vaults: &[&Path]) -> Result<(), String> {
+    validate_restore_session_isolation_with(env_path_lookup, &std::env::temp_dir(), extra_vaults)
 }
 
 pub fn execute_terminal_agent_checks(
@@ -1929,7 +2028,7 @@ pub fn execute_session_restore_check(app: &adw::Application, opts: CliOptions) {
         app.quit();
         return;
     };
-    if let Err(err) = validate_terminal_agent_isolation(&[]) {
+    if let Err(err) = validate_restore_session_isolation(&[]) {
         eprintln!("hortus-gtk: refusing --restore-session-json outside isolated sandbox: {err}");
         std::process::exit(2);
     }
@@ -1948,6 +2047,11 @@ pub fn execute_session_restore_check(app: &adw::Application, opts: CliOptions) {
     }
 
     let entries = parse_restorable_entries(&services.core);
+    let entry_paths: Vec<&Path> = entries.iter().map(|e| Path::new(&e.path)).collect();
+    if let Err(err) = validate_terminal_agent_isolation(&entry_paths) {
+        eprintln!("hortus-gtk: refusing --restore-session-json outside isolated sandbox: {err}");
+        std::process::exit(2);
+    }
     for entry in &entries {
         crate::window::shell::bump_next_window_id(&entry.id);
     }
@@ -2173,5 +2277,105 @@ mod isolation_tests {
             &[vault.as_path()],
         );
         assert!(res_root.is_err(), "temp root itself must be rejected");
+    }
+
+    #[test]
+    fn f05_f19_preflight_blocks_before_writes_and_rejects_home_restore_vaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_home = tmp.path().join("fake-home");
+        let home_vault = fake_home.join("vault");
+        let sandbox = tmp.path().join("sandbox");
+        let cfg = sandbox.join("config");
+        let cache = sandbox.join("cache");
+        let data = sandbox.join("data");
+        let iso_vault = sandbox.join("vault");
+        for d in [&fake_home, &home_vault, &cfg, &cache, &data, &iso_vault] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let sys_tmp = std::env::temp_dir();
+
+        // 1. --terminal-agent-json without HORTUS_*_DIR fails preflight with zero files created in HOME
+        let term_opts = CliOptions {
+            vault: Some(iso_vault.clone()),
+            terminal_agent_json: Some(sandbox.join("report.json")),
+            ..Default::default()
+        };
+        let res = preflight_cli_isolation_with(
+            &term_opts,
+            |k| match k {
+                "HOME" => Some(fake_home.clone()),
+                _ => None,
+            },
+            &sys_tmp,
+        );
+        assert!(res.is_err(), "unset HORTUS_*_DIR must fail preflight");
+        assert!(
+            !fake_home.join(".config").exists(),
+            "preflight failure must not create HOME/.config"
+        );
+        assert!(
+            !fake_home.join(".cache").exists(),
+            "preflight failure must not create HOME/.cache"
+        );
+        assert!(
+            !fake_home.join(".local").exists(),
+            "preflight failure must not create HOME/.local"
+        );
+
+        // 2. --restore-session-json rejects session.toml windows[*].path pointing inside HOME
+        let session_path = cache.join("session.toml");
+        std::fs::write(
+            &session_path,
+            format!(
+                "last_vault = \"{}\"\n\n[[windows]]\nid = \"win-1\"\npath = \"{}\"\ntabs = [\"note.md\"]\n",
+                home_vault.display(),
+                home_vault.display()
+            ),
+        )
+        .unwrap();
+        let restore_opts = CliOptions {
+            restore_session_json: Some(sandbox.join("restore.json")),
+            ..Default::default()
+        };
+        let env_lookup = |k: &str| match k {
+            "HOME" => Some(fake_home.clone()),
+            "HORTUS_CONFIG_DIR" => Some(cfg.clone()),
+            "HORTUS_CACHE_DIR" => Some(cache.clone()),
+            "HORTUS_DATA_DIR" => Some(data.clone()),
+            _ => None,
+        };
+        let res_home_win = preflight_cli_isolation_with(&restore_opts, env_lookup, &sys_tmp);
+        assert!(
+            res_home_win.is_err(),
+            "session.toml windows[*].path inside HOME must be rejected"
+        );
+
+        // 3. --restore-session-json rejects legacy session.toml last_vault inside HOME
+        std::fs::write(
+            &session_path,
+            format!("last_vault = \"{}\"\n", home_vault.display()),
+        )
+        .unwrap();
+        let res_legacy = preflight_cli_isolation_with(&restore_opts, env_lookup, &sys_tmp);
+        assert!(
+            res_legacy.is_err(),
+            "legacy session.toml last_vault inside HOME must be rejected"
+        );
+
+        // 4. --restore-session-json allows isolated sandbox vault + nonexistent /tmp entry
+        std::fs::write(
+            &session_path,
+            format!(
+                "last_vault = \"{}\"\n\n[[windows]]\nid = \"win-1\"\npath = \"{}\"\ntabs = [\"alpha.md\"]\n\n[[windows]]\nid = \"missing\"\npath = \"/tmp/hortus-nonexistent-vault-test\"\ntabs = [\"ghost.md\"]\n",
+                iso_vault.display(),
+                iso_vault.display()
+            ),
+        )
+        .unwrap();
+        let res_ok = preflight_cli_isolation_with(&restore_opts, env_lookup, &sys_tmp);
+        assert!(
+            res_ok.is_ok(),
+            "isolated session.toml vaults should pass preflight: {res_ok:?}"
+        );
     }
 }

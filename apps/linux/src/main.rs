@@ -46,6 +46,11 @@ fn main() -> std::process::ExitCode {
         println!("{}", CliOptions::usage());
         return std::process::ExitCode::SUCCESS;
     }
+    #[cfg(feature = "automation")]
+    if let Err(err) = automation::preflight_cli_isolation(&options) {
+        eprintln!("hortus-gtk: {err}");
+        return std::process::ExitCode::from(2);
+    }
     if options.has_automation_mode() {
         services::ui_prefs::mark_process_automation_mode();
     }
