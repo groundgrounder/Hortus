@@ -605,6 +605,21 @@ fn l31_long_doc_stability_04_duplicate_code_keeps_its_own_source() {
 fn l31_long_doc_stability_05_stale_overlay_and_local_height_swap() {
     gtk_test("LD-05", |xtest| {
         let editor = Editor::new(NOTE, &long_document());
+        let host_parent = editor
+            .host
+            .parent()
+            .unwrap()
+            .downcast::<gtk4::Overlay>()
+            .unwrap();
+        editor.win.inner.window.set_visible(false);
+        host_parent.set_child(gtk4::Widget::NONE);
+        let layout_window = gtk4::Window::builder()
+            .default_width(1100)
+            .default_height(720)
+            .child(&editor.host)
+            .build();
+        layout_window.present();
+        pump(120);
         let upper_link = editor.line("First long");
         let lower_link = editor.line("Second long");
         editor.scroll_to(upper_link);
@@ -619,6 +634,9 @@ fn l31_long_doc_stability_05_stale_overlay_and_local_height_swap() {
         pump(160);
         let (new_y, _) = editor.view.line_yrange(&table_start);
         let new_gap = editor.snapshots(EditBlockKind::Table)[0].pos.unwrap().1 - new_y;
+
+        layout_window.destroy();
+        pump(35);
 
         let area = gtk4::DrawingArea::new();
         let horizontal = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
