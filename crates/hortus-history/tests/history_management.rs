@@ -676,3 +676,127 @@ fn search_supports_full_unicode_case_folding_in_titles_and_transcript_snippets()
             .contains("Straße")
     );
 }
+
+#[test]
+fn symlinked_manifest_is_rejected_across_search_preview_and_resume() {
+    let (_root, store, vault) = fixture();
+    let vault_str = vault.to_string_lossy().into_owned();
+
+    let session = store.begin(&vault, None).unwrap();
+    store
+        .bind_external_session_meta(
+            &session.id,
+            "codex",
+            "ext-symlink-manifest",
+            Some("prof-codex"),
+            Some("符号链接清单验证"),
+        )
+        .unwrap();
+    store.mark_running(&session.id).unwrap();
+    store
+        .finish(&session.id, SessionState::Exited, Some(0))
+        .unwrap();
+
+    // Baseline: regular manifest.json is usable and counted in recoverable search & cleanup preview.
+    let intact_recoverable = store
+        .search_sessions(
+            &SessionSearchQuery {
+                vault: Some(vault_str.clone()),
+                only_recoverable: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(intact_recoverable.len(), 1);
+    assert!(intact_recoverable[0].has_usable_snapshot);
+    let intact_preview = store.preview_cleanup_ended(Some(&vault_str), &[]).unwrap();
+    assert_eq!(intact_preview.snapshot_session_count, 1);
+
+    // Move manifest.json aside in the same session directory and replace it with a symlink.
+    let session_dir = store.session_directory(&session.id).unwrap();
+    let manifest_path = store.manifest_path(&session.id).unwrap();
+    let moved_manifest = session_dir.join("manifest-moved.json");
+    fs::rename(&manifest_path, &moved_manifest).unwrap();
+    symlink(&moved_manifest, &manifest_path).unwrap();
+
+    // Unfiltered search marks snapshot unusable.
+    let all_hits = store
+        .search_sessions(
+            &SessionSearchQuery {
+                vault: Some(vault_str.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(all_hits.len(), 1);
+    assert!(!all_hits[0].has_usable_snapshot);
+
+    // Recoverable search excludes symlinked manifest.
+    let recoverable_hits = store
+        .search_sessions(
+            &SessionSearchQuery {
+                vault: Some(vault_str.clone()),
+                only_recoverable: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert!(recoverable_hits.is_empty());
+
+    // Cleanup preview counts 0 usable snapshots.
+    let preview = store.preview_cleanup_ended(Some(&vault_str), &[]).unwrap();
+    assert_eq!(preview.session_count, 1);
+    assert_eq!(preview.snapshot_session_count, 0);
+
+    // resume_session and review both reject the symlinked manifest through shared load_snapshot.
+    assert_eq!(
+        store.resume_session(&session.id).unwrap_err().to_string(),
+        "history.incomplete_session"
+    );
+    assert_eq!(
+        store.review(&session.id, None).unwrap_err().to_string(),
+        "history.invalid_manifest"
+    );
+
+    // Non-file manifest (e.g., directory) is also rejected.
+    fs::remove_file(&manifest_path).unwrap();
+    fs::create_dir(&manifest_path).unwrap();
+    let dir_hits = store
+        .search_sessions(
+            &SessionSearchQuery {
+                vault: Some(vault_str.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(dir_hits.len(), 1);
+    assert!(!dir_hits[0].has_usable_snapshot);
+    assert!(
+        store
+            .search_sessions(
+                &SessionSearchQuery {
+                    vault: Some(vault_str.clone()),
+                    only_recoverable: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .preview_cleanup_ended(Some(&vault_str), &[])
+            .unwrap()
+            .snapshot_session_count,
+        0
+    );
+    assert_eq!(
+        store.resume_session(&session.id).unwrap_err().to_string(),
+        "history.incomplete_session"
+    );
+}

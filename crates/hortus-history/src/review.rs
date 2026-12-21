@@ -363,7 +363,8 @@ impl HistoryStore {
     ) -> io::Result<(PathBuf, BTreeMap<String, ManifestEntry>)> {
         let snapshot = self.snapshot_directory(&record.id)?;
         match fs::symlink_metadata(&snapshot) {
-            Ok(metadata) if metadata.is_dir() => {}
+            Ok(metadata) if !metadata.file_type().is_symlink() && metadata.file_type().is_dir() => {
+            }
             Ok(_) => return Err(key_error("history.missing_snapshot")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(key_error("history.missing_snapshot"));
@@ -371,13 +372,26 @@ impl HistoryStore {
             Err(error) => return Err(error),
         }
         let manifest_path = self.manifest_path(&record.id)?;
-        let data = match fs::read(&manifest_path) {
-            Ok(data) => data,
+        match fs::symlink_metadata(&manifest_path) {
+            Ok(metadata)
+                if !metadata.file_type().is_symlink() && metadata.file_type().is_file() => {}
+            Ok(_) => return Err(key_error("history.invalid_manifest")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(key_error("history.missing_manifest"));
             }
             Err(error) => return Err(error),
-        };
+        }
+        let mut data = Vec::new();
+        match open_read(&manifest_path).and_then(|mut file| file.read_to_end(&mut data)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(key_error("history.missing_manifest"));
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(key_error("history.invalid_manifest"));
+            }
+            Err(error) => return Err(error),
+        }
         let entries: Vec<ManifestEntry> =
             serde_json::from_slice(&data).map_err(|_| key_error("history.invalid_manifest"))?;
         if let Some(stats) = record.stats.as_ref()
