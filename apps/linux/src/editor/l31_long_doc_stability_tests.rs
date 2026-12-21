@@ -211,6 +211,10 @@ impl Editor {
     }
 
     fn scroll_to(&self, line: i32) {
+        let preview = self.win.inner.state.borrow().tabs[self.path]
+            .live_preview
+            .clone();
+        preview.viewport_anchor().cancel();
         let adj = self.scrolled.vadjustment();
         for _ in 0..4 {
             let rect = self.view.iter_location(&self.iter(line));
