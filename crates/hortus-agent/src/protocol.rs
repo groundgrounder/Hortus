@@ -1,4 +1,4 @@
-mod acp;
+pub(crate) mod acp;
 mod codex;
 pub(crate) mod controls;
 

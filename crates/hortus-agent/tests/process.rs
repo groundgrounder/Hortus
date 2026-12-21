@@ -129,6 +129,34 @@ fn shell_config(script: &str) -> SessionConfig {
 }
 
 #[test]
+fn probe_sends_only_initialize_and_reads_server_metadata() {
+    let config = shell_config(
+        r#"IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Test ACP","version":"1.2"},"agentCapabilities":{"sessionCapabilities":{"resume":true}}}}'
+while IFS= read -r line; do :; done"#,
+    );
+    let outcome = AgentRuntime::new().probe(config).unwrap();
+    assert_eq!(outcome.server.name.as_deref(), Some("Test ACP"));
+    assert_eq!(outcome.server.version.as_deref(), Some("1.2"));
+    assert!(outcome.capabilities.resume_session);
+}
+
+#[test]
+fn codex_probe_accepts_empty_initialize_capabilities() {
+    let mut config = shell_config(
+        r#"IFS= read -r line
+printf '%s\n' '{"id":1,"result":{"userAgent":"test-app-server/1.2"}}'
+while IFS= read -r line; do :; done"#,
+    );
+    config.adapter = Adapter::Codex;
+    let outcome = AgentRuntime::new().probe(config).unwrap();
+    assert_eq!(outcome.server.name.as_deref(), Some("test-app-server"));
+    assert_eq!(outcome.server.version.as_deref(), Some("1.2"));
+    assert!(outcome.capabilities.resume_session && outcome.capabilities.mcp_stdio);
+    assert!(outcome.capabilities.interactive_approval && outcome.capabilities.read_only);
+}
+
+#[test]
 fn cancellable_start_and_resume_reap_a_real_process_group_within_budget() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -188,5 +216,74 @@ while :; do :; done"#
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
+    }
+}
+
+#[test]
+fn probe_cancellation_and_timeout_reap_the_process_group() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    for cancel_probe in [true, false] {
+        let dir = TestDirectory(std::env::temp_dir().join(format!(
+            "hortus-probe-group-{}-{cancel_probe}",
+            std::process::id()
+        )));
+        fs::create_dir(&dir.0).unwrap();
+        let mut config = shell_config(
+            r#"trap '' TERM
+IFS= read -r initialize
+/bin/sleep 120 &
+printf '%s %s\n' "$$" "$!" > ready
+wait"#,
+        );
+        config.cwd = dir.0.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            AgentRuntime::new()
+                .with_timeouts(Timeouts {
+                    handshake: Duration::from_millis(500),
+                    exit_grace: Duration::from_millis(20),
+                    term_grace: Duration::from_millis(60),
+                    ..Timeouts::default()
+                })
+                .probe_cancellable(config, worker_cancel)
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (pid, descendant) = loop {
+            if let Ok(data) = fs::read_to_string(dir.0.join("ready"))
+                && let Some((pid, descendant)) = data.trim().split_once(' ')
+            {
+                break (
+                    pid.parse::<libc::pid_t>().unwrap(),
+                    descendant.parse::<libc::pid_t>().unwrap(),
+                );
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let requested = Instant::now();
+        if cancel_probe {
+            cancel.store(true, Ordering::Release);
+        }
+        let error = worker.join().unwrap().unwrap_err();
+        if cancel_probe {
+            assert_eq!(
+                error,
+                RuntimeError::new(ErrorCode::TransportClosed, "cancelled")
+            );
+            assert!(requested.elapsed() < Duration::from_millis(250));
+        } else {
+            assert_eq!(error, RuntimeError::new(ErrorCode::Timeout, "initialize"));
+        }
+        for target in [-pid, pid, descendant] {
+            assert_eq!(unsafe { libc::kill(target, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
     }
 }

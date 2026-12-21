@@ -69,6 +69,42 @@ impl AgentRuntime {
         self
     }
 
+    pub fn probe(&self, config: SessionConfig) -> RuntimeResult<ProbeOutcome> {
+        self.probe_inner(config, None)
+    }
+
+    pub fn probe_cancellable(
+        &self,
+        config: SessionConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> RuntimeResult<ProbeOutcome> {
+        self.probe_inner(config, Some(cancel.as_ref()))
+    }
+
+    fn probe_inner(
+        &self,
+        config: SessionConfig,
+        cancel: Option<&AtomicBool>,
+    ) -> RuntimeResult<ProbeOutcome> {
+        check_open_cancel(cancel)?;
+        let protocol = Protocol::new(&config)?;
+        let transport = self.factory.lock().unwrap().spawn(&config)?;
+        let (mut worker, _events) =
+            Worker::new(protocol, transport, self.clock.clone(), self.timeouts);
+        let result = worker.probe(cancel);
+        let result = check_open_cancel(cancel).and(result);
+        if result
+            .as_ref()
+            .is_err_and(|error| *error == closed("cancelled"))
+        {
+            worker.timeouts.exit_grace = Duration::from_millis(20);
+            worker.timeouts.term_grace = Duration::from_millis(60);
+        }
+        worker.terminate(true, None);
+        worker.shared.info.lock().unwrap().close_result.clone()?;
+        result
+    }
+
     /// Open and negotiate a session. Call this on a worker if the host owns a UI thread.
     pub fn start(&self, config: SessionConfig) -> RuntimeResult<SessionHandle> {
         self.open(config, None, None)
@@ -121,46 +157,10 @@ impl AgentRuntime {
         check_open_cancel(cancel)?;
         let protocol = Protocol::new(&config)?;
         let transport = self.factory.lock().unwrap().spawn(&config)?;
-        let shared = Arc::new(Shared {
-            info: Mutex::new(Info {
-                state: SessionState::Starting,
-                identity: None,
-                controls: SessionControls::default(),
-                replay: Vec::new(),
-                close_result: Ok(()),
-            }),
-            closing: AtomicBool::new(false),
-        });
-        let (send_event, events) = mpsc::sync_channel(32);
+        let (mut worker, events) =
+            Worker::new(protocol, transport, self.clock.clone(), self.timeouts);
+        let shared = worker.shared.clone();
         let (commands, receive_command) = mpsc::sync_channel(MAX_COMMANDS);
-        let mut worker = Worker {
-            protocol,
-            transport,
-            clock: self.clock.clone(),
-            timeouts: self.timeouts,
-            shared: shared.clone(),
-            events: Publisher {
-                sender: send_event,
-                pending: VecDeque::new(),
-                overflow: false,
-            },
-            lines: Lines::default(),
-            incoming: VecDeque::new(),
-            deferred: VecDeque::new(),
-            rpc_serial: 0,
-            turn_serial: 0,
-            item_serial: 0,
-            approval_serial: 0,
-            active: None,
-            previous_turns: VecDeque::new(),
-            identity: None,
-            caps: Capabilities::default(),
-            controls: SessionControls::default(),
-            acp_controls: AcpControls::default(),
-            codex_model_list: None,
-            codex_model_pages: 0,
-            codex_override: false,
-        };
         if let Err(error) = worker.open(resume.as_ref(), cancel) {
             let error = check_open_cancel(cancel).err().unwrap_or(error);
             if error == closed("cancelled") {
@@ -423,6 +423,7 @@ struct Item {
 
 enum WaitMode<'a> {
     Open(Option<&'a AtomicBool>),
+    Probe(Option<&'a AtomicBool>),
     Control(&'a Receiver<Command>),
     Close,
 }
@@ -434,24 +435,129 @@ struct PendingApproval {
 }
 
 impl Worker {
+    fn new(
+        protocol: Protocol,
+        transport: Box<dyn Transport>,
+        clock: Arc<dyn Clock>,
+        timeouts: Timeouts,
+    ) -> (Self, Receiver<AgentEvent>) {
+        let (sender, events) = mpsc::sync_channel(32);
+        let shared = Arc::new(Shared {
+            info: Mutex::new(Info {
+                state: SessionState::Starting,
+                identity: None,
+                controls: SessionControls::default(),
+                replay: Vec::new(),
+                close_result: Ok(()),
+            }),
+            closing: AtomicBool::new(false),
+        });
+        (
+            Self {
+                protocol,
+                transport,
+                clock,
+                timeouts,
+                shared,
+                events: Publisher {
+                    sender,
+                    pending: VecDeque::new(),
+                    overflow: false,
+                },
+                lines: Lines::default(),
+                incoming: VecDeque::new(),
+                deferred: VecDeque::new(),
+                rpc_serial: 0,
+                turn_serial: 0,
+                item_serial: 0,
+                approval_serial: 0,
+                active: None,
+                previous_turns: VecDeque::new(),
+                identity: None,
+                caps: Capabilities::default(),
+                controls: SessionControls::default(),
+                acp_controls: AcpControls::default(),
+                codex_model_list: None,
+                codex_model_pages: 0,
+                codex_override: false,
+            },
+            events,
+        )
+    }
+
+    fn handshake(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+        mode: WaitMode<'_>,
+    ) -> RuntimeResult<Value> {
+        check_open_cancel(cancel)?;
+        let request = self.request("initialize", self.protocol.initialize())?;
+        let result = self
+            .wait_response(
+                request,
+                self.timeouts.handshake,
+                "initialize",
+                mode,
+                |_, _, _| {},
+            )?
+            .map_err(|code| {
+                open_error(
+                    self.protocol.adapter,
+                    ErrorCode::ProtocolError,
+                    "initialize",
+                    code,
+                )
+            })?;
+        check_open_cancel(cancel)?;
+        Ok(result)
+    }
+
+    fn probe(&mut self, cancel: Option<&AtomicBool>) -> RuntimeResult<ProbeOutcome> {
+        let result = self.handshake(cancel, WaitMode::Probe(cancel))?;
+        let capabilities = self.protocol.capabilities(&result)?;
+        let server = if self.protocol.adapter == Adapter::Acp {
+            AgentServerInfo {
+                name: bounded_info(result["agentInfo"]["name"].as_str()),
+                version: bounded_info(result["agentInfo"]["version"].as_str()),
+                title: bounded_info(result["agentInfo"]["title"].as_str()),
+            }
+        } else {
+            let user_agent = result["userAgent"].as_str().unwrap_or("");
+            let (agent_name, agent_version) =
+                user_agent.split_once('/').unwrap_or((user_agent, ""));
+            AgentServerInfo {
+                name: bounded_info(result["serverInfo"]["name"].as_str())
+                    .or_else(|| bounded_info(Some(agent_name))),
+                version: bounded_info(result["serverInfo"]["version"].as_str())
+                    .or_else(|| bounded_info(Some(agent_version))),
+                title: bounded_info(result["serverInfo"]["title"].as_str()),
+            }
+        };
+        let auth_methods = result["authMethods"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(16)
+            .filter_map(|method| {
+                bounded_info(method["name"].as_str())
+                    .or_else(|| bounded_info(method["id"].as_str()))
+            })
+            .collect();
+        Ok(ProbeOutcome {
+            adapter: self.protocol.adapter,
+            server,
+            capabilities,
+            auth_methods,
+        })
+    }
+
     fn open(
         &mut self,
         resume: Option<&EngineSessionId>,
         cancel: Option<&AtomicBool>,
     ) -> RuntimeResult<()> {
-        check_open_cancel(cancel)?;
         self.set_state(SessionState::Handshaking);
-        let initialize = self.request("initialize", self.protocol.initialize())?;
-        let result = self
-            .wait_response(
-                initialize,
-                self.timeouts.handshake,
-                "initialize",
-                WaitMode::Open(cancel),
-                |_, _, _| {},
-            )?
-            .map_err(|code| remote_error(ErrorCode::ProtocolError, "initialize", code))?;
-        check_open_cancel(cancel)?;
+        let result = self.handshake(cancel, WaitMode::Open(cancel))?;
         self.caps = self.protocol.capabilities(&result)?;
         if self.protocol.adapter == Adapter::Codex {
             self.send(json!({"method":"initialized"}))?;
@@ -495,7 +601,7 @@ impl Worker {
                 } else {
                     ErrorCode::ProtocolError
                 };
-                remote_error(kind, method, code)
+                open_error(self.protocol.adapter, kind, method, code)
             })?;
         let mut identity = self.protocol.identity(&result, resume)?;
         match self.protocol.adapter {
@@ -1432,7 +1538,7 @@ impl Worker {
         let start = self.clock.now();
         loop {
             match mode {
-                WaitMode::Open(cancel) => check_open_cancel(cancel)?,
+                WaitMode::Open(cancel) | WaitMode::Probe(cancel) => check_open_cancel(cancel)?,
                 WaitMode::Control(commands) => {
                     if self.shared.closing.load(Ordering::Acquire) {
                         return Err(closed(stage));
@@ -1482,6 +1588,7 @@ impl Worker {
                             code,
                         )));
                     }
+                    Ok(Message::Request { .. }) if matches!(mode, WaitMode::Probe(_)) => {}
                     Ok(Message::Request { id, method, .. }) => {
                         let refusal = match method.as_str() {
                             "elicitation/create" => ApprovalRoute::AcpForm,
@@ -1568,6 +1675,15 @@ impl Worker {
     }
 }
 
+fn bounded_info(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let end = value.floor_char_boundary(value.len().min(256));
+    Some(value[..end].to_owned())
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         if self.state() != SessionState::Exited {
@@ -1602,6 +1718,13 @@ fn closed(stage: &'static str) -> RuntimeError {
 }
 fn expired() -> RuntimeError {
     RuntimeError::new(ErrorCode::ApprovalExpired, "decision")
+}
+
+fn open_error(adapter: Adapter, kind: ErrorCode, stage: &'static str, code: i64) -> RuntimeError {
+    if adapter == Adapter::Acp && code == -32000 {
+        return RuntimeError::protocol(ErrorCode::ProtocolError, "auth_required", Some(code));
+    }
+    remote_error(kind, stage, code)
 }
 
 fn remote_error(kind: ErrorCode, stage: &'static str, code: i64) -> RuntimeError {

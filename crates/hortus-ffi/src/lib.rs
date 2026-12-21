@@ -25,6 +25,33 @@ pub use math::*;
 pub use scene::*;
 pub use source_nav::*;
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AgentProtocolPresetInfo {
+    pub id: String,
+    pub display_name: String,
+    pub binary_name: String,
+    pub adapter: String,
+    pub suggested_args: Vec<String>,
+}
+
+#[uniffi::export]
+pub fn protocol_agent_presets() -> Vec<AgentProtocolPresetInfo> {
+    hortus_config::protocol_agent_presets()
+        .iter()
+        .map(|preset| AgentProtocolPresetInfo {
+            id: preset.id.into(),
+            display_name: preset.display_name.into(),
+            binary_name: preset.binary_name.into(),
+            adapter: preset.adapter.into(),
+            suggested_args: preset
+                .suggested_args
+                .iter()
+                .map(|arg| (*arg).into())
+                .collect(),
+        })
+        .collect()
+}
+
 uniffi::setup_scaffolding!();
 
 #[derive(Debug, uniffi::Error)]

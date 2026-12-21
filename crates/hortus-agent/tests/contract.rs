@@ -447,14 +447,18 @@ fn adjacent_text_chunks_reassemble_mermaid_and_keep_thoughts_separate() {
     let (session, peer) = acp();
     let turn = started(&session, "draw");
     let prompt = peer.call("session/prompt");
-    for text in ["before\n`", "``mer", "maid\ngraph TD\n", "A-->B\n", "```\n"] {
-        peer.text(text);
-    }
     peer.update(
         "acp-engine",
-        json!({
-            "sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"separate"}
-        }),
+        json!({"sessionUpdate":"agent_message_chunk","content":[
+            {"text":"before\n`"},{"type":"image","text":"ignored"},{"type":"text","text":"``mer"},
+            {"text":"maid\ngraph TD\n"},{"type":"text","text":"A-->B\n```\n"}
+        ]}),
+    );
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"agent_thought_chunk","content":[
+            {"type":"image"},{"text":"separate"}
+        ]}),
     );
     peer.acp_finish(&prompt, "end_turn", None);
     let mut body = String::new();
@@ -680,7 +684,9 @@ fn mcp_parameters_and_read_only_structured_results_use_both_wire_shapes() {
             }));
             peer.update("acp-engine", json!({
                 "sessionUpdate":"tool_call_update","toolCallId":"tool-1","status":"completed",
-                "content":[{"content":{"type":"text","text":"output"}},{"content":{"type":"text","text":""}}],
+                "content":[{"content":{"type":"text","text":"output"}},{"content":{"type":"text","text":""}},
+                    {"type":"text","text":"direct"},{"type":"diff","path":"note.md","oldText":"one","newText":"two"},
+                    {"type":"terminal","content":{"text":"terminal"}},{"type":"terminal","terminalId":"t2"}],
                 "rawOutput":{"details":{"toolCommands":[{"inner":{"structuredContent":result}}]}}
             }));
             let AgentEvent::ToolUpdated(begin) = next(&session) else {
@@ -692,7 +698,10 @@ fn mcp_parameters_and_read_only_structured_results_use_both_wire_shapes() {
             assert_eq!(begin.item, end.item);
             assert_eq!(end.kind.as_deref(), Some("read"));
             assert_eq!(end.title.as_deref(), Some("Lookup"));
-            assert_eq!(end.content, ["output"]);
+            assert_eq!(
+                end.content,
+                ["output", "direct", "note.md\n- one\n+ two", "terminal"]
+            );
             assert_eq!(
                 end.structured_content,
                 [StructuredContent(result.to_string())]
@@ -1314,21 +1323,32 @@ fn resume_with_replay(frames: Vec<Value>) -> (SessionHandle, Peer) {
 fn acp_load_replays_session_text_and_merges_tool_frames_before_ready() {
     let sid = "acp-engine";
     let frames = vec![
-        replay_text(sid, "user_message_chunk", "first"),
+        replay_frame(
+            sid,
+            json!({"sessionUpdate":"user_message_chunk","content":[{"text":"first"},{"type":"image","text":"ignore"}]}),
+        ),
         replay_text("unrelated", "agent_message_chunk", "ignore me"),
         replay_text(sid, "user_message_chunk", " question"),
-        replay_text(sid, "agent_thought_chunk", "Thinking"),
+        replay_frame(
+            sid,
+            json!({"sessionUpdate":"agent_thought_chunk","content":[{"type":"text","text":"Think"},{"text":"ing"}]}),
+        ),
         replay_frame(
             sid,
             json!({"sessionUpdate":"tool_call","toolCallId":"tool-a","kind":"search",
             "title":"Look up","status":"in_progress","rawInput":{"hidden":"omitted"}}),
         ),
         replay_text(sid, "agent_message_chunk", "The "),
-        replay_text(sid, "agent_message_chunk", "answer"),
+        replay_frame(
+            sid,
+            json!({"sessionUpdate":"agent_message_chunk","content":[{"type":"text","text":"an"},{"text":"swer"}]}),
+        ),
         replay_frame(
             sid,
             json!({"sessionUpdate":"tool_call_update","toolCallId":"tool-a","status":"completed",
-            "content":[{"type":"content","content":{"type":"text","text":"Result"}}]}),
+            "content":[{"type":"content","content":{"type":"text","text":"Result"}},
+                {"type":"text","text":"Direct"},{"type":"diff","path":"note.md","oldText":"before","newText":"after"},
+                {"type":"terminal","text":"Console"},{"type":"terminal","terminalId":"t1"}]}),
         ),
     ];
     let (session, peer) = resume_with_replay(frames);
@@ -1348,7 +1368,10 @@ fn acp_load_replays_session_text_and_merges_tool_frames_before_ready() {
     assert_eq!(entries[2].tool_kind.as_deref(), Some("search"));
     assert_eq!(entries[2].title.as_deref(), Some("Look up"));
     assert_eq!(entries[2].status.as_deref(), Some("completed"));
-    assert_eq!(entries[2].content, ["Result"]);
+    assert_eq!(
+        entries[2].content,
+        ["Result", "Direct", "note.md\n- before\n+ after", "Console"]
+    );
     assert_eq!(entries[3].text.as_deref(), Some("The answer"));
     peer.close_acp(&session);
 }
@@ -2097,4 +2120,56 @@ fn codex_resume_replays_items_and_discovers_paginated_models_with_default_effort
     assert_eq!(controls.models.len(), 2);
     assert_eq!(controls.current_thought_level_id.as_deref(), Some("high"));
     session.close().unwrap();
+}
+
+#[test]
+fn probes_use_only_initialize_and_distinguish_handshake_errors() {
+    for (frame, expected) in [
+        (
+            json!({"error":{"code":-32000,"message":"private"}}),
+            Some((ErrorCode::ProtocolError, "auth_required")),
+        ),
+        (
+            json!({"result":{"protocolVersion":9}}),
+            Some((ErrorCode::UnsupportedCapability, "acp_version")),
+        ),
+        (Value::Null, Some((ErrorCode::TransportClosed, "eof"))),
+        (
+            json!({"result":{"protocolVersion":1,"agentInfo":{"name":"  Vendor  ","title":"  ","version":"1.0"},
+            "agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true}},
+            "authMethods":[{"name":" ","id":"browser","secret":"hidden"},{"name":"Device"}]}}),
+            None,
+        ),
+    ] {
+        let (engine, peer) = mock(Handshake::Silent);
+        let worker = std::thread::spawn(move || runtime([engine]).probe(config(Adapter::Acp)));
+        let initialize = peer.call("initialize");
+        if frame.is_null() {
+            peer.inbound.send(TransportEvent::Eof).unwrap();
+        } else {
+            if expected.is_none() {
+                peer.frame(json!({"jsonrpc":"2.0","id":20,"method":"session/request_permission"}));
+            }
+            let mut frame = frame;
+            frame["id"] = initialize["id"].clone();
+            frame["jsonrpc"] = json!("2.0");
+            peer.frame(frame);
+        }
+        let result = worker.join().unwrap();
+        if let Some((code, stage)) = expected {
+            let error = result.unwrap_err();
+            assert_eq!((error.code, error.stage), (code, stage));
+            if stage == "auth_required" {
+                assert_eq!(error.protocol_code, Some(-32000));
+            }
+        } else {
+            let result = result.unwrap();
+            assert_eq!(result.server.name.as_deref(), Some("Vendor"));
+            assert_eq!(result.server.version.as_deref(), Some("1.0"));
+            assert_eq!(result.server.title, None);
+            assert_eq!(result.auth_methods, ["browser", "Device"]);
+            assert!(result.capabilities.load_session && result.capabilities.mcp_http);
+        }
+        assert!(peer.outbound.try_recv().is_err());
+    }
 }

@@ -77,6 +77,15 @@ pub struct AgentCapabilitiesInfo {
     pub read_only: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AgentProtocolProbeInfo {
+    pub adapter: AgentAdapterKind,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub capabilities: AgentCapabilitiesInfo,
+    pub auth_methods: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AgentApprovalOptionKind {
     AllowOnce,
@@ -290,6 +299,7 @@ fn runtime_error_key(error: &RuntimeError) -> &'static str {
         ErrorCode::InvalidConfig => "agent.invalid_config",
         ErrorCode::InvalidInput => "agent.invalid_input",
         ErrorCode::ProtocolError if error.stage == "codex_network" => "agent.network_error",
+        ErrorCode::ProtocolError if error.stage == "auth_required" => "agent.auth_required",
         ErrorCode::ProtocolError | ErrorCode::InvalidFrame | ErrorCode::QueueFull => {
             "agent.protocol_error"
         }
@@ -1211,10 +1221,25 @@ impl AgentOpenCancellation {
     }
 }
 
+fn mock_runtime(script: MockScript, recorder: Arc<MockRecorder>) -> AgentRuntime {
+    AgentRuntime::with_transport_factory(move |_config: &SessionConfig| {
+        let idx = recorder.spawn_count.fetch_add(1, Ordering::AcqRel);
+        if script.spawn_error {
+            return Err(RuntimeError::new(ErrorCode::SpawnFailed, "mock_spawn"));
+        }
+        Ok(Box::new(MockTransport::new(
+            idx,
+            script.clone(),
+            Arc::clone(&recorder),
+        )) as Box<dyn Transport>)
+    })
+}
+
 #[derive(uniffi::Object)]
 pub struct AgentRuntimeHandle {
     runtime: AgentRuntime,
     recorder: Option<Arc<MockRecorder>>,
+    mock_script: Option<MockScript>,
 }
 
 #[uniffi::export]
@@ -1224,6 +1249,7 @@ impl AgentRuntimeHandle {
         Arc::new(Self {
             runtime: AgentRuntime::new(),
             recorder: None,
+            mock_script: None,
         })
     }
 
@@ -1231,21 +1257,11 @@ impl AgentRuntimeHandle {
     pub fn new_mock(script_json: String) -> Result<Arc<Self>, CoreError> {
         let script = parse_mock_script(&script_json)?;
         let recorder = MockRecorder::new();
-        let factory_recorder = Arc::clone(&recorder);
-        let runtime = AgentRuntime::with_transport_factory(move |_config: &SessionConfig| {
-            let idx = factory_recorder.spawn_count.fetch_add(1, Ordering::AcqRel);
-            if script.spawn_error {
-                return Err(RuntimeError::new(ErrorCode::SpawnFailed, "mock_spawn"));
-            }
-            Ok(Box::new(MockTransport::new(
-                idx,
-                script.clone(),
-                Arc::clone(&factory_recorder),
-            )) as Box<dyn Transport>)
-        });
+        let runtime = mock_runtime(script.clone(), Arc::clone(&recorder));
         Ok(Arc::new(Self {
             runtime,
             recorder: Some(recorder),
+            mock_script: Some(script),
         }))
     }
 
@@ -1328,6 +1344,45 @@ impl AgentRuntimeHandle {
             .map(AgentSessionHandle::new)
             .map_err(map_runtime_error)
     }
+
+    pub fn probe_protocol(
+        &self,
+        config: AgentSessionStartConfig,
+        timeout_ms: Option<u32>,
+        cancellation: Option<Arc<AgentOpenCancellation>>,
+    ) -> Result<AgentProtocolProbeInfo, CoreError> {
+        let duration = Duration::from_millis(timeout_ms.unwrap_or(8_000).clamp(500, 30_000) as u64);
+        let config = build_session_config(config)?;
+        let runtime = match (&self.mock_script, &self.recorder) {
+            (Some(script), Some(recorder)) => mock_runtime(script.clone(), Arc::clone(recorder)),
+            _ => AgentRuntime::new(),
+        }
+        .with_timeouts(Timeouts {
+            handshake: duration,
+            ..Timeouts::default()
+        });
+        run_probe(runtime, config, cancellation)
+    }
+}
+
+fn run_probe(
+    runtime: AgentRuntime,
+    config: SessionConfig,
+    cancellation: Option<Arc<AgentOpenCancellation>>,
+) -> Result<AgentProtocolProbeInfo, CoreError> {
+    let result = if let Some(cancellation) = cancellation {
+        runtime.probe_cancellable(config, Arc::clone(&cancellation.flag))
+    } else {
+        runtime.probe(config)
+    }
+    .map_err(map_runtime_error)?;
+    Ok(AgentProtocolProbeInfo {
+        adapter: convert_adapter_back(result.adapter),
+        server_name: result.server.name.or(result.server.title),
+        server_version: result.server.version,
+        capabilities: convert_capabilities(result.capabilities),
+        auth_methods: result.auth_methods,
+    })
 }
 
 #[cfg(test)]
@@ -1341,6 +1396,16 @@ mod tests {
 
         let other = RuntimeError::new(ErrorCode::ProtocolError, "codex_notification");
         assert_eq!(runtime_error_key(&other), "agent.protocol_error");
+        let auth = RuntimeError::protocol(ErrorCode::ProtocolError, "auth_required", Some(-32000));
+        assert_eq!(runtime_error_key(&auth), "agent.auth_required");
+    }
+
+    #[test]
+    fn preset_records_expose_all_protocol_adapters() {
+        let presets = crate::protocol_agent_presets();
+        assert_eq!(presets.len(), 13);
+        assert_eq!(presets[2].adapter, "codex");
+        assert_eq!(presets[3].binary_name, "claude-agent-acp");
     }
 
     #[test]

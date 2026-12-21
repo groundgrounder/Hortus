@@ -594,7 +594,81 @@ pub const AGENT_PROTOCOL_PRESETS: &[AgentProtocolPreset] = &[
         adapter: "codex",
         suggested_args: &["app-server", "--stdio"],
     },
+    AgentProtocolPreset {
+        id: "claude-code",
+        display_name: "Claude Code",
+        binary_name: "claude-agent-acp",
+        adapter: "acp",
+        suggested_args: &[],
+    },
+    AgentProtocolPreset {
+        id: "opencode",
+        display_name: "OpenCode",
+        binary_name: "opencode",
+        adapter: "acp",
+        suggested_args: &["acp"],
+    },
+    AgentProtocolPreset {
+        id: "hermes",
+        display_name: "Hermes",
+        binary_name: "hermes",
+        adapter: "acp",
+        suggested_args: &["acp"],
+    },
+    AgentProtocolPreset {
+        id: "pi",
+        display_name: "Pi",
+        binary_name: "pi-acp",
+        adapter: "acp",
+        suggested_args: &[],
+    },
+    AgentProtocolPreset {
+        id: "gemini",
+        display_name: "Gemini CLI",
+        binary_name: "gemini",
+        adapter: "acp",
+        suggested_args: &["--acp"],
+    },
+    AgentProtocolPreset {
+        id: "copilot",
+        display_name: "GitHub Copilot",
+        binary_name: "copilot",
+        adapter: "acp",
+        suggested_args: &["--acp"],
+    },
+    AgentProtocolPreset {
+        id: "kimi",
+        display_name: "Kimi CLI",
+        binary_name: "kimi",
+        adapter: "acp",
+        suggested_args: &["acp"],
+    },
+    AgentProtocolPreset {
+        id: "qwen",
+        display_name: "Qwen Code",
+        binary_name: "qwen",
+        adapter: "acp",
+        suggested_args: &["--acp"],
+    },
+    AgentProtocolPreset {
+        id: "goose",
+        display_name: "Goose",
+        binary_name: "goose",
+        adapter: "acp",
+        suggested_args: &["acp"],
+    },
+    AgentProtocolPreset {
+        id: "kiro",
+        display_name: "Kiro CLI",
+        binary_name: "kiro-cli",
+        adapter: "acp",
+        suggested_args: &["acp"],
+    },
 ];
+
+pub fn protocol_agent_presets() -> &'static [AgentProtocolPreset] {
+    AGENT_PROTOCOL_PRESETS
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredProtocolAgent {
@@ -1049,9 +1123,17 @@ pub fn build_search_paths(
                 ".bun/bin",
                 ".opencode/bin",
                 ".volta/bin",
+                ".claude/local",
+                ".hermes/bin",
+                ".mise/shims",
+                ".asdf/shims",
+                ".fnm/aliases/default/bin",
+                ".pnpm",
             ] {
                 push(home.join(relative));
             }
+            #[cfg(target_os = "macos")]
+            push(home.join("Library/pnpm"));
         }
     }
     std::env::join_paths(directories).unwrap_or_default()
@@ -2584,6 +2666,14 @@ mod tests {
                 PathBuf::from("/Users/tester/.bun/bin"),
                 PathBuf::from("/Users/tester/.opencode/bin"),
                 PathBuf::from("/Users/tester/.volta/bin"),
+                PathBuf::from("/Users/tester/.claude/local"),
+                PathBuf::from("/Users/tester/.hermes/bin"),
+                PathBuf::from("/Users/tester/.mise/shims"),
+                PathBuf::from("/Users/tester/.asdf/shims"),
+                PathBuf::from("/Users/tester/.fnm/aliases/default/bin"),
+                PathBuf::from("/Users/tester/.pnpm"),
+                #[cfg(target_os = "macos")]
+                PathBuf::from("/Users/tester/Library/pnpm"),
             ]
         );
 
@@ -2677,11 +2767,27 @@ mod tests {
         let bin = root.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let marker = root.path().join("ran");
-        for binary in ["agy", "omp", "codex", "claude"] {
+        for binary in [
+            "agy",
+            "omp",
+            "codex",
+            "claude-agent-acp",
+            "opencode",
+            "hermes",
+            "pi-acp",
+            "gemini",
+            "copilot",
+            "kimi",
+            "qwen",
+            "goose",
+            "kiro-cli",
+        ] {
             let path = bin.join(binary);
             fs::write(&path, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        fs::write(bin.join("claude"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
 
         fs::write(
             store.config_path(),
@@ -2697,18 +2803,42 @@ mod tests {
 
         let discover = || store.discover_protocol_agents_in(Some(bin.as_os_str()));
         let agents = discover();
-        assert_eq!(agents.len(), 3);
+        assert_eq!(agents.len(), 13);
         for (agent, (id, name, adapter, args)) in agents.iter().zip([
             ("agy", "Antigravity CLI", "acp", &["acp", "--stdio"][..]),
             ("omp", "OMP", "acp", &["--mode=acp"][..]),
             ("codex", "Codex", "codex", &["app-server", "--stdio"][..]),
+            ("claude-code", "Claude Code", "acp", &[][..]),
+            ("opencode", "OpenCode", "acp", &["acp"][..]),
+            ("hermes", "Hermes", "acp", &["acp"][..]),
+            ("pi", "Pi", "acp", &[][..]),
+            ("gemini", "Gemini CLI", "acp", &["--acp"][..]),
+            ("copilot", "GitHub Copilot", "acp", &["--acp"][..]),
+            ("kimi", "Kimi CLI", "acp", &["acp"][..]),
+            ("qwen", "Qwen Code", "acp", &["--acp"][..]),
+            ("goose", "Goose", "acp", &["acp"][..]),
+            ("kiro", "Kiro CLI", "acp", &["acp"][..]),
         ]) {
             assert_eq!(agent.id, id);
             assert_eq!(agent.display_name, name);
-            assert_eq!(agent.binary_name, id);
+            assert_eq!(
+                agent.binary_name,
+                match id {
+                    "claude-code" => "claude-agent-acp",
+                    "kiro" => "kiro-cli",
+                    "pi" => "pi-acp",
+                    other => other,
+                }
+            );
             assert_eq!(agent.adapter, adapter);
             assert_eq!(agent.suggested_args, args);
-            assert_eq!(agent.executable, resolved(&bin.join(id)));
+            let executable_name = match id {
+                "claude-code" => "claude-agent-acp",
+                "kiro" => "kiro-cli",
+                "pi" => "pi-acp",
+                other => other,
+            };
+            assert_eq!(agent.executable, resolved(&bin.join(executable_name)));
         }
         fs::remove_file(bin.join("omp")).unwrap();
         std::os::unix::fs::symlink("agy", bin.join("omp")).unwrap();
@@ -2718,9 +2848,52 @@ mod tests {
                 .iter()
                 .map(|agent| agent.id.as_str())
                 .collect::<Vec<_>>(),
-            ["agy", "codex"]
+            [
+                "agy",
+                "codex",
+                "claude-code",
+                "opencode",
+                "hermes",
+                "pi",
+                "gemini",
+                "copilot",
+                "kimi",
+                "qwen",
+                "goose",
+                "kiro"
+            ]
         );
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn protocol_presets_are_thirteen_unique_entries_in_stable_order() {
+        let ids: Vec<_> = protocol_agent_presets()
+            .iter()
+            .map(|preset| preset.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "agy",
+                "omp",
+                "codex",
+                "claude-code",
+                "opencode",
+                "hermes",
+                "pi",
+                "gemini",
+                "copilot",
+                "kimi",
+                "qwen",
+                "goose",
+                "kiro"
+            ]
+        );
+        assert_eq!(
+            ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            13
+        );
     }
 
     fn diagram_store(root: &tempfile::TempDir) -> Store {

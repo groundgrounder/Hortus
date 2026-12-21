@@ -55,17 +55,15 @@ pub(super) fn open(
 pub(super) fn updates(params: &Value) -> Vec<Update> {
     let update = &params["update"];
     match update["sessionUpdate"].as_str() {
-        Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
+        Some(kind @ ("agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk")) => {
             let thought = kind == "agent_thought_chunk";
             let item = string(&update["itemId"]).unwrap_or_else(|| kind.into());
-            update["content"]["text"]
-                .as_str()
+            text_chunks(&update["content"])
                 .map(|text| Update::Text {
-                    item,
-                    text: text.into(),
+                    item: item.clone(),
+                    text: text.to_owned(),
                     thought,
                 })
-                .into_iter()
                 .collect()
         }
         Some("tool_call" | "tool_call_update") => string(&update["toolCallId"])
@@ -104,30 +102,66 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
     }
 }
 
-fn tool_content(content: &Value) -> Vec<String> {
+pub(crate) fn tool_content(content: &Value) -> Vec<String> {
     const MAX_BLOCKS: usize = 256;
     const MAX_BYTES: usize = 1024 * 1024;
+    const DIFF_FIELD_BYTES: usize = 16 * 1024;
     let mut bytes_left = MAX_BYTES;
     let mut output = Vec::new();
-    for text in content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|block| {
-            let content = &block["content"];
-            (content["type"] == "text").then_some(content["text"].as_str())?
-        })
-        .filter(|text| !text.is_empty())
-        .take(MAX_BLOCKS)
-    {
-        let end = text.floor_char_boundary(text.len().min(bytes_left));
-        if end == 0 {
-            break;
+    for block in blocks(content) {
+        let mut excerpt = String::new();
+        match block["type"].as_str() {
+            Some("diff") => {
+                for (prefix, key) in [("", "path"), ("\n- ", "oldText"), ("\n+ ", "newText")] {
+                    if let Some(text) = block[key].as_str() {
+                        excerpt.push_str(prefix);
+                        excerpt.push_str(
+                            &text[..text.floor_char_boundary(text.len().min(DIFF_FIELD_BYTES))],
+                        );
+                    }
+                }
+            }
+            _ => {
+                let nested = &block["content"];
+                let text = match block["type"].as_str() {
+                    Some("terminal") => block["text"].as_str().or_else(|| nested["text"].as_str()),
+                    Some("content") | None => text_block(nested),
+                    _ => text_block(block),
+                };
+                if let Some(text) = text {
+                    excerpt.push_str(&text[..text.floor_char_boundary(text.len().min(bytes_left))]);
+                }
+            }
         }
-        output.push(text[..end].to_owned());
-        bytes_left -= end;
+        if !excerpt.is_empty() {
+            excerpt.truncate(excerpt.floor_char_boundary(excerpt.len().min(bytes_left)));
+            bytes_left -= excerpt.len();
+            output.push(excerpt);
+            if bytes_left == 0 || output.len() == MAX_BLOCKS {
+                break;
+            }
+        }
     }
     output
+}
+
+pub(crate) fn text_chunks(value: &Value) -> impl Iterator<Item = &str> {
+    blocks(value).iter().filter_map(text_block)
+}
+
+fn blocks(value: &Value) -> &[Value] {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(value))
+}
+
+fn text_block(value: &Value) -> Option<&str> {
+    if value.get("type").is_none() || value["type"] == "text" {
+        value["text"].as_str()
+    } else {
+        None
+    }
 }
 
 fn capture(value: &Value, out: &mut Vec<StructuredContent>) {

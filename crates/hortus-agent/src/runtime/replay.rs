@@ -1,4 +1,5 @@
 use super::{MAX_ITEMS, MAX_TEXT};
+use crate::protocol::acp::{text_chunks, tool_content};
 use crate::{ReplayedEntry, ReplayedEntryKind};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -23,20 +24,20 @@ impl Replay {
                 self.tool(
                     &update["toolCallId"],
                     [&update["kind"], &update["title"], &update["status"]],
-                    update["content"].as_array().map(|blocks| {
-                        blocks
-                            .iter()
-                            .filter_map(|block| text_content(&block["content"]))
-                    }),
+                    update
+                        .get("content")
+                        .filter(|value| value.is_array() || value.is_object())
+                        .map(tool_content)
+                        .as_ref()
+                        .map(|blocks| blocks.iter().map(String::as_str)),
                 );
                 return;
             }
             _ => return,
         };
-        let Some(text) = text_content(&update["content"]) else {
-            return;
-        };
-        self.text(kind, text);
+        for text in text_chunks(&update["content"]) {
+            self.text(kind, text);
+        }
     }
 
     pub fn capture_codex(&mut self, turns: &Value) {

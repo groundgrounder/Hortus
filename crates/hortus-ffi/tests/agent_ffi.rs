@@ -3,7 +3,7 @@ use hortus_ffi::{
     AgentAdapterKind, AgentApprovalDecisionInput, AgentEventInfo, AgentMcpStdioSpec,
     AgentPermissionMode, AgentProxyMode, AgentRuntimeHandle, AgentSessionStartConfig,
     EditableConfigInputInfo, ReviewCancellation, StructuredAgentProfileInfo, WorkspaceCore,
-    prepare_inline_markdown,
+    prepare_inline_markdown, protocol_agent_presets,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -42,6 +42,53 @@ fn start_config(adapter: AgentAdapterKind, mode: AgentPermissionMode) -> AgentSe
             env: HashMap::new(),
         }],
     }
+}
+
+#[test]
+fn protocol_presets_and_probe_protocol_are_exposed_without_opening_sessions() {
+    let presets = protocol_agent_presets();
+    assert_eq!(presets.len(), 13);
+    assert_eq!(presets[0].id, "agy");
+    assert_eq!(presets[12].binary_name, "kiro-cli");
+
+    let script = json!({"rules":[{"method":"initialize","reply":{"frame":{"jsonrpc":"2.0","id":"$id","result":{
+        "protocolVersion":1,"agentInfo":{"name":"Probe test","version":"1.0"},
+        "agentCapabilities":{"loadSession":true},"authMethods":[{"name":"device"}]
+    }}}}]});
+    let runtime = AgentRuntimeHandle::new_mock(script.to_string()).unwrap();
+    let outcome = runtime
+        .probe_protocol(
+            start_config(AgentAdapterKind::Acp, AgentPermissionMode::Interactive),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome.server_name.as_deref(), Some("Probe test"));
+    assert_eq!(outcome.auth_methods, ["device"]);
+    assert!(outcome.capabilities.load_session);
+    assert_eq!(runtime.mock_spawn_count(), 1);
+    assert_eq!(runtime.mock_shutdown_count(), 1);
+    assert_eq!(runtime.mock_outbound_lines().len(), 1);
+}
+
+#[test]
+fn probe_protocol_maps_auth_required() {
+    let runtime = AgentRuntimeHandle::new_mock(
+        json!({"rules":[{"method":"initialize","reply":{"frame":{
+            "jsonrpc":"2.0","id":"$id","error":{"code":-32000,"message":"login"}
+        }}}]})
+        .to_string(),
+    )
+    .unwrap();
+    let error = runtime
+        .probe_protocol(
+            start_config(AgentAdapterKind::Acp, AgentPermissionMode::Interactive),
+            Some(30_000),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "agent.auth_required");
+    assert_eq!(runtime.mock_shutdown_count(), 1);
 }
 
 fn drain_until(
@@ -814,20 +861,28 @@ fn workspace_ffi_discovers_protocols_and_reopens_the_same_transcript_and_snapsho
             .unwrap();
     let bin = root.path().join("bin");
     fs::create_dir(&bin).unwrap();
-    for name in ["agy", "omp", "codex"] {
-        let executable = bin.join(name);
-        fs::write(&executable, "").unwrap();
+    let presets = protocol_agent_presets();
+    let marker = bin.join("executed");
+    for preset in &presets {
+        let executable = bin.join(&preset.binary_name);
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let agents = core.discover_protocol_agents(Some(string("bin")));
-    assert_eq!(
-        agents
-            .iter()
-            .map(|agent| (agent.id.as_str(), agent.adapter.as_str()))
-            .collect::<Vec<_>>(),
-        [("agy", "acp"), ("omp", "acp"), ("codex", "codex"),]
-    );
-    assert_eq!(agents[1].suggested_args, ["--mode=acp"]);
+    assert_eq!(agents.len(), 13);
+    for (agent, preset) in agents.iter().zip(presets) {
+        assert_eq!(agent.id, preset.id);
+        assert_eq!(agent.display_name, preset.display_name);
+        assert_eq!(agent.adapter, preset.adapter);
+        assert_eq!(agent.binary_name, preset.binary_name);
+        assert_eq!(agent.suggested_args, preset.suggested_args);
+        assert!(Path::new(&agent.executable).is_absolute());
+    }
+    assert!(!marker.exists());
 
     let vault = root.path().join("vault");
     fs::create_dir(&vault).unwrap();
@@ -1198,4 +1253,53 @@ fn ffi_bounded_transcript_saves_and_loads_truncation_marker() {
     let loaded: serde_json::Value = serde_json::from_str(&loaded).unwrap();
     assert_eq!(loaded["truncated"], true);
     assert_eq!(loaded["items"][0]["text"], "recent");
+}
+
+#[test]
+fn ffi_probe_uses_real_process_and_bounds_timeout_and_cancellation() {
+    use hortus_ffi::AgentOpenCancellation;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let cli = root.path().join("probe-cli");
+    fs::write(&cli, r#"#!/bin/sh
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Executable fixture"}}}'
+while IFS= read -r unexpected; do printf '%s\n' "$unexpected" >> unexpected; done
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = start_config(AgentAdapterKind::Acp, AgentPermissionMode::Interactive);
+    config.command = cli.to_string_lossy().into_owned();
+    config.cwd = root.path().to_string_lossy().into_owned();
+    let result = AgentRuntimeHandle::new()
+        .probe_protocol(config.clone(), None, None)
+        .unwrap();
+    assert_eq!(result.server_name.as_deref(), Some("Executable fixture"));
+    assert!(!root.path().join("unexpected").exists());
+
+    let runtime = AgentRuntimeHandle::new_mock("{}".into()).unwrap();
+    let started = Instant::now();
+    let error = runtime
+        .probe_protocol(config.clone(), Some(1), None)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "agent.timeout");
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    assert_eq!(runtime.mock_shutdown_count(), 1);
+
+    let cancellation = AgentOpenCancellation::new();
+    std::thread::scope(|scope| {
+        let pending = scope
+            .spawn(|| runtime.probe_protocol(config, Some(30_000), Some(cancellation.clone())));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while runtime.mock_outbound_lines().len() < 2 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cancellation.cancel();
+        assert_eq!(
+            pending.join().unwrap().unwrap_err().to_string(),
+            "agent.transport_closed"
+        );
+        assert_eq!(runtime.mock_shutdown_count(), 2);
+    });
 }
