@@ -186,7 +186,7 @@ impl WindowInner {
         });
     }
 
-    fn is_page_in_tab_view(&self, page: &adw::TabPage) -> bool {
+    pub(super) fn is_page_in_tab_view(&self, page: &adw::TabPage) -> bool {
         (0..self.tab_view.n_pages()).any(|idx| self.tab_view.nth_page(idx) == *page)
     }
 
@@ -330,8 +330,15 @@ impl WindowInner {
     }
 
     fn request_close_tabs_inner(self: &Rc<Self>, scope: BatchCloseScope, allow_retry: bool) {
-        if self.state.borrow().disposing || self.state.borrow().window_close_inflight {
-            return;
+        {
+            let st = self.state.borrow();
+            if st.disposing
+                || st.window_close_inflight
+                || st.active_tasks_prompt_inflight
+                || st.files_busy
+            {
+                return;
+            }
         }
         let keep_page = match &scope {
             BatchCloseScope::All => None,
@@ -365,7 +372,8 @@ impl WindowInner {
                     continue;
                 }
                 if target_pages_strong.iter().any(|p| p == &tab.page) {
-                    if tab.edit_state.borrow().close_inflight {
+                    let edit = tab.edit_state.borrow();
+                    if edit.close_inflight || edit.save_inflight || edit.file_op_locked {
                         inflight = true;
                     }
                     paths.push(path.clone());
@@ -431,13 +439,13 @@ impl WindowInner {
             let mut st = self.state.borrow_mut();
             let mut upserts = Vec::new();
             for page in &pages_to_close {
-                if let Some((path, text)) = st
+                if let Some((tab_id, path, text)) = st
                     .tabs
                     .iter()
                     .find(|(_, tab)| &tab.page == page)
-                    .map(|(p, tab)| (p.clone(), tab.edit_state.borrow().text.clone()))
+                    .map(|(p, tab)| (tab.tab_id, p.clone(), tab.edit_state.borrow().text.clone()))
                 {
-                    st.force_close.insert(path.clone());
+                    st.force_close_tab_ids.insert(tab_id);
                     if saved_any {
                         upserts.push((path, text));
                     }

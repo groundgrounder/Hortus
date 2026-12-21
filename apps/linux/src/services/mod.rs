@@ -12,4 +12,4 @@ pub mod window_registry;
 pub use app_services::AppServices;
 pub use config_service::ConfigSnapshot;
 pub use vault_registry::VaultContext;
-pub use window_registry::{WindowBridge, WindowSessionEntry};
+pub use window_registry::{VaultRenameEvent, WindowBridge, WindowSessionEntry};

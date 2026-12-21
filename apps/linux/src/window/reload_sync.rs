@@ -406,7 +406,7 @@ impl WindowInner {
             .map(HeadingItem::from)
             .collect();
         let is_active = self.active_tab_path().as_deref() == Some(path.as_str());
-        {
+        let post_reload = {
             let mut st = self.state.borrow_mut();
             if session_id.is_standalone()
                 && let Some(ref mut ctx) = st.standalone
@@ -422,26 +422,68 @@ impl WindowInner {
                 ctx.file_kind = file_kind;
                 ctx.syntax_language = syntax_language;
             }
-            if let Some(tab) = st.tab_by_identity_mut(tab_id, vault_open_gen, Some(session_id)) {
-                if session_id.is_standalone() {
-                    let parent = session_id.parent_dir();
-                    if !parent.is_empty() {
-                        tab.vault_root = parent;
+            st.tab_by_identity_mut(tab_id, vault_open_gen, Some(session_id))
+                .map(|tab| {
+                    if session_id.is_standalone() {
+                        let parent = session_id.parent_dir();
+                        if !parent.is_empty() {
+                            tab.vault_root = parent;
+                        }
+                    }
+                    let is_md = file_kind == crate::core::FileKind::Markdown;
+                    let cleared_source_mode = !is_md && tab.source_mode;
+                    if cleared_source_mode {
+                        tab.source_mode = false;
+                    }
+                    tab.file_kind = file_kind;
+                    tab.syntax_language = syntax_language;
+                    tab.text = text;
+                    tab.headings = headings.clone();
+                    tab.edit_state.borrow_mut().reading_reloads += 1;
+                    (
+                        tab.completion.clone(),
+                        tab.live_preview.clone(),
+                        tab.content_stack.clone(),
+                        tab.edit_view.clone(),
+                        tab.find.clone(),
+                        tab.editing,
+                        tab.source_mode,
+                        is_md,
+                        cleared_source_mode,
+                    )
+                })
+        };
+        if let Some((
+            completion,
+            live_preview_after,
+            content_stack,
+            edit_view_after,
+            find_after,
+            editing_after,
+            source_mode_after,
+            is_md,
+            cleared_source_mode,
+        )) = post_reload
+        {
+            completion.set_enabled(is_md && !self.is_standalone());
+            live_preview_after.set_enabled(is_md && !source_mode_after);
+            if cleared_source_mode {
+                let locked_now = edit_state.borrow().is_edit_locked();
+                let readonly_after = !editing_after && source_mode_after;
+                edit_view_after.set_editable(!locked_now && !readonly_after);
+                edit_view_after.set_cursor_visible(!readonly_after);
+                if !editing_after {
+                    content_stack.set_visible_child_name("reading");
+                    if find_after.is_open() || find_after.has_targets() {
+                        find_after.unbind_and_clear();
                     }
                 }
-                tab.file_kind = file_kind;
-                tab.syntax_language = syntax_language;
-                tab.text = text;
-                tab.headings = headings.clone();
-                tab.live_preview
-                    .set_enabled(file_kind == crate::core::FileKind::Markdown && !tab.source_mode);
-                tab.edit_state.borrow_mut().reading_reloads += 1;
             }
         }
         if self.is_standalone() {
             self.sync_standalone_chrome_ui();
-            self.sync_source_mode_ui();
         }
+        self.sync_source_mode_ui();
         if is_active {
             self.render_outline(&path, &headings);
         }

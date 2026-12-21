@@ -441,11 +441,28 @@ impl WindowInner {
 
     fn request_close_tab_inner(self: &Rc<Self>, page: adw::TabPage, allow_retry: bool) {
         let Some(path) = self.path_for_page(&page) else {
-            self.finish_closing_tab_page(&page, true);
+            let disposing = self.state.borrow().disposing;
+            if disposing {
+                self.finish_closing_tab_page(&page, true);
+            } else {
+                self.tab_view.close_page_finish(&page, false);
+            }
             return;
         };
-        if self.state.borrow_mut().force_close.remove(&path) {
+        let (force_allowed, gate_busy) = {
+            let mut st = self.state.borrow_mut();
+            let tab_id = st.tabs.get(&path).map(|t| t.tab_id);
+            let by_id = tab_id.is_some_and(|id| st.force_close_tab_ids.remove(&id));
+            let by_path = st.force_close.remove(&path);
+            let busy = st.window_close_inflight || st.active_tasks_prompt_inflight || st.files_busy;
+            (by_id || by_path, busy)
+        };
+        if force_allowed {
             self.finish_closing_tab_page(&page, true);
+            return;
+        }
+        if gate_busy {
+            self.tab_view.close_page_finish(&page, false);
             return;
         }
         let active_inline_blocks = {
@@ -479,9 +496,17 @@ impl WindowInner {
         let Some((tab_id, vault_open_gen, session, edit_state, edit_view, tab_vault_root)) =
             tab_info
         else {
-            self.finish_closing_tab_page(&page, true);
+            self.tab_view.close_page_finish(&page, false);
             return;
         };
+        let tab_busy = {
+            let edit = edit_state.borrow();
+            edit.close_inflight || edit.save_inflight || edit.file_op_locked
+        };
+        if tab_busy {
+            self.tab_view.close_page_finish(&page, false);
+            return;
+        }
         let needs_protection = session
             .as_ref()
             .map(|s| s.persistence() == DocumentPersistence::Unsaved)
@@ -493,7 +518,9 @@ impl WindowInner {
         }
         let (edit_seq_before, rev_before) = {
             let mut edit = edit_state.borrow_mut();
-            if edit.close_inflight {
+            if edit.close_inflight || edit.save_inflight || edit.file_op_locked {
+                drop(edit);
+                self.tab_view.close_page_finish(&page, false);
                 return;
             }
             edit.close_inflight = true;
@@ -546,6 +573,9 @@ impl WindowInner {
                     )
                 })
             else {
+                if !win.state.borrow().disposing && win.is_page_in_tab_view(&page_bg) {
+                    win.tab_view.close_page_finish(&page_bg, false);
+                }
                 return;
             };
             let seq_changed = {

@@ -327,6 +327,7 @@ pub enum Key {
     ToastRenamedWithLinks,
     ToastRenamed,
     ToastRenameCancelledUnsaved,
+    ToastRenameTargetOpen,
     ToastMovedToTrash,
     ToastTrashCancelledUnsaved,
     ErrRenameFailed,
@@ -1031,6 +1032,10 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::ToastRenameCancelledUnsaved => (
             "Rename cancelled: unsaved changes remain",
             "有未保存修改，已取消重命名",
+        ),
+        Key::ToastRenameTargetOpen => (
+            "Rename cancelled: target is already open in another tab",
+            "目标路径已在其他标签页中打开，已取消重命名",
         ),
         Key::ToastMovedToTrash => ("Moved to Trash", "已移到回收站"),
         Key::ToastTrashCancelledUnsaved => (
@@ -1974,6 +1979,7 @@ mod tests {
         Key::ToastRenamedWithLinks,
         Key::ToastRenamed,
         Key::ToastRenameCancelledUnsaved,
+        Key::ToastRenameTargetOpen,
         Key::ToastMovedToTrash,
         Key::ToastTrashCancelledUnsaved,
         Key::ErrRenameFailed,

@@ -560,12 +560,25 @@ impl WindowInner {
             let Some(win) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if win.state.borrow().disposing {
-                return glib::Propagation::Proceed;
-            }
-            if let Some(path) = win.path_for_page(page)
-                && win.state.borrow_mut().force_close.remove(&path)
-            {
+            let force_allowed = {
+                let mut st = win.state.borrow_mut();
+                if st.disposing {
+                    return glib::Propagation::Proceed;
+                }
+                let found = st
+                    .tabs
+                    .iter()
+                    .find(|(_, tab)| &tab.page == page)
+                    .map(|(p, tab)| (p.clone(), tab.tab_id));
+                if let Some((path, tab_id)) = found {
+                    let by_id = st.force_close_tab_ids.remove(&tab_id);
+                    let by_path = st.force_close.remove(&path);
+                    by_id || by_path
+                } else {
+                    false
+                }
+            };
+            if force_allowed {
                 win.close_tab_overview_before_last_page_close();
                 return glib::Propagation::Proceed;
             }

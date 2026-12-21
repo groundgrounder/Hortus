@@ -6,7 +6,7 @@
 
 use crate::core::{ColorSchemeChoice, PanelRegion, StaticToolKind};
 use crate::dock::DockTabId;
-use crate::services::ConfigSnapshot;
+use crate::services::{ConfigSnapshot, VaultRenameEvent};
 use crate::settings::SettingsPage;
 use crate::window::reading_dblclick::ReadingDoubleClickRequest;
 use crate::window::shell::WindowInner;
@@ -61,7 +61,7 @@ pub enum WindowCommand {
     SendSelectionToTerminal,
     ConfigChanged(ConfigSnapshot),
     ExternalVaultRefresh(Vec<String>),
-    ExternalVaultRename(Vec<(String, String)>),
+    ExternalVaultRename(Vec<VaultRenameEvent>),
     StandaloneFileChanged,
     OpenContainingFolder,
     OpenFileDialog,

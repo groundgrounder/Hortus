@@ -730,7 +730,14 @@ impl WindowInner {
         }
         if visible_rel.is_some() {
             self.state.borrow_mut().close_approved = true;
-            self.window.close();
+            let weak = Rc::downgrade(self);
+            glib::idle_add_local_once(move || {
+                if let Some(win) = weak.upgrade()
+                    && !win.state.borrow().disposing
+                {
+                    win.window.close();
+                }
+            });
             true
         } else {
             self.show_toast(tr(Key::ToastOpenedFolderFileNotInTree));

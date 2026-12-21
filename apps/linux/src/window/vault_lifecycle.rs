@@ -21,7 +21,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub(super) type CloseSaveJob = (String, String, Arc<hortus_ffi::DocumentSession>);
-type TrackedCloseTab = (u64, String, u64, u64, Arc<hortus_ffi::DocumentSession>);
+type TrackedCloseTab = (
+    u64,
+    String,
+    u64,
+    u64,
+    Option<Arc<hortus_ffi::DocumentSession>>,
+);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ActiveTasksSummary {
@@ -60,7 +66,7 @@ pub(super) struct CloseTabSnapshot {
     tab_id: u64,
     path: String,
     vault_root: String,
-    session: Arc<hortus_ffi::DocumentSession>,
+    session: Option<Arc<hortus_ffi::DocumentSession>>,
     edit_seq: u64,
     revision: u64,
     needs_save: bool,
@@ -119,8 +125,8 @@ impl WindowInner {
             .tabs
             .iter()
             .filter(|(_, tab)| include(tab))
-            .filter_map(|(path, tab)| {
-                let session = tab.session.clone()?;
+            .map(|(path, tab)| {
+                let session = tab.session.clone();
                 let root = if tab.vault_root.is_empty() {
                     fallback_root.clone()
                 } else {
@@ -128,10 +134,12 @@ impl WindowInner {
                 };
                 let edit = tab.edit_state.borrow();
                 let inline_dirty = tab.editing && tab.live_preview_blocks.is_inline_editing();
-                let needs_save = session.persistence() == DocumentPersistence::Unsaved
+                let needs_save = session
+                    .as_ref()
+                    .is_some_and(|s| s.persistence() == DocumentPersistence::Unsaved)
                     || edit.dirty
                     || inline_dirty;
-                Some(CloseTabSnapshot {
+                CloseTabSnapshot {
                     tab_id: tab.tab_id,
                     path: path.clone(),
                     vault_root: root,
@@ -140,7 +148,7 @@ impl WindowInner {
                     revision: edit.revision,
                     needs_save,
                     edit_view: tab.edit_view.clone(),
-                })
+                }
             })
             .collect();
         (st.vault_open_gen, list)
@@ -153,8 +161,11 @@ impl WindowInner {
         let mut jobs = Vec::new();
         let mut failed_paths = Vec::new();
         for item in all_tabs.iter().filter(|item| item.needs_save) {
-            if item.session.is_standalone() {
-                jobs.push((item.path.clone(), String::new(), Arc::clone(&item.session)));
+            let Some(ref session) = item.session else {
+                continue;
+            };
+            if session.is_standalone() {
+                jobs.push((item.path.clone(), String::new(), Arc::clone(session)));
                 continue;
             }
             let temp = if item.vault_root.is_empty() {
@@ -166,10 +177,10 @@ impl WindowInner {
                 Ok(dir) => jobs.push((
                     item.path.clone(),
                     dir.to_string_lossy().into_owned(),
-                    Arc::clone(&item.session),
+                    Arc::clone(session),
                 )),
                 Err(reason) => {
-                    let _ = item.session.failed_save(reason);
+                    let _ = session.failed_save(reason);
                     failed_paths.push(item.path.clone());
                 }
             }
@@ -177,10 +188,13 @@ impl WindowInner {
         (jobs, failed_paths)
     }
 
-    fn lock_tabs_for_close_gate(&self, all_tabs: &[CloseTabSnapshot]) {
+    fn lock_tabs_for_close_gate(&self, all_tabs: &[CloseTabSnapshot], blocks_new_tabs: bool) {
         {
             let mut st = self.state.borrow_mut();
             st.window_close_inflight = true;
+            if blocks_new_tabs {
+                st.close_gate_blocks_new_tabs = true;
+            }
             for tab in st.tabs.values() {
                 if all_tabs.iter().any(|snap| snap.tab_id == tab.tab_id) {
                     tab.edit_state.borrow_mut().close_inflight = true;
@@ -198,9 +212,9 @@ impl WindowInner {
             .collect();
         {
             let mut st = self.state.borrow_mut();
-            let paths: Vec<String> = st.tabs.keys().cloned().collect();
-            for path in paths {
-                st.force_close.insert(path);
+            let tab_ids: Vec<u64> = st.tabs.values().map(|t| t.tab_id).collect();
+            for tab_id in tab_ids {
+                st.force_close_tab_ids.insert(tab_id);
             }
         }
         self.close_tab_overview_before_emptying();
@@ -471,19 +485,20 @@ impl WindowInner {
         allow_retry: bool,
         active_tasks_confirmed: bool,
     ) {
-        let (services, inflight, prompt_inflight) = {
+        let (services, inflight, prompt_inflight, tab_busy) = {
             let st = self.state.borrow();
             (
                 st.services.clone(),
                 st.window_close_inflight,
                 st.active_tasks_prompt_inflight,
+                st.files_busy || st.has_any_tab_close_or_save_inflight(),
             )
         };
         let Some(services) = services else {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCoreNotReady));
             return;
         };
-        if inflight || prompt_inflight {
+        if inflight || prompt_inflight || tab_busy {
             return;
         }
         if !self.options.has_automation_mode() && !active_tasks_confirmed {
@@ -745,6 +760,7 @@ impl WindowInner {
         &self,
         open_gen: u64,
         tracked: &[TrackedCloseTab],
+        whole_window: bool,
         still_unsaved: &mut Vec<String>,
     ) -> Option<Vec<String>> {
         let mut concurrent_changed = Vec::new();
@@ -752,12 +768,20 @@ impl WindowInner {
         if st.vault_open_gen != open_gen {
             return None;
         }
-        for (tab_id, old_path, seq_before, rev_before, session) in tracked {
-            if let Some(tab) = st.tab_by_identity(*tab_id, open_gen, Some(session)) {
+        for (tab_id, old_path, seq_before, rev_before, session_before) in tracked {
+            if let Some(tab) = st.tab_by_identity(*tab_id, open_gen, session_before.as_ref()) {
                 let edit = tab.edit_state.borrow();
                 let changed = edit.edit_seq != *seq_before || edit.revision != *rev_before;
-                let unsaved_now = session.persistence() == DocumentPersistence::Unsaved;
-                if changed {
+                let loaded_dirty = session_before.is_none()
+                    && tab.session.as_ref().is_some_and(|s| {
+                        s.persistence() == DocumentPersistence::Unsaved || edit.dirty
+                    });
+                let unsaved_now = tab
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.persistence() == DocumentPersistence::Unsaved)
+                    || edit.dirty;
+                if changed || loaded_dirty {
                     concurrent_changed.push(tab.path.clone());
                 } else if unsaved_now
                     && !still_unsaved
@@ -765,6 +789,22 @@ impl WindowInner {
                         .any(|p| p == &tab.path || p == old_path)
                 {
                     still_unsaved.push(tab.path.clone());
+                }
+            }
+        }
+        if whole_window {
+            for tab in st.tabs.values() {
+                if tracked.iter().any(|(id, ..)| *id == tab.tab_id) {
+                    continue;
+                }
+                let edit = tab.edit_state.borrow();
+                let unsaved_now = tab
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.persistence() == DocumentPersistence::Unsaved)
+                    || edit.dirty;
+                if unsaved_now && !concurrent_changed.contains(&tab.path) {
+                    concurrent_changed.push(tab.path.clone());
                 }
             }
         }
@@ -776,7 +816,7 @@ impl WindowInner {
     }
 
     fn handle_window_close_inner(self: &Rc<Self>, allow_retry: bool) -> glib::Propagation {
-        let (close_approved, inflight, tasks_confirmed, prompt_inflight) = {
+        let (close_approved, inflight, tasks_confirmed, prompt_inflight, tab_busy) = {
             let mut st = self.state.borrow_mut();
             st.close_requests += 1;
             (
@@ -784,6 +824,7 @@ impl WindowInner {
                 st.window_close_inflight,
                 st.active_tasks_close_confirmed,
                 st.active_tasks_prompt_inflight,
+                st.files_busy || st.has_any_tab_close_or_save_inflight(),
             )
         };
         if close_approved {
@@ -791,7 +832,7 @@ impl WindowInner {
             self.teardown();
             return glib::Propagation::Proceed;
         }
-        if inflight || prompt_inflight {
+        if inflight || prompt_inflight || tab_busy {
             return glib::Propagation::Stop;
         }
         if !self.options.has_automation_mode() && !tasks_confirmed {
@@ -840,8 +881,12 @@ impl WindowInner {
     }
 
     fn continue_window_close_after_active_tasks(self: &Rc<Self>, allow_retry: bool) {
-        if self.state.borrow().window_close_inflight {
-            return;
+        {
+            let st = self.state.borrow();
+            if st.window_close_inflight || st.files_busy || st.has_any_tab_close_or_save_inflight()
+            {
+                return;
+            }
         }
         self.flush_all_inline_editors(true);
         let (open_gen, all_tabs) = self.collect_close_tab_snapshots();
@@ -872,7 +917,11 @@ impl WindowInner {
         allow_retry: bool,
         action: CloseGateAction,
     ) {
-        self.lock_tabs_for_close_gate(&all_tabs);
+        let whole_window = matches!(
+            action,
+            CloseGateAction::CloseWindow | CloseGateAction::SwitchVault { .. }
+        );
+        self.lock_tabs_for_close_gate(&all_tabs, whole_window);
         if unsaved_jobs.is_empty() {
             self.present_unsaved_gate_dialog(&immediate_failed, action);
             return;
@@ -908,7 +957,7 @@ impl WindowInner {
                 }
             }
             let Some(concurrent_changed) =
-                win.check_close_gate_tracked(open_gen, &tracked, &mut still_unsaved)
+                win.check_close_gate_tracked(open_gen, &tracked, whole_window, &mut still_unsaved)
             else {
                 win.unlock_tabs_after_window_close();
                 return;
@@ -949,7 +998,11 @@ impl WindowInner {
     }
 
     fn complete_close_gate_action(self: &Rc<Self>, action: CloseGateAction, saved_any: bool) {
-        self.state.borrow_mut().window_close_inflight = false;
+        {
+            let mut st = self.state.borrow_mut();
+            st.window_close_inflight = false;
+            st.close_gate_blocks_new_tabs = false;
+        }
         match action {
             CloseGateAction::CloseWindow => {
                 self.state.borrow_mut().close_approved = true;
@@ -982,12 +1035,14 @@ impl WindowInner {
         self.state.borrow_mut().active_tasks_close_confirmed = false;
         self.sync_tabs_from_sessions_after_close_gate();
         self.unlock_tabs_after_window_close();
+        self.drain_queued_open_notes(None, None);
     }
 
     pub(super) fn unlock_tabs_after_window_close(&self) {
         let views: Vec<(gtk4::TextView, bool)> = {
             let mut st = self.state.borrow_mut();
             st.window_close_inflight = false;
+            st.close_gate_blocks_new_tabs = false;
             st.tabs
                 .values()
                 .map(|tab| {

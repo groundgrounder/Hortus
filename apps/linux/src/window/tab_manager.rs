@@ -35,6 +35,18 @@ use std::sync::Arc;
 
 impl WindowInner {
     pub fn open_note_at(self: &Rc<Self>, relpath: &str, heading: Option<String>) {
+        {
+            let mut st = self.state.borrow_mut();
+            if st.disposing {
+                return;
+            }
+            if st.close_gate_blocks_new_tabs || st.is_path_frozen_for_file_op(relpath) {
+                if !st.queued_open_notes.iter().any(|(p, _)| p == relpath) {
+                    st.queued_open_notes.push((relpath.to_string(), heading));
+                }
+                return;
+            }
+        }
         let already_open = {
             let mut st = self.state.borrow_mut();
             if let Some(tab) = st.tabs.get_mut(relpath) {
@@ -523,7 +535,15 @@ impl WindowInner {
     ) {
         let (initial_issue, initial_message, initial_read_only, initial_dirty) = initial_meta;
         let is_standalone = self.is_standalone();
-        let (services, vault_root, vault_handle, file_kind, syntax_language) = {
+        let (
+            services,
+            vault_root,
+            vault_handle,
+            file_kind,
+            syntax_language,
+            current_path,
+            inherit_close_lock,
+        ) = {
             let st = self.state.borrow();
             let tab = st.tab_by_identity(tab_id, vault_open_gen, None);
             let root = tab
@@ -534,8 +554,23 @@ impl WindowInner {
                 .map(|t| t.file_kind)
                 .unwrap_or_else(|| crate::core::session_file_kind(&session));
             let lang = tab.and_then(|t| t.syntax_language);
-            (st.services.clone(), root, st.vault_handle(), kind, lang)
+            let cur_path = tab
+                .map(|t| t.path.clone())
+                .unwrap_or_else(|| rel.to_string());
+            (
+                st.services.clone(),
+                root,
+                st.vault_handle(),
+                kind,
+                lang,
+                cur_path,
+                st.close_gate_blocks_new_tabs,
+            )
         };
+        if current_path != rel {
+            let _ = session.relocate(current_path.clone());
+        }
+        let rel = current_path.as_str();
         let (Some(services), Some(vault_root)) = (services, vault_root) else {
             return;
         };
@@ -591,6 +626,9 @@ impl WindowInner {
             let mut edit = edit_state.borrow_mut();
             edit.suppress = true;
             edit.session_bound = true;
+            if inherit_close_lock {
+                edit.close_inflight = true;
+            }
             edit.file_kind = file_kind;
             edit.syntax_language = syntax_language;
             edit.text = text.clone();

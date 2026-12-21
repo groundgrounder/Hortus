@@ -36,6 +36,7 @@ pub struct EditState {
     pub external_accept_inflight: bool,
     pub external_accept_gen: u64,
     pub close_inflight: bool,
+    pub file_op_locked: bool,
     pub rollback_gen: u64,
     pub reload_anchor_gen: u64,
     pub user_action_depth: u32,
@@ -93,6 +94,7 @@ impl EditState {
             external_accept_inflight: false,
             external_accept_gen: 0,
             close_inflight: false,
+            file_op_locked: false,
             rollback_gen: 0,
             reload_anchor_gen: 0,
             user_action_depth: 0,
@@ -132,13 +134,14 @@ impl EditState {
         }
     }
 
-    /// 统一判定编辑视图是否应锁定为只读（未绑定会话、待恢复草稿、磁盘只读、外部接受中或关闭保护中）。
+    /// 统一判定编辑视图是否应锁定为只读（未绑定会话、待恢复草稿、磁盘只读、外部接受中、关闭保护或文件操作冻结中）。
     pub fn is_edit_locked(&self) -> bool {
         !self.session_bound
             || self.issue == Some(DocumentIssue::Recovery)
             || self.read_only_reason.is_some()
             || self.external_accept_inflight
             || self.close_inflight
+            || self.file_op_locked
     }
 
     pub fn cancel_timers(&mut self) {

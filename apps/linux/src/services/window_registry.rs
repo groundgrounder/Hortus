@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultRenameEvent {
+    pub old_path: String,
+    pub new_path: String,
+    pub is_dir: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct WindowSessionEntry {
     pub id: String,
@@ -23,9 +30,19 @@ pub trait WindowBridge {
     fn on_dark_changed(&self);
     fn on_config_changed(&self, config: &ConfigSnapshot);
     fn on_vault_written(&self, vault_root: &str, changed_paths: &[String]);
-    fn on_vault_renamed(&self, vault_root: &str, renames: &[(String, String)]);
+    fn on_vault_renamed(&self, vault_root: &str, renames: &[VaultRenameEvent]);
     fn session_entry(&self) -> Option<WindowSessionEntry>;
     fn is_alive(&self) -> bool;
+
+    fn has_rename_target_conflict(
+        &self,
+        _vault_root: &str,
+        _old_path: &str,
+        _new_path: &str,
+        _is_dir: bool,
+    ) -> bool {
+        false
+    }
 
     fn folder_vault_root(&self) -> Option<String> {
         None
@@ -135,7 +152,7 @@ impl WindowRegistry {
         &self,
         source_window_id: Option<u64>,
         vault_root: &str,
-        renames: &[(String, String)],
+        renames: &[VaultRenameEvent],
     ) {
         if renames.is_empty() {
             return;
@@ -154,6 +171,21 @@ impl WindowRegistry {
                 bridge.on_vault_renamed(vault_root, renames);
             }
         }
+    }
+
+    pub fn has_rename_target_conflict(
+        &self,
+        vault_root: &str,
+        old_path: &str,
+        new_path: &str,
+        is_dir: bool,
+    ) -> bool {
+        for bridge in self.live_bridges() {
+            if bridge.has_rename_target_conflict(vault_root, old_path, new_path, is_dir) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn collect_session_entries(&self) -> Vec<WindowSessionEntry> {
@@ -268,7 +300,7 @@ mod tests {
             self.registry.unregister(self.id);
         }
 
-        fn on_vault_renamed(&self, _vault_root: &str, _renames: &[(String, String)]) {}
+        fn on_vault_renamed(&self, _vault_root: &str, _renames: &[VaultRenameEvent]) {}
 
         fn session_entry(&self) -> Option<WindowSessionEntry> {
             Some(WindowSessionEntry {

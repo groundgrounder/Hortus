@@ -675,6 +675,7 @@ impl WindowInner {
                 vault_open_gen,
                 new_editing,
                 locked,
+                should_save_dirty,
                 scroll_gen,
                 saved_vadj,
                 edit_view,
@@ -690,7 +691,7 @@ impl WindowInner {
                 };
                 tab.mode_anchor.cancel();
                 let vadj_val = tab.edit_scrolled.vadjustment().value();
-                let locked = if tab.editing {
+                let (locked, should_save_dirty) = if tab.editing {
                     let mut edit = tab.edit_state.borrow_mut();
                     if let Some(src) = edit.autosave_source.take() {
                         src.remove();
@@ -698,11 +699,12 @@ impl WindowInner {
                     edit.autosave_gen = edit.autosave_gen.wrapping_add(1);
                     let text_now = edit.text.clone();
                     let is_locked = edit.is_edit_locked();
+                    let dirty_now = edit.dirty && !is_locked && edit.read_only_reason.is_none();
                     drop(edit);
                     tab.text = text_now;
-                    is_locked
+                    (is_locked, dirty_now)
                 } else {
-                    tab.edit_state.borrow().is_edit_locked()
+                    (tab.edit_state.borrow().is_edit_locked(), false)
                 };
                 tab.editing = !tab.editing;
                 tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
@@ -711,6 +713,7 @@ impl WindowInner {
                     open_gen,
                     tab.editing,
                     locked,
+                    should_save_dirty,
                     tab.edit_scroll_gen,
                     vadj_val,
                     tab.edit_view.clone(),
@@ -749,6 +752,9 @@ impl WindowInner {
                     find.recompute_if_open();
                 }
                 self.sync_active_tab_ui();
+                if should_save_dirty {
+                    self.request_save(&path, hortus_ffi::SaveChoice::Normal, false);
+                }
             }
             let restore_scroll = |scrolled: &gtk4::ScrolledWindow, target: f64| {
                 let adj = scrolled.vadjustment();

@@ -162,6 +162,9 @@ pub struct WindowState {
     pub overview_source: Option<glib::SourceId>,
     pub close_approved: bool,
     pub window_close_inflight: bool,
+    pub close_gate_blocks_new_tabs: bool,
+    pub frozen_file_op_paths: Vec<(String, bool)>,
+    pub queued_open_notes: Vec<(String, Option<String>)>,
     pub active_tasks_close_confirmed: bool,
     pub active_tasks_prompt_inflight: bool,
     #[cfg(test)]
@@ -186,6 +189,8 @@ pub struct WindowState {
     pub close_unsaved: u32,
     /// 回收站等已确认删除的路径：绕过关闭保护直接关闭对应标签页。
     pub force_close: HashSet<String>,
+    /// 按精确 `tab_id` 放行的强关集合，避免同名新页误中路径级放行。
+    pub force_close_tab_ids: HashSet<u64>,
     pub last_file_op: Option<serde_json::Value>,
 }
 
@@ -196,6 +201,23 @@ impl WindowState {
 
     pub fn vault_handle(&self) -> Option<Arc<hortus_ffi::VaultHandle>> {
         self.vault_ctx.as_ref().map(|ctx| Arc::clone(&ctx.handle))
+    }
+
+    pub fn is_path_frozen_for_file_op(&self, relpath: &str) -> bool {
+        self.frozen_file_op_paths.iter().any(|(target, is_dir)| {
+            relpath == target
+                || (*is_dir && {
+                    let prefix = format!("{target}/");
+                    relpath.starts_with(&prefix)
+                })
+        })
+    }
+
+    pub fn has_any_tab_close_or_save_inflight(&self) -> bool {
+        self.tabs.values().any(|tab| {
+            let edit = tab.edit_state.borrow();
+            edit.close_inflight || edit.save_inflight || edit.file_op_locked
+        })
     }
 
     pub fn tab_by_identity(
@@ -300,6 +322,9 @@ impl WindowState {
             overview_source: None,
             close_approved: false,
             window_close_inflight: false,
+            close_gate_blocks_new_tabs: false,
+            frozen_file_op_paths: Vec::new(),
+            queued_open_notes: Vec::new(),
             active_tasks_close_confirmed: false,
             active_tasks_prompt_inflight: false,
             #[cfg(test)]
@@ -317,6 +342,7 @@ impl WindowState {
             close_requests: 0,
             close_unsaved: 0,
             force_close: HashSet::new(),
+            force_close_tab_ids: HashSet::new(),
             last_file_op: None,
         }
     }

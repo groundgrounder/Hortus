@@ -5,7 +5,9 @@
 //! 多窗口协调、跨窗口同库/配置桥接与会话持久化恢复（不持久化动态终端 PTY）。
 
 use crate::core::CliOptions;
-use crate::services::{AppServices, ConfigSnapshot, WindowBridge, WindowSessionEntry};
+use crate::services::{
+    AppServices, ConfigSnapshot, VaultRenameEvent, WindowBridge, WindowSessionEntry,
+};
 use crate::window::HortusWindow;
 use crate::window::commands::WindowCommand;
 use crate::window::shell::WindowInner;
@@ -67,13 +69,29 @@ impl WindowBridge for WindowInnerBridge {
         }
     }
 
-    fn on_vault_renamed(&self, vault_root: &str, renames: &[(String, String)]) {
+    fn on_vault_renamed(&self, vault_root: &str, renames: &[VaultRenameEvent]) {
         if let Some(win) = self.weak.upgrade()
             && !win.state.borrow().disposing
             && win.state.borrow().vault_root().as_deref() == Some(vault_root)
         {
             win.send_command(WindowCommand::ExternalVaultRename(renames.to_vec()));
         }
+    }
+
+    fn has_rename_target_conflict(
+        &self,
+        vault_root: &str,
+        old_path: &str,
+        new_path: &str,
+        is_dir: bool,
+    ) -> bool {
+        self.weak.upgrade().is_some_and(|win| {
+            let st = win.state.borrow();
+            !st.disposing && st.vault_root().as_deref() == Some(vault_root) && {
+                drop(st);
+                win.has_rename_target_conflict(old_path, new_path, is_dir)
+            }
+        })
     }
 
     fn session_entry(&self) -> Option<WindowSessionEntry> {
@@ -226,7 +244,7 @@ impl WindowInner {
         self.changes_panel.refresh();
     }
 
-    pub fn handle_external_vault_rename(self: &Rc<Self>, renames: &[(String, String)]) {
+    pub fn handle_external_vault_rename(self: &Rc<Self>, renames: &[VaultRenameEvent]) {
         self.migrate_renamed_tabs(renames);
         self.refresh_knowledge_after_write();
         self.changes_panel.refresh();

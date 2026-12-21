@@ -500,7 +500,7 @@ impl WindowInner {
         }
     }
 
-    pub fn notify_sibling_windows_renamed(&self, renames: &[(String, String)]) {
+    pub fn notify_sibling_windows_renamed(&self, renames: &[crate::services::VaultRenameEvent]) {
         let (services, reg_id, vault_root) = {
             let st = self.state.borrow();
             (st.services.clone(), st.window_reg_id, st.vault_root())
