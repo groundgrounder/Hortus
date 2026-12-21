@@ -109,6 +109,7 @@ struct TerminalTab {
     vte: vte4::Terminal,
     #[cfg_attr(not(any(test, feature = "automation")), allow(dead_code))]
     last_palette: TerminalPalette,
+    mapped_theme: Option<(u64, bool, bool)>,
     status_bar: gtk4::Box,
     status_label: gtk4::Label,
     restart_btn: gtk4::Button,
@@ -134,6 +135,9 @@ struct HostState {
     tabs: HashMap<u64, TerminalTab>,
     last_active_id: Option<u64>,
     callbacks: Option<TerminalHostCallbacks>,
+    theme_epoch: u64,
+    #[cfg(test)]
+    sample_count: usize,
     theme_resync_source: Option<glib::SourceId>,
     desktop_settings: Option<(gio::Settings, glib::SignalHandlerId)>,
     #[cfg(test)]
@@ -263,34 +267,50 @@ impl TerminalHost {
     }
 
     fn sync_all_tabs_theme(inner: &Rc<TerminalHostInner>) {
-        let targets: Vec<(u64, vte4::Terminal, gtk4::Box, gtk4::Box)> = inner
-            .state
-            .borrow()
-            .tabs
-            .values()
-            .map(|t| (t.id, t.vte.clone(), t.viewport.clone(), t.bg_probe.clone()))
-            .collect();
-        for (id, vte, viewport, bg_probe) in targets {
-            let palette = apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
-            if let Some(tab) = inner.state.borrow_mut().tabs.get_mut(&id) {
-                tab.last_palette = palette;
-            }
+        let ids = {
+            let mut state = inner.state.borrow_mut();
+            state.theme_epoch = state.theme_epoch.wrapping_add(1);
+            state.tabs.keys().copied().collect::<Vec<_>>()
+        };
+        for id in ids {
+            Self::sync_single_tab_theme(inner, id);
         }
     }
 
     fn sync_single_tab_theme(inner: &Rc<TerminalHostInner>, tab_id: u64) {
-        let target = inner
-            .state
-            .borrow()
-            .tabs
-            .get(&tab_id)
-            .map(|t| (t.vte.clone(), t.viewport.clone(), t.bg_probe.clone()));
-        if let Some((vte, viewport, bg_probe)) = target {
-            let palette = apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
-            if let Some(tab) = inner.state.borrow_mut().tabs.get_mut(&tab_id) {
-                tab.last_palette = palette;
+        let ctx = crate::platform::style::ThemeContext::current();
+        let (vte, viewport, probe, key) = {
+            let state = inner.state.borrow();
+            let Some(tab) = state.tabs.get(&tab_id) else {
+                return;
+            };
+            let key = (state.theme_epoch, ctx.is_dark, ctx.high_contrast);
+            if tab.mapped_theme == Some(key) {
+                return;
             }
+            (
+                tab.vte.clone(),
+                tab.viewport.clone(),
+                tab.bg_probe.clone(),
+                key,
+            )
+        };
+        let mapped = viewport.is_mapped() && viewport.width() >= 4 && viewport.height() >= 4;
+        let palette = apply_vte_theme(&vte, viewport.upcast_ref(), probe.upcast_ref());
+        let mut state = inner.state.borrow_mut();
+        #[cfg(test)]
+        if mapped {
+            state.sample_count += 1;
         }
+        if let Some(tab) = state.tabs.get_mut(&tab_id) {
+            tab.last_palette = palette;
+            tab.mapped_theme = mapped.then_some(key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample_count(&self) -> usize {
+        self.inner.state.borrow().sample_count
     }
 
     pub fn open_shell_in_region(&self, region: PanelRegion) -> u64 {
@@ -755,19 +775,15 @@ impl TerminalHost {
         {
             let weak = Rc::downgrade(inner);
             viewport.connect_map(move |_| {
-                if let Some(this) = weak.upgrade()
-                    && !this.state.borrow().disposing
-                {
-                    Self::sync_single_tab_theme(&this, id);
-                    let weak_idle = Rc::downgrade(&this);
-                    glib::idle_add_local_once(move || {
-                        if let Some(this_idle) = weak_idle.upgrade()
-                            && !this_idle.state.borrow().disposing
-                        {
-                            Self::sync_single_tab_theme(&this_idle, id);
-                        }
-                    });
-                }
+                // Sample after allocation. A remap with the same theme keeps the VTE palette.
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(this) = weak.upgrade()
+                        && !this.state.borrow().disposing
+                    {
+                        Self::sync_single_tab_theme(&this, id);
+                    }
+                });
             });
         }
 
@@ -822,6 +838,7 @@ impl TerminalHost {
                     bg_probe,
                     vte,
                     last_palette,
+                    mapped_theme: None,
                     status_bar,
                     status_label,
                     restart_btn,

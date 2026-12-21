@@ -274,7 +274,6 @@ impl WindowInner {
             }
         });
         self.window.add_action(&dock_add_tool);
-
         let weak = Rc::downgrade(self);
         let dock_move_tab = gio::SimpleAction::new("dock-move-tab", Some(glib::VariantTy::STRING));
         dock_move_tab.connect_activate(move |_, param| {
@@ -624,7 +623,11 @@ impl WindowInner {
             PanelRegion::Right => self.right_split.shows_sidebar(),
         };
         revealed
-            && self.panels().tool_dock.active_tab_in_region(region) == Some(DockTabId::Static(kind))
+            && self
+                .panels()
+                .tool_dock
+                .selected_tabs(region)
+                .contains(&DockTabId::Static(kind))
     }
 
     pub fn handle_static_tool_shown(&self, kind: StaticToolKind) {
@@ -644,9 +647,10 @@ impl WindowInner {
         if self.folder.is_none() {
             return;
         }
-        if let Some(DockTabId::Static(kind)) = self.panels().tool_dock.active_tab_in_region(region)
-        {
-            self.handle_static_tool_shown(kind);
+        for id in self.panels().tool_dock.selected_tabs(region) {
+            if let DockTabId::Static(kind) = id {
+                self.handle_static_tool_shown(kind);
+            }
         }
     }
 
@@ -744,7 +748,10 @@ impl WindowInner {
                 old.remove();
             }
         }
-        let applied = self.panels().tool_dock.apply_layout_state(&layout);
+        let weights = crate::services::ui_prefs::linux_prefs_path_with_core(&core)
+            .map(|path| crate::services::ui_prefs::load_group_weights(&path))
+            .unwrap_or_default();
+        let applied = self.panels().tool_dock.restore_layout(&layout, &weights);
         let left_show = applied
             .left_visible
             .unwrap_or_else(|| self.panels().tool_dock.tab_count(PanelRegion::Left) > 0);
@@ -852,6 +859,7 @@ impl WindowInner {
             .panels()
             .tool_dock
             .export_layout_state(left_w, left_vis, right_w, right_vis);
+        let weights = self.panels().tool_dock.group_weights();
         if let Ok(json) = serde_json::to_string(&layout) {
             PENDING_LAYOUT_WRITES.fetch_add(1, Ordering::AcqRel);
             gio::spawn_blocking(move || {
@@ -865,7 +873,11 @@ impl WindowInner {
                 let _lock = LAYOUT_WRITE_LOCK
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _ = core.save_layout(json);
+                if core.save_layout(json).is_ok()
+                    && let Some(path) = crate::services::ui_prefs::linux_prefs_path_with_core(&core)
+                {
+                    let _ = crate::services::ui_prefs::save_group_weights(&path, &weights);
+                }
             });
         }
     }

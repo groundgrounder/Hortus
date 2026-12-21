@@ -405,6 +405,51 @@ pub fn save_agent_choices(path: &Path, id: &str, choices: &AgentChoices) -> Resu
     atomic_write_prefs(path, &(lines.join("\n") + "\n"))
 }
 
+const DOCK_WEIGHTS: &str = "dock_group_weights";
+type GroupWeights = std::collections::BTreeMap<String, f64>;
+
+fn dock_assignment(raw: &str) -> Option<(usize, &str)> {
+    raw.lines()
+        .map(strip_unquoted_comment)
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .enumerate()
+        .find_map(|(i, line)| {
+            let (key, value) = line.split_once('=')?;
+            (unquote_toml_string(key.trim()).unwrap_or(key.trim()) == DOCK_WEIGHTS)
+                .then_some((i, value.trim()))
+        })
+}
+
+pub fn load_group_weights(path: &Path) -> GroupWeights {
+    let Ok(raw) = read_valid_prefs(path) else {
+        return GroupWeights::default();
+    };
+    dock_assignment(&raw)
+        .and_then(|(_, value)| serde_json::from_str::<Vec<(String, f64)>>(value).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, v)| v.is_finite() && *v > 0.0 && *v <= 1.0)
+        .collect()
+}
+
+pub fn save_group_weights(path: &Path, weights: &GroupWeights) -> Result<(), String> {
+    let _guard = PrefsFileLock::acquire(path)?;
+    let raw = read_valid_prefs(path)?;
+    // An array of [id, ratio] pairs is valid TOML and handles arbitrary group IDs.
+    let value =
+        serde_json::to_string(&weights.iter().collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+    let mut lines = raw.lines().collect::<Vec<_>>();
+    let mut line = format!("{DOCK_WEIGHTS} = {value}");
+    if let Some((i, old)) = dock_assignment(&raw) {
+        serde_json::from_str::<Vec<(String, f64)>>(old).map_err(|e| e.to_string())?;
+        line.push_str(&lines[i][strip_unquoted_comment(lines[i]).trim_end().len()..]);
+        lines[i] = &line;
+    } else {
+        lines.insert(0, &line);
+    }
+    atomic_write_prefs(path, &(lines.join("\n") + "\n"))
+}
+
 pub fn save_show_format_toolbar_to(path: &Path, show: bool) -> Result<(), String> {
     let _guard = PrefsFileLock::acquire(path)?;
     let raw = read_valid_prefs(path)?;
