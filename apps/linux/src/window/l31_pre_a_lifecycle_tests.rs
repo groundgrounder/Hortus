@@ -1417,6 +1417,364 @@ fn f06_close_fast_sibling_during_slow_restore_preserves_tabs_and_layout() {
 }
 
 #[test]
+fn f06_close_sibling_while_missing_vault_switch_is_pending() {
+    run_on_gtk_test_thread(
+        "f06_close_sibling_while_missing_vault_switch_is_pending",
+        || {
+            let temp = tempfile::tempdir().unwrap();
+            let fast_root = temp.path().join("fast");
+            let slow_root = temp.path().join("slow");
+            std::fs::create_dir(&fast_root).unwrap();
+            std::fs::create_dir(&slow_root).unwrap();
+            std::fs::write(slow_root.join("keep.md"), "retain this tab\n").unwrap();
+            std::fs::write(slow_root.join("second.md"), "secondary tab\n").unwrap();
+            let services = make_test_services(&temp);
+            let app = adw::Application::builder()
+                .application_id("org.hortus.test.L31PreAF06CloseDuringFailedSwitch")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            let observed = Rc::new(RefCell::new(None));
+            let observed_activation = Rc::clone(&observed);
+            app.connect_activate(move |app| {
+                let fast = HortusWindow::new_with_services(
+                    app,
+                    CliOptions {
+                        vault: Some(fast_root.clone()),
+                        ..Default::default()
+                    },
+                    Some(Arc::clone(&services)),
+                );
+                fast.present();
+                let app = app.clone();
+                let services = Arc::clone(&services);
+                let slow_root = slow_root.clone();
+                let observed = Rc::clone(&observed_activation);
+                glib::MainContext::default().spawn_local(async move {
+                    assert!(wait_until(6000, || fast.inner.state.borrow().scan_complete).await);
+                    let slow = HortusWindow::new_with_services(
+                        &app,
+                        CliOptions {
+                            vault: Some(slow_root.clone()),
+                            ..Default::default()
+                        },
+                        Some(Arc::clone(&services)),
+                    );
+                    let slow_id = slow.inner.state.borrow().window_id.clone();
+                    {
+                        let mut state = slow.inner.state.borrow_mut();
+                        state.pending_vault_root = Some(slow_root.to_string_lossy().into_owned());
+                        state.suppressing_session_save = true;
+                        state.initial_tabs_override_root = Some(slow_root.canonicalize().unwrap());
+                        state.initial_tabs_override =
+                            Some(crate::window::state::RestoredTabsOverride {
+                                tabs: vec!["keep.md".into()],
+                                selected: Some("keep.md".into()),
+                                views: HashMap::from([("keep.md".into(), "editing".into())]),
+                            });
+                    }
+                    let slow_layout = serde_json::json!({
+                        "regions": {
+                            "left": {
+                                "groups": [{ "id": "slow-left", "tabs": ["files", "tags"], "selected": "files" }],
+                                "visible": true,
+                                "size": 284.0
+                            },
+                            "right": {
+                                "groups": [{ "id": "slow-right", "tabs": ["outline"], "selected": "outline" }],
+                                "visible": true,
+                                "size": 318.0
+                            },
+                            "bottom": {
+                                "groups": [],
+                                "visible": false,
+                                "size": 200.0
+                            }
+                        }
+                    });
+                    let seed = serde_json::json!({
+                        "last_vault": slow_root,
+                        "windows": [
+                            {
+                                "id": slow_id,
+                                "path": slow_root,
+                                "tabs": ["keep.md"],
+                                "selected": "keep.md",
+                                "views": {"keep.md": "editing"},
+                                "frame": {"x": 24.0, "y": 36.0, "width": 1120.0, "height": 740.0, "screen": null},
+                                "visible": {"left": true, "right": true},
+                                "layout": slow_layout
+                            }
+                        ]
+                    });
+                    services.core.save_window_session(seed.to_string()).unwrap();
+
+                    let persist = Arc::clone(&services.core);
+                    let weak_slow = Rc::downgrade(&slow.inner);
+                    let fast_window = fast.inner.window.clone();
+                    let app_on_attach = app.clone();
+                    let slow_root_on_attach = slow_root.clone();
+                    slow.inner.window_title.connect_notify_local(
+                        Some("subtitle"),
+                        move |_, _| {
+                            let slow = weak_slow.upgrade().unwrap();
+                            {
+                                let state = slow.state.borrow();
+                                if state.vault_ctx.is_none()
+                                    || state.scan_complete
+                                    || observed.borrow().is_some()
+                                {
+                                    return;
+                                }
+                                assert!(state.suppressing_session_save && state.tabs.is_empty());
+                            }
+                            let old_root = slow.state.borrow().vault_root().unwrap();
+                            let missing_root = PathBuf::from(&old_root).join("nonexistent-vault");
+                            slow.state.borrow_mut().last_toast = None;
+                            assert!(!missing_root.exists());
+                            slow.open_vault_path(missing_root.clone());
+                            assert!(slow.state.borrow().window_close_inflight);
+                            fast_window.close();
+                            assert!(!fast_window.is_visible());
+
+                            let snapshot: serde_json::Value =
+                                serde_json::from_str(&persist.session_json().unwrap()).unwrap();
+                            let slow_entry = snapshot["windows"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .find(|entry| entry["id"] == slow_id)
+                                .cloned();
+                            let phase2_ok = slow_entry.as_ref().is_some_and(|entry| {
+                                entry["tabs"] == serde_json::json!(["keep.md"])
+                                    && entry["selected"] == "keep.md"
+                                    && entry["views"]["keep.md"] == "editing"
+                                    && entry["frame"]["width"] == 1120.0
+                                    && entry["visible"]["left"] == true
+                                    && entry["layout"]["regions"]["left"]["size"] == 284.0
+                                    && entry["layout"]["regions"]["right"]["size"] == 318.0
+                            });
+
+                            let observed = Rc::clone(&observed);
+                            let app = app_on_attach.clone();
+                            let persist = Arc::clone(&persist);
+                            let slow_id = slow_id.clone();
+                            let slow_root_check = slow_root_on_attach.clone();
+                            glib::MainContext::default().spawn_local(async move {
+                                let _quit = AppQuitGuard(app);
+                                assert!(
+                                    wait_until(5000, || {
+                                        let state = slow.state.borrow();
+                                        state.pending_vault_root.is_none()
+                                            && !state.window_close_inflight
+                                            && state.scan_complete
+                                            && state.last_toast.is_some()
+                                    })
+                                    .await
+                                );
+                                let live_tab_retained = slow.state.borrow().tabs.contains_key("keep.md");
+                                let same_vault =
+                                    slow.state.borrow().vault_root().as_deref() == Some(old_root.as_str());
+                                let disk: serde_json::Value =
+                                    serde_json::from_str(&persist.session_json().unwrap()).unwrap();
+                                let saved_tab_retained =
+                                    disk["windows"].as_array().unwrap().iter().any(|entry| {
+                                        entry["id"] == slow_id
+                                            && entry["tabs"] == serde_json::json!(["keep.md"])
+                                            && entry["selected"] == "keep.md"
+                                            && entry["views"]["keep.md"] == "editing"
+                                            && entry["frame"]["width"] == 1120.0
+                                            && entry["visible"]["left"] == true
+                                            && entry["layout"]["regions"]["left"]["size"] == 284.0
+                                            && entry["layout"]["regions"]["right"]["size"] == 318.0
+                                    });
+                                assert!(same_vault);
+
+                                // 等待原库恢复彻底收口并解除恢复抑制，验证编辑态与磁盘会话仍完整保留。
+                                assert!(
+                                    wait_until(5000, || {
+                                        let state = slow.state.borrow();
+                                        !state.suppressing_session_save
+                                            && state.restoring_expected_tabs.is_empty()
+                                            && state
+                                                .tabs
+                                                .get("keep.md")
+                                                .is_some_and(|t| t.source_loaded && t.editing)
+                                    })
+                                    .await
+                                );
+                                let settled_disk: serde_json::Value =
+                                    serde_json::from_str(&persist.session_json().unwrap()).unwrap();
+                                let settled_disk_ok =
+                                    settled_disk["windows"].as_array().unwrap().iter().any(|entry| {
+                                        entry["id"] == slow_id
+                                            && entry["tabs"] == serde_json::json!(["keep.md"])
+                                            && entry["selected"] == "keep.md"
+                                            && entry["views"]["keep.md"] == "editing"
+                                            && entry["frame"]["width"] == 1120.0
+                                            && entry["visible"]["left"] == true
+                                            && entry["layout"]["regions"]["left"]["size"] == 284.0
+                                            && entry["layout"]["regions"]["right"]["size"] == 318.0
+                                    });
+
+                                // 同步覆盖另一时序：原库 scan_complete 已达成、但初始恢复项因候选切库加锁被推迟，
+                                // 候选失败解锁后必须按原顺序继续恢复多标签、选中首项并解除恢复抑制落盘。
+                                {
+                                    let mut state = slow.state.borrow_mut();
+                                    state.suppressing_session_save = true;
+                                    state.initial_tabs_override_root =
+                                        Some(slow_root_check.canonicalize().unwrap());
+                                    state.initial_tabs_override =
+                                        Some(crate::window::state::RestoredTabsOverride {
+                                            tabs: vec!["keep.md".into(), "second.md".into()],
+                                            selected: Some("keep.md".into()),
+                                            views: HashMap::from([
+                                                ("keep.md".into(), "editing".into()),
+                                                ("second.md".into(), "reading".into()),
+                                            ]),
+                                        });
+                                    state.last_toast = None;
+                                }
+                                slow.open_vault_path(missing_root);
+                                assert!(slow.state.borrow().window_close_inflight);
+                                assert!(
+                                    wait_until(5000, || {
+                                        let state = slow.state.borrow();
+                                        state.pending_vault_root.is_none()
+                                            && !state.window_close_inflight
+                                            && state.last_toast.is_some()
+                                            && !state.suppressing_session_save
+                                            && state.restoring_expected_tabs.is_empty()
+                                            && state
+                                                .tabs
+                                                .get("second.md")
+                                                .is_some_and(|t| t.source_loaded)
+                                    })
+                                    .await
+                                );
+                                let deferred_ok = slow.active_tab_path().as_deref() == Some("keep.md")
+                                    && slow.state.borrow().tabs.contains_key("second.md");
+
+                                *observed.borrow_mut() = Some(
+                                    phase2_ok
+                                        && live_tab_retained
+                                        && saved_tab_retained
+                                        && settled_disk_ok
+                                        && deferred_ok,
+                                );
+                                slow.state.borrow_mut().close_approved = true;
+                                slow.window.close();
+                            });
+                        },
+                    );
+                    slow.present();
+                });
+            });
+            let app_timeout = app.clone();
+            let timeout =
+                glib::timeout_add_local_once(Duration::from_secs(12), move || app_timeout.quit());
+            app.run_with_args(&Vec::<String>::new());
+            if observed.borrow().is_some() {
+                timeout.remove();
+            }
+            assert_eq!(
+                *observed.borrow(),
+                Some(true),
+                "closing a sibling during a failed candidate switch must preserve and finish the still-active vault's pending restore snapshot"
+            );
+        },
+    );
+}
+
+#[test]
+fn f06_close_before_slow_vault_attaches() {
+    run_on_gtk_test_thread("f06_close_before_slow_vault_attaches", || {
+        let temp = tempfile::tempdir().unwrap();
+        let fast_root = temp.path().join("fast");
+        let slow_root = temp.path().join("slow");
+        std::fs::create_dir(&fast_root).unwrap();
+        std::fs::create_dir(&slow_root).unwrap();
+        std::fs::write(slow_root.join("keep.md"), "synthetic note\n").unwrap();
+        let services = make_test_services(&temp);
+        let app = adw::Application::builder()
+            .application_id("org.hortus.test.L31PreAF06BeforeVault")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        let observed = Rc::new(RefCell::new(None));
+        let observed_cb = Rc::clone(&observed);
+        app.connect_activate(move |app| {
+            let fast = HortusWindow::new_with_services(
+                app,
+                CliOptions {
+                    vault: Some(fast_root.clone()),
+                    ..Default::default()
+                },
+                Some(Arc::clone(&services)),
+            );
+            fast.present();
+            let app = app.clone();
+            let services = Arc::clone(&services);
+            let slow_root = slow_root.clone();
+            let observed = Rc::clone(&observed_cb);
+            glib::MainContext::default().spawn_local(async move {
+                let _quit = AppQuitGuard(app.clone());
+                assert!(wait_until(8000, || fast.inner.state.borrow().scan_complete).await);
+                let slow = HortusWindow::new_with_services(
+                    &app,
+                    CliOptions {
+                        vault: Some(slow_root.clone()),
+                        ..Default::default()
+                    },
+                    Some(Arc::clone(&services)),
+                );
+                let slow_id = slow.inner.state.borrow().window_id.clone();
+                {
+                    let mut state = slow.inner.state.borrow_mut();
+                    state.suppressing_session_save = true;
+                    state.initial_tabs_override_root = Some(slow_root.canonicalize().unwrap());
+                    state.initial_tabs_override =
+                        Some(crate::window::state::RestoredTabsOverride {
+                            tabs: vec!["keep.md".into()],
+                            selected: Some("keep.md".into()),
+                            views: HashMap::from([("keep.md".into(), "editing".into())]),
+                        });
+                    assert!(state.window_reg_id.is_some() && state.vault_ctx.is_none());
+                }
+                slow.present();
+                let seed = serde_json::json!({ "windows": [
+                    { "id": fast.inner.state.borrow().window_id, "path": fast.inner.state.borrow().vault_root().unwrap(), "tabs": [] },
+                    { "id": slow_id, "path": slow_root, "tabs": ["keep.md"],
+                        "selected": "keep.md", "views": { "keep.md": "editing" } }
+                ] });
+                services.core.save_window_session(seed.to_string()).unwrap();
+                let has_slow_tab = || {
+                    let disk: serde_json::Value =
+                        serde_json::from_str(&services.core.session_json().unwrap()).unwrap();
+                    disk["windows"].as_array().unwrap().iter().any(|window| {
+                        window["id"] == slow_id && window["tabs"] == serde_json::json!(["keep.md"])
+                    })
+                };
+                assert!(has_slow_tab());
+                assert!(slow.inner.window.is_visible());
+                assert_eq!(services.windows.live_count(), 2);
+                fast.inner.window.close();
+                assert!(fast.inner.state.borrow().disposing);
+                assert!(slow.inner.state.borrow().suppressing_session_save);
+                let retained = has_slow_tab();
+                *observed.borrow_mut() = Some(retained);
+                slow.inner.state.borrow_mut().close_approved = true;
+                slow.inner.window.close();
+            });
+        });
+        app.run_with_args(&Vec::<String>::new());
+        assert_eq!(
+            *observed.borrow(),
+            Some(true),
+            "closing fast window must not erase pending slow window's saved tab before vault attaches"
+        );
+    });
+}
+
+#[test]
 fn f12_standalone_initial_load_window_reconcile_and_poll_fallback() {
     run_on_gtk_test_thread(
         "f12_standalone_initial_load_window_reconcile_and_poll_fallback",

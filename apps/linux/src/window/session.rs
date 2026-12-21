@@ -146,7 +146,12 @@ impl WindowBridge for WindowInnerBridge {
                 return false;
             }
             if st.vault_ctx.is_some() && st.scan_complete {
-                if let Some(ref mut snap) = st.restoring_session_snapshot {
+                let st_mut = &mut *st;
+                if let Some(snap) = st_mut
+                    .initial_tabs_override
+                    .as_mut()
+                    .or(st_mut.restoring_session_snapshot.as_mut())
+                {
                     if !snap.tabs.iter().any(|t| t == relpath) {
                         snap.tabs.push(relpath.to_string());
                     }
@@ -220,18 +225,31 @@ impl WindowInner {
             || st.initial_tabs_override.is_some()
             || !st.restoring_expected_tabs.is_empty()
         {
+            let vault_canon =
+                std::fs::canonicalize(&vault_root).unwrap_or_else(|_| PathBuf::from(&vault_root));
+            let override_matches = st
+                .initial_tabs_override_root
+                .as_ref()
+                .is_none_or(|bound| bound == &vault_canon);
+            let pending_matches = st
+                .pending_open_notes_root
+                .as_ref()
+                .is_none_or(|bound| bound == &vault_canon);
             let (tabs, selected, views) = if let Some(ov) = st
                 .initial_tabs_override
                 .as_ref()
+                .filter(|_| override_matches)
                 .or(st.restoring_session_snapshot.as_ref())
             {
                 (ov.tabs.clone(), ov.selected.clone(), ov.views.clone())
-            } else {
+            } else if pending_matches {
                 (
                     st.pending_open_notes.clone(),
                     st.pending_open_notes.first().cloned(),
                     HashMap::new(),
                 )
+            } else {
+                (Vec::new(), None, HashMap::new())
             };
             return Some(WindowSessionEntry {
                 id: st.window_id.clone(),

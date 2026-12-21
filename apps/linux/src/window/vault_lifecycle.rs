@@ -612,32 +612,13 @@ impl WindowInner {
             .collect();
 
         let path_str = path.to_string_lossy().into_owned();
-        let target_canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let switch_gen = {
             let mut st = self.state.borrow_mut();
             st.vault_switch_gen = st.vault_switch_gen.wrapping_add(1);
             st.vault_switch_lock_gen = Some(st.vault_switch_gen);
             st.pending_vault_root = Some(path_str.clone());
-            // 若目标根与待开列表/恢复覆盖项绑定的规范根不同，立即作废旧根残留，绝不串到新库同名笔记（F-09）。
-            if st
-                .pending_open_notes_root
-                .as_ref()
-                .is_some_and(|bound| bound != &target_canon)
-            {
-                st.pending_open_notes.clear();
-                st.pending_open_notes_root = None;
-            }
-            if st
-                .initial_tabs_override_root
-                .as_ref()
-                .is_some_and(|bound| bound != &target_canon)
-            {
-                st.initial_tabs_override = None;
-                st.initial_tabs_override_root = None;
-                st.suppressing_session_save = false;
-                st.restoring_expected_tabs.clear();
-                st.restoring_session_snapshot = None;
-            }
+            // F-06/F-09：候选库 open_or_reuse 真正提交前绝不提前清空原库待恢复状态，
+            // 避免候选在途或失败时丢失仍激活原库的恢复快照；切换成功后再在 Ok(ctx) 按 ctx_canon 清理。
             st.vault_switch_gen
         };
 
@@ -738,10 +719,11 @@ impl WindowInner {
                             st.pending_open_notes.clear();
                             st.pending_open_notes_root = None;
                         }
-                        if st
-                            .initial_tabs_override_root
-                            .as_ref()
-                            .is_some_and(|bound| bound != &ctx_canon)
+                        if st.initial_tabs_override.is_none()
+                            || st
+                                .initial_tabs_override_root
+                                .as_ref()
+                                .is_some_and(|bound| bound != &ctx_canon)
                         {
                             st.initial_tabs_override = None;
                             st.initial_tabs_override_root = None;
@@ -793,7 +775,6 @@ impl WindowInner {
 
                     let weak_ui = Rc::downgrade(&win);
                     glib::MainContext::default().spawn_local(async move {
-                        let mut initial_notes_opened = false;
                         while let Some(batches) = queue.next().await {
                             let Some(win_ui) = weak_ui.upgrade() else {
                                 break;
@@ -806,58 +787,12 @@ impl WindowInner {
                             let (complete, micros) = win_ui.vault_tree.apply_batches(&batches);
                             win_ui.handle_vault_batches(&batches);
                             if complete {
-                                let (pending, override_state) = {
+                                {
                                     let mut st = win_ui.state.borrow_mut();
                                     st.scan_complete = true;
                                     st.scan_micros = micros;
-                                    if !initial_notes_opened {
-                                        initial_notes_opened = true;
-                                        st.pending_open_notes_root = None;
-                                        st.initial_tabs_override_root = None;
-                                        (
-                                            std::mem::take(&mut st.pending_open_notes),
-                                            st.initial_tabs_override.take(),
-                                        )
-                                    } else {
-                                        (Vec::new(), None)
-                                    }
-                                };
-                                if let Some(restored) = override_state {
-                                    {
-                                        let mut st = win_ui.state.borrow_mut();
-                                        st.initial_tab_views = restored.views.clone();
-                                        st.initial_tab_views_open_gen = open_gen;
-                                        st.restoring_expected_tabs =
-                                            restored.tabs.iter().cloned().collect();
-                                        if let Some(ref sel) = restored.selected {
-                                            st.restoring_expected_tabs.insert(sel.clone());
-                                        }
-                                        if st.restoring_expected_tabs.is_empty() {
-                                            st.suppressing_session_save = false;
-                                            st.restoring_session_snapshot = None;
-                                        } else {
-                                            st.restoring_session_snapshot = Some(restored.clone());
-                                        }
-                                    }
-                                    for rel in &restored.tabs {
-                                        win_ui.open_note_at(rel, None);
-                                    }
-                                    if let Some(sel) = restored.selected {
-                                        win_ui.open_note_at(&sel, None);
-                                    }
-                                } else {
-                                    {
-                                        let mut st = win_ui.state.borrow_mut();
-                                        st.suppressing_session_save = false;
-                                        st.restoring_session_snapshot = None;
-                                    }
-                                    for rel in &pending {
-                                        win_ui.open_note_at(rel, None);
-                                    }
-                                    if let Some(first) = pending.first() {
-                                        win_ui.open_note_at(first, None);
-                                    }
                                 }
+                                win_ui.open_pending_initial_notes_if_ready();
                                 win_ui.persist_window_session();
                                 #[cfg(feature = "automation")]
                                 crate::automation::maybe_schedule_automation(&win_ui);
@@ -872,12 +807,19 @@ impl WindowInner {
                             st.vault_switch_lock_gen = None;
                         }
                         st.pending_vault_root = None;
-                        st.suppressing_session_save = false;
-                        st.restoring_expected_tabs.clear();
-                        st.restoring_session_snapshot = None;
-                        st.vault_ctx.is_some()
+                        let has_existing = st.vault_ctx.is_some();
+                        if !has_existing {
+                            st.pending_open_notes.clear();
+                            st.pending_open_notes_root = None;
+                            st.initial_tabs_override = None;
+                            st.initial_tabs_override_root = None;
+                            st.suppressing_session_save = false;
+                            st.restoring_expected_tabs.clear();
+                            st.restoring_session_snapshot = None;
+                        }
+                        has_existing
                     };
-                    // 若原已有打开文件夹，完整保留一致的旧上下文与标签；若无旧文件夹则确保空态彻底干净（F-10）。
+                    // 若原已有打开文件夹，完整保留一致的旧上下文与待恢复状态；若无旧文件夹则确保空态彻底干净（F-06/F-10）。
                     if !has_existing_vault {
                         win.window_title.set_subtitle("");
                         win.backlinks_panel.update(None, true);
@@ -1244,10 +1186,92 @@ impl WindowInner {
         }
     }
 
+    fn open_pending_initial_notes_if_ready(self: &Rc<Self>) {
+        let (open_gen, pending, override_state, should_persist) = {
+            let mut st = self.state.borrow_mut();
+            if st.disposing
+                || st.vault_ctx.is_none()
+                || !st.scan_complete
+                || st.close_gate_blocks_new_tabs
+            {
+                return;
+            }
+            if st.initial_tabs_override.is_none() && st.pending_open_notes.is_empty() {
+                let cleared = if st.restoring_expected_tabs.is_empty()
+                    && (st.suppressing_session_save || st.restoring_session_snapshot.is_some())
+                {
+                    st.suppressing_session_save = false;
+                    st.restoring_session_snapshot = None;
+                    true
+                } else {
+                    false
+                };
+                (st.vault_open_gen, Vec::new(), None, cleared)
+            } else {
+                st.pending_open_notes_root = None;
+                st.initial_tabs_override_root = None;
+                (
+                    st.vault_open_gen,
+                    std::mem::take(&mut st.pending_open_notes),
+                    st.initial_tabs_override.take(),
+                    true,
+                )
+            }
+        };
+        if let Some(restored) = override_state {
+            {
+                let mut st = self.state.borrow_mut();
+                st.initial_tab_views = restored.views.clone();
+                st.initial_tab_views_open_gen = open_gen;
+                st.restoring_expected_tabs = restored
+                    .tabs
+                    .iter()
+                    .filter(|rel| !st.tabs.get(rel.as_str()).is_some_and(|t| t.source_loaded))
+                    .cloned()
+                    .collect();
+                if let Some(ref sel) = restored.selected
+                    && !st.tabs.get(sel.as_str()).is_some_and(|t| t.source_loaded)
+                {
+                    st.restoring_expected_tabs.insert(sel.clone());
+                }
+                if st.restoring_expected_tabs.is_empty() {
+                    st.suppressing_session_save = false;
+                    st.restoring_session_snapshot = None;
+                } else {
+                    st.restoring_session_snapshot = Some(restored.clone());
+                }
+            }
+            for rel in &restored.tabs {
+                self.open_note_at(rel, None);
+            }
+            if let Some(sel) = restored.selected {
+                self.open_note_at(&sel, None);
+            }
+        } else if !pending.is_empty() {
+            {
+                let mut st = self.state.borrow_mut();
+                if st.restoring_expected_tabs.is_empty() {
+                    st.suppressing_session_save = false;
+                    st.restoring_session_snapshot = None;
+                }
+            }
+            for rel in &pending {
+                self.open_note_at(rel, None);
+            }
+            if let Some(first) = pending.first() {
+                self.open_note_at(first, None);
+            }
+        }
+        if should_persist {
+            self.persist_window_session();
+        }
+    }
+
     pub(super) fn restore_tabs_after_non_closing_gate(self: &Rc<Self>) {
         self.state.borrow_mut().active_tasks_close_confirmed = false;
         self.sync_tabs_from_sessions_after_close_gate();
         self.unlock_tabs_after_window_close();
+        self.open_pending_initial_notes_if_ready();
         self.drain_queued_open_notes(None, None);
     }
 

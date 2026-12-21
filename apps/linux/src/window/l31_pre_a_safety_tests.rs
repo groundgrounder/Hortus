@@ -701,12 +701,23 @@ fn f07_f11_f27_sibling_dir_rename_source_readonly_flush_and_md_to_txt_resets_sou
                     );
                     assert!(
                         wait_until(4000, || {
-                            std::fs::read_to_string(vault_done.join("src_note.md"))
-                                .unwrap_or_default()
-                                .contains("flushed-on-readonly-switch")
+                            let flushed_to_disk =
+                                std::fs::read_to_string(vault_done.join("src_note.md"))
+                                    .unwrap_or_default()
+                                    .contains("flushed-on-readonly-switch");
+                            let st = a.state.borrow();
+                            let save_idle = !st.files_busy
+                                && st.tabs.get("src_note.md").is_some_and(|t| {
+                                    let edit = t.edit_state.borrow();
+                                    !edit.save_inflight
+                                        && !edit.close_inflight
+                                        && !edit.external_accept_inflight
+                                        && !edit.file_op_locked
+                                });
+                            flushed_to_disk && save_idle
                         })
                         .await,
-                        "switching from editing source mode to readonly source within < 1 s must persist to disk"
+                        "switching from editing source mode to readonly source within < 1 s must persist to disk and finish save callback"
                     );
 
                     // F-27：在只读源码态下将 src_note.md 重命名为 src_note.txt，必须重置 source_mode = false 并恢复阅读视图
