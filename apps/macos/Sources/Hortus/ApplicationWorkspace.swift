@@ -4,7 +4,9 @@ import HortusCore
 
 @Observable @MainActor
 final class WindowRecord: @MainActor Identifiable {
-    var id: String
+    var id: String {
+        didSet { workspace.panePersistenceID = id }
+    }
     let workspace: Workspace
     let layout: Layout
     weak var window: NSWindow?
@@ -18,6 +20,7 @@ final class WindowRecord: @MainActor Identifiable {
         self.id = id
         self.layout = layout
         workspace = Workspace(userDefaults: userDefaults)
+        workspace.panePersistenceID = id
     }
 }
 
@@ -137,6 +140,7 @@ final class ApplicationWorkspace {
     /// 应用级未保存提示的唯一宿主：当前活跃窗口的库；提示本身不绑定具体窗口。
     var terminationHost: Workspace { active?.workspace ?? initial.workspace }
     var skipsActiveTaskPrompts: Bool { inspectionLaunch || inspectionInProgress }
+    var isInspectionLaunch: Bool { inspectionLaunch }
 
     var activeTasks: ActiveTasksSummary {
         records.reduce(into: ActiveTasksSummary()) { result, record in

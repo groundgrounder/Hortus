@@ -85,6 +85,7 @@ struct NoteText: NSViewRepresentable {
     var readOnlySource: Bool = false
     let remember: (UInt32, [String]) -> Void
     var onFocus: ((UInt32) -> Void)? = nil
+    var onActivate: (() -> Void)? = nil
     var refreshToken: Int = 0
 
     var knowledgeHandle: VaultHandle? = nil
@@ -119,10 +120,24 @@ struct NoteText: NSViewRepresentable {
         var surface: Surface?
         weak var transferred: NoteDocument?
         func update(_ input: NoteText) {
+            if transferred != nil && transferred !== input.document {
+                transferred = nil
+            }
             guard transferred == nil || transferred !== input.document else { return }
-            if surface == nil {
-                surface = input.document?.transferredEditor ?? NoteText.makeSurface()
+            if let incoming = input.document?.transferredEditor {
                 input.document?.transferredEditor = nil
+                if let existing = surface {
+                    NoteText.destroy(existing)
+                }
+                surface = incoming
+                if let container {
+                    incoming.editor.host = self
+                    incoming.scroll.frame = container.bounds
+                    incoming.scroll.autoresizingMask = [.width, .height]
+                    container.addSubview(incoming.scroll)
+                }
+            } else if surface == nil {
+                surface = NoteText.makeSurface()
                 guard let surface, let container else { return }
                 surface.editor.host = self
                 surface.scroll.frame = container.bounds
@@ -328,6 +343,7 @@ struct NoteText: NSViewRepresentable {
             installScrollObserver(for: view)
             view.sourceStyling = styling
             view.editingCoordinator = self
+            view.onPaneActivate = input.onActivate
             view.representedDocument = input.document.map(ObjectIdentifier.init)
             view.delegate = self; view.textStorage?.delegate = self; view.textLayoutManager?.delegate = self
             if changed || fontChanged {
@@ -2662,6 +2678,7 @@ final class DiagramTextView: NSTextView {
     }
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder(); redrawInlineMath()
+        if accepted { onPaneActivate?() }
         UndoMenuState.scheduleRefresh()
         return accepted
     }
@@ -2709,6 +2726,8 @@ final class DiagramTextView: NSTextView {
     var suppressSuperMouseDownForTesting = false
     var suppressedSuperMouseDownCountForTesting = 0
     var embeddedTerminalSelection: (() -> SendToTerminalSelection.Selection?)?
+    /// 点击或成为第一响应者时同步激活所属正文分栏。
+    var onPaneActivate: (() -> Void)?
     private var hostScroll: DiagramScrollView? {
         guard !isEmbedded, let scroll = enclosingScrollView as? DiagramScrollView else { return nil }
         return scroll

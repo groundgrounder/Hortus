@@ -1,11 +1,41 @@
 import AppKit
 
-/// 查找命令的唯一入口：菜单、快捷键和 AppKit 分发都交给第一响应者。
+/// 查找命令的唯一入口：优先路由至焦点分栏（或活跃单文件窗）的挂载正文视图，避免点击标签切焦后误找旧分栏。
 @MainActor
 enum EditorFind {
-    static func perform(_ action: NSTextFinder.Action) {
+    static func targetTextView(
+        in workspace: Workspace? = nil,
+        standalone: StandaloneDocumentController? = nil,
+        application: ApplicationWorkspace? = nil
+    ) -> DiagramTextView? {
+        if let standalone {
+            return standalone.focusSession == nil ? standalone.document.mountedTextView : nil
+        }
+        if let workspace {
+            return workspace.focusSession == nil ? workspace.current?.document?.mountedTextView : nil
+        }
+        let app = application ?? (NSApp?.delegate as? AppDelegate)?.application
+        if let activeStandalone = app?.activeStandalone {
+            return activeStandalone.focusSession == nil ? activeStandalone.document.mountedTextView : nil
+        }
+        if let activeWorkspace = app?.active?.workspace {
+            return activeWorkspace.focusSession == nil ? activeWorkspace.current?.document?.mountedTextView : nil
+        }
+        return nil
+    }
+
+    static func perform(
+        _ action: NSTextFinder.Action,
+        in workspace: Workspace? = nil,
+        standalone: StandaloneDocumentController? = nil,
+        application: ApplicationWorkspace? = nil
+    ) {
         let item = NSMenuItem()
         item.tag = action.rawValue
+        if let target = targetTextView(in: workspace, standalone: standalone, application: application) {
+            target.performFindPanelAction(item)
+            return
+        }
         NSApp.sendAction(#selector(NSTextView.performFindPanelAction(_:)), to: nil, from: item)
     }
 }
@@ -401,6 +431,7 @@ extension DiagramTextView {
         super.mouseDown(with: event)
     }
     override func mouseDown(with event: NSEvent) {
+        onPaneActivate?()
         if !isReading {
             editingCoordinator?.userDidInteract()
             if tableEditor.isActive {

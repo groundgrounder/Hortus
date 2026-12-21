@@ -76,16 +76,32 @@ enum SendToTerminalSelection {
 
     static func current(in workspace: Workspace, window: NSWindow?) -> Selection? {
         guard let path = workspace.selected, let document = workspace.current?.document else { return nil }
+        let focusedID = ObjectIdentifier(document)
         let responder = window?.firstResponder as? DiagramTextView
         if let responder, responder.isEmbedded {
-            return responder.embeddedTerminalSelection?()
+            let enclosingHost = enclosingHostTextView(of: responder)
+            if enclosingHost == nil || enclosingHost?.representedDocument == focusedID {
+                return responder.embeddedTerminalSelection?()
+            }
         }
-        if let responder, responder.representedDocument == ObjectIdentifier(document),
+        if let responder, !responder.isEmbedded, responder.representedDocument == focusedID,
            let selection = selection(in: responder, document: document, path: path) {
             return selection
         }
         if let view = document.mountedTextView, let selection = selection(in: view, document: document, path: path) {
             return selection
+        }
+        return nil
+    }
+
+    /// 查找内嵌正文视图所属的宿主正文 `DiagramTextView`（多栏模式下用来核验选区归属焦点分栏）。
+    private static func enclosingHostTextView(of view: NSView) -> DiagramTextView? {
+        var current = view.superview
+        while let candidate = current {
+            if let textView = candidate as? DiagramTextView, !textView.isEmbedded {
+                return textView
+            }
+            current = candidate.superview
         }
         return nil
     }
@@ -184,7 +200,7 @@ enum SendToTerminalMenuState {
     }
 
     static func refresh() {
-        guard let application = (NSApp.delegate as? AppDelegate)?.application else { return }
+        guard let application = (NSApp?.delegate as? AppDelegate)?.application else { return }
         if application.activeStandalone != nil {
             setEnabled(false, item: pathItem())
             setEnabled(false, item: selectionItem())
@@ -198,7 +214,7 @@ enum SendToTerminalMenuState {
     static func sync(workspace: Workspace) {
         let noteOpen = workspace.current != nil
         let window = workspace.application?.records.first(where: { $0.workspace === workspace })?.window
-            ?? NSApp.keyWindow
+            ?? NSApp?.keyWindow
         let selection = SendToTerminalSelection.current(in: workspace, window: window)
         setEnabled(noteOpen, item: pathItem())
         setEnabled(noteOpen && selection != nil, item: selectionItem())
@@ -233,7 +249,7 @@ enum SendToTerminalMenuState {
             }
             return nil
         }
-        return NSApp.mainMenu.flatMap(visit)
+        return NSApp?.mainMenu.flatMap(visit)
     }
 
     private static func setEnabled(_ enabled: Bool, item: NSMenuItem?) {

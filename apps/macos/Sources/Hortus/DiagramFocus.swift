@@ -94,7 +94,7 @@ enum FocusMenuState {
             }
             return nil
         }
-        let found = NSApp.mainMenu.flatMap(visit)
+        let found = NSApp?.mainMenu.flatMap(visit)
         cachedItem = found
         return found
     }

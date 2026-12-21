@@ -682,6 +682,7 @@ final class TableCellEditorTextView: NSTextView {
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
+        if accepted { hostTextView?.onPaneActivate?() }
         UndoMenuState.scheduleRefresh()
         return accepted
     }

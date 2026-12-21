@@ -125,8 +125,30 @@ final class Workspace {
         set { fixtureEntries = newValue }
     }
     var treeVersion: Int { context?.treeVersion ?? 0 }
-    var tabs: [NoteTab] = []
-    var selected: String?
+    var panes: [NotePane] = [NotePane()]
+    var focusedPaneID: UUID
+    /// 同窗标签拖拽过程中的实时落点状态（供标签轨高亮与右缘虚线拆栏浮层响应）。
+    var activeTabDropTarget: TabDropTarget?
+    /// 窗口持久化键（与 `WindowRecord.id` 动态同步，避免复用 `initial` 时错位）。
+    @ObservationIgnored var panePersistenceID: String
+    /// 注入式偏好存储（测试隔离与重启恢复复用 `ApplicationWorkspace.userDefaults`）。
+    @ObservationIgnored private(set) var userDefaults: UserDefaults
+    /// 由 `NoteSplitViewController` 注入的实时可用分栏总宽回调。
+    @ObservationIgnored var liveAvailableSplitWidth: (() -> CGFloat)?
+    @ObservationIgnored private var syncingPaneState = false
+    @ObservationIgnored private var restoringPaneState = false
+    var tabs: [NoteTab] = [] {
+        didSet {
+            guard !syncingPaneState, oldValue.map(\.path) != tabs.map(\.path) else { return }
+            reconcilePanesFromTabs()
+        }
+    }
+    var selected: String? {
+        didSet {
+            guard !syncingPaneState, oldValue != selected else { return }
+            reconcilePanesFromSelected()
+        }
+    }
     var recent: [VaultState] { application?.recent ?? [] }
     var agentProfiles: [StructuredAgentProfileInfo] { application?.agentProfiles ?? [] }
     var agentDefaultProfile: String? { application?.agentDefaultProfile }
@@ -185,6 +207,11 @@ final class Workspace {
     @ObservationIgnored private var pendingSearchReveals: [String: (start: Int, length: Int)] = [:]
 
     init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        let initialPane = NotePane()
+        panes = [initialPane]
+        focusedPaneID = initialPane.id
+        panePersistenceID = id.uuidString
         agentPanel = AgentPanelModel(userDefaults: userDefaults)
         terminals.workspace = self
         changes.workspace = self
@@ -208,13 +235,40 @@ final class Workspace {
     }
 
     var current: NoteTab? { tabs.first { $0.path == selected } }
+    var isMultiPane: Bool { panes.count > 1 }
+    var currentSplitAvailableWidth: CGFloat {
+        if let measured = liveAvailableSplitWidth?(), measured > 0 {
+            return measured
+        }
+        return .infinity
+    }
     var title: String { current?.title ?? root.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Hortus" }
     private var vault: VaultHandle? { context?.handle }
+
+    func pane(id: UUID) -> NotePane? {
+        panes.first { $0.id == id }
+    }
+
+    func pane(containing path: String) -> NotePane? {
+        panes.first { $0.tabPaths.contains(path) }
+    }
+
+    func tabs(in paneID: UUID) -> [NoteTab] {
+        guard let pane = pane(id: paneID) else { return [] }
+        let byPath = Dictionary(uniqueKeysWithValues: tabs.map { ($0.path, $0) })
+        return pane.tabPaths.compactMap { byPath[$0] }
+    }
+
+    func current(for paneID: UUID) -> NoteTab? {
+        guard let pane = pane(id: paneID), let path = pane.selected ?? pane.tabPaths.first else { return nil }
+        return tabs.first { $0.path == path }
+    }
 
     func configure(application: ApplicationWorkspace, core: WorkspaceCore, layout: Layout) {
         self.application = application
         self.core = core
         self.layout = layout
+        self.userDefaults = application.userDefaults
         fontSize = application.fontSize
         bodyFont = application.bodyFont
         codeFont = application.codeFont
@@ -254,12 +308,506 @@ final class Workspace {
         agentPanel.syncProfiles(agentProfiles, defaultProfile: agentDefaultProfile)
         await terminals.setRootAndWait(context.root)
         await ensureTerminalTools()
+        // 先读取既有分栏持久化记录，并在恢复期间抑制写回，避免 openNote 循环覆盖历史多栏状态。
+        let savedPanes = NotePanesStore.load(windowID: panePersistenceID, userDefaults: userDefaults)
+        restoringPaneState = true
+        defer { restoringPaneState = false }
         for path in state?.tabs ?? [] {
             if application?.owner(of: path, from: self) != nil {
                 application?.recordDuplicate(path, window: self)
             } else { openNote(path) }
         }
-        if let selected = state?.selected, tabs.contains(where: { $0.path == selected }) { self.selected = selected }
+        restorePaneState(from: savedPanes, fallbackSelected: state?.selected)
+    }
+
+    // MARK: 多栏水平分屏状态与持久化
+
+    private func withPaneSync<T>(_ body: () -> T) -> T {
+        let previous = syncingPaneState
+        syncingPaneState = true
+        defer { syncingPaneState = previous }
+        return body()
+    }
+
+    private func reconcilePanesFromTabs() {
+        withPaneSync {
+            let validPaths = Set(tabs.map(\.path))
+            if validPaths.isEmpty {
+                let id = panes.first?.id ?? UUID()
+                panes = [NotePane(id: id, tabPaths: [], selected: nil, ratio: 1)]
+                focusedPaneID = id
+                return
+            }
+            var seen = Set<String>()
+            var next: [NotePane] = []
+            for var pane in panes {
+                pane.tabPaths = pane.tabPaths.filter { validPaths.contains($0) && seen.insert($0).inserted }
+                guard !pane.tabPaths.isEmpty else { continue }
+                if let sel = pane.selected, !pane.tabPaths.contains(sel) {
+                    pane.selected = pane.tabPaths.first
+                } else if pane.selected == nil {
+                    pane.selected = pane.tabPaths.first
+                }
+                next.append(pane)
+            }
+            let unassigned = tabs.map(\.path).filter { !seen.contains($0) }
+            if !unassigned.isEmpty {
+                if next.isEmpty {
+                    let id = panes.first?.id ?? UUID()
+                    next = [NotePane(id: id, tabPaths: unassigned, selected: unassigned.first, ratio: 1)]
+                } else {
+                    let targetIndex = next.firstIndex(where: { $0.id == focusedPaneID }) ?? 0
+                    next[targetIndex].tabPaths.append(contentsOf: unassigned)
+                    if next[targetIndex].selected == nil {
+                        next[targetIndex].selected = next[targetIndex].tabPaths.first
+                    }
+                }
+            }
+            if next.count == 1 { next[0].ratio = 1 }
+            var nextFocus = next.contains(where: { $0.id == focusedPaneID }) ? focusedPaneID : next[0].id
+            if let sel = selected, let idx = next.firstIndex(where: { $0.tabPaths.contains(sel) }) {
+                next[idx].selected = sel
+                nextFocus = next[idx].id
+            }
+            panes = next
+            focusedPaneID = nextFocus
+        }
+    }
+
+    private func reconcilePanesFromSelected() {
+        withPaneSync {
+            guard let sel = selected else {
+                if tabs.isEmpty, !panes.isEmpty {
+                    panes[0].selected = nil
+                }
+                return
+            }
+            if let idx = panes.firstIndex(where: { $0.tabPaths.contains(sel) }) {
+                panes[idx].selected = sel
+                focusedPaneID = panes[idx].id
+            }
+        }
+    }
+
+    private func normalizePanes(preferredFocusIndex: Int? = nil) {
+        withPaneSync {
+            let validPaths = Set(tabs.map(\.path))
+            if validPaths.isEmpty {
+                let id = panes.first?.id ?? UUID()
+                let empty = NotePane(id: id, tabPaths: [], selected: nil, ratio: 1)
+                if panes != [empty] { panes = [empty] }
+                if focusedPaneID != id { focusedPaneID = id }
+                if selected != nil { selected = nil }
+                return
+            }
+            let fallbackFocusIdx = preferredFocusIndex ?? panes.firstIndex(where: { $0.id == focusedPaneID }) ?? 0
+            var seen = Set<String>()
+            var cleaned: [NotePane] = []
+            for var pane in panes {
+                pane.tabPaths = pane.tabPaths.filter { validPaths.contains($0) && seen.insert($0).inserted }
+                guard !pane.tabPaths.isEmpty else { continue }
+                if let sel = pane.selected, pane.tabPaths.contains(sel) {
+                    // keep
+                } else {
+                    pane.selected = pane.tabPaths.first
+                }
+                if !pane.ratio.isFinite || pane.ratio <= 0 { pane.ratio = 1 }
+                cleaned.append(pane)
+            }
+            let unassigned = tabs.map(\.path).filter { !seen.contains($0) }
+            if !unassigned.isEmpty {
+                if cleaned.isEmpty {
+                    let id = panes.first?.id ?? UUID()
+                    cleaned = [NotePane(id: id, tabPaths: unassigned, selected: unassigned.first, ratio: 1)]
+                } else {
+                    let targetIndex = cleaned.firstIndex(where: { $0.id == focusedPaneID })
+                        ?? min(max(0, fallbackFocusIdx), cleaned.count - 1)
+                    cleaned[targetIndex].tabPaths.append(contentsOf: unassigned)
+                    if cleaned[targetIndex].selected == nil {
+                        cleaned[targetIndex].selected = cleaned[targetIndex].tabPaths.first
+                    }
+                }
+            }
+            if cleaned.count == 1 { cleaned[0].ratio = 1 }
+            let nextFocusID: UUID
+            if cleaned.contains(where: { $0.id == focusedPaneID }) {
+                nextFocusID = focusedPaneID
+            } else {
+                let adjacent = min(max(0, fallbackFocusIdx), cleaned.count - 1)
+                nextFocusID = cleaned[adjacent].id
+            }
+            if panes != cleaned { panes = cleaned }
+            if focusedPaneID != nextFocusID { focusedPaneID = nextFocusID }
+            let nextSelected = cleaned.first(where: { $0.id == nextFocusID })?.selected
+            if selected != nextSelected { selected = nextSelected }
+            let orderedPaths = cleaned.flatMap(\.tabPaths)
+            if tabs.map(\.path) != orderedPaths {
+                let byPath = Dictionary(uniqueKeysWithValues: tabs.map { ($0.path, $0) })
+                tabs = orderedPaths.compactMap { byPath[$0] }
+            }
+        }
+    }
+
+    func savePaneState() {
+        guard !restoringPaneState, !releasing, application?.isInspectionLaunch != true else { return }
+        if tabs.isEmpty || panes.count <= 1 {
+            NotePanesStore.save(nil, windowID: panePersistenceID, userDefaults: userDefaults)
+            return
+        }
+        let persisted = PersistedNotePanesState(
+            panes: panes.compactMap { pane in
+                guard !pane.tabPaths.isEmpty else { return nil }
+                return PersistedNotePanesState.Pane(
+                    id: pane.id,
+                    tabs: pane.tabPaths,
+                    selected: pane.selected ?? pane.tabPaths.first,
+                    ratio: Double(pane.ratio.isFinite && pane.ratio > 0 ? pane.ratio : 1)
+                )
+            },
+            focusedPaneID: focusedPaneID
+        )
+        NotePanesStore.save(persisted, windowID: panePersistenceID, userDefaults: userDefaults)
+    }
+
+    func restorePaneState(from persisted: PersistedNotePanesState?, fallbackSelected: String?) {
+        withPaneSync {
+            let validPaths = Set(tabs.map(\.path))
+            if validPaths.isEmpty {
+                let id = panes.first?.id ?? UUID()
+                panes = [NotePane(id: id, tabPaths: [], selected: nil, ratio: 1)]
+                focusedPaneID = id
+                selected = nil
+                return
+            }
+            guard let persisted, !persisted.panes.isEmpty else {
+                let id = panes.first?.id ?? UUID()
+                let ordered = tabs.map(\.path)
+                let chosen = fallbackSelected.flatMap { validPaths.contains($0) ? $0 : nil } ?? ordered.first
+                panes = [NotePane(id: id, tabPaths: ordered, selected: chosen, ratio: 1)]
+                focusedPaneID = id
+                selected = chosen
+                return
+            }
+            var seen = Set<String>()
+            var restored: [NotePane] = []
+            for savedPane in persisted.panes {
+                let filtered = savedPane.tabs.filter { validPaths.contains($0) && seen.insert($0).inserted }
+                guard !filtered.isEmpty else { continue }
+                let chosen = savedPane.selected.flatMap { filtered.contains($0) ? $0 : nil } ?? filtered.first
+                let ratio = (savedPane.ratio.isFinite && savedPane.ratio > 0) ? CGFloat(savedPane.ratio) : 1
+                restored.append(NotePane(id: savedPane.id, tabPaths: filtered, selected: chosen, ratio: ratio))
+            }
+            let remaining = tabs.map(\.path).filter { !seen.contains($0) }
+            if restored.isEmpty {
+                let id = panes.first?.id ?? UUID()
+                let chosen = fallbackSelected.flatMap { validPaths.contains($0) ? $0 : nil } ?? remaining.first
+                restored = [NotePane(id: id, tabPaths: remaining, selected: chosen, ratio: 1)]
+            } else if !remaining.isEmpty {
+                let focusIdx = persisted.focusedPaneID.flatMap { id in restored.firstIndex(where: { $0.id == id }) } ?? 0
+                restored[focusIdx].tabPaths.append(contentsOf: remaining)
+                if restored[focusIdx].selected == nil {
+                    restored[focusIdx].selected = restored[focusIdx].tabPaths.first
+                }
+            }
+            if restored.count == 1 { restored[0].ratio = 1 }
+            var targetFocusID = persisted.focusedPaneID.flatMap { id in
+                restored.contains(where: { $0.id == id }) ? id : nil
+            }
+            if targetFocusID == nil, let fallbackSelected,
+               let idx = restored.firstIndex(where: { $0.tabPaths.contains(fallbackSelected) }) {
+                restored[idx].selected = fallbackSelected
+                targetFocusID = restored[idx].id
+            }
+            let finalFocusID = targetFocusID ?? restored[0].id
+            if let fallbackSelected,
+               let idx = restored.firstIndex(where: { $0.id == finalFocusID }),
+               restored[idx].tabPaths.contains(fallbackSelected) {
+                restored[idx].selected = fallbackSelected
+            }
+            panes = restored
+            focusedPaneID = finalFocusID
+            selected = restored.first(where: { $0.id == finalFocusID })?.selected
+            let orderedPaths = restored.flatMap(\.tabPaths)
+            let byPath = Dictionary(uniqueKeysWithValues: tabs.map { ($0.path, $0) })
+            tabs = orderedPaths.compactMap { byPath[$0] }
+        }
+        syncFocusDiagramMenu()
+        syncTerminalMenuStateIfActive()
+    }
+
+    private func syncTerminalMenuStateIfActive() {
+        if let application, application.active?.workspace !== self { return }
+        SendToTerminalMenuState.sync(workspace: self)
+    }
+
+    private func syncWindowResponderAfterFocusChange(previousDocument: NoteDocument?, nextDocument: NoteDocument?) {
+        guard previousDocument !== nextDocument,
+              let window = application?.records.first(where: { $0.workspace === self })?.window else { return }
+        guard let responder = window.firstResponder else { return }
+        let belongsToOtherNote: Bool
+        if let textView = responder as? DiagramTextView {
+            let nextID = nextDocument.map(ObjectIdentifier.init)
+            if textView.isEmbedded {
+                belongsToOtherNote = nextDocument?.mountedTextView.map { !textView.isDescendant(of: $0) } ?? true
+            } else {
+                belongsToOtherNote = textView.representedDocument != nextID
+            }
+        } else if let cell = responder as? TableCellEditorTextView {
+            belongsToOtherNote = cell.hostTextView !== nextDocument?.mountedTextView
+        } else {
+            belongsToOtherNote = false
+        }
+        guard belongsToOtherNote else { return }
+        if let nextView = nextDocument?.mountedTextView, nextView.window === window {
+            _ = window.makeFirstResponder(nextView)
+        } else {
+            _ = window.makeFirstResponder(nil)
+        }
+    }
+
+    /// 切换焦点分栏（可选同时切换该栏活跃标签），保持保存旧文档、大纲/反链/查找/菜单与会话同步。
+    func focusPane(_ paneID: UUID, selecting path: String? = nil, savePrevious: Bool = true) {
+        guard let idx = panes.firstIndex(where: { $0.id == paneID }) else { return }
+        let nextSelected: String?
+        if let path, panes[idx].tabPaths.contains(path) {
+            nextSelected = path
+        } else {
+            nextSelected = panes[idx].selected ?? panes[idx].tabPaths.first
+        }
+        let previousSelected = selected
+        let previousDocument = current?.document
+        let changedFocus = focusedPaneID != paneID
+        let changedSelection = previousSelected != nextSelected || panes[idx].selected != nextSelected
+        guard changedFocus || changedSelection || folderSelection != nil else { return }
+        folderSelection = nil
+        if previousSelected != nextSelected, focusSession != nil {
+            exitFocus(restore: false)
+        }
+        if previousSelected != nextSelected, savePrevious, let previousDocument {
+            Task { await previousDocument.saveNow() }
+        }
+        if let pendingLinkHeading, pendingLinkHeading.path != nextSelected {
+            self.pendingLinkHeading = nil
+        }
+        withPaneSync {
+            panes[idx].selected = nextSelected
+            focusedPaneID = paneID
+            selected = nextSelected
+        }
+        syncWindowResponderAfterFocusChange(previousDocument: previousDocument, nextDocument: current?.document)
+        syncFocusDiagramMenu()
+        syncTerminalMenuStateIfActive()
+        savePaneState()
+        scheduleSessionSave()
+    }
+
+    /// 迁移同窗内活跃文档的原生编辑表面（保留未保存文本与撤销栈）。
+    private func prepareDocumentForPaneTransfer(_ path: String) {
+        guard let tab = tabs.first(where: { $0.path == path }), let document = tab.document else { return }
+        if let coordinator = document.viewOwner as? NoteText.EditorCoordinator {
+            if document.transferredEditor == nil {
+                document.transferredEditor = coordinator.host?.take()
+            }
+        } else if let coordinator = document.viewOwner as? ReadingText.Coordinator {
+            coordinator.detach()
+        }
+    }
+
+    func canSplitTabRight(_ path: String? = nil, availableWidth: CGFloat? = nil) -> Bool {
+        guard !preparingClose, !releasing else { return false }
+        guard let target = path ?? selected,
+              !closingTabs.contains(target),
+              let tab = tabs.first(where: { $0.path == target }),
+              tab.document?.marked != true,
+              let source = pane(containing: target),
+              source.tabPaths.count > 1 else { return false }
+        let width = availableWidth ?? currentSplitAvailableWidth
+        return NoteSplitPolicy.canAddSplit(currentPaneCount: panes.count, availableWidth: width)
+    }
+
+    /// 将标签向右拆出独立分栏（源栏保留其他标签与既有选中项，不重新加载文档且保留撤销栈）。
+    @discardableResult
+    func splitTabRight(
+        _ path: String? = nil,
+        after targetPaneID: UUID? = nil,
+        availableWidth: CGFloat? = nil
+    ) -> Bool {
+        guard let target = path ?? selected,
+              canSplitTabRight(target, availableWidth: availableWidth),
+              let sourceIndex = panes.firstIndex(where: { $0.tabPaths.contains(target) }),
+              let removedIndex = panes[sourceIndex].tabPaths.firstIndex(of: target) else { return false }
+        let previousDocument = current?.document
+        if focusSession != nil { exitFocus(restore: false) }
+        prepareDocumentForPaneTransfer(target)
+        let anchorIndex = targetPaneID.flatMap { id in panes.firstIndex(where: { $0.id == id }) } ?? sourceIndex
+        let splitRatio = max(0.1, panes[anchorIndex].ratio / 2)
+        let newPane = NotePane(tabPaths: [target], selected: target, ratio: splitRatio)
+        withPaneSync {
+            panes[sourceIndex].tabPaths.remove(at: removedIndex)
+            if panes[sourceIndex].selected == target {
+                let remaining = panes[sourceIndex].tabPaths
+                panes[sourceIndex].selected = remaining.isEmpty
+                    ? nil
+                    : remaining[min(removedIndex, remaining.count - 1)]
+            }
+            panes[anchorIndex].ratio = splitRatio
+            panes.insert(newPane, at: anchorIndex + 1)
+            focusedPaneID = newPane.id
+            selected = target
+        }
+        normalizePanes()
+        syncWindowResponderAfterFocusChange(previousDocument: previousDocument, nextDocument: current?.document)
+        syncFocusDiagramMenu()
+        syncTerminalMenuStateIfActive()
+        savePaneState()
+        scheduleSessionSave()
+        return true
+    }
+
+    /// 将标签移入同窗另一分栏并聚焦；若源分栏因此变空则自动折叠。
+    @discardableResult
+    func moveTab(_ path: String, toPane targetPaneID: UUID) -> Bool {
+        guard !preparingClose, !releasing, !closingTabs.contains(path),
+              let tab = tabs.first(where: { $0.path == path }),
+              tab.document?.marked != true,
+              let sourceIndex = panes.firstIndex(where: { $0.tabPaths.contains(path) }),
+              let targetIndex = panes.firstIndex(where: { $0.id == targetPaneID }) else { return false }
+        if sourceIndex == targetIndex {
+            focusPane(targetPaneID, selecting: path)
+            return true
+        }
+        let previousDocument = current?.document
+        if focusSession != nil { exitFocus(restore: false) }
+        prepareDocumentForPaneTransfer(path)
+        withPaneSync {
+            if let removedIndex = panes[sourceIndex].tabPaths.firstIndex(of: path) {
+                panes[sourceIndex].tabPaths.remove(at: removedIndex)
+                if panes[sourceIndex].selected == path {
+                    let remaining = panes[sourceIndex].tabPaths
+                    panes[sourceIndex].selected = remaining.isEmpty
+                        ? nil
+                        : remaining[min(removedIndex, remaining.count - 1)]
+                }
+            }
+            if !panes[targetIndex].tabPaths.contains(path) {
+                panes[targetIndex].tabPaths.append(path)
+            }
+            panes[targetIndex].selected = path
+            focusedPaneID = targetPaneID
+            selected = path
+        }
+        normalizePanes()
+        syncWindowResponderAfterFocusChange(previousDocument: previousDocument, nextDocument: current?.document)
+        syncFocusDiagramMenu()
+        syncTerminalMenuStateIfActive()
+        savePaneState()
+        scheduleSessionSave()
+        return true
+    }
+
+    func canOpenNoteInNewSplit(_ path: String, availableWidth: CGFloat? = nil) -> Bool {
+        guard !releasing, !preparingClose else { return false }
+        if let owner = application?.owner(of: path, from: self), owner.workspace !== self {
+            return true
+        }
+        if pane(containing: path) != nil {
+            return true
+        }
+        if tabs.isEmpty {
+            return true
+        }
+        let width = availableWidth ?? currentSplitAvailableWidth
+        return NoteSplitPolicy.canAddSplit(currentPaneCount: panes.count, availableWidth: width)
+    }
+
+    /// 文件树「在新分栏打开」：
+    /// - 已在他窗打开：激活该窗并定位；
+    /// - 已在本窗打开：若所在分栏 > 1 标签且宽够则拆入新栏，否则直接聚焦并激活该标签；
+    /// - 未打开且空工作区：直接打开至单一分栏（不产生非法空首栏）；
+    /// - 未打开且已有标签：宽够时向右新建分栏并聚焦，宽不足时提示且不暴露 px/pt。
+    @discardableResult
+    func openNoteInNewSplit(_ path: String, availableWidth: CGFloat? = nil) -> Bool {
+        folderSelection = nil
+        guard vault != nil, !releasing, !preparingClose else { return false }
+        if let owner = application?.owner(of: path, from: self), owner.workspace !== self {
+            owner.workspace.openNote(path)
+            application?.activate(owner)
+            return true
+        }
+        let width = availableWidth ?? currentSplitAvailableWidth
+        if let existing = pane(containing: path) {
+            if existing.tabPaths.count > 1 && canSplitTabRight(path, availableWidth: width) {
+                return splitTabRight(path, availableWidth: width)
+            }
+            focusPane(existing.id, selecting: path)
+            return true
+        }
+        if tabs.isEmpty {
+            openNote(path)
+            return true
+        }
+        guard NoteSplitPolicy.canAddSplit(currentPaneCount: panes.count, availableWidth: width) else {
+            showKnowledgeMessage(L10n.string("Not enough width to split"))
+            return false
+        }
+        let previousDocument = current?.document
+        if focusSession != nil { exitFocus(restore: false) }
+        if let previousDocument { Task { await previousDocument.saveNow() } }
+        if let pendingLinkHeading, pendingLinkHeading.path != path { self.pendingLinkHeading = nil }
+        noteOpenStartedAt = ProcessInfo.processInfo.systemUptime
+        noteOpenPhases = [:]
+        let focusIndex = panes.firstIndex(where: { $0.id == focusedPaneID }) ?? max(0, panes.count - 1)
+        let splitRatio = max(0.1, panes[focusIndex].ratio / 2)
+        let newPane = NotePane(tabPaths: [path], selected: path, ratio: splitRatio)
+        withPaneSync {
+            panes[focusIndex].ratio = splitRatio
+            panes.insert(newPane, at: focusIndex + 1)
+            tabs.append(NoteTab(path: path))
+            focusedPaneID = newPane.id
+            selected = path
+        }
+        normalizePanes()
+        load(path)
+        syncWindowResponderAfterFocusChange(previousDocument: previousDocument, nextDocument: current?.document)
+        syncFocusDiagramMenu()
+        syncTerminalMenuStateIfActive()
+        savePaneState()
+        scheduleSessionSave()
+        return true
+    }
+
+    func updatePaneRatios(_ ratios: [CGFloat]) {
+        guard ratios.count == panes.count, panes.count > 1 else { return }
+        let sanitized = ratios.map { ($0.isFinite && $0 > 0) ? $0 : 1 }
+        var changed = false
+        for idx in panes.indices {
+            if abs(panes[idx].ratio - sanitized[idx]) > 0.001 {
+                changed = true
+                break
+            }
+        }
+        guard changed else { return }
+        withPaneSync {
+            for idx in panes.indices {
+                panes[idx].ratio = sanitized[idx]
+            }
+        }
+        savePaneState()
+    }
+
+    /// M21 跨窗拆出新建同库窗时原子同步 `tabs`、`panes`、`focusedPaneID` 与 `selected`。
+    func adoptTransferredTab(_ tab: NoteTab) {
+        let pane = NotePane(tabPaths: [tab.path], selected: tab.path, ratio: 1)
+        withPaneSync {
+            tabs = [tab]
+            panes = [pane]
+            focusedPaneID = pane.id
+            selected = tab.path
+        }
+        if let document = tab.document { bind(document) }
+        syncFocusDiagramMenu()
+        syncTerminalMenuStateIfActive()
+        savePaneState()
     }
 
     // MARK: 统一工具标签
@@ -487,7 +1035,15 @@ final class Workspace {
         knowledgeMessage = nil; selectedTag = nil; tagFilter = ""; pendingLinkHeading = nil
         context?.detach(self)
         context = nil
-        tabs = []; selected = nil; loads = [:]
+        withPaneSync {
+            tabs = []
+            selected = nil
+            let empty = NotePane()
+            panes = [empty]
+            focusedPaneID = empty.id
+        }
+        activeTabDropTarget = nil
+        loads = [:]
         closingTabs = []; pendingSearchReveals = [:]; restoredViews = [:]
         quickOpenVisible = false; quickOpenResults = []; searchResults = []; searchLoading = false
     }
@@ -550,7 +1106,7 @@ final class Workspace {
         if !searchMarked, !searchQuery.isEmpty { updateSearch(query: searchQuery, marked: false) }
     }
 
-    func openNote(_ path: String, savePrevious: Bool = true) {
+    func openNote(_ path: String, in paneID: UUID? = nil, savePrevious: Bool = true) {
         folderSelection = nil
         guard vault != nil, !releasing, !preparingClose else { return }
         if let owner = application?.owner(of: path, from: self), owner.workspace !== self {
@@ -558,19 +1114,42 @@ final class Workspace {
             application?.activate(owner)
             return
         }
+        if let existing = pane(containing: path) {
+            focusPane(existing.id, selecting: path, savePrevious: savePrevious)
+            return
+        }
         if selected != path || current?.document == nil {
             noteOpenStartedAt = ProcessInfo.processInfo.systemUptime
             noteOpenPhases = [:]
         }
+        let previousDocument = current?.document
         if selected != path, focusSession != nil { exitFocus(restore: false) }
-        if selected != path, savePrevious, let previous = current?.document { Task { await previous.saveNow() } }
+        if selected != path, savePrevious, let previousDocument { Task { await previousDocument.saveNow() } }
         if let pendingLinkHeading, pendingLinkHeading.path != path { self.pendingLinkHeading = nil }
-        if !tabs.contains(where: { $0.path == path }) {
-            tabs.append(NoteTab(path: path))
-            load(path)
+        let targetIndex = paneID.flatMap { id in panes.firstIndex(where: { $0.id == id }) }
+            ?? panes.firstIndex(where: { $0.id == focusedPaneID })
+            ?? 0
+        withPaneSync {
+            if panes.isEmpty {
+                let fresh = NotePane(tabPaths: [path], selected: path, ratio: 1)
+                panes = [fresh]
+                focusedPaneID = fresh.id
+            } else {
+                panes[targetIndex].tabPaths.append(path)
+                panes[targetIndex].selected = path
+                focusedPaneID = panes[targetIndex].id
+            }
+            if !tabs.contains(where: { $0.path == path }) {
+                tabs.append(NoteTab(path: path))
+            }
+            selected = path
         }
-        selected = path
+        normalizePanes()
+        load(path)
+        syncWindowResponderAfterFocusChange(previousDocument: previousDocument, nextDocument: current?.document)
         syncFocusDiagramMenu()
+        syncTerminalMenuStateIfActive()
+        savePaneState()
         scheduleSessionSave()
     }
 
@@ -962,10 +1541,10 @@ final class Workspace {
         closeTabs(Set(tabs.map(\.path)), keeping: nil)
     }
 
-    /// 关闭除 `path` 外的全部标签。保留标签页的文档、未保存内容与会话不被触碰。
+    /// 关闭除 `path` 外所在分栏的其余标签；不影响其他分栏，保留标签页的文档与会话不被触碰。
     func closeOtherTabs(keeping path: String) {
-        guard tabs.count > 1, tabs.contains(where: { $0.path == path }) else { return }
-        closeTabs(Set(tabs.map(\.path)).subtracting([path]), keeping: path)
+        guard let sourcePane = pane(containing: path), sourcePane.tabPaths.count > 1 else { return }
+        closeTabs(Set(sourcePane.tabPaths).subtracting([path]), keeping: path)
     }
 
     /// 批量关闭只在目标集合上操作：焦点、拖拽、关闭锁定与未保存提示都按目标筛选。
@@ -1038,24 +1617,37 @@ final class Workspace {
         commitClosingTabs(targets, keeping: keep)
     }
 
-    /// 持久化完成后一次性移除目标；加载中的目标交给加载完成回调安全关闭。
+    /// 持久化完成后一次性移除目标；加载中的目标保留于原分栏，交给加载完成回调安全关闭。
     private func commitClosingTabs(_ targets: Set<String>, keeping keep: String?) {
-        let firstIndex = tabs.firstIndex { targets.contains($0.path) } ?? 0
+        let previousFocusIdx = panes.firstIndex(where: { $0.id == focusedPaneID }) ?? 0
         var loading: Set<String> = []
         for tab in tabs where targets.contains(tab.path) {
             if tab.loading { loading.insert(tab.path) } else { tab.document?.stopForShutdown() }
         }
-        tabs.removeAll { targets.contains($0.path) && !$0.loading }
-        closingTabs.subtract(targets)
-        closingTabs.formUnion(loading)
-        if let currentSelection = selected, !tabs.contains(where: { $0.path == currentSelection }) {
-            if let keep, tabs.contains(where: { $0.path == keep }) {
-                selected = keep
-            } else {
-                selected = tabs.isEmpty ? nil : tabs[min(firstIndex, tabs.count - 1)].path
+        let removed = targets.subtracting(loading)
+        withPaneSync {
+            tabs.removeAll { removed.contains($0.path) }
+            closingTabs.subtract(targets)
+            closingTabs.formUnion(loading)
+            for idx in panes.indices {
+                let oldPaths = panes[idx].tabPaths
+                let oldSelectedIdx = panes[idx].selected.flatMap { oldPaths.firstIndex(of: $0) } ?? 0
+                panes[idx].tabPaths.removeAll { removed.contains($0) }
+                if let paneSel = panes[idx].selected, removed.contains(paneSel) {
+                    if let keep, panes[idx].tabPaths.contains(keep) {
+                        panes[idx].selected = keep
+                    } else if panes[idx].tabPaths.isEmpty {
+                        panes[idx].selected = nil
+                    } else {
+                        panes[idx].selected = panes[idx].tabPaths[min(oldSelectedIdx, panes[idx].tabPaths.count - 1)]
+                    }
+                }
             }
         }
+        normalizePanes(preferredFocusIndex: previousFocusIdx)
         syncFocusDiagramMenu()
+        syncTerminalMenuStateIfActive()
+        savePaneState()
         scheduleSessionSave()
     }
 
@@ -1115,10 +1707,25 @@ final class Workspace {
 
     private func removeTab(_ target: String) {
         guard let index = tabs.firstIndex(where: { $0.path == target }) else { return }
-        tabs.remove(at: index)
-        closingTabs.remove(target)
-        if selected == target { selected = tabs.isEmpty ? nil : tabs[min(index, tabs.count - 1)].path }
+        let previousFocusIdx = panes.firstIndex(where: { $0.id == focusedPaneID }) ?? 0
+        withPaneSync {
+            tabs.remove(at: index)
+            closingTabs.remove(target)
+            if let paneIndex = panes.firstIndex(where: { $0.tabPaths.contains(target) }) {
+                let removedInPane = panes[paneIndex].tabPaths.firstIndex(of: target) ?? 0
+                panes[paneIndex].tabPaths.removeAll { $0 == target }
+                if panes[paneIndex].selected == target {
+                    let remaining = panes[paneIndex].tabPaths
+                    panes[paneIndex].selected = remaining.isEmpty
+                        ? nil
+                        : remaining[min(removedInPane, remaining.count - 1)]
+                }
+            }
+        }
+        normalizePanes(preferredFocusIndex: previousFocusIdx)
         syncFocusDiagramMenu()
+        syncTerminalMenuStateIfActive()
+        savePaneState()
         scheduleSessionSave()
     }
 
@@ -1140,24 +1747,32 @@ final class Workspace {
             exitFocus(restore: false)
         }
         var relocations: [Task<Void, Never>] = []
-        for index in tabs.indices {
-            let old = tabs[index].path
-            let newPath = remap(old)
-            guard newPath != old else { continue }
-            if tabs[index].loading {
-                // 加载中的占位标签作废旧请求，按新路径重新加载。
-                loadTasks.removeValue(forKey: old)?.cancel()
-                loads.removeValue(forKey: old)
-                tabs[index].path = newPath
-                load(newPath)
-            } else {
-                tabs[index].path = newPath
-                if let document = tabs[index].document {
-                    let root = root ?? ""
-                    relocations.append(Task { await document.relocate(root: root, to: newPath) })
+        withPaneSync {
+            for index in tabs.indices {
+                let old = tabs[index].path
+                let newPath = remap(old)
+                guard newPath != old else { continue }
+                if tabs[index].loading {
+                    // 加载中的占位标签作废旧请求，按新路径重新加载。
+                    loadTasks.removeValue(forKey: old)?.cancel()
+                    loads.removeValue(forKey: old)
+                    tabs[index].path = newPath
+                    load(newPath)
+                } else {
+                    tabs[index].path = newPath
+                    if let document = tabs[index].document {
+                        let root = root ?? ""
+                        relocations.append(Task { await document.relocate(root: root, to: newPath) })
+                    }
+                }
+                if selected == old { selected = newPath }
+            }
+            for idx in panes.indices {
+                panes[idx].tabPaths = panes[idx].tabPaths.map(remap)
+                if let paneSelected = panes[idx].selected {
+                    panes[idx].selected = remap(paneSelected)
                 }
             }
-            if selected == old { selected = newPath }
         }
         // 未打开标签的视图记录、待定位与关闭中路径也必须按精确/前缀一起搬家。
         func remapKeys<T>(_ values: inout [String: T]) {
@@ -1172,6 +1787,7 @@ final class Workspace {
         if let focus = folderSelection, focus == oldPath || prefix.map({ focus.hasPrefix($0) }) == true {
             folderSelection = remap(focus)
         }
+        savePaneState()
         scheduleSessionSave()
         return relocations
     }
@@ -1186,10 +1802,26 @@ final class Workspace {
         if let document = tabs[index].document { document.abandon() }
         loadTasks.removeValue(forKey: path)?.cancel()
         loads.removeValue(forKey: path)
-        tabs.remove(at: index)
-        closingTabs.remove(path)
-        if selected == path { selected = tabs.isEmpty ? nil : tabs[min(index, tabs.count - 1)].path }
+        let previousFocusIdx = panes.firstIndex(where: { $0.id == focusedPaneID }) ?? 0
+        withPaneSync {
+            tabs.remove(at: index)
+            closingTabs.remove(path)
+            if let paneIndex = panes.firstIndex(where: { $0.tabPaths.contains(path) }) {
+                let removedInPane = panes[paneIndex].tabPaths.firstIndex(of: path) ?? 0
+                panes[paneIndex].tabPaths.removeAll { $0 == path }
+                if panes[paneIndex].selected == path {
+                    let remaining = panes[paneIndex].tabPaths
+                    panes[paneIndex].selected = remaining.isEmpty
+                        ? nil
+                        : remaining[min(removedInPane, remaining.count - 1)]
+                }
+            }
+        }
+        normalizePanes(preferredFocusIndex: previousFocusIdx)
         pendingSearchReveals.removeValue(forKey: path)
+        syncFocusDiagramMenu()
+        syncTerminalMenuStateIfActive()
+        savePaneState()
         scheduleSessionSave()
     }
 
@@ -1359,7 +1991,7 @@ final class Workspace {
         }
     }
 
-    /// 阅读面双击或点击图节点/边切入编辑：与 ⌘E 共用同一条队列、锚点状态、会话保存与聚焦。
+    /// 阅读面双击或点击图节点/边切入编辑：先同步焦点分栏，再与 ⌘E 共用同一条队列、锚点状态、会话保存与聚焦。
     func switchToEditing(
         document: NoteDocument,
         anchor: Int,
@@ -1367,6 +1999,10 @@ final class Workspace {
         viewportOffset: CGFloat? = nil,
         entryTarget: EditingEntryTarget = .prose
     ) {
+        if let ownerTab = tabs.first(where: { $0.document === document }),
+           let ownerPane = pane(containing: ownerTab.path) {
+            focusPane(ownerPane.id, selecting: ownerTab.path, savePrevious: true)
+        }
         enqueueViewSwitch { [weak self] in
             await self?.enterEditing(
                 document,

@@ -25,6 +25,7 @@ struct ReadingText: NSViewRepresentable {
     var openSourceEntry: ((Int, Int, CGFloat?, EditingEntryTarget) -> Void)? = nil
     let remember: (UInt32, [String]) -> Void
     var onFocus: ((UInt32) -> Void)? = nil
+    var onActivate: (() -> Void)? = nil
     var refreshToken: Int = 0
     var knowledgeHandle: VaultHandle? = nil
     var knowledgeVersion = 0
@@ -223,6 +224,7 @@ struct ReadingText: NSViewRepresentable {
                 input.remember(ordinal, rendered[index].collapsed.sorted()); refresh(force: true)
             }
             view.onFocus = { [weak self] ordinal in self?.input?.onFocus?(ordinal) }
+            view.onPaneActivate = input.onActivate
             view.onOpenLink = { [weak self] _, target, heading in
                 self?.input?.openLink?(target, heading)
             }
