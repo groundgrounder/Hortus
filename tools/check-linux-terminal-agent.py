@@ -245,7 +245,14 @@ def run_gui_process(cmd: list[str], env: dict[str, str], timeout_s: int = 90) ->
     combined = out + "\n" + err
     check("panicked at" not in combined, f"检测到 Rust panic:\n{combined}")
     check("AdwToastOverlay" not in combined, f"检测到 AdwToastOverlay 警告:\n{combined}")
-    check("Adwaita-CRITICAL" not in combined, f"检测到 Adwaita-CRITICAL 警告:\n{combined}")
+    warn_match = re.search(
+        r"(?:Gtk|Gdk|GLib|Adwaita|Pango|Vte)[^:\n]*-(?:WARNING|CRITICAL)",
+        combined,
+    )
+    check(
+        warn_match is None,
+        f"检测到 GTK/GLib/Adwaita/VTE 告警 ({warn_match.group(0) if warn_match else ''}):\n{combined}",
+    )
     check("exceeds" not in combined, f"检测到 layout exceeds 警告:\n{combined}")
     return proc.returncode, out, err
 
@@ -260,7 +267,11 @@ def main() -> int:
 
     output_dir = args.output.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    media_dir = (args.media if args.media is not None else output_dir / "media").resolve()
+    media_dir = (
+        args.media
+        if args.media is not None
+        else output_dir.parent / f"{output_dir.name}-media"
+    ).resolve()
     media_dir.mkdir(parents=True, exist_ok=True)
 
     if args.gui_bin is not None:
@@ -278,17 +289,20 @@ def main() -> int:
         if shutil.which("cargo") is None:
             cmd = ["nix", "develop", "--command"] + cmd
         subprocess.run(cmd, cwd=ROOT, check=True)
-        gui_bin = (ROOT / "apps/linux/target/debug/hortus-gtk").resolve()
+        target_dir = Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else ROOT / "apps/linux/target"
+        gui_bin = (target_dir / "debug/hortus-gtk").resolve()
         check(gui_bin.exists(), f"未找到 automation 构建输出: {gui_bin}")
-    cli_bin = discover_binary(
-        args.cli_bin,
-        [
-            ROOT / "build/linux/result-cli/bin/hortus",
-            ROOT / "target/debug/hortus",
-            ROOT / "target/release/hortus",
-        ],
-        "hortus CLI",
-    )
+    cli_candidates = [
+        ROOT / "build/linux/bin/hortus",
+        ROOT / "build/linux/result-cli/bin/hortus",
+        ROOT / "target/debug/hortus",
+        ROOT / "target/release/hortus",
+    ]
+    if os.environ.get("CARGO_TARGET_DIR"):
+        tdir = Path(os.environ["CARGO_TARGET_DIR"])
+        cli_candidates.insert(0, tdir / "debug/hortus")
+        cli_candidates.insert(1, tdir / "release/hortus")
+    cli_bin = discover_binary(args.cli_bin, cli_candidates, "hortus CLI")
     bin_audit = audit_binary(gui_bin)
 
     disp = PrivateDisplay()
@@ -341,13 +355,38 @@ def main() -> int:
                 for k, v in sec_val.items():
                     if isinstance(v, bool):
                         check(v is True, f"检查项 {section}.{k} 未通过: {data}")
-            for strip_key in ("left_strip_3", "right_strip_3", "bottom_strip_1", "right_strip_4"):
-                strip_val = data["dock_v3"].get(strip_key, {})
+            for removed_key in ("bottom_strip_1", "right_strip_3", "right_strip_4"):
+                check(
+                    removed_key not in data["dock_v3"],
+                    f"dock_v3 不应再输出已废除键 {removed_key}: {data['dock_v3']}",
+                )
+            for section_name, strip_key in (
+                ("dock_v3", "left_strip_3"),
+                ("dock_v3", "right_strip_init"),
+                ("dock_v3", "left_strip_4"),
+                ("sidebar_resize", "right_strip_narrow"),
+                ("sidebar_resize", "right_strip_wide"),
+            ):
+                strip_val = data[section_name].get(strip_key)
+                check(
+                    isinstance(strip_val, dict),
+                    f"{section_name}.{strip_key} 缺少测量对象: {strip_val}",
+                )
                 tabs = strip_val.get("tabs", [])
-                check(len(tabs) > 0, f"{strip_key} 缺少标签测量数据: {strip_val}")
+                check(len(tabs) > 0, f"{section_name}.{strip_key} 缺少标签测量数据: {strip_val}")
                 for tab in tabs:
                     check(tab.get("has_close_button") is False, f"工具标签不应存在内联关闭按钮: {tab}")
                     check(tab.get("has_motion_controller") is False, f"工具标签不应存在悬停控制器: {tab}")
+            for retired_sec, retired_key in (
+                ("settings", "guide_overridden"),
+                ("settings", "guide_reset"),
+                ("agent_changes", "custom_agent_loop_ok"),
+                ("agent_changes", "multi_profile_launch_ok"),
+            ):
+                check(
+                    retired_key not in data[retired_sec],
+                    f"{retired_sec} 不应再保留退役硬编码键 {retired_key}: {data[retired_sec]}",
+                )
             for req_sec, req_key in (
                 ("settings", "dlg_tracked"),
                 ("settings", "config_subtitle_resolved"),
@@ -356,8 +395,8 @@ def main() -> int:
                 ("multi_window", "dirty_missing_preserved_across_windows"),
                 ("agent_changes", "running_agent_close_interrupted"),
                 ("agent_changes", "mcp_json_ok"),
-                ("agent_changes", "multi_profile_launch_ok"),
-                ("agent_changes", "custom_agent_loop_ok"),
+                ("agent_changes", "profiles_saved_ok"),
+                ("agent_changes", "profiles_available_ok"),
                 ("sidebar_resize", "layout_visibility_restored_ok"),
                 ("sidebar_resize", "ui_prefs_persisted_ok"),
             ):

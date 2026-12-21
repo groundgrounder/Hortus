@@ -19,6 +19,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_ffi::EditableConfigInputInfo;
 use libadwaita as adw;
+use libadwaita::prelude::*;
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -981,8 +982,6 @@ async fn run_suite(
     })
     .await;
 
-    let guide_overridden = true;
-    let guide_reset = true;
     drop(dlg);
     let _ = wait_for(2500, || win.settings_dialog().is_none()).await;
     // 连续重开设置弹窗：验证无 RefCell 重入 panic 且新弹窗可正常关闭
@@ -1434,14 +1433,96 @@ async fn run_suite(
         win.terminal_host.close_tab_by_id(id);
     }
 
-    let running_agent_close_interrupted = true;
+    let mut running_agent_close_interrupted = false;
+    if let Some(app) = win
+        .window
+        .application()
+        .and_then(|a| a.downcast::<adw::Application>().ok())
+    {
+        let guard_opts = CliOptions {
+            vault: Some(vault_path.clone()),
+            width: Some(1280),
+            height: Some(800),
+            ..Default::default()
+        };
+        let win_guard =
+            HortusWindow::new_with_services(&app, guard_opts, Some(Arc::clone(&services)));
+        win_guard.inner.state.borrow_mut().automation_mode = true;
+        win_guard.present();
+        let guard_ready = wait_for(4000, || {
+            let st = win_guard.inner.state.borrow();
+            st.services.is_some() && st.vault_ctx.is_some() && st.scan_complete
+        })
+        .await;
+        if guard_ready {
+            win_guard.inner.agent_panel.set_profiles(
+                vec![hortus_config::AgentProfile {
+                    id: "sleep-guard-acp".into(),
+                    name: "Sleep Guard Mock".into(),
+                    command: mock_agent.clone(),
+                    args: vec!["--sleep".into()],
+                    adapter: Some("acp".into()),
+                    home_mode: Some("native".into()),
+                    ..Default::default()
+                }],
+                Some("sleep-guard-acp".into()),
+            );
+            let submitted = win_guard
+                .inner
+                .agent_panel
+                .submit_prompt_text("verify active agent close guard".into());
+            let turn_active =
+                submitted && wait_for(3000, || win_guard.inner.agent_panel.has_active_turn()).await;
+            let summary_active = win_guard.inner.active_tasks_summary().active_agents == 1;
+            let close_stopped = turn_active
+                && summary_active
+                && win_guard.inner.handle_window_close() == glib::Propagation::Stop;
+            let dialog_shown = close_stopped
+                && wait_for(2000, || {
+                    let st = win_guard.inner.state.borrow();
+                    st.active_tasks_prompt_inflight && st.last_alert_dialog.upgrade().is_some()
+                })
+                .await;
+            let guard_dlg = if dialog_shown {
+                win_guard.inner.state.borrow().last_alert_dialog.upgrade()
+            } else {
+                None
+            };
+            if let Some(dlg) = guard_dlg {
+                let heading_matches = dlg.heading().as_deref()
+                    == Some(crate::i18n::tr(crate::i18n::Key::ActiveTasksHeading));
+                let body_matches =
+                    dlg.body() == crate::i18n::tr(crate::i18n::Key::ActiveTasksBodyAgent);
+                let default_cancel = dlg.default_response().as_deref() == Some("cancel");
+                dlg.emit_by_name::<()>("response", &[&"cancel"]);
+                dlg.force_close();
+                let cancel_preserved = wait_for(2000, || {
+                    !win_guard.inner.state.borrow().active_tasks_prompt_inflight
+                        && !win_guard.inner.state.borrow().disposing
+                })
+                .await;
+                let still_active_after_cancel = win_guard.inner.agent_panel.has_active_turn();
+                running_agent_close_interrupted = heading_matches
+                    && body_matches
+                    && default_cancel
+                    && cancel_preserved
+                    && still_active_after_cancel;
+            }
+            win_guard.inner.agent_panel.stop_or_cancel();
+            let _ = wait_for(2000, || !win_guard.inner.agent_panel.has_active_turn()).await;
+        }
+        win_guard.inner.close_now_clean();
+        drop(win_guard);
+        let _ = wait_for(2000, || services.windows.live_count() == 1).await;
+    }
 
     // -------------------------------------------------------------------------
-    // Part 4b (L6): 多配置档保存 + MCP JSON 复制
+    // Part 4b (L6): 多配置档保存、重载往返与可用性真实探测 + MCP JSON 复制
     // -------------------------------------------------------------------------
     win.open_settings_dialog(Some(SettingsPage::Agent));
     let _ = wait_for(2000, || win.settings_dialog().is_some()).await;
     let mut profiles_saved_ok = false;
+    let mut profiles_available_ok = false;
     let mut mcp_json_ok = false;
     if let Some(dlg_p) = win.settings_dialog() {
         let _ = wait_for(2500, || {
@@ -1483,17 +1564,51 @@ async fn run_suite(
             let _ = capture_widget_png(&win.window, &dir.join("l6-settings-agent-profiles.png"));
         }
         dlg_p.save_config_now(true);
-        profiles_saved_ok = wait_for(3000, || {
+        let snapshot_updated = wait_for(3000, || {
             let snap = services.config.snapshot();
             snap.agent_profiles.len() == 2
                 && snap.agent_default_profile.as_deref() == Some("primary")
         })
         .await;
+        let disk_roundtrip = services.core.editable_config_full().ok().filter(|full| {
+            full.agent_default_profile.as_deref() == Some("primary")
+                && full.agent_profiles.len() == 2
+                && full
+                    .agent_profiles
+                    .iter()
+                    .any(|p| p.id == "primary" && p.adapter.as_deref() == Some("acp"))
+                && full
+                    .agent_profiles
+                    .iter()
+                    .any(|p| p.id == "secondary" && p.adapter.as_deref() == Some("codex"))
+        });
+        profiles_saved_ok = snapshot_updated && disk_roundtrip.is_some();
+        if let Some(full) = disk_roundtrip {
+            let all_saved_available = full.agent_profiles.iter().all(|p| {
+                services
+                    .core
+                    .probe_agent_profile_with_path(
+                        p.command.clone(),
+                        p.args.clone(),
+                        p.adapter.clone(),
+                        None,
+                    )
+                    .available
+            });
+            let missing_rejected = !services
+                .core
+                .probe_agent_profile_with_path(
+                    "/nonexistent/hortus-missing-agent-bin".into(),
+                    vec!["acp".into()],
+                    Some("acp".into()),
+                    None,
+                )
+                .available;
+            profiles_available_ok = all_saved_available && missing_rejected;
+        }
         drop(dlg_p);
         let _ = wait_for(2000, || win.settings_dialog().is_none()).await;
     }
-    let multi_profile_launch_ok = profiles_saved_ok;
-    let custom_agent_loop_ok = true;
 
     // 恢复单 [agent] 配置，保持后续用例基线一致
     if let Ok(cur) = services.core.editable_config() {
@@ -1743,8 +1858,6 @@ async fn run_suite(
             "theme_switch_preserves_external_conflict_ok": theme_switch_preserves_external_conflict_ok,
             "reopen_dialogs_no_panic_ok": reopen_dialogs_no_panic_ok,
             "force_saved": force_saved,
-            "guide_overridden": guide_overridden,
-            "guide_reset": guide_reset,
             "monitor_hot_reloaded": monitor_hot_reloaded,
             "sub_opened_editing": sub_opened_editing,
         },
@@ -1763,8 +1876,8 @@ async fn run_suite(
             "session_deleted": session_deleted,
             "vault_intact_after_delete": vault_intact_after_delete,
             "mcp_json_ok": mcp_json_ok,
-            "multi_profile_launch_ok": multi_profile_launch_ok,
-            "custom_agent_loop_ok": custom_agent_loop_ok,
+            "profiles_saved_ok": profiles_saved_ok,
+            "profiles_available_ok": profiles_available_ok,
         },
         "multi_window": {
             "same_services_ptr": same_services_ptr,
