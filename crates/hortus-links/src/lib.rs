@@ -5,6 +5,9 @@
 //! callers can serialize it or assert on it directly.
 mod frontmatter;
 mod parse;
+mod source_link;
+
+pub use source_link::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
