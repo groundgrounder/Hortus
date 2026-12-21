@@ -19,6 +19,30 @@ impl ColumnBar {
         row.set_height_request(44);
         let handle = gtk4::WindowHandle::new();
         handle.set_child(Some(&row));
+        // The tool buttons own their pointer gestures. Leave the handle active
+        // over the rest of the bar for native move and maximize. The internal
+        // drag controller must yield sequences that begin on a tool chip.
+        let controllers = handle.observe_controllers();
+        for i in 0..controllers.n_items() {
+            let Some(drag) = controllers.item(i).and_downcast::<gtk4::GestureDrag>() else {
+                continue;
+            };
+            drag.connect_begin(|gesture, sequence| {
+                let Some((x, y)) = gesture.point(sequence) else {
+                    return;
+                };
+                let mut widget = gesture
+                    .widget()
+                    .and_then(|w| w.pick(x, y, gtk4::PickFlags::DEFAULT));
+                while let Some(w) = widget {
+                    if w.has_css_class("hortus-tool-tab") {
+                        gesture.set_state(gtk4::EventSequenceState::Denied);
+                        break;
+                    }
+                    widget = w.parent();
+                }
+            });
+        }
         let revealer = gtk4::Revealer::builder()
             .transition_type(gtk4::RevealerTransitionType::SlideDown)
             .reveal_child(true)

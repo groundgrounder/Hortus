@@ -393,10 +393,40 @@ fn l31a_keyboard_and_drag() {
         }
 
         let src = d.tab_chip_widget(Static(Tags)).unwrap();
-        // X11 Xdnd requires a desktop window manager and is reserved for V1-linux.
-        // The connected DropTarget callback is exercised below using its native value.
-        // Exercise the actual GTK drop signal on both window configurations.
-
+        if std::env::var_os("HORTUS_L31A_WINDOW_MANAGER").is_some() {
+            let dest = d.tab_chip_widget(Static(Files)).unwrap();
+            let (sx, sy) = x.widget_point_to_root(&src, 12., 12.);
+            let (dx, dy) = x.widget_point_to_root(&dest, 5., 12.);
+            x.move_pointer(sx, sy);
+            pump_ms(80);
+            x.button_press(1);
+            pump_ms(240);
+            for i in 1..=12 {
+                x.move_pointer(sx + (dx - sx) * i / 12, dy);
+                pump_ms(65);
+            }
+            x.button_release(1);
+            pump_ms(300);
+            assert_eq!(d.tabs_in_region(Left)[0], Static(Tags));
+            eprintln!("L31a X11 pointer reordered Tags before Files");
+            let keys = w.window.application().unwrap();
+            keys.set_accels_for_action("win.toggle-top-bar", &["<Control><Shift>h"]);
+            keys.set_accels_for_action("win.toggle-fullscreen", &["F11"]);
+            x.key_press(map_keyval_to_keycode(gdk::Key::Control_L));
+            x.key_press(map_keyval_to_keycode(gdk::Key::Shift_L));
+            x.press_key(gdk::Key::h, pump_ms);
+            x.key_release(map_keyval_to_keycode(gdk::Key::Shift_L));
+            x.key_release(map_keyval_to_keycode(gdk::Key::Control_L));
+            assert!(!w.topbars_revealed());
+            x.press_key(gdk::Key::F11, pump_ms);
+            assert!(pump_until(1500, || w.window.is_fullscreen()));
+            x.press_key(gdk::Key::F11, pump_ms);
+            assert!(pump_until(1500, || !w.window.is_fullscreen()));
+            assert!(!w.topbars_revealed());
+            w.set_topbars_revealed(true);
+            pump_ms(260);
+            eprintln!("L31a manual topbar hide persisted through X11 F11")
+        }
         let before = d.tabs_in_region(Left);
         assert!(d.drop_for_test(&src, Static(Files), true));
         let after = d.tabs_in_region(Left);
