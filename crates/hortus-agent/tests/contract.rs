@@ -1320,6 +1320,63 @@ fn resume_with_replay(frames: Vec<Value>) -> (SessionHandle, Peer) {
 }
 
 #[test]
+fn acp_replays_user_messages_but_ignores_live_echoes() {
+    let sid = "acp-engine";
+    let prompt_text = "echoed user prompt";
+    let user_message = replay_text(sid, "user_message_chunk", prompt_text);
+    let (session, peer) = resume_with_replay(vec![user_message.clone()]);
+    let entries = session.replayed_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind, ReplayedEntryKind::UserMessage);
+    assert_eq!(entries[0].text.as_deref(), Some(prompt_text));
+
+    let turn = started(&session, prompt_text);
+    let prompt = peer.call("session/prompt");
+    peer.frame(user_message);
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn acp_tool_content_stops_when_the_next_utf8_character_does_not_fit() {
+    let (session, peer) = acp();
+    let turn = started(&session, "show tool output");
+    let prompt = peer.call("session/prompt");
+    let prefix = "x".repeat(1024 * 1024 - 2);
+    let mut block_lengths = Vec::new();
+    for (kind, block) in [
+        (
+            "diff",
+            json!({"type":"diff","path":"笔记.md","oldText":"a","newText":"b"}),
+        ),
+        ("text", json!({"type":"text","text":"笔记"})),
+    ] {
+        peer.update(
+            "acp-engine",
+            json!({"sessionUpdate":"tool_call_update","toolCallId":kind,"content":[
+                {"type":"text","text":prefix},
+                {"type":"text","text":""},
+                {"type":"text","text":"y"},
+                block,
+                {"type":"text","text":"z"}
+            ]}),
+        );
+        let AgentEvent::ToolUpdated(update) = next(&session) else {
+            panic!("expected tool update for {kind}");
+        };
+        assert_eq!(update.turn, turn);
+        assert!(update.content[0] == prefix);
+        assert_eq!(update.content[1], "y");
+        block_lengths.push(update.content.iter().map(String::len).collect::<Vec<_>>());
+    }
+    assert_eq!(block_lengths, [[prefix.len(), 1]; 2]);
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
 fn acp_load_replays_session_text_and_merges_tool_frames_before_ready() {
     let sid = "acp-engine";
     let frames = vec![

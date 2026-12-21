@@ -55,7 +55,7 @@ pub(super) fn open(
 pub(super) fn updates(params: &Value) -> Vec<Update> {
     let update = &params["update"];
     match update["sessionUpdate"].as_str() {
-        Some(kind @ ("agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk")) => {
+        Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
             let thought = kind == "agent_thought_chunk";
             let item = string(&update["itemId"]).unwrap_or_else(|| kind.into());
             text_chunks(&update["content"])
@@ -109,37 +109,39 @@ pub(crate) fn tool_content(content: &Value) -> Vec<String> {
     let mut bytes_left = MAX_BYTES;
     let mut output = Vec::new();
     for block in blocks(content) {
-        let mut excerpt = String::new();
-        match block["type"].as_str() {
+        let mut diff = String::new();
+        let text = match block["type"].as_str() {
             Some("diff") => {
                 for (prefix, key) in [("", "path"), ("\n- ", "oldText"), ("\n+ ", "newText")] {
                     if let Some(text) = block[key].as_str() {
-                        excerpt.push_str(prefix);
-                        excerpt.push_str(
+                        diff.push_str(prefix);
+                        diff.push_str(
                             &text[..text.floor_char_boundary(text.len().min(DIFF_FIELD_BYTES))],
                         );
                     }
                 }
+                Some(diff.as_str())
             }
             _ => {
                 let nested = &block["content"];
-                let text = match block["type"].as_str() {
+                match block["type"].as_str() {
                     Some("terminal") => block["text"].as_str().or_else(|| nested["text"].as_str()),
                     Some("content") | None => text_block(nested),
                     _ => text_block(block),
-                };
-                if let Some(text) = text {
-                    excerpt.push_str(&text[..text.floor_char_boundary(text.len().min(bytes_left))]);
                 }
             }
+        };
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        let end = text.floor_char_boundary(text.len().min(bytes_left));
+        if end == 0 {
+            break;
         }
-        if !excerpt.is_empty() {
-            excerpt.truncate(excerpt.floor_char_boundary(excerpt.len().min(bytes_left)));
-            bytes_left -= excerpt.len();
-            output.push(excerpt);
-            if bytes_left == 0 || output.len() == MAX_BLOCKS {
-                break;
-            }
+        bytes_left -= end;
+        output.push(text[..end].to_owned());
+        if bytes_left == 0 || output.len() == MAX_BLOCKS {
+            break;
         }
     }
     output
