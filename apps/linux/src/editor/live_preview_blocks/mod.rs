@@ -268,6 +268,7 @@ struct LivePreviewBlocksInner {
     state: RefCell<BlocksState>,
     handlers: RefCell<BlocksHandlers>,
     repositioning: Cell<bool>,
+    tall_scroll_pending: Cell<bool>,
     viewport_anchor: RefCell<Rc<super::viewport_anchor::EditViewportAnchor>>,
     pause_cursor_reflow: RefCell<Option<PauseCursorReflow>>,
 }
@@ -431,6 +432,7 @@ impl LivePreviewBlocksController {
                 state: RefCell::new(BlocksState::default()),
                 handlers: RefCell::new(BlocksHandlers::default()),
                 repositioning: Cell::new(false),
+                tall_scroll_pending: Cell::new(false),
                 viewport_anchor: RefCell::new(Rc::default()),
                 pause_cursor_reflow: RefCell::new(None),
             }),
@@ -686,8 +688,7 @@ impl LivePreviewBlocksController {
             let weak = Rc::downgrade(&self.inner);
             let id = vadj.connect_value_changed(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    Self::sync_tall_blocks_for_scroll(&inner);
-                    Self::queue_floating_bar_reposition(&inner);
+                    Self::schedule_tall_scroll(&inner);
                 }
             });
             handlers.vadj_handlers.push((vadj.downgrade(), id));
@@ -3078,6 +3079,22 @@ impl LivePreviewBlocksController {
             }
             _ => glib::Propagation::Proceed,
         }
+    }
+
+    fn schedule_tall_scroll(inner: &Rc<LivePreviewBlocksInner>) {
+        // GtkTextView can publish adjustment changes while validating a frame.
+        // Move its overlay children only after that allocation has returned.
+        if inner.tall_scroll_pending.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(inner);
+        glib::idle_add_local_once(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.tall_scroll_pending.set(false);
+                Self::sync_tall_blocks_for_scroll(&inner);
+                Self::queue_floating_bar_reposition(&inner);
+            }
+        });
     }
 
     fn sync_tall_blocks_for_scroll(inner: &Rc<LivePreviewBlocksInner>) {
