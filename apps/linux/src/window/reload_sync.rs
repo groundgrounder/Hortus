@@ -498,10 +498,10 @@ impl WindowInner {
         }
         self.update_tab_title(&path);
         self.update_tab_notice(&path);
-        if !self.is_standalone() && !edit_state.borrow().dirty {
-            if let Some(folder) = &self.folder {
-                folder.changes_panel.note_saved_or_reverted(&path);
-            }
+        if let Some(folder) = &self.folder
+            && !edit_state.borrow().dirty
+        {
+            folder.changes_panel.note_saved_or_reverted(&path);
         }
         true
     }

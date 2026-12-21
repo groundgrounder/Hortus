@@ -247,6 +247,8 @@ impl HortusWindow {
         let root_overlay = gtk4::Overlay::new();
         let focus = FocusController::new();
         let tab_overview = adw::TabOverview::new();
+        tab_overview.set_show_start_title_buttons(false);
+        tab_overview.set_show_end_title_buttons(false);
         let chrome = TopbarChrome::new(is_standalone);
         let window_title = adw::WindowTitle::new("Hortus", "");
         let mode_toggle_btn = gtk4::Button::builder()

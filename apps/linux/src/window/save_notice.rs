@@ -686,10 +686,10 @@ impl WindowInner {
                 edit.disk_stamp = Some(stamp);
                 edit.last_saved_stamp = Some(stamp);
             }
-            if persisted && !self.is_standalone() {
-                if let Some(folder) = &self.folder {
-                    folder.changes_panel.note_saved_or_reverted(&path);
-                }
+            if let Some(folder) = &self.folder
+                && persisted
+            {
+                folder.changes_panel.note_saved_or_reverted(&path);
             }
             self.update_tab_title(&path);
             self.update_tab_notice(&path);
