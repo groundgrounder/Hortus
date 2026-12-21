@@ -326,7 +326,7 @@
               export HORTUS_VIRTUAL_SCREEN=1
               export HORTUS_REQUIRE_GTK_TESTS=1
               xvfb-run -a -s "-screen 0 1600x1000x24" \
-                cargo test --features automation --offline -- --test-threads=1
+                cargo test --features automation --offline -- --test-threads=1 --nocapture
               popd
               runHook postCheck
             '';
