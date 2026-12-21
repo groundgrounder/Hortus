@@ -317,6 +317,9 @@ def _skip_rust_string_or_comment(source: str, idx: int) -> int | None:
     return None
 
 
+CFG_TEST_ATTR_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+
 def _skip_rust_cfg_test_item(source: str, start: int) -> int:
     """从 `#[cfg(test)]` 起始位置跳过它修饰的测试模块/函数/字段/语句，返回结束下标。"""
     n = len(source)
@@ -336,29 +339,32 @@ def _skip_rust_cfg_test_item(source: str, start: int) -> int:
                 break
         return pos
 
-    # 跳过 #[cfg(test)] 及其后堆叠的其他属性 #[...]
+    # 跳过 #[cfg(test)] 及其后堆叠的其他属性 #[...]（兼容空白拼写如 #[ cfg ( test ) ]）
     while True:
         i = skip_ws_and_comments(i)
-        if i < n and source.startswith("#[", i):
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                skipped = _skip_rust_string_or_comment(source, i)
-                if skipped is not None:
-                    i = skipped
-                    continue
-                if source[i] == "[":
-                    depth += 1
-                elif source[i] == "]":
-                    depth -= 1
-                i += 1
-            continue
+        if i < n and source[i] == "#":
+            j = skip_ws_and_comments(i + 1)
+            if j < n and source[j] == "[":
+                depth = 1
+                i = j + 1
+                while i < n and depth > 0:
+                    skipped = _skip_rust_string_or_comment(source, i)
+                    if skipped is not None:
+                        i = skipped
+                        continue
+                    if source[i] == "[":
+                        depth += 1
+                    elif source[i] == "]":
+                        depth -= 1
+                    i += 1
+                continue
         break
 
     # 跳过被修饰项主体：支持块项 `{...}`、分号项 `...;`、结构体字段/枚举变体 `...,`
     paren = 0
     bracket = 0
     angle = 0
+    seen_eq = False
     while i < n:
         skipped = _skip_rust_string_or_comment(source, i)
         if skipped is not None:
@@ -377,11 +383,17 @@ def _skip_rust_cfg_test_item(source: str, start: int) -> int:
         elif ch == "]":
             bracket = max(0, bracket - 1)
             i += 1
-        elif ch == "<" and paren == 0 and bracket == 0:
+        elif ch == "=" and paren == 0 and bracket == 0 and angle == 0:
+            prev = source[i - 1] if i > 0 else ""
+            nxt = source[i + 1] if i + 1 < n else ""
+            if prev not in ("=", "!", "<", ">") and nxt not in ("=", ">"):
+                seen_eq = True
+            i += 1
+        elif ch == "<" and not seen_eq and paren == 0 and bracket == 0:
             if not source.startswith("<=", i) and not source.startswith("<<", i):
                 angle += 1
             i += 1
-        elif ch == ">" and paren == 0 and bracket == 0:
+        elif ch == ">" and not seen_eq and paren == 0 and bracket == 0:
             prev = source[i - 1] if i > 0 else ""
             if prev not in ("=", "-") and angle > 0:
                 angle -= 1
@@ -404,7 +416,8 @@ def _skip_rust_cfg_test_item(source: str, start: int) -> int:
             if after < n and source[after] in ";,":
                 i = after + 1
             return i
-        elif ch == ";" and paren == 0 and bracket == 0 and angle == 0:
+        elif ch == ";" and paren == 0 and bracket == 0:
+            # Rust 泛型尖括号内不含顶层 `;`，遇到顶层 `;` 直接结束分号项
             return i + 1
         elif ch == "," and paren == 0 and bracket == 0 and angle == 0:
             return i + 1
@@ -435,7 +448,7 @@ def strip_comments_rust(source: str) -> list[tuple[int, str]]:
             out_chars.append("\n" * source[i:end].count("\n"))
             i = end
             continue
-        if source.startswith("#[cfg(test)]", i):
+        if source[i] == "#" and CFG_TEST_ATTR_RE.match(source, i):
             end = _skip_rust_cfg_test_item(source, i)
             out_chars.append("\n" * source[i:end].count("\n"))
             i = end

@@ -100,7 +100,7 @@ if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
 else
   CLI_TARGET_DIR="${ROOT}/target"
   GUI_PROD_TARGET_DIR="${ROOT}/apps/linux/target"
-  GUI_AUTO_TARGET_DIR="${ROOT}/apps/linux/target-automation"
+  GUI_AUTO_TARGET_DIR="${ROOT}/apps/linux/target/automation"
 fi
 
 if [[ "$WITH_AUTOMATION" == "1" ]]; then
