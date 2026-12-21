@@ -20,6 +20,11 @@ use std::{
 };
 use tokio::{runtime, sync::watch, time::timeout};
 
+// Swift links the Rust static archive directly. Preserve the native framework
+// dependency in its Mach-O objects so consumers also link SystemConfiguration.
+#[cfg(target_os = "macos")]
+core::arch::global_asm!(".linker_option \"-framework\", \"SystemConfiguration\"");
+
 /// Clone before starting a synchronous operation to cancel it from another thread.
 #[derive(Clone)]
 pub struct ApiCancellation {
