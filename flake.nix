@@ -15,14 +15,42 @@
       '';
       mkTestFontsConf =
         pkgs:
-        pkgs.makeFontsConf {
-          fontDirectories = [
-            pkgs.dejavu_fonts.minimal
-            pkgs.noto-fonts
-            pkgs.noto-fonts-cjk-sans
-            pkgs.noto-fonts-color-emoji
-          ];
-        };
+        pkgs.writeText "hortus-test-fonts.conf" ''
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+          <fontconfig>
+            <cachedir prefix="xdg">fontconfig</cachedir>
+            <dir>${pkgs.dejavu_fonts.minimal}</dir>
+            <dir>${pkgs.noto-fonts}</dir>
+            <dir>${pkgs.noto-fonts-cjk-sans}</dir>
+            <dir>${pkgs.noto-fonts-color-emoji}</dir>
+            <match target="pattern">
+              <test qual="any" name="family"><string>sans-serif</string></test>
+              <edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK SC</string></edit>
+            </match>
+            <match target="pattern">
+              <test qual="any" name="family"><string>sans</string></test>
+              <edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK SC</string></edit>
+            </match>
+            <match target="pattern">
+              <test qual="any" name="family"><string>serif</string></test>
+              <edit name="family" mode="prepend" binding="strong"><string>Noto Serif</string></edit>
+            </match>
+            <match target="pattern">
+              <test qual="any" name="family"><string>emoji</string></test>
+              <edit name="family" mode="prepend" binding="strong"><string>Noto Color Emoji</string></edit>
+            </match>
+          </fontconfig>
+        '';
+      mkPixbufLoadersHook =
+        pkgs: ''
+          export GDK_PIXBUF_MODULE_FILE="$TMPDIR/gdk-pixbuf-loaders.cache"
+          "${pkgs.gdk-pixbuf.dev}/bin/gdk-pixbuf-query-loaders" \
+            "${pkgs.gdk-pixbuf}/lib/gdk-pixbuf-2.0/2.10.0/loaders"/*.so \
+            "${pkgs.librsvg}/lib/gdk-pixbuf-2.0/2.10.0/loaders"/*.so \
+            "${pkgs.webp-pixbuf-loader}/lib/gdk-pixbuf-2.0/2.10.0/loaders"/*.so \
+            > "$GDK_PIXBUF_MODULE_FILE"
+        '';
     in
     {
       devShells = forAllSystems (
@@ -140,6 +168,7 @@
             preCheck = ''
               export HOME="$TMPDIR"
               export FONTCONFIG_FILE="${mkTestFontsConf pkgs}"
+              ${mkPixbufLoadersHook pkgs}
               if [ -d "$PWD/apps/macos/Resources/Fonts/KaTeX" ]; then
                 export HORTUS_KATEX_FONTS_DIR="$PWD/apps/macos/Resources/Fonts/KaTeX"
               elif [ -d "$PWD/../macos/Resources/Fonts/KaTeX" ]; then
@@ -261,6 +290,7 @@
             preCheck = ''
               export HOME="$TMPDIR"
               export FONTCONFIG_FILE="${mkTestFontsConf pkgs}"
+              ${mkPixbufLoadersHook pkgs}
               export XDG_DATA_DIRS="${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}:${pkgs.adwaita-icon-theme}/share:${pkgs.hicolor-icon-theme}/share:''${XDG_DATA_DIRS:-/usr/share}"
               if [ -d "$PWD/apps/macos/Resources/Fonts/KaTeX" ]; then
                 export HORTUS_KATEX_FONTS_DIR="$PWD/apps/macos/Resources/Fonts/KaTeX"
@@ -287,6 +317,8 @@
               export GDK_BACKEND=x11
               export GSK_RENDERER=cairo
               export GSETTINGS_BACKEND=memory
+              export LANG=C.UTF-8
+              export LC_ALL=C.UTF-8
               export NO_AT_BRIDGE=1
               export GTK_A11Y=none
               export GTK_USE_PORTAL=0
