@@ -11,17 +11,20 @@ use super::live_preview_blocks::{
     PrepareEditBlocksRequest, PreparedEditBlocksPayload, accent_rgba_bits, prepare_edit_blocks_bg,
 };
 use super::live_preview_overlay::{
-    CachedOverlayGeometry, draw_live_preview_overlay_cached, overlay_skipped_stale_count,
-    reset_overlay_paint_probes, sample_live_preview_overlay_cache,
+    CachedOverlayGeometry, cached_decoration_ys_for_test, draw_live_preview_overlay_cached,
+    overlay_paint_layout_query_count, overlay_skipped_stale_count, reset_overlay_paint_probes,
+    sample_live_preview_overlay_cache,
 };
-use crate::core::CliOptions;
-use crate::platform::style::DEFAULT_ACCENT_RGBA;
+use crate::core::{CliOptions, Utf16Mapper};
+use crate::platform::style::{
+    DEFAULT_ACCENT_RGBA, apply_source_styles_diff_timed, create_edit_tag_table,
+};
 use crate::services::AppServices;
 use crate::window::HortusWindow;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 use hortus_ffi::WorkspaceCore;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -85,6 +88,68 @@ fn wait_until(ms: u64, mut ready: impl FnMut() -> bool) -> bool {
 
 fn pump(ms: u64) {
     wait_until(ms, || false);
+}
+
+fn line_with_prefix(buffer: &gtk4::TextBuffer, prefix: &str) -> i32 {
+    let mut line = 0;
+    loop {
+        let Some(start) = buffer.iter_at_line(line) else {
+            panic!("missing fixture line {prefix}");
+        };
+        let mut end = start;
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        if buffer.text(&start, &end, true).starts_with(prefix) {
+            return line;
+        }
+        line += 1;
+    }
+}
+
+fn apply_markdown_source_styles(
+    buffer: &gtk4::TextBuffer,
+    filename: &str,
+    content: &str,
+) -> Vec<(usize, usize, u32)> {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir(&vault).unwrap();
+    std::fs::write(vault.join(filename), content).unwrap();
+    let core = WorkspaceCore::in_directories(
+        dir.path().join("config").to_str().unwrap().into(),
+        dir.path().join("cache").to_str().unwrap().into(),
+    )
+    .unwrap();
+    let root = vault.to_string_lossy().into_owned();
+    let _handle = core.open_vault(root.clone()).unwrap();
+    let session = core.open_document(root, filename.to_string()).unwrap();
+    let styles = session.source_styles(u64::MAX, true).unwrap();
+    let mapper = Utf16Mapper::new(content);
+    let mut runs = Vec::new();
+    let _ = apply_source_styles_diff_timed(buffer, &mapper, &styles.packed_runs, &mut runs);
+    runs
+}
+
+fn decorated_overlay_document() -> String {
+    let mut text = String::new();
+    for index in 0..20 {
+        writeln!(
+            text,
+            "Filler paragraph {index:02} with ordinary prose for scrolling."
+        )
+        .unwrap();
+    }
+    text.push_str("\n# Decorated heading\n\n");
+    text.push_str("- bullet alpha\n- bullet beta\n- bullet gamma\n\n");
+    text.push_str("- [ ] task alpha\n- [x] task beta\n\n");
+    text.push_str("> quote alpha\n> quote beta\n\n");
+    text.push_str("Prose with `inline_code_alpha` here.\n\n");
+    text.push_str("Prose with `inline_code_beta` here.\n\n");
+    for index in 0..20 {
+        writeln!(text, "Trailing paragraph {index:02} with ordinary prose.").unwrap();
+    }
+    text
 }
 
 struct Editor {
@@ -312,6 +377,42 @@ fn click(xtest: &mut XTestClient, widget: &impl IsA<gtk4::Widget>, x: f32, y: f3
     xtest.button_press(1);
     xtest.button_release(1);
     drain();
+}
+
+fn block_folded_at(editor: &Editor, kind: EditBlockKind, first_line: usize) -> bool {
+    editor
+        .blocks
+        .debug_snapshots()
+        .into_iter()
+        .find(|snap| snap.kind == kind && snap.first_line == first_line)
+        .map(|snap| snap.folded)
+        .unwrap_or_else(|| panic!("missing {kind:?} block at line {first_line}"))
+}
+
+fn block_slot_at(editor: &Editor, kind: EditBlockKind, first_line: usize) -> LiveBlockSlot {
+    let snapshots = editor.blocks.debug_snapshots();
+    let slots = editor.blocks.block_slots();
+    assert_eq!(snapshots.len(), slots.len());
+    snapshots
+        .into_iter()
+        .zip(slots)
+        .find_map(|(snap, (slot_kind, slot))| {
+            (snap.kind == kind && slot_kind == kind && snap.first_line == first_line)
+                .then_some(slot)
+        })
+        .unwrap_or_else(|| panic!("missing {kind:?} slot at line {first_line}"))
+}
+
+fn slot_edge_point(slot: &LiveBlockSlot, spec: usize) -> (f32, f32, &'static str) {
+    match spec {
+        0 => (10.0, -3.0, "top-3px"),
+        1 => (10.0, slot.height() as f32 + 3.0, "bottom+3px"),
+        _ => (
+            slot.width() as f32 + 6.0,
+            slot.height() as f32 * 0.5,
+            "right-gap-6px",
+        ),
+    }
 }
 
 fn key(xtest: &mut XTestClient, key: gdk::Key) {
@@ -573,6 +674,136 @@ fn l31_long_doc_stability_03_inline_exit_and_outside_click() {
                     .contains('x')
             );
         }
+
+        editor.win.inner.window.set_visible(false);
+        pump(35);
+        for target_kind in [EditBlockKind::Table, EditBlockKind::CodeBlock] {
+            for edge_spec in [0usize, 1usize, 2usize] {
+                let matrix = Editor::new(NOTE, &long_document());
+                let active_code_first = matrix.snapshots(EditBlockKind::CodeBlock)[1].first_line;
+                let target_first = matrix.snapshots(target_kind)[1].first_line;
+                let _inner = matrix.click_code(xtest, 1);
+                assert!(matrix.blocks.is_code_editing());
+                matrix.scroll_to(target_first as i32);
+                let slot = block_slot_at(&matrix, target_kind, target_first);
+                assert!(wait_until(300, || slot.is_mapped()));
+                let (click_x, click_y, edge_label) = slot_edge_point(&slot, edge_spec);
+                click(xtest, &slot, click_x, click_y);
+                assert!(
+                    wait_until(700, || !matrix.blocks.is_code_editing()
+                        && !matrix.blocks.has_pending_reposition()),
+                    "active code did not exit on {target_kind:?} {edge_label}"
+                );
+                pump(60);
+                assert!(
+                    block_folded_at(&matrix, EditBlockKind::CodeBlock, active_code_first),
+                    "active code block expanded after {target_kind:?} {edge_label}"
+                );
+                assert!(
+                    block_folded_at(&matrix, target_kind, target_first),
+                    "{target_kind:?} expanded after {edge_label}"
+                );
+                let cursor_line = matrix.cursor().line() as usize;
+                assert!(
+                    matrix
+                        .blocks
+                        .block_range_at_line(cursor_line, false)
+                        .is_none(),
+                    "cursor landed inside block at line {cursor_line} \
+                     (active {active_code_first}, target {target_first}, {edge_label})"
+                );
+                eprintln!(
+                    "LD-03 active code edge {target_kind:?} {edge_label}: cursor={cursor_line}"
+                );
+                let before = matrix.source();
+                key(xtest, gdk::Key::x);
+                assert!(
+                    wait_until(250, || matrix.source() != before),
+                    "typed char did not reach outer prose"
+                );
+                let after = matrix.source();
+                assert_eq!(after.chars().count(), before.chars().count() + 1);
+                assert!(
+                    after
+                        .lines()
+                        .nth(cursor_line)
+                        .is_some_and(|line| line.contains('x')),
+                    "typed char missing on outer line {cursor_line}"
+                );
+                pump(70);
+                assert!(block_folded_at(
+                    &matrix,
+                    EditBlockKind::CodeBlock,
+                    active_code_first
+                ));
+                assert!(block_folded_at(&matrix, target_kind, target_first));
+            }
+        }
+        for (target_kind, target_index) in [
+            (EditBlockKind::CodeBlock, 2usize),
+            (EditBlockKind::Table, 0usize),
+        ] {
+            for edge_spec in [0usize, 1usize, 2usize] {
+                let matrix = Editor::new(NOTE, &long_document());
+                let active_table_first = matrix.snapshots(EditBlockKind::Table)[0].first_line;
+                let target_first = matrix.snapshots(target_kind)[target_index].first_line;
+                let _cell = matrix.click_cell(xtest, 0, 0, 0);
+                assert!(matrix.blocks.is_table_editing());
+                matrix.scroll_to(target_first as i32);
+                let slot = block_slot_at(&matrix, target_kind, target_first);
+                assert!(wait_until(300, || slot.is_mapped()));
+                let (click_x, click_y, edge_label) = slot_edge_point(&slot, edge_spec);
+                click(xtest, &slot, click_x, click_y);
+                assert!(
+                    wait_until(700, || !matrix.blocks.is_table_editing()
+                        && !matrix.blocks.has_pending_reposition()),
+                    "active table did not exit on {target_kind:?} {edge_label}"
+                );
+                pump(60);
+                assert!(
+                    block_folded_at(&matrix, EditBlockKind::Table, active_table_first),
+                    "active table block expanded after {target_kind:?} {edge_label}"
+                );
+                assert!(
+                    block_folded_at(&matrix, target_kind, target_first),
+                    "{target_kind:?} expanded after {edge_label}"
+                );
+                let cursor_line = matrix.cursor().line() as usize;
+                assert!(
+                    matrix
+                        .blocks
+                        .block_range_at_line(cursor_line, false)
+                        .is_none(),
+                    "cursor landed inside block at line {cursor_line} \
+                     (active {active_table_first}, target {target_first}, {edge_label})"
+                );
+                eprintln!(
+                    "LD-03 active table edge {target_kind:?} {edge_label}: cursor={cursor_line}"
+                );
+                let before = matrix.source();
+                key(xtest, gdk::Key::x);
+                assert!(
+                    wait_until(250, || matrix.source() != before),
+                    "typed char did not reach outer prose"
+                );
+                let after = matrix.source();
+                assert_eq!(after.chars().count(), before.chars().count() + 1);
+                assert!(
+                    after
+                        .lines()
+                        .nth(cursor_line)
+                        .is_some_and(|line| line.contains('x')),
+                    "typed char missing on outer line {cursor_line}"
+                );
+                pump(70);
+                assert!(block_folded_at(
+                    &matrix,
+                    EditBlockKind::Table,
+                    active_table_first
+                ));
+                assert!(block_folded_at(&matrix, target_kind, target_first));
+            }
+        }
     });
 }
 
@@ -640,8 +871,17 @@ fn l31_long_doc_stability_05_stale_overlay_and_local_height_swap() {
 
         let area = gtk4::DrawingArea::new();
         let horizontal = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        let view = gtk4::TextView::new();
-        view.buffer().set_text(&long_document());
+        let table = create_edit_tag_table();
+        let buffer = gtk4::TextBuffer::new(Some(&table));
+        let document = decorated_overlay_document();
+        buffer.set_text(&document);
+        let view = gtk4::TextView::builder()
+            .buffer(&buffer)
+            .wrap_mode(gtk4::WrapMode::WordChar)
+            .left_margin(24)
+            .right_margin(24)
+            .build();
+        let runs = apply_markdown_source_styles(&buffer, "overlay-decorations.md", &document);
         let scrolled = gtk4::ScrolledWindow::builder()
             .child(&view)
             .hexpand(true)
@@ -655,34 +895,225 @@ fn l31_long_doc_stability_05_stale_overlay_and_local_height_swap() {
             .build();
         window.present();
         pump(120);
-        let mut cache = CachedOverlayGeometry::default();
+
+        let adj = scrolled.vadjustment();
+        let heading_line = line_with_prefix(&buffer, "# Decorated heading");
+        let (heading_y, _) = view.line_yrange(&buffer.iter_at_line(heading_line).unwrap());
+        adj.set_value(f64::from(heading_y - 30).max(0.0));
+        pump(80);
+
+        let cache = Rc::new(RefCell::new(CachedOverlayGeometry::default()));
+        let runs = Rc::new(RefCell::new(runs));
         sample_live_preview_overlay_cache(
-            &mut cache,
+            &mut cache.borrow_mut(),
             &view,
-            &view.buffer(),
-            &[],
+            &buffer,
+            &runs.borrow(),
             &[],
             None,
             None,
             &[],
         );
-        assert!(cache.valid);
-        let adj = scrolled.vadjustment();
-        adj.set_upper(adj.upper() + 180.0);
+        let initial_upper = adj.upper();
+        {
+            let cache_ref = cache.borrow();
+            assert!(cache_ref.valid);
+            assert!(
+                (cache_ref.layout_key.vadj_upper_px as f64 - initial_upper).abs() <= 1.0,
+                "initial cache must record current upper={initial_upper}, got {}",
+                cache_ref.layout_key.vadj_upper_px
+            );
+        }
+
+        let pending = Rc::new(RefCell::new(false));
+        let armed = Rc::new(Cell::new(false));
+        let changed_id = {
+            let pending_signal = pending.clone();
+            let armed_signal = armed.clone();
+            let view_signal = view.clone();
+            let buffer_signal = buffer.clone();
+            let cache_signal = cache.clone();
+            let runs_signal = runs.clone();
+            adj.connect_changed(move |_| {
+                if *pending_signal.borrow() {
+                    return;
+                }
+                *pending_signal.borrow_mut() = true;
+                let pending_idle = pending_signal.clone();
+                let armed_idle = armed_signal.clone();
+                let view_idle = view_signal.clone();
+                let buffer_idle = buffer_signal.clone();
+                let cache_idle = cache_signal.clone();
+                let runs_idle = runs_signal.clone();
+                glib::idle_add_local_once(move || {
+                    *pending_idle.borrow_mut() = false;
+                    if !armed_idle.get() {
+                        return;
+                    }
+                    let mut cache_guard = cache_idle.borrow_mut();
+                    let runs_guard = runs_idle.borrow();
+                    sample_live_preview_overlay_cache(
+                        &mut cache_guard,
+                        &view_idle,
+                        &buffer_idle,
+                        &runs_guard,
+                        &[],
+                        None,
+                        None,
+                        &[],
+                    );
+                });
+            })
+        };
+
+        let mut inserted = String::new();
+        for index in 0..14 {
+            writeln!(
+                inserted,
+                "Inserted above-decorations line {index:02} for real height growth."
+            )
+            .unwrap();
+        }
+        let delta_chars = inserted.chars().count();
+        let mut insert_pos = buffer.start_iter();
+        buffer.insert(&mut insert_pos, &inserted);
+        for (start_off, end_off, _) in runs.borrow_mut().iter_mut() {
+            *start_off += delta_chars;
+            *end_off += delta_chars;
+        }
+        assert!(
+            wait_until(600, || adj.upper() - initial_upper >= 180.0),
+            "real content growth must raise vadj.upper by >=180px, got {}",
+            adj.upper() - initial_upper
+        );
+        let grown_upper = adj.upper();
+        let upper_growth = grown_upper - initial_upper;
+        eprintln!("LD-05 upper growth={upper_growth:.1} (initial={initial_upper:.1})");
+        let grown_heading = line_with_prefix(&buffer, "# Decorated heading");
+        let (grown_heading_y, _) = view.line_yrange(&buffer.iter_at_line(grown_heading).unwrap());
+        adj.set_value(f64::from(grown_heading_y - 30).max(0.0));
+        pump(40);
+
         reset_overlay_paint_probes();
         let surface =
-            gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, 32, 32).unwrap();
+            gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, 1100, 720).unwrap();
         let cr = gtk4::cairo::Context::new(&surface).unwrap();
-        let drew = draw_live_preview_overlay_cached(&area, &cr, 32, 32, &view, &cache, 0);
+        let drew_stale =
+            draw_live_preview_overlay_cached(&area, &cr, 1100, 720, &view, &cache.borrow(), 0);
         let skipped = overlay_skipped_stale_count();
+        assert!(
+            !drew_stale && skipped >= 1,
+            "upper change must reject stale overlay cache (drew={drew_stale}, skipped={skipped})"
+        );
+        armed.set(true);
+        adj.emit_by_name::<()>("changed", &[]);
+        assert!(
+            wait_until(600, || {
+                let cache_ref = cache.borrow();
+                cache_ref.valid
+                    && (adj.upper() - f64::from(cache_ref.layout_key.vadj_upper_px)).abs() <= 1.0
+            }),
+            "vadj::changed resample did not converge (upper={}, cache_upper={})",
+            adj.upper(),
+            cache.borrow().layout_key.vadj_upper_px
+        );
+
+        reset_overlay_paint_probes();
+        let drew_valid =
+            draw_live_preview_overlay_cached(&area, &cr, 1100, 720, &view, &cache.borrow(), 0);
+        assert!(
+            drew_valid,
+            "resampled overlay cache must draw at current geometry"
+        );
+        assert_eq!(overlay_paint_layout_query_count(), 0);
+
+        let ys = cached_decoration_ys_for_test(&cache.borrow());
+        let line_y = |prefix: &str| -> f64 {
+            let line = line_with_prefix(&buffer, prefix);
+            let iter = buffer.iter_at_line(line).unwrap();
+            f64::from(view.line_yrange(&iter).0)
+        };
+        let inline_code_y = |prefix: &str| -> f64 {
+            let line = line_with_prefix(&buffer, prefix);
+            let line_iter = buffer.iter_at_line(line).unwrap();
+            let mut line_end = line_iter;
+            if !line_end.ends_line() {
+                line_end.forward_to_line_end();
+            }
+            let line_text = buffer.text(&line_iter, &line_end, true);
+            let token_byte = line_text
+                .find("inline_code")
+                .expect("inline code token on line");
+            let token_char = line_text[..token_byte].chars().count() as i32;
+            let token_iter = buffer.iter_at_offset(line_iter.offset() + token_char);
+            let loc = view.iter_location(&token_iter);
+            let (cursor, _) = view.cursor_locations(Some(&token_iter));
+            let line_top = view.line_yrange(&line_iter).0;
+            eprintln!(
+                "LD-05 inline anchor {prefix}: iter_location.y={}, cursor.y={}, line_yrange.y={}",
+                loc.y(),
+                cursor.y(),
+                line_top
+            );
+            f64::from(loc.y())
+        };
+        let assert_ys = |label: &str, actual: &[i32], expected: &[f64]| {
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "{label}: cached={actual:?}, expected_lines={expected:?}"
+            );
+            for (index, (actual_y, expected_y)) in actual.iter().zip(expected).enumerate() {
+                let error = (f64::from(*actual_y) - *expected_y).abs();
+                eprintln!(
+                    "LD-05 {label}[{index}]: cache_y={actual_y}, line_y={expected_y:.1}, error={error:.2}"
+                );
+                assert!(
+                    error <= 1.5,
+                    "{label}[{index}] vertical error {error:.2}px > 1.5px \
+                     (cache={actual_y}, line={expected_y:.1})"
+                );
+            }
+        };
+        assert_ys("h1_rules", &ys.h1_rules, &[line_y("# Decorated heading")]);
+        assert_ys(
+            "bullets",
+            &ys.bullets,
+            &[
+                line_y("- bullet alpha"),
+                line_y("- bullet beta"),
+                line_y("- bullet gamma"),
+            ],
+        );
+        assert_ys(
+            "task_boxes",
+            &ys.task_boxes,
+            &[line_y("- [ ] task alpha"), line_y("- [x] task beta")],
+        );
+        assert_ys(
+            "quotes",
+            &ys.quotes,
+            &[line_y("> quote alpha"), line_y("> quote beta")],
+        );
+        assert_ys(
+            "inline_code_pills",
+            &ys.inline_code_pills,
+            &[
+                inline_code_y("Prose with `inline_code_alpha`"),
+                inline_code_y("Prose with `inline_code_beta`"),
+            ],
+        );
+
+        adj.disconnect(changed_id);
         window.destroy();
         pump(40);
-        eprintln!("LD-05 card gap before={gap}, after={new_gap}, skipped stale={skipped}");
-        assert!(
-            !drew && skipped >= 1,
-            "upper change must reject cached overlay"
+        eprintln!(
+            "LD-05 card gap before={gap}, after={new_gap}, upper growth={upper_growth:.1}, skipped stale={skipped}"
         );
-        assert!((new_gap - gap).abs() <= 1);
+        assert!(
+            (f64::from(new_gap - gap)).abs() <= 1.5,
+            "equal-height link swap card gap drift >1.5px (before={gap}, after={new_gap})"
+        );
     });
 }
 

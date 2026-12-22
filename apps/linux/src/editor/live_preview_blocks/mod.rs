@@ -568,7 +568,7 @@ impl LivePreviewBlocksController {
                 let target_slot = if at_slot_tail { None } else { on_slot };
                 let close_table = table_id.filter(|id| target_slot != Some(*id));
                 let close_code = code_id.filter(|id| target_slot != Some(*id));
-                if target_slot.is_none() && plain_click {
+                let click_target = if target_slot.is_none() && plain_click {
                     let buffer = view.buffer();
                     let neighbor = slots
                         .iter()
@@ -581,18 +581,22 @@ impl LivePreviewBlocksController {
                                 || Self::outside_block_iter(&inner, &buffer, true, *first, *last),
                             )
                         });
-                    let target = neighbor.as_ref().unwrap_or(&hit);
+                    let has_neighbor = neighbor.is_some();
+                    let target = neighbor.unwrap_or(hit);
                     let anchor = inner.viewport_anchor.borrow().clone();
-                    anchor.preserve(Some(target), &occupied);
-                    if at_slot_tail || neighbor.is_some() {
-                        buffer.place_cursor(target);
+                    anchor.preserve(Some(&target), &occupied);
+                    if at_slot_tail || has_neighbor {
+                        buffer.place_cursor(&target);
                         view.grab_focus();
                         gesture.set_state(gtk4::EventSequenceState::Claimed);
                     }
-                }
+                    target
+                } else {
+                    hit
+                };
                 if close_table.is_some() || close_code.is_some() {
                     let buffer = view.buffer();
-                    let point = (target_slot.is_none() && plain_click).then_some(hit);
+                    let point = (target_slot.is_none() && plain_click).then_some(click_target);
                     let mark = point.map(|it| buffer.create_mark(None, &it, false));
                     let weak = Rc::downgrade(&inner);
                     glib::idle_add_local_once(move || {

@@ -177,6 +177,27 @@ impl CachedOverlayGeometry {
 }
 
 #[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CachedDecorationYs {
+    pub(crate) bullets: Vec<i32>,
+    pub(crate) task_boxes: Vec<i32>,
+    pub(crate) quotes: Vec<i32>,
+    pub(crate) h1_rules: Vec<i32>,
+    pub(crate) inline_code_pills: Vec<i32>,
+}
+
+#[cfg(test)]
+pub(crate) fn cached_decoration_ys_for_test(cache: &CachedOverlayGeometry) -> CachedDecorationYs {
+    CachedDecorationYs {
+        bullets: cache.bullets.iter().map(|b| b.y_buf).collect(),
+        task_boxes: cache.task_boxes.iter().map(|t| t.y_buf).collect(),
+        quotes: cache.quotes.iter().map(|q| q.y_top_buf).collect(),
+        h1_rules: cache.h1_rules.iter().map(|h| h.y_top_buf).collect(),
+        inline_code_pills: cache.inline_code_pills.iter().map(|p| p.y_buf).collect(),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn cached_inline_code_pills_for_test(
     cache: &CachedOverlayGeometry,
 ) -> Vec<(i32, i32, i32, f64)> {
