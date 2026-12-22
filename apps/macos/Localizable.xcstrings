@@ -10480,18 +10480,18 @@
         }
       }
     },
-    "Could not access the API key in Keychain.": {
+    "Could not access the saved API key.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not access the API key in Keychain."
+            "value": "Could not access the saved API key."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无法访问钥匙串中的 API Key。"
+            "value": "无法读取已保存的 API Key。"
           }
         }
       }
@@ -10656,18 +10656,18 @@
         }
       }
     },
-    "Settings saved. Try again to update the API key in Keychain.": {
+    "Settings saved. Try again to update the saved API key.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Settings saved. Try again to update the API key in Keychain."
+            "value": "Settings saved. Try again to update the saved API key."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "设置已保存。请重试以更新钥匙串中的 API Key。"
+            "value": "设置已保存。请重试以更新本机 API Key。"
           }
         }
       }
@@ -10768,18 +10768,18 @@
         }
       }
     },
-    "Stored in Keychain": {
+    "Stored privately on this Mac": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Stored in Keychain"
+            "value": "Stored privately on this Mac"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已存于系统钥匙串"
+            "value": "已存于本机私有位置"
           }
         }
       }
@@ -10800,18 +10800,18 @@
         }
       }
     },
-    "Saved to Keychain when you save settings": {
+    "Saved privately on this Mac when you save settings": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Saved to Keychain when you save settings"
+            "value": "Saved privately on this Mac when you save settings"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "保存时写入系统钥匙串"
+            "value": "保存时存于本机私有位置"
           }
         }
       }

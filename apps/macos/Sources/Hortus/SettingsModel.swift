@@ -1134,7 +1134,7 @@ final class SettingsModel {
                 defaultProfile: info.agentDefaultProfile)
             application.applyExternalEditor(editorToSave)
             statusMessage = keysSaved ? L10n.string("Settings saved")
-                : L10n.string("Settings saved. Try again to update the API key in Keychain.")
+                : L10n.string("Settings saved. Try again to update the saved API key.")
             statusIsError = !keysSaved
             envValidationError = nil
             externalEditorValidationError = nil

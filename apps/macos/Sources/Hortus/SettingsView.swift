@@ -1027,11 +1027,11 @@ private struct AgentSettingsView: View {
                         size: 22, iconSize: 12) { toggleKey(profile.id) }
                 }
                 if model.api.hasStoredKey(profile.id), !model.api.hasKeyDraft(profile.id) {
-                    Label(L10n.string("Stored in Keychain"), systemImage: "lock")
+                    Label(L10n.string("Stored privately on this Mac"), systemImage: "lock")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Text(AgentApiConfiguration.allowsEmptyKey(profile.info.baseUrl) && key.wrappedValue.isEmpty
-                        ? L10n.string("Optional for local services") : L10n.string("Saved to Keychain when you save settings"))
+                        ? L10n.string("Optional for local services") : L10n.string("Saved privately on this Mac when you save settings"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
