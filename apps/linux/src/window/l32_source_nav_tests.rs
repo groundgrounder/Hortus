@@ -592,3 +592,271 @@ fn l32_a2_independent_mermaid_and_invalid_range_fallback() {
         close_test_window(win);
     });
 }
+
+fn reading_line_has_paragraph_highlight(buffer: &gtk4::TextBuffer, needle: &str) -> bool {
+    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let byte = text
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing reading text {needle}"));
+    let offset = text[..byte].chars().count() as i32;
+    buffer
+        .iter_at_offset(offset)
+        .tags()
+        .into_iter()
+        .any(|tag| tag.paragraph_background_rgba().is_some())
+}
+
+#[test]
+fn l32_v2_reading_highlight_tracks_segment_boundaries() {
+    with_note_window("L32Boundary", |win| {
+        let window = &win.inner;
+        let note = concat!(
+            "Alpha first.\n",
+            "Alpha second.\n",
+            "```rust\n",
+            "fn code() {}\n",
+            "```\n",
+            "Beta after code.\n",
+            "Beta second.\n",
+            "\n",
+            "| Col | Value |\n",
+            "| --- | --- |\n",
+            "| a | b |\n",
+            "\n",
+            "Gamma after table.\n",
+            "Delta tail.\n",
+        );
+        put_note(window, "Boundary.md", note);
+        window.open_note_at("Boundary.md", None);
+        wait_for_note(window, "Boundary.md");
+        assert!(pump_until(WAIT, || {
+            window.active_tab_path().as_deref() == Some("Boundary.md")
+        }));
+        pump_ms(180);
+        let reading = window.state.borrow().tabs["Boundary.md"]
+            .reading
+            .clone()
+            .unwrap();
+        let mut texts = Vec::new();
+        let mut code = None;
+        let mut table = None;
+        for segment in &reading.segments {
+            match segment {
+                ReadingSegment::Text(seg) => {
+                    texts.push((seg.source_start, seg.source_end, seg.buffer.clone()))
+                }
+                ReadingSegment::CodeBlock {
+                    card,
+                    source_start,
+                    source_end,
+                } => {
+                    code = Some((card.widget().clone(), *source_start, *source_end));
+                }
+                ReadingSegment::Table {
+                    table: block,
+                    source_start,
+                    source_end,
+                } => {
+                    table = Some((block.widget().clone(), *source_start, *source_end));
+                }
+                _ => panic!("unexpected reading segment in Boundary.md"),
+            }
+        }
+        assert_eq!(texts.len(), 3);
+        let (code_widget, code_start, code_end) = code.unwrap();
+        let (table_widget, table_start, table_end) = table.unwrap();
+        let (first_start, first_end, first_buffer) = &texts[0];
+        let (middle_start, middle_end, middle_buffer) = &texts[1];
+        let (last_start, last_end, last_buffer) = &texts[2];
+        let total = note.encode_utf16().count() as u64;
+        assert_eq!(*first_start, 0);
+        assert_eq!(*first_end, code_start);
+        assert_eq!(code_end, *middle_start);
+        assert_eq!(*middle_end, table_start);
+        assert!(table_end > *last_start);
+        let line_start = |line: u32| super::source_nav::line_offsets(note, line, None, None).0;
+        assert_eq!(line_start(3), code_start);
+        assert_eq!(line_start(6), code_end);
+        assert_eq!(line_start(9), table_start);
+        assert_eq!(line_start(13), table_end);
+        assert_eq!(line_start(14), *last_end);
+        assert_eq!(line_start(999), total);
+        let highlight_class = "hortus-source-line-highlight";
+        let navigate = |line: u32| {
+            window.navigate_note(
+                "Boundary.md",
+                NoteNavTarget::SourceLine {
+                    start_line: line,
+                    end_line: None,
+                    column: None,
+                    enter_edit: false,
+                },
+            );
+            pump_ms(40);
+            assert!(
+                window.state.borrow().tabs["Boundary.md"]
+                    .source_highlight
+                    .is_active()
+            );
+        };
+
+        // 紧邻文本段后的代码块首行：仅代码卡片高亮，前驱文本段零高亮标签。
+        navigate(3);
+        assert!(code_widget.has_css_class(highlight_class));
+        assert!(!table_widget.has_css_class(highlight_class));
+        assert!(!reading_line_has_paragraph_highlight(
+            first_buffer,
+            "Alpha first."
+        ));
+        assert!(!reading_line_has_paragraph_highlight(
+            first_buffer,
+            "Alpha second."
+        ));
+
+        // 紧邻代码块后的文本首行：仅中间文本段获高亮，代码卡片不挂高亮类。
+        navigate(6);
+        assert!(!code_widget.has_css_class(highlight_class));
+        assert!(!table_widget.has_css_class(highlight_class));
+        assert!(reading_line_has_paragraph_highlight(
+            middle_buffer,
+            "Beta after code."
+        ));
+        assert!(!reading_line_has_paragraph_highlight(
+            middle_buffer,
+            "Beta second."
+        ));
+        assert!(!reading_line_has_paragraph_highlight(
+            first_buffer,
+            "Alpha second."
+        ));
+
+        // 紧邻文本段后的表格首行：仅表格卡片高亮，前驱文本段零高亮标签。
+        navigate(9);
+        assert!(table_widget.has_css_class(highlight_class));
+        assert!(!code_widget.has_css_class(highlight_class));
+        assert!(!reading_line_has_paragraph_highlight(
+            middle_buffer,
+            "Beta after code."
+        ));
+        assert!(!reading_line_has_paragraph_highlight(
+            middle_buffer,
+            "Beta second."
+        ));
+
+        // 表格后的文本与文末行继续精准高亮，同时摘除表格高亮类。
+        navigate(13);
+        assert!(!table_widget.has_css_class(highlight_class));
+        assert!(reading_line_has_paragraph_highlight(
+            last_buffer,
+            "Gamma after table."
+        ));
+        assert!(!reading_line_has_paragraph_highlight(
+            last_buffer,
+            "Delta tail."
+        ));
+        assert!(!reading_line_has_paragraph_highlight(
+            middle_buffer,
+            "Beta second."
+        ));
+        navigate(14);
+        assert!(reading_line_has_paragraph_highlight(
+            last_buffer,
+            "Delta tail."
+        ));
+        assert!(!reading_line_has_paragraph_highlight(
+            last_buffer,
+            "Gamma after table."
+        ));
+        assert!(!table_widget.has_css_class(highlight_class));
+
+        // 越界行钳位到文末段，不能误染任何前驱块或前驱文本。
+        let (clamped, clamped_end) = (line_start(999), line_start(999));
+        let (tags, cards) = reading.source_highlight_targets(clamped, clamped_end);
+        assert_eq!(cards.len(), 0);
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].0, *last_buffer);
+        navigate(999);
+        assert!(!code_widget.has_css_class(highlight_class));
+        assert!(!table_widget.has_css_class(highlight_class));
+        close_test_window(win);
+    });
+}
+
+#[test]
+fn l32_v2_editor_spawn_returns_immediately_and_reaps_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fifo = tmp.path().join("editor-input.fifo");
+    let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let pid_file = tmp.path().join("editor.pid");
+    let script = tmp.path().join("blocking-editor.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho $$ > \"$1\"\ncat \"$2\" >/dev/null\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let editor = hortus_ffi::ExternalEditorLaunchInfo {
+        executable: script.to_string_lossy().into_owned(),
+        args: vec![
+            pid_file.to_string_lossy().into_owned(),
+            fifo.to_string_lossy().into_owned(),
+        ],
+    };
+    let started = std::time::Instant::now();
+    super::source_nav::spawn_editor_process(editor).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "editor startup waited on child process: {elapsed:?}"
+    );
+    assert!(pump_until(Duration::from_secs(2), || {
+        std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+            .is_some()
+    }));
+    let pid = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let proc_entry = Path::new("/proc").join(pid.to_string());
+    assert!(
+        proc_entry.exists(),
+        "blocking editor child exited before the pipe closed"
+    );
+    drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+    assert!(
+        pump_until(Duration::from_secs(5), || !proc_entry.exists()),
+        "reaper thread did not collect exited editor child"
+    );
+}
+
+#[test]
+fn l32_v2_missing_editor_process_fails_and_shows_toast() {
+    with_note_window("L32MissingEditor", |win| {
+        let window = &win.inner;
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing-editor");
+        let err = super::source_nav::spawn_editor_process(hortus_ffi::ExternalEditorLaunchInfo {
+            executable: missing.to_string_lossy().into_owned(),
+            args: vec![],
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        window.state.borrow_mut().last_toast = None;
+        super::source_nav::launch_editor_async(
+            window,
+            hortus_ffi::ExternalEditorLaunchInfo {
+                executable: missing.to_string_lossy().into_owned(),
+                args: vec![],
+            },
+        );
+        assert!(pump_until(WAIT, || {
+            window.state.borrow().last_toast.as_deref()
+                == Some(crate::i18n::tr(crate::i18n::Key::SourceLinkOpenFailed))
+        }));
+        close_test_window(win);
+    });
+}

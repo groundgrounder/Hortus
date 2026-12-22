@@ -104,6 +104,35 @@ pub(crate) enum SourceLaunch {
     Editor(hortus_ffi::ExternalEditorLaunchInfo),
 }
 
+pub(super) fn spawn_editor_process(
+    editor: hortus_ffi::ExternalEditorLaunchInfo,
+) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(editor.executable)
+        .args(editor.args)
+        .spawn()?;
+    std::thread::Builder::new()
+        .name("hortus-editor-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .map(|_| ())
+}
+
+pub(super) fn launch_editor_async(
+    win: &Rc<WindowInner>,
+    editor: hortus_ffi::ExternalEditorLaunchInfo,
+) {
+    let weak = Rc::downgrade(win);
+    glib::MainContext::default().spawn_local(async move {
+        let result = gio::spawn_blocking(move || spawn_editor_process(editor)).await;
+        if !matches!(result, Ok(Ok(())))
+            && let Some(win) = weak.upgrade()
+        {
+            win.show_toast(tr(Key::SourceLinkOpenFailed));
+        }
+    });
+}
+
 fn launch(win: &Rc<WindowInner>, action: SourceLaunch) {
     #[cfg(test)]
     if let Some(stub) = win.source_launch_stub.borrow().as_ref() {
@@ -138,24 +167,7 @@ fn launch(win: &Rc<WindowInner>, action: SourceLaunch) {
                     },
                 );
             }
-            SourceLaunch::Editor(editor) => {
-                glib::MainContext::default().spawn_local(async move {
-                    let result = gio::spawn_blocking(move || {
-                        let mut child = std::process::Command::new(editor.executable)
-                            .args(editor.args)
-                            .spawn()?;
-                        // Reap the editor process without waiting on the window thread.
-                        let _ = child.wait();
-                        Ok::<(), std::io::Error>(())
-                    })
-                    .await;
-                    if !matches!(result, Ok(Ok(())))
-                        && let Some(win) = weak.upgrade()
-                    {
-                        win.show_toast(tr(Key::SourceLinkOpenFailed));
-                    }
-                });
-            }
+            SourceLaunch::Editor(editor) => launch_editor_async(win, editor),
         }
     }
 }

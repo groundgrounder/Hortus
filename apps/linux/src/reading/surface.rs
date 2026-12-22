@@ -572,15 +572,20 @@ impl ReadingSurfaceHandle {
     ) -> (Vec<(gtk4::TextBuffer, i32, i32)>, Vec<gtk4::Widget>) {
         let mut tags = Vec::new();
         let mut cards = Vec::new();
-        for segment in &self.segments {
-            if segment.source_end() < start || segment.source_start() >= end.max(start + 1) {
+        let last_index = self.segments.len().saturating_sub(1);
+        let requested_end = end.max(start.saturating_add(1));
+        for (index, segment) in self.segments.iter().enumerate() {
+            let trailing_clamp = index == last_index && start >= segment.source_end();
+            if (segment.source_end() <= start && !trailing_clamp)
+                || segment.source_start() >= requested_end
+            {
                 continue;
             }
             if let ReadingSegment::Text(text) = segment {
                 let begin = map_source_utf16_to_reading_char(&text.source_anchors, start);
                 let mut first = text.buffer.iter_at_offset(begin);
                 first.set_line_offset(0);
-                let mut after = if end >= text.source_end {
+                let mut after = if end > text.source_end {
                     text.buffer.end_iter()
                 } else {
                     text.buffer
