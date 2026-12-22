@@ -102,7 +102,7 @@ impl WindowInner {
                     (
                         edit.path.clone(),
                         !active && std::mem::take(&mut edit.pending_restyle_after_preedit),
-                        false,
+                        !active && std::mem::take(&mut edit.pending_reload_after_preedit),
                     )
                 };
                 if let Some(win) = weak_win.upgrade() {

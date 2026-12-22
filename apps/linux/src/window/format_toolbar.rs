@@ -29,6 +29,12 @@ pub struct FormatToolbarSync {
     pub last_applied_state: Option<FormatToolbarState>,
     #[cfg(test)]
     pub bg_query_count: u64,
+    #[cfg(test)]
+    pub last_capture_selection_chars: usize,
+    #[cfg(test)]
+    pub last_bg_text_chars: usize,
+    #[cfg(test)]
+    pub last_bg_used_session_snapshot: bool,
 }
 
 impl FormatToolbarSync {
@@ -522,7 +528,9 @@ impl WindowInner {
 
         #[cfg(test)]
         {
-            tab.format_toolbar_sync.borrow_mut().bg_query_count += 1;
+            let mut sync = tab.format_toolbar_sync.borrow_mut();
+            sync.bg_query_count += 1;
+            sync.last_capture_selection_chars = 0;
         }
 
         if tab.live_preview_blocks.is_table_editing() {
@@ -538,6 +546,12 @@ impl WindowInner {
             })
         } else {
             let sel = buffer_selection_chars(&tab.edit_buffer);
+            #[cfg(test)]
+            {
+                tab.format_toolbar_sync
+                    .borrow_mut()
+                    .last_capture_selection_chars = sel.1.saturating_sub(sel.0);
+            }
             Some(QuerySnapshot {
                 is_table_cell: false,
                 table_coords: None,
@@ -570,8 +584,18 @@ impl WindowInner {
 
         let weak = Rc::downgrade(self);
         let session_id = Arc::clone(&session);
+        #[cfg(test)]
+        let bg_probe_chars = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let bg_probe_session = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(test)]
+        let bg_probe_chars_handle = std::sync::Arc::clone(&bg_probe_chars);
+        #[cfg(test)]
+        let bg_probe_session_handle = std::sync::Arc::clone(&bg_probe_session);
         glib::MainContext::default().spawn_local(async move {
             let ctx_res = gio::spawn_blocking(move || {
+                #[cfg(test)]
+                let text_from_session = text_bg.is_none();
                 let text = match text_bg {
                     Some(text) => text,
                     None => {
@@ -582,8 +606,12 @@ impl WindowInner {
                         snapshot.text
                     }
                 };
-                if !is_table_cell && text.chars().count() > 20_000 {
-                    return None;
+                #[cfg(test)]
+                {
+                    bg_probe_chars_handle
+                        .store(text.chars().count(), std::sync::atomic::Ordering::Relaxed);
+                    bg_probe_session_handle
+                        .store(text_from_session, std::sync::atomic::Ordering::Relaxed);
                 }
                 Some(compute_format_context_for_chars(
                     text,
@@ -658,6 +686,13 @@ impl WindowInner {
                     is_read_only_or_locked: cur_locked,
                 };
                 let mut sync = tab.format_toolbar_sync.borrow_mut();
+                #[cfg(test)]
+                {
+                    sync.last_bg_text_chars =
+                        bg_probe_chars.load(std::sync::atomic::Ordering::Relaxed);
+                    sync.last_bg_used_session_snapshot =
+                        bg_probe_session.load(std::sync::atomic::Ordering::Relaxed);
+                }
                 if sync.last_applied_state.as_ref() == Some(&next) {
                     None
                 } else {

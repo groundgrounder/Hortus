@@ -179,6 +179,33 @@ fn f01_cross_type_rename_with_preedit_and_standalone_symlink_reload_zero_panic()
                         std::fs::remove_file(&link_done).unwrap();
                         std::os::unix::fs::symlink(&target_txt_done, &link_done).unwrap();
                         sa_win.refresh_document_tab(&sa_key);
+                        {
+                            let st = sa_win.state.borrow();
+                            let tab = st.tabs.get(&sa_key).unwrap();
+                            assert!(
+                                tab.live_preview.is_preedit_active(),
+                                "active IME preedit must not be interrupted by a deferred reload"
+                            );
+                            assert!(tab.edit_state.borrow().pending_reload_after_preedit);
+                            assert!(
+                                !tab.edit_state.borrow().text.contains("plain text target"),
+                                "deferred reload must not overwrite the buffer during active preedit"
+                            );
+                        }
+                        let _ = wait_until(150, || false).await;
+                        {
+                            let st = sa_win.state.borrow();
+                            let tab = st.tabs.get(&sa_key).unwrap();
+                            assert!(tab.live_preview.is_preedit_active());
+                            assert!(!tab.edit_state.borrow().text.contains("plain text target"));
+                        }
+                        {
+                            let st = sa_win.state.borrow();
+                            let tab = st.tabs.get(&sa_key).unwrap();
+                            tab.edit_view
+                                .emit_by_name::<()>("preedit-changed", &[&""]);
+                            assert!(!tab.live_preview.is_preedit_active());
+                        }
                         assert!(
                             wait_until(4000, || {
                                 sa_win
@@ -190,6 +217,12 @@ fn f01_cross_type_rename_with_preedit_and_standalone_symlink_reload_zero_panic()
                             })
                             .await
                         );
+                        {
+                            let st = sa_win.state.borrow();
+                            let tab = st.tabs.get(&sa_key).unwrap();
+                            assert!(tab.text.contains("plain text target"));
+                            assert!(!tab.edit_state.borrow().pending_reload_after_preedit);
+                        }
                         sa_win.state.borrow_mut().close_approved = true;
                         sa_win.window.close();
                     }

@@ -20,8 +20,53 @@ use gtk4::prelude::*;
 use hortus_ffi::{DocumentIssue, DocumentSession};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 impl WindowInner {
+    fn tab_ime_composing(tab: &crate::window::state::OpenNoteTab) -> bool {
+        let edit = tab.edit_state.borrow();
+        tab.live_preview.is_preedit_active()
+            || edit.preedit_active
+            || tab.live_preview_blocks.is_inline_preedit_active()
+    }
+
+    fn spawn_pending_reload_watch(self: &Rc<Self>, path: &str) {
+        let weak = Rc::downgrade(self);
+        let path_bg = path.to_string();
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            let Some(win) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let composing = {
+                let st = win.state.borrow();
+                if st.disposing {
+                    return glib::ControlFlow::Break;
+                }
+                let Some(tab) = st.tabs.get(&path_bg) else {
+                    return glib::ControlFlow::Break;
+                };
+                if !tab.edit_state.borrow().pending_reload_after_preedit {
+                    return glib::ControlFlow::Break;
+                }
+                Self::tab_ime_composing(tab)
+            };
+            if composing {
+                return glib::ControlFlow::Continue;
+            }
+            let should_refresh = {
+                let st = win.state.borrow();
+                let Some(tab) = st.tabs.get(&path_bg) else {
+                    return glib::ControlFlow::Break;
+                };
+                let mut edit = tab.edit_state.borrow_mut();
+                std::mem::take(&mut edit.pending_reload_after_preedit)
+            };
+            if should_refresh {
+                win.refresh_document_tab(&path_bg);
+            }
+            glib::ControlFlow::Break
+        });
+    }
     pub(crate) fn conflict_use_disk(self: &Rc<Self>, path: &str) {
         let info = {
             let st = self.state.borrow();
@@ -326,6 +371,26 @@ impl WindowInner {
         else {
             return false;
         };
+        let composing = {
+            let edit = edit_state.borrow();
+            live_preview.is_preedit_active()
+                || edit.preedit_active
+                || live_preview_blocks.is_inline_preedit_active()
+        };
+        if composing {
+            let newly_deferred = {
+                let mut edit = edit_state.borrow_mut();
+                let was = edit.pending_reload_after_preedit;
+                edit.pending_reload_after_preedit = true;
+                !was
+            };
+            let locked = edit_state.borrow().is_edit_locked();
+            edit_view.set_editable(!locked && !readonly_source);
+            if newly_deferred {
+                self.spawn_pending_reload_watch(&path);
+            }
+            return false;
+        }
         if abort_on_inline_draft && editing && live_preview_blocks.is_inline_editing() {
             live_preview_blocks.flush_active_inline_editors();
         }
@@ -533,17 +598,23 @@ impl WindowInner {
     }
 
     pub fn refresh_document_tab(self: &Rc<Self>, path: &str) {
-        if self.is_standalone() {
-            let live_preview = self
-                .state
-                .borrow()
-                .tabs
-                .get(path)
-                .map(|tab| tab.live_preview.clone());
-            if let Some(live_preview) = live_preview
-                && live_preview.is_preedit_active()
-            {
-                live_preview.reset_preedit();
+        {
+            let st = self.state.borrow();
+            let Some(tab) = st.tabs.get(path) else {
+                return;
+            };
+            if Self::tab_ime_composing(tab) {
+                let newly_deferred = {
+                    let mut edit = tab.edit_state.borrow_mut();
+                    let was = edit.pending_reload_after_preedit;
+                    edit.pending_reload_after_preedit = true;
+                    !was
+                };
+                drop(st);
+                if newly_deferred {
+                    self.spawn_pending_reload_watch(path);
+                }
+                return;
             }
         }
         self.flush_inline_editors_for_paths(&[path.to_string()], false);
@@ -661,6 +732,7 @@ impl WindowInner {
                     if let Some(blk) = clean_inline {
                         blk.commit_and_close_inline_editors(false);
                     }
+                    let mut deferred_watch = false;
                     let accept_prep = {
                         let st = win.state.borrow();
                         st.tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
@@ -671,6 +743,16 @@ impl WindowInner {
                                     || (tab.editing && tab.live_preview_blocks.is_inline_editing())
                                 {
                                     return Err(true);
+                                }
+                                if tab.live_preview.is_preedit_active()
+                                    || edit.preedit_active
+                                    || tab.live_preview_blocks.is_inline_preedit_active()
+                                {
+                                    if !edit.pending_reload_after_preedit {
+                                        edit.pending_reload_after_preedit = true;
+                                        deferred_watch = true;
+                                    }
+                                    return Err(false);
                                 }
                                 if edit.external_accept_inflight || edit.close_inflight {
                                     return Err(false);
@@ -684,6 +766,9 @@ impl WindowInner {
                                 ))
                             })
                     };
+                    if deferred_watch {
+                        win.spawn_pending_reload_watch(&path_now);
+                    }
                     match accept_prep {
                         Some(Ok((accept_gen, view_lock, rel_now))) => {
                             view_lock.set_editable(false);
