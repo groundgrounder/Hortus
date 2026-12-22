@@ -3007,7 +3007,6 @@ impl LivePreviewBlocksController {
         // Coordinate queries run after the pad changes have reached the layout.
         let mut safe_h = 0;
         let mut safe_w = 0;
-        let mut moved_or_added = false;
         let mut positions = Vec::with_capacity(measurements.len());
         for (id, first, height, top_gap, _, slot, last_pos) in measurements {
             let first_iter = buffer
@@ -3028,14 +3027,12 @@ impl LivePreviewBlocksController {
                     #[cfg(test)]
                     BLOCK_MOVE_OVERLAY_COUNT.with(|c| c.set(c.get() + 1));
                     view.move_overlay(&slot, pos.0, pos.1);
-                    moved_or_added = true;
                 }
             } else {
                 if slot.parent().is_some() {
                     slot.unparent();
                 }
                 view.add_overlay(&slot, pos.0, pos.1);
-                moved_or_added = true;
             }
             safe_w = safe_w.max(col_x + effective_w + 2);
             safe_h = safe_h.max(height.min(if max_vh > 0 { max_vh } else { 236 }) + 4);
@@ -3063,7 +3060,7 @@ impl LivePreviewBlocksController {
         }
 
         inner.repositioning.set(false);
-        Self::queue_resize_overlay_container_for_gtk418(inner, moved_or_added);
+        Self::queue_overlay_reallocation_for_gtk418(inner);
         inner.viewport_anchor.borrow().settle_soon();
         Self::queue_overlay_draw(inner);
         Self::queue_floating_bar_reposition(inner);
@@ -3260,14 +3257,14 @@ impl LivePreviewBlocksController {
         glib::idle_add_local_once(move || {
             if let Some(inner) = weak.upgrade() {
                 inner.tall_scroll_pending.set(false);
-                let moved = Self::sync_tall_blocks_for_scroll(&inner);
-                Self::queue_resize_overlay_container_for_gtk418(&inner, moved);
+                Self::sync_tall_blocks_for_scroll(&inner);
+                Self::queue_overlay_reallocation_for_gtk418(&inner);
                 Self::queue_floating_bar_reposition(&inner);
             }
         });
     }
 
-    fn queue_resize_overlay_container_for_gtk418(inner: &Rc<LivePreviewBlocksInner>, force: bool) {
+    fn queue_overlay_reallocation_for_gtk418(inner: &Rc<LivePreviewBlocksInner>) {
         if !(gtk4::major_version() == 4 && gtk4::minor_version() < 20) {
             return;
         }
@@ -3275,8 +3272,7 @@ impl LivePreviewBlocksController {
             return;
         };
         let vis_y = view.visible_rect().y();
-        let prev = inner.last_gtk418_overlay_vis_y.get();
-        if !force && prev == Some(vis_y) {
+        if inner.last_gtk418_overlay_vis_y.get() == Some(vis_y) {
             return;
         }
         let overlay_parent = {
@@ -3294,21 +3290,23 @@ impl LivePreviewBlocksController {
         };
         if let Some(parent) = overlay_parent {
             inner.last_gtk418_overlay_vis_y.set(Some(vis_y));
+            // GTK 4.18 滚动只更新 GtkTextViewChild 偏移却只 queue_draw (queue_allocate 不足以修复命中失步)；
+            // 仅在真实视口位移后 queue_resize，避免活跃代码块/表格非滚动重定位触发外层滚动跳变。
             parent.queue_resize();
         }
     }
 
-    fn sync_tall_blocks_for_scroll(inner: &Rc<LivePreviewBlocksInner>) -> bool {
+    fn sync_tall_blocks_for_scroll(inner: &Rc<LivePreviewBlocksInner>) {
         if inner.repositioning.get() {
-            return false;
+            return;
         }
         let Some(view) = inner.view.upgrade() else {
-            return false;
+            return;
         };
         let visible = view.visible_rect();
         let (viewport_h, blocks) = {
             let Ok(st) = inner.state.try_borrow() else {
-                return false;
+                return;
             };
             (
                 st.viewport_h,
@@ -3334,7 +3332,7 @@ impl LivePreviewBlocksController {
         };
         let max_height = block_viewport_height(height);
         if max_height == 0 {
-            return false;
+            return;
         }
         let x = view.left_margin().max(0);
         let mut moved = Vec::new();
@@ -3359,9 +3357,7 @@ impl LivePreviewBlocksController {
                     block.last_pos = Some(position);
                 }
             }
-            return true;
         }
-        false
     }
 
     fn schedule_reposition_inner(inner: &Rc<LivePreviewBlocksInner>) {
@@ -4335,6 +4331,8 @@ impl LivePreviewBlocksController {
             && let Some(iter) = buffer.iter_at_line(line as i32)
         {
             let anchor = inner.viewport_anchor.borrow().clone();
+            // 重新锚定到块顶，避免复用指向块后方的旧锚点而被下方行高增长带偏滚动位置。
+            anchor.cancel();
             anchor.preserve_block_top(&view, &iter);
         }
     }
