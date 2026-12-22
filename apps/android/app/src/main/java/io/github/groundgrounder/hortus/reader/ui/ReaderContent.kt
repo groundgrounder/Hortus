@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -19,7 +20,11 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -30,11 +35,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.DebugProbes.debugItemBounds
 import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.core.model.DiagramItem
 import io.github.groundgrounder.hortus.core.model.NoteContent
+import io.github.groundgrounder.hortus.core.model.TextItem
+import io.github.groundgrounder.hortus.core.settings.ReaderFont
 import io.github.groundgrounder.hortus.reader.model.ReaderCallbacks
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
@@ -42,7 +50,6 @@ import io.github.groundgrounder.hortus.reader.model.ScrollTarget
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
 
 @Composable
 internal fun ReaderDetail(
@@ -53,32 +60,42 @@ internal fun ReaderDetail(
     palette: ReaderPalette,
     dark: Boolean,
     modifier: Modifier = Modifier,
+    tablet: Boolean = false,
+    focused: Boolean = true,
 ) {
+    val settings by viewModel.appSettings.collectAsStateWithLifecycle()
     Column(modifier) {
         val content = state.content
         if (content?.readOnlyReason != null) {
             ReadOnlyBanner(content)
         }
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+        val width = if (tablet && content?.isMmd != true) Modifier.widthIn(max = 740.dp) else Modifier
+        BoxWithConstraints(width.fillMaxWidth().weight(1f).align(Alignment.CenterHorizontally)) {
             val density = LocalDensity.current
-            val contentWidth = with(density) {
-                (maxWidth - 48.dp).roundToPx()
-            }.coerceAtLeast(1)
-            val bottomPadding = maxHeight + 72.dp
-            ReaderContent(
-                viewModel = viewModel,
-                content = content,
-                loading = state.loading,
-                scrollTarget = state.scrollTarget,
-                openSequence = state.openSequence,
-                embedVersion = state.embedVersion,
-                bodySizePx = bodySizePx,
-                dark = dark,
-                palette = palette,
-                callbacks = callbacks,
-                contentWidthPx = contentWidth,
-                bottomPadding = bottomPadding,
+            val gutter = if (content?.isMmd == true) 8.dp else 24.dp
+            val contentWidth = with(density) { (maxWidth - gutter * 2).roundToPx() }.coerceAtLeast(1)
+            val typography = ReaderTypography(
+                if (content?.isPlainText == true) ReaderFont.MONO else settings.readerFont,
+                settings.readerSpacing.multiplier,
             )
+            CompositionLocalProvider(LocalReaderTypography provides typography) {
+                ReaderContent(
+                    viewModel = viewModel,
+                    content = content,
+                    loading = state.loading,
+                    scrollTarget = state.scrollTarget,
+                    openSequence = state.openSequence,
+                    embedVersion = state.embedVersion,
+                    bodySizePx = bodySizePx,
+                    dark = dark,
+                    palette = palette,
+                    callbacks = callbacks,
+                    contentWidthPx = contentWidth,
+                    bottomPadding = maxHeight + 72.dp,
+                    gutter = gutter,
+                    focused = focused,
+                )
+            }
         }
     }
 }
@@ -121,9 +138,13 @@ private fun ReaderContent(
     callbacks: ReaderCallbacks,
     contentWidthPx: Int,
     bottomPadding: Dp,
+    gutter: Dp,
+    focused: Boolean,
 ) {
     if (content == null) return
-    LaunchedEffect(contentWidthPx) { viewModel.setContentWidth(contentWidthPx) }
+    LaunchedEffect(contentWidthPx, focused) {
+        if (focused) viewModel.setContentWidth(contentWidthPx)
+    }
     val initialTarget = remember(content.path) { scrollTarget ?: viewModel.restoreTarget(content) }
     val listState = remember(content.path) {
         LazyListState(
@@ -131,20 +152,24 @@ private fun ReaderContent(
             firstVisibleItemScrollOffset = initialTarget?.offsetPx?.coerceAtLeast(0) ?: 0,
         )
     }
-    LaunchedEffect(scrollTarget, content.items.size) {
+    var highlight by remember(content.path) { mutableStateOf<IntRange?>(null) }
+    var measuredOffset by remember(content.path, openSequence) { mutableStateOf<Pair<Int, Int>?>(null) }
+    LaunchedEffect(scrollTarget, content.items.size, openSequence) {
         val target = scrollTarget ?: return@LaunchedEffect
-        val last = content.items.lastIndex.coerceAtLeast(0)
-        val index = target.itemIndex.coerceIn(0, last)
-        for (attempt in 0 until 8) {
-            delay(80)
-            if (index > 0) {
-                snapshotFlow { listState.layoutInfo.totalItemsCount }
-                    .first { it > index }
-            }
-            listState.scrollToItem(index, target.offsetPx)
-            if (listState.firstVisibleItemIndex == index) break
+        if (content.items.isEmpty()) return@LaunchedEffect
+        val index = target.itemIndex.coerceIn(content.items.indices)
+        highlight = target.highlightSource
+        listState.scrollToItem(index, target.offsetPx)
+        if (focused) viewModel.consumeScrollTarget()
+    }
+    LaunchedEffect(measuredOffset) {
+        measuredOffset?.let { (index, offset) -> listState.scrollToItem(index, offset) }
+    }
+    LaunchedEffect(highlight, openSequence) {
+        if (highlight != null) {
+            delay(1_900)
+            highlight = null
         }
-        viewModel.consumeScrollTarget()
     }
     LaunchedEffect(listState, content) {
         snapshotFlow {
@@ -153,12 +178,12 @@ private fun ReaderContent(
         }.collect { value ->
             if (value != null) {
                 content.items.getOrNull(value.first)?.let { item ->
-                    viewModel.updateAnchor(item.blockId, value.second)
+                    viewModel.updateAnchor(content.path, item.blockId, value.second, focused)
                 }
             }
         }
     }
-    if (DebugProbes.enabled) {
+    if (DebugProbes.enabled && focused) {
         LaunchedEffect(listState, content) {
             snapshotFlow {
                 listState.layoutInfo.visibleItemsInfo.count { info ->
@@ -170,7 +195,8 @@ private fun ReaderContent(
         }
     }
     val activity = LocalContext.current as? Activity
-    LaunchedEffect(openSequence, content.revision) {
+    LaunchedEffect(openSequence, content.revision, focused) {
+        if (!focused) return@LaunchedEffect
         withFrameNanos { }
         viewModel.markFirstFrame()
         // reportFullyDrawn 在独立 UI 消息里调用，随后再排一帧，Macrobenchmark
@@ -187,13 +213,19 @@ private fun ReaderContent(
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
+            modifier = Modifier.fillMaxSize().padding(horizontal = gutter),
             contentPadding = PaddingValues(bottom = bottomPadding),
         ) {
             itemsIndexed(
                 content.items,
                 key = { _, item -> item.key },
-            ) { _, item ->
+            ) { index, item ->
+                val range = highlight?.takeIf {
+                    it.first < item.sourceStart + item.sourceLength && it.last >= item.sourceStart
+                }
+                val lineMeasure: ((Int) -> Unit)? = if (range != null && range.first in
+                    item.sourceStart until item.sourceStart + item.sourceLength
+                ) { offset -> if (offset > 0) measuredOffset = index to offset } else null
                 ReaderItemView(
                     item = item,
                     engineText = content.sourceText,
@@ -209,8 +241,14 @@ private fun ReaderContent(
                     ancestors = ancestors,
                     callbacks = callbacks,
                     modifier = Modifier
+                        .then(
+                            if (range != null && item !is TextItem) Modifier.background(palette.tagBackground)
+                            else Modifier,
+                        )
                         .padding(vertical = 1.dp)
                         .debugItemBounds(item.key, item.blockId),
+                    sourceHighlight = range,
+                    onSourceLineMeasured = lineMeasure,
                 )
             }
         }

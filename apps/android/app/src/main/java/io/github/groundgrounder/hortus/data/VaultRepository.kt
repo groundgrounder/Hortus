@@ -5,6 +5,7 @@ import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.core.EmbedContentInfo
 import io.github.groundgrounder.hortus.core.KnowledgeMarkupInfo
 import io.github.groundgrounder.hortus.core.SearchCancellation
+import io.github.groundgrounder.hortus.core.SourceLinkResolutionInfo
 import io.github.groundgrounder.hortus.core.TreeBatch
 import io.github.groundgrounder.hortus.core.TreeEntry
 import io.github.groundgrounder.hortus.core.VaultHandle
@@ -32,6 +33,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -281,15 +285,104 @@ internal class VaultRepository(
         }
     }
 
-    suspend fun createNote(parent: String, name: String): TreeEntry? = withContext(Dispatchers.IO) {
+    suspend fun resolveWikiSourceLink(
+        source: String,
+        target: String,
+        heading: String?,
+    ): SourceLinkResolutionInfo? = withContext(Dispatchers.IO) {
+        queryMutex.withLock { vault?.resolveWikiSourceLink(source, target, heading, false) }
+    }
+
+    suspend fun createNote(parent: String, name: String): TreeEntry? = mutate { handle ->
+        handle.createNote(parent, name).also { entry ->
+            entries[entry.path] = entry
+            handle.upsertNoteContent(entry.path, "")
+        }
+    }
+
+    suspend fun createFolder(parent: String, name: String): TreeEntry? = mutate { handle ->
+        handle.createFolder(parent, name).also { entries[it.path] = it }
+    }
+
+    internal data class RenameResult(
+        val entry: TreeEntry,
+        val incompleteLinks: Boolean,
+        val rewrittenPaths: List<String> = emptyList(),
+    )
+
+    suspend fun renameEntry(
+        entry: TreeEntry,
+        name: String,
+        temporary: String,
+    ): RenameResult? = mutate { handle ->
+        val newPath = listOf(entry.parent, name).filter(String::isNotEmpty).joinToString("/")
+        if (entry.path == newPath) return@mutate RenameResult(entry, false)
+        val plan = if (entry.directory) {
+            handle.planFolderRenameLinks(entry.path, newPath)
+        } else {
+            handle.planRenameLinks(entry.path, newPath)
+        }
+        val renamed = handle.renameEntry(entry.path, name)
+        val links = runCatching {
+            if (entry.directory) {
+                handle.applyFolderRenameLinksIn(entry.path, renamed.path, emptyList(), temporary)
+            } else {
+                handle.applyRenameLinksIn(entry.path, renamed.path, emptyList(), temporary)
+            }
+        }
+        val updated = links.getOrNull()
+        val removed = entries.values.filter { matchesEntry(it.path, entry) }
+        removed.forEach { old -> entries.remove(old.path) }
+        entries[renamed.path] = renamed
+        if (entry.directory) {
+            removed.filterNot { it.path == entry.path }.forEach { old ->
+                val path = renamed.path + old.path.removePrefix(entry.path)
+                val parent = path.substringBeforeLast('/', "")
+                entries[path] = old.copy(path = path, parent = parent)
+            }
+        }
+        handle.updateSearchIndex(
+            entries.values.filter { matchesEntry(it.path, renamed) }.map { it.path } +
+                updated?.updated.orEmpty(),
+            removed.map { it.path },
+        )
+        RenameResult(
+            renamed,
+            (plan.totalRewrites > 0uL && updated == null) ||
+                !updated?.failed.isNullOrEmpty() || !updated?.skipped.isNullOrEmpty(),
+            updated?.updated.orEmpty(),
+        )
+    }
+
+    suspend fun resolveDeleteTarget(entry: TreeEntry): String? = withContext(Dispatchers.IO) {
+        queryMutex.withLock { vault?.resolveTrashTarget(entry.path) }
+    }
+
+    suspend fun deleteEntry(entry: TreeEntry, confirmedPath: String): Boolean = mutate { handle ->
+        val verified = handle.resolveTrashTarget(entry.path)
+        if (verified != confirmedPath) return@mutate false
+        val path = File(verified).toPath()
+        if (Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) != entry.directory) {
+            return@mutate false
+        }
+        // Files.walk does not follow symlinks. Remove each link itself, never its destination.
+        Files.walk(path).use { paths ->
+            paths.sorted(Comparator.reverseOrder<Path>()).forEach(Files::delete)
+        }
+        val removed = entries.keys.filter { matchesEntry(it, entry) }
+        removed.forEach { entries.remove(it) }
+        handle.updateSearchIndex(emptyList(), removed)
+        true
+    } ?: false
+
+    private suspend fun <T> mutate(change: (VaultHandle) -> T): T? = withContext(Dispatchers.IO) {
         lifecycleMutex.withLock {
-            queryMutex.withLock {
-                vault?.createNote(parent, name)?.also { entry ->
-                    entries[entry.path] = entry
+            queryMutex.withLock query@{
+                val handle = vault ?: return@query null
+                change(handle).also {
                     _tree.value = entries.values.sortedWith(
                         compareBy<TreeEntry> { !it.directory }.thenBy { it.path.lowercase() },
                     )
-                    vault?.upsertNoteContent(entry.path, "")
                     onVaultMutated()
                 }
             }
@@ -316,3 +409,6 @@ internal class VaultRepository(
         scope.cancel()
     }
 }
+
+internal fun matchesEntry(path: String, entry: TreeEntry): Boolean =
+    path == entry.path || (entry.directory && path.startsWith(entry.path + "/"))

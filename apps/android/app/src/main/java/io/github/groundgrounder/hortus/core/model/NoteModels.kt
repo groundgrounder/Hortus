@@ -26,6 +26,7 @@ internal data class NoteContent(
     val width: Int,
     val bodySize: Float,
     val isMmd: Boolean,
+    val isPlainText: Boolean = false,
     val externalPreview: Boolean = false,
 ) {
     val title: String = run {

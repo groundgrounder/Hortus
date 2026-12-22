@@ -20,7 +20,11 @@ import io.github.groundgrounder.hortus.core.model.TagRow
 import io.github.groundgrounder.hortus.core.model.TextLink
 import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 
-internal data class ScrollTarget(val itemIndex: Int, val offsetPx: Int)
+internal data class ScrollTarget(
+    val itemIndex: Int,
+    val offsetPx: Int,
+    val highlightSource: IntRange? = null,
+)
 internal data class ReaderAnchor(val blockId: Long, val offsetPx: Int)
 
 internal data class ReaderUiState(
@@ -35,7 +39,7 @@ internal data class ReaderUiState(
     val embedVersion: Long = 1L,
 )
 
-internal enum class KnowledgeTab { OUTLINE, BACKLINKS, TAGS }
+internal enum class KnowledgeTab { OUTLINE, BACKLINKS, TAGS, CHANGES }
 
 internal enum class SearchTab { QUICK, FULL }
 

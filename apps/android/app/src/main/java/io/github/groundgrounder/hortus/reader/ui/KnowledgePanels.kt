@@ -32,16 +32,16 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.DebugProbes.debugPanel
 import io.github.groundgrounder.hortus.R
+import io.github.groundgrounder.hortus.core.model.TagNoteRow
 import io.github.groundgrounder.hortus.reader.model.KnowledgeState
 import io.github.groundgrounder.hortus.reader.model.KnowledgeTab
-import io.github.groundgrounder.hortus.reader.model.ReaderUiState
-import io.github.groundgrounder.hortus.reader.model.SideMode
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 
 @Composable
@@ -60,34 +60,17 @@ internal fun KnowledgeSheet(
                 .heightIn(min = 320.dp, max = 580.dp)
                 .padding(bottom = 12.dp),
         ) {
-            TabRow(selectedTabIndex = knowledge.tab.ordinal) {
-                Tab(
-                    selected = knowledge.tab == KnowledgeTab.OUTLINE,
-                    onClick = { viewModel.selectKnowledgeTab(KnowledgeTab.OUTLINE) },
-                    text = {
-                        Text(
-                            "${stringResource(R.string.knowledge_outline)} (${knowledge.outline.size})",
-                        )
-                    },
-                )
-                Tab(
-                    selected = knowledge.tab == KnowledgeTab.BACKLINKS,
-                    onClick = { viewModel.selectKnowledgeTab(KnowledgeTab.BACKLINKS) },
-                    text = {
-                        Text(
-                            "${stringResource(R.string.knowledge_backlinks)} (${knowledge.backlinks.size})",
-                        )
-                    },
-                )
-                Tab(
-                    selected = knowledge.tab == KnowledgeTab.TAGS,
-                    onClick = { viewModel.selectKnowledgeTab(KnowledgeTab.TAGS) },
-                    text = {
-                        Text(
-                            "${stringResource(R.string.knowledge_tags)} (${knowledge.tags.size})",
-                        )
-                    },
-                )
+            val tabs = if (knowledge.tab == KnowledgeTab.TAGS) {
+                listOf(KnowledgeTab.OUTLINE, KnowledgeTab.BACKLINKS, KnowledgeTab.TAGS)
+            } else listOf(KnowledgeTab.OUTLINE, KnowledgeTab.BACKLINKS, KnowledgeTab.CHANGES)
+            TabRow(selectedTabIndex = tabs.indexOf(knowledge.tab)) {
+                for (tab in tabs) {
+                    Tab(
+                        selected = knowledge.tab == tab,
+                        onClick = { viewModel.selectKnowledgeTab(tab) },
+                        text = { Text(stringResource(tab.label())) },
+                    )
+                }
             }
             KnowledgeTabContent(
                 viewModel = viewModel,
@@ -100,84 +83,13 @@ internal fun KnowledgeSheet(
 }
 
 @Composable
-internal fun SidePane(
-    viewModel: ReaderViewModel,
-    state: ReaderUiState,
-    knowledge: KnowledgeState,
-    sideMode: SideMode,
-    modifier: Modifier = Modifier,
-) {
-    Column(modifier.background(MaterialTheme.colorScheme.surface)) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                SideModeChip(sideMode, SideMode.FILES, stringResource(R.string.side_files), viewModel::selectSideMode)
-                SideModeChip(sideMode, SideMode.OUTLINE, stringResource(R.string.knowledge_outline), viewModel::selectSideMode)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                SideModeChip(sideMode, SideMode.BACKLINKS, stringResource(R.string.knowledge_backlinks), viewModel::selectSideMode)
-                SideModeChip(sideMode, SideMode.TAGS, stringResource(R.string.knowledge_tags), viewModel::selectSideMode)
-            }
-        }
-        HorizontalDivider()
-        if (sideMode == SideMode.FILES) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedButton(onClick = { viewModel.openNewNoteDialog() }) {
-                    Text(stringResource(R.string.new_note))
-                }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    state.vaultPath?.substringAfterLast('/') ?: "",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            FileTreeList(
-                entries = state.tree,
-                currentPath = state.content?.path,
-                onOpen = viewModel::openNote,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            val tab = when (sideMode) {
-                SideMode.OUTLINE -> KnowledgeTab.OUTLINE
-                SideMode.BACKLINKS -> KnowledgeTab.BACKLINKS
-                else -> KnowledgeTab.TAGS
-            }
-            KnowledgeTabContent(
-                viewModel = viewModel,
-                knowledge = knowledge.copy(tab = tab),
-                scope = "side",
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-    }
-}
-
-@Composable
-private fun SideModeChip(
-    current: SideMode,
-    mode: SideMode,
-    label: String,
-    onSelect: (SideMode) -> Unit,
-) {
-    FilterChip(
-        selected = current == mode,
-        onClick = { onSelect(mode) },
-        label = { Text(label) },
-    )
-}
-
-@Composable
 internal fun KnowledgeTabContent(
     viewModel: ReaderViewModel,
     knowledge: KnowledgeState,
     scope: String,
     modifier: Modifier = Modifier,
+    onOpenTagNote: (TagNoteRow) -> Unit = viewModel::openTagNote,
+    keepTagList: Boolean = false,
 ) {
     Box(modifier) {
         if (knowledge.loading && knowledge.tab == KnowledgeTab.OUTLINE &&
@@ -195,7 +107,8 @@ internal fun KnowledgeTabContent(
         when (knowledge.tab) {
             KnowledgeTab.OUTLINE -> OutlineList(viewModel, knowledge, scope)
             KnowledgeTab.BACKLINKS -> BacklinkList(viewModel, knowledge, scope)
-            KnowledgeTab.TAGS -> TagList(viewModel, knowledge, scope)
+            KnowledgeTab.TAGS -> TagList(viewModel, knowledge, scope, onOpenTagNote, keepTagList)
+            KnowledgeTab.CHANGES -> EmptyRow(stringResource(R.string.workspace_empty_changes))
         }
     }
 }
@@ -307,98 +220,70 @@ private fun BacklinkList(viewModel: ReaderViewModel, knowledge: KnowledgeState, 
 }
 
 @Composable
-private fun TagList(viewModel: ReaderViewModel, knowledge: KnowledgeState, scope: String) {
+private fun TagList(
+    viewModel: ReaderViewModel,
+    knowledge: KnowledgeState,
+    scope: String,
+    onOpen: (TagNoteRow) -> Unit,
+    keepTagList: Boolean,
+) {
     val selected = knowledge.selectedTag
-    if (selected != null) {
-        Column(Modifier.fillMaxSize()) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = { viewModel.selectTag("") }) {
-                    Text(stringResource(R.string.knowledge_back_to_tags))
-                }
-                Text(
-                    "#$selected",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (knowledge.tagNotes.isEmpty()) {
-                EmptyRow(stringResource(R.string.knowledge_empty_tags))
-            } else {
-                LazyColumn(Modifier.fillMaxSize()) {
-                    items(knowledge.tagNotes, key = { it.path }) { note ->
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { viewModel.openTagNote(note) }
-                                .padding(horizontal = 16.dp, vertical = 9.dp)
-                                .debugPanel(
-                                    scope = scope,
-                                    key = "tag-note:${note.path}",
-                                    kind = "tag-note",
-                                    label = note.title,
-                                    target = note.path,
-                                    tab = "tags",
-                                ),
-                        ) {
-                            Text(note.title, style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                note.path,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+    if (DebugProbes.enabled) {
+        DisposableEffect(scope) { onDispose { DebugProbes.clearPanels(scope) } }
+    }
+    LazyColumn(Modifier.fillMaxSize()) {
+        if (keepTagList || selected == null) {
+            if (knowledge.tags.isEmpty()) item { EmptyRow(stringResource(R.string.knowledge_empty_tags)) }
+            items(knowledge.tags, key = { "tag:${it.tag}" }) { row ->
+                val active = selected == row.tag
+                Row(
+                    Modifier.fillMaxWidth()
+                        .background(if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                        .clickable { viewModel.selectTag(row.tag) }
+                        .padding(start = (12 + row.tag.count { it == '/' } * 12).dp, end = 12.dp, top = 8.dp, bottom = 8.dp)
+                        .debugPanel(
+                            scope = scope, key = "tag:${row.tag}", kind = "tag",
+                            label = row.tag, target = row.tag, tab = "tags",
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "#${row.tag}", style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        stringResource(R.string.knowledge_tag_count, row.count),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
-        return
-    }
-    val rows = knowledge.tags
-    if (DebugProbes.enabled) {
-        LaunchedEffect(rows) { DebugProbes.retainPanels(scope, rows.map { "tag:${it.tag}" }) }
-        DisposableEffect(scope) { onDispose { DebugProbes.clearPanels(scope) } }
-    }
-    if (rows.isEmpty()) {
-        EmptyRow(stringResource(R.string.knowledge_empty_tags))
-        return
-    }
-    LazyColumn(Modifier.fillMaxSize()) {
-        items(rows, key = { it.tag }) { row ->
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable { viewModel.selectTag(row.tag) }
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-                    .debugPanel(
-                        scope = scope,
-                        key = "tag:${row.tag}",
-                        kind = "tag",
-                        label = row.tag,
-                        target = row.tag,
-                        tab = "tags",
-                    ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "#${row.tag}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    stringResource(R.string.knowledge_tag_count, row.count),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        if (selected != null) {
+            item {
+                HorizontalDivider()
+                if (!keepTagList) {
+                    TextButton(onClick = { viewModel.selectTag("") }) {
+                        Text(stringResource(R.string.knowledge_back_to_tags))
+                    }
+                }
+            }
+            items(knowledge.tagNotes, key = { "tag-note:${it.path}" }) { note ->
+                Column(
+                    Modifier.fillMaxWidth().clickable { onOpen(note) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .debugPanel(
+                            scope = scope, key = "tag-note:${note.path}", kind = "tag-note",
+                            label = note.title, target = note.path, tab = "tags",
+                        ),
+                ) {
+                    Text(note.title, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        note.path, style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -412,4 +297,11 @@ private fun EmptyRow(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(20.dp),
     )
+}
+
+private fun KnowledgeTab.label(): Int = when (this) {
+    KnowledgeTab.OUTLINE -> R.string.knowledge_outline
+    KnowledgeTab.BACKLINKS -> R.string.knowledge_backlinks
+    KnowledgeTab.TAGS -> R.string.knowledge_tags
+    KnowledgeTab.CHANGES -> R.string.workspace_changes
 }

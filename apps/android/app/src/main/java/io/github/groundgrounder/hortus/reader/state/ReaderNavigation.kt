@@ -51,16 +51,16 @@ internal class ReaderNavigation {
         return stack.last()
     }
 
-    fun updateAnchor(path: String?, blockId: Long, offsetPx: Int) {
-        lastVisibleBlockId = blockId
-        lastVisibleOffsetPx = offsetPx
-        val notePath = path ?: return
-        lastVisiblePath = notePath
-        anchors[notePath] = ReaderAnchor(blockId, offsetPx)
+    fun updateAnchor(path: String?, blockId: Long, offsetPx: Int, focused: Boolean = true) {
+        if (focused) {
+            lastVisibleBlockId = blockId
+            lastVisibleOffsetPx = offsetPx
+            lastVisiblePath = path
+        }
+        if (path != null) anchors[path] = ReaderAnchor(blockId, offsetPx)
     }
 
     fun restoreTarget(content: NoteContent): ScrollTarget? {
-        if (lastVisiblePath != content.path) return null
         val anchor = anchors[content.path] ?: return null
         val index = itemIndexForBlock(content, anchor.blockId) ?: return null
         return ScrollTarget(index, anchor.offsetPx)
@@ -101,6 +101,28 @@ internal class ReaderNavigation {
         } ?: return null
         val index = itemIndexForBlock(content, block.id) ?: return null
         return ScrollTarget(index, 0)
+    }
+
+    fun sourceLineTarget(content: NoteContent, lines: SourceLines): ScrollTarget? {
+        val offsets = lines.offsets(content.sourceText)
+        val index = content.items.indexOfFirst { item ->
+            item.sourceStart + item.sourceLength > offsets.first
+        }.takeIf { it >= 0 } ?: content.items.lastIndex.takeIf { it >= 0 } ?: return null
+        return ScrollTarget(index, 0, offsets)
+    }
+
+    fun removePaths(paths: Set<String>) {
+        stack.removeAll { it.path in paths }
+        anchors.keys.removeAll(paths)
+        if (lastVisiblePath in paths) lastVisiblePath = null
+    }
+
+    fun renamePaths(transform: (String) -> String) {
+        stack.replaceAll { it.copy(path = transform(it.path)) }
+        val movedAnchors = anchors.mapKeys { transform(it.key) }
+        anchors.clear()
+        anchors.putAll(movedAnchors)
+        lastVisiblePath = lastVisiblePath?.let(transform)
     }
 
     fun sourceOffsetTarget(content: NoteContent, offset: Int): ScrollTarget? {

@@ -11,6 +11,7 @@ import android.text.Layout
 import android.text.Selection
 import android.text.Spannable
 import android.text.SpannableString
+import android.text.style.BackgroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -30,6 +31,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -38,6 +40,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.DebugProbes.debugTextHits
 import io.github.groundgrounder.hortus.core.model.LoadedImage
+import io.github.groundgrounder.hortus.core.settings.ReaderFont
 import io.github.groundgrounder.hortus.core.model.TextItem
 import io.github.groundgrounder.hortus.core.model.TextLink
 import io.github.groundgrounder.hortus.core.model.TextTag
@@ -51,6 +54,9 @@ import io.github.groundgrounder.hortus.reader.render.PreparedMath
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+
+internal data class ReaderTypography(val font: ReaderFont, val spacing: Float)
+internal val LocalReaderTypography = staticCompositionLocalOf { ReaderTypography(ReaderFont.SANS, 1.72f) }
 
 /**
  * 原生 TextView 承载阅读文本：系统负责选择手柄、复制工具栏和文本绘制。
@@ -133,6 +139,7 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         latex: Map<Int, String>,
         onLink: (TextLink) -> Unit,
         onTag: (String) -> Unit,
+        typography: ReaderTypography = ReaderTypography(ReaderFont.SANS, 1.72f),
     ) {
         this.item = item
         this.itemKey = item.key
@@ -152,11 +159,15 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         val (top, bottom) = textBlockVerticalPadding(item, density)
         setPadding(left.toInt(), top.toInt(), right, bottom.toInt())
         setTextSize(TypedValue.COMPLEX_UNIT_PX, blockSize)
-        typeface = if (item.code) Typeface.MONOSPACE else Typeface.DEFAULT
+        typeface = when {
+            item.code || typography.font == ReaderFont.MONO -> Typeface.MONOSPACE
+            typography.font == ReaderFont.SERIF -> Typeface.SERIF
+            else -> Typeface.DEFAULT
+        }
         setTextColor(
             if (item.quote) palette.mutedArgb else palette.textArgb,
         )
-        setLineSpacing(0f, if (item.code) 1.18f else 1.34f)
+        setLineSpacing(0f, if (item.code) 1.18f else typography.spacing)
         if (appliedSpannable !== spannable) {
             appliedSpannable = spannable
             setText(spannable, BufferType.SPANNABLE)
@@ -322,7 +333,10 @@ internal fun TextBlockView(
     onLink: (TextLink) -> Unit,
     onTag: (String) -> Unit,
     modifier: Modifier = Modifier,
+    sourceHighlight: IntRange? = null,
+    onSourceLineMeasured: ((Int) -> Unit)? = null,
 ) {
+    val typography = LocalReaderTypography.current
     val context = LocalContext.current
     val composeDensity = LocalDensity.current
     val density = composeDensity.density
@@ -418,6 +432,32 @@ internal fun TextBlockView(
             if (result != null && result.prepared == null && result.reason != null) formula to result.reason else null
         }
     }
+    val displayHighlight = remember(item, sourceHighlight) {
+        sourceHighlight?.let { range ->
+            item.runs.mapNotNull { run ->
+                val sourceStart = item.sourceStart + run.sourceStart
+                val start = maxOf(sourceStart, range.first)
+                val end = minOf(item.sourceStart + run.sourceEnd, range.last + 1)
+                if (start >= end) return@mapNotNull null
+                val scale = run.displayLength.toDouble() / run.sourceLength.coerceAtLeast(1)
+                val first = (run.displayStart - item.displayStart + ((start - sourceStart) * scale).toInt())
+                    .coerceIn(0, item.text.length)
+                val last = (run.displayStart - item.displayStart + ((end - sourceStart) * scale).toInt())
+                    .coerceIn(first, item.text.length)
+                (first until last).takeUnless { it.isEmpty() }
+            }
+        }.orEmpty()
+    }
+    val visibleText = remember(spannable, displayHighlight, palette) {
+        if (displayHighlight.isEmpty()) spannable else SpannableString(spannable).apply {
+            displayHighlight.forEach { range ->
+                setSpan(
+                    BackgroundColorSpan(palette.tagBackground.toArgbCompat()),
+                    range.first, range.last + 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
+    }
     Column(modifier.fillMaxWidth()) {
         AndroidView(
             factory = { context ->
@@ -441,12 +481,20 @@ internal fun TextBlockView(
                     contentWidth = contentWidth,
                     palette = palette,
                     density = density,
-                    spannable = spannable,
+                    spannable = visibleText,
                     math = mathByLocal,
                     latex = mathLatex,
                     onLink = onLink,
                     onTag = onTag,
+                    typography = typography,
                 )
+                val measure = onSourceLineMeasured
+                val offset = displayHighlight.firstOrNull()?.first
+                if (measure != null && offset != null) view.post {
+                    if (view.itemKey == item.key && view.layout != null) {
+                        measure(view.layout.getLineTop(view.layout.getLineForOffset(offset)))
+                    }
+                }
                 if (DebugProbes.enabled) {
                     DebugProbes.refreshTextLayout(view)
                 }

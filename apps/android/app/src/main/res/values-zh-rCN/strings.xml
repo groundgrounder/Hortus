@@ -2,18 +2,14 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
     <string name="app_name">Hortus</string>
-    <string name="permission_title">允许访问笔记</string>
-    <string name="permission_body">请授予所有文件访问权限以打开和保存笔记。</string>
-    <string name="permission_grant_action">授予权限</string>
+    <string name="permission_body">打开文件夹需要所有文件访问权限。</string>
+    <string name="permission_grant_action">去授予</string>
     <string name="preview_error">无法打开这篇笔记。</string>
 
     <string name="reader_open_folder">打开文件夹</string>
-    <string name="reader_folder_path">文件夹路径</string>
     <string name="reader_use_folder">使用此文件夹</string>
     <string name="reader_folder_up">上一级</string>
     <string name="reader_cancel">取消</string>
-    <string name="reader_open">打开</string>
-    <string name="reader_notes">笔记</string>
     <string name="reader_loading">正在打开笔记…</string>
     <string name="reader_menu">打开文件树</string>
     <string name="reader_back">返回</string>
@@ -39,10 +35,8 @@
     <string name="save_svg">保存 SVG…</string>
     <string name="save_pdf">保存 PDF…</string>
     <string name="share_sheet_title">分享图表</string>
-    <string name="reader_search">搜索笔记</string>
     <string name="reader_edit">编辑笔记</string>
     <string name="reader_more">更多选项</string>
-    <string name="reader_read_only_label">只读</string>
     <string name="reader_external_preview">来自其他应用的只读预览，无法在此编辑。</string>
     <string name="reader_read_only_reason">只读文件：%1$s</string>
 
@@ -132,4 +126,45 @@
     <string name="render_error_image_too_large">图片尺寸过大，无法显示。</string>
     <string name="render_error_image_decode">无法解析图片。</string>
     <string name="render_error_math_failed">无法渲染公式。</string>
+    <string name="home_recent_folders">最近打开</string>
+    <string name="home_last_read">上次阅读</string>
+    <string name="file_new_folder">新建文件夹</string>
+    <string name="file_expand">展开全部</string>
+    <string name="file_collapse">折叠全部</string>
+    <string name="file_locate">定位当前文件</string>
+    <string name="file_open_pane">在新分栏打开</string>
+    <string name="file_rename">重命名</string>
+    <string name="file_delete">删除</string>
+    <string name="file_name">名称</string>
+    <string name="file_delete_confirm">永久删除「%1$s」？</string>
+    <string name="file_operation_failed">文件操作失败。</string>
+    <string name="file_rename_incomplete">已重命名，部分双链未能更新。</string>
+    <string name="workspace_search">搜索</string>
+    <string name="workspace_changes">改动</string>
+    <string name="workspace_agent">Agent</string>
+    <string name="workspace_empty_changes">暂无改动</string>
+    <string name="workspace_empty_agent">暂无对话</string>
+    <string name="workspace_no_file">未打开文件</string>
+    <string name="workspace_show_left">展开左侧栏</string>
+    <string name="workspace_hide_left">收起左侧栏</string>
+    <string name="workspace_show_right">展开右侧栏</string>
+    <string name="workspace_hide_right">收起右侧栏</string>
+    <string name="workspace_source">编辑源码</string>
+    <string name="workspace_drop_below">拖到此处向下拆分</string>
+    <string name="workspace_split_tool">拆分「%1$s」至下方</string>
+    <string name="workspace_merge">合并此侧栏分组</string>
+    <string name="workspace_move_left">移至左侧栏</string>
+    <string name="workspace_move_right">移至右侧栏</string>
+    <string name="workspace_close_tab">关闭标签</string>
+    <string name="workspace_split_right">向右分栏</string>
+    <string name="workspace_move_pane">移至分栏 %1$d</string>
+    <string name="workspace_reset">重置工作区布局</string>
+    <string name="settings_body_font">正文字体</string>
+    <string name="settings_font_sans">无衬线</string>
+    <string name="settings_font_serif">衬线</string>
+    <string name="settings_font_mono">等宽</string>
+    <string name="settings_line_spacing">行距</string>
+    <string name="settings_spacing_compact">紧凑</string>
+    <string name="settings_spacing_comfortable">舒适</string>
+    <string name="settings_spacing_relaxed">宽松</string>
 </resources>

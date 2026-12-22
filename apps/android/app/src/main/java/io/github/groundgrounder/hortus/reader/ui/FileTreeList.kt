@@ -1,32 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 package io.github.groundgrounder.hortus.reader.ui
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowRight
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.remember
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.groundgrounder.hortus.DebugProbes.debugPanel
+import io.github.groundgrounder.hortus.R
+import io.github.groundgrounder.hortus.app.ReadableFile
 import io.github.groundgrounder.hortus.core.TreeEntry
+import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import kotlinx.coroutines.launch
 
-private val READABLE_EXTENSIONS = listOf(".md", ".markdown", ".mkd", ".mdown", ".mkdn", ".mmd")
+private data class TreeRow(val entry: TreeEntry, val depth: Int)
+internal enum class FileAction { FOLDER, RENAME, DELETE }
+internal data class FileRequest(val action: FileAction, val entry: TreeEntry? = null)
 
 @Composable
 internal fun FileTreeList(
@@ -34,81 +41,201 @@ internal fun FileTreeList(
     currentPath: String?,
     onOpen: (String) -> Unit,
     modifier: Modifier = Modifier,
+    viewModel: ReaderViewModel,
+    onFileRequest: (FileRequest) -> Unit,
+    onOpenBeside: ((String) -> Unit)? = null,
+    showHeader: Boolean = true,
 ) {
-    val grouped = remember(entries) {
-        entries
-            .filter { entry ->
-                entry.directory || READABLE_EXTENSIONS.any { entry.path.endsWith(it, ignoreCase = true) }
-            }
+    val children = remember(entries) {
+        entries.filter { it.directory || ReadableFile.fromPath(it.name) != null }
             .groupBy { it.parent }
-            .mapValues { (_, children) ->
-                children.sortedWith(
-                    compareBy<TreeEntry> { !it.directory }.thenBy { it.name.lowercase() },
-                )
-            }
     }
-    val expanded = remember { mutableStateMapOf<String, Boolean>() }
-    val expandedSnapshot = expanded.toMap()
-    val rows = remember(grouped, expandedSnapshot) {
+    var expanded by remember { mutableStateOf(setOf<String>()) }
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var locate by remember { mutableStateOf(false) }
+    val rows = remember(children, expanded) {
         buildList {
             fun append(parent: String, depth: Int) {
-                val children = grouped[parent] ?: return
-                for (child in children) {
-                    add(child to depth)
-                    if (child.directory && expandedSnapshot[child.path] == true) {
-                        append(child.path, depth + 1)
-                    }
+                for (entry in children[parent].orEmpty()) {
+                    add(TreeRow(entry, depth))
+                    if (entry.directory && entry.path in expanded) append(entry.path, depth + 1)
                 }
             }
             append("", 0)
         }
     }
-    LazyColumn(modifier) {
-        items(rows, key = { it.first.path }) { (entry, depth) ->
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable {
-                        if (entry.directory) {
-                            expanded[entry.path] = expanded[entry.path] != true
-                        } else {
-                            onOpen(entry.path)
-                        }
-                    }
-                    .padding(start = (12 + depth * 16).dp, end = 12.dp, top = 9.dp, bottom = 9.dp)
-                    .debugPanel(
-                        scope = "files",
-                        key = "file:${entry.path}",
-                        kind = "file",
-                        label = entry.name,
-                        target = entry.path,
-                        tab = "files",
-                    ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (entry.directory) {
-                    Icon(
-                        if (expanded[entry.path] == true) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowRight,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    Spacer(Modifier.width(18.dp))
-                }
-                Text(
-                    entry.name,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = if (entry.path == currentPath) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                    modifier = Modifier.padding(start = 6.dp),
-                )
+    LaunchedEffect(currentPath) {
+        currentPath?.let { path ->
+            val parts = path.split('/')
+            expanded += (1 until parts.size).map { parts.take(it).joinToString("/") }
+        }
+    }
+    LaunchedEffect(locate, rows) {
+        if (locate) {
+            val index = rows.indexOfFirst { it.entry.path == currentPath }
+            if (index >= 0) {
+                list.scrollToItem(index)
+                locate = false
             }
         }
     }
+    Column(modifier.fillMaxSize()) {
+        PanelHeader(R.string.side_files.takeIf { showHeader }) {
+            WorkspaceButton(WorkspaceGlyph.ADD_FILE, R.string.new_note, Modifier.size(27.dp)) { viewModel.openNewNoteDialog("") }
+            WorkspaceButton(WorkspaceGlyph.ADD_FOLDER, R.string.file_new_folder, Modifier.size(27.dp)) {
+                onFileRequest(FileRequest(FileAction.FOLDER))
+            }
+            WorkspaceButton(WorkspaceGlyph.COLLAPSE, if (expanded.isEmpty()) R.string.file_expand else R.string.file_collapse, Modifier.size(27.dp)) {
+                expanded = if (expanded.isEmpty()) entries.filter { it.directory }.map { it.path }.toSet()
+                else emptySet()
+            }
+            WorkspaceButton(WorkspaceGlyph.LOCATE, R.string.file_locate, Modifier.size(27.dp), enabled = currentPath != null) {
+                val parts = currentPath.orEmpty().split('/')
+                expanded += (1 until parts.size).map { parts.take(it).joinToString("/") }
+                val index = rows.indexOfFirst { it.entry.path == currentPath }
+                if (index >= 0) scope.launch { list.scrollToItem(index) }
+                else locate = true
+            }
+        }
+        LazyColumn(state = list, modifier = Modifier.fillMaxSize().padding(horizontal = 5.dp)) {
+            items(rows, key = { it.entry.path }) { row ->
+                val entry = row.entry
+                var menu by remember { mutableStateOf(false) }
+                val kind = ReadableFile.fromPath(entry.name)
+                val onClick = {
+                    if (entry.directory) {
+                        expanded = if (entry.path in expanded) expanded - entry.path else expanded + entry.path
+                    } else onOpen(entry.path)
+                }
+                Box {
+                    Row(
+                        Modifier.fillMaxWidth().background(
+                            if (entry.path == currentPath) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+                            else Color.Transparent,
+                        ).rightClick { menu = true }
+                            .combinedClickable(onLongClick = { menu = true }, onClick = onClick)
+                            .heightIn(min = 30.dp).padding(horizontal = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val guide = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)
+                        Canvas(Modifier.width((row.depth * 16).dp).height(30.dp)) {
+                            for (depth in 0 until row.depth) {
+                                val x = (depth * 16 + 7).dp.toPx()
+                                drawLine(guide, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+                            }
+                        }
+                        Box(Modifier.size(14.dp)) {
+                            if (entry.directory) Icon(
+                                if (entry.path in expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        val glyph = when {
+                            entry.directory -> WorkspaceGlyph.FOLDER
+                            kind == ReadableFile.MERMAID -> WorkspaceGlyph.DIAGRAM
+                            kind == ReadableFile.PLAIN_TEXT -> WorkspaceGlyph.TEXT
+                            else -> WorkspaceGlyph.FILE
+                        }
+                        val tint = when (glyph) {
+                            WorkspaceGlyph.FOLDER -> MaterialTheme.colorScheme.primary
+                            WorkspaceGlyph.DIAGRAM -> if (isSystemInDarkTheme()) Color(0xFF5CCDBE) else Color(0xFF14796F)
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        WorkspaceIcon(glyph, Modifier.size(15.dp), tint)
+                        Text(
+                            entry.name,
+                            Modifier.padding(start = 6.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        if (!entry.directory && onOpenBeside != null) {
+                            WorkspaceMenuItem(R.string.file_open_pane) { menu = false; onOpenBeside(entry.path) }
+                        }
+                        val parent = if (entry.directory) entry.path else entry.parent
+                        WorkspaceMenuItem(R.string.new_note) { menu = false; viewModel.openNewNoteDialog(parent) }
+                        WorkspaceMenuItem(R.string.file_new_folder) {
+                            menu = false
+                            onFileRequest(FileRequest(FileAction.FOLDER, entry))
+                        }
+                        WorkspaceMenuItem(R.string.file_rename) {
+                            menu = false
+                            onFileRequest(FileRequest(FileAction.RENAME, entry))
+                        }
+                        WorkspaceMenuItem(R.string.file_delete) {
+                            menu = false
+                            onFileRequest(FileRequest(FileAction.DELETE, entry))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun Modifier.rightClick(onClick: () -> Unit): Modifier = pointerInput(onClick) {
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent()
+            if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                event.changes.forEach { it.consume() }
+                onClick()
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FileOperationDialog(viewModel: ReaderViewModel, request: FileRequest, dismiss: () -> Unit) {
+    val entry = request.entry
+    var name by remember(request) { mutableStateOf(if (request.action == FileAction.RENAME) entry?.name.orEmpty() else "") }
+    var verified by remember(request) { mutableStateOf<String?>(null) }
+    var ready by remember(request) { mutableStateOf(false) }
+    LaunchedEffect(request) {
+        if (request.action == FileAction.DELETE && entry != null) {
+            verified = viewModel.resolveDeleteTarget(entry)
+            ready = true
+        }
+    }
+    val label = when (request.action) {
+        FileAction.FOLDER -> R.string.file_new_folder
+        FileAction.RENAME -> R.string.file_rename
+        FileAction.DELETE -> R.string.file_delete
+    }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(stringResource(label)) },
+        text = {
+            if (request.action == FileAction.DELETE) {
+                Text(
+                    if (ready && verified == null) stringResource(R.string.file_operation_failed)
+                    else stringResource(R.string.file_delete_confirm, entry?.name.orEmpty()),
+                )
+            } else {
+                OutlinedTextField(
+                    name, { name = it }, singleLine = true, label = { Text(stringResource(R.string.file_name)) },
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = if (request.action == FileAction.DELETE) verified != null else name.isNotBlank(),
+                onClick = {
+                    when (request.action) {
+                        FileAction.FOLDER -> viewModel.createFolder(
+                            if (entry?.directory == true) entry.path else entry?.parent.orEmpty(), name,
+                        )
+                        FileAction.RENAME -> if (entry != null) viewModel.renameEntry(entry, name)
+                        FileAction.DELETE -> if (entry != null) verified?.let { viewModel.deleteEntry(entry, it) }
+                    }
+                    dismiss()
+                },
+            ) { Text(stringResource(if (request.action == FileAction.DELETE) label else R.string.editor_save)) }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.reader_cancel)) } },
+    )
 }

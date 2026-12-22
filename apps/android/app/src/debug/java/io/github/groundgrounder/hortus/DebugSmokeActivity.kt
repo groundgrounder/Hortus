@@ -58,7 +58,7 @@ class DebugSmokeActivity : ComponentActivity() {
             return
         }
         if (!StoragePermissions.hasAllFilesAccess(this)) {
-            statusMessage = getString(R.string.permission_title)
+            statusMessage = getString(R.string.error_permission_denied)
             finish()
             return
         }

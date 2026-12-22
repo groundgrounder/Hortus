@@ -60,6 +60,9 @@ import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.core.settings.MAX_READER_BODY_SP
 import io.github.groundgrounder.hortus.core.settings.MIN_READER_BODY_SP
 import io.github.groundgrounder.hortus.core.settings.ThemeMode
+import io.github.groundgrounder.hortus.core.settings.AppSettings
+import io.github.groundgrounder.hortus.core.settings.ReaderFont
+import io.github.groundgrounder.hortus.core.settings.ReaderSpacing
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -135,6 +138,7 @@ internal fun SettingsScreen(viewModel: ReaderViewModel) {
                                 currentSp = settings.fontSizeSp.roundToInt(),
                                 onChangeSp = { viewModel.setFontSizeSp(it.toFloat()) },
                             )
+                            ReaderTypographySection(settings, viewModel)
                         }
                         Column(
                             Modifier.weight(1f),
@@ -172,6 +176,7 @@ internal fun SettingsScreen(viewModel: ReaderViewModel) {
                             currentSp = settings.fontSizeSp.roundToInt(),
                             onChangeSp = { viewModel.setFontSizeSp(it.toFloat()) },
                         )
+                        ReaderTypographySection(settings, viewModel)
                         HorizontalDivider()
                         CacheSection(onClear = viewModel::clearCaches)
                         HorizontalDivider()
@@ -190,6 +195,45 @@ internal fun SettingsScreen(viewModel: ReaderViewModel) {
                         Spacer(Modifier.height(16.dp))
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderTypographySection(settings: AppSettings, viewModel: ReaderViewModel) {
+    ReadingChoices(
+        R.string.settings_body_font, settings.readerFont,
+        listOf(
+            ReaderFont.SANS to R.string.settings_font_sans,
+            ReaderFont.SERIF to R.string.settings_font_serif,
+            ReaderFont.MONO to R.string.settings_font_mono,
+        ),
+        onSelect = { viewModel.setReaderFont(it) },
+    )
+    ReadingChoices(
+        R.string.settings_line_spacing, settings.readerSpacing,
+        listOf(
+            ReaderSpacing.COMPACT to R.string.settings_spacing_compact,
+            ReaderSpacing.COMFORTABLE to R.string.settings_spacing_comfortable,
+            ReaderSpacing.RELAXED to R.string.settings_spacing_relaxed,
+        ),
+        onSelect = { viewModel.setReaderSpacing(it) },
+    )
+}
+
+@Composable
+private fun <T> ReadingChoices(title: Int, current: T, options: List<Pair<T, Int>>, onSelect: (T) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(title), style = MaterialTheme.typography.titleSmall)
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            options.forEachIndexed { index, (value, label) ->
+                SegmentedButton(
+                    selected = current == value,
+                    onClick = { onSelect(value) },
+                    shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                    label = { Text(stringResource(label), maxLines = 1) },
+                )
             }
         }
     }

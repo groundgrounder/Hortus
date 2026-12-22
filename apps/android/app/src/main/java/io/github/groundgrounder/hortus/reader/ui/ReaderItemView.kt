@@ -53,6 +53,8 @@ internal fun ReaderItemView(
     ancestors: List<String>,
     callbacks: ReaderCallbacks,
     modifier: Modifier = Modifier,
+    sourceHighlight: IntRange? = null,
+    onSourceLineMeasured: ((Int) -> Unit)? = null,
 ) {
     when (item) {
         is TextItem -> TextBlockView(
@@ -65,6 +67,8 @@ internal fun ReaderItemView(
             onLink = callbacks.onLink,
             onTag = callbacks.onTag,
             modifier = modifier,
+            sourceHighlight = sourceHighlight,
+            onSourceLineMeasured = onSourceLineMeasured,
         )
         is TableItem -> TableBlockView(
             item.media,

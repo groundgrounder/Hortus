@@ -127,8 +127,6 @@ class MainActivity : ComponentActivity() {
                             IntentRouter.handleOpenIntent(intent, path, dispatchTarget)?.join()
                         }
                     }
-                } else {
-                    openSavedOrRequested()
                 }
             }
             DebugHooks.onActivityCreate(this, intent)
@@ -173,22 +171,6 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         viewModel.onActivityStop()
         super.onStop()
-    }
-
-    private fun openSavedOrRequested() {
-        if (!hasAccess) return
-        val current = viewModel.readerState.value
-        if (current.vaultPath != null || current.loading) return
-        val requested = intent?.getStringExtra(EXTRA_OPEN_NOTE)
-        lifecycleScope.launch {
-            val saved = viewModel.awaitPreferences()
-            if (!hasAccess) return@launch
-            val latest = viewModel.readerState.value
-            if (latest.vaultPath != null || latest.loading) return@launch
-            val vault = saved.vaultPath?.takeIf(IntentRouter::isValidVaultDirectory) ?: return@launch
-            path = vault
-            viewModel.start(vault, requested ?: saved.notePath)
-        }
     }
 
     private fun refreshPermission() {

@@ -3,9 +3,11 @@ package io.github.groundgrounder.hortus.data
 
 import android.content.Context
 import io.github.groundgrounder.hortus.DebugProbes
+import io.github.groundgrounder.hortus.app.ReadableFile
 import io.github.groundgrounder.hortus.core.DocumentIssue
 import io.github.groundgrounder.hortus.core.DocumentSession
 import io.github.groundgrounder.hortus.core.DocumentUpdate
+import io.github.groundgrounder.hortus.core.FileKind
 import io.github.groundgrounder.hortus.core.KnowledgeMarkupInfo
 import io.github.groundgrounder.hortus.core.ReadingModel
 import io.github.groundgrounder.hortus.core.SaveChoice
@@ -35,8 +37,9 @@ internal class DocumentRepository(
     private val appContext = context.applicationContext
     private val sessionMutex = Mutex()
 
+    private val tabs = mutableMapOf<String, DocumentSession>()
+    private var preview: DocumentSession? = null
     private var document: DocumentSession? = null
-    private var vaultPath: String? = null
     private var notePath: String? = null
 
     val currentPath: String? get() = notePath
@@ -46,14 +49,29 @@ internal class DocumentRepository(
         path: String,
         width: Int,
         bodySize: Float,
+        activate: Boolean = true,
     ): NoteContent = withContext(Dispatchers.IO) {
         sessionMutex.withLock {
-            closeDocumentLocked()
-            val session = openDocumentSession(vaultRoot, path)
-            document = session
-            vaultPath = vaultRoot
-            notePath = path
-            buildContent(session, vaultRoot, path, width, bodySize)
+            val existing = tabs[path]
+            val session = existing ?: openDocumentSession(vaultRoot, path)
+            val content = try {
+                if (existing != null) {
+                    val update = session.refresh()
+                    if (update.text != null) session.acceptExternal(update.revision)
+                }
+                buildContent(session, vaultRoot, path, width, bodySize)
+            } catch (error: Exception) {
+                if (existing == null) session.close()
+                throw error
+            }
+            tabs[path] = session
+            if (activate) {
+                preview?.close()
+                preview = null
+                document = session
+                notePath = path
+            }
+            content
         }
     }
 
@@ -74,12 +92,15 @@ internal class DocumentRepository(
         val media = DebugProbes.traceMainThread("mediaBlocks") {
             session.mediaBlocks(width.toDouble(), bodySize.toDouble())
         }
-        val knowledge = DebugProbes.traceMainThread("readingModel") {
-            vaultKnowledgeMarkup(path, snapshot.text)
-        }
+        val kind = session.fileKind()
+        val knowledge = if (kind != FileKind.PLAIN_TEXT) {
+            DebugProbes.traceMainThread("readingModel") { vaultKnowledgeMarkup(path, snapshot.text) }
+        } else KnowledgeMarkupInfo(emptyList(), emptyList())
         val outline = DebugProbes.traceMainThread("readingModel") { session.outline() }
-        val diagrams = DebugProbes.traceMainThread("readingModel") { diagramBlocks(snapshot.text) }
-        val isMmd = path.lowercase().endsWith(".mmd")
+        val diagrams = if (kind != FileKind.PLAIN_TEXT) {
+            DebugProbes.traceMainThread("readingModel") { diagramBlocks(snapshot.text) }
+        } else emptyList()
+        val isMmd = kind == FileKind.MERMAID
         val items = buildReaderItems(
             model = model,
             sourceText = snapshot.text,
@@ -106,6 +127,7 @@ internal class DocumentRepository(
             width = width,
             bodySize = bodySize,
             isMmd = isMmd,
+            isPlainText = kind == FileKind.PLAIN_TEXT,
         )
     }
 
@@ -165,11 +187,13 @@ internal class DocumentRepository(
                 val media = DebugProbes.traceMainThread("mediaBlocks") {
                     session.mediaBlocks(width.toDouble(), bodySize.toDouble())
                 }
-                val knowledge = DebugProbes.traceMainThread("readingModel") {
-                    vaultKnowledgeMarkup(content.path, snapshot.text)
+                val knowledge = if (content.isPlainText) KnowledgeMarkupInfo(emptyList(), emptyList()) else {
+                    DebugProbes.traceMainThread("readingModel") { vaultKnowledgeMarkup(content.path, snapshot.text) }
                 }
                 val outline = DebugProbes.traceMainThread("readingModel") { session.outline() }
-                val diagrams = DebugProbes.traceMainThread("readingModel") { diagramBlocks(snapshot.text) }
+                val diagrams = if (content.isPlainText) emptyList() else {
+                    DebugProbes.traceMainThread("readingModel") { diagramBlocks(snapshot.text) }
+                }
                 val items = buildReaderItems(
                     model = model,
                     sourceText = snapshot.text,
@@ -271,7 +295,8 @@ internal class DocumentRepository(
         activeVaultPath: String?,
     ): NoteContent = withContext(Dispatchers.IO) {
         sessionMutex.withLock {
-            closeDocumentLocked()
+            preview?.close()
+            preview = null
             val directory = File(appContext.cacheDir, "external-preview").apply {
                 if (exists()) deleteRecursively()
                 mkdirs()
@@ -279,16 +304,10 @@ internal class DocumentRepository(
             val base = fileName.substringAfterLast('/').ifBlank { "preview.md" }
             val cleaned = base.replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").take(100)
                 .ifBlank { "preview.md" }
-            val lower = cleaned.lowercase()
-            val safe = if (listOf(".md", ".markdown", ".mkd", ".mdown", ".mkdn", ".mmd")
-                .any { lower.endsWith(it) }
-            ) {
-                cleaned
-            } else {
-                "$cleaned.md"
-            }
+            val safe = if (ReadableFile.fromPath(cleaned) != null) cleaned else "$cleaned.md"
             File(directory, safe).writeText(text)
             val session = openDocumentSession(directory.absolutePath, safe)
+            preview = session
             document = session
             notePath = null
             buildContent(session, directory.absolutePath, safe, width, bodySize).copy(
@@ -303,12 +322,21 @@ internal class DocumentRepository(
         sessionMutex.withLock { closeDocumentLocked() }
     }
 
-    private fun closeDocumentLocked() {
-        try {
-            document?.close()
-        } catch (_: Exception) {
-            Unit
+    suspend fun closeTab(path: String) = withContext(Dispatchers.IO) {
+        sessionMutex.withLock {
+            tabs.remove(path)?.close()
+            if (notePath == path) {
+                notePath = null
+                document = null
+            }
         }
+    }
+
+    private fun closeDocumentLocked() {
+        tabs.values.forEach { runCatching { it.close() } }
+        tabs.clear()
+        runCatching { preview?.close() }
+        preview = null
         document = null
         notePath = null
     }

@@ -9,6 +9,13 @@ import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.app.HortusServices
 import io.github.groundgrounder.hortus.app.IntentRouter
+import io.github.groundgrounder.hortus.app.ReadableFile
+import io.github.groundgrounder.hortus.core.TreeEntry
+import io.github.groundgrounder.hortus.core.resolveSourceLink
+import io.github.groundgrounder.hortus.core.extractMarkdownLinkAtUtf16
+import io.github.groundgrounder.hortus.core.settings.ReaderFont
+import io.github.groundgrounder.hortus.core.settings.ReaderSpacing
+import io.github.groundgrounder.hortus.data.matchesEntry
 import io.github.groundgrounder.hortus.core.model.BacklinkRow
 import io.github.groundgrounder.hortus.core.model.NoteContent
 import io.github.groundgrounder.hortus.core.model.RecentNote
@@ -27,6 +34,8 @@ import io.github.groundgrounder.hortus.reader.model.ScrollTarget
 import io.github.groundgrounder.hortus.reader.model.SearchState
 import io.github.groundgrounder.hortus.reader.model.SearchTab
 import io.github.groundgrounder.hortus.reader.model.SideMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +43,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -65,6 +76,16 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
     }
 
+    private val layoutRepository = WorkspaceLayoutRepository(File(appContext.filesDir, "config"))
+    private val layoutWriteMutex = Mutex()
+    private var layoutUserChanged = false
+    private val _workspaceLayout = MutableStateFlow(WorkspaceLayout())
+    val workspaceLayout: StateFlow<WorkspaceLayout> = _workspaceLayout.asStateFlow()
+    private val _documentPanes = MutableStateFlow(DocumentPanes())
+    val documentPanes: StateFlow<DocumentPanes> = _documentPanes.asStateFlow()
+    private val _paneContents = MutableStateFlow<Map<String, NoteContent>>(emptyMap())
+    val paneContents: StateFlow<Map<String, NoteContent>> = _paneContents.asStateFlow()
+
     private val loadMutex = Mutex()
     private val openRequestSeq = AtomicLong(0)
     private val navigation = ReaderNavigation()
@@ -82,6 +103,24 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     private val _settingsOpen = MutableStateFlow(false)
     val settingsOpen: StateFlow<Boolean> = _settingsOpen.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            val layout = withContext(Dispatchers.IO) { layoutRepository.read() }
+            if (!layoutUserChanged) {
+                _workspaceLayout.value = layout
+                _sidePaneOpen.value = layout.left.visible
+            }
+        }
+        viewModelScope.launch {
+            readerState.collect { state ->
+                val content = state.content ?: return@collect
+                if (!content.externalPreview && _documentPanes.value.panes.any { content.path in it.tabs }) {
+                    _paneContents.value = _paneContents.value + (content.path to content)
+                }
+            }
+        }
+    }
 
     private lateinit var editorController: EditorSessionController
 
@@ -174,12 +213,120 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     fun openSettings() { _settingsOpen.value = true }
     fun closeSettings() { _settingsOpen.value = false }
 
-    fun toggleSidePane() {
-        _sidePaneOpen.value = !_sidePaneOpen.value
+    fun setReaderFont(font: ReaderFont): Job = viewModelScope.launch {
+        settingsRepository.setReaderFont(font)
+    }
+
+    fun setReaderSpacing(spacing: ReaderSpacing): Job = viewModelScope.launch {
+        settingsRepository.setReaderSpacing(spacing)
+    }
+
+    fun toggleSidePane() = toggleSidebar(SidebarSide.LEFT)
+
+    fun toggleSidebar(side: SidebarSide) {
+        val current = _workspaceLayout.value
+        updateWorkspace(current.update(side, current[side].copy(visible = !current[side].visible)))
+    }
+
+    fun activateTool(side: SidebarSide, tool: WorkspaceTool) {
+        val current = _workspaceLayout.value
+        updateWorkspace(current.update(side, current[side].activate(tool)))
+    }
+
+    fun moveTool(tool: WorkspaceTool, side: SidebarSide, group: Int) {
+        updateWorkspace(_workspaceLayout.value.move(tool, side, group))
+    }
+
+    fun mergeSidebar(side: SidebarSide) {
+        val current = _workspaceLayout.value
+        updateWorkspace(current.update(side, current[side].merge()))
+    }
+
+    fun resizeSidebar(side: SidebarSide, fraction: Float) {
+        val current = _workspaceLayout.value
+        updateWorkspace(current.update(side, current[side].copy(upperFraction = fraction.coerceIn(0f, 1f))))
+    }
+
+    fun resetWorkspace() {
+        updateWorkspace(WorkspaceLayout())
+        _documentPanes.value = _documentPanes.value.reset()
+    }
+
+    private fun updateWorkspace(layout: WorkspaceLayout) {
+        if (layout == _workspaceLayout.value) return
+        layoutUserChanged = true
+        _workspaceLayout.value = layout
+        _sidePaneOpen.value = layout.left.visible
+        viewModelScope.launch {
+            layoutWriteMutex.withLock {
+                val latest = _workspaceLayout.value
+                withContext(Dispatchers.IO) { runCatching { layoutRepository.write(latest) } }
+            }
+        }
+    }
+
+    fun focusPane(id: Int) {
+        val pane = _documentPanes.value.panes.firstOrNull { it.id == id } ?: return
+        pane.active?.let { openNote(it) }
+    }
+
+    fun moveTab(path: String, id: Int) {
+        _documentPanes.value = _documentPanes.value.move(path, id)
+        openNote(path)
+    }
+
+    fun splitTab(path: String) {
+        val next = _documentPanes.value.split(path)
+        if (next != _documentPanes.value) {
+            _documentPanes.value = next
+            openNote(path)
+        }
+    }
+
+    fun openInNewPane(path: String): Job {
+        val token = openRequestSeq.incrementAndGet()
+        return viewModelScope.launch {
+            if (!editorController.flushBeforeNavigation()) return@launch
+            loadMutex.withLock {
+                if (openRequestSeq.get() != token) return@withLock
+                openInternal(path, null, push = true, restoreAnchor = true, beside = true)
+            }
+        }
+    }
+
+    fun closeTab(path: String): Job = viewModelScope.launch {
+        if (!editorController.flushBeforeNavigation()) return@launch
+        loadMutex.withLock {
+            val next = _documentPanes.value.close(path)
+            if (next == _documentPanes.value) return@withLock
+            _documentPanes.value = next
+            _paneContents.value = _paneContents.value - path
+            navigation.removePaths(setOf(path))
+            documentRepository.closeTab(path)
+            if (_readerState.value.content?.path == path) openRemainingTab()
+        }
+    }
+
+    private suspend fun openRemainingTab() {
+        val next = _documentPanes.value.focused.active
+        if (next != null) {
+            openInternal(next, null, push = false, restoreAnchor = true)
+        } else {
+            _readerState.value = _readerState.value.copy(content = null, scrollTarget = null)
+            if (persistSessionPreference) settingsRepository.saveReaderState(vaultRepository.vaultRoot, null)
+        }
     }
 
     fun selectSideMode(mode: SideMode) {
         _sideMode.value = mode
+        val tool = when (mode) {
+            SideMode.FILES -> WorkspaceTool.FILES
+            SideMode.OUTLINE -> WorkspaceTool.OUTLINE
+            SideMode.BACKLINKS -> WorkspaceTool.BACKLINKS
+            SideMode.TAGS -> WorkspaceTool.TAGS
+        }
+        val side = SidebarSide.entries.first { _workspaceLayout.value[it].groupOf(tool) >= 0 }
+        activateTool(side, tool)
         when (mode) {
             SideMode.OUTLINE -> searchKnowledgeController.loadKnowledge(KnowledgeTab.OUTLINE, null)
             SideMode.BACKLINKS -> searchKnowledgeController.loadKnowledge(KnowledgeTab.BACKLINKS, null)
@@ -187,6 +334,11 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             SideMode.FILES -> Unit
         }
     }
+
+    fun showSidebarSearch() = searchKnowledgeController.showSidebarSearch()
+    fun loadWorkspaceKnowledge() = searchKnowledgeController.loadKnowledge(
+        knowledgeState.value.tab, knowledgeState.value.selectedTag,
+    )
 
     fun openSearch() = searchKnowledgeController.openSearch(editorController.isActive)
     fun closeSearch() = searchKnowledgeController.closeSearch()
@@ -202,7 +354,6 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     fun openOutline(start: Int) {
         closeKnowledge()
-        _sidePaneOpen.value = true
         val content = _readerState.value.content ?: return
         scrollToSourceOffset(content, start)
     }
@@ -390,7 +541,13 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         previewReturn = null
         navigation.resetForVault()
         documentRepository.cleanupExternalPreview()
-        _readerState.value = _readerState.value.copy(loading = true, error = null)
+        documentRepository.closeDocument()
+        _documentPanes.value = DocumentPanes()
+        _paneContents.value = emptyMap()
+        val previous = _readerState.value
+        _readerState.value = ReaderUiState(
+            loading = true, openSequence = previous.openSequence, embedVersion = previous.embedVersion,
+        )
         try {
             vaultRepository.openVault(vaultPath)
             vaultRepository.awaitScan()
@@ -399,7 +556,8 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
                 tree = vaultRepository.tree.value,
             )
             if (persistPreference) {
-                settingsRepository.saveReaderState(vaultPath, notePath ?: _readerState.value.content?.path)
+                val saved = settingsRepository.currentReaderState()
+                settingsRepository.saveReaderState(vaultPath, notePath ?: saved.notePath.takeIf { saved.vaultPath == vaultPath })
             }
             syncController.observeRepository()
             if (notePath != null) {
@@ -422,7 +580,9 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
     }
 
-    private suspend fun openNoteInternal(path: String, heading: String?, requestToken: Long) {
+    private suspend fun openNoteInternal(
+        path: String, heading: String?, requestToken: Long, sourceLines: SourceLines? = null,
+    ) {
         if (openRequestSeq.get() != requestToken) return
         if (!editorController.flushBeforeNavigation()) {
             clearPendingNavigation()
@@ -432,19 +592,27 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             if (openRequestSeq.get() != requestToken) return@withLock
             val current = _readerState.value.content
             if (current?.path == path && !current.externalPreview) {
-                if (heading != null) {
-                    navigation.headingTarget(current, heading)?.let {
-                        _readerState.value = _readerState.value.copy(scrollTarget = it)
-                    }
+                val target = sourceLines?.let { navigation.sourceLineTarget(current, it) }
+                    ?: heading?.let { navigation.headingTarget(current, it) }
+                if (target != null) {
+                    DebugProbes.recordOpenTarget(target)
+                    _readerState.value = _readerState.value.copy(
+                        scrollTarget = target,
+                        openSequence = _readerState.value.openSequence + 1,
+                    )
                 }
                 return@withLock
             }
-            openInternal(path, heading, push = true, restoreAnchor = false)
+            openInternal(path, heading, push = true, restoreAnchor = true, sourceLines = sourceLines)
         }
     }
 
     fun openPath(path: String, heading: String?): Job? {
         val content = _readerState.value.content
+        val raw = if (heading != null) "$path#$heading" else path
+        if (content != null && SourceLines.fromTarget(raw) != null) {
+            return followLink(TextLink(0, 0, path, heading, null, "wiki", null, false))
+        }
         val requestToken = openRequestSeq.incrementAndGet()
         if (content == null) {
             return viewModelScope.launch {
@@ -489,20 +657,51 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
     }
 
-    fun followLink(link: TextLink) {
-        if (link.resolution == "note" && link.resolvedPath != null) {
-            DebugProbes.recordAction("link_open:${link.resolvedPath}")
-            openNote(link.resolvedPath, link.heading)
-        } else if (link.resolution == "attachment") {
-            DebugProbes.recordAction("link_attachment:${link.target}")
-            notice(appContext.getString(R.string.link_not_found))
-        } else {
-            DebugProbes.recordAction("link_missing:${link.target}")
-            notice(appContext.getString(R.string.link_not_found))
+    fun followLink(link: TextLink): Job? {
+        val content = _readerState.value.content ?: return null
+        val token = openRequestSeq.incrementAndGet()
+        return viewModelScope.launch {
+            val resolution = if (link.resolution == "markdown") {
+                withContext(Dispatchers.IO) {
+                    val offset = link.sourceOffset ?: return@withContext null
+                    val hit = extractMarkdownLinkAtUtf16(content.sourceText, offset.toULong())
+                        ?: return@withContext null
+                    resolveSourceLink(
+                        hit.destination, File(content.vaultPath, content.path).absolutePath,
+                        content.vaultPath, false,
+                    )
+                }
+            } else {
+                vaultRepository.resolveWikiSourceLink(content.path, link.target, link.heading)
+            }
+            if (openRequestSeq.get() != token) return@launch
+            val path = when (resolution?.kind) {
+                "same_document" -> content.path
+                "vault_note" -> resolution.vaultRelativePath
+                else -> null
+            }
+            if (path == null) {
+                if (link.resolution == "note" && link.resolvedPath != null && resolution == null) {
+                    openNoteInternal(link.resolvedPath, link.heading, token)
+                } else notice(appContext.getString(R.string.link_not_found))
+                return@launch
+            }
+            DebugProbes.recordAction("link_open:$path")
+            val resolved = resolution ?: return@launch
+            val start = resolved.startLine?.toInt()
+            val anchor = start?.takeIf { it > 0 }?.let { SourceLines(it, resolved.endLine?.toInt() ?: it) }
+            openNoteInternal(path, resolved.heading, token, anchor)
         }
     }
 
-    private suspend fun openInternal(path: String, heading: String?, push: Boolean, restoreAnchor: Boolean) {
+    private suspend fun openInternal(
+        path: String,
+        heading: String?,
+        push: Boolean,
+        restoreAnchor: Boolean,
+        beside: Boolean = false,
+        sourceLines: SourceLines? = null,
+    ) {
         DebugProbes.markOpenStarted()
         val vaultRoot = vaultRepository.vaultRoot ?: run {
             _readerState.value = _readerState.value.copy(loading = false, error = "vault not opened")
@@ -517,7 +716,11 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             val content = documentRepository.openNote(vaultRoot, path, width, bodySizePx.value)
             navigation.recordVisit(path, heading, push)
             previewReturn = null
-            val target = navigation.resolveOpenTarget(content, heading, restoreAnchor)
+            val target = sourceLines?.let { navigation.sourceLineTarget(content, it) }
+                ?: navigation.resolveOpenTarget(content, heading, restoreAnchor)
+            val panes = _documentPanes.value
+            _documentPanes.value = if (beside) panes.openBeside(path) else panes.open(path)
+            _paneContents.value = _paneContents.value + (path to content)
             DebugProbes.recordOpenTarget(target)
             val prev = _readerState.value
             _readerState.value = prev.copy(
@@ -555,6 +758,9 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     fun updateAnchor(blockId: Long, offsetPx: Int) =
         navigation.updateAnchor(_readerState.value.content?.path, blockId, offsetPx)
+
+    fun updateAnchor(path: String, blockId: Long, offsetPx: Int, focused: Boolean) =
+        navigation.updateAnchor(path, blockId, offsetPx, focused)
 
     fun restoreTarget(content: NoteContent): ScrollTarget? = navigation.restoreTarget(content)
 
@@ -621,9 +827,93 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         newNoteShortcuts.pendingEditPath = null
     }
 
-    private fun isReadablePath(path: String): Boolean =
-        listOf(".md", ".markdown", ".mkd", ".mdown", ".mkdn", ".mmd")
-            .any { path.endsWith(it, ignoreCase = true) }
+    private fun isReadablePath(path: String): Boolean = ReadableFile.fromPath(path) != null
+
+    fun createFolder(parent: String, name: String): Job = mutateFiles {
+        checkNotNull(vaultRepository.createFolder(parent, name.trim()))
+    }
+
+    fun renameEntry(entry: TreeEntry, name: String): Job = mutateFiles {
+        val root = checkNotNull(vaultRepository.vaultRoot)
+        val temporary = withContext(Dispatchers.IO) { renameStagingDirectory(root).path }
+        val result = checkNotNull(vaultRepository.renameEntry(entry, name.trim(), temporary))
+        if (result.entry.path != entry.path) {
+            val transform = { path: String ->
+                if (matchesEntry(path, entry)) result.entry.path + path.removePrefix(entry.path) else path
+            }
+            val moved = _documentPanes.value.panes.flatMap { it.tabs }.filter { matchesEntry(it, entry) }
+            moved.forEach { documentRepository.closeTab(it) }
+            navigation.renamePaths(transform)
+            _documentPanes.value = _documentPanes.value.replacePaths(transform)
+            _paneContents.value = _paneContents.value - (moved + result.rewrittenPaths).toSet()
+            runCatching {
+                services.withWorkspace { it.renameDiagramState(root, entry.path, result.entry.path, entry.directory) }
+            }.onFailure { notice(appContext.getString(R.string.file_operation_failed)) }
+            _documentPanes.value.panes.mapNotNull { it.active }
+                .filter { it != _documentPanes.value.focused.active && it !in _paneContents.value }
+                .forEach { path ->
+                    val content = documentRepository.openNote(
+                        root, path, syncController.resolvedWidthPx(), bodySizePx.value, activate = false,
+                    )
+                    _paneContents.value = _paneContents.value + (path to content)
+                }
+            openRemainingTab()
+            if (result.incompleteLinks) notice(appContext.getString(R.string.file_rename_incomplete))
+        }
+    }
+
+    private fun renameStagingDirectory(vault: String): File {
+        val root = File(vault).canonicalFile.toPath()
+        for (directory in appContext.getExternalFilesDirs(null).filterNotNull()) {
+            val files = directory.canonicalFile
+            if (root.startsWith(files.toPath())) {
+                // Android may reject a rename between the app's external cache and files trees.
+                // Stage in the files tree when it lies outside the folder being renamed.
+                return if (root == files.toPath()) checkNotNull(files.parentFile) else files
+            }
+        }
+        val internal = File(appContext.dataDir.path).canonicalFile.toPath()
+        if (root.startsWith(internal)) {
+            return if (appContext.cacheDir.canonicalFile.toPath().startsWith(root)) {
+                appContext.filesDir
+            } else appContext.cacheDir
+        }
+        val device = android.system.Os.stat(root.toString()).st_dev
+        return appContext.externalCacheDirs.filterNotNull().firstOrNull { directory ->
+            runCatching {
+                !directory.canonicalFile.toPath().startsWith(root) &&
+                    android.system.Os.stat(directory.path).st_dev == device
+            }.getOrDefault(false)
+        } ?: appContext.cacheDir
+    }
+
+    suspend fun resolveDeleteTarget(entry: TreeEntry): String? =
+        runCatching { vaultRepository.resolveDeleteTarget(entry) }.getOrNull()
+
+    fun deleteEntry(entry: TreeEntry, confirmedPath: String): Job = mutateFiles {
+        check(vaultRepository.deleteEntry(entry, confirmedPath))
+        val removed = _documentPanes.value.panes.flatMap { it.tabs }.filter { matchesEntry(it, entry) }.toSet()
+        removed.forEach { path ->
+            documentRepository.closeTab(path)
+            _documentPanes.value = _documentPanes.value.close(path)
+        }
+        _paneContents.value = _paneContents.value - removed
+        navigation.removePaths(removed)
+        if (_readerState.value.content?.path in removed) openRemainingTab()
+    }
+
+    private fun mutateFiles(operation: suspend () -> Unit): Job = viewModelScope.launch {
+        if (!editorController.flushBeforeNavigation()) return@launch
+        loadMutex.withLock {
+            try {
+                operation()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notice(appContext.getString(R.string.file_operation_failed))
+            }
+        }
+    }
 
     internal suspend fun awaitSearchIdle() = searchKnowledgeController.awaitSearchIdle()
     internal suspend fun awaitKnowledgeIdle() = searchKnowledgeController.awaitKnowledgeIdle()

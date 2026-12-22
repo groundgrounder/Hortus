@@ -39,6 +39,7 @@ internal data class TextLink(
     val resolution: String,
     val resolvedPath: String?,
     val embed: Boolean,
+    val sourceOffset: Int? = null,
 )
 
 internal data class TextTag(val start: Int, val end: Int, val tag: String)
@@ -387,6 +388,14 @@ internal fun buildReaderItems(
                     embed = link.embed,
                 )
             }
+            val markdownLinks = runs.mapNotNull { run ->
+                if (run.mask and MASK_LINK == 0) return@mapNotNull null
+                val local = maxOf(run.displayStart, displayStart) - displayStart
+                val localEnd = minOf(run.displayEnd, displayEnd) - displayStart
+                if (links.any { local < it.end && localEnd > it.start }) return@mapNotNull null
+                val offset = block.sourceStart + run.sourceStart
+                TextLink(local, localEnd, "", null, null, "markdown", null, false, sourceOffset = offset)
+            }
             val tags = blockTags.mapNotNull { tag ->
                 val range = displayRangeForSource(
                     block,
@@ -418,7 +427,7 @@ internal fun buildReaderItems(
                 fenced = mask and MASK_FENCED != 0,
                 rule = mask and MASK_RULE != 0 && value.replace("\u200b", "").isBlank(),
                 callout = parseCallout(source),
-                links = links,
+                links = links + markdownLinks,
                 tags = tags,
                 inlineMath = inline,
                 inlineImages = images,

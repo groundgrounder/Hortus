@@ -95,6 +95,10 @@ internal object IntentRouter {
                 return null
             }
             if (file.isFile && (hasAccess || uri.scheme != "content")) {
+                if (ReadableFile.fromPath(file.name) == null) {
+                    target.showNotice(context.getString(R.string.preview_error))
+                    return null
+                }
                 if (!hasAccess) {
                     target.showNotice(context.getString(R.string.error_permission_denied))
                     return null
@@ -153,7 +157,8 @@ internal object IntentRouter {
         return scope.launch {
             val loaded = withContext(Dispatchers.IO) {
                 runCatching {
-                    val name = displayName(context, uri) ?: "Preview.md"
+                    val name = displayName(context, uri) ?: uri.path?.substringAfterLast('/') ?: "Preview.md"
+                    require(ReadableFile.fromPath(name) != null)
                     val stream = context.contentResolver.openInputStream(uri)
                         ?: throw IllegalStateException("preview.unreadable")
                     stream.use { input ->

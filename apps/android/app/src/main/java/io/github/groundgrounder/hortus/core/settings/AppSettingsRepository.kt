@@ -7,32 +7,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-
-internal const val DEFAULT_READER_BODY_SP = 17f
-internal const val MIN_READER_BODY_SP = 12f
-internal const val MAX_READER_BODY_SP = 28f
-
-internal enum class ThemeMode(val serialized: String) {
-    SYSTEM("system"),
-    LIGHT("light"),
-    DARK("dark");
-
-    companion object {
-        fun fromSerialized(value: String?): ThemeMode =
-            entries.firstOrNull { it.serialized.equals(value, ignoreCase = true) } ?: SYSTEM
-    }
-}
-
-internal data class AppSettings(
-    val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val fontSizeSp: Float = DEFAULT_READER_BODY_SP,
-)
-
-internal data class ReaderPreferenceState(val vaultPath: String?, val notePath: String?)
 
 /**
  * 统一管理应用私有配置：
@@ -79,7 +58,13 @@ internal class AppSettingsRepository(context: Context) {
 
     suspend fun saveReaderState(vaultPath: String?, notePath: String?) = withContext(Dispatchers.IO) {
         synchronized(ioLock) {
-            val next = ReaderPreferenceState(vaultPath, notePath)
+            val previous = _readerState.value
+            val recent = (listOfNotNull(vaultPath) + previous.recentFolders).distinct().take(12)
+            val next = ReaderPreferenceState(
+                vaultPath, notePath, recent,
+                vaultPath?.takeIf { notePath != null } ?: previous.lastReadFolder,
+                notePath ?: previous.lastReadFile,
+            )
             _readerState.value = next
             preloaded = true
             writeJsonAtomically(
@@ -87,28 +72,31 @@ internal class AppSettingsRepository(context: Context) {
                 ".reader-state.tmp",
                 JSONObject()
                     .put("vault", vaultPath ?: "")
-                    .put("note", notePath ?: ""),
+                    .put("note", notePath ?: "")
+                    .put("recentFolders", JSONArray(recent))
+                    .put("lastReadFolder", next.lastReadFolder.orEmpty())
+                    .put("lastReadFile", next.lastReadFile.orEmpty()).toString(2),
             )
         }
     }
 
-    suspend fun setThemeMode(mode: ThemeMode) = withContext(Dispatchers.IO) {
+    suspend fun setReaderFont(font: ReaderFont) = updateSettings { it.copy(readerFont = font) }
+
+    suspend fun setReaderSpacing(spacing: ReaderSpacing) = updateSettings { it.copy(readerSpacing = spacing) }
+
+    private suspend fun updateSettings(update: (AppSettings) -> AppSettings) = withContext(Dispatchers.IO) {
+        preload()
         synchronized(ioLock) {
-            val next = _settings.value.copy(themeMode = mode)
-            _settings.value = next
-            preloaded = true
+            val next = update(_settings.value)
             writeSettingsLocked(next)
+            _settings.value = next
         }
     }
 
-    suspend fun setFontSizeSp(fontSizeSp: Float) = withContext(Dispatchers.IO) {
-        val clamped = fontSizeSp.coerceIn(MIN_READER_BODY_SP, MAX_READER_BODY_SP)
-        synchronized(ioLock) {
-            val next = _settings.value.copy(fontSizeSp = clamped)
-            _settings.value = next
-            preloaded = true
-            writeSettingsLocked(next)
-        }
+    suspend fun setThemeMode(mode: ThemeMode) = updateSettings { it.copy(themeMode = mode) }
+
+    suspend fun setFontSizeSp(fontSizeSp: Float) = updateSettings {
+        it.copy(fontSizeSp = fontSizeSp.coerceIn(MIN_READER_BODY_SP, MAX_READER_BODY_SP))
     }
 
     private fun readReaderStateLocked(): ReaderPreferenceState = try {
@@ -116,48 +104,34 @@ internal class AppSettingsRepository(context: Context) {
             ReaderPreferenceState(null, null)
         } else {
             val json = JSONObject(readerStateFile.readText())
+            val vault = json.optString("vault").takeIf { it.isNotBlank() }
+            val recent = json.optJSONArray("recentFolders")
+            val paths = List(recent?.length() ?: 0) { recent?.optString(it).orEmpty() }
+                .filter(String::isNotBlank)
+            val note = json.optString("note").takeIf { it.isNotBlank() }
             ReaderPreferenceState(
-                json.optString("vault").takeIf { it.isNotBlank() },
-                json.optString("note").takeIf { it.isNotBlank() },
+                vault, note, (listOfNotNull(vault) + paths).distinct().take(12),
+                json.optString("lastReadFolder").takeIf(String::isNotBlank) ?: vault?.takeIf { note != null },
+                json.optString("lastReadFile").takeIf(String::isNotBlank) ?: note,
             )
         }
     } catch (_: Exception) {
         ReaderPreferenceState(null, null)
     }
 
-    private fun readSettingsLocked(): AppSettings = try {
-        if (!settingsFile.isFile) {
-            AppSettings()
-        } else {
-            val json = JSONObject(settingsFile.readText())
-            val mode = ThemeMode.fromSerialized(json.optString("themeMode"))
-            val rawSize = json.optDouble("fontSizeSp", DEFAULT_READER_BODY_SP.toDouble()).toFloat()
-            val size = if (rawSize.isFinite()) {
-                rawSize.coerceIn(MIN_READER_BODY_SP, MAX_READER_BODY_SP)
-            } else {
-                DEFAULT_READER_BODY_SP
-            }
-            AppSettings(themeMode = mode, fontSizeSp = size)
-        }
-    } catch (_: Exception) {
-        AppSettings()
-    }
+    private fun readSettingsLocked(): AppSettings = runCatching {
+        AppSettings.fromJson(settingsFile.readText())
+    }.getOrDefault(AppSettings())
 
     private fun writeSettingsLocked(value: AppSettings) {
-        writeJsonAtomically(
-            settingsFile,
-            ".android-settings.tmp",
-            JSONObject()
-                .put("themeMode", value.themeMode.serialized)
-                .put("fontSizeSp", value.fontSizeSp.toDouble()),
-        )
+        writeJsonAtomically(settingsFile, ".android-settings.tmp", value.toJson())
     }
 
-    private fun writeJsonAtomically(target: File, tempName: String, json: JSONObject) {
+    private fun writeJsonAtomically(target: File, tempName: String, json: String) {
         try {
             directory.mkdirs()
             val temporary = File(directory, tempName)
-            temporary.writeText(json.toString(2) + "\n")
+            temporary.writeText(json + "\n")
             Files.move(
                 temporary.toPath(),
                 target.toPath(),

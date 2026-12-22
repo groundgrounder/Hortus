@@ -4,45 +4,9 @@ package io.github.groundgrounder.hortus.reader.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.BottomAppBar
-import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.rememberDrawerState
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.movableContentOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -52,7 +16,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.groundgrounder.hortus.DebugProbes
-import io.github.groundgrounder.hortus.DebugProbes.debugPaneWidth
 import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.core.settings.ThemeMode
 import io.github.groundgrounder.hortus.focus.DiagramFocusActivity
@@ -63,9 +26,9 @@ import io.github.groundgrounder.hortus.reader.model.KnowledgeTab
 import io.github.groundgrounder.hortus.reader.model.ReaderCallbacks
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
-import io.github.groundgrounder.hortus.reader.model.SideMode
 import io.github.groundgrounder.hortus.reader.model.readerPalette
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.reader.state.WorkspaceTool
 import kotlinx.coroutines.launch
 
 @Composable
@@ -83,14 +46,14 @@ internal fun ReaderApp(
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
-    Box(Modifier.fillMaxSize()) {
-        if (state.content == null) {
-            HomeScreen(viewModel, hasAccess, onRequestPermission, state)
-        } else {
-            ReaderScaffold(viewModel, state, palette, dark)
-        }
-        if (settingsOpen) {
-            SettingsScreen(viewModel = viewModel)
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+        Box(Modifier.fillMaxSize()) {
+            if (state.vaultPath == null && state.content == null) {
+                HomeScreen(viewModel, hasAccess, onRequestPermission, state)
+            } else {
+                ReaderScaffold(viewModel, state, palette, dark)
+            }
+            if (settingsOpen) SettingsScreen(viewModel)
         }
     }
 }
@@ -104,41 +67,39 @@ private fun ReaderScaffold(
 ) {
     val context = LocalContext.current
     val snackbarHost = remember { SnackbarHostState() }
-    val configuration = LocalConfiguration.current
-    val tablet = configuration.screenWidthDp >= 600
+    val tablet = LocalConfiguration.current.screenWidthDp >= 600
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
     val editState by viewModel.editState.collectAsStateWithLifecycle()
-    val knowledgeState by viewModel.knowledgeState.collectAsStateWithLifecycle()
+    val knowledge by viewModel.knowledgeState.collectAsStateWithLifecycle()
     val newNoteState by viewModel.newNoteState.collectAsStateWithLifecycle()
-    val sidePaneOpen by viewModel.sidePaneOpen.collectAsStateWithLifecycle()
-    val sideMode by viewModel.sideMode.collectAsStateWithLifecycle()
     val bodySizePx by viewModel.bodySizePx.collectAsStateWithLifecycle()
+    var chooseFolder by remember { mutableStateOf(false) }
+    var fileRequest by remember { mutableStateOf<FileRequest?>(null) }
+    var phoneAgent by remember { mutableStateOf(false) }
 
     if (DebugProbes.enabled) {
-        LaunchedEffect(tablet) {
-            DebugProbes.recordLayoutMode(if (tablet) "tablet" else "phone")
-        }
+        LaunchedEffect(tablet) { DebugProbes.recordLayoutMode(if (tablet) "tablet" else "phone") }
     }
-
+    LaunchedEffect(state.vaultPath, state.content?.path) { viewModel.loadWorkspaceKnowledge() }
     val callbacks = remember(viewModel, dark, context) {
         ReaderCallbacks(
             onLink = viewModel::followLink,
             onTag = viewModel::openTagInText,
             onOpenPath = viewModel::openPath,
             onFocus = { item, scene, collapsed ->
-                val currentContent = viewModel.readerState.value.content
+                val current = viewModel.readerState.value.content
                 val token = FocusPayloads.put(
                     FocusPayload(
-                        vaultPath = currentContent?.vaultPath ?: "",
+                        vaultPath = current?.vaultPath.orEmpty(),
                         notePath = item.documentKey,
                         documentKey = item.documentKey,
                         engineText = item.engineText,
                         mmd = item.mmd,
                         ordinal = item.ordinal,
-                        revision = currentContent?.revision ?: 0,
+                        revision = current?.revision ?: 0,
                         dark = dark,
                         collapsed = collapsed,
-                        title = currentContent?.title ?: "",
+                        title = current?.title.orEmpty(),
                         renderWidth = scene.width,
                     ),
                 )
@@ -148,305 +109,160 @@ private fun ReaderScaffold(
         )
     }
 
-    if (viewModel.canGoBack()) {
-        BackHandler { viewModel.back() }
+    BackHandler(enabled = phoneAgent || searchState.open || viewModel.canGoBack()) {
+        when {
+            phoneAgent -> phoneAgent = false
+            searchState.open -> viewModel.closeSearch()
+            else -> viewModel.back()
+        }
     }
-    LaunchedEffect(state.notice) {
-        state.notice?.let {
+    LaunchedEffect(state.notice ?: state.error) {
+        (state.notice ?: state.error)?.let {
             snackbarHost.showSnackbar(it)
             viewModel.clearNotice()
         }
     }
 
-    // 跨 600dp 断点与旋转共享单一 ReaderDetail 组合槽位，保持 LazyListState 与滚动锚点零丢失。
-    val sharedDetail = remember(viewModel) {
-        movableContentOf<DetailSlotArgs> { args ->
-            ReaderDetail(
-                viewModel = viewModel,
-                state = args.state,
-                bodySizePx = args.bodySizePx,
-                callbacks = args.callbacks,
-                palette = args.palette,
-                dark = args.dark,
-                modifier = args.modifier,
-            )
+    val detail: @Composable (ReaderUiState, Boolean, Modifier) -> Unit = { initial, focused, modifier ->
+        if (initial.content == null) {
+            Box(modifier) { WorkspaceEmpty(R.string.workspace_no_file) }
+        } else {
+            ReaderDetail(viewModel, initial, bodySizePx, callbacks, palette, dark, modifier, tablet, focused)
         }
     }
-
     Box(Modifier.fillMaxSize()) {
         when {
             searchState.open -> SearchOverlay(viewModel, searchState, palette)
             editState.active -> EditorScreen(viewModel, state, editState)
-            tablet -> TabletScaffold(
-                viewModel = viewModel,
-                state = state,
-                knowledgeState = knowledgeState,
-                sidePaneOpen = sidePaneOpen,
-                sideMode = sideMode,
-                snackbarHost = snackbarHost,
-                detailContent = { detailModifier ->
-                    sharedDetail(DetailSlotArgs(detailModifier, state, bodySizePx, callbacks, palette, dark))
-                },
+            phoneAgent && !tablet -> Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                Row(
+                    Modifier.height(44.dp).fillMaxWidth().padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    WorkspaceButton(WorkspaceGlyph.BACK, R.string.reader_back) { phoneAgent = false }
+                    Text(stringResource(R.string.workspace_agent), style = MaterialTheme.typography.titleMedium)
+                }
+                HorizontalDivider()
+                WorkspaceEmpty(R.string.workspace_empty_agent)
+            }
+            tablet -> TabletWorkspace(
+                viewModel, state, knowledge, { chooseFolder = true }, { fileRequest = it }, detail,
             )
-            else -> PhoneScaffold(
-                viewModel = viewModel,
-                state = state,
-                snackbarHost = snackbarHost,
-                detailContent = { detailModifier ->
-                    sharedDetail(DetailSlotArgs(detailModifier, state, bodySizePx, callbacks, palette, dark))
-                },
+            else -> PhoneWorkspace(
+                viewModel, state, knowledge, { chooseFolder = true }, { fileRequest = it }, { phoneAgent = true },
+                detail = { modifier -> detail(state, true, modifier) },
             )
         }
+        SnackbarHost(snackbarHost, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
     }
-    if (knowledgeState.open) {
-        KnowledgeSheet(viewModel, knowledgeState)
-    }
-    if (newNoteState.open) {
-        NewNoteDialog(viewModel, state, newNoteState)
-    }
+    if (knowledge.open) KnowledgeSheet(viewModel, knowledge)
+    if (newNoteState.open) NewNoteDialog(viewModel, state, newNoteState)
+    if (chooseFolder) VaultPickerDialog(
+        onDismiss = { chooseFolder = false },
+        onPick = { chosen -> chooseFolder = false; viewModel.openVaultFromPicker(chosen) },
+    )
+    fileRequest?.let { request -> FileOperationDialog(viewModel, request) { fileRequest = null } }
     ConflictDialog(viewModel, editState)
 }
 
-private data class DetailSlotArgs(
-    val modifier: Modifier,
-    val state: ReaderUiState,
-    val bodySizePx: Float,
-    val callbacks: ReaderCallbacks,
-    val palette: ReaderPalette,
-    val dark: Boolean,
-)
-
 @Composable
-private fun PhoneScaffold(
+private fun PhoneWorkspace(
     viewModel: ReaderViewModel,
     state: ReaderUiState,
-    snackbarHost: SnackbarHostState,
-    detailContent: @Composable (Modifier) -> Unit,
+    knowledge: KnowledgeState,
+    onPickFolder: () -> Unit,
+    onFileRequest: (FileRequest) -> Unit,
+    onAgent: () -> Unit,
+    detail: @Composable (Modifier) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val tools = remember { listOf(WorkspaceTool.FILES, WorkspaceTool.SEARCH, WorkspaceTool.TAGS) }
+    var drawerTool by remember { mutableStateOf(WorkspaceTool.FILES) }
+    val closeDrawer: () -> Unit = { scope.launch { drawerState.close() } }
     ModalNavigationDrawer(
         drawerState = drawerState,
-        gesturesEnabled = true,
         drawerContent = {
-            ModalDrawerSheet {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        stringResource(R.string.reader_notes),
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = { viewModel.openNewNoteDialog() }) {
-                        Text(stringResource(R.string.new_note))
+            ModalDrawerSheet(
+                Modifier.widthIn(max = 330.dp),
+                drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+                TabRow(selectedTabIndex = tools.indexOf(drawerTool)) {
+                    tools.forEach { tool ->
+                        Tab(
+                            selected = tool == drawerTool,
+                            onClick = { drawerTool = tool },
+                            text = { Text(stringResource(tool.label), maxLines = 1) },
+                        )
                     }
                 }
-                HorizontalDivider()
-                FileTreeList(
-                    entries = state.tree,
-                    currentPath = state.content?.path,
-                    onOpen = { path ->
-                        viewModel.openNote(path)
-                        scope.launch { drawerState.close() }
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(vertical = 8.dp),
+                WorkspacePanel(
+                    drawerTool, viewModel, state, knowledge, onFileRequest,
+                    onOpen = { viewModel.openNote(it); closeDrawer() },
+                    showHeader = false,
+                    closeDrawer = closeDrawer,
                 )
             }
         },
     ) {
-        Scaffold(
-            topBar = {
-                ReaderTopBar(
-                    viewModel = viewModel,
-                    state = state,
-                    tablet = false,
-                    onOpenDrawer = { scope.launch { drawerState.open() } },
-                )
-            },
-            bottomBar = { PhoneKnowledgeBar(viewModel) },
-            snackbarHost = { SnackbarHost(snackbarHost) },
-        ) { insets ->
-            detailContent(Modifier.fillMaxSize().padding(insets))
-        }
-    }
-}
-
-@Composable
-private fun TabletScaffold(
-    viewModel: ReaderViewModel,
-    state: ReaderUiState,
-    knowledgeState: KnowledgeState,
-    sidePaneOpen: Boolean,
-    sideMode: SideMode,
-    snackbarHost: SnackbarHostState,
-    detailContent: @Composable (Modifier) -> Unit,
-) {
-    Scaffold(
-        topBar = {
-            ReaderTopBar(
-                viewModel = viewModel,
-                state = state,
-                tablet = true,
-                onOpenDrawer = {},
-            )
-        },
-        snackbarHost = { SnackbarHost(snackbarHost) },
-    ) { insets ->
-        Row(Modifier.fillMaxSize().padding(insets)) {
-            if (DebugProbes.enabled) {
-                LaunchedEffect(sidePaneOpen) {
-                    if (!sidePaneOpen) DebugProbes.clearSidePaneWidth()
-                }
-            }
-            if (sidePaneOpen) {
-                SidePane(
-                    viewModel = viewModel,
-                    state = state,
-                    knowledge = knowledgeState,
-                    sideMode = sideMode,
-                    modifier = Modifier
-                        .width(320.dp)
-                        .fillMaxHeight()
-                        .debugPaneWidth(isSide = true),
-                )
-                VerticalDivider()
-            }
-            detailContent(
-                Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .debugPaneWidth(isSide = false),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ReaderTopBar(
-    viewModel: ReaderViewModel,
-    state: ReaderUiState,
-    tablet: Boolean,
-    onOpenDrawer: () -> Unit,
-) {
-    var menu by remember { mutableStateOf(false) }
-    TopAppBar(
-        title = {
-            Text(
-                state.content?.title ?: stringResource(R.string.app_name),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        },
-        navigationIcon = {
-            when {
-                viewModel.canGoBack() -> {
-                    IconButton(onClick = viewModel::back) {
-                        Icon(
-                            Icons.Default.ArrowBack,
-                            contentDescription = stringResource(R.string.reader_back),
-                        )
-                    }
-                }
-                tablet -> {
-                    IconButton(onClick = viewModel::toggleSidePane) {
-                        Icon(
-                            Icons.Default.Menu,
-                            contentDescription = stringResource(R.string.reader_menu),
-                        )
-                    }
-                }
-                else -> {
-                    IconButton(onClick = onOpenDrawer) {
-                        Icon(
-                            Icons.Default.Menu,
-                            contentDescription = stringResource(R.string.reader_menu),
-                        )
-                    }
-                }
-            }
-        },
-        actions = {
-            IconButton(onClick = viewModel::openSearch) {
-                Icon(
-                    Icons.Default.Search,
-                    contentDescription = stringResource(R.string.reader_search),
-                )
-            }
-            if (state.content?.readOnlyReason != null) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+            Row(
+                Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                WorkspaceButton(WorkspaceGlyph.MENU, R.string.reader_menu) { scope.launch { drawerState.open() } }
                 Text(
-                    stringResource(R.string.reader_read_only_label),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(end = 8.dp),
+                    state.content?.title ?: state.vaultPath?.substringAfterLast('/') ?: stringResource(R.string.app_name),
+                    style = MaterialTheme.typography.titleSmall,
+                    overflow = TextOverflow.Ellipsis,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f),
                 )
-            } else {
-                IconButton(onClick = viewModel::startEditing, enabled = viewModel.canEdit) {
-                    Icon(
-                        Icons.Default.Edit,
-                        contentDescription = stringResource(R.string.reader_edit),
-                    )
+                WorkspaceButton(WorkspaceGlyph.EDIT, R.string.reader_edit, enabled = viewModel.canEdit, onClick = viewModel::startEditing)
+                WorkspaceMore(viewModel, state, onPickFolder)
+            }
+            HorizontalDivider()
+            detail(Modifier.weight(1f).fillMaxWidth())
+            HorizontalDivider()
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.OUTLINE) }, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.knowledge_outline), maxLines = 1)
+                }
+                TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.BACKLINKS) }, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.knowledge_backlinks), maxLines = 1)
+                }
+                TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.CHANGES) }, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.workspace_changes), maxLines = 1)
+                }
+                TextButton(onClick = onAgent, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.workspace_agent), maxLines = 1)
                 }
             }
-            Box {
-                IconButton(onClick = { menu = true }) {
-                    Icon(
-                        Icons.Default.MoreVert,
-                        contentDescription = stringResource(R.string.reader_more),
-                    )
-                }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.shortcut_pin)) },
-                        onClick = {
-                            menu = false
-                            viewModel.pinCurrentNote()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.new_note)) },
-                        enabled = state.content?.externalPreview != true,
-                        onClick = {
-                            menu = false
-                            viewModel.openNewNoteDialog()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.settings_title)) },
-                        onClick = {
-                            menu = false
-                            viewModel.openSettings()
-                        },
-                    )
-                }
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable
-private fun PhoneKnowledgeBar(viewModel: ReaderViewModel) {
-    BottomAppBar {
-        TextButton(
-            onClick = { viewModel.openKnowledge(KnowledgeTab.OUTLINE) },
-            modifier = Modifier.weight(1f),
-        ) {
-            Text(stringResource(R.string.knowledge_outline))
-        }
-        TextButton(
-            onClick = { viewModel.openKnowledge(KnowledgeTab.BACKLINKS) },
-            modifier = Modifier.weight(1f),
-        ) {
-            Text(stringResource(R.string.knowledge_backlinks))
-        }
-        TextButton(
-            onClick = { viewModel.openKnowledge(KnowledgeTab.TAGS) },
-            modifier = Modifier.weight(1f),
-        ) {
-            Text(stringResource(R.string.knowledge_tags))
+internal fun WorkspaceMore(viewModel: ReaderViewModel, state: ReaderUiState, onPickFolder: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        WorkspaceButton(WorkspaceGlyph.MORE, R.string.reader_more) { menu = true }
+        DropdownMenu(menu, onDismissRequest = { menu = false }) {
+            WorkspaceMenuItem(R.string.search_tab_quick) { menu = false; viewModel.openSearch() }
+            WorkspaceMenuItem(R.string.reader_open_folder) { menu = false; onPickFolder() }
+            if (viewModel.canGoBack()) {
+                WorkspaceMenuItem(R.string.reader_back) { menu = false; viewModel.back() }
+            }
+            WorkspaceMenuItem(R.string.shortcut_pin, enabled = state.content?.externalPreview == false) {
+                menu = false
+                viewModel.pinCurrentNote()
+            }
+            WorkspaceMenuItem(R.string.workspace_reset) { menu = false; viewModel.resetWorkspace() }
+            WorkspaceMenuItem(R.string.settings_title) { menu = false; viewModel.openSettings() }
         }
     }
 }

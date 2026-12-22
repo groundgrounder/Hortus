@@ -2,20 +2,21 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 package io.github.groundgrounder.hortus.reader.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -24,8 +25,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -58,104 +58,103 @@ internal fun HomeScreen(
     state: ReaderUiState,
 ) {
     val preferences by viewModel.preferencesFlow.collectAsStateWithLifecycle()
-    var path by remember {
-        mutableStateOf(preferences.vaultPath?.takeIf(IntentRouter::isValidVaultDirectory) ?: "")
-    }
-    LaunchedEffect(preferences.vaultPath) {
-        val saved = preferences.vaultPath
-        if (path.isBlank() && saved != null && IntentRouter.isValidVaultDirectory(saved)) {
-            path = saved
-        }
-    }
     var pickerOpen by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.app_name)) },
-                actions = {
-                    IconButton(onClick = viewModel::openSettings) {
-                        Icon(
-                            Icons.Default.Settings,
-                            contentDescription = stringResource(R.string.settings_title),
+            Column {
+                TopAppBar(
+                    title = { Text(stringResource(R.string.app_name)) },
+                    actions = {
+                        IconButton(onClick = viewModel::openSettings) {
+                            Icon(Icons.Default.Settings, stringResource(R.string.settings_title))
+                        }
+                    },
+                )
+                HorizontalDivider()
+                if (!hasAccess) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.30f))
+                            .padding(start = 16.dp, end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            stringResource(R.string.permission_body),
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        TextButton(onClick = onRequestPermission) {
+                            Text(stringResource(R.string.permission_grant_action))
+                        }
                     }
-                },
-            )
+                }
+            }
         },
     ) { insets ->
-        LazyColumn(
-            Modifier.fillMaxSize().padding(insets).padding(horizontal = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item { Spacer(Modifier.height(16.dp)) }
-            if (!hasAccess) {
+        Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
+            LazyColumn(Modifier.widthIn(max = 740.dp).fillMaxSize().padding(horizontal = 20.dp)) {
                 item {
-                    Text(stringResource(R.string.permission_title), style = MaterialTheme.typography.titleLarge)
-                    Text(stringResource(R.string.permission_body), modifier = Modifier.padding(top = 6.dp))
-                    Button(onClick = onRequestPermission, modifier = Modifier.padding(top = 10.dp)) {
-                        Text(stringResource(R.string.permission_grant_action))
-                    }
-                }
-            } else {
-                item {
-                    val trimmed = path.trim()
-                    val candidate = File(trimmed)
-                    val isRoot = trimmed.isNotEmpty() && candidate.isAbsolute && candidate.isDirectory &&
-                        IntentRouter.isStorageRoot(candidate)
-                    OutlinedTextField(
-                        value = path,
-                        onValueChange = { path = it },
-                        label = { Text(stringResource(R.string.reader_folder_path)) },
-                        isError = isRoot,
-                        supportingText = if (isRoot) {
-                            { Text(stringResource(R.string.vault_root_forbidden)) }
-                        } else {
-                            null
-                        },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                item {
-                    val trimmed = path.trim()
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.home_recent_folders),
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.weight(1f),
+                        )
                         Button(
-                            onClick = { viewModel.start(trimmed, null) },
-                            enabled = IntentRouter.isValidVaultDirectory(trimmed),
-                        ) { Text(stringResource(R.string.reader_open)) }
-                        OutlinedButton(onClick = { pickerOpen = true }) {
+                            onClick = { pickerOpen = true }, enabled = hasAccess,
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
                             Text(stringResource(R.string.reader_open_folder))
                         }
                     }
                 }
-                if (state.loading) {
+                if (preferences.lastReadFolder != null && preferences.lastReadFile != null) {
                     item {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                            Text(stringResource(R.string.reader_loading), modifier = Modifier.padding(start = 10.dp))
-                        }
-                    }
-                }
-                if (state.error != null) {
-                    item {
-                        Text(
-                            state.error,
-                            color = MaterialTheme.colorScheme.error,
+                        HomeRow(
+                            title = stringResource(R.string.home_last_read),
+                            detail = preferences.lastReadFile.orEmpty(),
+                            enabled = hasAccess,
+                            icon = WorkspaceGlyph.FILE,
+                            onClick = { viewModel.start(preferences.lastReadFolder, preferences.lastReadFile) },
                         )
                     }
                 }
-                if (state.vaultPath != null) {
+                items(preferences.recentFolders, key = { it }) { path ->
+                    HomeRow(
+                        title = File(path).name,
+                        detail = path,
+                        icon = WorkspaceGlyph.FOLDER,
+                        enabled = hasAccess,
+                        onClick = { viewModel.openVaultFromPicker(path) },
+                    )
+                }
+                if (state.loading) {
                     item {
-                        Text(stringResource(R.string.reader_notes), style = MaterialTheme.typography.titleMedium)
-                    }
-                    item {
-                        Box(Modifier.heightIn(max = 560.dp)) {
-                            FileTreeList(
-                                entries = state.tree,
-                                currentPath = null,
-                                onOpen = { note -> viewModel.openNote(note) },
+                        Row(
+                            Modifier.padding(vertical = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text(
+                                stringResource(R.string.reader_loading),
+                                modifier = Modifier.padding(start = 10.dp),
                             )
                         }
+                    }
+                }
+                state.error?.let { error ->
+                    item {
+                        Text(
+                            error,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(vertical = 12.dp),
+                        )
                     }
                 }
             }
@@ -166,15 +165,43 @@ internal fun HomeScreen(
             onDismiss = { pickerOpen = false },
             onPick = { chosen ->
                 pickerOpen = false
-                path = chosen
-                viewModel.start(chosen, null)
+                viewModel.openVaultFromPicker(chosen)
             },
         )
     }
 }
 
 @Composable
-private fun VaultPickerDialog(onDismiss: () -> Unit, onPick: (String) -> Unit) {
+private fun HomeRow(
+    title: String,
+    detail: String,
+    icon: WorkspaceGlyph,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        WorkspaceIcon(icon, Modifier.size(19.dp), MaterialTheme.colorScheme.primary)
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+    HorizontalDivider()
+}
+
+@Composable
+internal fun VaultPickerDialog(onDismiss: () -> Unit, onPick: (String) -> Unit) {
     var directory by remember { mutableStateOf(File("/storage/emulated/0")) }
     var children by remember { mutableStateOf<List<File>>(emptyList()) }
     LaunchedEffect(directory) {

@@ -57,9 +57,14 @@ internal class SearchKnowledgeController(
         tagJob?.cancel()
     }
 
+    fun showSidebarSearch() {
+        _searchState.value = _searchState.value.copy(tab = SearchTab.FULL)
+        runSearch(immediate = true)
+    }
+
     fun openSearch(isEditing: Boolean) {
         if (isEditing) return
-        _searchState.value = _searchState.value.copy(open = true)
+        _searchState.value = _searchState.value.copy(open = true, tab = SearchTab.QUICK)
         runSearch(immediate = true)
     }
 
@@ -118,7 +123,7 @@ internal class SearchKnowledgeController(
                 val elapsedMs = SystemClock.uptimeMillis() - started
                 DebugProbes.recordSearchMicros(elapsedMs)
                 val latest = _searchState.value
-                if (generation != latest.generation || !latest.open || latest.tab != tab) {
+                if (generation != latest.generation || latest.tab != tab) {
                     _searchState.value = latest.copy(
                         staleDiscarded = latest.staleDiscarded + 1,
                         running = false,
@@ -177,7 +182,7 @@ internal class SearchKnowledgeController(
     }
 
     fun loadKnowledge(tab: KnowledgeTab, tag: String?) {
-        val content = currentContent() ?: return
+        val content = currentContent()
         knowledgeJob?.cancel()
         _knowledgeState.value = _knowledgeState.value.copy(loading = true, tab = tab, selectedTag = tag)
         knowledgeJob = scope.launch {
@@ -187,12 +192,12 @@ internal class SearchKnowledgeController(
                         documentRepository.outlineRows()
                     }
                     val backlinks = DebugProbes.traceMainThread("backlinks") {
-                        vaultRepository.backlinks(content.path)
+                        content?.let { vaultRepository.backlinks(it.path) }.orEmpty()
                     }
                     val tags = DebugProbes.traceMainThread("tags") { vaultRepository.tags() }
                     Triple(outline, backlinks, tags)
                 }
-                if (currentContent()?.path != content.path) return@launch
+                if (currentContent()?.path != content?.path) return@launch
                 _knowledgeState.value = _knowledgeState.value.copy(
                     outline = loaded.first,
                     backlinks = loaded.second,

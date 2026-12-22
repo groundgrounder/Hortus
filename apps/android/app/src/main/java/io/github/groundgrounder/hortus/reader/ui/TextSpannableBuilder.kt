@@ -333,7 +333,9 @@ internal fun buildTextSpannable(
         }
     }
     for (link in item.links) {
-        val color = if (link.resolution == "note" || link.resolution == "attachment") {
+        val navigable = link.resolution == "note" || link.resolution == "attachment" ||
+            link.resolution == "markdown"
+        val color = if (navigable) {
             palette.accentArgb
         } else {
             palette.mutedArgb
@@ -344,7 +346,7 @@ internal fun buildTextSpannable(
             link.end.coerceIn(0, item.text.length),
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
         )
-        if (link.resolution == "note" || link.resolution == "attachment") {
+        if (navigable) {
             spannable.setSpan(
                 UnderlineSpan(),
                 link.start.coerceIn(0, item.text.length),

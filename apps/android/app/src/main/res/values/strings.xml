@@ -2,18 +2,14 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
     <string name="app_name">Hortus</string>
-    <string name="permission_title">Allow access to your notes</string>
-    <string name="permission_body">Allow all files access to open and save notes.</string>
+    <string name="permission_body">Allow file access to open folders.</string>
     <string name="permission_grant_action">Grant access</string>
     <string name="preview_error">This note could not be opened.</string>
 
     <string name="reader_open_folder">Open folder</string>
-    <string name="reader_folder_path">Folder path</string>
     <string name="reader_use_folder">Use this folder</string>
     <string name="reader_folder_up">Up</string>
     <string name="reader_cancel">Cancel</string>
-    <string name="reader_open">Open</string>
-    <string name="reader_notes">Notes</string>
     <string name="reader_loading">Opening note…</string>
     <string name="reader_menu">Open file tree</string>
     <string name="reader_back">Back</string>
@@ -39,10 +35,8 @@
     <string name="save_svg">Save SVG…</string>
     <string name="save_pdf">Save PDF…</string>
     <string name="share_sheet_title">Share diagram</string>
-    <string name="reader_search">Search notes</string>
     <string name="reader_edit">Edit note</string>
     <string name="reader_more">More options</string>
-    <string name="reader_read_only_label">Read only</string>
     <string name="reader_external_preview">Read-only preview from another app.</string>
     <string name="reader_read_only_reason">Read-only file: %1$s</string>
 
@@ -132,4 +126,45 @@
     <string name="render_error_image_too_large">Image is too large to display.</string>
     <string name="render_error_image_decode">Could not decode image.</string>
     <string name="render_error_math_failed">Could not render formula.</string>
+    <string name="home_recent_folders">Recently opened</string>
+    <string name="home_last_read">Last read</string>
+    <string name="file_new_folder">New folder</string>
+    <string name="file_expand">Expand all</string>
+    <string name="file_collapse">Collapse all</string>
+    <string name="file_locate">Locate current file</string>
+    <string name="file_open_pane">Open in new pane</string>
+    <string name="file_rename">Rename</string>
+    <string name="file_delete">Delete</string>
+    <string name="file_name">Name</string>
+    <string name="file_delete_confirm">Permanently delete %1$s?</string>
+    <string name="file_operation_failed">Could not complete the file operation.</string>
+    <string name="file_rename_incomplete">Renamed. Some links could not be updated.</string>
+    <string name="workspace_search">Search</string>
+    <string name="workspace_changes">Changes</string>
+    <string name="workspace_agent">Agent</string>
+    <string name="workspace_empty_changes">No changes yet</string>
+    <string name="workspace_empty_agent">No conversations yet</string>
+    <string name="workspace_no_file">No file open</string>
+    <string name="workspace_show_left">Show left sidebar</string>
+    <string name="workspace_hide_left">Hide left sidebar</string>
+    <string name="workspace_show_right">Show right sidebar</string>
+    <string name="workspace_hide_right">Hide right sidebar</string>
+    <string name="workspace_source">Edit source</string>
+    <string name="workspace_drop_below">Drop to split below</string>
+    <string name="workspace_split_tool">Split %1$s below</string>
+    <string name="workspace_merge">Merge sidebar groups</string>
+    <string name="workspace_move_left">Move to left sidebar</string>
+    <string name="workspace_move_right">Move to right sidebar</string>
+    <string name="workspace_close_tab">Close tab</string>
+    <string name="workspace_split_right">Split right</string>
+    <string name="workspace_move_pane">Move to pane %1$d</string>
+    <string name="workspace_reset">Reset workspace layout</string>
+    <string name="settings_body_font">Body font</string>
+    <string name="settings_font_sans">Sans serif</string>
+    <string name="settings_font_serif">Serif</string>
+    <string name="settings_font_mono">Monospace</string>
+    <string name="settings_line_spacing">Line spacing</string>
+    <string name="settings_spacing_compact">Compact</string>
+    <string name="settings_spacing_comfortable">Comfortable</string>
+    <string name="settings_spacing_relaxed">Relaxed</string>
 </resources>

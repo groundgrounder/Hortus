@@ -205,7 +205,7 @@ internal fun snippetDisplay(snippet: String, localStart: Int, localEnd: Int): Sn
 }
 
 @Composable
-private fun FullResults(
+internal fun FullResults(
     rows: List<SearchRow>,
     palette: ReaderPalette,
     onOpen: (SearchRow, SearchSnippet) -> Unit,
