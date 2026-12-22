@@ -235,7 +235,7 @@ pub fn refresh_edit_blocks_now(win: &Rc<WindowInner>, path: &str) {
                 tab.live_preview.clone(),
                 tab.live_preview_blocks.clone(),
                 root,
-                tab.layout_width.max(640.0),
+                win.reading_content_width_for(path, tab.is_mmd()),
                 generation,
             ))
         });

@@ -30,8 +30,14 @@ pub fn allocate_tab_id() -> u64 {
     NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+pub enum NoteNavTarget {
+    Heading(String),
+    Utf16(u64),
+}
+
 pub struct OpenNoteTab {
     pub tab_id: u64,
+    pub pane_id: super::center_split::PaneId,
     pub path: String,
     pub shared_path: Rc<RefCell<String>>,
     pub vault_root: String,
@@ -67,8 +73,7 @@ pub struct OpenNoteTab {
     pub source_mode: bool,
     pub source_loaded: bool,
     pub reading_loaded: bool,
-    pub pending_heading: Option<String>,
-    pub pending_scroll: Option<u64>,
+    pub pending_nav: Option<NoteNavTarget>,
     pub notice: gtk4::Revealer,
     pub notice_label: gtk4::Label,
     pub notice_actions: gtk4::Box,
@@ -181,7 +186,7 @@ pub struct WindowState {
     pub window_close_inflight: bool,
     pub close_gate_blocks_new_tabs: bool,
     pub frozen_file_op_paths: Vec<(String, bool)>,
-    pub queued_open_notes: Vec<(String, Option<String>)>,
+    pub queued_open_notes: Vec<(String, Option<NoteNavTarget>)>,
     pub active_tasks_close_confirmed: bool,
     pub active_tasks_prompt_inflight: bool,
     #[cfg(test)]

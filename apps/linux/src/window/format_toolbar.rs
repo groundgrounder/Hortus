@@ -140,6 +140,12 @@ impl WindowInner {
             })));
         }
 
+        let weak = Rc::downgrade(self);
+        let inline_path = Rc::clone(&shared_path);
+        blocks.set_split_focus_guard(Rc::new(move |widget| {
+            weak.upgrade()
+                .is_some_and(|win| win.focus_entered_other_pane(&inline_path.borrow(), widget))
+        }));
         blocks.set_format_toolbar_guards(
             Some(toolbar.weak_contains_widget_callback()),
             Some(toolbar.weak_popover_active_callback()),
@@ -306,6 +312,7 @@ impl WindowInner {
     /// 按显隐纯函数与当前只读/保护/IME/内层块状态同步指定标签页的底部格式工具栏。
     pub fn sync_format_toolbar_for_tab(self: &Rc<Self>, path: &str, immediate: bool) {
         let focus_open = self.focus.is_open();
+        let focused = self.focused_tab_id();
         let snapshot = {
             let st = self.state.borrow();
             if st.disposing {
@@ -319,7 +326,7 @@ impl WindowInner {
                 tab.editing,
                 tab.is_markdown(),
                 focus_open,
-                st.show_format_toolbar,
+                st.show_format_toolbar && focused == Some(tab.tab_id),
             );
             let edit = tab.edit_state.borrow();
             let is_composing = tab.live_preview.is_preedit_active()

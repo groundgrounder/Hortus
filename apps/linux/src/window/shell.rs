@@ -4,6 +4,8 @@
 
 //! 主窗口外壳、关闭解环（C-01/C-02/C-03）、库切换与关闭保护。
 
+use super::center_split::{CenterPane, CenterSplitHost};
+use super::tab_overview_overlay::TabOverviewOverlay;
 use crate::agent::{AgentPanel, ChangesPanel};
 use crate::core::{CliOptions, CommandQueue, PanelRegion, StaticToolKind};
 use crate::dock::ToolDock;
@@ -144,18 +146,17 @@ pub struct WindowInner {
     pub window: adw::ApplicationWindow,
     pub toast_overlay: adw::ToastOverlay,
     pub focus: FocusController,
-    pub tab_overview: adw::TabOverview,
+    pub(crate) tab_overview: TabOverviewOverlay,
+    pub(crate) center_splits: CenterSplitHost,
     pub chrome: TopbarChrome,
     pub window_title: adw::WindowTitle,
     pub left_split: adw::OverlaySplitView,
+    pub(super) sidebar_breakpoint: adw::Breakpoint,
     pub right_split: adw::OverlaySplitView,
     pub left_resize_handle: gtk4::Box,
     pub right_resize_handle: gtk4::Box,
     pub center_stack: gtk4::Stack,
     pub empty_status: adw::StatusPage,
-    #[cfg(test)]
-    pub tab_bar: adw::TabBar,
-    pub tab_view: adw::TabView,
     pub standalone_chrome: StandaloneChrome,
     pub folder: Option<FolderPanels>,
     pub outline_box: gtk4::Box,
@@ -246,9 +247,8 @@ impl HortusWindow {
         let toast_overlay = adw::ToastOverlay::new();
         let root_overlay = gtk4::Overlay::new();
         let focus = FocusController::new();
-        let tab_overview = adw::TabOverview::new();
-        tab_overview.set_show_start_title_buttons(false);
-        tab_overview.set_show_end_title_buttons(false);
+        let tab_overview = TabOverviewOverlay::new();
+        let center_splits = CenterSplitHost::new(is_standalone);
         let chrome = TopbarChrome::new(is_standalone);
         let window_title = adw::WindowTitle::new("Hortus", "");
         let mode_toggle_btn = gtk4::Button::builder()
@@ -282,24 +282,6 @@ impl HortusWindow {
 
         let folder = (!is_standalone).then(|| FolderPanels::new(&outline_scroll));
 
-        // 中央阅读/编辑标签区
-        let tab_view = adw::TabView::new();
-        tab_view.set_vexpand(true);
-        tab_view.set_hexpand(true);
-        let tab_bar = adw::TabBar::new();
-        tab_bar.add_css_class("inline");
-        tab_bar.add_css_class("hortus-tab-bar");
-        tab_bar.set_view(Some(&tab_view));
-        tab_bar.set_autohide(false);
-        tab_bar.set_expand_tabs(true);
-
-        let tabs_container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        tabs_container.add_css_class("hortus-content-surface");
-        tabs_container.set_vexpand(true);
-        tabs_container.set_hexpand(true);
-        tab_bar.set_hexpand(true);
-        tabs_container.append(&tab_view);
-
         let open_empty_btn = gtk4::Button::builder()
             .label(crate::i18n::tr(crate::i18n::Key::OpenFolderEllipsis))
             .action_name("win.open-vault")
@@ -320,17 +302,17 @@ impl HortusWindow {
         let center_stack = gtk4::Stack::new();
         center_stack.set_vexpand(true);
         center_stack.set_hexpand(true);
-        center_stack.add_named(&empty_status, Some("empty"));
-        center_stack.add_named(&tabs_container, Some("tabs"));
+        let empty_column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        if !is_standalone {
+            empty_column.append(&chrome.center.revealer);
+        }
+        empty_column.append(&empty_status);
+        center_stack.add_named(&empty_column, Some("empty"));
+        center_stack.add_named(&center_splits.root, Some("tabs"));
         center_stack.set_visible_child_name("empty");
 
-        let center = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        if !is_standalone {
-            center.append(&chrome.center.revealer);
-        }
-        center.append(&center_stack);
         let right_split = adw::OverlaySplitView::builder()
-            .content(&center)
+            .content(&center_stack)
             .sidebar_position(gtk4::PackType::End)
             .min_sidebar_width(MIN_SIDEBAR_WIDTH)
             .max_sidebar_width(MAX_SIDEBAR_WIDTH)
@@ -351,15 +333,9 @@ impl HortusWindow {
         } else {
             StandaloneChrome::none()
         };
-        let folder_toggles = folder.as_ref().map(|panels| {
-            chrome.build_folder(
-                &panels.tool_dock,
-                &source_mode_toggle,
-                &tab_bar,
-                &mode_toggle_btn,
-                &menu_button,
-            )
-        });
+        let folder_toggles = folder
+            .as_ref()
+            .map(|panels| chrome.build_folder(&panels.tool_dock, &menu_button));
         let placeholder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         let sidebar = |region| folder.as_ref().map(|p| p.tool_dock.region_widget(region));
         let (right_sidebar_wrap, right_resize_handle) = wrap_sidebar_with_resize_handle(
@@ -386,7 +362,7 @@ impl HortusWindow {
             .build();
 
         if is_standalone {
-            tab_bar.set_visible(false);
+            center_splits.focused().tabs.set_visible(false);
             left_split.set_enable_show_gesture(false);
             left_split.set_enable_hide_gesture(false);
             left_resize_handle.set_visible(false);
@@ -400,7 +376,7 @@ impl HortusWindow {
         ));
         breakpoint.add_setter(&left_split, "collapsed", Some(&true.to_value()));
         breakpoint.add_setter(&right_split, "collapsed", Some(&true.to_value()));
-        window.add_breakpoint(breakpoint);
+        window.add_breakpoint(breakpoint.clone());
 
         if let Some((left_toggle, right_toggle)) = &folder_toggles {
             left_split
@@ -419,11 +395,10 @@ impl HortusWindow {
             let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
             column.append(&chrome.center.revealer);
             column.append(&left_split);
-            tab_overview.set_child(Some(&column));
+            root_overlay.set_child(Some(&column));
         } else {
-            tab_overview.set_child(Some(&left_split));
+            root_overlay.set_child(Some(&left_split));
         }
-        tab_overview.set_view(Some(&tab_view));
 
         let resize_probe = gtk4::DrawingArea::new();
         resize_probe.set_can_target(false);
@@ -431,7 +406,7 @@ impl HortusWindow {
         resize_probe.set_hexpand(true);
         resize_probe.set_vexpand(true);
 
-        root_overlay.set_child(Some(&tab_overview));
+        root_overlay.add_overlay(&tab_overview.root);
         root_overlay.add_overlay(focus.root());
         root_overlay.add_overlay(&resize_probe);
         root_overlay.set_measure_overlay(&resize_probe, false);
@@ -474,17 +449,16 @@ impl HortusWindow {
             toast_overlay,
             focus,
             tab_overview,
+            center_splits,
             chrome,
             window_title,
             left_split,
+            sidebar_breakpoint: breakpoint,
             right_split,
             left_resize_handle,
             right_resize_handle,
             center_stack,
             empty_status,
-            #[cfg(test)]
-            tab_bar,
-            tab_view,
             standalone_chrome,
             folder,
             outline_box,
@@ -577,23 +551,71 @@ impl WindowInner {
                 if let Some(win) = weak.upgrade() {
                     win.send_command(WindowCommand::OpenNote {
                         relpath: path,
-                        heading: None,
+                        target: None,
                     });
                 }
             });
         }
 
+        self.bind_note_pane(&self.center_splits.focused());
+        if !self.is_standalone() {
+            self.install_last_page_drag();
+        }
+
         let weak = Rc::downgrade(self);
-        self.tab_view.connect_selected_page_notify(move |_| {
-            if let Some(win) = weak.upgrade() {
-                win.sync_active_tab_ui();
-                win.check_active_tab_width_alignment();
-                win.persist_window_session();
+        self.window.connect_fullscreened_notify(move |win| {
+            let Some(this) = weak.upgrade() else { return };
+            let fs = win.is_fullscreen();
+            this.sync_topbars_revealed();
+            if fs {
+                this.show_toast(crate::i18n::tr(
+                    crate::i18n::Key::ToastFullscreenTopBarHidden,
+                ));
             }
         });
 
         let weak = Rc::downgrade(self);
-        self.tab_view.connect_close_page(move |_, page| {
+        self.window.connect_close_request(move |_| {
+            weak.upgrade()
+                .map(|win| win.handle_window_close())
+                .unwrap_or(glib::Propagation::Proceed)
+        });
+
+        let esc_ctrl = gtk4::EventControllerKey::new();
+        let weak = Rc::downgrade(self);
+        esc_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            if let Some(win) = weak.upgrade()
+                && win.tab_overview.is_open()
+                && crate::agent::panel::is_unmodified_escape(key, mods)
+            {
+                win.set_tab_overview_open(false);
+                return glib::Propagation::Stop;
+            }
+            weak.upgrade()
+                .map(|win| win.handle_agent_escape_key(key, mods))
+                .unwrap_or(glib::Propagation::Proceed)
+        });
+        self.window.add_controller(esc_ctrl);
+
+        self.bind_format_toolbar_focus_sync();
+    }
+
+    pub(super) fn bind_note_pane(self: &Rc<Self>, pane: &Rc<CenterPane>) {
+        let id = pane.id;
+        self.install_pane_interactions(pane);
+        self.install_pane_menu(pane);
+        let weak = Rc::downgrade(self);
+        pane.view.connect_selected_page_notify(move |view| {
+            if let Some(win) = weak.upgrade()
+                && !view.is_transferring_page()
+                && !win.state.borrow().disposing
+            {
+                win.sync_split_focus();
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        pane.view.connect_close_page(move |_, page| {
             let Some(win) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
@@ -624,41 +646,21 @@ impl WindowInner {
         });
 
         let weak = Rc::downgrade(self);
-        self.tab_view.connect_page_detached(move |_, page, _| {
-            if let Some(win) = weak.upgrade() {
+        pane.view
+            .connect_page_detached(move |view, page, position| {
+                let Some(win) = weak.upgrade() else { return };
+                if view.is_transferring_page() {
+                    win.center_splits
+                        .transferring_pages
+                        .borrow_mut()
+                        .insert(page.clone(), position);
+                    win.center_splits.show_drop_zones(true);
+                    return;
+                }
+                win.remove_empty_note_pane(id);
                 win.handle_tab_closed(page);
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.window.connect_fullscreened_notify(move |win| {
-            let Some(this) = weak.upgrade() else { return };
-            let fs = win.is_fullscreen();
-            this.sync_topbars_revealed();
-            if fs {
-                this.show_toast(crate::i18n::tr(
-                    crate::i18n::Key::ToastFullscreenTopBarHidden,
-                ));
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.window.connect_close_request(move |_| {
-            weak.upgrade()
-                .map(|win| win.handle_window_close())
-                .unwrap_or(glib::Propagation::Proceed)
-        });
-
-        let esc_ctrl = gtk4::EventControllerKey::new();
-        let weak = Rc::downgrade(self);
-        esc_ctrl.connect_key_pressed(move |_, key, _, mods| {
-            weak.upgrade()
-                .map(|win| win.handle_agent_escape_key(key, mods))
-                .unwrap_or(glib::Propagation::Proceed)
-        });
-        self.window.add_controller(esc_ctrl);
-
-        self.bind_format_toolbar_focus_sync();
+                win.sync_split_focus();
+            });
     }
 
     pub fn handle_agent_escape_key(

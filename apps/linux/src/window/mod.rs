@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod actions;
+pub(crate) mod center_split;
 pub mod commands;
 pub mod edit_sync;
 pub mod file_ops;
@@ -23,6 +24,7 @@ pub mod standalone;
 pub mod state;
 pub mod tab_manager;
 pub mod tab_overview;
+mod tab_overview_overlay;
 pub mod terminal_agent;
 mod topbar_chrome;
 pub mod vault_lifecycle;
@@ -40,7 +42,7 @@ mod l19b_reading_dblclick_tests;
 #[cfg(test)]
 mod l19b_zero_jump_tests;
 #[cfg(test)]
-mod l20b_chrome_focus_tests;
+pub(crate) mod l20b_chrome_focus_tests;
 #[cfg(test)]
 mod l21_plain_text_tests;
 #[cfg(test)]
@@ -74,5 +76,7 @@ mod l31_pre_a_safety_tests;
 
 #[cfg(test)]
 mod l31a_topbar_splits_tests;
+#[cfg(test)]
+mod l31b_note_splits_tests;
 
 pub use shell::HortusWindow;

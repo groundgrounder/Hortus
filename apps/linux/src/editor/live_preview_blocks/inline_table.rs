@@ -1116,7 +1116,11 @@ impl LivePreviewBlocksController {
                     .is_some_and(|w| w.ancestor(gtk4::Popover::static_type()).is_some());
                 let inside_format_toolbar =
                     Self::is_focus_in_format_toolbar(&inner, focus_widget.as_ref());
-                !(inside_table || inside_bar || inside_popover || inside_format_toolbar)
+                !(inside_table
+                    || inside_bar
+                    || inside_popover
+                    || inside_format_toolbar
+                    || Self::focus_in_other_visible_pane(&inner, focus_widget.as_ref()))
             };
             if should_close {
                 Self::close_table_editor_inner(&inner, true, false);

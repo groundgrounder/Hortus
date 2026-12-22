@@ -183,7 +183,7 @@ impl WindowInner {
         })
     }
 
-    pub fn select_tab(&self, path: &str) -> bool {
+    pub fn select_tab(self: &Rc<Self>, path: &str) -> bool {
         let page = self
             .state
             .borrow()
@@ -191,7 +191,7 @@ impl WindowInner {
             .get(path)
             .map(|tab| tab.page.clone());
         if let Some(page) = page {
-            self.tab_view.set_selected_page(&page);
+            self.select_note_page(&page);
             self.center_stack.set_visible_child_name("tabs");
             return true;
         }

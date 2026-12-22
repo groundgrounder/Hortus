@@ -34,7 +34,7 @@ fn find_descendants_matching(
     }
 }
 
-pub(super) fn run_isolated_window(
+pub(crate) fn run_isolated_window(
     app_id: &str,
     width: i32,
     height: i32,
@@ -143,7 +143,9 @@ fn measure_three_column_bottom_ys(inner: &Rc<WindowInner>) -> (f32, f32, f32) {
         .compute_bounds(&inner.window)
         .expect("left strip bounds");
     let cb = inner
-        .tab_bar
+        .center_splits
+        .focused()
+        .tabs
         .compute_bounds(&inner.window)
         .expect("center tab bar bounds");
     let rb = right_strip
@@ -639,7 +641,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 // 5. 顶栏不渲染冗余 .hortus-mode-badge，切换编辑态与源码态时按钮图标与开关语义完好
                 let mut mode_badges = Vec::new();
                 find_descendants_matching(
-                    win.inner.chrome.center.row.upcast_ref(),
+                    win.inner.center_splits.focused().bar.row.upcast_ref(),
                     &|w| w.has_css_class("hortus-mode-badge"),
                     &mut mode_badges,
                 );

@@ -455,7 +455,7 @@ impl WindowInner {
             .get(path)
             .map(|tab| tab.page.clone());
         if let Some(page) = page {
-            self.tab_view.close_page(&page);
+            self.close_note_page(&page);
         }
     }
 
@@ -469,7 +469,7 @@ impl WindowInner {
             if disposing {
                 self.finish_closing_tab_page(&page, true);
             } else {
-                self.tab_view.close_page_finish(&page, false);
+                self.finish_closing_tab_page(&page, false);
             }
             return;
         };
@@ -486,7 +486,7 @@ impl WindowInner {
             return;
         }
         if gate_busy {
-            self.tab_view.close_page_finish(&page, false);
+            self.finish_closing_tab_page(&page, false);
             return;
         }
         let active_inline_blocks = {
@@ -520,7 +520,7 @@ impl WindowInner {
         let Some((tab_id, vault_open_gen, session, edit_state, edit_view, tab_vault_root)) =
             tab_info
         else {
-            self.tab_view.close_page_finish(&page, false);
+            self.finish_closing_tab_page(&page, false);
             return;
         };
         let tab_busy = {
@@ -528,7 +528,7 @@ impl WindowInner {
             edit.close_inflight || edit.save_inflight || edit.file_op_locked
         };
         if tab_busy {
-            self.tab_view.close_page_finish(&page, false);
+            self.finish_closing_tab_page(&page, false);
             return;
         }
         let needs_protection = session
@@ -544,7 +544,7 @@ impl WindowInner {
             let mut edit = edit_state.borrow_mut();
             if edit.close_inflight || edit.save_inflight || edit.file_op_locked {
                 drop(edit);
-                self.tab_view.close_page_finish(&page, false);
+                self.finish_closing_tab_page(&page, false);
                 return;
             }
             edit.close_inflight = true;
@@ -598,7 +598,7 @@ impl WindowInner {
                 })
             else {
                 if !win.state.borrow().disposing && win.is_page_in_tab_view(&page_bg) {
-                    win.tab_view.close_page_finish(&page_bg, false);
+                    win.finish_closing_tab_page(&page_bg, false);
                 }
                 return;
             };

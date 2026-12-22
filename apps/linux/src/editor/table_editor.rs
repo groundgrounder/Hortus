@@ -1277,7 +1277,6 @@ fn is_cursor_on_last_display_line(tv: &gtk4::TextView) -> bool {
 #[derive(Clone)]
 pub struct TableFloatingActionBar {
     root: gtk4::Box,
-    separators: [gtk4::Separator; 2],
     btn_row_above: gtk4::Button,
     btn_row_below: gtk4::Button,
     btn_row_delete: gtk4::Button,
@@ -1413,16 +1412,21 @@ impl TableFloatingActionBar {
         actions.append(&btn_align_right);
         actions.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
         actions.append(&btn_edit_source);
-        let separators = std::array::from_fn(|_| gtk4::Separator::new(gtk4::Orientation::Vertical));
-        root.append(&rows);
-        root.append(&separators[0]);
-        root.append(&columns);
-        root.append(&separators[1]);
-        root.append(&actions);
+        let groups = gtk4::FlowBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .activate_on_single_click(false)
+            .min_children_per_line(1)
+            .max_children_per_line(3)
+            .column_spacing(4)
+            .row_spacing(2)
+            .build();
+        for group in [rows, columns, actions] {
+            groups.append(&group);
+        }
+        root.append(&groups);
 
         Self {
             root,
-            separators,
             btn_row_above,
             btn_row_below,
             btn_row_delete,
@@ -1434,18 +1438,6 @@ impl TableFloatingActionBar {
             btn_align_right,
             btn_edit_source,
             suppress_align_signal,
-        }
-    }
-
-    pub(crate) fn sync_column_width(&self, width: i32) {
-        let compact = width < 420;
-        self.root.set_orientation(if compact {
-            gtk4::Orientation::Vertical
-        } else {
-            gtk4::Orientation::Horizontal
-        });
-        for separator in &self.separators {
-            separator.set_visible(!compact);
         }
     }
 
@@ -1537,7 +1529,9 @@ pub fn compute_floating_bar_rect(
     let table_right = (bounds.x() + bounds.width()).round() as i32;
 
     let (min_w, nat_w, _, _) = bar.measure(gtk4::Orientation::Horizontal, -1);
-    let bar_w = nat_w.max(min_w).max(1).min((overlay_w - 12).max(1));
+    let column =
+        (overlay_w - 2 * crate::platform::viewport::expected_edit_side_offset(overlay_w)).max(1);
+    let bar_w = nat_w.max(min_w).min(column).max(1);
     let (min_h, nat_h, _, _) = bar.measure(gtk4::Orientation::Vertical, bar_w);
     let bar_h = nat_h.max(min_h).max(1);
 

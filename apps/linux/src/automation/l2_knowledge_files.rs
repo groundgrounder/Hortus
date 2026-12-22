@@ -418,7 +418,9 @@ pub async fn run_knowledge_files_and_misc(
 
     // L5-05: 改名后的已打开标签页视口重排与定时保存闭包使用新路径
     let _ = win.select_tab("L2-被引用改名.md");
-    win.apply_relayout_width(540);
+    if let Some(tab_id) = win.focused_tab_id() {
+        win.apply_tab_relayout_width(tab_id, 540);
+    }
     let layout_w_after_rename = win
         .state
         .borrow()

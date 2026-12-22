@@ -207,9 +207,7 @@ impl WindowInner {
     }
 
     fn force_close_all_tabs(&self) {
-        let existing_pages: Vec<adw::TabPage> = (0..self.tab_view.n_pages())
-            .map(|i| self.tab_view.nth_page(i))
-            .collect();
+        let existing_pages = self.note_pages();
         {
             let mut st = self.state.borrow_mut();
             let tab_ids: Vec<u64> = st.tabs.values().map(|t| t.tab_id).collect();
@@ -219,7 +217,7 @@ impl WindowInner {
         }
         self.close_tab_overview_before_emptying();
         for page in existing_pages {
-            self.tab_view.close_page(&page);
+            self.close_note_page(&page);
         }
         self.sync_tab_actions_enabled();
     }
@@ -1254,11 +1252,13 @@ impl WindowInner {
                     st.restoring_session_snapshot = Some(restored.clone());
                 }
             }
-            for rel in &restored.tabs {
-                self.open_note_at(rel, None);
-            }
-            if let Some(sel) = restored.selected {
-                self.open_note_at(&sel, None);
+            if !self.restore_note_splits(&restored) {
+                for rel in &restored.tabs {
+                    self.open_note_at(rel, None);
+                }
+                if let Some(sel) = restored.selected {
+                    self.open_note_at(&sel, None);
+                }
             }
         } else if !pending.is_empty() {
             {

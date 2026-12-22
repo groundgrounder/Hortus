@@ -1330,7 +1330,7 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 pump_ms(160);
 
                 // 1. tab_bar.expands_tabs() == true 且三栏底线精确齐平 (<= 1.0px)
-                assert!(win.inner.tab_bar.expands_tabs());
+                assert!(win.inner.center_splits.focused().tabs.expands_tabs());
                 let left_strip = win
                     .inner
                     .panels()
@@ -1344,7 +1344,13 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                     .strip_bar_widget(PanelRegion::Right)
                     .unwrap();
                 let left_b = left_strip.compute_bounds(&win.inner.window).unwrap();
-                let center_b = win.inner.tab_bar.compute_bounds(&win.inner.window).unwrap();
+                let center_b = win
+                    .inner
+                    .center_splits
+                    .focused()
+                    .tabs
+                    .compute_bounds(&win.inner.window)
+                    .unwrap();
                 let right_b = right_strip.compute_bounds(&win.inner.window).unwrap();
                 let left_bot = left_b.y() + left_b.height();
                 let center_bot = center_b.y() + center_b.height();
@@ -1615,7 +1621,7 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 let mut toggle_buttons = Vec::new();
                 for slot in [
                     &win.inner.chrome.left_chrome_slot,
-                    &win.inner.chrome.center.row,
+                    &win.inner.center_splits.focused().bar.row,
                     &win.inner.chrome.right_chrome_slot,
                 ] {
                     find_descendants_matching(

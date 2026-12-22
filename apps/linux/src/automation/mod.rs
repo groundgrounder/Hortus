@@ -105,7 +105,7 @@ pub fn maybe_schedule_automation(win: &Rc<WindowInner>) {
     }
 
     if opts.overview {
-        let total = win.tab_view.n_pages();
+        let total = win.note_page_count();
         if total == 0 {
             win.sync_tab_actions_enabled();
             let weak_run = Rc::downgrade(win);
@@ -128,19 +128,19 @@ pub fn maybe_schedule_automation(win: &Rc<WindowInner>) {
                 return glib::ControlFlow::Break;
             }
             let current = index.get();
-            let live_total = w.tab_view.n_pages();
+            let live_total = w.note_page_count();
             if current < live_total {
-                let page = w.tab_view.nth_page(current);
-                w.tab_view.set_selected_page(&page);
+                let page = w.note_pages()[current as usize].clone();
+                w.select_note_page(&page);
                 page.child().queue_draw();
                 index.set(current + 1);
                 glib::ControlFlow::Continue
             } else {
                 w.state.borrow_mut().overview_source = None;
                 if live_total > 0 {
-                    let first = w.tab_view.nth_page(0);
-                    w.tab_view.set_selected_page(&first);
-                    w.tab_overview.set_open(true);
+                    let first = w.note_pages()[0].clone();
+                    w.select_note_page(&first);
+                    w.set_tab_overview_open(true);
                 } else {
                     w.sync_tab_actions_enabled();
                 }
@@ -367,7 +367,7 @@ mod overview_tests {
                     let hold = app_clone.hold();
                     glib::MainContext::default().spawn_local(async move {
                         let _hold = hold;
-                        // 1. 单独 --overview + 已打开笔记：必须触发并打开 TabOverview
+                        // 1. 单独 --overview + 已打开笔记：必须触发并打开 tab overview
                         let win_with_tab = HortusWindow::new_with_services(
                             &app_clone,
                             CliOptions {
@@ -381,19 +381,19 @@ mod overview_tests {
                         win_with_tab.present();
                         let opened = wait_until(4000, || {
                             win_with_tab.inner.state.borrow().automation_triggered
-                                && win_with_tab.inner.tab_view.n_pages() == 1
+                                && win_with_tab.inner.note_page_count() == 1
                                 && win_with_tab.inner.tab_overview.is_open()
                         })
                         .await;
                         assert!(
                             opened,
-                            "standalone --overview must open TabOverview when tabs exist"
+                            "standalone --overview must open tab overview when tabs exist"
                         );
                         win_with_tab.inner.close_now_clean();
                         let _ =
                             wait_until(1500, || win_with_tab.inner.state.borrow().disposing).await;
 
-                        // 2. --overview 零页场景：遵守零页保护，不得打开空 TabOverview
+                        // 2. --overview 零页场景：遵守零页保护，不得打开空 tab overview
                         let win_empty = HortusWindow::new_with_services(
                             &app_clone,
                             CliOptions {
@@ -414,10 +414,10 @@ mod overview_tests {
                             "--overview must trigger automation in empty vault"
                         );
                         glib::timeout_future(Duration::from_millis(260)).await;
-                        assert_eq!(win_empty.inner.tab_view.n_pages(), 0);
+                        assert_eq!(win_empty.inner.note_page_count(), 0);
                         assert!(
                             !win_empty.inner.tab_overview.is_open(),
-                            "--overview must not open empty TabOverview when n_pages == 0"
+                            "--overview must not open empty tab overview when n_pages == 0"
                         );
                         win_empty.inner.close_now_clean();
                         let _ = wait_until(1500, || win_empty.inner.state.borrow().disposing).await;

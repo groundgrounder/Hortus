@@ -21,11 +21,8 @@ const REFLOW_THRESHOLD_PX: i32 = 16;
 const DEBOUNCE_MS: u64 = 90;
 
 pub fn responsive_horizontal_padding(width: i32) -> i32 {
-    if width < H_PADDING_BREAKPOINT {
-        H_PADDING_NARROW * 2
-    } else {
-        H_PADDING_WIDE * 2
-    }
+    let range = (H_PADDING_WIDE - H_PADDING_NARROW) * 2;
+    H_PADDING_NARROW * 2 + (width - (H_PADDING_BREAKPOINT - range)).clamp(0, range)
 }
 
 /// 统一计算阅读列与源码编辑区居中列宽和水平留白：`(col_w, side_offset)`。
@@ -48,6 +45,23 @@ pub fn expected_edit_side_offset(width: i32) -> i32 {
         effective_reading_column_width(width, Some(READING_COLUMN_MAX_WIDTH));
     let max_side_offset = (width - 120).max(0) / 2;
     raw_side_offset.min(max_side_offset)
+}
+
+pub fn edit_column_width(view: &gtk4::TextView, fallback: i32) -> i32 {
+    let host = view
+        .ancestor(HortusEditHost::static_type())
+        .and_downcast::<HortusEditHost>();
+    if let Some(host) = host {
+        let width = host.last_allocated_size().0;
+        if width > 0 {
+            return host.content_width(width);
+        }
+    }
+    if view.width() > 0 {
+        (view.width() - view.left_margin() - view.right_margin()).max(1)
+    } else {
+        fallback.max(1)
+    }
 }
 
 type WidthCallback = Rc<dyn Fn(i32)>;

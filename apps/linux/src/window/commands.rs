@@ -10,6 +10,7 @@ use crate::services::{ConfigSnapshot, VaultRenameEvent};
 use crate::settings::SettingsPage;
 use crate::window::reading_dblclick::ReadingDoubleClickRequest;
 use crate::window::shell::WindowInner;
+use crate::window::state::NoteNavTarget;
 use hortus_ffi::SaveChoice;
 use libadwaita as adw;
 use std::rc::Rc;
@@ -17,14 +18,17 @@ use std::rc::Rc;
 pub enum WindowCommand {
     OpenNote {
         relpath: String,
-        heading: Option<String>,
+        target: Option<NoteNavTarget>,
     },
     ResolveWikilink {
         source_note: String,
         raw_target: String,
         heading: Option<String>,
     },
-    RelayoutActiveTab(i32),
+    RelayoutTab {
+        tab_id: u64,
+        avail_w: i32,
+    },
     SwitchActiveEditMode,
     ToggleSourceMode,
     ReadingDoubleClick(ReadingDoubleClickRequest),
@@ -78,13 +82,15 @@ impl WindowInner {
 
     fn handle_command(self: &Rc<Self>, cmd: WindowCommand) {
         match cmd {
-            WindowCommand::OpenNote { relpath, heading } => self.open_note_at(&relpath, heading),
+            WindowCommand::OpenNote { relpath, target } => self.open_note_target(&relpath, target),
             WindowCommand::ResolveWikilink {
                 source_note,
                 raw_target,
                 heading,
             } => self.open_note_or_resolve(&source_note, &raw_target, heading),
-            WindowCommand::RelayoutActiveTab(width) => self.apply_relayout_width(width),
+            WindowCommand::RelayoutTab { tab_id, avail_w } => {
+                self.apply_tab_relayout_width(tab_id, avail_w)
+            }
             WindowCommand::SwitchActiveEditMode => self.switch_edit_mode(),
             WindowCommand::ToggleSourceMode => self.toggle_source_mode(),
             WindowCommand::ReadingDoubleClick(req) => self.handle_reading_double_click(req),

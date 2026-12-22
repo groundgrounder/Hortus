@@ -4,8 +4,9 @@
 
 //! 标签总览治理、标签页右键菜单与走统一未保存闸门的批量关闭逻辑。
 
+use super::center_split::CenterPane;
 use crate::editor::{LivePreviewBlocksController, LivePreviewController};
-use crate::i18n::{Key, tr};
+use crate::i18n::{Key, fmt1, tr};
 use crate::window::commands::WindowCommand;
 use crate::window::shell::WindowInner;
 use crate::window::vault_lifecycle::CloseGateAction;
@@ -19,16 +20,6 @@ use std::rc::Rc;
 pub(crate) enum BatchCloseScope {
     All,
     Except(glib::WeakRef<adw::TabPage>),
-}
-
-pub fn build_tab_overview_secondary_menu() -> gio::Menu {
-    let menu = gio::Menu::new();
-    menu.append(Some(tr(Key::MenuCloseAllTabs)), Some("win.close-all-tabs"));
-    menu.append(
-        Some(tr(Key::MenuCloseTabOverview)),
-        Some("win.close-tab-overview"),
-    );
-    menu
 }
 
 pub fn build_tab_context_menu() -> gio::Menu {
@@ -49,11 +40,11 @@ impl WindowInner {
         toggle_overview.connect_activate(move |_, _| {
             if let Some(win) = weak.upgrade() {
                 let next = !win.tab_overview.is_open();
-                if win.tab_view.n_pages() == 0 {
+                if win.note_page_count() == 0 {
                     win.sync_tab_actions_enabled();
                     return;
                 }
-                win.tab_overview.set_open(next);
+                win.set_tab_overview_open(next);
             }
         });
         self.window.add_action(&toggle_overview);
@@ -63,9 +54,9 @@ impl WindowInner {
         close_overview.connect_activate(move |_, _| {
             if let Some(win) = weak.upgrade()
                 && win.tab_overview.is_open()
-                && win.tab_view.n_pages() > 0
+                && win.note_page_count() > 0
             {
-                win.tab_overview.set_open(false);
+                win.set_tab_overview_open(false);
             }
         });
         self.window.add_action(&close_overview);
@@ -79,8 +70,8 @@ impl WindowInner {
                 }
                 if win.is_standalone() {
                     win.window.close();
-                } else if let Some(page) = win.tab_view.selected_page() {
-                    win.tab_view.close_page(&page);
+                } else if let Some(page) = win.focused_view().selected_page() {
+                    win.close_note_page(&page);
                 }
             }
         });
@@ -101,7 +92,7 @@ impl WindowInner {
             if let Some(win) = weak.upgrade()
                 && let Some(page) = win.resolve_tab_menu_target()
             {
-                win.tab_view.close_page(&page);
+                win.close_note_page(&page);
             }
         });
         self.window.add_action(&tab_menu_close);
@@ -116,41 +107,100 @@ impl WindowInner {
             }
         });
         self.window.add_action(&tab_menu_close_others);
+
+        let weak = Rc::downgrade(self);
+        let split = gio::SimpleAction::new("split-note-right", None);
+        split.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade()
+                && let Some(page) = win.resolve_tab_menu_target()
+                && let Some(pane) = win.pane_of_page(&page)
+            {
+                win.split_note_page(&page, pane.id);
+            }
+        });
+        self.window.add_action(&split);
+        let weak = Rc::downgrade(self);
+        let move_tab = gio::SimpleAction::new("move-note-to-split", Some(glib::VariantTy::UINT32));
+        move_tab.connect_activate(move |_, parameter| {
+            if let Some(win) = weak.upgrade()
+                && let Some(page) = win.resolve_tab_menu_target()
+                && let Some(index) = parameter.and_then(|parameter| parameter.get::<u32>())
+            {
+                let pane = win
+                    .center_splits
+                    .panes
+                    .borrow()
+                    .get(index as usize)
+                    .cloned();
+                if let Some(pane) = pane {
+                    win.move_note_page(&page, pane.id);
+                }
+            }
+        });
+        self.window.add_action(&move_tab);
     }
 
-    pub fn install_tab_overview_and_menus(self: &Rc<Self>) {
-        let overview_menu = build_tab_overview_secondary_menu();
-        self.tab_overview.set_secondary_menu(Some(&overview_menu));
+    pub fn install_tab_overview_and_menus(&self) {
+        self.sync_tab_actions_enabled();
+    }
 
-        let tab_menu = build_tab_context_menu();
-        self.tab_view.set_menu_model(Some(&tab_menu));
-
+    pub(super) fn install_pane_menu(self: &Rc<Self>, pane: &Rc<CenterPane>) {
+        pane.view.set_menu_model(Some(&build_tab_context_menu()));
         let weak = Rc::downgrade(self);
-        self.tab_overview.connect_open_notify(move |_| {
-            if let Some(win) = weak.upgrade()
-                && !win.state.borrow().disposing
-            {
-                win.sync_tab_actions_enabled();
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.tab_view.connect_n_pages_notify(move |_| {
-            if let Some(win) = weak.upgrade()
-                && !win.state.borrow().disposing
-            {
-                win.sync_tab_actions_enabled();
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.tab_view.connect_setup_menu(move |_, page| {
+        pane.view.connect_setup_menu(move |view, page| {
             if let Some(win) = weak.upgrade() {
                 win.handle_tab_setup_menu(page);
+                if let Some(page) = page {
+                    view.set_menu_model(Some(&win.tab_context_menu(page)));
+                }
             }
         });
+        let weak = Rc::downgrade(self);
+        pane.view.connect_page_reordered(move |_, _, _| {
+            if let Some(win) = weak.upgrade() {
+                win.refresh_tab_overview();
+                win.persist_window_session();
+            }
+        });
+    }
 
-        self.sync_tab_actions_enabled();
+    fn tab_context_menu(&self, page: &adw::TabPage) -> gio::Menu {
+        if self.is_standalone() {
+            return build_tab_context_menu();
+        }
+        let menu = gio::Menu::new();
+        let section = gio::Menu::new();
+        section.append(Some(tr(Key::SplitRight)), Some("win.split-note-right"));
+        if let Some(reason) = self.tab_split_reason(page) {
+            section.append(Some(tr(reason)), Some("win.split-note-right"));
+        }
+        let owner = self.pane_of_page(page).map(|pane| pane.id);
+        for (index, pane) in self.center_splits.panes.borrow().iter().enumerate() {
+            if owner != Some(pane.id) {
+                let item = gio::MenuItem::new(Some(&fmt1(Key::MoveToSplit, index + 1)), None);
+                item.set_action_and_target_value(
+                    Some("win.move-note-to-split"),
+                    Some(&(index as u32).to_variant()),
+                );
+                section.append_item(&item);
+            }
+        }
+        menu.append_section(None, &section);
+        menu.append_section(None, &build_tab_context_menu());
+        menu
+    }
+
+    fn tab_split_reason(&self, page: &adw::TabPage) -> Option<Key> {
+        if self
+            .pane_of_page(page)
+            .is_some_and(|pane| pane.view.n_pages() <= 1)
+        {
+            Some(Key::SplitOnlyTab)
+        } else if self.split_limit_reached() {
+            Some(Key::SplitWidthUnavailable)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn handle_tab_setup_menu(self: &Rc<Self>, page: Option<&adw::TabPage>) {
@@ -190,7 +240,7 @@ impl WindowInner {
     }
 
     pub(super) fn is_page_in_tab_view(&self, page: &adw::TabPage) -> bool {
-        (0..self.tab_view.n_pages()).any(|idx| self.tab_view.nth_page(idx) == *page)
+        self.pane_of_page(page).is_some()
     }
 
     fn resolve_tab_menu_target(&self) -> Option<adw::TabPage> {
@@ -206,9 +256,20 @@ impl WindowInner {
             self.disable_folder_only_actions_for_standalone();
             return;
         }
-        let n_pages = self.tab_view.n_pages();
+        let n_pages = self.note_page_count();
         let overview_open = self.tab_overview.is_open();
-        let has_menu_target = self.resolve_tab_menu_target().is_some();
+        let menu_target = self.resolve_tab_menu_target();
+        let has_menu_target = menu_target.is_some();
+        self.set_simple_action_enabled(
+            "split-note-right",
+            menu_target
+                .as_ref()
+                .is_some_and(|p| self.tab_split_reason(p).is_none()),
+        );
+        self.set_simple_action_enabled(
+            "move-note-to-split",
+            has_menu_target && self.center_splits.panes.borrow().len() > 1,
+        );
 
         self.set_simple_action_enabled("toggle-tab-overview", n_pages > 0 || overview_open);
         self.set_simple_action_enabled("close-tab-overview", overview_open);
@@ -230,27 +291,12 @@ impl WindowInner {
     }
 
     fn close_tab_overview_immediately(&self) {
-        if self.state.borrow().disposing
-            || !self.tab_overview.is_open()
-            || self.tab_view.n_pages() == 0
-        {
-            return;
-        }
-        // libadwaita 在页数归零前同步收起总览时，跳过关闭动画可避免最后一张页随即卸载后
-        // 动画帧回调读取空 selected_page / 已销毁缩略图产生 Adwaita Critical。
-        let settings = self.tab_overview.settings();
-        let prev_animations = settings.is_gtk_enable_animations();
-        if prev_animations {
-            settings.set_gtk_enable_animations(false);
-        }
-        self.tab_overview.set_open(false);
-        if prev_animations {
-            settings.set_gtk_enable_animations(true);
-        }
+        self.tab_overview.root.set_visible(false);
+        self.sync_tab_actions_enabled();
     }
 
     pub(crate) fn close_tab_overview_before_last_page_close(&self) {
-        if self.tab_view.n_pages() == 1 {
+        if self.note_page_count() == 1 {
             self.close_tab_overview_immediately();
         }
     }
@@ -263,7 +309,9 @@ impl WindowInner {
         if confirm {
             self.close_tab_overview_before_last_page_close();
         }
-        self.tab_view.close_page_finish(page, confirm);
+        if let Some(pane) = self.pane_of_page(page) {
+            pane.view.close_page_finish(page, confirm);
+        }
     }
 
     pub fn handle_tab_closed(self: &Rc<Self>, closed_page: &adw::TabPage) {
@@ -297,6 +345,7 @@ impl WindowInner {
             tab.format_toolbar.teardown();
             if self.state.borrow().tabs.is_empty() {
                 self.center_stack.set_visible_child_name("empty");
+                self.sync_chrome_slots();
                 self.sync_source_mode_ui();
                 self.render_outline_empty(tr(Key::NoNoteOpen));
                 if !self.is_standalone() {
@@ -319,7 +368,7 @@ impl WindowInner {
     }
 
     pub fn request_close_other_tabs(self: &Rc<Self>, keep_page: adw::TabPage) {
-        if !self.is_page_in_tab_view(&keep_page) || self.tab_view.n_pages() <= 1 {
+        if !self.is_page_in_tab_view(&keep_page) || self.note_page_count() <= 1 {
             self.sync_tab_actions_enabled();
             return;
         }
@@ -364,8 +413,9 @@ impl WindowInner {
             }
         };
 
-        let target_pages_strong: Vec<adw::TabPage> = (0..self.tab_view.n_pages())
-            .map(|idx| self.tab_view.nth_page(idx))
+        let target_pages_strong: Vec<adw::TabPage> = self
+            .note_pages()
+            .into_iter()
             .filter(|page| keep_page.as_ref().is_none_or(|keep| keep != page))
             .collect();
         if target_pages_strong.is_empty() {
@@ -471,19 +521,20 @@ impl WindowInner {
             }
         }
 
-        let will_empty = pages_to_close.len() >= self.tab_view.n_pages() as usize;
+        let will_empty = pages_to_close.len() >= self.note_page_count() as usize;
         if will_empty {
             self.close_tab_overview_before_emptying();
         }
 
         for page in pages_to_close {
             if self.is_page_in_tab_view(&page) {
-                self.tab_view.close_page(&page);
+                self.close_note_page(&page);
             }
         }
 
-        if self.state.borrow().tabs.is_empty() || self.tab_view.n_pages() == 0 {
+        if self.state.borrow().tabs.is_empty() || self.note_page_count() == 0 {
             self.center_stack.set_visible_child_name("empty");
+            self.sync_chrome_slots();
             self.sync_source_mode_ui();
             self.render_outline_empty(tr(Key::NoNoteOpen));
             if !self.is_standalone() {
@@ -503,20 +554,64 @@ impl WindowInner {
     }
 
     pub fn active_tab_path(&self) -> Option<String> {
-        let page = self.tab_view.selected_page()?;
+        let id = self.focused_tab_id()?;
         self.state
             .borrow()
             .tabs
             .values()
-            .find(|t| t.page == page)
+            .find(|t| t.tab_id == id)
             .map(|t| t.path.clone())
     }
 
+    pub(crate) fn focused_tab_id(&self) -> Option<u64> {
+        let page = self.focused_view().selected_page()?;
+        self.state
+            .borrow()
+            .tabs
+            .values()
+            .find(|tab| tab.page == page)
+            .map(|tab| tab.tab_id)
+    }
+
+    pub(crate) fn visible_tab_ids(&self) -> HashSet<u64> {
+        let pages: HashSet<_> = self
+            .center_splits
+            .panes
+            .borrow()
+            .iter()
+            .filter_map(|pane| pane.view.selected_page())
+            .collect();
+        self.state
+            .borrow()
+            .tabs
+            .values()
+            .filter(|tab| pages.contains(&tab.page))
+            .map(|tab| tab.tab_id)
+            .collect()
+    }
+
     pub(super) fn visible_tab_paths(&self) -> HashSet<String> {
-        self.active_tab_path().into_iter().collect()
+        let ids = self.visible_tab_ids();
+        self.state
+            .borrow()
+            .tabs
+            .values()
+            .filter(|tab| ids.contains(&tab.tab_id))
+            .map(|tab| tab.path.clone())
+            .collect()
     }
 
     pub(crate) fn sync_tab_editor_visibility(&self, visible: &HashSet<String>) {
+        let ids: HashSet<u64> = self
+            .state
+            .borrow()
+            .tabs
+            .values()
+            .filter(|tab| visible.contains(&tab.path))
+            .map(|tab| tab.tab_id)
+            .collect();
+        let old = self.center_splits.last_visible_ids.replace(ids.clone());
+        let hidden: HashSet<_> = old.difference(&ids).copied().collect();
         let (inactive_blocks, inactive_lps): (
             Vec<LivePreviewBlocksController>,
             Vec<LivePreviewController>,
@@ -525,7 +620,7 @@ impl WindowInner {
             let mut blks = Vec::new();
             let mut lps = Vec::new();
             for t in st.tabs.values() {
-                if !visible.contains(&t.path) {
+                if hidden.contains(&t.tab_id) {
                     if t.live_preview_blocks.is_inline_editing() {
                         blks.push(t.live_preview_blocks.clone());
                     }
@@ -546,7 +641,8 @@ impl WindowInner {
 
     pub fn sync_active_tab_ui(self: &Rc<Self>) {
         let active_path = self.active_tab_path();
-        self.sync_tab_editor_visibility(&self.visible_tab_paths());
+        let visible = self.visible_tab_paths();
+        self.sync_tab_editor_visibility(&visible);
         let Some(path) = active_path else {
             self.sync_source_mode_ui();
             self.render_outline_empty(tr(Key::NoNoteOpen));
@@ -589,6 +685,8 @@ impl WindowInner {
         if !editing && let Some(completion) = completion {
             completion.hide();
         }
-        self.sync_format_toolbar_for_tab(&path, true);
+        for path in visible {
+            self.sync_format_toolbar_for_tab(&path, true);
+        }
     }
 }

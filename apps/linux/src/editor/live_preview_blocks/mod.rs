@@ -292,6 +292,7 @@ struct LivePreviewBlocksInner {
     on_repositioned_cb: RefCell<Option<Rc<dyn Fn()>>>,
     is_completion_open_cb: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     format_toolbar_widget_check: RefCell<Option<FormatWidgetCheckCb>>,
+    split_focus_guard: RefCell<Option<FormatWidgetCheckCb>>,
     format_toolbar_popover_active: RefCell<Option<FormatPopoverActiveCb>>,
     on_format_context_changed: RefCell<Option<FormatContextChangedCb>>,
     on_format_shortcut: RefCell<Option<FormatShortcutCb>>,
@@ -458,6 +459,7 @@ impl LivePreviewBlocksController {
                 on_repositioned_cb: RefCell::new(None),
                 is_completion_open_cb: RefCell::new(None),
                 format_toolbar_widget_check: RefCell::new(None),
+                split_focus_guard: RefCell::new(None),
                 format_toolbar_popover_active: RefCell::new(None),
                 on_format_context_changed: RefCell::new(None),
                 on_format_shortcut: RefCell::new(None),
@@ -823,6 +825,23 @@ impl LivePreviewBlocksController {
     /// 注册活动表格单元格内 `Ctrl+B`/`Ctrl+I` 快捷格式化路由回调。
     pub fn set_format_shortcut_callback(&self, cb: Option<FormatShortcutCb>) {
         *self.inner.on_format_shortcut.borrow_mut() = cb;
+    }
+
+    pub fn set_split_focus_guard(&self, guard: FormatWidgetCheckCb) {
+        self.inner.split_focus_guard.replace(Some(guard));
+    }
+
+    fn focus_in_other_visible_pane(
+        inner: &LivePreviewBlocksInner,
+        widget: Option<&gtk4::Widget>,
+    ) -> bool {
+        widget.is_some_and(|widget| {
+            inner
+                .split_focus_guard
+                .borrow()
+                .as_ref()
+                .is_some_and(|guard| guard(widget))
+        })
     }
 
     fn is_focus_in_format_toolbar(
@@ -1388,7 +1407,7 @@ impl LivePreviewBlocksController {
             return;
         };
         let total_lines = buffer.line_count().max(1) as usize;
-        let col_w = compute_effective_column_width(&view, payload.content_width);
+        let col_w = self.effective_column_width(payload.content_width).round() as i32;
         let host_cbs = self.inner.state.borrow().host_callbacks.clone();
         Self::preserve_viewport_inner(&self.inner);
 
@@ -2276,6 +2295,7 @@ impl LivePreviewBlocksController {
         *self.inner.on_repositioned_cb.borrow_mut() = None;
         *self.inner.is_completion_open_cb.borrow_mut() = None;
         *self.inner.format_toolbar_widget_check.borrow_mut() = None;
+        *self.inner.split_focus_guard.borrow_mut() = None;
         *self.inner.format_toolbar_popover_active.borrow_mut() = None;
         *self.inner.on_format_context_changed.borrow_mut() = None;
         *self.inner.on_format_shortcut.borrow_mut() = None;
@@ -2682,7 +2702,7 @@ impl LivePreviewBlocksController {
         let hidden = inner.live_hidden.upgrade();
         let masked = inner.live_masked.upgrade();
         let total_lines = buffer.line_count().max(1) as usize;
-        let col_w = compute_effective_column_width(&view, 640.0);
+        let col_w = inner_column_width(inner, &view);
 
         let mut owned_ranges: Vec<(usize, usize)> = Vec::new();
         let mut need_reposition = false;
@@ -2812,12 +2832,7 @@ impl LivePreviewBlocksController {
         inner.repositioning.set(true);
 
         let total_lines = buffer.line_count().max(1) as usize;
-        let content = inner.state.borrow().content_w;
-        let col_w = if content > 0 {
-            content
-        } else {
-            compute_effective_column_width(&view, 640.0)
-        };
+        let col_w = inner_column_width(inner, &view);
         let col_x = view.left_margin().max(0);
         let vis = view.visible_rect();
         let (cached_w, cached_h, old_width, font_size, rows, mut pad_tags) = {
@@ -3051,9 +3066,6 @@ impl LivePreviewBlocksController {
             st.viewport_w = width;
             st.viewport_h = height;
             st.content_w = col_w;
-            if let Some(bar) = &st.table_action_bar {
-                bar.sync_column_width(col_w);
-            }
             let mut slot_changed = false;
             let mut has_mounted = false;
             for blk in &st.blocks {
@@ -3307,12 +3319,7 @@ impl LivePreviewBlocksController {
         let Some(view) = inner.view.upgrade() else {
             return;
         };
-        let content = inner.state.borrow().content_w;
-        let col_w = if content > 0 {
-            content
-        } else {
-            compute_effective_column_width(&view, 640.0)
-        };
+        let col_w = inner_column_width(inner, &view);
         let new_bucket = quantize_width_bucket(f64::from(col_w));
 
         let (bucket_changed, needs_table_refresh, diagrams_to_relayout, embeds_to_relayout) = {
@@ -4435,13 +4442,20 @@ fn block_viewport_height(height: i32) -> i32 {
     if height > 0 { (height - 8).max(1) } else { 0 }
 }
 
-fn compute_effective_column_width(view: &gtk4::TextView, fallback: f64) -> i32 {
-    let vw = view.width();
-    if vw > 0 {
-        (vw - view.left_margin() - view.right_margin()).max(MIN_COLUMN_WIDTH_PX)
+fn inner_column_width(inner: &LivePreviewBlocksInner, view: &gtk4::TextView) -> i32 {
+    let (content, fallback) = {
+        let state = inner.state.borrow();
+        (state.content_w, state.last_col_w.max(MIN_COLUMN_WIDTH_PX))
+    };
+    if content > 0 {
+        content
     } else {
-        fallback.round().max(f64::from(MIN_COLUMN_WIDTH_PX)) as i32
+        crate::platform::viewport::edit_column_width(view, fallback)
     }
+}
+
+fn compute_effective_column_width(view: &gtk4::TextView, fallback: f64) -> i32 {
+    crate::platform::viewport::edit_column_width(view, fallback.round() as i32)
 }
 
 fn is_child_of_view(view: &gtk4::TextView, slot: &LiveBlockSlot) -> bool {

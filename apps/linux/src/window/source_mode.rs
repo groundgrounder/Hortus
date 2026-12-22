@@ -198,7 +198,7 @@ impl WindowInner {
                 } else if vp_w > 0 {
                     vp_w
                 } else {
-                    self.reading_viewport_width_hint()
+                    self.reading_viewport_width_hint(Some(&path))
                 };
                 edit_host.sync_margins_for_width(sync_w);
                 content_stack.set_visible_child_name("edit");

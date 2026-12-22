@@ -222,7 +222,7 @@ fn l22_01_manual_close_all_in_overview_auto_exits_to_empty() {
                 |h| {
                     h.open_note("Alpha.md");
                     h.open_note("Beta.md");
-                    assert_eq!(h.win.inner.tab_view.n_pages(), 2);
+                    assert_eq!(h.win.inner.note_page_count(), 2);
                     assert!(h.action_enabled("toggle-tab-overview"));
                     assert!(h.action_enabled("close-all-tabs"));
                     assert!(h.action_enabled("close-tab"));
@@ -232,10 +232,10 @@ fn l22_01_manual_close_all_in_overview_auto_exits_to_empty() {
                     assert!(h.win.inner.tab_overview.is_open());
 
                     // 关闭第 1 张：总览仍保持打开，不打断连续关闭
-                    let first_page = h.win.inner.tab_view.nth_page(0);
-                    h.win.inner.tab_view.close_page(&first_page);
+                    let first_page = h.win.inner.focused_view().nth_page(0);
+                    h.win.inner.close_note_page(&first_page);
                     assert!(
-                        pump_until(2000, || h.win.inner.tab_view.n_pages() == 1),
+                        pump_until(2000, || h.win.inner.note_page_count() == 1),
                         "first tab should close"
                     );
                     assert!(
@@ -244,10 +244,10 @@ fn l22_01_manual_close_all_in_overview_auto_exits_to_empty() {
                     );
 
                     // 关闭最后 1 张：总览自动收起并切回 empty 主界面，相关动作自动禁用
-                    let last_page = h.win.inner.tab_view.nth_page(0);
-                    h.win.inner.tab_view.close_page(&last_page);
+                    let last_page = h.win.inner.focused_view().nth_page(0);
+                    h.win.inner.close_note_page(&last_page);
                     assert!(
-                        pump_until(2000, || h.win.inner.tab_view.n_pages() == 0),
+                        pump_until(2000, || h.win.inner.note_page_count() == 0),
                         "last tab should close"
                     );
                     pump_ms(60);
@@ -284,7 +284,7 @@ fn l22_02_zero_tab_overview_guard_and_secondary_menu_exit() {
                 &[("Alpha.md", "# Alpha\n\nBody.\n")],
                 |h| {
                     // 0 标签态：动作不可用，即使直接 activate 也绝不打开空白总览
-                    assert_eq!(h.win.inner.tab_view.n_pages(), 0);
+                    assert_eq!(h.win.inner.note_page_count(), 0);
                     assert!(!h.win.inner.tab_overview.is_open());
                     assert!(!h.action_enabled("toggle-tab-overview"));
                     assert!(!h.action_enabled("close-all-tabs"));
@@ -312,30 +312,35 @@ fn l22_02_zero_tab_overview_guard_and_secondary_menu_exit() {
                     assert!(h.win.inner.tab_overview.is_open());
                     assert!(h.action_enabled("close-tab-overview"));
 
-                    let sec_menu = h
+                    let header = h
                         .win
                         .inner
                         .tab_overview
-                        .secondary_menu()
-                        .expect("tab_overview secondary_menu must be set");
-                    let mut actions = Vec::new();
-                    collect_menu_actions(sec_menu.upcast_ref(), &mut actions);
-                    assert!(
-                        actions.iter().any(|a| a == "win.close-all-tabs"),
-                        "secondary_menu missing win.close-all-tabs: {actions:?}"
+                        .root
+                        .first_child()
+                        .expect("overview header");
+                    let close_all = header
+                        .first_child()
+                        .and_downcast::<gtk4::Button>()
+                        .expect("close-all button");
+                    let close = header
+                        .last_child()
+                        .and_downcast::<gtk4::Button>()
+                        .expect("close button");
+                    assert_eq!(
+                        close_all.action_name().as_deref(),
+                        Some("win.close-all-tabs")
                     );
-                    assert!(
-                        actions
-                            .iter()
-                            .any(|a| a == "win.close-tab-overview" || a == "overview.close"),
-                        "secondary_menu missing exit overview action: {actions:?}"
+                    assert_eq!(
+                        close.action_name().as_deref(),
+                        Some("win.close-tab-overview")
                     );
 
                     // 触发退出总览动作：关闭总览并保留已打开标签
                     h.activate_win_action("close-tab-overview");
                     pump_ms(60);
                     assert!(!h.win.inner.tab_overview.is_open());
-                    assert_eq!(h.win.inner.tab_view.n_pages(), 1);
+                    assert_eq!(h.win.inner.note_page_count(), 1);
                     assert_eq!(
                         h.win.inner.center_stack.visible_child_name().as_deref(),
                         Some("tabs")
@@ -367,7 +372,7 @@ fn l22_03_close_all_tabs_clean_path_and_session_update() {
                     h.open_note("One.md");
                     h.open_note("Two.md");
                     h.open_note("Three.md");
-                    assert_eq!(h.win.inner.tab_view.n_pages(), 3);
+                    assert_eq!(h.win.inner.note_page_count(), 3);
                     assert!(!h.win.inner.state.borrow().outline_items.is_empty());
 
                     h.activate_win_action("toggle-tab-overview");
@@ -377,7 +382,7 @@ fn l22_03_close_all_tabs_clean_path_and_session_update() {
                     h.activate_win_action("close-all-tabs");
                     assert!(
                         pump_until(3000, || {
-                            h.win.inner.tab_view.n_pages() == 0
+                            h.win.inner.note_page_count() == 0
                                 && h.win.inner.state.borrow().tabs.is_empty()
                         }),
                         "all 3 tabs should close"
@@ -446,7 +451,7 @@ fn l22_04_close_all_tabs_unsaved_gate_autosave_and_failure_dialog() {
                     h.activate_win_action("close-all-tabs");
                     assert!(
                         pump_until(4000, || {
-                            h.win.inner.tab_view.n_pages() == 0
+                            h.win.inner.note_page_count() == 0
                                 && !h.win.inner.state.borrow().window_close_inflight
                         }),
                         "close-all-tabs should autosave dirty note and close all tabs"
@@ -521,7 +526,7 @@ fn l22_04_close_all_tabs_unsaved_gate_autosave_and_failure_dialog() {
                         pump_ms(80);
 
                         assert_eq!(
-                            h.win.inner.tab_view.n_pages(),
+                            h.win.inner.note_page_count(),
                             2,
                             "cancel must preserve all open tabs"
                         );
@@ -581,7 +586,7 @@ fn l22_04_close_all_tabs_unsaved_gate_autosave_and_failure_dialog() {
                         dlg2.emit_by_name::<()>("response", &[&"discard"]);
                         dlg2.force_close();
                         assert!(
-                            pump_until(4000, || h.win.inner.tab_view.n_pages() == 0),
+                            pump_until(4000, || h.win.inner.note_page_count() == 0),
                             "discard must close all target tabs"
                         );
                         pump_ms(60);
@@ -642,7 +647,7 @@ fn l22_05_close_other_tabs_context_menu_and_primary_menu() {
                     let tab_menu = h
                         .win
                         .inner
-                        .tab_view
+                        .focused_view()
                         .menu_model()
                         .expect("tab_view menu_model must be attached");
                     let mut tab_menu_actions = Vec::new();
@@ -666,7 +671,7 @@ fn l22_05_close_other_tabs_context_menu_and_primary_menu() {
                     }
                     h.open_note("OtherA.md");
                     h.open_note("OtherB.md");
-                    assert_eq!(h.win.inner.tab_view.n_pages(), 3);
+                    assert_eq!(h.win.inner.note_page_count(), 3);
 
                     let keep_page = h
                         .win
@@ -686,7 +691,7 @@ fn l22_05_close_other_tabs_context_menu_and_primary_menu() {
 
                     h.win
                         .inner
-                        .tab_view
+                        .focused_view()
                         .emit_by_name::<()>("setup-menu", &[&Some(keep_page.clone())]);
                     pump_ms(20);
                     assert!(h.action_enabled("tab-menu-close"));
@@ -694,7 +699,7 @@ fn l22_05_close_other_tabs_context_menu_and_primary_menu() {
 
                     h.activate_win_action("tab-menu-close-others");
                     assert!(
-                        pump_until(3000, || h.win.inner.tab_view.n_pages() == 1),
+                        pump_until(3000, || h.win.inner.note_page_count() == 1),
                         "close-other-tabs should close the other 2 tabs"
                     );
                     pump_ms(60);
@@ -732,11 +737,11 @@ fn l22_05_close_other_tabs_context_menu_and_primary_menu() {
                     h.activate_win_action("close-tab-overview");
                     pump_ms(50);
                     assert!(!h.win.inner.tab_overview.is_open());
-                    assert_eq!(h.win.inner.tab_view.n_pages(), 1);
+                    assert_eq!(h.win.inner.note_page_count(), 1);
 
                     // 验证右键「关闭当前标签」(win.tab-menu-close) 仅关闭右键目标页
                     h.open_note("OtherA.md");
-                    assert_eq!(h.win.inner.tab_view.n_pages(), 2);
+                    assert_eq!(h.win.inner.note_page_count(), 2);
                     let other_a_page = h
                         .win
                         .inner
@@ -749,14 +754,14 @@ fn l22_05_close_other_tabs_context_menu_and_primary_menu() {
                         .clone();
                     h.win
                         .inner
-                        .tab_view
+                        .focused_view()
                         .emit_by_name::<()>("setup-menu", &[&Some(other_a_page)]);
                     pump_ms(20);
                     assert!(h.action_enabled("tab-menu-close"));
                     h.activate_win_action("tab-menu-close");
                     assert!(
                         pump_until(2000, || {
-                            h.win.inner.tab_view.n_pages() == 1
+                            h.win.inner.note_page_count() == 1
                                 && !h.win.inner.state.borrow().tabs.contains_key("OtherA.md")
                                 && h.win.inner.state.borrow().tabs.contains_key("Keep.md")
                         }),
@@ -766,7 +771,7 @@ fn l22_05_close_other_tabs_context_menu_and_primary_menu() {
                     // 菜单关闭信号 (None) 后 idle 清理目标并禁用右键专属动作
                     h.win
                         .inner
-                        .tab_view
+                        .focused_view()
                         .emit_by_name::<()>("setup-menu", &[&None::<adw::TabPage>]);
                     pump_ms(40);
                     assert!(!h.action_enabled("tab-menu-close"));

@@ -182,7 +182,7 @@ impl WindowInner {
             diagram_engine,
             math_service,
             font_size,
-            content_width: self.reading_content_width_for(is_mmd),
+            content_width: self.reading_content_width_for(note_path, is_mmd),
             ancestors: vec![note_path.to_string()],
             parent_window: Some(self.window.clone().upcast()),
             scrolled,
@@ -354,12 +354,7 @@ impl WindowInner {
             return;
         };
 
-        let allocated = reading_viewport.last_allocated_width();
-        let content_width = if allocated > 0 {
-            f64::from(allocated)
-        } else {
-            self.reading_content_width_for(is_mmd)
-        };
+        let content_width = self.reading_content_width_for(note_path, is_mmd);
         let font_size = services.config.snapshot().font_size;
         let dark = adw::StyleManager::default().is_dark();
         let main_thread = std::thread::current().id();
@@ -415,6 +410,7 @@ impl WindowInner {
                     Arc::clone(&services.diagram_engine),
                     Arc::clone(&services.math_service),
                 );
+                let content_width = env.content_width;
                 let (on_collapse, on_scene_updated) = win.make_diagram_state_callbacks(
                     &shared_path,
                     vault_root,
@@ -517,8 +513,12 @@ impl WindowInner {
         });
     }
 
-    pub fn reading_viewport_width_hint(&self) -> i32 {
-        let tab_view_width = self.tab_view.width();
+    pub fn reading_viewport_width_hint(&self, note: Option<&str>) -> i32 {
+        let pane = note
+            .and_then(|path| self.state.borrow().tabs.get(path).map(|tab| tab.pane_id))
+            .and_then(|pane| self.center_splits.pane(pane))
+            .unwrap_or_else(|| self.center_splits.focused());
+        let tab_view_width = pane.view.width();
         if tab_view_width > 160 {
             return tab_view_width;
         }
@@ -535,25 +535,32 @@ impl WindowInner {
         if self.right_split.shows_sidebar() && !self.right_split.is_collapsed() {
             content -= self.current_sidebar_width(crate::core::PanelRegion::Right);
         }
-        content.round().max(260.0) as i32
+        let panes = self.center_splits.panes.borrow();
+        let width = if self.center_splits.root.width() > 0 {
+            f64::from(self.center_splits.root.width())
+        } else {
+            content
+        };
+        let width = width - self.center_splits.handle_width() * (panes.len() - 1) as f64;
+        let weight: f64 = panes.iter().map(|pane| pane.weight.get()).sum();
+        (width * pane.weight.get() / weight)
+            .round()
+            .max(super::center_split::MIN_NOTE_PANE_WIDTH) as i32
     }
 
-    pub fn reading_content_width_for(&self, is_mmd: bool) -> f64 {
+    pub fn reading_content_width_for(&self, note_path: &str, is_mmd: bool) -> f64 {
         let max_w = (!is_mmd).then_some(READING_COLUMN_MAX_WIDTH);
         let viewport_alloc = self
-            .active_tab_path()
-            .and_then(|path| {
-                let st = self.state.borrow();
-                st.tabs
-                    .get(&path)
-                    .filter(|tab| tab.is_mmd() == is_mmd)
-                    .map(|tab| tab.reading_viewport.last_allocated_width())
-            })
-            .unwrap_or(0);
+            .state
+            .borrow()
+            .tabs
+            .get(note_path)
+            .filter(|tab| tab.reading_viewport.is_mapped())
+            .map_or(0, |tab| tab.reading_viewport.last_allocated_width());
         if viewport_alloc > 0 {
             return f64::from(viewport_alloc);
         }
-        let vp_w = self.reading_viewport_width_hint();
+        let vp_w = self.reading_viewport_width_hint(Some(note_path));
         let (col_w, _) = effective_reading_column_width(vp_w, max_w);
         f64::from(col_w)
     }
@@ -576,21 +583,15 @@ impl WindowInner {
         }
     }
 
-    pub fn apply_relayout_width(self: &Rc<Self>, avail_w: i32) {
-        let Some(path) = self.active_tab_path() else {
-            return;
-        };
-        self.apply_tab_relayout_width(&path, avail_w);
-    }
-
-    pub(super) fn apply_tab_relayout_width(&self, path: &str, avail_w: i32) {
+    pub(crate) fn apply_tab_relayout_width(&self, tab_id: u64, avail_w: i32) {
         let target = f64::from(avail_w);
-        let (loaded, using_edit_surface, current, viewport) = {
+        let (path, loaded, using_edit_surface, current, viewport) = {
             let st = self.state.borrow();
-            let Some(tab) = st.tabs.get(path) else {
+            let Some(tab) = st.tab_by_identity(tab_id, st.vault_open_gen, None) else {
                 return;
             };
             (
+                tab.path.clone(),
                 tab.reading_loaded,
                 tab.editing || tab.source_mode,
                 tab.layout_width,
@@ -607,7 +608,7 @@ impl WindowInner {
         if current > 0.0 && (target - current).abs() < 16.0 && !(first_settle && target < current) {
             return;
         }
-        self.relayout_reading_width(path, target);
+        self.relayout_reading_width(&path, target);
     }
 
     pub fn check_active_tab_width_alignment(self: &Rc<Self>) {
@@ -853,7 +854,7 @@ impl WindowInner {
             } else if vp_w > 0 {
                 vp_w
             } else {
-                self.reading_viewport_width_hint()
+                self.reading_viewport_width_hint(Some(&path))
             };
             edit_host.sync_margins_for_width(sync_w);
         }

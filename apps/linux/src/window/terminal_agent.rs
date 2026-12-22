@@ -121,7 +121,7 @@ impl WindowInner {
                 if let Some(win) = weak_open.upgrade() {
                     win.send_command(WindowCommand::OpenNote {
                         relpath,
-                        heading: None,
+                        target: None,
                     });
                 }
             }),

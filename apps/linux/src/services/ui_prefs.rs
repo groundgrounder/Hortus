@@ -450,6 +450,123 @@ pub fn save_group_weights(path: &Path, weights: &GroupWeights) -> Result<(), Str
     atomic_write_prefs(path, &(lines.join("\n") + "\n"))
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedNotePane {
+    pub tabs: Vec<String>,
+    pub selected: Option<String>,
+    pub weight: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedNoteSplits {
+    pub panes: Vec<SavedNotePane>,
+    pub focused: usize,
+}
+
+impl SavedNoteSplits {
+    pub fn matches_session(&self, tabs: &[String]) -> bool {
+        let flattened: Vec<_> = self
+            .panes
+            .iter()
+            .flat_map(|pane| pane.tabs.iter())
+            .collect();
+        self.panes.len() > 1
+            && self.focused < self.panes.len()
+            && flattened.iter().copied().eq(tabs.iter())
+            && flattened
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == tabs.len()
+            && self.panes.iter().all(|pane| {
+                !pane.tabs.is_empty()
+                    && pane.weight.is_finite()
+                    && pane.weight > 0.0
+                    && pane.weight <= 1.0
+                    && pane
+                        .selected
+                        .as_ref()
+                        .is_some_and(|selected| pane.tabs.contains(selected))
+            })
+    }
+}
+
+const NOTE_SPLITS: &str = "note_split_layouts";
+type NoteSplitLayouts = std::collections::BTreeMap<String, SavedNoteSplits>;
+
+fn split_assignment(raw: &str) -> Option<(usize, &str)> {
+    raw.lines()
+        .map(strip_unquoted_comment)
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .enumerate()
+        .find_map(|(index, line)| {
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            (unquote_toml_string(key).unwrap_or(key) == NOTE_SPLITS)
+                .then_some((index, value.trim()))
+        })
+}
+
+fn decode_note_splits(value: &str) -> Result<NoteSplitLayouts, serde_json::Error> {
+    let data: String = serde_json::from_str(value)?;
+    serde_json::from_str(&data)
+}
+
+pub(crate) fn load_note_splits(core: &WorkspaceCore, vault_root: &Path) -> Option<SavedNoteSplits> {
+    let path = linux_prefs_path_with_core(core)?;
+    let raw = read_valid_prefs(&path).ok()?;
+    let (_, value) = split_assignment(&raw)?;
+    let key = std::fs::canonicalize(vault_root).ok()?;
+    decode_note_splits(value).ok()?.remove(key.to_str()?)
+}
+
+pub(crate) fn save_note_splits(
+    core: &WorkspaceCore,
+    vault_root: &Path,
+    splits: Option<SavedNoteSplits>,
+    automation: bool,
+) -> Result<(), String> {
+    if should_block_automation_config_write(automation, Some(core)) {
+        return Ok(());
+    }
+    let Some(path) = linux_prefs_path_with_core(core) else {
+        return Ok(());
+    };
+    let canonical = std::fs::canonicalize(vault_root).map_err(|err| err.to_string())?;
+    let Some(key) = canonical.to_str() else {
+        return Ok(());
+    };
+    let _guard = PrefsFileLock::acquire(&path)?;
+    let raw = read_valid_prefs(&path)?;
+    let assignment = split_assignment(&raw);
+    let mut layouts = assignment
+        .map(|(_, value)| decode_note_splits(value))
+        .transpose()
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    if layouts.get(key) == splits.as_ref() {
+        return Ok(());
+    }
+    if let Some(splits) = splits {
+        layouts.insert(key.to_owned(), splits);
+    } else {
+        layouts.remove(key);
+    }
+    let data = serde_json::to_string(&layouts).map_err(|err| err.to_string())?;
+    let value = serde_json::to_string(&data).map_err(|err| err.to_string())?;
+    let mut line = format!("{NOTE_SPLITS} = {value}");
+    let mut lines = raw.lines().collect::<Vec<_>>();
+    if let Some((index, _)) = assignment {
+        let original = lines[index];
+        line.push_str(&original[strip_unquoted_comment(original).trim_end().len()..]);
+        lines[index] = &line;
+    } else {
+        lines.insert(0, &line);
+    }
+    atomic_write_prefs(&path, &(lines.join("\n") + "\n"))
+}
+
 pub fn save_show_format_toolbar_to(path: &Path, show: bool) -> Result<(), String> {
     let _guard = PrefsFileLock::acquire(path)?;
     let raw = read_valid_prefs(path)?;

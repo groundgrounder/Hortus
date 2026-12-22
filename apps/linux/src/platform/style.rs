@@ -116,6 +116,43 @@ pub(crate) const BASE_CSS: &str = r#"
     border-radius: 8px;
 }
 
+.hortus-note-pane.multi-pane.focused .hortus-col-topbar {
+    background-color: alpha(@accent_bg_color, 0.10);
+}
+
+.hortus-note-pane.multi-pane.focused .hortus-tab-bar tab:selected {
+    box-shadow: inset 0 -2px @accent_color;
+}
+
+.hortus-note-pane.multi-pane:not(.focused) .hortus-tab-bar tab {
+    color: alpha(currentColor, 0.72);
+}
+
+.hortus-edge-split-drop {
+    padding: 0 8px;
+    border-left: 2px solid @accent_color;
+    background-color: alpha(@accent_bg_color, 0.22);
+}
+
+.hortus-tab-overview {
+    background-color: @view_bg_color;
+    color: @view_fg_color;
+}
+
+.hortus-overview-header {
+    padding: 5px 10px;
+    box-shadow: inset 0 -1px alpha(currentColor, 0.12);
+}
+
+.hortus-overview-card {
+    border-radius: 9px;
+    background-color: alpha(currentColor, 0.045);
+}
+
+.hortus-overview-card.selected {
+    background-color: alpha(@accent_bg_color, 0.10);
+}
+
 .hortus-content-surface {
     background-color: @view_bg_color;
     color: @view_fg_color;

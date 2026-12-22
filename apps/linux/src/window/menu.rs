@@ -81,7 +81,7 @@ impl WindowInner {
                     if let Some((view, editable)) = unlock {
                         view.set_editable(editable);
                     }
-                    win.tab_view.close_page_finish(&page, false);
+                    win.finish_closing_tab_page(&page, false);
                 }
             }
         });

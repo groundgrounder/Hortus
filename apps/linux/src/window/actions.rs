@@ -501,12 +501,9 @@ impl WindowInner {
             .set_on_open(Rc::new(move |path, start| {
                 if let Some(win) = weak.upgrade() {
                     win.send_command(WindowCommand::OpenNote {
-                        relpath: path.clone(),
-                        heading: None,
+                        relpath: path,
+                        target: start.map(super::state::NoteNavTarget::Utf16),
                     });
-                    if let Some(start) = start {
-                        win.pending_scroll_to(&path, start);
-                    }
                 }
             }));
         let weak = Rc::downgrade(self);
@@ -516,7 +513,7 @@ impl WindowInner {
                 if let Some(win) = weak.upgrade() {
                     win.send_command(WindowCommand::OpenNote {
                         relpath: path,
-                        heading: None,
+                        target: None,
                     });
                 }
             }));
@@ -526,12 +523,9 @@ impl WindowInner {
             .set_on_open(Rc::new(move |path, start| {
                 if let Some(win) = weak.upgrade() {
                     win.send_command(WindowCommand::OpenNote {
-                        relpath: path.clone(),
-                        heading: None,
+                        relpath: path,
+                        target: start.map(super::state::NoteNavTarget::Utf16),
                     });
-                    if let Some(start) = start {
-                        win.pending_scroll_to(&path, start);
-                    }
                 }
             }));
         let weak = Rc::downgrade(self);
@@ -541,7 +535,7 @@ impl WindowInner {
                 if let Some(win) = weak.upgrade() {
                     win.send_command(WindowCommand::OpenNote {
                         relpath: path,
-                        heading: None,
+                        target: None,
                     });
                 }
             }));
@@ -554,20 +548,6 @@ impl WindowInner {
         self.panels().quick_open.set_handle(Arc::clone(handle));
         for tab in self.state.borrow().tabs.values() {
             tab.completion.set_handle(Arc::clone(handle));
-        }
-    }
-
-    fn pending_scroll_to(&self, path: &str, offset: u64) {
-        let loaded = self
-            .state
-            .borrow()
-            .tabs
-            .get(path)
-            .is_some_and(|tab| tab.source_loaded);
-        if loaded {
-            self.scroll_to_utf16_offset(path, offset);
-        } else if let Some(tab) = self.state.borrow_mut().tabs.get_mut(path) {
-            tab.pending_scroll = Some(offset);
         }
     }
 

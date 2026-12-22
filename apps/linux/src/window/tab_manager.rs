@@ -33,16 +33,28 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::state::NoteNavTarget;
+
 impl WindowInner {
     pub fn open_note_at(self: &Rc<Self>, relpath: &str, heading: Option<String>) {
+        self.open_note_target(relpath, heading.map(NoteNavTarget::Heading));
+    }
+
+    pub fn open_note_target(self: &Rc<Self>, relpath: &str, mut target: Option<NoteNavTarget>) {
         {
             let mut st = self.state.borrow_mut();
             if st.disposing {
                 return;
             }
             if st.close_gate_blocks_new_tabs || st.is_path_frozen_for_file_op(relpath) {
-                if !st.queued_open_notes.iter().any(|(p, _)| p == relpath) {
-                    st.queued_open_notes.push((relpath.to_string(), heading));
+                if let Some((_, pending)) =
+                    st.queued_open_notes.iter_mut().find(|(p, _)| p == relpath)
+                {
+                    if target.is_some() {
+                        *pending = target;
+                    }
+                } else {
+                    st.queued_open_notes.push((relpath.to_string(), target));
                 }
                 return;
             }
@@ -51,15 +63,20 @@ impl WindowInner {
             let mut st = self.state.borrow_mut();
             if let Some(tab) = st.tabs.get_mut(relpath) {
                 let page = tab.page.clone();
-                let loaded = tab.reading_loaded;
-                if let Some(ref h) = heading {
-                    tab.pending_heading = Some(h.clone());
+                if target.is_some() {
+                    tab.pending_nav = target.take();
                 }
+                let nav_now = if tab.source_loaded {
+                    tab.pending_nav.take()
+                } else {
+                    None
+                };
                 drop(st);
-                self.tab_view.set_selected_page(&page);
+                self.select_note_page(&page);
                 self.center_stack.set_visible_child_name("tabs");
-                if loaded && let Some(ref h) = heading {
-                    self.scroll_to_heading_title(relpath, h);
+                self.sync_chrome_slots();
+                if let Some(target) = nav_now {
+                    self.navigate_note(relpath, target);
                 }
                 true
             } else {
@@ -85,7 +102,7 @@ impl WindowInner {
             file_kind,
             syntax_language,
             vault_handle.as_ref(),
-            heading,
+            target,
             &services,
         );
 
@@ -225,6 +242,13 @@ impl WindowInner {
         });
     }
 
+    fn navigate_note(&self, path: &str, target: NoteNavTarget) {
+        match target {
+            NoteNavTarget::Heading(heading) => self.scroll_to_heading_title(path, &heading),
+            NoteNavTarget::Utf16(offset) => self.scroll_to_utf16_offset(path, offset),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn create_note_tab_shell(
         self: &Rc<Self>,
@@ -233,11 +257,12 @@ impl WindowInner {
         file_kind: FileKind,
         syntax_language: Option<&'static str>,
         vault_handle: Option<&Arc<hortus_ffi::VaultHandle>>,
-        heading: Option<String>,
+        nav_target: Option<NoteNavTarget>,
         services: &Arc<crate::services::AppServices>,
     ) -> (u64, u64, f64) {
         let is_standalone = self.is_standalone();
         let is_mmd = file_kind == FileKind::Mermaid;
+        let tab_id = allocate_tab_id();
         let content_stack = gtk4::Stack::new();
         content_stack.set_hhomogeneous(false);
         content_stack.set_vhomogeneous(false);
@@ -259,15 +284,9 @@ impl WindowInner {
         reading_viewport.set_child(Some(&reading_slot));
         {
             let weak = Rc::downgrade(self);
-            let shared_vp = Rc::clone(&shared_path);
             reading_viewport.connect_relayout_width(move |avail_w| {
                 if let Some(win) = weak.upgrade() {
-                    let path = shared_vp.borrow().clone();
-                    if win.active_tab_path().as_deref() == Some(path.as_str()) {
-                        win.send_command(WindowCommand::RelayoutActiveTab(avail_w));
-                    } else {
-                        win.apply_tab_relayout_width(&path, avail_w);
-                    }
+                    win.send_command(WindowCommand::RelayoutTab { tab_id, avail_w });
                 }
             });
         }
@@ -341,7 +360,7 @@ impl WindowInner {
         let edit_buffer = gtk4::TextBuffer::new(Some(&tag_table));
         edit_buffer.set_enable_undo(true);
         edit_buffer.set_text(crate::i18n::tr(crate::i18n::Key::RenderingReading));
-        let initial_vp_w = self.reading_viewport_width_hint();
+        let initial_vp_w = self.reading_viewport_width_hint(None);
         let (_, initial_side_offset) =
             effective_reading_column_width(initial_vp_w, Some(READING_COLUMN_MAX_WIDTH));
         let edit_view = gtk4::TextView::builder()
@@ -499,7 +518,17 @@ impl WindowInner {
         }
         let page_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         page_wrap.append(&notice);
-        page_wrap.append(find.root());
+        let find_viewport = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .propagate_natural_height(true)
+            .child(find.root())
+            .build();
+        find.root()
+            .bind_property("search-mode-enabled", &find_viewport, "visible")
+            .sync_create()
+            .build();
+        page_wrap.append(&find_viewport);
         page_wrap.append(&content_stack);
 
         let tab_overlay = gtk4::Overlay::new();
@@ -516,7 +545,8 @@ impl WindowInner {
             completion.set_handle(Arc::clone(handle));
         }
 
-        let page = self.tab_view.append(&tab_overlay);
+        let pane = self.center_splits.focused();
+        let page = pane.view.append(&tab_overlay);
         let file_title = Path::new(relpath)
             .file_name()
             .and_then(|n| n.to_str())
@@ -524,7 +554,6 @@ impl WindowInner {
         page.set_title(file_title);
         page.set_tooltip(relpath);
 
-        let tab_id = allocate_tab_id();
         let mut init_edit = EditState::new(relpath);
         init_edit.file_kind = file_kind;
         init_edit.syntax_language = syntax_language;
@@ -535,6 +564,7 @@ impl WindowInner {
                 relpath.to_string(),
                 OpenNoteTab {
                     tab_id,
+                    pane_id: pane.id,
                     path: relpath.to_string(),
                     shared_path,
                     vault_root: vault_root.to_string(),
@@ -564,8 +594,7 @@ impl WindowInner {
                     source_mode: false,
                     source_loaded: false,
                     reading_loaded: false,
-                    pending_heading: heading,
-                    pending_scroll: None,
+                    pending_nav: nav_target,
                     notice,
                     notice_label,
                     notice_actions,
@@ -584,10 +613,11 @@ impl WindowInner {
             st.vault_open_gen
         };
         self.bind_format_toolbar_for_tab(relpath);
-        self.tab_view.set_selected_page(&page);
+        self.select_note_page(&page);
         self.center_stack.set_visible_child_name("tabs");
+        self.sync_chrome_slots();
         self.sync_active_tab_ui();
-        let content_width = self.reading_content_width_for(is_mmd);
+        let content_width = self.reading_content_width_for(relpath, is_mmd);
         (tab_id, vault_open_gen, content_width)
     }
 
@@ -760,7 +790,7 @@ impl WindowInner {
         clear_box(&reading_slot);
         reading_slot.append(&surface.root);
         let default_edit = services.config.snapshot().default_view == "editing";
-        let (pending_heading, pending_scroll, viewport, old, edit_launch) = {
+        let (has_pending_nav, viewport, old, edit_launch) = {
             let mut st = self.state.borrow_mut();
             let view_override = if st.initial_tab_views_open_gen == vault_open_gen {
                 st.initial_tab_views.remove(rel)
@@ -801,8 +831,7 @@ impl WindowInner {
                 tab.edit_view.set_cursor_visible(false);
             }
             (
-                tab.pending_heading.take(),
-                tab.pending_scroll.take(),
+                tab.pending_nav.is_some(),
                 tab.reading_viewport.clone(),
                 (old_reading, old_diagrams),
                 if want_edit {
@@ -825,13 +854,13 @@ impl WindowInner {
             } else if viewport.width() > 0 {
                 viewport.width()
             } else {
-                self.reading_viewport_width_hint()
+                self.reading_viewport_width_hint(Some(rel))
             };
             host.sync_margins_for_width(sync_w);
             stack.set_visible_child_name("edit");
             blocks.schedule_reposition();
             self.sync_active_tab_ui();
-            if pending_heading.is_none() && pending_scroll.is_none() {
+            if !has_pending_nav {
                 let _ = (&edit_buffer, &edit_scrolled);
                 crate::window::mode_anchor::launch_edit_anchor_sync(
                     self,
@@ -863,16 +892,21 @@ impl WindowInner {
         self.sync_format_toolbar_for_tab(rel, true);
         self.persist_window_session();
 
-        if pending_heading.is_some() || pending_scroll.is_some() {
-            let weak_h = Rc::downgrade(self);
-            let rel_h = rel.to_string();
+        if has_pending_nav {
+            let weak = Rc::downgrade(self);
             glib::idle_add_local_once(move || {
-                let Some(win) = weak_h.upgrade() else { return };
-                if let Some(h) = pending_heading {
-                    win.scroll_to_heading_title(&rel_h, &h);
-                }
-                if let Some(offset) = pending_scroll {
-                    win.scroll_to_utf16_offset(&rel_h, offset);
+                let Some(win) = weak.upgrade() else { return };
+                let target = win
+                    .state
+                    .borrow_mut()
+                    .tab_by_identity_mut(tab_id, vault_open_gen, None)
+                    .and_then(|tab| {
+                        tab.pending_nav
+                            .take()
+                            .map(|target| (tab.path.clone(), target))
+                    });
+                if let Some((path, target)) = target {
+                    win.navigate_note(&path, target);
                 }
             });
         }

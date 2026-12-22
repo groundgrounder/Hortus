@@ -262,12 +262,10 @@ impl WindowInner {
         }
         drop(st);
         let selected = self.active_tab_path();
-        let n_pages = self.tab_view.n_pages();
         let st = self.state.borrow();
         let mut tabs = Vec::new();
         let mut views = HashMap::new();
-        for idx in 0..n_pages {
-            let page = self.tab_view.nth_page(idx);
+        for page in self.note_pages() {
             if let Some((rel, tab)) = st.tabs.iter().find(|(_, t)| t.page == page) {
                 tabs.push(rel.clone());
                 views.insert(
@@ -364,8 +362,31 @@ impl WindowInner {
         if services.windows.any_window_suppressing_session_save() {
             return;
         }
+        self.persist_note_splits(&services);
         let entries = services.windows.collect_session_entries();
         write_session_entries_to_core(&services.core, &entries);
+    }
+
+    fn persist_note_splits(&self, services: &AppServices) {
+        if !self.center_splits.transferring_pages.borrow().is_empty() {
+            return;
+        }
+        let vault = {
+            let st = self.state.borrow();
+            if st.vault_switch_lock_gen.is_some() {
+                return;
+            }
+            st.vault_root()
+        };
+        let Some(vault) = vault else { return };
+        if let Err(err) = crate::services::ui_prefs::save_note_splits(
+            &services.core,
+            Path::new(&vault),
+            self.capture_note_splits(),
+            self.is_automation_mode(),
+        ) {
+            eprintln!("hortus: saving note split layout: {err}");
+        }
     }
 
     pub fn persist_session_before_close(&self) {
@@ -376,6 +397,7 @@ impl WindowInner {
         let Some(services) = services else {
             return;
         };
+        self.persist_note_splits(&services);
         let all = services.windows.collect_session_entries();
         let my_entry = self.build_session_entry();
         let others: Vec<WindowSessionEntry> = if all.len() > 1 {

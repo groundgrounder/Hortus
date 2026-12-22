@@ -10,13 +10,15 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::graphene;
 use gtk4::prelude::*;
+use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub const MIN_SIDEBAR_WIDTH: f64 = 180.0;
 pub const MAX_SIDEBAR_WIDTH: f64 = 480.0;
 pub const DEFAULT_SIDEBAR_WIDTH: f64 = 280.0;
-pub const MIN_CENTER_CONTENT_WIDTH: f64 = 260.0;
+#[cfg(test)]
+pub const MIN_CENTER_CONTENT_WIDTH: f64 = super::center_split::MIN_NOTE_PANE_WIDTH;
 const COLLAPSED_CENTER_RESERVE: f64 = 64.0;
 const HANDLE_HIT_WIDTH: i32 = 6;
 const HANDLE_LINE_WIDTH: i32 = 2;
@@ -150,7 +152,21 @@ impl WindowInner {
     }
 
     fn min_center_width(&self) -> f64 {
-        MIN_CENTER_CONTENT_WIDTH
+        self.center_splits.min_width()
+    }
+
+    pub(super) fn sync_note_sidebar_budget(self: &Rc<Self>) {
+        if self.is_standalone() || self.state.borrow().disposing {
+            return;
+        }
+        let threshold = (self.min_center_width() + 2.0 * MIN_SIDEBAR_WIDTH).max(819.0);
+        self.sidebar_breakpoint
+            .set_condition(Some(&adw::BreakpointCondition::new_length(
+                adw::BreakpointConditionLengthType::MaxWidth,
+                threshold,
+                adw::LengthUnit::Px,
+            )));
+        self.reapply_sidebar_widths();
     }
 
     fn sidebar_container_width(&self) -> f64 {

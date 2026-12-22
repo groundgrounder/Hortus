@@ -71,8 +71,7 @@ pub fn execute_smoke_checks(win: &Rc<WindowInner>, smoke_path: PathBuf) {
     };
 
     let mut open_tabs = Vec::new();
-    for idx in 0..win.tab_view.n_pages() {
-        let page = win.tab_view.nth_page(idx);
+    for page in win.note_pages() {
         let facts = {
             let st = win.state.borrow();
             st.tabs
@@ -130,10 +129,10 @@ pub fn execute_smoke_checks(win: &Rc<WindowInner>, smoke_path: PathBuf) {
             (0.0, 0.0, false)
         };
 
-    win.tab_overview.set_open(true);
+    win.set_tab_overview_open(true);
     let tab_overview_opened = win.tab_overview.is_open();
-    let tab_overview_listed_count = win.tab_view.n_pages() as usize;
-    win.tab_overview.set_open(false);
+    let tab_overview_listed_count = win.tab_overview.card_count();
+    win.set_tab_overview_open(false);
 
     win.set_topbars_revealed(false);
     let top_bar_hidden_ok = !win.topbars_revealed();

@@ -315,6 +315,7 @@ impl WindowInner {
         let weak_link = Rc::downgrade(self);
         let weak_export = Rc::downgrade(self);
         let weak_exit = Rc::downgrade(self);
+        let return_pane = self.center_splits.focused_pane.get();
         let rel_collapse = note_path.to_string();
         let rel_link = note_path.to_string();
         self.focus.open(
@@ -348,7 +349,9 @@ impl WindowInner {
                     }
                 }),
                 on_exit: Rc::new(move || {
-                    let _ = weak_exit.upgrade();
+                    if let Some(win) = weak_exit.upgrade() {
+                        win.restore_note_pane_focus(return_pane);
+                    }
                 }),
             },
         );

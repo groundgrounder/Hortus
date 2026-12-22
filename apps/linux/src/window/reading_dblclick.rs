@@ -280,7 +280,7 @@ impl WindowInner {
         if self.focus.is_open() || self.tab_overview.is_open() {
             return;
         }
-        if self.active_tab_path().as_deref() != Some(req.note_path.as_str()) {
+        if !self.focus_visible_note(&req.note_path) {
             return;
         }
 
@@ -349,7 +349,7 @@ impl WindowInner {
         } else if vp_w > 0 {
             vp_w
         } else {
-            self.reading_viewport_width_hint()
+            self.reading_viewport_width_hint(Some(&req.note_path))
         };
         edit_host.sync_margins_for_width(sync_w);
         let total_chars = edit_buffer.char_count().max(0) as usize;
@@ -465,7 +465,7 @@ impl WindowInner {
         if self.focus.is_open() || self.tab_overview.is_open() {
             return false;
         }
-        if self.active_tab_path().as_deref() != Some(path) {
+        if !self.focus_visible_note(path) {
             return false;
         }
 

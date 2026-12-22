@@ -51,6 +51,12 @@ fn check_slots(win: &HortusWindow) {
     let w = &win.inner;
     let chrome = &w.chrome;
     let sides = chrome.sides.as_ref().unwrap();
+    let note_pane = w.center_splits.focused();
+    let center = if w.note_page_count() == 0 {
+        &chrome.center.row
+    } else {
+        &note_pane.bar.row
+    };
     for (i, split, slot) in [
         (0, &w.left_split, &chrome.left_chrome_slot),
         (1, &w.right_split, &chrome.right_chrome_slot),
@@ -58,7 +64,7 @@ fn check_slots(win: &HortusWindow) {
         let host = if split.shows_sidebar() && !split.is_collapsed() {
             &sides[i].row
         } else {
-            &chrome.center.row
+            center
         };
         assert_eq!(slot.parent().as_ref(), Some(host.upcast_ref()));
         assert_eq!(
@@ -102,7 +108,8 @@ fn l31a_topbars_slots_and_drawers() {
         ] {
             mgr.set_color_scheme(scheme);
             pump_ms(200);
-            for bar in [l, &c.center, r] {
+            let pane = w.center_splits.focused();
+            for bar in [l, &pane.bar, r] {
                 let bounds = bar.row.compute_bounds(&w.window).unwrap();
                 eprintln!("L31a {scene} {bounds:?}");
                 assert!(bounds.y().abs() <= 1. && (bounds.height() - 44.).abs() <= 1.);
@@ -120,10 +127,10 @@ fn l31a_topbars_slots_and_drawers() {
         );
         assert_eq!(
             w.source_mode_toggle.next_sibling(),
-            Some(w.tab_bar.clone().upcast())
+            Some(w.center_splits.focused().tabs.clone().upcast())
         );
         assert_eq!(
-            w.tab_bar.next_sibling(),
+            w.center_splits.focused().tabs.next_sibling(),
             Some(w.mode_toggle_btn.clone().upcast())
         );
         for (left, right) in [(false, true), (true, false), (false, false)] {
@@ -157,7 +164,7 @@ fn l31a_topbars_slots_and_drawers() {
         pump_ms(60);
         w.sync_topbars_revealed();
         assert!(!w.topbars_revealed() && !c.center.revealer.reveals_child());
-        assert_eq!(w.focus.root().parent(), w.tab_overview.parent());
+        assert_eq!(w.focus.root().parent(), w.tab_overview.root.parent());
         w.set_topbars_revealed(true);
 
         let tmp = tempfile::tempdir().unwrap();

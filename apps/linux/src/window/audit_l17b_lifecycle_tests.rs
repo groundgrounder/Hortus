@@ -169,13 +169,13 @@ fn l17b_f03_request_close_tab_missing_entry_no_refcell_panic() {
 
             TestWindowHarness::run_with_vault(&vault, |h| {
                 h.open_note_in_edit_mode("a.md");
-                let page = h.win.inner.tab_view.nth_page(0);
+                let page = h.win.inner.focused_view().nth_page(0);
                 let removed = h.win.inner.state.borrow_mut().tabs.remove("a.md");
                 assert!(removed.is_some());
-                h.win.inner.tab_view.close_page(&page);
+                h.win.inner.close_note_page(&page);
                 pump_ms(40);
                 // 脱离索引的未知页在非销毁期应拒绝无条件放行，且不触发 RefCell 重入崩溃。
-                assert_eq!(h.win.inner.tab_view.n_pages(), 1);
+                assert_eq!(h.win.inner.note_page_count(), 1);
                 h.cleanup();
             });
         },
@@ -349,11 +349,7 @@ fn l17b_f10_switch_vault_with_dirty_tabs_save_fail_cancel_and_same_name() {
                     }),
                     "保存成功后应切换到库 B"
                 );
-                assert_eq!(
-                    h.win.inner.tab_view.n_pages(),
-                    0,
-                    "切库后不得残留旧库僵尸页"
-                );
+                assert_eq!(h.win.inner.note_page_count(), 0, "切库后不得残留旧库僵尸页");
                 assert!(
                     std::fs::read_to_string(vault_a_cl.join("README.md"))
                         .unwrap()
@@ -486,7 +482,7 @@ fn l17b_f10_switch_vault_with_dirty_tabs_save_fail_cancel_and_same_name() {
                         }),
                         "选放弃后应成功切回库 A"
                     );
-                    assert_eq!(h.win.inner.tab_view.n_pages(), 0);
+                    assert_eq!(h.win.inner.note_page_count(), 0);
 
                     for (dir, perm) in saved_cache_perms {
                         let _ = std::fs::set_permissions(dir, perm);

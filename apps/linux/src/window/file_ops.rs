@@ -174,7 +174,26 @@ impl WindowInner {
                 handler();
             });
             box_v.append(&btn);
+            btn
         };
+        if !is_dir && crate::core::is_supported_file_name(path) {
+            let weak = Rc::downgrade(self);
+            let note = path.to_string();
+            let button = add_item(
+                crate::i18n::tr(crate::i18n::Key::OpenInNewSplit),
+                Box::new(move || {
+                    if let Some(win) = weak.upgrade() {
+                        win.open_note_in_new_split(&note);
+                    }
+                }),
+            );
+            if !self.can_open_note_in_new_split(path) {
+                button.set_sensitive(false);
+                button.set_tooltip_text(Some(crate::i18n::tr(
+                    crate::i18n::Key::SplitWidthUnavailable,
+                )));
+            }
+        }
         let weak = Rc::downgrade(self);
         let pd = parent_dir.clone();
         add_item(
@@ -429,7 +448,7 @@ impl WindowInner {
             }
             std::mem::take(&mut st.queued_open_notes)
         };
-        for (rel, heading) in queued {
+        for (rel, nav_target) in queued {
             if let Some((trashed, is_dir)) = drop_trashed
                 && path_matches_entry(&rel, trashed, is_dir)
             {
@@ -444,7 +463,7 @@ impl WindowInner {
             } else {
                 rel
             };
-            self.open_note_at(&target, heading);
+            self.open_note_target(&target, nav_target);
         }
     }
 
@@ -996,7 +1015,7 @@ impl WindowInner {
                     }
                     win.unlock_file_op_tabs(&frozen_tab_ids);
                     for page in pages_to_close {
-                        win.tab_view.close_page(&page);
+                        win.close_note_page(&page);
                     }
                     for keep_path in keep_missing_paths {
                         win.refresh_document_tab(&keep_path);

@@ -17,6 +17,8 @@ mod render;
 mod services;
 mod settings;
 mod terminal;
+#[cfg(test)]
+mod test_support;
 mod window;
 
 use crate::core::{APP_ID, CliOptions};

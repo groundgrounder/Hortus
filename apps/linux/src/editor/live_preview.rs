@@ -249,6 +249,7 @@ impl LivePreviewHandlers {
 pub(crate) type ListBoundaries = RefCell<BTreeMap<usize, usize>>;
 
 struct LivePreviewInner {
+    host_column_width: Cell<i32>,
     view: glib::WeakRef<gtk4::TextView>,
     buffer: glib::WeakRef<gtk4::TextBuffer>,
     overlay_area: glib::WeakRef<gtk4::DrawingArea>,
@@ -437,6 +438,7 @@ impl LivePreviewController {
     pub fn new() -> Self {
         Self {
             inner: Rc::new(LivePreviewInner {
+                host_column_width: Cell::new(0),
                 view: glib::WeakRef::new(),
                 buffer: glib::WeakRef::new(),
                 overlay_area: glib::WeakRef::new(),
@@ -517,7 +519,7 @@ impl LivePreviewController {
         let font_size = {
             let mut st = self.inner.state.borrow_mut();
             st.known_char_count = buffer.char_count().max(0) as usize;
-            st.last_col_w = current_edit_column_width(view);
+            st.last_col_w = current_edit_column_width(&self.inner, view);
             st.font_size
         };
         apply_edit_tab_stops(view, font_size);
@@ -2160,7 +2162,7 @@ impl LivePreviewController {
         let view_opt = inner.view.upgrade();
         let col_w = view_opt
             .as_ref()
-            .map(current_edit_column_width)
+            .map(|view| current_edit_column_width(inner, view))
             .unwrap_or(720);
         let plan = {
             let mut st = inner.state.borrow_mut();
@@ -2236,7 +2238,7 @@ impl LivePreviewController {
         let view_opt = inner.view.upgrade();
         let col_w = view_opt
             .as_ref()
-            .map(current_edit_column_width)
+            .map(|view| current_edit_column_width(inner, view))
             .unwrap_or(720);
         let tags = LiveLineTagSet::from_inner(inner);
         let codeblock_tag = inner.codeblock_tag.upgrade();
@@ -2492,6 +2494,7 @@ impl LivePreviewController {
         let weak = Rc::downgrade(&self.inner);
         move |width| {
             if let Some(inner) = weak.upgrade() {
+                inner.host_column_width.set(width);
                 Self::on_column_width_maybe_changed(&inner, Some(width));
             }
         }
@@ -2501,7 +2504,7 @@ impl LivePreviewController {
         let Some(view) = inner.view.upgrade() else {
             return;
         };
-        let col_w = width.unwrap_or_else(|| current_edit_column_width(&view));
+        let col_w = width.unwrap_or_else(|| current_edit_column_width(inner, &view));
         let (needs_list_refresh, needs_math_refresh, invalidated) = {
             let mut st = inner.state.borrow_mut();
             let prev = st.last_col_w;
@@ -2564,7 +2567,7 @@ impl LivePreviewController {
         let Some(mut line_iter) = buffer.iter_at_line(f0 as i32) else {
             return;
         };
-        let col_w = current_edit_column_width(&view);
+        let col_w = current_edit_column_width(inner, &view);
         let mut st = inner.state.borrow_mut();
         st.last_col_w = col_w;
         let LivePreviewState {
@@ -2700,7 +2703,7 @@ impl LivePreviewController {
             apply_list_tag_to_line(buffer, &line_start_iter, &line_end_iter, None);
             return;
         }
-        let col_w = current_edit_column_width(&view);
+        let col_w = current_edit_column_width(inner, &view);
         let line_end = line_start + line_text.chars().count();
         let mut st = inner.state.borrow_mut();
         if is_line_in_ranges(line_idx, &st.owned_block_ranges) {
@@ -2927,12 +2930,12 @@ fn compute_edit_list_depth_at_line(
     stack.feed_line(&txt, false, None).map_or(0, |(_, d)| d)
 }
 
-fn current_edit_column_width(view: &gtk4::TextView) -> i32 {
-    let vw = view.width();
-    if vw > 0 {
-        (vw - view.left_margin().max(0) - view.right_margin().max(0)).max(120)
+fn current_edit_column_width(inner: &LivePreviewInner, view: &gtk4::TextView) -> i32 {
+    let width = inner.host_column_width.get();
+    if width > 0 {
+        width
     } else {
-        720
+        crate::platform::viewport::edit_column_width(view, 720)
     }
 }
 

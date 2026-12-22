@@ -13,7 +13,7 @@ pub struct ColumnBar {
 }
 
 impl ColumnBar {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         row.add_css_class("hortus-col-topbar");
         row.set_height_request(44);
@@ -35,7 +35,7 @@ impl ColumnBar {
                     .widget()
                     .and_then(|w| w.pick(x, y, gtk4::PickFlags::DEFAULT));
                 while let Some(w) = widget {
-                    if w.has_css_class("hortus-tool-tab") {
+                    if w.has_css_class("hortus-tool-tab") || w.has_css_class("hortus-tab-bar") {
                         gesture.set_state(gtk4::EventSequenceState::Denied);
                         break;
                     }
@@ -79,9 +79,6 @@ impl TopbarChrome {
     pub fn build_folder(
         &self,
         dock: &ToolDock,
-        source: &gtk4::ToggleButton,
-        tabs: &adw::TabBar,
-        mode: &gtk4::Button,
         menu: &gtk4::MenuButton,
     ) -> (gtk4::ToggleButton, gtk4::ToggleButton) {
         let sides = self.sides.as_ref().unwrap();
@@ -92,9 +89,6 @@ impl TopbarChrome {
             bar.row.append(&strip);
             root.prepend(&bar.revealer);
         }
-        self.center.row.append(source);
-        self.center.row.append(tabs);
-        self.center.row.append(mode);
         crate::window::menu::build_folder_slots(
             &self.left_chrome_slot,
             &self.right_chrome_slot,
@@ -110,6 +104,14 @@ impl TopbarChrome {
         ] {
             if let Some(old) = slot.parent().and_downcast::<gtk4::Box>() {
                 if old == *host {
+                    let sibling = if start {
+                        None
+                    } else {
+                        host.last_child().filter(|last| last != slot)
+                    };
+                    if start || sibling.is_some() {
+                        host.reorder_child_after(slot, sibling.as_ref());
+                    }
                     continue;
                 }
                 old.remove(slot);
@@ -123,6 +125,20 @@ impl TopbarChrome {
     }
 }
 
+fn place_button(button: &impl IsA<gtk4::Widget>, row: &gtk4::Box, start: bool) {
+    if let Some(old) = button.parent().and_downcast::<gtk4::Box>() {
+        if old == *row {
+            return;
+        }
+        old.remove(button);
+    }
+    if start {
+        row.prepend(button);
+    } else {
+        row.append(button);
+    }
+}
+
 impl WindowInner {
     pub fn sync_chrome_slots(&self) {
         let chrome = &self.chrome;
@@ -130,16 +146,34 @@ impl WindowInner {
             return;
         };
         let docked = |split: &adw::OverlaySplitView| split.shows_sidebar() && !split.is_collapsed();
+        let panes = self.center_splits.panes.borrow();
+        let empty = self.center_stack.visible_child_name().as_deref() != Some("tabs");
+        let first = if empty {
+            &chrome.center.row
+        } else {
+            &panes.first().unwrap().bar.row
+        };
+        let last = if empty {
+            &chrome.center.row
+        } else {
+            &panes.last().unwrap().bar.row
+        };
+        if panes.len() == 1 {
+            place_button(&panes[0].tabs, first, false);
+        }
+        place_button(&self.source_mode_toggle, first, true);
+        place_button(&self.mode_toggle_btn, last, false);
+        last.reorder_child_after(&self.mode_toggle_btn, Some(&panes.last().unwrap().tabs));
         chrome.place_slots(
             if docked(&self.left_split) {
                 &left.row
             } else {
-                &chrome.center.row
+                first
             },
             if docked(&self.right_split) {
                 &right.row
             } else {
-                &chrome.center.row
+                last
             },
         );
     }
@@ -150,7 +184,11 @@ impl WindowInner {
 
     pub fn sync_topbars_revealed(&self) {
         let show = self.topbars_revealed();
-        for bar in std::iter::once(&self.chrome.center).chain(self.chrome.sides.iter().flatten()) {
+        let panes = self.center_splits.panes.borrow();
+        for bar in std::iter::once(&self.chrome.center)
+            .chain(self.chrome.sides.iter().flatten())
+            .chain(panes.iter().map(|pane| &pane.bar))
+        {
             bar.revealer.set_reveal_child(show);
         }
     }

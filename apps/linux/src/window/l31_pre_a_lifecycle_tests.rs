@@ -927,7 +927,7 @@ fn f23_f24_f25_f26_f41_f42_panels_focus_changes_terminal_and_diagram_overlay_gua
                         .page
                         .clone();
                     inner.state.borrow_mut().force_close.insert("README.md".into());
-                    inner.tab_view.close_page(&readme_page);
+                    inner.close_note_page(&readme_page);
                     assert!(
                         wait_until(3000, || !inner.focus.is_open()).await,
                         "closing source tab must close FocusController"

@@ -427,12 +427,12 @@ fn f03_rename_blocked_by_open_dirty_missing_tab_and_unknown_page_refused() {
 
                     // save_notice.rs 关闭未登记的未知 TabPage 时拒绝无条件放行
                     let orphan_child = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                    let orphan_page = inner.tab_view.append(&orphan_child);
-                    let count_before = inner.tab_view.n_pages();
-                    inner.tab_view.close_page(&orphan_page);
+                    let orphan_page = inner.focused_view().append(&orphan_child);
+                    let count_before = inner.note_page_count();
+                    inner.close_note_page(&orphan_page);
                     glib::timeout_future(Duration::from_millis(60)).await;
                     assert_eq!(
-                        inner.tab_view.n_pages(),
+                        inner.note_page_count(),
                         count_before,
                         "untracked orphan page must NOT be blindly closed"
                     );
@@ -545,13 +545,13 @@ fn f04_f08_loading_placeholder_inherits_close_lock_single_close_unwedged_and_sta
 
                     // F-08：批关/窗口关闭闸门活跃时触发单页关闭，必须显式 close_page_finish(false) 避免 AdwTabPage 卡死
                     let a_page = inner.state.borrow().tabs.get("a.md").unwrap().page.clone();
-                    inner.tab_view.close_page(&a_page);
+                    inner.close_note_page(&a_page);
                     glib::timeout_future(Duration::from_millis(50)).await;
                     assert!(inner.state.borrow().tabs.contains_key("a.md"));
 
                     // 取消批量闸门后，a.md 的 AdwTabPage 必须仍可正常再关闭（绝未卡死）
                     inner.unlock_tabs_after_window_close();
-                    inner.tab_view.close_page(&a_page);
+                    inner.close_note_page(&a_page);
                     assert!(
                         wait_until(3000, || !inner.state.borrow().tabs.contains_key("a.md")).await,
                         "AdwTabPage must NOT be wedged after single-tab close collided with batch gate"

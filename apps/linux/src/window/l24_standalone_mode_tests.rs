@@ -623,7 +623,7 @@ fn l24_03_default_edit_mode_rendering_hidden_symlink_readonly_and_chrome() {
                     md_win.inner.window.default_height(),
                     STANDALONE_DEFAULT_HEIGHT
                 );
-                assert!(!md_win.inner.tab_bar.is_visible());
+                assert!(!md_win.inner.center_splits.focused().tabs.is_visible());
                 assert!(!md_win.inner.left_split.shows_sidebar());
                 assert!(
                     md_win

@@ -506,7 +506,9 @@ impl LivePreviewBlocksController {
                     .is_some_and(|w| editor.as_ref().is_some_and(|e| e.contains_widget(w)));
                 let inside_format_toolbar =
                     Self::is_focus_in_format_toolbar(&inner, focus_widget.as_ref());
-                !(inside_card || inside_format_toolbar)
+                !(inside_card
+                    || inside_format_toolbar
+                    || Self::focus_in_other_visible_pane(&inner, focus_widget.as_ref()))
             };
             if should_close {
                 Self::close_code_editor_inner(&inner, true, false);

@@ -483,7 +483,7 @@ def run_gui_smoke(gui_bin: Path, output_dir: Path):
         check(smoke["scan_complete"] is True, "Vault 扫描未完成")
         check(smoke["note_count"] == DEMO_NOTE_COUNT, f"预期 {DEMO_NOTE_COUNT} 篇笔记，实际 {smoke['note_count']}")
         check(len(smoke["open_tabs"]) >= 2, f"预期打开 >= 2 个标签，实际 {smoke['open_tabs']}")
-        check(smoke["tab_overview_opened"] is True and smoke["tab_overview_listed_count"] >= 2, "AdwTabOverview 未正常打开或未列举标签")
+        check(smoke["tab_overview_opened"] is True and smoke["tab_overview_listed_count"] >= 2, "标签总览未正常打开或未列举标签")
         check(smoke["wide_width"] >= 1200 and not smoke["wide_left_collapsed"] and not smoke["wide_right_collapsed"], f"宽屏侧栏状态异常: {smoke}")
         check(smoke["narrow_width"] < 820 and smoke["narrow_left_collapsed"] and smoke["narrow_right_collapsed"], f"窄屏 AdwBreakpoint 折叠状态异常: {smoke}")
         check(smoke["top_bar_hidden_ok"] and smoke["top_bar_restored_ok"], "三列顶栏显隐切换失败")
