@@ -4,6 +4,7 @@ package io.github.groundgrounder.hortus.reader.state
 import android.content.Context
 import android.os.SystemClock
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.coerceIn
 import androidx.compose.ui.text.input.TextFieldValue
 import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.R
@@ -369,7 +370,7 @@ internal class EditorSessionController(
         if (text != null) {
             withContext(Dispatchers.IO) { documentRepository.acceptExternal(update.revision.toLong()) }
             _editState.value = _editState.value.copy(
-                field = TextFieldValue(text, _editState.value.field.selection),
+                field = TextFieldValue(text, _editState.value.field.selection.coerceIn(0, text.length)),
                 externalTextVersion = _editState.value.externalTextVersion + 1,
                 savedText = text,
                 dirty = false,

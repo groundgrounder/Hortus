@@ -137,7 +137,6 @@ internal fun EditorPane(
                         val parsed = withContext(Dispatchers.IO) {
                             checkNotNull(analyzer).analyze(request.text, request.width, request.bodySize, request.preview)
                         }
-                        previews = emptyList()
                         analysis = parsed
                     }
                 } catch (failure: Exception) {
@@ -148,8 +147,10 @@ internal fun EditorPane(
                 }
             }
             LaunchedEffect(analysis, width, bodySize, dark, edit.sourceMode) {
-                val parsed = analysis ?: return@LaunchedEffect
-                if (markdown && !edit.sourceMode) {
+                if (!markdown || edit.sourceMode) {
+                    previews = emptyList()
+                } else {
+                    val parsed = analysis ?: return@LaunchedEffect
                     try {
                         previews = prepareEditorPreviews(
                             parsed, content, viewModel.renderBridge, width, bodySize, density.density, dark,
@@ -157,7 +158,7 @@ internal fun EditorPane(
                     } catch (failure: CancellationException) {
                         throw failure
                     } catch (_: Exception) {
-                        previews = emptyList()
+                        // Keep the existing previews until a new analysis can replace them.
                     }
                 }
             }

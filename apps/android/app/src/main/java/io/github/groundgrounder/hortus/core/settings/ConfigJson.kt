@@ -2,8 +2,7 @@
 package io.github.groundgrounder.hortus.core.settings
 
 /**
- * Parses private settings on both Android and the host JVM. The settings writers only emit
- * booleans, numbers and enum names, so they can use schema-specific formatting.
+ * Reads and writes private settings on Android and the host JVM.
  */
 internal object ConfigJson {
     fun read(source: String): Map<String, Any?> {
@@ -11,6 +10,47 @@ internal object ConfigJson {
         val result = parser.readObject(0)
         require(parser.next() == null)
         return result
+    }
+
+    fun write(values: Map<String, Any?>): String = buildString { appendValue(values) }
+
+    private fun StringBuilder.appendValue(value: Any?) {
+        when (value) {
+            null -> append("null")
+            is String -> appendString(value)
+            is Number, is Boolean -> append(value)
+            is List<*> -> {
+                append('[')
+                value.forEachIndexed { index, item ->
+                    if (index > 0) append(',')
+                    appendValue(item)
+                }
+                append(']')
+            }
+            is Map<*, *> -> {
+                append('{')
+                value.entries.forEachIndexed { index, (key, item) ->
+                    if (index > 0) append(',')
+                    appendString(key as String)
+                    append(':')
+                    appendValue(item)
+                }
+                append('}')
+            }
+            else -> error("Unsupported JSON value")
+        }
+    }
+
+    private fun StringBuilder.appendString(value: String) {
+        append('"')
+        for (character in value) {
+            when {
+                character == '"' || character == '\\' -> append('\\').append(character)
+                character.code < 32 -> append("\\u").append(character.code.toString(16).padStart(4, '0'))
+                else -> append(character)
+            }
+        }
+        append('"')
     }
 
     private class Parser(private val source: String) {

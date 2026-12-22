@@ -3,6 +3,9 @@ package io.github.groundgrounder.hortus.app
 
 import android.content.Context
 import io.github.groundgrounder.hortus.HortusApplication
+import io.github.groundgrounder.hortus.agent.AgentApiProfiles
+import io.github.groundgrounder.hortus.agent.AgentModelCache
+import io.github.groundgrounder.hortus.agent.KeystoreAgentApiSecretStore
 import io.github.groundgrounder.hortus.core.AndroidFonts
 import io.github.groundgrounder.hortus.core.CoreEnvironment
 import io.github.groundgrounder.hortus.core.DiagramFocus
@@ -25,6 +28,7 @@ import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -59,6 +63,14 @@ internal class HortusServices(context: Context) : AutoCloseable {
 
     val fontPaths: List<String> by lazy {
         AndroidFonts.discover().mapNotNull { it.file?.path }.distinct()
+    }
+
+    private val configDirectory = File(appContext.filesDir, "config")
+    val agentProfiles = AgentApiProfiles(
+        this, KeystoreAgentApiSecretStore(configDirectory), AgentModelCache(configDirectory),
+    )
+    val agentRecovery = scope.async {
+        runCatching { withWorkspace { it.recoverAgentSessions() } }.isSuccess
     }
 
     val settingsRepository = AppSettingsRepository(appContext)

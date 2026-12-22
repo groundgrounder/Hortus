@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package io.github.groundgrounder.hortus.agent
+
+import io.github.groundgrounder.hortus.app.HortusServices
+import io.github.groundgrounder.hortus.core.AgentApprovalDecisionInput
+import io.github.groundgrounder.hortus.core.AgentPermissionMode
+import io.github.groundgrounder.hortus.core.ApiAgentEventInfo
+import io.github.groundgrounder.hortus.core.ApiAgentProfileInfo
+import io.github.groundgrounder.hortus.core.ApiAgentSessionHandle
+import io.github.groundgrounder.hortus.core.ApiProviderFormat
+import io.github.groundgrounder.hortus.core.ApiRequestCancellation
+import io.github.groundgrounder.hortus.core.ApiSessionStartConfig
+import io.github.groundgrounder.hortus.core.ReviewCancellation
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal data class AgentPanelState(
+    val profileId: String? = null,
+    val model: String? = null,
+    val effort: String? = null,
+    val effortOverridden: Boolean = false,
+    val mode: AgentPermissionMode = AgentPermissionMode.INTERACTIVE,
+    val conversation: AgentConversation = AgentConversation(),
+    val busy: Boolean = false,
+    val refreshing: Boolean = false,
+    val modelList: List<String> = emptyList(),
+    val modelsEmpty: Boolean = false,
+    val draft: String = "",
+    val detachedNote: String? = null,
+    val error: String? = null,
+)
+
+internal class AgentSessionController(
+    private val services: HortusServices,
+    private val stagingDirectory: (String) -> String,
+    private val onVaultWritten: (root: String) -> Unit,
+) {
+    // The session owns this scope so ViewModel teardown can still finalize the snapshot.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val _state = MutableStateFlow(AgentPanelState())
+    val state = _state.asStateFlow()
+    private var active: Session? = null
+    private var modelRequest: ApiRequestCancellation? = null
+    private var modelJob: Job? = null
+    private var pendingControl: Job? = null
+    private var profile: ApiAgentProfileInfo? = null
+    private var disposed = false
+    private var previousClose: Job? = null
+
+    init {
+        scope.launch {
+            services.agentProfiles.state.collect { profiles ->
+                val selected = _state.value.profileId
+                val saved = profiles.profiles.firstOrNull { it.id == selected } ?: profiles.preferred()
+                if (profile != saved) selectProfile(saved)
+            }
+        }
+        scope.launch {
+            services.agentProfiles.models.revision.collect { reloadModels() }
+        }
+    }
+
+    fun loadProfiles() = scope.launch {
+        try {
+            services.agentProfiles.reload()
+        } catch (failure: Exception) {
+            report(failure)
+        }
+    }
+
+    fun selectProfile(value: ApiAgentProfileInfo?) {
+        if (value == profile) return
+        profile = value
+        newSession()
+        _state.value = AgentPanelState(profileId = value?.id)
+        reloadModels()
+    }
+
+    fun setDraft(value: String) { _state.value = _state.value.copy(draft = value) }
+    fun detachNote(path: String) { _state.value = _state.value.copy(detachedNote = path) }
+    fun setModel(value: String) {
+        _state.value = _state.value.copy(model = value)
+        control { it.setModel(value) }
+    }
+
+    fun setEffort(value: String?) {
+        _state.value = _state.value.copy(effort = value, effortOverridden = true)
+        control { it.setReasoningEffort(value) }
+    }
+
+    fun setMode(value: AgentPermissionMode) {
+        _state.value = _state.value.copy(mode = value)
+        control { it.setPermissionMode(value) }
+    }
+
+    fun resolve(id: ULong, decision: AgentApprovalDecisionInput) = control { it.resolveApproval(id, decision) }
+
+    fun send(root: String?, note: String?) {
+        val current = _state.value
+        if (disposed || current.busy || current.draft.isBlank()) return
+        val selected = profile ?: return
+        if (root == null) {
+            _state.value = current.copy(error = "agent.no_vault")
+            return
+        }
+        val text = current.draft.trim()
+        val attachment = note?.takeUnless { it == current.detachedNote }
+        val session = active ?: Session(root, selected).also { active = it }
+        _state.value = current.copy(busy = true, error = null, modelsEmpty = false)
+        session.stopRequested = false
+        session.work = scope.launch {
+            var terminalFailure = false
+            try {
+                previousClose?.join()
+                if (session.ending || session.stopRequested) return@launch
+                if (session.handle == null) start(session)
+                if (session.ending || session.stopRequested) return@launch
+                val handle = checkNotNull(session.handle)
+                do {
+                    val controls = pendingControl
+                    controls?.join()
+                    val options = _state.value
+                    withContext(Dispatchers.IO) {
+                        handle.setModel(options.model ?: selected.model)
+                        handle.setReasoningEffort(if (options.effortOverridden) options.effort else selected.reasoningEffort)
+                        handle.setPermissionMode(options.mode)
+                    }
+                } while (!session.ending && !session.stopRequested && controls !== pendingControl)
+                if (session.ending || session.stopRequested) return@launch
+                // sendTurn enqueues the request locally. Set its ID before another UI action can stop it.
+                session.turn = handle.sendTurn(
+                    if (attachment == null) text else "Current note (relative path): ${attachment}\n\n$text",
+                )
+                val safeText = session.redact(text)
+                val firstTurn = session.conversation.items.isEmpty()
+                session.conversation = session.conversation.send(safeText)
+                _state.value = _state.value.copy(draft = "", detachedNote = null, conversation = session.conversation)
+                readTurn(session, handle)
+                if (firstTurn) {
+                    try {
+                        services.withWorkspace { it.updateAgentSessionTitle(checkNotNull(session.id), safeText) }
+                    } catch (failure: Exception) {
+                        if (active === session) report(AgentFailure("agent.history_failed"))
+                    }
+                }
+            } catch (failure: Exception) {
+                terminalFailure = !session.started || failure.agentCode() == "agent.closed"
+                if (terminalFailure) session.outcome = if (session.stopRequested) "cancelled" else "failed"
+                if (active === session && !session.stopRequested) report(failure)
+            } finally {
+                session.turn = null
+                if (active === session) {
+                    if (terminalFailure) {
+                        closeActive(session.outcome)
+                    } else {
+                        _state.value = _state.value.copy(busy = false)
+                    }
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        val session = active ?: return
+        if (!_state.value.busy) return
+        session.stopRequested = true
+        val turn = session.turn
+        if (turn == null) session.snapshot?.cancel()
+        else control { it.cancelTurn(turn) }
+    }
+
+    fun newSession() {
+        cancelModels()
+        closeActive()
+        _state.value = _state.value.copy(
+            conversation = AgentConversation(), draft = "", detachedNote = null,
+            busy = false, error = null, modelsEmpty = false,
+        )
+    }
+
+    fun close() {
+        disposed = true
+        newSession()
+        scope.launch {
+            modelJob?.join()
+            previousClose?.join()
+            scope.cancel()
+        }
+    }
+
+    fun refreshModels() {
+        val selected = profile ?: return
+        if (modelRequest != null) {
+            cancelModels()
+            return
+        }
+        val cancellation = ApiRequestCancellation()
+        modelRequest = cancellation
+        _state.value = _state.value.copy(refreshing = true, error = null, modelsEmpty = false)
+        modelJob = scope.launch {
+            try {
+                val result = inspectAgentApi(
+                    selected, cancellation, { services.agentProfiles.secrets.get(selected.id).orEmpty() },
+                    services.agentProfiles.models, probe = false,
+                ) as AgentInspection.Models
+                if (modelRequest === cancellation) _state.value = _state.value.copy(
+                    modelList = result.models, modelsEmpty = result.models.isEmpty(),
+                )
+            } catch (failure: Exception) {
+                if (modelRequest === cancellation) report(failure)
+            } finally {
+                if (modelRequest === cancellation) {
+                    modelRequest = null
+                    _state.value = _state.value.copy(refreshing = false)
+                }
+                cancellation.close()
+            }
+        }
+    }
+
+    private fun reloadModels() {
+        val selected = profile ?: return
+        scope.launch {
+            val models = withContext(Dispatchers.IO) {
+                runCatching { services.agentProfiles.models.get(selected.endpoint()) }.getOrDefault(emptyList())
+            }
+            if (profile == selected && !_state.value.refreshing) _state.value = _state.value.copy(modelList = models)
+        }
+    }
+
+    private fun cancelModels() {
+        modelRequest?.cancel()
+        modelRequest = null
+        _state.value = _state.value.copy(refreshing = false)
+    }
+
+    private suspend fun start(session: Session) {
+        val selected = session.profile
+        val review = ReviewCancellation()
+        session.snapshot = review
+        try {
+            if (!services.agentRecovery.await()) throw AgentFailure("agent.history_failed")
+            val record = try {
+                services.withWorkspace { it.beginAgentSessionWithCancellation(session.root, review) }
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                throw AgentFailure("agent.snapshot_failed")
+            }
+            session.id = record.id
+            if (!record.usable) throw AgentFailure("agent.snapshot_failed")
+            if (session.stopRequested || session.ending) throw AgentFailure("agent.cancelled")
+            val options = _state.value
+            val initialized = withContext(Dispatchers.IO) {
+                val key = services.agentProfiles.secrets.get(selected.id).orEmpty()
+                val config = ApiSessionStartConfig(
+                    selected.connection(key).usingAndroidProxy(), session.root, stagingDirectory(session.root),
+                    options.model ?: selected.model,
+                    if (options.effortOverridden) options.effort else selected.reasoningEffort,
+                    selected.temperature, selected.maxTokens, selected.maxSteps, options.mode, emptyList(),
+                )
+                AgentRuntimeSource.open().use { runtime -> runtime.start(config) } to key
+            }
+            session.handle = initialized.first
+            val secret = initialized.second
+            session.redact = { if (secret.isEmpty()) it else it.replace(secret, "[redacted]") }
+            if (session.stopRequested || session.ending) throw AgentFailure("agent.cancelled")
+            services.withWorkspace { core ->
+                val adapter = if (selected.format == ApiProviderFormat.OPEN_AI) "openai" else "anthropic"
+                core.bindAgentSessionMeta(record.id, adapter, record.id, selected.id, null)
+                core.markAgentSession(record.id, "running", null)
+            }
+            session.started = true
+        } finally {
+            session.snapshot = null
+            review.close()
+        }
+    }
+
+    private suspend fun readTurn(session: Session, handle: ApiAgentSessionHandle) {
+        var mayHaveWritten = false
+        while (true) {
+            val event = withContext(Dispatchers.IO) { handle.pollEvent(150u) } ?: continue
+            session.conversation = session.conversation.update(event)
+            if (active === session) _state.value = _state.value.copy(conversation = session.conversation)
+            when (event) {
+                is ApiAgentEventInfo.ToolUpdated -> {
+                    if (event.kind in writeTools && (event.status == "in_progress" || event.status == "completed")) {
+                        mayHaveWritten = true
+                    }
+                }
+                is ApiAgentEventInfo.Error -> if (active === session && event.code != "agent.cancelled") {
+                    _state.value = _state.value.copy(error = event.code)
+                }
+                is ApiAgentEventInfo.TurnFinished -> {
+                    session.outcome = when (event.status) {
+                        "cancelled", "failed" -> event.status
+                        else -> "exited"
+                    }
+                    persist(session)
+                    if (mayHaveWritten) onVaultWritten(session.root)
+                    return
+                }
+                ApiAgentEventInfo.Exited -> {
+                    session.conversation = session.conversation.finish("cancelled")
+                    persist(session)
+                    if (mayHaveWritten) onVaultWritten(session.root)
+                    throw AgentFailure("agent.closed")
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    private suspend fun persist(session: Session) {
+        val id = session.id ?: return
+        try {
+            val json = withContext(Dispatchers.Default) { session.conversation.transcript() }
+            services.withWorkspace { it.saveAgentTranscriptBounded(id, json) }
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            if (active === session) _state.value = _state.value.copy(error = "agent.history_failed")
+        }
+    }
+
+    private fun control(block: (ApiAgentSessionHandle) -> Unit) {
+        val session = active ?: return
+        val handle = session.handle ?: return
+        val earlier = pendingControl
+        pendingControl = scope.launch {
+            try {
+                earlier?.join()
+                if (!session.ending) withContext(Dispatchers.IO) { block(handle) }
+            } catch (failure: Exception) {
+                if (active === session) report(failure)
+            }
+        }
+    }
+
+    private fun closeActive(finalState: String? = null) {
+        val session = active ?: return
+        val earlierClose = previousClose
+        val controls = pendingControl
+        pendingControl = null
+        val wasBusy = _state.value.busy
+        active = null
+        session.ending = true
+        session.snapshot?.cancel()
+        previousClose = scope.launch {
+            earlierClose?.join()
+            // Close the Rust worker first to interrupt a blocking turn, then drain terminal events.
+            session.handle?.let { withContext(Dispatchers.IO) { runCatching { it.closeSession() } } }
+            session.work?.join()
+            controls?.join()
+            session.handle?.let { handle ->
+                withContext(Dispatchers.IO) {
+                    runCatching { handle.closeSession() }
+                    handle.close()
+                }
+            }
+            if (session.id != null) {
+                val status = finalState ?: if (wasBusy) "cancelled" else session.outcome
+                try {
+                    services.withWorkspace { it.markAgentSession(checkNotNull(session.id), status, null) }
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    if (active == null && !disposed) _state.value = _state.value.copy(error = "agent.history_failed")
+                }
+            }
+            session.redact = { it }
+        }
+        _state.value = _state.value.copy(busy = false)
+    }
+
+    private fun report(failure: Exception) {
+        if (failure is CancellationException) throw failure
+        _state.value = _state.value.copy(error = failure.agentCode())
+    }
+
+    private class Session(val root: String, val profile: ApiAgentProfileInfo) {
+        var id: String? = null
+        var handle: ApiAgentSessionHandle? = null
+        var snapshot: ReviewCancellation? = null
+        var turn: ULong? = null
+        var work: Job? = null
+        var started = false
+        var ending = false
+        var stopRequested = false
+        var outcome = "exited"
+        var conversation = AgentConversation()
+        var redact: (String) -> String = { it }
+    }
+
+    private companion object {
+        val writeTools = setOf("create_note", "edit_note", "write_note", "move_note", "delete_note")
+    }
+}

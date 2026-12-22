@@ -101,6 +101,24 @@ def verify_apk_signature(apk_path: Path, sdk_root: Path, expected_sha256: str | 
     }, violations
 
 
+def elf_load_alignments(data: bytes) -> list[int]:
+    if len(data) < 64 or data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', data, 18)[0] != 183:
+        return []
+    offset = struct.unpack_from('<Q', data, 32)[0]
+    entry_size, count = struct.unpack_from('<HH', data, 54)
+    if entry_size < 56 or offset + entry_size * count > len(data):
+        return []
+    alignments = []
+    for index in range(count):
+        entry = offset + index * entry_size
+        kind, _, file_offset, address, _, _, _, alignment = struct.unpack_from('<II6Q', data, entry)
+        if kind == 1:
+            if alignment < 16384 or file_offset % 16384 != address % 16384:
+                return []
+            alignments.append(alignment)
+    return alignments
+
+
 def static_audit_apk(
     apk_path: Path,
     sdk_root: Path,
@@ -119,10 +137,18 @@ def static_audit_apk(
 
     with zipfile.ZipFile(apk_path, 'r') as zf:
         names = zf.namelist()
-        native_abis = sorted({n.split('/')[1] for n in names if n.startswith('lib/') and n.endswith('.so')})
+        libraries = [item for item in zf.infolist() if item.filename.startswith('lib/') and item.filename.endswith('.so')]
+        native_abis = sorted({item.filename.split('/')[1] for item in libraries})
         details['nativeAbis'] = native_abis
         if native_abis != ['arm64-v8a']:
             violations.append(f'APK 的原生 ABI 不符合预期: {native_abis}')
+        load_alignments = {}
+        for item in libraries:
+            alignments = elf_load_alignments(zf.read(item))
+            load_alignments[item.filename] = alignments
+            if item.compress_type != zipfile.ZIP_STORED or not alignments:
+                violations.append(f'{item.filename} 必须未压缩且 ELF LOAD 段满足 16 KB 对齐')
+        details['elfLoadAlignments'] = load_alignments
         so_entry = 'lib/arm64-v8a/libhortus_ffi.so'
         if so_entry not in names:
             violations.append(f'缺少 {so_entry}')
@@ -230,6 +256,13 @@ def static_audit_apk(
                     violations.append(f'ThirdPartyNotices.txt 缺少声明: {component.strip()}')
 
     aapt2 = find_aapt2(sdk_root)
+    zipalign = subprocess.run(
+        [str(aapt2.with_name('zipalign')), '-c', '-P', '16', '4', str(apk_path)],
+        capture_output=True, text=True,
+    )
+    details['zipAligned16K'] = zipalign.returncode == 0
+    if zipalign.returncode != 0:
+        violations.append('APK 未通过 16 KB ZIP 对齐检查')
     badging = subprocess.run(
         [str(aapt2), 'dump', 'badging', str(apk_path)],
         check=True, capture_output=True, text=True,
@@ -248,10 +281,11 @@ def static_audit_apk(
         violations.append('Manifest 的调试属性或 Debug 组件与构建类型不符')
     if not release and 'android.permission.DUMP' not in xmltree:
         violations.append('DebugSmokeActivity 缺少系统调试权限保护')
-    if 'android.permission.INTERNET' in permissions or 'android.permission.INTERNET' in xmltree:
-        violations.append('AndroidManifest.xml 声明了禁止的 android.permission.INTERNET 权限')
-    if 'android.permission.MANAGE_EXTERNAL_STORAGE' not in permissions:
-        violations.append('AndroidManifest.xml 缺少 MANAGE_EXTERNAL_STORAGE 权限')
+    for permission in ('android.permission.INTERNET', 'android.permission.MANAGE_EXTERNAL_STORAGE'):
+        if permission not in permissions:
+            violations.append(f'AndroidManifest.xml 缺少 {permission} 权限')
+    if not re.search(r'(?m)^\s*A: (?:android:|http://schemas\.android\.com/apk/res/android:)allowBackup(?:\([^)]*\))?=false\s*$', xmltree):
+        violations.append('AndroidManifest.xml 必须关闭 allowBackup')
     if 'android.webkit.' in xmltree:
         violations.append('AndroidManifest.xml 包含 android.webkit.')
     if not badging.startswith(f"package: name='{PACKAGE_NAME}'"):
@@ -259,7 +293,7 @@ def static_audit_apk(
     if not re.search(r"(?m)^(?:minSdkVersion|sdkVersion):'29'$", badging) or "targetSdkVersion:'36'" not in badging:
         violations.append('APK 的 minSdk 或 targetSdk 与预期不符')
 
-    if expect_signer_sha256 or (release and 'unsigned' not in apk_path.name.lower()):
+    if expect_signer_sha256 or not release or 'unsigned' not in apk_path.name.lower():
         sig_info, sig_violations = verify_apk_signature(apk_path, sdk_root, expect_signer_sha256)
         details['signature'] = sig_info
         violations.extend(sig_violations)

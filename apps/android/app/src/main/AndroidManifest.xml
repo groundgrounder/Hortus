@@ -3,7 +3,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- 共享存储全文件访问权限，配合外部同步工具直接读写笔记文件夹；明确不声明 INTERNET 权限。 -->
+    <!-- 共享存储全文件访问权限，配合外部同步工具直接读写笔记文件夹。 -->
     <uses-permission
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
@@ -14,6 +14,9 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29"
         tools:ignore="ScopedStorage" />
+
+    <!-- 仅连接用户配置的 Agent API 端点。禁止遥测、远程图片和 WebView。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:name=".HortusApplication"

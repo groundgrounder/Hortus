@@ -9,7 +9,7 @@ use crate::review::{
     safe_join, text_lines, validate_relative,
 };
 use crate::snapshot::ManifestEntry;
-use crate::{HistoryStore, SessionRecord, SessionState};
+use crate::{HistoryStore, SessionRecord, SessionState, lock_exclusive};
 use hortus_vault::note::{DiskVersion, Format, WriteFailure, atomic_replace};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -110,7 +110,7 @@ impl HistoryStore {
     fn lock_rollback(&self, id: &str) -> io::Result<(fs::File, SessionRecord)> {
         // Coordinate with mark_running and resume_session for the entire write.
         let directory = open_directory(&self.session_directory(id)?)?;
-        directory.lock()?;
+        lock_exclusive(&directory)?;
         let record = self.record(id)?;
         if matches!(
             record.state,
@@ -386,7 +386,7 @@ impl HistoryStore {
         // Acquire the session directory lock before re-checking state so delete
         // serializes cleanly with mark_running, resume_session, and metadata updates.
         let lock_fd = open_directory(&directory)?;
-        lock_fd.lock()?;
+        lock_exclusive(&lock_fd)?;
         let record = self.record(id)?;
         if matches!(
             record.state,

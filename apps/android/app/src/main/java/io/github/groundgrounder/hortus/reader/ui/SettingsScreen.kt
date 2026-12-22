@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.groundgrounder.hortus.R
+import io.github.groundgrounder.hortus.agent.AgentSettings
 import io.github.groundgrounder.hortus.core.settings.MAX_READER_BODY_SP
 import io.github.groundgrounder.hortus.core.settings.MIN_READER_BODY_SP
 import io.github.groundgrounder.hortus.core.settings.ThemeMode
@@ -81,6 +82,7 @@ internal fun SettingsScreen(viewModel: ReaderViewModel) {
     val cacheClearedCount by viewModel.cacheClearedCount.collectAsStateWithLifecycle()
     val baselineClearedCount = remember { cacheClearedCount }
     val tablet = LocalConfiguration.current.screenWidthDp >= 600
+    val agentFirst = viewModel.agentSettingsFirst
     val clearedMessage = stringResource(R.string.settings_cache_cleared)
     val linkCopiedMessage = stringResource(R.string.settings_link_copied)
 
@@ -139,25 +141,16 @@ internal fun SettingsScreen(viewModel: ReaderViewModel) {
                                 onChangeSp = { viewModel.setFontSizeSp(it.toFloat()) },
                             )
                             ReaderTypographySection(settings, viewModel)
+                            HorizontalDivider()
+                            CacheSection(onClear = viewModel::clearCaches)
+                            HorizontalDivider()
+                            SettingsAbout(context, versionLabel) { scope.launch { snackbarHost.showSnackbar(linkCopiedMessage) } }
                         }
                         Column(
                             Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(20.dp),
                         ) {
-                            CacheSection(onClear = viewModel::clearCaches)
-                            HorizontalDivider()
-                            AboutSection(
-                                versionLabel = versionLabel,
-                                onOpenUrl = { url ->
-                                    openOrCopyUrl(context, url) {
-                                        scope.launch { snackbarHost.showSnackbar(linkCopiedMessage) }
-                                    }
-                                },
-                                onCopyUrl = { url ->
-                                    copyUrl(context, url)
-                                    scope.launch { snackbarHost.showSnackbar(linkCopiedMessage) }
-                                },
-                            )
+                            AgentSettings(viewModel.agentProfiles)
                         }
                     }
                 } else {
@@ -167,6 +160,10 @@ internal fun SettingsScreen(viewModel: ReaderViewModel) {
                             .padding(horizontal = 20.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(20.dp),
                     ) {
+                        if (agentFirst) {
+                            AgentSettings(viewModel.agentProfiles)
+                            HorizontalDivider()
+                        }
                         AppearanceSection(
                             current = settings.themeMode,
                             onSelect = viewModel::setThemeMode,
@@ -180,24 +177,29 @@ internal fun SettingsScreen(viewModel: ReaderViewModel) {
                         HorizontalDivider()
                         CacheSection(onClear = viewModel::clearCaches)
                         HorizontalDivider()
-                        AboutSection(
-                            versionLabel = versionLabel,
-                            onOpenUrl = { url ->
-                                openOrCopyUrl(context, url) {
-                                    scope.launch { snackbarHost.showSnackbar(linkCopiedMessage) }
-                                }
-                            },
-                            onCopyUrl = { url ->
-                                copyUrl(context, url)
-                                scope.launch { snackbarHost.showSnackbar(linkCopiedMessage) }
-                            },
-                        )
+                        SettingsAbout(context, versionLabel) { scope.launch { snackbarHost.showSnackbar(linkCopiedMessage) } }
+                        if (!agentFirst) {
+                            HorizontalDivider()
+                            AgentSettings(viewModel.agentProfiles)
+                        }
                         Spacer(Modifier.height(16.dp))
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SettingsAbout(context: Context, versionLabel: String, onCopied: () -> Unit) {
+    AboutSection(
+        versionLabel = versionLabel,
+        onOpenUrl = { url -> openOrCopyUrl(context, url, onCopied) },
+        onCopyUrl = { url ->
+            copyUrl(context, url)
+            onCopied()
+        },
+    )
 }
 
 @Composable

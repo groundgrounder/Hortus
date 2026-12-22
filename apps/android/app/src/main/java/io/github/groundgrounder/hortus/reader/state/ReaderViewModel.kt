@@ -7,6 +7,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.R
+import io.github.groundgrounder.hortus.agent.AgentFailure
+import io.github.groundgrounder.hortus.agent.AgentSessionController
 import io.github.groundgrounder.hortus.app.HortusServices
 import io.github.groundgrounder.hortus.app.IntentRouter
 import io.github.groundgrounder.hortus.app.ReadableFile
@@ -55,6 +57,7 @@ import java.util.concurrent.atomic.AtomicLong
 internal class ReaderViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val services = HortusServices.get(appContext)
+    val agentProfiles = services.agentProfiles
     private val settingsRepository = services.settingsRepository
     private val shortcuts = services.shortcutStore
     private val diagramService = services.diagramService
@@ -103,6 +106,10 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     private val _settingsOpen = MutableStateFlow(false)
     val settingsOpen: StateFlow<Boolean> = _settingsOpen.asStateFlow()
+    var agentSettingsFirst = false
+        private set
+
+    val agentSession = AgentSessionController(services, ::agentStagingDirectory, ::refreshAgentWrites)
 
     init {
         viewModelScope.launch {
@@ -210,7 +217,15 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     fun setThemeMode(mode: ThemeMode): Job = syncController.setThemeMode(mode)
     fun setFontSizeSp(fontSizeSp: Float): Job = syncController.setFontSizeSp(fontSizeSp)
     fun clearCaches(): Job = syncController.clearCaches()
-    fun openSettings() { _settingsOpen.value = true }
+    fun openSettings() {
+        agentSettingsFirst = false
+        _settingsOpen.value = true
+    }
+
+    fun openAgentSettings() {
+        agentSettingsFirst = true
+        _settingsOpen.value = true
+    }
     fun closeSettings() { _settingsOpen.value = false }
 
     fun setReaderFont(font: ReaderFont): Job = viewModelScope.launch {
@@ -567,6 +582,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             )
             return
         }
+        if (_readerState.value.vaultPath != vaultPath) agentSession.newSession()
         settingsRepository.preload()
         DebugProbes.incrementOpenCount()
         persistSessionPreference = persistPreference
@@ -940,6 +956,58 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         } ?: appContext.cacheDir
     }
 
+    private fun agentStagingDirectory(vault: String): String {
+        val root = File(vault).canonicalFile
+        val staging = renameStagingDirectory(vault).canonicalFile
+        val volume = android.system.Os.stat(root.path).st_dev
+        return listOfNotNull(staging, root.parentFile).firstOrNull {
+            !it.toPath().startsWith(root.toPath()) && it.canWrite() &&
+                runCatching { android.system.Os.stat(it.path).st_dev == volume }.getOrDefault(false)
+        }?.path ?: throw AgentFailure("agent.staging_failed")
+    }
+
+    private fun refreshAgentWrites(root: String) {
+        viewModelScope.launch {
+            loadMutex.withLock {
+                if (_readerState.value.vaultPath != root) return@withLock
+                try {
+                    vaultRepository.openVault(root, rescan = true)
+                    vaultRepository.awaitScan()
+                    val paths = vaultRepository.tree.value.mapTo(hashSetOf()) { it.path }
+                    val editing = editorController.isActive
+                    val focusedPath = _readerState.value.content?.path
+                    val removed = _documentPanes.value.panes.flatMap { it.tabs }
+                        .filterNot { it in paths || (editing && it == focusedPath) }.toSet()
+                    removed.forEach { path ->
+                        documentRepository.closeTab(path)
+                        _documentPanes.value = _documentPanes.value.close(path)
+                    }
+                    navigation.removePaths(removed)
+                    _paneContents.value = _paneContents.value - removed
+                    if (focusedPath in removed) {
+                        openRemainingTab()
+                    } else {
+                        syncController.refreshInternal()
+                    }
+                    val focused = _readerState.value.content?.path
+                    val updated = _paneContents.value.toMutableMap()
+                    for (path in _documentPanes.value.panes.mapNotNull { it.active }.distinct()) {
+                        if (path == focused) continue
+                        updated[path] = documentRepository.openNote(
+                            root, path, syncController.resolvedWidthPx(), bodySizePx.value, activate = false,
+                        )
+                    }
+                    _paneContents.value = updated
+                    loadWorkspaceKnowledge()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    notice(appContext.getString(R.string.file_operation_failed))
+                }
+            }
+        }
+    }
+
     suspend fun resolveDeleteTarget(entry: TreeEntry): String? =
         runCatching { vaultRepository.resolveDeleteTarget(entry) }.getOrNull()
 
@@ -973,6 +1041,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     internal suspend fun awaitSaveIdle() = editorController.awaitSaveIdle()
 
     override fun onCleared() {
+        agentSession.close()
         syncController.cancelAll()
         searchKnowledgeController.cancelAll()
         documentRepository.close()

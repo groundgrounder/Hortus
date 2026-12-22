@@ -534,7 +534,7 @@ impl HistoryStore {
     ) -> io::Result<SessionRecord> {
         // Lock the session directory so independent stores serialize read/modify/write.
         let directory = fs::File::open(self.session_directory(id)?)?;
-        directory.lock()?;
+        lock_exclusive(&directory)?;
         let mut record = self.record(id)?;
         if change(&mut record)? {
             self.write_record(&record)?;
@@ -548,6 +548,27 @@ impl HistoryStore {
         let data = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
         atomic_write(&directory.join(METADATA_FILE), &data)
     }
+}
+
+pub(crate) fn lock_exclusive(file: &fs::File) -> io::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // Android exposes flock even where Rust's File::lock returns Unsupported.
+        loop {
+            // The borrowed File keeps the descriptor open for the call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    file.lock()
 }
 
 pub(crate) fn activity_order(a: &SessionRecord, b: &SessionRecord) -> std::cmp::Ordering {
@@ -672,6 +693,28 @@ impl Default for Cancellation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exclusive_history_directory_lock_blocks_an_independent_descriptor_until_closed() {
+        use std::{fs::File, io, os::fd::AsRawFd};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = File::open(dir.path()).unwrap();
+        let competitor = File::open(dir.path()).unwrap();
+        let try_lock = || {
+            // Both Files keep their descriptors open for the calls.
+            let result =
+                unsafe { libc::flock(competitor.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        super::lock_exclusive(&owner).unwrap();
+        assert_eq!(try_lock().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(owner);
+        try_lock().unwrap();
+    }
 
     #[test]
     fn external_binding_preserves_legacy_records_and_rejects_terminal_or_unusable_sessions() {

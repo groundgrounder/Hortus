@@ -13,6 +13,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.groundgrounder.hortus.R
+import io.github.groundgrounder.hortus.agent.AgentPanel
 import io.github.groundgrounder.hortus.reader.model.KnowledgeState
 import io.github.groundgrounder.hortus.reader.model.KnowledgeTab
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
@@ -81,7 +82,7 @@ internal fun WorkspacePanel(
     closeDrawer: (() -> Unit)? = null,
 ) {
     Column(Modifier.fillMaxSize()) {
-        if (tool != WorkspaceTool.FILES && showHeader) PanelHeader(tool.label)
+        if (tool != WorkspaceTool.FILES && tool != WorkspaceTool.AGENT && showHeader) PanelHeader(tool.label)
         when (tool) {
             WorkspaceTool.FILES -> FileTreeList(
                 entries = state.tree,
@@ -94,7 +95,7 @@ internal fun WorkspacePanel(
                 showHeader = showHeader,
             )
             WorkspaceTool.SEARCH -> SidebarSearch(viewModel, closeDrawer)
-            WorkspaceTool.AGENT -> WorkspaceEmpty(R.string.workspace_empty_agent)
+            WorkspaceTool.AGENT -> AgentPanel(viewModel, state)
             WorkspaceTool.CHANGES -> WorkspaceEmpty(R.string.workspace_empty_changes)
             else -> {
                 val tab = when (tool) {

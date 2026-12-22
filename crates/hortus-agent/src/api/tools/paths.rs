@@ -273,6 +273,9 @@ impl NotePath {
                 if !baseline.matches(&self.read()?) {
                     return Err(failure("tool.changed_on_disk"));
                 }
+                #[cfg(target_os = "android")]
+                self.replace_android(staging, &name, baseline, staged.as_file())?;
+                #[cfg(not(target_os = "android"))]
                 fd::renameat(&staging.directory, &name, &self.parent, &self.name)?;
             } else {
                 publish_new(&staging.directory, &name, &self.parent, &self.name)?;
@@ -299,6 +302,51 @@ impl NotePath {
         }
         #[cfg(unix)]
         Ok(DiskVersion::new(bytes.to_vec()))
+    }
+
+    #[cfg(target_os = "android")]
+    fn replace_android(
+        &self,
+        staging: &Staging,
+        name: &std::ffi::OsStr,
+        baseline: &DiskVersion,
+        staged: &File,
+    ) -> io::Result<()> {
+        match fd::renameat(&staging.directory, name, &self.parent, &self.name) {
+            Ok(()) => Ok(()),
+            Err(error) if android_replace_needs_sibling(error, &staging.base, &staging.root) => {
+                self.replace_from_sibling(&staging.root, baseline, staged)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    #[cfg(all(unix, any(target_os = "android", test)))]
+    fn replace_from_sibling(
+        &self,
+        root: &Path,
+        baseline: &DiskVersion,
+        staged: &File,
+    ) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+
+        let parent = root.parent().ok_or_else(|| failure("tool.invalid_path"))?;
+        let sibling = Staging::new(parent, root)?;
+        let mut replacement = tempfile::NamedTempFile::new_in(sibling.temporary.path())?;
+        let mut staged = staged;
+        staged.seek(SeekFrom::Start(0))?;
+        io::copy(&mut staged, replacement.as_file_mut())?;
+        preserve_permissions(staged, replacement.as_file())?;
+        replacement.as_file().sync_all()?;
+        if !baseline.matches(&self.read()?) {
+            return Err(failure("tool.changed_on_disk"));
+        }
+        let name = replacement
+            .path()
+            .file_name()
+            .ok_or_else(|| failure("tool.invalid_path"))?;
+        fd::renameat(&sibling.directory, name, &self.parent, &self.name)?;
+        Ok(())
     }
 
     pub(super) fn move_to(&self, target: &NotePath) -> io::Result<()> {
@@ -328,7 +376,9 @@ pub(super) struct Staging {
     temporary: tempfile::TempDir,
     #[cfg(unix)]
     directory: File,
-    #[cfg(not(unix))]
+    #[cfg(target_os = "android")]
+    base: PathBuf,
+    #[cfg(any(target_os = "android", not(unix)))]
     root: PathBuf,
 }
 
@@ -340,14 +390,16 @@ impl Staging {
         }
         let temporary = tempfile::Builder::new()
             .prefix("hortus-api-save-")
-            .tempdir_in(base)?;
+            .tempdir_in(&base)?;
         #[cfg(unix)]
         let directory = open_dir(temporary.path())?;
         Ok(Self {
             temporary,
             #[cfg(unix)]
             directory,
-            #[cfg(not(unix))]
+            #[cfg(target_os = "android")]
+            base,
+            #[cfg(any(target_os = "android", not(unix)))]
             root: root.to_owned(),
         })
     }
@@ -364,15 +416,98 @@ fn publish_new(
     match fd::renameat_with(from, source, to, target, fd::RenameFlags::NOREPLACE) {
         Ok(()) => return Ok(()),
         Err(rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL) => {}
+        #[cfg(target_os = "android")]
+        Err(rustix::io::Errno::XDEV) => return publish_new_exclusive(from, source, to, target),
         Err(error) => return Err(error.into()),
     }
     // Older filesystems can still publish exclusively by linking.
-    fd::linkat(from, source, to, target, AtFlags::empty())?;
+    match fd::linkat(from, source, to, target, AtFlags::empty()) {
+        Ok(()) => {}
+        #[cfg(target_os = "android")]
+        Err(
+            rustix::io::Errno::ACCESS
+            | rustix::io::Errno::PERM
+            | rustix::io::Errno::XDEV
+            | rustix::io::Errno::NOTSUP,
+        ) => {
+            return publish_new_exclusive(from, source, to, target);
+        }
+        Err(error) => return Err(error.into()),
+    }
     if let Err(error) = fd::unlinkat(from, source, AtFlags::empty()) {
         fd::unlinkat(to, target, AtFlags::empty())?;
         return Err(error.into());
     }
     Ok(())
+}
+
+#[cfg(all(unix, any(target_os = "android", test)))]
+fn android_replace_needs_sibling(error: rustix::io::Errno, base: &Path, root: &Path) -> bool {
+    let Some(package_root) = base.parent() else {
+        return false;
+    };
+    let Some(data) = package_root.parent() else {
+        return false;
+    };
+    let Some(android) = data.parent() else {
+        return false;
+    };
+    let Some(volume) = android.parent() else {
+        return false;
+    };
+    error == rustix::io::Errno::XDEV
+        && base.ends_with("cache")
+        && data.ends_with("data")
+        && android.ends_with("Android")
+        && volume.parent() == Some(Path::new("/storage/emulated"))
+        && root.starts_with(volume)
+        && root != volume
+        && !root.starts_with(android)
+}
+
+#[cfg(all(unix, any(target_os = "android", test)))]
+fn publish_new_exclusive(
+    from: &File,
+    source_name: &std::ffi::OsStr,
+    to: &File,
+    target_name: &std::ffi::OsStr,
+) -> io::Result<()> {
+    let mut source = File::from(fd::openat(
+        from,
+        source_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let metadata = fd::fstat(&source)?;
+    if fd::FileType::from_raw_mode(metadata.st_mode) != fd::FileType::RegularFile {
+        return Err(failure("tool.not_file"));
+    }
+    let mut target = File::from(fd::openat(
+        to,
+        target_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let written = fd::fstat(&target)?;
+    let matches_file = |dir: &File, name: &std::ffi::OsStr, expected: fd::Stat| {
+        fd::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|current| {
+            current.st_dev == expected.st_dev && current.st_ino == expected.st_ino
+        })
+    };
+    let result = (|| {
+        io::copy(&mut source, &mut target)?;
+        target.set_permissions(source.metadata()?.permissions())?;
+        target.sync_all()?;
+        if !matches_file(from, source_name, metadata) || !matches_file(to, target_name, written) {
+            return Err(failure("tool.changed_on_disk"));
+        }
+        fd::unlinkat(from, source_name, AtFlags::empty())?;
+        Ok(())
+    })();
+    if result.is_err() && matches_file(to, target_name, written) {
+        let _ = fd::unlinkat(to, target_name, AtFlags::empty());
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -442,5 +577,79 @@ fn is_mac_volume_replacement(base: &Path, root: &Path) -> bool {
     {
         let _ = (base, root);
         false
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_publication_keeps_existing_files_and_cleans_source_on_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = open_dir(temp.path()).unwrap();
+        let source = std::ffi::OsStr::new("source.md");
+        let target = std::ffi::OsStr::new("target.md");
+        let source_path = temp.path().join(source);
+        let target_path = temp.path().join(target);
+        std::fs::write(&source_path, b"new").unwrap();
+        std::fs::write(&target_path, b"existing").unwrap();
+        assert_eq!(
+            publish_new_exclusive(&dir, source, &dir, target)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&source_path).unwrap(), b"new");
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"existing");
+        std::fs::remove_file(&target_path).unwrap();
+        std::os::unix::fs::symlink(&source_path, &target_path).unwrap();
+        assert!(publish_new_exclusive(&dir, source, &dir, target).is_err());
+        assert_eq!(std::fs::read(&source_path).unwrap(), b"new");
+        std::fs::remove_file(&target_path).unwrap();
+        publish_new_exclusive(&dir, source, &dir, target).unwrap();
+        assert!(!source_path.exists());
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn android_cross_device_replace_is_scoped_to_shared_vault_below_volume_root() {
+        use rustix::io::Errno;
+        let cache = Path::new("/storage/emulated/0/Android/data/app/cache");
+        let vault = Path::new("/storage/emulated/0/Notes");
+        assert!(android_replace_needs_sibling(Errno::XDEV, cache, vault));
+        assert!(!android_replace_needs_sibling(Errno::ACCESS, cache, vault));
+        assert!(!android_replace_needs_sibling(
+            Errno::XDEV,
+            cache,
+            Path::new("/storage/emulated/0"),
+        ));
+        assert!(!android_replace_needs_sibling(
+            Errno::XDEV,
+            cache,
+            Path::new("/storage/emulated/0/Android/data/app/files/Notes"),
+        ));
+    }
+
+    #[test]
+    fn sibling_replacement_rechecks_baseline_and_removes_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("note.md");
+        std::fs::write(&path, b"old").unwrap();
+        let paths = Paths::new(root.canonicalize().unwrap()).unwrap();
+        let note = paths.note("note.md").unwrap();
+        let mut staged = tempfile::tempfile().unwrap();
+        staged.write_all(b"new").unwrap();
+        assert!(
+            note.replace_from_sibling(paths.root(), &DiskVersion::new(b"stale".to_vec()), &staged)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        note.replace_from_sibling(paths.root(), &DiskVersion::new(b"old".to_vec()), &staged)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
     }
 }

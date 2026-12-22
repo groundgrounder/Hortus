@@ -367,10 +367,12 @@ jobs:
           fi
 
           permissions="$("$sdk_bin/aapt2" dump permissions "$APK")"
-          if [[ "$permissions" == *"'android.permission.INTERNET'"* ]]; then
-            echo "::error::APK requests the INTERNET permission."
-            exit 1
-          fi
+          for permission in android.permission.INTERNET android.permission.MANAGE_EXTERNAL_STORAGE; do
+            if [[ "$permissions" != *"'${permission}'"* ]]; then
+              echo "::error::APK is missing the ${permission} permission."
+              exit 1
+            fi
+          done
           "$sdk_bin/zipalign" -c -P 16 4 "$APK"
 
           python3 -B - <<'PY'

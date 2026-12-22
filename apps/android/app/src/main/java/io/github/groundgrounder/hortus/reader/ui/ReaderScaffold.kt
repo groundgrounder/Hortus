@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.R
+import io.github.groundgrounder.hortus.agent.AgentPanel
 import io.github.groundgrounder.hortus.core.settings.ThemeMode
 import io.github.groundgrounder.hortus.focus.DiagramFocusActivity
 import io.github.groundgrounder.hortus.focus.FocusPayload
@@ -146,17 +147,10 @@ private fun ReaderScaffold(
     Box(Modifier.fillMaxSize()) {
         when {
             searchState.open -> SearchOverlay(viewModel, searchState, palette)
-            phoneAgent && !tablet -> Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-                Row(
-                    Modifier.height(44.dp).fillMaxWidth().padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    WorkspaceButton(WorkspaceGlyph.BACK, R.string.reader_back) { phoneAgent = false }
-                    Text(stringResource(R.string.workspace_agent), style = MaterialTheme.typography.titleMedium)
-                }
-                HorizontalDivider()
-                WorkspaceEmpty(R.string.workspace_empty_agent)
-            }
+            phoneAgent && !tablet -> AgentPanel(
+                viewModel, state, Modifier.statusBarsPadding().navigationBarsPadding().imePadding(),
+                onBack = { phoneAgent = false },
+            )
             tablet -> TabletWorkspace(
                 viewModel, state, knowledge, editState, dark, toggleEdit, { chooseFolder = true }, { fileRequest = it }, detail,
             )

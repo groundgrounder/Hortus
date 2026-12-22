@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus.reader.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -9,6 +11,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -26,7 +29,7 @@ import androidx.compose.ui.unit.dp
 
 internal enum class WorkspaceGlyph {
     LEFT, RIGHT, FOLDER, FILE, TEXT, DIAGRAM, SEARCH, TAG, OUTLINE, LINKS, CHANGES, AGENT,
-    CODE, EDIT, MORE, CLOSE, ADD_FILE, ADD_FOLDER, COLLAPSE, LOCATE, MENU, BACK,
+    CODE, EDIT, MORE, CLOSE, ADD_FILE, ADD_FOLDER, COLLAPSE, LOCATE, MENU, BACK, AGENT_NEW, AGENT_HISTORY, SETTINGS, AGENT_SEND, AGENT_STOP,
 }
 
 @Composable
@@ -39,15 +42,17 @@ internal fun WorkspaceButton(
     onClick: () -> Unit,
 ) {
     val description = stringResource(label)
+    val shape = RoundedCornerShape(6.dp)
+    val background = if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
     Box(
-        modifier.size(32.dp).semantics {
+        modifier.size(32.dp).clip(shape).background(background).semantics {
             contentDescription = description
             if (active) selected = true
         }
             .clickable(role = Role.Button, enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        val color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+        val color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
         WorkspaceIcon(glyph, Modifier.size(18.dp), if (enabled) color else color.copy(alpha = 0.38f))
     }
 }
@@ -77,6 +82,28 @@ internal fun WorkspaceIcon(glyph: WorkspaceGlyph, modifier: Modifier, tint: Colo
                 polyline(14 to 3, 14 to 8, 19 to 8)
             }
             when (glyph) {
+                WorkspaceGlyph.AGENT_NEW -> {
+                    rect(4, 4, 16, 16)
+                    line(8, 12, 16, 12)
+                    line(12, 8, 12, 16)
+                }
+                WorkspaceGlyph.AGENT_HISTORY -> {
+                    circle(12, 12, 8)
+                    polyline(12 to 7, 12 to 12, 16 to 14)
+                }
+                WorkspaceGlyph.SETTINGS -> {
+                    line(4, 6, 20, 6)
+                    line(4, 12, 20, 12)
+                    line(4, 18, 20, 18)
+                    circle(8, 6, 2, filled = true)
+                    circle(16, 12, 2, filled = true)
+                    circle(10, 18, 2, filled = true)
+                }
+                WorkspaceGlyph.AGENT_SEND -> {
+                    polyline(6 to 10, 12 to 4, 18 to 10)
+                    line(12, 4, 12, 20)
+                }
+                WorkspaceGlyph.AGENT_STOP -> rect(6, 6, 12, 12)
                 WorkspaceGlyph.LEFT, WorkspaceGlyph.RIGHT -> {
                     rect(3, 4, 18, 16)
                     val x = if (glyph == WorkspaceGlyph.LEFT) 9 else 15

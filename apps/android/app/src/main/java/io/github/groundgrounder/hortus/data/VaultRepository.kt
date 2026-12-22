@@ -73,10 +73,11 @@ internal class VaultRepository(
 
     val vaultRoot: String? get() = vaultPath
 
-    suspend fun openVault(path: String) = withContext(Dispatchers.IO) {
+    suspend fun openVault(path: String, rescan: Boolean = false) = withContext(Dispatchers.IO) {
         lifecycleMutex.withLock {
-            if (vaultPath == path && vault != null) return@withLock
+            if (vaultPath == path && vault != null && !rescan) return@withLock
             queryMutex.withLock {
+                val handle = openVaultHandle(path)
                 vaultPath?.let(unregisterActiveVault)
                 vaultGeneration.incrementAndGet()
                 stopScan()
@@ -87,7 +88,6 @@ internal class VaultRepository(
                 entries.clear()
                 _tree.value = emptyList()
                 onVaultReset()
-                val handle = openVaultHandle(path)
                 val generation = vaultGeneration.incrementAndGet()
                 vault = handle
                 vaultPath = path
