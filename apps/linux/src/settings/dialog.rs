@@ -10,7 +10,9 @@ use crate::i18n::{Key, fmt1, tr};
 use crate::platform::body_font::{probe_font_catalog, resolve_body_font};
 use crate::platform::monospace::{resolve_code_font, resolve_terminal_font};
 use crate::services::AppServices;
-use crate::services::config_service::{FONT_SIZE_MAX, FONT_SIZE_MIN};
+use crate::services::config_service::{
+    FONT_SIZE_MAX, FONT_SIZE_MIN, editor_config_info, load_editable_config,
+};
 use crate::services::mcp_helper::mcp_config_json_for_vault;
 use crate::settings::agent_profile_form::{
     ProtocolAgentPreset, adapter_from_protocol_index, build_proxy_for_ui,
@@ -27,11 +29,17 @@ use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use hortus_config::{AgentProfile, EditableConfig, EditableConfigInput, Settings, ViewMode};
-use hortus_ffi::{AgentProbeInfo, DiscoveredProtocolAgentInfo};
+use hortus_config::{
+    AgentProfile, EditableConfig, EditableConfigInput, ExternalEditorConfig, Settings, ViewMode,
+    validate_external_editor_config,
+};
+use hortus_ffi::{
+    AgentProbeInfo, DiscoveredProtocolAgentInfo, EditableConfigInputInfo, ExternalEditorPresetInfo,
+    StructuredAgentProfileInfo,
+};
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -104,6 +112,7 @@ struct SettingsInner {
     body_font_picker: FontPickerRows,
     code_font_picker: FontPickerRows,
     config_path_row: adw::ActionRow,
+    editor: ExternalEditorRows,
     terminal_font_picker: FontPickerRows,
     profiles_group: adw::PreferencesGroup,
     profile_rows: RefCell<Vec<adw::ActionRow>>,
@@ -153,7 +162,7 @@ impl SettingsDialog {
 
         // 1. 外观与阅读页
         let appearance_page = adw::PreferencesPage::builder()
-            .title(tr(Key::SettingsPageAppearance))
+            .title(tr(Key::SettingsPageGeneral))
             .name(SettingsPage::Appearance.name())
             .icon_name("applications-graphics-symbolic")
             .build();
@@ -195,6 +204,7 @@ impl SettingsDialog {
         reading_group.add(&default_view_combo);
         reading_group.add(&scheme_combo);
         appearance_page.add(&reading_group);
+        let editor = ExternalEditorRows::new(&appearance_page);
 
         let fonts_group = adw::PreferencesGroup::builder()
             .title(tr(Key::SettingsGroupFonts))
@@ -527,6 +537,7 @@ impl SettingsDialog {
             body_font_picker,
             code_font_picker,
             config_path_row,
+            editor,
             terminal_font_picker,
             profiles_group,
             profile_rows: RefCell::new(Vec::new()),
@@ -607,6 +618,7 @@ impl SettingsDialog {
             &choose_cmd_btn,
             &refresh_discover_btn,
         );
+        ExternalEditorRows::bind(&inner);
         Self::render_profiles(&inner);
         Self::reload_all(&inner);
         let weak = Rc::downgrade(&inner);
@@ -1917,7 +1929,7 @@ impl SettingsDialog {
         let weak = Rc::downgrade(inner);
         let core = Arc::clone(&inner.state.borrow().services.core);
         glib::MainContext::default().spawn_local(async move {
-            let res = gio::spawn_blocking(move || core.editable_config_full())
+            let res = gio::spawn_blocking(move || load_editable_config(&core))
                 .await
                 .unwrap_or_else(|_| {
                     Err(hortus_ffi::CoreError::Failure {
@@ -1926,7 +1938,11 @@ impl SettingsDialog {
                 });
             let Some(this) = weak.upgrade() else { return };
             match res {
-                Ok(info) => Self::apply_editable_config(&this, &info, true),
+                Ok((info, editor)) => {
+                    this.editor.load(&editor);
+                    Self::apply_editable_config(&this, &info, true);
+                    ExternalEditorRows::probe(&this);
+                }
                 Err(err) => this
                     .config_path_row
                     .set_subtitle(&fmt1(Key::SettingsReadFailed, err)),
@@ -2283,6 +2299,18 @@ impl SettingsDialog {
                 return;
             }
         };
+        if inner.state.borrow().digest.is_empty() {
+            return;
+        }
+        let editor = match validate_external_editor_config(&inner.editor.config()) {
+            Ok(editor) => editor,
+            Err(error) => {
+                let message = tr(external_editor_error_key(error));
+                Self::show_inline_save_error(inner, &fmt1(Key::SettingsSaveFailedStatus, message));
+                (inner.state.borrow().on_toast)(fmt1(Key::SettingsSaveFailedToast, message));
+                return;
+            }
+        };
         Self::clear_inline_save_error(inner);
         let (services, expected_digest) = {
             let st = inner.state.borrow();
@@ -2299,12 +2327,43 @@ impl SettingsDialog {
         glib::MainContext::default().spawn_local(async move {
             let svc = Arc::clone(&services);
             let res = gio::spawn_blocking(move || {
-                svc.core.save_editable_config_full(
+                let input = EditableConfigInputInfo {
+                    font_size: input.settings.font_size,
+                    default_view: match input.settings.default_view {
+                        ViewMode::Reading => "reading",
+                        ViewMode::Editing => "editing",
+                    }
+                    .into(),
+                    body_font: input.settings.body_font,
+                    code_font: input.settings.code_font,
+                    terminal_font: input.settings.terminal_font,
+                    agent_command: input.agent_command,
+                    agent_args: input.agent_args,
+                };
+                let profiles = profiles
+                    .into_iter()
+                    .map(|profile| StructuredAgentProfileInfo {
+                        id: profile.id,
+                        name: profile.name,
+                        command: profile.command,
+                        args: profile.args,
+                        adapter: profile.adapter,
+                        home_mode: profile.home_mode,
+                        env: profile.env.into_iter().collect(),
+                        env_unset: profile.env_unset,
+                        proxy_mode: profile.proxy.as_ref().map(|proxy| proxy.mode.clone()),
+                        proxy_url: profile.proxy.as_ref().and_then(|proxy| proxy.url.clone()),
+                        proxy_profile: profile.proxy.and_then(|proxy| proxy.profile),
+                    })
+                    .collect();
+                svc.core.save_editable_config_with_editor(
                     input,
                     profiles,
                     default_profile,
+                    editor_config_info(editor),
                     expected_digest,
-                )
+                )?;
+                load_editable_config(&svc.core)
             })
             .await
             .unwrap_or_else(|_| {
@@ -2312,9 +2371,14 @@ impl SettingsDialog {
                     kind: "config.thread_error".into(),
                 })
             });
+            if let Ok((saved, editor)) = &res {
+                services
+                    .config
+                    .apply_saved_with_editor(saved, editor.clone());
+            }
             let Some(this) = weak.upgrade() else { return };
             match res {
-                Ok(saved) => {
+                Ok((saved, editor)) => {
                     let alert = {
                         let mut st = this.state.borrow_mut();
                         st.last_conflict = false;
@@ -2330,9 +2394,9 @@ impl SettingsDialog {
                         alert.force_close();
                     }
                     Self::clear_inline_save_error(&this);
+                    this.editor.load(&editor);
                     Self::apply_editable_config(&this, &saved, false);
                     this.save_status.set_label(tr(Key::SettingsSavedStatus));
-                    services.config.apply_saved_full(&saved);
                     (this.state.borrow().on_toast)(tr(Key::SettingsSavedToast).into());
                     if this.state.borrow().presented {
                         let _ = this.dialog.close();
@@ -2480,6 +2544,254 @@ impl SettingsDialog {
             .subtitle()
             .map(|s| s.to_string())
             .unwrap_or_default()
+    }
+}
+
+pub(crate) fn external_editor_error_key(error: &str) -> Key {
+    match error {
+        "external_editor.command_missing" => Key::SettingsEditorMissingCommand,
+        "external_editor.command_not_absolute" => Key::SettingsEditorAbsoluteCommand,
+        "external_editor.file_placeholder_missing" => Key::SettingsEditorFilePlaceholder,
+        "external_editor.not_found" => Key::SettingsEditorUnavailable,
+        "external_editor.not_executable" => Key::SettingsEditorNotExecutable,
+        _ => Key::SettingsEditorInvalid,
+    }
+}
+
+struct ExternalEditorRows {
+    presets: Vec<ExternalEditorPresetInfo>,
+    choice: adw::ComboRow,
+    customize: adw::SwitchRow,
+    command: adw::EntryRow,
+    arguments: adw::EntryRow,
+    hint: adw::ActionRow,
+    status: adw::ActionRow,
+    loading: Cell<bool>,
+    probe_generation: Cell<u64>,
+}
+
+impl ExternalEditorRows {
+    fn new(page: &adw::PreferencesPage) -> Self {
+        let group = adw::PreferencesGroup::builder()
+            .title(tr(Key::SettingsGroupExternalEditor))
+            .build();
+        let presets = hortus_ffi::external_editor_presets();
+        let mut names = vec![tr(Key::SettingsEditorSystem)];
+        names.extend(presets.iter().map(|preset| preset.display_name.as_str()));
+        names.push(tr(Key::SettingsProxyCustom));
+        let choice = adw::ComboRow::builder()
+            .title(tr(Key::SettingsEditor))
+            .model(&gtk4::StringList::new(&names))
+            .build();
+        let customize = adw::SwitchRow::builder()
+            .title(tr(Key::SettingsEditorOverride))
+            .visible(false)
+            .build();
+        let command = adw::EntryRow::builder()
+            .title(tr(Key::SettingsEditorCommand))
+            .visible(false)
+            .build();
+        let arguments = adw::EntryRow::builder()
+            .title(tr(Key::SettingsAgentArgsTitle))
+            .visible(false)
+            .build();
+        command.add_css_class("monospace");
+        arguments.add_css_class("monospace");
+        let hint = adw::ActionRow::builder()
+            .subtitle(tr(Key::SettingsEditorArguments))
+            .visible(false)
+            .build();
+        let status = adw::ActionRow::builder()
+            .subtitle(tr(Key::SettingsEditorFallback))
+            .subtitle_selectable(true)
+            .build();
+        group.add(&choice);
+        group.add(&customize);
+        group.add(&command);
+        group.add(&arguments);
+        group.add(&hint);
+        group.add(&status);
+        page.add(&group);
+        Self {
+            presets,
+            choice,
+            customize,
+            command,
+            arguments,
+            hint,
+            status,
+            loading: Cell::new(false),
+            probe_generation: Cell::new(0),
+        }
+    }
+
+    fn preset(&self) -> Option<&ExternalEditorPresetInfo> {
+        let index = self.choice.selected().checked_sub(1)?;
+        self.presets.get(index as usize)
+    }
+
+    fn custom_selected(&self) -> bool {
+        self.choice.selected() as usize == self.presets.len() + 1
+    }
+
+    fn config(&self) -> ExternalEditorConfig {
+        let preset = self.preset().map(|preset| preset.id.clone());
+        if self.custom_selected() || (preset.is_some() && self.customize.is_active()) {
+            ExternalEditorConfig {
+                preset: preset.or_else(|| Some("custom".into())),
+                command: Some(self.command.text().into()),
+                args: parse_arguments(&self.arguments.text()),
+            }
+        } else {
+            ExternalEditorConfig {
+                preset,
+                ..ExternalEditorConfig::default()
+            }
+        }
+    }
+
+    fn load(&self, config: &ExternalEditorConfig) {
+        self.loading.set(true);
+        let preset_index = self.presets.iter().position(|preset| {
+            config
+                .preset
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&preset.id))
+        });
+        let index = if !config.is_configured() {
+            0
+        } else {
+            preset_index.map_or(self.presets.len() + 1, |index| index + 1)
+        };
+        self.choice.set_selected(index as u32);
+        let overrides = self.preset().is_some_and(|preset| {
+            config
+                .command
+                .as_ref()
+                .is_some_and(|command| *command != preset.command)
+                || (!config.args.is_empty() && config.args != preset.args)
+        });
+        self.customize.set_active(overrides);
+        self.command.set_text(
+            config
+                .command
+                .as_deref()
+                .unwrap_or_else(|| self.preset().map_or("", |preset| &preset.command)),
+        );
+        self.arguments
+            .set_text(&format_arguments(if config.args.is_empty() {
+                self.preset().map_or(&[], |preset| preset.args.as_slice())
+            } else {
+                &config.args
+            }));
+        self.loading.set(false);
+        self.update_visibility();
+    }
+
+    fn update_visibility(&self) {
+        let preset = self.preset().is_some();
+        let editable = self.custom_selected() || (preset && self.customize.is_active());
+        self.customize.set_visible(preset);
+        self.command.set_visible(editable);
+        self.arguments.set_visible(editable);
+        self.hint.set_visible(editable);
+    }
+
+    fn bind(inner: &Rc<SettingsInner>) {
+        let weak = Rc::downgrade(inner);
+        inner.editor.choice.connect_selected_notify(move |_| {
+            let Some(inner) = weak.upgrade() else { return };
+            let rows = &inner.editor;
+            if rows.loading.get() {
+                return;
+            }
+            rows.loading.set(true);
+            rows.customize.set_active(false);
+            rows.command
+                .set_text(rows.preset().map_or("", |preset| &preset.command));
+            rows.arguments.set_text(&format_arguments(
+                rows.preset().map_or(&[], |preset| preset.args.as_slice()),
+            ));
+            rows.loading.set(false);
+            rows.update_visibility();
+            Self::probe(&inner);
+        });
+        let weak = Rc::downgrade(inner);
+        inner.editor.customize.connect_active_notify(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.editor.update_visibility();
+                Self::probe(&inner);
+            }
+        });
+        for row in [&inner.editor.command, &inner.editor.arguments] {
+            let weak = Rc::downgrade(inner);
+            row.connect_changed(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::probe(&inner);
+                }
+            });
+        }
+    }
+
+    fn probe(inner: &Rc<SettingsInner>) {
+        let rows = &inner.editor;
+        if rows.loading.get() {
+            return;
+        }
+        let generation = rows.probe_generation.get().wrapping_add(1);
+        rows.probe_generation.set(generation);
+        let config = rows.config();
+        if !config.is_configured() {
+            rows.status.set_subtitle(tr(Key::SettingsEditorFallback));
+            return;
+        }
+        rows.status.set_subtitle(tr(Key::SettingsLoading));
+        let (core, login_path) = {
+            let state = inner.state.borrow();
+            (Arc::clone(&state.services.core), state.login_path.clone())
+        };
+        let weak = Rc::downgrade(inner);
+        glib::MainContext::default().spawn_local(async move {
+            let status = gio::spawn_blocking(move || {
+                core.probe_external_editor(editor_config_info(config), login_path)
+            })
+            .await
+            .ok();
+            let Some(inner) = weak.upgrade() else { return };
+            if inner.editor.probe_generation.get() != generation {
+                return;
+            }
+            let message = match status {
+                Some(status) if status.available => fmt1(
+                    Key::SettingsEditorAvailable,
+                    status.executable.unwrap_or_default(),
+                ),
+                Some(status) => tr(external_editor_error_key(
+                    status.error.as_deref().unwrap_or_default(),
+                ))
+                .into(),
+                None => tr(Key::SettingsEditorInvalid).into(),
+            };
+            inner
+                .editor
+                .status
+                .set_subtitle(&glib::markup_escape_text(&message));
+        });
+    }
+}
+
+#[cfg(test)]
+impl SettingsDialog {
+    pub(crate) fn editor_rows_for_test(
+        &self,
+    ) -> (adw::ComboRow, adw::EntryRow, adw::EntryRow, adw::ActionRow) {
+        let editor = &self.inner.editor;
+        (
+            editor.choice.clone(),
+            editor.command.clone(),
+            editor.arguments.clone(),
+            editor.status.clone(),
+        )
     }
 }
 

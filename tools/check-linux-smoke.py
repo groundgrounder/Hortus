@@ -551,7 +551,7 @@ def capture_screenshots(gui_bin: Path, media_dir: Path):
         },
         {
             "filename": "prototype-tab-overview.png",
-            "label": "AdwTabOverview 标签全景网格态",
+            "label": "标签全景网格态",
             "width": 1280,
             "height": 820,
             "color_scheme": "light",

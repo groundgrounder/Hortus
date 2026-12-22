@@ -491,7 +491,25 @@ pub enum Key {
 
     // 设置页
     SettingsTitle,
-    SettingsPageAppearance,
+    SettingsPageGeneral,
+    SettingsGroupExternalEditor,
+    SettingsEditor,
+    SettingsEditorSystem,
+    SettingsEditorOverride,
+    SettingsEditorCommand,
+    SettingsEditorArguments,
+    SettingsEditorFallback,
+    SettingsEditorAvailable,
+    SettingsEditorInvalid,
+    SettingsEditorMissingCommand,
+    SettingsEditorAbsoluteCommand,
+    SettingsEditorFilePlaceholder,
+    SettingsEditorUnavailable,
+    SettingsEditorNotExecutable,
+    SourceLinkBlockedExecutable,
+    SourceLinkBlockedBinary,
+    SourceLinkUnsafe,
+    SourceLinkOpenFailed,
     SettingsGroupReading,
     SettingsFontSize,
     SettingsDefaultView,
@@ -1308,7 +1326,52 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::DiffRestoreSectionBtn => ("Restore section", "恢复此段"),
 
         Key::SettingsTitle => ("Settings", "设置"),
-        Key::SettingsPageAppearance => ("Appearance", "外观"),
+        Key::SettingsPageGeneral => ("General", "通用"),
+        Key::SettingsGroupExternalEditor => ("External Editor", "外部编辑器"),
+        Key::SettingsEditor => ("Editor", "编辑器"),
+        Key::SettingsEditorSystem => ("System Default", "系统默认"),
+        Key::SettingsEditorOverride => ("Customize Command", "自定义命令"),
+        Key::SettingsEditorCommand => ("Command", "命令"),
+        Key::SettingsEditorArguments => (
+            "Supports {file}, {line}, {end_line}, and {col} placeholders.",
+            "支持 {file}、{line}、{end_line} 和 {col} 占位符。",
+        ),
+        Key::SettingsEditorFallback => (
+            "Using system default for unsupported code files",
+            "其他代码文件使用系统默认应用打开",
+        ),
+        Key::SettingsEditorAvailable => ("Available: {0}", "可用：{0}"),
+        Key::SettingsEditorInvalid => (
+            "Check the external editor command and arguments.",
+            "请检查外部编辑器的命令和参数。",
+        ),
+        Key::SettingsEditorMissingCommand => ("Enter an editor command.", "请输入编辑器命令。"),
+        Key::SettingsEditorAbsoluteCommand => (
+            "Editor command with a path must be absolute.",
+            "编辑器命令中的路径必须为绝对路径。",
+        ),
+        Key::SettingsEditorFilePlaceholder => {
+            ("Arguments must include {file}.", "参数必须包含 {file}。")
+        }
+        Key::SettingsEditorUnavailable => {
+            ("Editor command was not found.", "找不到外部编辑器命令。")
+        }
+        Key::SettingsEditorNotExecutable => {
+            ("Editor command is not executable.", "编辑器命令不可执行。")
+        }
+        Key::SourceLinkBlockedExecutable => (
+            "Executable files cannot be opened directly. Configure an external editor in Settings.",
+            "无法直接打开可执行文件。请在设置中配置外部编辑器。",
+        ),
+        Key::SourceLinkBlockedBinary => (
+            "Binary or application files cannot be opened from links.",
+            "无法通过链接打开二进制文件或应用。",
+        ),
+        Key::SourceLinkUnsafe => (
+            "This link uses an unsupported protocol.",
+            "此链接使用了不支持的协议。",
+        ),
+        Key::SourceLinkOpenFailed => ("Couldn’t open the linked file.", "无法打开链接指向的文件。"),
         Key::SettingsGroupReading => ("Typography", "排版"),
         Key::SettingsFontSize => ("Font Size", "正文字号"),
         Key::SettingsDefaultView => ("Default View", "默认打开视图"),
@@ -2185,7 +2248,29 @@ mod tests {
         Key::DiffNoTextChanges,
         Key::DiffRestoreSectionBtn,
         Key::SettingsTitle,
-        Key::SettingsPageAppearance,
+        Key::SettingsPageGeneral,
+        Key::SettingsGroupExternalEditor,
+        Key::SettingsEditor,
+        Key::SettingsEditorSystem,
+        Key::SettingsEditorOverride,
+        Key::SettingsEditorCommand,
+        Key::SettingsEditorArguments,
+        Key::SettingsEditorFallback,
+        Key::SettingsEditorAvailable,
+        Key::SettingsEditorInvalid,
+        Key::SettingsEditorMissingCommand,
+        Key::SettingsEditorAbsoluteCommand,
+        Key::SettingsEditorFilePlaceholder,
+        Key::SettingsEditorUnavailable,
+        Key::SettingsEditorNotExecutable,
+        Key::SourceLinkBlockedExecutable,
+        Key::SourceLinkBlockedBinary,
+        Key::SourceLinkUnsafe,
+        Key::SourceLinkOpenFailed,
+        Key::SettingsGroupFonts,
+        Key::SettingsBodyFont,
+        Key::SettingsCodeFont,
+        Key::SettingsBodyFontPreviewSample,
         Key::SettingsGroupReading,
         Key::SettingsFontSize,
         Key::SettingsDefaultView,

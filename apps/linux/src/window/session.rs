@@ -56,7 +56,7 @@ impl WindowBridge for WindowInnerBridge {
         if let Some(win) = self.weak.upgrade()
             && !win.state.borrow().disposing
         {
-            win.send_command(WindowCommand::ConfigChanged(config.clone()));
+            win.send_command(WindowCommand::ConfigChanged(Box::new(config.clone())));
         }
     }
 

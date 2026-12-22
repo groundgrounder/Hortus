@@ -11,11 +11,12 @@ use crate::services::window_registry::WindowRegistry;
 use gtk4::gio;
 use gtk4::gio::prelude::*;
 use gtk4::glib;
-use hortus_config::{AgentProfile, EditableConfig, ViewMode};
-use hortus_ffi::WorkspaceCore;
+use hortus_config::{AgentProfile, EditableConfig, ExternalEditorConfig, ViewMode};
+use hortus_ffi::{CoreError, ExternalEditorConfigInfo, WorkspaceCore};
 use std::cell::RefCell;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 pub const FONT_SIZE_MIN: f64 = 9.0;
@@ -43,6 +44,7 @@ pub struct ConfigSnapshot {
     pub agent_profiles: Vec<AgentProfileSummary>,
     pub agent_profiles_full: Vec<AgentProfile>,
     pub agent_default_profile: Option<String>,
+    pub external_editor: ExternalEditorConfig,
 }
 
 impl Default for ConfigSnapshot {
@@ -60,6 +62,7 @@ impl Default for ConfigSnapshot {
             agent_profiles: Vec::new(),
             agent_profiles_full: Vec::new(),
             agent_default_profile: None,
+            external_editor: ExternalEditorConfig::default(),
         }
     }
 }
@@ -115,11 +118,37 @@ impl From<&EditableConfig> for ConfigSnapshot {
                 .collect(),
             agent_profiles_full: info.agent_profiles.clone(),
             agent_default_profile: info.agent_default_profile.clone(),
+            external_editor: ExternalEditorConfig::default(),
         }
     }
 }
 
+pub(crate) fn load_editable_config(
+    core: &WorkspaceCore,
+) -> Result<(EditableConfig, ExternalEditorConfig), CoreError> {
+    let info = core.editable_config_full()?;
+    let editor = core
+        .external_editor_config()
+        .map(|editor| ExternalEditorConfig {
+            preset: editor.preset,
+            command: editor.command,
+            args: editor.args,
+        })
+        .unwrap_or_default();
+    Ok((info, editor))
+}
+
+pub(crate) fn editor_config_info(editor: ExternalEditorConfig) -> ExternalEditorConfigInfo {
+    ExternalEditorConfigInfo {
+        configured: editor.is_configured(),
+        preset: editor.preset,
+        command: editor.command,
+        args: editor.args,
+    }
+}
+
 struct MonitorState {
+    owner: Weak<ConfigService>,
     _monitor: gio::FileMonitor,
     debounce: Option<glib::SourceId>,
 }
@@ -132,18 +161,22 @@ pub struct ConfigService {
     core: Arc<WorkspaceCore>,
     windows: Arc<WindowRegistry>,
     snapshot: RwLock<ConfigSnapshot>,
+    reload_generation: AtomicU64,
 }
 
 impl ConfigService {
     pub fn new(core: Arc<WorkspaceCore>, windows: Arc<WindowRegistry>) -> Arc<Self> {
-        let initial = core
-            .editable_config_full()
-            .map(|info| ConfigSnapshot::from(&info))
+        let initial = load_editable_config(&core)
+            .map(|(info, external_editor)| ConfigSnapshot {
+                external_editor,
+                ..ConfigSnapshot::from(&info)
+            })
             .unwrap_or_default();
         Arc::new(Self {
             core,
             windows,
             snapshot: RwLock::new(initial),
+            reload_generation: AtomicU64::new(0),
         })
     }
 
@@ -165,7 +198,18 @@ impl ConfigService {
             &resolved_code.code_family,
         );
 
-        let already = CONFIG_MONITOR.with(|slot| slot.borrow().is_some());
+        let already = CONFIG_MONITOR.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|monitor| monitor.owner.strong_count() == 0)
+                && let Some(mut monitor) = slot.take()
+                && let Some(timer) = monitor.debounce.take()
+            {
+                timer.remove();
+            }
+            slot.is_some()
+        });
         if already || snap.config_path.is_empty() {
             return;
         }
@@ -233,6 +277,7 @@ impl ConfigService {
 
         CONFIG_MONITOR.with(|slot| {
             *slot.borrow_mut() = Some(MonitorState {
+                owner: Arc::downgrade(self),
                 _monitor: monitor,
                 debounce: None,
             });
@@ -240,29 +285,53 @@ impl ConfigService {
     }
 
     pub fn reload_from_disk_async(self: &Arc<Self>) {
+        let generation = self
+            .reload_generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         let svc_weak = Arc::downgrade(self);
         let core = Arc::clone(&self.core);
         glib::MainContext::default().spawn_local(async move {
-            let loaded = gio::spawn_blocking(move || core.editable_config_full())
+            let loaded = gio::spawn_blocking(move || load_editable_config(&core))
                 .await
                 .ok()
                 .and_then(Result::ok);
-            let Some(info) = loaded else {
+            let Some((info, editor)) = loaded else {
                 return;
             };
             let Some(svc) = svc_weak.upgrade() else {
                 return;
             };
-            svc.apply_full_if_changed(&info, false);
+            if svc.reload_generation.load(Ordering::Relaxed) == generation {
+                svc.apply_full_if_changed(&info, editor, false);
+            }
         });
     }
 
+    #[cfg(test)]
     pub fn apply_saved_full(&self, info: &EditableConfig) {
-        self.apply_full_if_changed(info, true);
+        self.apply_full_if_changed(info, self.snapshot().external_editor, true);
     }
 
-    fn apply_full_if_changed(&self, info: &EditableConfig, force_broadcast: bool) {
-        let next = ConfigSnapshot::from(info);
+    pub(crate) fn apply_saved_with_editor(
+        &self,
+        info: &EditableConfig,
+        editor: ExternalEditorConfig,
+    ) {
+        self.reload_generation.fetch_add(1, Ordering::Relaxed);
+        self.apply_full_if_changed(info, editor, true);
+    }
+
+    fn apply_full_if_changed(
+        &self,
+        info: &EditableConfig,
+        external_editor: ExternalEditorConfig,
+        force_broadcast: bool,
+    ) {
+        let next = ConfigSnapshot {
+            external_editor,
+            ..ConfigSnapshot::from(info)
+        };
         let changed = {
             let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
             if !force_broadcast && *guard == next {
@@ -282,5 +351,35 @@ impl ConfigService {
             );
             self.windows.broadcast_config_changed(&next);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_load_external_editor_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = WorkspaceCore::in_directories(
+            temp.path().join("config").to_string_lossy().into_owned(),
+            temp.path().join("cache").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let core_path = core.editable_config_full().unwrap().config_path;
+        std::fs::write(
+            &core_path,
+            "[external_editor]\npreset = \"zed\"\ncommand = \"editor\"\nargs = [\"{file}:{line}\"]\n",
+        )
+        .unwrap();
+        let service = ConfigService::new(core, Arc::new(WindowRegistry::new()));
+        assert_eq!(
+            service.snapshot().external_editor,
+            ExternalEditorConfig {
+                preset: Some("zed".into()),
+                command: Some("editor".into()),
+                args: vec!["{file}:{line}".into()],
+            }
+        );
     }
 }

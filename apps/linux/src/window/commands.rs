@@ -63,7 +63,7 @@ pub enum WindowCommand {
     OpenAgentPanel,
     SendPathToTerminal,
     SendSelectionToTerminal,
-    ConfigChanged(ConfigSnapshot),
+    ConfigChanged(Box<ConfigSnapshot>),
     ExternalVaultRefresh(Vec<String>),
     ExternalVaultRename(Vec<VaultRenameEvent>),
     StandaloneFileChanged,
