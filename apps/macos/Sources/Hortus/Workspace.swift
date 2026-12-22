@@ -151,6 +151,7 @@ final class Workspace {
     }
     var recent: [VaultState] { application?.recent ?? [] }
     var agentProfiles: [StructuredAgentProfileInfo] { application?.agentProfiles ?? [] }
+    var apiAgentProfiles: [ApiAgentProfileInfo] { application?.apiAgentProfiles ?? [] }
     var agentDefaultProfile: String? { application?.agentDefaultProfile }
     var scanning: Bool { context?.scanning ?? false }
     var opening = false
@@ -276,7 +277,9 @@ final class Workspace {
         terminalFont = application.terminalFont
         defaultView = application.defaultView
         agentPanel.setUserDefaults(application.userDefaults)
-        agentPanel.syncProfiles(application.agentProfiles, defaultProfile: application.agentDefaultProfile)
+        agentPanel.apiSecrets = application.agentApiSecrets
+        agentPanel.syncProfiles(application.agentProfiles, apiProfiles: application.apiAgentProfiles,
+                                defaultProfile: application.agentDefaultProfile)
     }
 
     /// 设置保存后的即时传播：字号、正文字体、代码字体与终端字体立即作用于此窗口，默认视图只影响后续打开的笔记。
@@ -306,7 +309,7 @@ final class Workspace {
         openedAt = .now
         restoredViews = state?.views ?? [:]
         context.attach(self)
-        agentPanel.syncProfiles(agentProfiles, defaultProfile: agentDefaultProfile)
+        agentPanel.syncProfiles(agentProfiles, apiProfiles: apiAgentProfiles, defaultProfile: agentDefaultProfile)
         await terminals.setRootAndWait(context.root)
         await ensureTerminalTools()
         // 先读取既有分栏持久化记录，并在恢复期间抑制写回，避免 openNote 循环覆盖历史多栏状态。

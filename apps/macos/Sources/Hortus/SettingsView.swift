@@ -108,6 +108,7 @@ struct SettingsView: View {
                     .tabItem { Label(L10n.string("Configuration"), systemImage: "doc.text") }
                     .tag(SettingsModel.Tab.configuration)
             }
+            .disabled(model.saving)
             Divider()
             footer
         }
@@ -192,6 +193,7 @@ struct SettingsView: View {
                 closeSettingsWindow()
             }
             .keyboardShortcut(.cancelAction)
+            .disabled(model.saving)
 
             Button(L10n.string("Save")) {
                 Task { await saveAndCloseIfSucceeded(force: false) }
@@ -450,6 +452,11 @@ private struct AgentSettingsView: View {
     @Bindable var model: SettingsModel
     @State private var envExpanded = false
     @State private var addMenuHovered = false
+    @State private var keyVisible = false
+    @State private var revealedStoredKey = ""
+    @State private var keyRevealTask: Task<Void, Never>?
+    @State private var advancedExpanded = false
+    @State private var modelListVisible = false
 
     private var dark: Bool { colorScheme == .dark }
     private var increasedContrast: Bool { contrast == .increased }
@@ -457,7 +464,7 @@ private struct AgentSettingsView: View {
 
     private var adapterBinding: Binding<String> {
         Binding(
-            get: { model.agentAdapter },
+            get: { model.selectedProtocol },
             set: { model.setAgentAdapter($0) }
         )
     }
@@ -514,7 +521,21 @@ private struct AgentSettingsView: View {
                 envExpanded = true
             }
         }
-        .onDisappear { model.cancelAgentConnectionTest() }
+        .onChange(of: model.selectedProfileID) {
+            hideKey()
+            advancedExpanded = false
+        }
+        .onChange(of: model.selectedProtocol) { hideKey() }
+        .onChange(of: model.api.models) { modelListVisible = model.api.models?.isEmpty == false }
+        .onChange(of: model.api.validation) { if model.api.validation != nil { advancedExpanded = true } }
+        .onDisappear {
+            hideKey()
+            model.cancelAgentConnectionTest()
+        }
+        #if DEBUG
+        .onAppear { advancedExpanded = model.inspectionApiAdvancedExpanded }
+        .onChange(of: model.inspectionApiAdvancedExpanded) { advancedExpanded = model.inspectionApiAdvancedExpanded }
+        #endif
     }
 
     // MARK: - Left Inset Master Card (204 pt, Plan A)
@@ -525,7 +546,7 @@ private struct AgentSettingsView: View {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 2) {
                     sectionHeader(L10n.string("Configured"))
-                    if model.agentProfiles.isEmpty {
+                    if model.profileIDs.isEmpty {
                         Text(L10n.string("None"))
                             .font(.caption)
                             .foregroundStyle(.tertiary)
@@ -533,7 +554,15 @@ private struct AgentSettingsView: View {
                             .padding(.vertical, 6)
                     } else {
                         ForEach(model.agentProfiles) { profile in
-                            masterProfileRow(profile)
+                            let command = profile.command.trimmingCharacters(in: .whitespacesAndNewlines)
+                            masterProfileRow(id: profile.id, name: profile.name, subtitle: command.isEmpty ? ""
+                                : URL(fileURLWithPath: command).lastPathComponent)
+                        }
+                        ForEach(model.api.profiles) { profile in
+                            let info = profile.info
+                            let host = URLComponents(string: info.baseUrl)?.host
+                            masterProfileRow(id: info.id, name: info.name,
+                                subtitle: info.model.isEmpty ? (host ?? info.format.displayName) : info.model)
                         }
                     }
 
@@ -575,16 +604,15 @@ private struct AgentSettingsView: View {
             .padding(.bottom, 3)
     }
 
-    private func masterProfileRow(_ profile: EditableAgentProfile) -> some View {
-        let isSelected = model.selectedProfileID == profile.id
-        let isDefault = model.effectiveDefaultProfileID == profile.id
-        let displayName = profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func masterProfileRow(id: String, name: String, subtitle: String) -> some View {
+        let isSelected = model.selectedProfileID == id
+        let isDefault = model.effectiveDefaultProfileID == id
+        let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? L10n.string("Untitled")
-            : profile.name
-        let commandText = profile.command.trimmingCharacters(in: .whitespacesAndNewlines)
+            : name
 
         return Button {
-            model.selectProfile(profile.id)
+            model.selectProfile(id)
         } label: {
             ChromeInteractiveRow(selected: isSelected, cornerRadius: 8) { _ in
                 VStack(alignment: .leading, spacing: 2) {
@@ -609,8 +637,8 @@ private struct AgentSettingsView: View {
                                 )
                         }
                     }
-                    if !commandText.isEmpty {
-                        Text(URL(fileURLWithPath: commandText).lastPathComponent)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(isSelected ? Color.accentColor.opacity(0.76) : Color.secondary)
                             .lineLimit(1)
@@ -665,8 +693,16 @@ private struct AgentSettingsView: View {
                     }
                 }
                 Divider()
-                Button(L10n.string("Custom…")) {
+                Button {
+                    model.addApiProfile()
+                } label: {
+                    Label(L10n.string("Custom API"), systemImage: "key")
+                }
+                Divider()
+                Button {
                     _ = model.addCustomProfile()
+                } label: {
+                    Label(L10n.string("Custom Command"), systemImage: "terminal")
                 }
             } label: {
                 let shape = RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
@@ -726,15 +762,32 @@ private struct AgentSettingsView: View {
 
     @ViewBuilder
     private var detailPane: some View {
-        if let profile = model.selectedProfile {
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 12) {
-                    detailHeader(profile)
-                    mainFormCard
-                    environmentCard
-                    connectionTestCard
+        if let id = model.selectedProfileID {
+            ScrollViewReader { reader in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        detailHeader(id: id, name: model.selectedProfileName)
+                        mainFormCard
+                        if let api = model.selectedApiProfile {
+                            advancedCard.id("advanced")
+                            apiConnectionCard(api)
+                        } else {
+                            environmentCard
+                            connectionTestCard
+                        }
+                    }
+                }
+                .onChange(of: advancedExpanded) { _, expanded in
+                    guard expanded else { return }
+                    Task { @MainActor in
+                        await Task.yield()
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            reader.scrollTo("advanced", anchor: .bottom)
+                        }
+                    }
                 }
             }
+            .id(id)
         } else {
             VStack(spacing: 10) {
                 Image(systemName: "sparkles")
@@ -758,11 +811,11 @@ private struct AgentSettingsView: View {
         }
     }
 
-    private func detailHeader(_ profile: EditableAgentProfile) -> some View {
-        let title = profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func detailHeader(id: String, name: String) -> some View {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? L10n.string("Untitled")
-            : profile.name
-        let isDefault = model.effectiveDefaultProfileID == profile.id
+            : name
+        let isDefault = model.effectiveDefaultProfileID == id
 
         return HStack(spacing: 8) {
             Text(title)
@@ -777,7 +830,7 @@ private struct AgentSettingsView: View {
                     .foregroundStyle(.tertiary)
             } else {
                 Button(L10n.string("Set Default")) {
-                    model.setDefaultProfile(profile.id)
+                    model.setDefaultProfile(id)
                 }
                 .buttonStyle(.borderless)
                 .font(.system(size: 12, weight: .medium))
@@ -801,6 +854,7 @@ private struct AgentSettingsView: View {
                 Picker(L10n.string("Protocol"), selection: adapterBinding) {
                     Text("ACP").tag("acp")
                     Text("Codex").tag("codex")
+                    Text("API").tag("api")
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
@@ -810,66 +864,335 @@ private struct AgentSettingsView: View {
 
             rowDivider
 
-            formRow(label: L10n.string("Command"), alignTop: true) {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        TextField("", text: $model.agentCommand, prompt: Text("codex"))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12, design: .monospaced))
-                            .accessibilityLabel(L10n.string("Agent command"))
-                        Button(L10n.string("Choose…")) {
-                            model.chooseAgentCommand()
-                        }
-                        .controlSize(.regular)
-                        .accessibilityLabel(L10n.string("Choose Agent executable"))
-                    }
-                    inlineProbeStatus
-                }
-            }
-
-            rowDivider
-
-            formRow(label: L10n.string("Arguments")) {
-                TextField(
-                    "",
-                    text: argsTextBinding,
-                    prompt: Text(L10n.string("Leave blank for defaults"))
-                )
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12, design: .monospaced))
-                .accessibilityLabel(L10n.string("Arguments"))
-            }
-
-            rowDivider
-
-            formRow(label: L10n.string("Proxy")) {
-                Picker(L10n.string("Proxy"), selection: $model.agentProxyMode) {
-                    Text(L10n.string("Follow System")).tag("follow")
-                    Text(L10n.string("Direct")).tag("force_direct")
-                    Text(L10n.string("Custom")).tag("force_proxy")
-                }
-                .labelsHidden()
-                .accessibilityLabel(L10n.string("Proxy"))
-            }
-
-            if model.agentProxyMode == "force_proxy" {
-                rowDivider
-                formRow(label: L10n.string("Proxy URL")) {
-                    TextField("", text: $model.agentProxyURL, prompt: Text("http://127.0.0.1:7890"))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        .accessibilityLabel(L10n.string("Proxy URL"))
-                }
+            if let profile = model.selectedApiProfile {
+                apiFormRows(profile)
+            } else {
+                cliFormRows
             }
         }
         .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(cardBackground)
+            RoundedRectangle(cornerRadius: 11, style: .continuous).fill(cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: hairline)
+            RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(cardBorder, lineWidth: hairline)
         )
+    }
+
+    @ViewBuilder
+    private var cliFormRows: some View {
+        formRow(label: L10n.string("Command"), alignTop: true) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    TextField("", text: $model.agentCommand, prompt: Text("codex"))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .accessibilityLabel(L10n.string("Agent command"))
+                    Button(L10n.string("Choose…")) {
+                        model.chooseAgentCommand()
+                    }
+                    .controlSize(.regular)
+                    .accessibilityLabel(L10n.string("Choose Agent executable"))
+                }
+                inlineProbeStatus
+            }
+        }
+
+        rowDivider
+
+        formRow(label: L10n.string("Arguments")) {
+            TextField(
+                "",
+                text: argsTextBinding,
+                prompt: Text(L10n.string("Leave blank for defaults"))
+            )
+            .textFieldStyle(.roundedBorder)
+            .font(.system(size: 12, design: .monospaced))
+            .accessibilityLabel(L10n.string("Arguments"))
+        }
+
+        rowDivider
+
+        formRow(label: L10n.string("Proxy")) {
+            Picker(L10n.string("Proxy"), selection: $model.agentProxyMode) {
+                Text(L10n.string("Follow System")).tag("follow")
+                Text(L10n.string("Direct")).tag("force_direct")
+                Text(L10n.string("Custom")).tag("force_proxy")
+            }
+            .labelsHidden()
+            .accessibilityLabel(L10n.string("Proxy"))
+        }
+
+        if model.agentProxyMode == "force_proxy" {
+            rowDivider
+            formRow(label: L10n.string("Proxy URL")) {
+                TextField("", text: $model.agentProxyURL, prompt: Text("http://127.0.0.1:7890"))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                    .accessibilityLabel(L10n.string("Proxy URL"))
+            }
+        }
+    }
+
+    private func apiBinding<Value>(_ keyPath: WritableKeyPath<EditableApiAgentProfile, Value>,
+                                   default fallback: Value) -> Binding<Value> {
+        Binding(get: { model.selectedApiProfile?[keyPath: keyPath] ?? fallback },
+                set: { value in model.updateApiProfile { $0[keyPath: keyPath] = value } })
+    }
+
+    private func apiTextField(_ label: String, text: Binding<String>, prompt: String = "") -> some View {
+        TextField("", text: text, prompt: Text(prompt))
+            .font(.system(size: 12, design: .monospaced))
+            .textFieldStyle(.roundedBorder)
+            .accessibilityLabel(label)
+    }
+
+    @ViewBuilder
+    private func apiFormRows(_ profile: EditableApiAgentProfile) -> some View {
+        formRow(label: L10n.string("Provider")) {
+            Picker(L10n.string("Provider"), selection: Binding(
+                get: { AgentApiConfiguration.preset(for: model.selectedApiProfile?.info.baseUrl ?? "")?.id ?? "custom" },
+                set: model.selectApiProvider
+            )) {
+                ForEach(AgentApiConfiguration.presets, id: \.id) { preset in
+                    Text(preset.displayName).tag(preset.id)
+                }
+                Divider()
+                Text(L10n.string("Custom")).tag("custom")
+            }
+            .labelsHidden()
+        }
+
+        rowDivider
+        formRow(label: L10n.string("Format")) {
+            Picker(L10n.string("Format"), selection: apiBinding(\.info.format, default: .openAi)) {
+                Text(ApiProviderFormat.openAi.displayName).tag(ApiProviderFormat.openAi)
+                Text(ApiProviderFormat.anthropic.displayName).tag(ApiProviderFormat.anthropic)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
+        }
+
+        rowDivider
+        formRow(label: L10n.string("Base URL")) {
+            apiTextField(L10n.string("Base URL"), text: apiBinding(\.info.baseUrl, default: ""))
+        }
+
+        rowDivider
+        formRow(label: L10n.string("API Key"), alignTop: true) {
+            let key = Binding(get: {
+                if keyVisible && !model.api.hasKeyDraft(profile.id) { return revealedStoredKey }
+                return model.api.keyDraft(profile.id)
+            }, set: { model.api.setKeyDraft($0, for: profile.id) })
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Group {
+                        if keyVisible {
+                            TextField("", text: key)
+                        } else {
+                            SecureField("", text: key)
+                        }
+                    }
+                    .font(.system(size: 12, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel(L10n.string("API Key"))
+                    ChromeIconButton(systemImage: keyVisible ? "eye.slash" : "eye",
+                        help: keyVisible ? L10n.string("Hide API Key") : L10n.string("Show API Key"),
+                        size: 22, iconSize: 12) { toggleKey(profile.id) }
+                }
+                if model.api.hasStoredKey(profile.id), !model.api.hasKeyDraft(profile.id) {
+                    Label(L10n.string("Stored in Keychain"), systemImage: "lock")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(AgentApiConfiguration.allowsEmptyKey(profile.info.baseUrl) && key.wrappedValue.isEmpty
+                        ? L10n.string("Optional for local services") : L10n.string("Saved to Keychain when you save settings"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+
+        rowDivider
+        formRow(label: L10n.string("Model"), alignTop: true) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    apiTextField(L10n.string("Model"), text: apiBinding(\.info.model, default: ""))
+                    Button(L10n.string("Fetch")) { model.fetchApiModels() }
+                        .disabled(model.api.request != nil)
+                        .popover(isPresented: $modelListVisible, arrowEdge: .bottom) {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(model.api.models ?? [], id: \.self) { name in
+                                        Button {
+                                            model.selectApiModel(name)
+                                            modelListVisible = false
+                                        } label: {
+                                            HStack {
+                                                Text(name)
+                                                    .font(.system(.body, design: .monospaced))
+                                                Spacer()
+                                                if name == profile.info.model { Image(systemName: "checkmark") }
+                                            }
+                                            .contentShape(.rect)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .padding(5)
+                                    }
+                                }
+                                .padding(8)
+                            }
+                            .frame(minWidth: 210, maxWidth: 340, maxHeight: 220)
+                        }
+                    if model.api.request == .models {
+                        ProgressView().controlSize(.small)
+                        Button(L10n.string("Cancel")) { model.api.cancelRequest() }
+                    }
+                }
+                if let models = model.api.models {
+                    Text(L10n.string("Loaded %d models", models.count))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+
+        rowDivider
+        formRow(label: L10n.string("Proxy")) {
+            Picker(L10n.string("Proxy"), selection: Binding(
+                get: { model.selectedApiProfile?.info.proxyMode ?? .follow },
+                set: { value in model.updateApiProfile { $0.info.proxyMode = value } }
+            )) {
+                Text(L10n.string("Follow System")).tag(AgentProxyMode.follow)
+                Text(L10n.string("Direct")).tag(AgentProxyMode.forceDirect)
+                Text(L10n.string("Custom")).tag(AgentProxyMode.forceProxy)
+            }
+            .labelsHidden()
+        }
+        if profile.info.proxyMode == .forceProxy {
+            rowDivider
+            formRow(label: L10n.string("Proxy URL")) {
+                apiTextField(L10n.string("Proxy URL"), text: Binding(
+                    get: { model.selectedApiProfile?.info.proxyUrl ?? "" },
+                    set: { value in model.updateApiProfile { $0.info.proxyUrl = value } }
+                ), prompt: "http://127.0.0.1:7890")
+            }
+        }
+    }
+
+    private func hideKey() {
+        keyRevealTask?.cancel()
+        keyRevealTask = nil
+        revealedStoredKey = ""
+        keyVisible = false
+    }
+
+    private func toggleKey(_ id: String) {
+        if keyVisible {
+            hideKey()
+            return
+        }
+        keyVisible = true
+        guard model.api.hasStoredKey(id), !model.api.hasKeyDraft(id) else { return }
+        keyRevealTask = Task {
+            do {
+                let key = try await model.api.readStoredKey(id)
+                guard !Task.isCancelled, model.selectedProfileID == id else { return }
+                revealedStoredKey = key ?? ""
+            } catch {
+                guard !Task.isCancelled, model.selectedProfileID == id else { return }
+                model.api.requestError = AgentApiConfiguration.errorMessage(error)
+            }
+        }
+    }
+
+    private var advancedCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) { advancedExpanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: advancedExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 10)
+                    Text(L10n.string("Advanced"))
+                        .font(.system(size: 12.5, weight: .medium))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            if advancedExpanded {
+                rowDivider
+                formRow(label: L10n.string("Reasoning")) {
+                    Picker(L10n.string("Reasoning"), selection: apiBinding(\.info.reasoningEffort, default: nil)) {
+                        Text(L10n.string("Default")).tag(nil as String?)
+                        Text(L10n.string("Low")).tag("low" as String?)
+                        Text(L10n.string("Medium")).tag("medium" as String?)
+                        Text(L10n.string("High")).tag("high" as String?)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+                rowDivider
+                formRow(label: L10n.string("Temperature")) {
+                    apiTextField(L10n.string("Temperature"), text: apiBinding(\.temperature, default: ""),
+                        prompt: L10n.string("Optional")).frame(maxWidth: 120)
+                }
+                rowDivider
+                formRow(label: L10n.string("Max Output")) {
+                    apiTextField(L10n.string("Max Output"), text: apiBinding(\.maxTokens, default: ""),
+                        prompt: L10n.string("Optional")).frame(maxWidth: 120)
+                }
+                rowDivider
+                formRow(label: L10n.string("Tool Step Limit")) {
+                    apiTextField(L10n.string("Tool Step Limit"), text: apiBinding(\.maxSteps, default: "16"))
+                        .frame(maxWidth: 120)
+                }
+                rowDivider
+                Text(L10n.string("If AGENTS.md is in the folder root, the Agent reads it when you send a message. The app never creates or edits that file."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+            }
+        }
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 11))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(cardBorder, lineWidth: hairline))
+    }
+
+    private func apiConnectionCard(_ profile: EditableApiAgentProfile) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button(L10n.string("Test Connection")) { model.testApiConnection() }
+                    .disabled(model.api.request != nil || profile.info.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if model.api.request == .probe {
+                    ProgressView().controlSize(.small)
+                    Button(L10n.string("Cancel")) { model.api.cancelRequest() }
+                }
+                Spacer()
+            }
+            if let result = model.api.probe {
+                Label(L10n.string("%@ · %.2f s", result.model, Double(result.elapsedMs) / 1000),
+                      systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                HStack(spacing: 5) {
+                    capability(L10n.string("Streaming"))
+                    if result.capabilities.loadSession || result.capabilities.resumeSession { capability(L10n.string("Resume")) }
+                    if result.capabilities.interactiveApproval { capability(L10n.string("Approval")) }
+                    if result.capabilities.readOnly { capability(L10n.string("Read-Only")) }
+                }
+            } else if let error = model.api.validation ?? model.api.requestError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 11))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(cardBorder, lineWidth: hairline))
     }
 
     private var environmentCard: some View {
@@ -1039,19 +1362,20 @@ private struct AgentSettingsView: View {
             Text(label)
                 .font(.system(size: 12.5))
                 .foregroundStyle(.primary)
-                .frame(width: 68, alignment: .leading)
+                .frame(width: model.selectedApiProfile == nil ? 68 : 84, alignment: .leading)
                 .padding(.top, alignTop ? 4 : 0)
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.vertical, model.selectedApiProfile == nil ? 9 : 7)
     }
 
     private var rowDivider: some View {
         Rectangle()
             .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
             .frame(height: hairline)
+            .padding(.horizontal, model.selectedApiProfile == nil ? 0 : 14)
     }
 
     @ViewBuilder

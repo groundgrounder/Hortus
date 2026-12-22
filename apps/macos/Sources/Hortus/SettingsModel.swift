@@ -38,6 +38,9 @@ final class SettingsModel {
     }
 
     let application: ApplicationWorkspace
+    let api: AgentApiSettings
+    @ObservationIgnored private var inactiveCLIProfiles: [String: EditableAgentProfile] = [:]
+    @ObservationIgnored private var inactiveAPIProfiles: [String: EditableApiAgentProfile] = [:]
     var tab: Tab = .general
     var fontSize = 15.0
     var defaultView = "reading"
@@ -63,7 +66,11 @@ final class SettingsModel {
     var agentEnvUnsetText = "" { didSet { if oldValue != agentEnvUnsetText { cancelAgentConnectionTest() } } }
     var envValidationError: String?
     var agentProfiles: [EditableAgentProfile] = []
-    var selectedProfileID: String? { didSet { if oldValue != selectedProfileID { cancelAgentConnectionTest() } } }
+    var selectedProfileID: String? {
+        didSet {
+            if oldValue != selectedProfileID { cancelAgentConnectionTest() }
+        }
+    }
     var agentDefaultProfile: String?
     var cliStatus: CLIHelper.SymlinkStatus = .notInstalled
     var cliMessage: String?
@@ -80,6 +87,7 @@ final class SettingsModel {
     var localizedFontNames: [String: String] = [:]
     var fontsLoading = true
     #if DEBUG
+    var inspectionApiAdvancedExpanded = false
     var inspectionBodyFontPopoverPresented = false
     var inspectionCodeFontPopoverPresented = false
     #endif
@@ -107,8 +115,11 @@ final class SettingsModel {
     /// 保留未通过解析的各配置档环境变量草稿，防止切换/新增/保存时静默丢弃用户输入。
     @ObservationIgnored private var rawEnvDraftByProfile: [String: (env: String, unset: String)] = [:]
 
-    init(application: ApplicationWorkspace, runtimeFactory: any AgentRuntimeFactory = ProductionAgentRuntimeFactory()) {
+    init(application: ApplicationWorkspace,
+         runtimeFactory: any AgentRuntimeFactory = ProductionAgentRuntimeFactory(),
+         apiRuntimeFactory: any AgentApiRuntimeFactory = ProductionAgentApiRuntimeFactory()) {
         self.application = application
+        self.api = AgentApiSettings(secrets: application.agentApiSecrets, runtimeFactory: apiRuntimeFactory)
         self.runtimeFactory = runtimeFactory
         showToolbarLabels = application.showToolbarLabels
     }
@@ -140,12 +151,72 @@ final class SettingsModel {
         !saving && loaded && application.core != nil && fontSizeIsValid
     }
 
+    var profileIDs: [String] { agentProfiles.map(\.id) + api.profiles.map(\.id) }
+
     var effectiveDefaultProfileID: String? {
-        if let id = agentDefaultProfile,
-           agentProfiles.contains(where: { $0.id == id }) {
-            return id
+        if let id = agentDefaultProfile, profileIDs.contains(id) { return id }
+        return profileIDs.first
+    }
+
+    var selectedApiProfile: EditableApiAgentProfile? {
+        api.profiles.first { $0.id == selectedProfileID }
+    }
+
+    var selectedProtocol: String { selectedApiProfile == nil ? agentAdapter : "api" }
+
+    func updateApiProfile(_ update: (inout EditableApiAgentProfile) -> Void) {
+        guard let index = api.profiles.firstIndex(where: { $0.id == selectedProfileID }) else { return }
+        update(&api.profiles[index])
+        api.cancelRequest()
+    }
+
+    @discardableResult
+    func addApiProfile() -> String {
+        syncCurrentProfileFromFields()
+        let id = "api-" + UUID().uuidString.lowercased()
+        let name = L10n.string("Custom API")
+        api.profiles.append(EditableApiAgentProfile(id: id, name: name,
+            preset: AgentApiConfiguration.presets.first))
+        selectApiProfile(id)
+        return id
+    }
+
+    private func selectApiProfile(_ id: String) {
+        selectedProfileID = id
+        clearEditorFields()
+        api.refreshKeyStatus(id)
+        scheduleProbe()
+    }
+
+    func selectApiProvider(_ providerID: String) {
+        guard let preset = AgentApiConfiguration.presets.first(where: { $0.id == providerID }) else {
+            updateApiProfile { $0.info.baseUrl = "" }
+            return
         }
-        return agentProfiles.first?.id
+        updateApiProfile { profile in
+            let usesPresetName = AgentApiConfiguration.presets.contains { $0.displayName == profile.info.name }
+            if profile.info.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || profile.info.name == L10n.string("Custom API") || usesPresetName {
+                profile.info.name = preset.displayName
+            }
+            profile.info.format = preset.format
+            profile.info.baseUrl = preset.baseUrl
+            profile.info.model = preset.models.first ?? ""
+        }
+    }
+
+    func testApiConnection() {
+        guard let profile = selectedApiProfile else { return }
+        api.start(.probe, for: profile)
+    }
+
+    func fetchApiModels() {
+        guard let profile = selectedApiProfile else { return }
+        api.start(.models, for: profile)
+    }
+
+    func selectApiModel(_ model: String) {
+        updateApiProfile { $0.info.model = model }
     }
 
     var selectedProfile: EditableAgentProfile? {
@@ -190,9 +261,16 @@ final class SettingsModel {
         loading = true
         defer { loading = false }
         do {
-            let (info, editorConfig) = try await Task.detached {
-                (try core.editableConfigStructured(), try core.externalEditorConfig())
+            let (info, apiProfiles, editorConfig) = try await Task.detached {
+                let info = try core.editableConfigStructured()
+                let profiles = try core.apiAgentProfiles()
+                let editor = try core.externalEditorConfig()
+                guard try core.editableConfigStructured().digest == info.digest else {
+                    throw CoreError.Failure(kind: "config.externally_modified")
+                }
+                return (info, profiles, editor)
             }.value
+            api.load(apiProfiles)
             apply(info)
             applyExternalEditor(editorConfig)
             loaded = true
@@ -214,11 +292,17 @@ final class SettingsModel {
 
     var selectedProfileName: String {
         get {
+            if let profile = selectedApiProfile { return profile.info.name }
             guard let id = selectedProfileID,
                   let profile = agentProfiles.first(where: { $0.id == id }) else { return "" }
             return profile.name
         }
         set {
+            cancelAgentConnectionTest()
+            if selectedApiProfile != nil {
+                updateApiProfile { $0.info.name = newValue }
+                return
+            }
             guard let id = selectedProfileID,
                   let index = agentProfiles.firstIndex(where: { $0.id == id }) else { return }
             agentProfiles[index].name = newValue
@@ -269,6 +353,7 @@ final class SettingsModel {
     #endif
 
     func cancelAgentConnectionTest() {
+        api.cancelRequest()
         agentConnectionCancellation?.cancel()
         agentConnectionTask?.cancel()
         agentConnectionTask = nil
@@ -385,7 +470,7 @@ final class SettingsModel {
 
     func selectProfile(_ id: String) {
         if id == selectedProfileID { return }
-        if selectedProfileID != nil,
+        if selectedProfile != nil,
            let err = envValidationErrorMessage(envText: agentEnvText, unsetText: agentEnvUnsetText) {
             envValidationError = err
             statusMessage = err
@@ -393,6 +478,10 @@ final class SettingsModel {
             return
         }
         syncCurrentProfileFromFields()
+        if api.profiles.contains(where: { $0.id == id }) {
+            selectApiProfile(id)
+            return
+        }
         guard let profile = agentProfiles.first(where: { $0.id == id }) else { return }
         selectedProfileID = id
         loadFields(from: profile)
@@ -400,6 +489,34 @@ final class SettingsModel {
     }
 
     func setAgentAdapter(_ raw: String) {
+        let defaultID = effectiveDefaultProfileID
+        if raw == "api" {
+            guard let profile = selectedProfile else { return }
+            syncCurrentProfileFromFields()
+            inactiveCLIProfiles[profile.id] = selectedProfile
+            agentProfiles.removeAll { $0.id == profile.id }
+            var draft = inactiveAPIProfiles.removeValue(forKey: profile.id)
+                ?? EditableApiAgentProfile(id: profile.id, name: profile.name,
+                    preset: AgentApiConfiguration.presets.first { $0.id == "openai" })
+            draft.info.name = profile.name
+            api.profiles.append(draft)
+            agentDefaultProfile = defaultID
+            cancelAgentConnectionTest()
+            selectApiProfile(profile.id)
+            return
+        }
+        if let profile = selectedApiProfile {
+            inactiveAPIProfiles[profile.id] = profile
+            api.profiles.removeAll { $0.id == profile.id }
+            var cli = inactiveCLIProfiles.removeValue(forKey: profile.id)
+                ?? EditableAgentProfile(id: profile.id, name: profile.info.name, command: "", args: [], adapter: raw)
+            cli.name = profile.info.name
+            cli.adapter = raw
+            agentProfiles.append(cli)
+            agentDefaultProfile = defaultID
+            cancelAgentConnectionTest()
+            loadFields(from: cli)
+        }
         let normalized = AgentProtocolBridge.normalizedAdapter(raw) ?? "acp"
         agentAdapter = normalized
         envValidationError = nil
@@ -496,32 +613,32 @@ final class SettingsModel {
             syncCurrentProfileFromFields()
         }
         rawEnvDraftByProfile.removeValue(forKey: id)
-        let removedIndex = agentProfiles.firstIndex { $0.id == id }
+        inactiveCLIProfiles.removeValue(forKey: id)
+        inactiveAPIProfiles.removeValue(forKey: id)
+        api.discardDraft(id)
+        let removedIndex = profileIDs.firstIndex(of: id)
         agentProfiles.removeAll { $0.id == id }
+        api.profiles.removeAll { $0.id == id }
         if agentDefaultProfile == id {
-            agentDefaultProfile = agentProfiles.first?.id
+            agentDefaultProfile = profileIDs.first
         }
         if deletingSelected {
-            if !agentProfiles.isEmpty {
-                let nextIndex = min(removedIndex ?? 0, agentProfiles.count - 1)
-                let next = agentProfiles[nextIndex]
-                selectedProfileID = next.id
-                loadFields(from: next)
-            } else {
-                selectedProfileID = nil
-                clearEditorFields()
-            }
+            selectedProfileID = nil
+            clearEditorFields()
+            let ids = profileIDs
+            if !ids.isEmpty { selectProfile(ids[min(removedIndex ?? 0, ids.count - 1)]) }
         }
         scheduleProbe()
     }
 
     func setDefaultProfile(_ id: String) {
-        guard agentProfiles.contains(where: { $0.id == id }) else { return }
+        guard profileIDs.contains(id) else { return }
+        cancelAgentConnectionTest()
         agentDefaultProfile = id
     }
 
     private func makeProfileID(base: String) -> String {
-        let existing = Set(agentProfiles.map(\.id) + preservedLegacyProfiles.map(\.id))
+        let existing = Set(profileIDs + preservedLegacyProfiles.map(\.id))
         if !existing.contains(base) { return base }
         var suffix = 2
         while existing.contains("\(base)-\(suffix)") { suffix += 1 }
@@ -764,24 +881,21 @@ final class SettingsModel {
         loadedHadProtocolProfiles = !protocolProfiles.isEmpty
         rawEnvDraftByProfile.removeAll()
 
-        if let preferredDefault = info.agentDefaultProfile,
-           protocolProfiles.contains(where: { $0.id == preferredDefault }) {
+        inactiveCLIProfiles.removeAll()
+        inactiveAPIProfiles.removeAll()
+        if let preferredDefault = info.agentDefaultProfile, profileIDs.contains(preferredDefault) {
             agentDefaultProfile = preferredDefault
         } else {
-            agentDefaultProfile = protocolProfiles.first?.id
+            agentDefaultProfile = profileIDs.first
         }
 
-        if !agentProfiles.isEmpty {
-            let preferredID = selectedProfileID.flatMap { id in
-                agentProfiles.contains(where: { $0.id == id }) ? id : nil
-            } ?? agentDefaultProfile ?? agentProfiles[0].id
-            selectedProfileID = preferredID
-            if let current = agentProfiles.first(where: { $0.id == preferredID }) {
-                loadFields(from: current)
-            }
-        } else {
-            selectedProfileID = nil
-            clearEditorFields()
+        let previous = selectedProfileID
+        selectedProfileID = nil
+        clearEditorFields()
+        if let preferred = previous, profileIDs.contains(preferred) {
+            selectProfile(preferred)
+        } else if let preferred = effectiveDefaultProfileID {
+            selectProfile(preferred)
         }
         diagnostics = info.diagnostics
     }
@@ -887,7 +1001,8 @@ final class SettingsModel {
     /// 保存成功后立即更新应用级默认值与所有已打开窗口；返回 `true` 仅当真正写盘成功。
     @discardableResult
     func save(force: Bool = false) async -> Bool {
-        guard let core = application.core, fontSizeIsValid else { return false }
+        guard let core = application.core, fontSizeIsValid, !saving else { return false }
+        cancelAgentConnectionTest()
         saving = true
         defer { saving = false }
         syncCurrentProfileFromFields()
@@ -901,6 +1016,20 @@ final class SettingsModel {
             statusMessage = err.message
             statusIsError = true
             return false
+        }
+        var apiProfilesToSave: [ApiAgentProfileInfo] = []
+        for draft in api.profiles {
+            do {
+                apiProfilesToSave.append(try draft.validated())
+            } catch let error as ValidationError {
+                selectProfile(draft.id)
+                api.validation = error.message
+                statusMessage = error.message
+                statusIsError = true
+                return false
+            } catch {
+                return false
+            }
         }
         let editorToSave: ExternalEditorConfigInfo
         switch validateExternalEditorForSave() {
@@ -928,35 +1057,34 @@ final class SettingsModel {
         do {
             let expected = force ? nil : digest
             let pendingShowToolbarLabels = showToolbarLabels
-            let (info, savedEditor) = try await Task.detached {
-                let saved = try core.saveEditableConfigWithEditor(
-                    input: input,
-                    agentProfiles: profilesToSave,
-                    agentDefaultProfile: defaultProfileToSave,
-                    externalEditor: editorToSave,
-                    expectedDigest: expected
-                )
-                let reloadedEditor = try core.externalEditorConfig()
-                return (saved, reloadedEditor)
+            let apiProfiles = apiProfilesToSave
+            let info = try await Task.detached {
+                try core.saveEditableConfigWithAllProfiles(input: input, agentProfiles: profilesToSave,
+                    apiProfiles: apiProfiles, agentDefaultProfile: defaultProfileToSave,
+                    externalEditor: editorToSave, expectedDigest: expected)
             }.value
+            api.applySavedProfiles(apiProfiles)
+            let keysSaved = api.commitKeys()
             application.applyShowToolbarLabels(pendingShowToolbarLabels)
             apply(info)
-            applyExternalEditor(savedEditor)
+            applyExternalEditor(editorToSave)
             application.applySettings(fontSize: info.fontSize,
                                       defaultView: info.defaultView,
                                       bodyFont: info.bodyFont,
                                       codeFont: info.codeFont,
                                       terminalFont: info.terminalFont)
-            application.applyAgentProfiles(info.agentProfiles, defaultProfile: info.agentDefaultProfile)
-            application.applyExternalEditor(savedEditor)
-            statusMessage = L10n.string("Settings saved")
-            statusIsError = false
+            application.applyAgentProfiles(info.agentProfiles, apiProfiles: apiProfiles,
+                defaultProfile: info.agentDefaultProfile)
+            application.applyExternalEditor(editorToSave)
+            statusMessage = keysSaved ? L10n.string("Settings saved")
+                : L10n.string("Settings saved. Try again to update the API key in Keychain.")
+            statusIsError = !keysSaved
             envValidationError = nil
             externalEditorValidationError = nil
             conflict = false
             scheduleProbe()
             scheduleExternalEditorProbe()
-            return true
+            return keysSaved
         } catch {
             if Self.kind(of: error) == "config.externally_modified" {
                 conflict = true
@@ -973,7 +1101,7 @@ final class SettingsModel {
 
     func scheduleProbe() {
         probeTask?.cancel()
-        guard selectedProfileID != nil else {
+        guard selectedProfile != nil else {
             probe = nil
             return
         }
