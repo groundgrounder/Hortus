@@ -62,6 +62,7 @@ import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceButton
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceGlyph
+import io.github.groundgrounder.hortus.ui.verticalScrollbar
 
 @Composable
 internal fun AgentPanel(
@@ -204,7 +205,7 @@ internal fun AgentPanel(
             return@Column
         }
         LazyColumn(
-            Modifier.weight(1f).fillMaxWidth(),
+            Modifier.weight(1f).fillMaxWidth().verticalScrollbar(list),
             state = list,
             contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),

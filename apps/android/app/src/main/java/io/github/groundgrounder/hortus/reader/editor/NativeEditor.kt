@@ -28,6 +28,7 @@ import io.github.groundgrounder.hortus.core.MarkdownFormatAction
 import io.github.groundgrounder.hortus.core.applyMarkdownFormat
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.render.diagramUnitScale
+import io.github.groundgrounder.hortus.ui.applyHortusVerticalScrollbar
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -53,6 +54,8 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private var sourceMode = false
     private var lineSpacing = 1.0f
     private var displayDensity = context.resources.displayMetrics.density
+    private var scrollbarAppliedColor: Int? = null
+    private var scrollbarAppliedDensity: Float? = null
     private val compositionObserver = object : SpanWatcher {
         override fun onSpanAdded(text: Spannable, what: Any, start: Int, end: Int) {
             if (text.getSpanFlags(what) and Spanned.SPAN_COMPOSING != 0) schedulePublish()
@@ -78,6 +81,9 @@ internal class NativeEditor(context: Context) : EditText(context) {
         imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
         setSingleLine(false)
         isVerticalScrollBarEnabled = true
+        applyHortusVerticalScrollbar(this, currentTextColor, displayDensity)
+        scrollbarAppliedColor = currentTextColor
+        scrollbarAppliedDensity = displayDensity
         setHorizontallyScrolling(false)
         showSoftInputOnFocus = false
         setLineSpacing(0f, 1.0f)
@@ -159,6 +165,12 @@ internal class NativeEditor(context: Context) : EditText(context) {
         if (colorsChanged) {
             setTextColor(palette.textArgb)
             highlightColor = palette.accent.copy(alpha = 0.26f).toArgb()
+        }
+        val mutedArgb = palette.mutedArgb
+        if (scrollbarAppliedColor != mutedArgb || scrollbarAppliedDensity != density) {
+            applyHortusVerticalScrollbar(this, mutedArgb, density)
+            scrollbarAppliedColor = mutedArgb
+            scrollbarAppliedDensity = density
         }
         val sizeChanged = bodySize != textSize
         if (sizeChanged) setTextSize(TypedValue.COMPLEX_UNIT_PX, bodySize)

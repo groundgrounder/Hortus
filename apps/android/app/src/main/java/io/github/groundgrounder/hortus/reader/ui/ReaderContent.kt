@@ -48,6 +48,7 @@ import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.model.ScrollTarget
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.verticalScrollbar
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 
@@ -218,7 +219,10 @@ private fun ReaderContent(
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().padding(horizontal = gutter),
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScrollbar(listState, ignoreAfterPadding = true)
+                .padding(horizontal = gutter),
             contentPadding = PaddingValues(bottom = bottomPadding),
         ) {
             itemsIndexed(

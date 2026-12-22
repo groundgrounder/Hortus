@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -58,6 +59,7 @@ import io.github.groundgrounder.hortus.core.AgentHistoryItemInfo
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceButton
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceGlyph
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceIcon
+import io.github.groundgrounder.hortus.ui.verticalScrollbar
 
 @Composable
 internal fun AgentHistoryPanel(
@@ -205,7 +207,8 @@ internal fun AgentHistoryPanel(
                 }
             }
         } else {
-            LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+            val listState = rememberLazyListState()
+            LazyColumn(Modifier.weight(1f).fillMaxWidth().verticalScrollbar(listState), state = listState) {
                 items(state.items, key = { it.detail.base.id }) { item ->
                     val id = item.detail.base.id
                     val isCurrent = activeSessionId == id

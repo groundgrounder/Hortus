@@ -38,6 +38,7 @@ import io.github.groundgrounder.hortus.reader.editor.TextLineSpacingSpan
 import io.github.groundgrounder.hortus.reader.editor.isValidParagraphBoundary
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.applyHortusVerticalScrollbar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -47,6 +48,7 @@ import kotlin.math.ceil
 private class ReadOnlySourceViewState {
     var applied: SpannableString? = null
     var restored: Boolean = false
+    var scrollbarKey: Pair<Int, Float>? = null
 }
 
 /**
@@ -141,6 +143,11 @@ internal fun ReadOnlySourcePane(
                     ScrollView(context).apply {
                         isFillViewport = true
                         isVerticalScrollBarEnabled = true
+                        applyHortusVerticalScrollbar(
+                            this,
+                            palette.mutedArgb,
+                            context.resources.displayMetrics.density,
+                        )
                         isFocusable = false
                         isFocusableInTouchMode = false
                         addView(sourceView)
@@ -157,6 +164,11 @@ internal fun ReadOnlySourcePane(
                 modifier = Modifier.fillMaxSize().padding(horizontal = (maxWidth - columnWidth) / 2),
                 update = { scrollView ->
                     val sourceView = scrollView.getChildAt(0) as TextView
+                    val scrollbarKey = palette.mutedArgb to density.density
+                    if (viewState.scrollbarKey != scrollbarKey) {
+                        applyHortusVerticalScrollbar(scrollView, palette.mutedArgb, density.density)
+                        viewState.scrollbarKey = scrollbarKey
+                    }
                     sourceView.setTextColor(palette.textArgb)
                     sourceView.highlightColor = palette.accent.copy(alpha = 0.26f).toArgb()
                     if (sourceView.textSize != bodySize) {

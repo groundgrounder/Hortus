@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -71,6 +72,7 @@ import io.github.groundgrounder.hortus.reader.model.changesErrorLabel
 import io.github.groundgrounder.hortus.reader.model.changesKindLabel
 import io.github.groundgrounder.hortus.reader.model.entryLineStatsKey
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.verticalScrollbar
 
 @Composable
 internal fun ChangesPanel(
@@ -230,7 +232,8 @@ internal fun ChangesPanel(
                 val addFg = if (dark) Color(0xFF9CE3BE) else Color(0xFF134B2F)
                 val delFg = if (dark) Color(0xFFFFCBC8) else Color(0xFF8C1A13)
                 val selectedEntry = state.selectedEntry
-                LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                val listState = rememberLazyListState()
+                LazyColumn(Modifier.weight(1f).fillMaxWidth().verticalScrollbar(listState), state = listState) {
                     items(summary.entries, key = { it.id }) { entry ->
                         val stats = state.lineStats[entryLineStatsKey(selectedSessionId, entry)]
                         ChangesEntryRow(

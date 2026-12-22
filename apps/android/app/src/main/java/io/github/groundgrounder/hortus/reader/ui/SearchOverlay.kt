@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
@@ -48,6 +49,7 @@ import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.SearchState
 import io.github.groundgrounder.hortus.reader.model.SearchTab
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.verticalScrollbar
 
 @Composable
 internal fun SearchOverlay(
@@ -136,7 +138,8 @@ private fun QuickResults(
         EmptySearch()
         return
     }
-    LazyColumn(Modifier.fillMaxSize()) {
+    val listState = rememberLazyListState()
+    LazyColumn(Modifier.fillMaxSize().verticalScrollbar(listState), state = listState) {
         items(rows, key = { it.path }) { row ->
             Column(
                 Modifier
@@ -214,7 +217,8 @@ internal fun FullResults(
         EmptySearch()
         return
     }
-    LazyColumn(Modifier.fillMaxSize()) {
+    val listState = rememberLazyListState()
+    LazyColumn(Modifier.fillMaxSize().verticalScrollbar(listState), state = listState) {
         items(rows, key = { it.path }) { row ->
             Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
                 Row(

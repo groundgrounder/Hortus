@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -46,6 +47,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.verticalScrollbar
 
 @Composable
 internal fun KnowledgeSheet(
@@ -134,7 +136,8 @@ private fun OutlineList(viewModel: ReaderViewModel, knowledge: KnowledgeState, s
         EmptyRow(stringResource(R.string.knowledge_empty_outline))
         return
     }
-    LazyColumn(Modifier.fillMaxSize()) {
+    val listState = rememberLazyListState()
+    LazyColumn(Modifier.fillMaxSize().verticalScrollbar(listState), state = listState) {
         items(rows, key = { it.start }) { row ->
             Text(
                 row.title,
@@ -174,7 +177,8 @@ private fun BacklinkList(viewModel: ReaderViewModel, knowledge: KnowledgeState, 
         EmptyRow(stringResource(R.string.knowledge_empty_backlinks))
         return
     }
-    LazyColumn(Modifier.fillMaxSize()) {
+    val listState = rememberLazyListState()
+    LazyColumn(Modifier.fillMaxSize().verticalScrollbar(listState), state = listState) {
         items(rows, key = { "${it.source}:${it.startUtf16}" }) { row ->
             Column(
                 Modifier
@@ -241,7 +245,8 @@ private fun TagList(
     if (DebugProbes.enabled) {
         DisposableEffect(scope) { onDispose { DebugProbes.clearPanels(scope) } }
     }
-    LazyColumn(Modifier.fillMaxSize()) {
+    val listState = rememberLazyListState()
+    LazyColumn(Modifier.fillMaxSize().verticalScrollbar(listState), state = listState) {
         if (keepTagList || selected == null) {
             if (knowledge.tags.isEmpty()) item { EmptyRow(stringResource(R.string.knowledge_empty_tags)) }
             items(knowledge.tags, key = { "tag:${it.tag}" }) { row ->

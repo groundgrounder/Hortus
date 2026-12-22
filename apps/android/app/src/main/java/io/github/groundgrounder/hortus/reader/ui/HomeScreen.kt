@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
@@ -49,6 +50,7 @@ import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.app.IntentRouter
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.verticalScrollbar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -121,7 +123,15 @@ internal fun HomeScreen(
         },
     ) { insets ->
         Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
-            LazyColumn(Modifier.widthIn(max = 740.dp).fillMaxSize().padding(horizontal = 20.dp)) {
+            val listState = rememberLazyListState()
+            LazyColumn(
+                Modifier
+                    .widthIn(max = 740.dp)
+                    .fillMaxSize()
+                    .verticalScrollbar(listState)
+                    .padding(horizontal = 20.dp),
+                state = listState,
+            ) {
                 item {
                     Row(
                         Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 10.dp),
@@ -261,7 +271,11 @@ internal fun VaultPickerDialog(onDismiss: () -> Unit, onPick: (String) -> Unit) 
                         enabled = directory.parentFile != null,
                     ) { Text(stringResource(R.string.reader_folder_up)) }
                 }
-                LazyColumn(Modifier.heightIn(max = 340.dp)) {
+                val pickerListState = rememberLazyListState()
+                LazyColumn(
+                    Modifier.heightIn(max = 340.dp).verticalScrollbar(pickerListState),
+                    state = pickerListState,
+                ) {
                     items(children, key = { it.path }) { child ->
                         Row(
                             Modifier

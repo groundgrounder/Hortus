@@ -321,6 +321,110 @@ class And160EEndToEndTest {
         }
     }
 
+    @Test
+    fun readerScrollbarHidesOnShortNoteShowsOnLongNoteAndDrags() = withVault(
+        mapOf(
+            "Short.md" to "# Short\n\nJust two short lines.\n",
+            "Long.md" to (1..45).joinToString("\n\n") { idx ->
+                "## Section $idx\n\nParagraph $idx with enough readable text to ensure a tall scrollable document across phone and tablet screens."
+            } + "\n",
+        ),
+        initialNote = "Short.md",
+    ) { _, activity ->
+        if (tablet) {
+            activity.onActivity {
+                val layout = it.viewModel.workspaceLayout.value
+                if (layout.left.visible) it.viewModel.toggleSidebar(SidebarSide.LEFT)
+                if (layout.right.visible) it.viewModel.toggleSidebar(SidebarSide.RIGHT)
+            }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(250)
+        }
+        val (columnRightPx, density, screenHeightPx) = activity.read {
+            val dm = resources.displayMetrics
+            val colWidthPx = if (tablet) {
+                minOf(dm.widthPixels, (740f * dm.density).toInt())
+            } else {
+                dm.widthPixels
+            }
+            Triple((dm.widthPixels + colWidthPx) / 2, dm.density, dm.heightPixels)
+        }
+        val topY = (84f * density).toInt().coerceIn(0, screenHeightPx - 10)
+        val bottomY = (screenHeightPx - 48f * density).toInt().coerceIn(topY + 40, screenHeightPx - 1)
+        val stripLeft = (columnRightPx - 9f * density).toInt().coerceAtLeast(0)
+        val stripRight = (columnRightPx - 1f * density).toInt().coerceAtLeast(stripLeft + 1)
+
+        // Short note fits inside viewport -> scrollbar must stay completely hidden.
+        val shortPixels = countScrollbarStripPixels(stripLeft, stripRight, topY, bottomY)
+        assertEquals(
+            "Expected no scrollbar thumb pixels on short note, got $shortPixels",
+            0,
+            shortPixels,
+        )
+
+        // Switch to long document -> resting restrained scrollbar must be visible on right edge.
+        activity.join { viewModel.openNote("Long.md") }
+        await(activity) { viewModel.readerState.value.content?.path == "Long.md" }
+        SystemClock.sleep(400)
+        instrumentation.waitForIdleSync()
+        capture(if (tablet) "tablet-reading-scrollbar" else "phone-reading-scrollbar")
+
+        val longPixels = countScrollbarStripPixels(stripLeft, stripRight, topY, bottomY)
+        assertTrue(
+            "Expected visible scrollbar thumb pixels on long note, got $longPixels (strip=$stripLeft..$stripRight, y=$topY..$bottomY)",
+            longPixels > 12,
+        )
+
+        // Drag vertically down inside the right-edge scrollbar hit zone and verify significant jump.
+        val beforeIndex = activity.read {
+            val content = checkNotNull(viewModel.readerState.value.content)
+            viewModel.restoreTarget(content)?.itemIndex ?: 0
+        }
+        val dragX = (columnRightPx - 5f * density).toInt()
+        val dragStartY = topY + (24f * density).toInt()
+        val dragEndY = bottomY - (24f * density).toInt()
+        assertTrue(device.swipe(dragX, dragStartY, dragX, dragEndY, 24))
+        await(activity, {
+            val content = viewModel.readerState.value.content
+            val idx = if (content != null) viewModel.restoreTarget(content)?.itemIndex ?: 0 else -1
+            "beforeIndex=$beforeIndex, currentIndex=$idx, dragX=$dragX, y=$dragStartY..$dragEndY"
+        }) {
+            val content = viewModel.readerState.value.content ?: return@await false
+            (viewModel.restoreTarget(content)?.itemIndex ?: 0) >= beforeIndex + 15
+        }
+    }
+
+    private fun countScrollbarStripPixels(left: Int, right: Int, top: Int, bottom: Int): Int {
+        val bitmap: Bitmap = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+        try {
+            val clampedLeft = left.coerceIn(0, bitmap.width - 1)
+            val clampedRight = right.coerceIn(clampedLeft + 1, bitmap.width)
+            val clampedTop = top.coerceIn(0, bitmap.height - 1)
+            val clampedBottom = bottom.coerceIn(clampedTop + 1, bitmap.height)
+            // Sample background slightly left of the scrollbar strip (still inside the 24dp gutter)
+            // per row so horizontal top/bottom dividers cancel out cleanly.
+            val bgX = (clampedLeft - 8).coerceIn(0, bitmap.width - 1)
+            var count = 0
+            var y = clampedTop
+            while (y < clampedBottom) {
+                val bg = bitmap.getPixel(bgX, y)
+                var x = clampedLeft
+                while (x < clampedRight) {
+                    val px = bitmap.getPixel(x, y)
+                    val delta = kotlin.math.abs(Color.red(px) - Color.red(bg)) +
+                        kotlin.math.abs(Color.green(px) - Color.green(bg)) +
+                        kotlin.math.abs(Color.blue(px) - Color.blue(bg))
+                    if (delta > 24) count++
+                    x += 2
+                }
+                y += 4
+            }
+            return count
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     private data class DiagramEditMetrics(
         val diagramLineHeight: Int,
         val drawnHeight: Int,

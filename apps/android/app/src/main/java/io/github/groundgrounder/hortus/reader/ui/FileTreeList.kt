@@ -28,6 +28,7 @@ import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.app.ReadableFile
 import io.github.groundgrounder.hortus.core.TreeEntry
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.verticalScrollbar
 import kotlinx.coroutines.launch
 
 private data class TreeRow(val entry: TreeEntry, val depth: Int)
@@ -98,7 +99,13 @@ internal fun FileTreeList(
                 else locate = true
             }
         }
-        LazyColumn(state = list, modifier = Modifier.fillMaxSize().padding(horizontal = 5.dp)) {
+        LazyColumn(
+            state = list,
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScrollbar(list)
+                .padding(horizontal = 5.dp),
+        ) {
             items(rows, key = { it.entry.path }) { row ->
                 val entry = row.entry
                 var menu by remember { mutableStateOf(false) }

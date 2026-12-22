@@ -65,6 +65,7 @@ import io.github.groundgrounder.hortus.core.settings.AppSettings
 import io.github.groundgrounder.hortus.core.settings.ReaderFont
 import io.github.groundgrounder.hortus.core.settings.ReaderSpacing
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.verticalScrollbar
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -111,11 +112,13 @@ internal fun SettingsScreen(viewModel: ReaderViewModel) {
             },
             snackbarHost = { SnackbarHost(snackbarHost) },
         ) { insets ->
+            val scrollState = rememberScrollState()
             Box(
                 Modifier
                     .fillMaxSize()
                     .padding(insets)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScrollbar(scrollState)
+                    .verticalScroll(scrollState),
                 contentAlignment = Alignment.TopCenter,
             ) {
                 if (tablet) {
