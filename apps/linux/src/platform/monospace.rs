@@ -104,8 +104,16 @@ struct InstalledFamily {
 
 impl InstalledFamily {
     fn passes_pango_mono_precheck(&self) -> bool {
-        self.pango_is_monospace || self.pango_is_variable
+        self.pango_is_monospace
+            || self.pango_is_variable
+            || is_preferred_monospace_family(&self.name)
     }
+}
+
+fn is_preferred_monospace_family(family: &str) -> bool {
+    PREFERRED_MONOSPACE_FAMILIES
+        .iter()
+        .any(|pref| pref.eq_ignore_ascii_case(family.trim()))
 }
 
 #[derive(Clone, Debug)]
@@ -999,10 +1007,10 @@ mod tests {
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <fontconfig>
   <include ignore_missing="yes">{base_conf}</include>
-  <alias>
-    <family>monospace</family>
-    <prefer><family>{poison}</family></prefer>
-  </alias>
+  <match target="pattern">
+    <test qual="any" name="family"><string>monospace</string></test>
+    <edit name="family" mode="prepend" binding="strong"><string>{poison}</string></edit>
+  </match>
 </fontconfig>
 "#
             );
