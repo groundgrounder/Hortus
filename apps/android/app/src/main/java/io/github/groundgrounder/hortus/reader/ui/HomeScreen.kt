@@ -27,6 +27,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -34,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,8 +61,32 @@ internal fun HomeScreen(
     state: ReaderUiState,
 ) {
     val preferences by viewModel.preferencesFlow.collectAsStateWithLifecycle()
+    val displayed by produceState(preferences, preferences, hasAccess) {
+        val saved = preferences
+        value = if (!hasAccess) saved else withContext(Dispatchers.IO) {
+            val recent = saved.recentFolders.filter(IntentRouter::isValidVaultDirectory)
+            val folder = saved.lastReadFolder
+            val file = saved.lastReadFile
+            val readingAvailable = folder != null && file != null &&
+                IntentRouter.isValidVaultDirectory(folder) &&
+                IntentRouter.isValidRelativeNotePath(file) && File(folder, file).isFile
+            saved.copy(
+                recentFolders = recent,
+                lastReadFolder = folder.takeIf { readingAvailable },
+                lastReadFile = file.takeIf { readingAvailable },
+            )
+        }
+    }
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(state.notice) {
+        state.notice?.let {
+            snackbar.showSnackbar(it)
+            viewModel.clearNotice()
+        }
+    }
     var pickerOpen by remember { mutableStateOf(false) }
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             Column {
                 TopAppBar(
@@ -114,18 +141,18 @@ internal fun HomeScreen(
                         }
                     }
                 }
-                if (preferences.lastReadFolder != null && preferences.lastReadFile != null) {
+                if (displayed.lastReadFolder != null && displayed.lastReadFile != null) {
                     item {
                         HomeRow(
                             title = stringResource(R.string.home_last_read),
-                            detail = preferences.lastReadFile.orEmpty(),
+                            detail = displayed.lastReadFile.orEmpty(),
                             enabled = hasAccess,
                             icon = WorkspaceGlyph.FILE,
-                            onClick = { viewModel.start(preferences.lastReadFolder, preferences.lastReadFile) },
+                            onClick = { viewModel.start(displayed.lastReadFolder, displayed.lastReadFile) },
                         )
                     }
                 }
-                items(preferences.recentFolders, key = { it }) { path ->
+                items(displayed.recentFolders, key = { it }) { path ->
                     HomeRow(
                         title = File(path).name,
                         detail = path,
