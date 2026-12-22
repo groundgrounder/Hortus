@@ -61,6 +61,8 @@ final class ApplicationWorkspace {
     /// 底部 Markdown 格式工具栏用户显隐开关（缺省开启 `true`）；通过 macOS `UserDefaults` 持久化，主窗与单文件窗同步。
     var showFormatToolbar = true
     var agentProfiles: [StructuredAgentProfileInfo] = []
+    var apiAgentProfiles: [ApiAgentProfileInfo] = []
+    @ObservationIgnored let agentApiSecrets: any AgentApiSecretStore
     var agentDefaultProfile: String?
     var externalEditor: ExternalEditorConfigInfo = ExternalEditorConfigInfo(
         preset: nil,
@@ -103,8 +105,10 @@ final class ApplicationWorkspace {
     @ObservationIgnored private let openFilePanelDelegate = OpenFilePanelDelegate()
     @ObservationIgnored let userDefaults: UserDefaults
 
-    init(userDefaults: UserDefaults = .standard) {
+    init(userDefaults: UserDefaults = .standard,
+         agentApiSecrets: any AgentApiSecretStore = KeychainAgentApiSecretStore()) {
         self.userDefaults = userDefaults
+        self.agentApiSecrets = agentApiSecrets
         showToolbarLabels = userDefaults.bool(forKey: Self.showToolbarLabelsDefaultsKey)
         if userDefaults.object(forKey: Self.showFormatToolbarDefaultsKey) == nil {
             showFormatToolbar = true
@@ -212,6 +216,7 @@ final class ApplicationWorkspace {
             }
             self.core = service
 
+            async let apiProfiles = Task.detached { try? service.apiAgentProfiles() }.value
             let loaded = await Task.detached {
                 (
                     layout: Result<String?, Error> { try service.layoutJson() },
@@ -256,6 +261,7 @@ final class ApplicationWorkspace {
             case let .failure(error):
                 self.recordDiagnostic("Hortus startup: terminal_font fallback to default (\(error))")
             }
+            self.apiAgentProfiles = await apiProfiles ?? []
             if let editable = loaded.editable {
                 self.agentProfiles = editable.agentProfiles
                 self.agentDefaultProfile = editable.agentDefaultProfile
@@ -722,11 +728,13 @@ final class ApplicationWorkspace {
         )
     }
 
-    func applyAgentProfiles(_ profiles: [StructuredAgentProfileInfo], defaultProfile: String?) {
+    func applyAgentProfiles(_ profiles: [StructuredAgentProfileInfo], apiProfiles: [ApiAgentProfileInfo]? = nil,
+                            defaultProfile: String?) {
         self.agentProfiles = profiles
+        if let apiProfiles { self.apiAgentProfiles = apiProfiles }
         self.agentDefaultProfile = defaultProfile
         for record in records where !record.closing {
-            record.workspace.agentPanel.syncProfiles(profiles, defaultProfile: defaultProfile)
+            record.workspace.agentPanel.syncProfiles(profiles, apiProfiles: self.apiAgentProfiles, defaultProfile: defaultProfile)
         }
     }
 

@@ -670,6 +670,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var agentInspectionRequested: Bool {
         return ProcessInfo.processInfo.arguments.contains {
             $0.hasPrefix("--agent-") && !$0.hasPrefix(AgentCliInspection.argument)
+                && !$0.hasPrefix(AgentApiInspection.argument)
         }
     }
 
@@ -952,6 +953,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let arg = args.first(where: { $0.hasPrefix("--settings-inspection=") }) {
             await SettingsInspection.run(application: application, workspace: workspace,
                                          output: String(arg.dropFirst("--settings-inspection=".count)))
+            return
+        }
+        if let arg = args.first(where: { $0.hasPrefix(AgentApiInspection.argument) }) {
+            await AgentApiInspection.run(application: application, record: record,
+                outputDirectory: URL(fileURLWithPath: String(arg.dropFirst(AgentApiInspection.argument.count)),
+                                     isDirectory: true), dark: args.contains("--dark"))
             return
         }
         if let arg = args.first(where: { $0.hasPrefix(AgentCliInspection.argument) }) {

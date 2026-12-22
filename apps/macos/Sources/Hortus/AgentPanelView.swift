@@ -257,7 +257,7 @@ struct AgentPanelView: View {
     private var increasedContrast: Bool { contrast == .increased }
     private var isCompactWidth: Bool { AgentComposerLayout.usesIconOnlyPermission(panelWidth: panelWidth) }
     private var isNarrowWidth: Bool { panelWidth <= AgentComposerLayout.mergedModelThoughtThreshold }
-    private var showsComposer: Bool { workspace.root != nil && !model.structuredProfiles.isEmpty }
+    private var showsComposer: Bool { workspace.root != nil && !model.profiles.isEmpty }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -303,7 +303,7 @@ struct AgentPanelView: View {
         .onChange(of: model.selectedProfileID) { _, _ in
             model.preConnectIfNeeded()
         }
-        .onChange(of: model.structuredProfiles.map(\.id)) { _, _ in
+        .onChange(of: model.profiles.map(\.id)) { _, _ in
             model.preConnectIfNeeded()
         }
         .onGeometryChange(for: CGFloat.self) { proxy in
@@ -390,7 +390,7 @@ struct AgentPanelView: View {
 
     @ViewBuilder
     private var profilePicker: some View {
-        if model.structuredProfiles.isEmpty {
+        if model.profiles.isEmpty {
             Text(L10n.string("Agent"))
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(.secondary)
@@ -398,7 +398,7 @@ struct AgentPanelView: View {
                 .padding(.leading, 4)
         } else {
             Menu {
-                ForEach(model.structuredProfiles, id: \.id) { profile in
+                ForEach(model.profiles, id: \.id) { profile in
                     Button {
                         model.selectProfile(profile.id)
                     } label: {
@@ -598,7 +598,7 @@ struct AgentPanelView: View {
             ) {
                 EmptyView()
             }
-        } else if model.structuredProfiles.isEmpty {
+        } else if model.profiles.isEmpty {
             emptyState(
                 symbol: "sparkles",
                 title: L10n.string("No Agent Configured"),

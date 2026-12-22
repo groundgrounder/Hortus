@@ -97,6 +97,10 @@ enum AgentHistoryFormatting {
             return "Codex"
         case "acp":
             return "ACP"
+        case "openai":
+            return "OpenAI"
+        case "anthropic":
+            return "Anthropic"
         default:
             return trimmed
         }
@@ -245,8 +249,8 @@ extension AgentPanelModel {
 
     private func mergeAvailableAdapters(from items: [AgentHistoryItemInfo]) {
         var adapters = Set(historyAvailableAdapters)
-        for profile in structuredProfiles {
-            if let normalized = AgentProtocolBridge.normalizedAdapter(profile.adapter) {
+        for profile in profiles {
+            if let normalized = profile.adapter {
                 adapters.insert(normalized)
             }
         }
