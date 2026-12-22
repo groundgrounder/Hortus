@@ -4,9 +4,8 @@
 
 //! 每标签独立文档会话状态：增量编辑同步、世代防竞态与定时器管理。
 
-use crate::core::{
-    FileKind, Utf16Mapper, file_kind_for_path, line_list_continuation, syntax_language_for_path,
-};
+use crate::core::text::EditOffsets;
+use crate::core::{FileKind, file_kind_for_path, line_list_continuation, syntax_language_for_path};
 use crate::editor::save_sync::DiskStamp;
 use crate::platform::style::{shift_applied_runs_for_delete, shift_applied_runs_for_insert};
 use gtk4::glib;
@@ -22,6 +21,7 @@ pub struct EditState {
     pub file_kind: FileKind,
     pub syntax_language: Option<&'static str>,
     pub text: String,
+    offsets: EditOffsets,
     /// 程序加载/重置正文时暂停把缓冲区变更发给内核。
     pub suppress: bool,
     /// 是否已绑定真实会话；未加载完成或加载失败前始终锁定编辑。
@@ -39,7 +39,8 @@ pub struct EditState {
     pub close_inflight: bool,
     pub file_op_locked: bool,
     pub rollback_gen: u64,
-    pub reload_anchor_gen: u64,
+    pub rollback_pending: bool,
+    pub save_after_rollback: Option<(SaveChoice, bool)>,
     pub user_action_depth: u32,
     pub user_action_failed: bool,
     pub pending_deleted_in_action: Option<(u64, usize, String)>,
@@ -83,6 +84,7 @@ impl EditState {
             file_kind: file_kind_for_path(path).unwrap_or(FileKind::Markdown),
             syntax_language: syntax_language_for_path(path),
             text: String::new(),
+            offsets: EditOffsets::default(),
             suppress: false,
             session_bound: false,
             dirty: false,
@@ -98,7 +100,8 @@ impl EditState {
             close_inflight: false,
             file_op_locked: false,
             rollback_gen: 0,
-            reload_anchor_gen: 0,
+            rollback_pending: false,
+            save_after_rollback: None,
             user_action_depth: 0,
             user_action_failed: false,
             pending_deleted_in_action: None,
@@ -136,6 +139,11 @@ impl EditState {
         }
     }
 
+    pub(crate) fn set_text(&mut self, text: String) {
+        self.text = text;
+        self.offsets = EditOffsets::default();
+    }
+
     /// 统一判定编辑视图是否应锁定为只读（未绑定会话、待恢复草稿、磁盘只读、外部接受中、关闭保护或文件操作冻结中）。
     pub fn is_edit_locked(&self) -> bool {
         !self.session_bound
@@ -144,6 +152,7 @@ impl EditState {
             || self.external_accept_inflight
             || self.close_inflight
             || self.file_op_locked
+            || self.rollback_pending
     }
 
     pub fn cancel_timers(&mut self) {
@@ -247,20 +256,19 @@ pub enum EditCommitOutcome {
     Rollback {
         expected_seq: u64,
         rollback_gen: u64,
-        lock_view: Option<bool>,
     },
 }
 
-fn record_replace_error(edit: &mut EditState, reason: &str) -> bool {
+fn record_replace_error(edit: &mut EditState, reason: &str) {
     edit.issue = Some(DocumentIssue::SaveFailed);
     edit.message = reason.to_string();
     if reason.contains("read_only") || reason.contains("readonly") {
         edit.read_only_reason = Some(reason.to_string());
     }
-    edit.is_edit_locked()
 }
 
 fn bump_rollback_epoch(edit: &mut EditState) -> (u64, u64) {
+    edit.rollback_pending = true;
     edit.rollback_gen = edit.rollback_gen.wrapping_add(1);
     (edit.edit_seq, edit.rollback_gen)
 }
@@ -280,15 +288,14 @@ fn restore_pending_deleted_in_action(
     if expected_char_off.is_some_and(|off| off != del_char) {
         return;
     }
-    if let Ok(restored_rev) = session.replace(del_u16, 0, del_text.clone()) {
-        let restore_mapper = Utf16Mapper::new(&edit.text);
-        if let Some(restore_byte) = restore_mapper.try_char_to_byte(del_char) {
-            let restored_chars = del_text.chars().count();
-            edit.text.insert_str(restore_byte, &del_text);
-            shift_applied_runs_for_insert(&mut edit.last_applied_runs, del_char, restored_chars);
-            edit.revision = restored_rev;
-            edit.edit_seq = edit.edit_seq.wrapping_add(1);
-        }
+    if let Ok(restored_rev) = session.replace(del_u16, 0, del_text.clone())
+        && let Some(at) = edit.offsets.at(&edit.text, del_char)
+    {
+        let restored_chars = del_text.chars().count();
+        edit.offsets.replace(&mut edit.text, at, at, &del_text);
+        shift_applied_runs_for_insert(&mut edit.last_applied_runs, del_char, restored_chars);
+        edit.revision = restored_rev;
+        edit.edit_seq = edit.edit_seq.wrapping_add(1);
     }
 }
 
@@ -299,7 +306,7 @@ pub fn commit_insert_to_session(
     raw_offset: i32,
     text: &str,
 ) -> EditCommitOutcome {
-    if edit.suppress {
+    if edit.suppress || edit.rollback_pending {
         return EditCommitOutcome::Ignored;
     }
     if edit.user_action_depth > 0 && edit.user_action_failed {
@@ -307,32 +314,28 @@ pub fn commit_insert_to_session(
         return EditCommitOutcome::Rollback {
             expected_seq,
             rollback_gen,
-            lock_view: None,
         };
     }
-    let mapper = Utf16Mapper::new(&edit.text);
-    let bounds = usize::try_from(raw_offset).ok().and_then(|char_off| {
-        let start_u16 = mapper.try_char_to_utf16(char_off)?;
-        let byte = mapper.try_char_to_byte(char_off)?;
-        Some((char_off, start_u16 as u64, byte))
-    });
-    let Some((char_off, start_u16, byte)) = bounds else {
+    let at = usize::try_from(raw_offset)
+        .ok()
+        .and_then(|char_off| edit.offsets.at(&edit.text, char_off));
+    let Some(at) = at else {
         restore_pending_deleted_in_action(edit, session, None, "edit.offset_out_of_bounds");
         if edit.user_action_depth > 0 {
             edit.user_action_failed = true;
         }
-        let locked = record_replace_error(edit, "edit.offset_out_of_bounds");
+        record_replace_error(edit, "edit.offset_out_of_bounds");
         let (expected_seq, rollback_gen) = bump_rollback_epoch(edit);
         return EditCommitOutcome::Rollback {
             expected_seq,
             rollback_gen,
-            lock_view: Some(locked),
         };
     };
-    match session.replace(start_u16, 0, text.to_string()) {
+    let char_off = at.chars;
+    match session.replace(at.utf16 as u64, 0, text.to_string()) {
         Ok(revision) => {
             let inserted_chars = text.chars().count();
-            edit.text.insert_str(byte, text);
+            edit.offsets.replace(&mut edit.text, at, at, text);
             shift_applied_runs_for_insert(&mut edit.last_applied_runs, char_off, inserted_chars);
             edit.edit_seq = edit.edit_seq.wrapping_add(1);
             edit.revision = revision;
@@ -348,12 +351,11 @@ pub fn commit_insert_to_session(
             if edit.user_action_depth > 0 {
                 edit.user_action_failed = true;
             }
-            let locked = record_replace_error(edit, &reason);
+            record_replace_error(edit, &reason);
             let (expected_seq, rollback_gen) = bump_rollback_epoch(edit);
             EditCommitOutcome::Rollback {
                 expected_seq,
                 rollback_gen,
-                lock_view: Some(locked),
             }
         }
     }
@@ -366,7 +368,7 @@ pub fn commit_delete_to_session(
     raw_start: i32,
     raw_end: i32,
 ) -> EditCommitOutcome {
-    if edit.suppress || raw_end <= raw_start {
+    if edit.suppress || edit.rollback_pending || raw_end <= raw_start {
         return EditCommitOutcome::Ignored;
     }
     if edit.user_action_depth > 0 && edit.user_action_failed {
@@ -374,56 +376,52 @@ pub fn commit_delete_to_session(
         return EditCommitOutcome::Rollback {
             expected_seq,
             rollback_gen,
-            lock_view: None,
         };
     }
-    let mapper = Utf16Mapper::new(&edit.text);
     let bounds = usize::try_from(raw_start)
         .ok()
         .zip(usize::try_from(raw_end).ok())
-        .and_then(|(cs, ce)| {
-            let su = mapper.try_char_to_utf16(cs)?;
-            let eu = mapper.try_char_to_utf16(ce)?;
-            let bs = mapper.try_char_to_byte(cs)?;
-            let be = mapper.try_char_to_byte(ce)?;
-            (be >= bs && eu >= su).then_some((cs, ce, su as u64, eu as u64, bs, be))
+        .and_then(|(start, end)| {
+            Some((
+                edit.offsets.at(&edit.text, start)?,
+                edit.offsets.at(&edit.text, end)?,
+            ))
         });
-    let Some((char_start, char_end, start_u16, end_u16, byte_start, byte_end)) = bounds else {
+    let Some((start, end)) = bounds else {
         if edit.user_action_depth > 0 {
             edit.user_action_failed = true;
         }
-        let locked = record_replace_error(edit, "edit.offset_out_of_bounds");
+        record_replace_error(edit, "edit.offset_out_of_bounds");
         let (expected_seq, rollback_gen) = bump_rollback_epoch(edit);
         return EditCommitOutcome::Rollback {
             expected_seq,
             rollback_gen,
-            lock_view: Some(locked),
         };
     };
     let deleted_slice =
-        (edit.user_action_depth > 0).then(|| edit.text[byte_start..byte_end].to_string());
-    match session.replace(start_u16, end_u16 - start_u16, String::new()) {
+        (edit.user_action_depth > 0).then(|| edit.text[start.byte..end.byte].to_string());
+    let start_u16 = start.utf16 as u64;
+    match session.replace(start_u16, (end.utf16 - start.utf16) as u64, String::new()) {
         Ok(revision) => {
-            edit.text.replace_range(byte_start..byte_end, "");
-            shift_applied_runs_for_delete(&mut edit.last_applied_runs, char_start, char_end);
+            edit.offsets.replace(&mut edit.text, start, end, "");
+            shift_applied_runs_for_delete(&mut edit.last_applied_runs, start.chars, end.chars);
             edit.edit_seq = edit.edit_seq.wrapping_add(1);
             edit.revision = revision;
             edit.dirty = true;
             edit.checkpoint_failures = 0;
             edit.checkpoint_backoff_ticks = 0;
-            edit.pending_deleted_in_action = deleted_slice.map(|txt| (start_u16, char_start, txt));
+            edit.pending_deleted_in_action = deleted_slice.map(|txt| (start_u16, start.chars, txt));
             EditCommitOutcome::Committed
         }
         Err(err) => {
             if edit.user_action_depth > 0 {
                 edit.user_action_failed = true;
             }
-            let locked = record_replace_error(edit, &err.to_string());
+            record_replace_error(edit, &err.to_string());
             let (expected_seq, rollback_gen) = bump_rollback_epoch(edit);
             EditCommitOutcome::Rollback {
                 expected_seq,
                 rollback_gen,
-                lock_view: Some(locked),
             }
         }
     }
@@ -460,16 +458,17 @@ mod tests {
             EditCommitOutcome::Rollback { .. }
         ));
         assert!(matches!(
-            commit_insert_to_session(&mut edit, &session, 99, "X"),
-            EditCommitOutcome::Rollback { .. }
+            commit_insert_to_session(&mut edit, &session, 3, "X"),
+            EditCommitOutcome::Ignored
         ));
         assert!(matches!(
-            commit_delete_to_session(&mut edit, &session, 2, 99),
-            EditCommitOutcome::Rollback { .. }
+            commit_delete_to_session(&mut edit, &session, 2, 5),
+            EditCommitOutcome::Ignored
         ));
         assert_eq!(session.snapshot().unwrap().text, "hello world");
 
         // 选区替换半失败：delete 成功随后同动作内 insert 失败（如越界），必须恢复被删选区，内容零丢失（F18）
+        edit.rollback_pending = false;
         edit.user_action_depth = 1;
         edit.user_action_failed = false;
         assert!(matches!(
@@ -490,7 +489,7 @@ mod tests {
             "F18: OOB insert after selection delete must restore deleted slice into DocumentSession"
         );
 
-        // 模拟会话只读拒绝：返回 lock_view = Some(true)，调用方在释放 RefMut 后再改控件
+        // 模拟会话只读拒绝：回滚结束后仍需保持只读。
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -500,13 +499,7 @@ mod tests {
             ro_edit.session_bound = true;
             ro_edit.text = "hello world".into();
             let outcome = commit_insert_to_session(&mut ro_edit, &ro_session, 0, "Z");
-            assert!(matches!(
-                outcome,
-                EditCommitOutcome::Rollback {
-                    lock_view: Some(true),
-                    ..
-                }
-            ));
+            assert!(matches!(outcome, EditCommitOutcome::Rollback { .. }));
             assert!(ro_edit.read_only_reason.is_some());
             std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o644)).unwrap();
         }

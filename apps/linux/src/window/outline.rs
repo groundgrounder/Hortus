@@ -217,49 +217,45 @@ impl WindowInner {
     }
 
     pub fn scroll_to_utf16_offset(&self, note_path: &str, start_utf16: u64) {
-        let (using_edit_surface, edit_scrolled, edit_view, edit_buffer, reading, char_off) = {
+        use crate::window::mode_anchor::{EditAnchorMeasure, ModeSwitchAnchor};
+
+        let (editing, reading, view, buffer, scrolled, blocks, guard, char_off) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(note_path) else {
                 return;
             };
-            let using_edit_surface = tab.editing || tab.source_mode;
-            let char_off = if using_edit_surface {
-                let edit = tab.edit_state.borrow();
-                utf16_offset_to_char_offset(&edit.text, start_utf16 as usize)
-            } else {
-                utf16_offset_to_char_offset(&tab.text, start_utf16 as usize)
-            };
             (
-                using_edit_surface,
-                tab.edit_scrolled.clone(),
+                tab.editing || tab.source_mode,
+                tab.reading.clone(),
                 tab.edit_view.clone(),
                 tab.edit_buffer.clone(),
-                tab.reading.clone(),
-                char_off,
+                tab.edit_scrolled.clone(),
+                tab.live_preview_blocks.clone(),
+                Rc::clone(&tab.mode_anchor),
+                utf16_offset_to_char_offset(&tab.edit_state.borrow().text, start_utf16 as usize),
             )
         };
-        if !using_edit_surface && let Some(reading) = reading {
+        if !editing && let Some(reading) = reading {
             reading.scroll_to_source_utf16(start_utf16);
             return;
         }
-        if start_utf16 == 0 {
-            let start_iter = edit_buffer.start_iter();
-            edit_buffer.place_cursor(&start_iter);
-            edit_scrolled.vadjustment().set_value(0.0);
-            return;
-        }
-        let iter = edit_buffer.iter_at_offset(char_off as i32);
-        edit_buffer.place_cursor(&iter);
-        if edit_view.is_mapped() && edit_view.width() > 0 {
-            let doc_y =
-                crate::window::mode_anchor::edit_char_doc_y(&edit_view, &edit_buffer, char_off);
-            let adj = edit_scrolled.vadjustment();
-            let max_y = (adj.upper() - adj.page_size()).max(0.0);
-            adj.set_value((doc_y - 12.0).clamp(0.0, max_y));
-        } else {
-            let mut it = iter;
-            edit_view.scroll_to_iter(&mut it, 0.0, true, 0.0, 0.0);
-        }
+        guard.cancel();
+        let mark = buffer.create_mark(None, &buffer.iter_at_offset(char_off as i32), false);
+        blocks.commit_and_close_inline_editors(false);
+        let iter = buffer.iter_at_mark(&mark);
+        buffer.delete_mark(&mark);
+        buffer.place_cursor(&iter);
+        guard.follow(
+            &view,
+            &scrolled,
+            &blocks,
+            iter.offset() as usize,
+            ModeSwitchAnchor {
+                source_utf16: start_utf16,
+                viewport_offset_y: 12.0,
+            },
+            EditAnchorMeasure::LineTop,
+        );
     }
 
     pub fn open_focus_mode(self: &Rc<Self>, note_path: &str, ordinal: u32) {

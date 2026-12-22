@@ -11,10 +11,9 @@ use crate::core::Utf16Mapper;
 use crate::editor::code_block_editor::FencedCodeModel;
 use crate::window::mode_anchor::{
     EditAnchorMeasure, ModeSwitchAnchor, choose_edit_cursor_char,
-    launch_reading_dblclick_anchor_sync,
+    launch_reading_dblclick_anchor_sync, launch_source_mode_anchor_sync,
 };
 use crate::window::shell::WindowInner;
-use gtk4::glib;
 use gtk4::prelude::*;
 use std::rc::Rc;
 
@@ -450,7 +449,6 @@ impl WindowInner {
             },
             anchor_measure,
             scroll_gen,
-            14,
         );
         self.sync_active_outline_highlight();
         self.persist_window_session();
@@ -473,7 +471,6 @@ impl WindowInner {
 
         let info = {
             let mut st = self.state.borrow_mut();
-            let open_gen = st.vault_open_gen;
             let Some(tab) = st.tabs.get_mut(path) else {
                 return false;
             };
@@ -491,40 +488,37 @@ impl WindowInner {
                 .or_else(|| tab.edit_view.iter_at_position(bx, by).map(|(it, _)| it))
                 .unwrap_or_else(|| tab.edit_view.line_at_y(by.max(0)).0);
             let target_char = target_iter.offset().clamp(0, tab.edit_buffer.char_count());
-            let saved_vadj = tab.edit_scrolled.vadjustment().value();
-            let locked = tab.edit_state.borrow().is_edit_locked();
+            let pixels = tab.edit_scrolled.vadjustment().value();
+            let (caret, _) = tab.edit_view.cursor_locations(Some(&target_iter));
+            let edit = tab.edit_state.borrow();
+            let anchor = ModeSwitchAnchor {
+                source_utf16: edit
+                    .text
+                    .chars()
+                    .take(target_char as usize)
+                    .map(char::len_utf16)
+                    .sum::<usize>() as u64,
+                viewport_offset_y: f64::from(caret.y() + tab.edit_view.top_margin()) - pixels,
+            };
+            let locked = edit.is_edit_locked();
 
             tab.mode_anchor.cancel();
             tab.editing = true;
             tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
             (
-                tab.tab_id,
-                open_gen,
                 tab.edit_scroll_gen,
                 target_char,
-                saved_vadj,
+                anchor,
                 locked,
                 tab.edit_view.clone(),
                 tab.edit_buffer.clone(),
-                tab.edit_scrolled.clone(),
                 tab.live_preview.clone(),
                 tab.find.clone(),
             )
         };
 
-        let (
-            tab_id,
-            vault_open_gen,
-            scroll_gen,
-            target_char,
-            saved_vadj,
-            locked,
-            edit_view,
-            edit_buffer,
-            edit_scrolled,
-            live_preview,
-            find,
-        ) = info;
+        let (scroll_gen, target_char, anchor, locked, edit_view, edit_buffer, live_preview, find) =
+            info;
 
         live_preview.reset_preedit();
         edit_view.set_editable(!locked);
@@ -540,25 +534,7 @@ impl WindowInner {
         self.sync_active_tab_ui();
         edit_view.grab_focus();
 
-        let adj = edit_scrolled.vadjustment();
-        let max_y = (adj.upper() - adj.page_size()).max(0.0);
-        adj.set_value(saved_vadj.clamp(0.0, max_y));
-
-        let weak = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let scrolled = {
-                let st = win.state.borrow();
-                st.tab_by_identity(tab_id, vault_open_gen, None)
-                    .filter(|t| t.edit_scroll_gen == scroll_gen)
-                    .map(|t| t.edit_scrolled.clone())
-            };
-            if let Some(sc) = scrolled {
-                let adj = sc.vadjustment();
-                let max_y = (adj.upper() - adj.page_size()).max(0.0);
-                adj.set_value(saved_vadj.clamp(0.0, max_y));
-            }
-        });
+        launch_source_mode_anchor_sync(self, path, target_char as usize, anchor, scroll_gen, 16);
 
         self.sync_active_outline_highlight();
         self.persist_window_session();

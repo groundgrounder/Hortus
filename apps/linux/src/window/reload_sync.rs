@@ -6,10 +6,10 @@
 
 use crate::core::model::HeadingItem;
 use crate::editor::save_sync::{
-    AcceptExternalOutcome, EditReloadAnchor, RefreshDecision, ReloadPayload,
-    accept_external_and_fetch_payload, apply_session_update_to_edit, capture_edit_reload_anchor,
-    fetch_consistent_reload_payload, merge_refresh_update, read_disk_stamp,
-    restore_edit_reload_anchor, use_disk_and_fetch_payload,
+    AcceptExternalOutcome, RefreshDecision, ReloadPayload, accept_external_and_fetch_payload,
+    apply_session_update_to_edit, capture_edit_reload_anchor, fetch_consistent_reload_payload,
+    merge_refresh_update, read_disk_stamp, restore_edit_reload_selection,
+    use_disk_and_fetch_payload,
 };
 use crate::files::operations::short_error;
 use crate::platform::plain_text::{apply_edit_buffer_styles_for_kind, sync_edit_view_for_kind};
@@ -32,13 +32,6 @@ impl WindowInner {
                 } else {
                     st.vault_root().unwrap_or_default()
                 };
-                let anchor = capture_edit_reload_anchor(
-                    true,
-                    tab.reading.as_ref().map(|r| &r.scrolled),
-                    tab.editing || tab.source_mode,
-                    &tab.edit_scrolled,
-                    &tab.edit_buffer,
-                );
                 Some((
                     tab.tab_id,
                     st.vault_open_gen,
@@ -46,12 +39,10 @@ impl WindowInner {
                     tab.edit_state.clone(),
                     tab.edit_view.clone(),
                     root,
-                    anchor,
                 ))
             })
         };
-        let Some((tab_id, vault_open_gen, session, edit_state, edit_view, vault_root, anchor)) =
-            info
+        let Some((tab_id, vault_open_gen, session, edit_state, edit_view, vault_root)) = info
         else {
             return;
         };
@@ -80,7 +71,6 @@ impl WindowInner {
                 &session_id,
                 accept_gen,
                 edit_seq_before,
-                anchor,
                 result.map_err(|_| ()),
                 false,
                 crate::i18n::Key::ToastLoadedDisk,
@@ -166,7 +156,7 @@ impl WindowInner {
                         vault_open_gen,
                         &session_id,
                         edit_seq_before,
-                        EditReloadAnchor::default(),
+                        false,
                         false,
                         payload,
                     );
@@ -210,7 +200,6 @@ impl WindowInner {
         session_id: &Arc<DocumentSession>,
         accept_gen: u64,
         edit_seq_before: u64,
-        anchor: EditReloadAnchor,
         result: Result<Result<AcceptExternalOutcome, String>, ()>,
         abort_on_inline_draft: bool,
         ok_toast: crate::i18n::Key,
@@ -243,6 +232,10 @@ impl WindowInner {
         if !gen_ok {
             return;
         }
+        if edit_state.borrow().rollback_pending {
+            edit_view.set_editable(false);
+            return;
+        }
         match result {
             Ok(Ok(AcceptExternalOutcome::Accepted(payload))) => {
                 let applied = self.apply_reloaded_tab_payload(
@@ -250,7 +243,7 @@ impl WindowInner {
                     vault_open_gen,
                     session_id,
                     edit_seq_before,
-                    anchor,
+                    true,
                     abort_on_inline_draft,
                     *payload,
                 );
@@ -291,7 +284,7 @@ impl WindowInner {
         vault_open_gen: u64,
         session_id: &Arc<DocumentSession>,
         edit_seq_before: u64,
-        anchor: EditReloadAnchor,
+        preserve_position: bool,
         abort_on_inline_draft: bool,
         payload: ReloadPayload,
     ) -> bool {
@@ -299,6 +292,8 @@ impl WindowInner {
             path,
             editing,
             readonly_source,
+            reading,
+            mode_anchor,
             buffer,
             edit_state,
             edit_view,
@@ -315,6 +310,8 @@ impl WindowInner {
                     tab.path.clone(),
                     tab.editing,
                     tab.is_readonly_source(),
+                    tab.reading.clone(),
+                    Rc::clone(&tab.mode_anchor),
                     tab.edit_buffer.clone(),
                     tab.edit_state.clone(),
                     tab.edit_view.clone(),
@@ -346,6 +343,21 @@ impl WindowInner {
             outline,
             disk_stamp,
         } = payload;
+        // Read marks and viewport at apply time. User navigation can change while
+        // the document is being accepted on the worker.
+        let anchor = if preserve_position {
+            capture_edit_reload_anchor(
+                reading.as_ref().map(|surface| &surface.scrolled),
+                editing || readonly_source,
+                &edit_scrolled,
+                &edit_view,
+                &edit_state.borrow().text,
+                &text,
+            )
+        } else {
+            Default::default()
+        };
+        mode_anchor.cancel();
         let (file_kind, syntax_language) = {
             let actual_kind = crate::core::session_file_kind(session_id);
             let canonical = session_id.canonical_path();
@@ -369,7 +381,7 @@ impl WindowInner {
             edit.suppress = true;
             edit.file_kind = file_kind;
             edit.syntax_language = syntax_language;
-            edit.text = text.clone();
+            edit.set_text(text.clone());
             edit.last_applied_runs.clear();
             edit.last_saved_stamp = None;
             apply_session_update_to_edit(&mut edit, &update);
@@ -379,6 +391,7 @@ impl WindowInner {
         }
         sync_edit_view_for_kind(file_kind, &edit_view, font_size);
         live_preview_blocks.clear_blocks();
+        live_preview_blocks.set_current_revision(update.revision);
         live_preview.clear_inline_math();
         buffer.set_text(&text);
         let mut applied_runs = Vec::new();
@@ -398,7 +411,7 @@ impl WindowInner {
             edit.is_edit_locked()
         };
         edit_view.set_editable(!locked && !readonly_source);
-        restore_edit_reload_anchor(anchor, &edit_state, &edit_scrolled, &buffer);
+        restore_edit_reload_selection(anchor, &buffer);
         find.refresh_highlights();
         let headings: Vec<HeadingItem> = outline
             .headings
@@ -493,6 +506,16 @@ impl WindowInner {
                 .reading_fraction
                 .map(crate::window::reading_layout::ReadingScrollTarget::Fraction),
         );
+        if let Some((offset, anchor)) = anchor.viewport {
+            mode_anchor.follow(
+                &edit_view,
+                &edit_scrolled,
+                &live_preview_blocks,
+                offset,
+                anchor,
+                crate::window::mode_anchor::EditAnchorMeasure::CursorTop,
+            );
+        }
         if disk_stamp.is_none() {
             self.update_disk_stamp(&path);
         }
@@ -507,6 +530,19 @@ impl WindowInner {
     }
 
     pub fn refresh_document_tab(self: &Rc<Self>, path: &str) {
+        if self.is_standalone() {
+            let live_preview = self
+                .state
+                .borrow()
+                .tabs
+                .get(path)
+                .map(|tab| tab.live_preview.clone());
+            if let Some(live_preview) = live_preview
+                && live_preview.is_preedit_active()
+            {
+                live_preview.reset_preedit();
+            }
+        }
         self.flush_inline_editors_for_paths(&[path.to_string()], false);
         let info = {
             let st = self.state.borrow();
@@ -636,25 +672,17 @@ impl WindowInner {
                                 if edit.external_accept_inflight || edit.close_inflight {
                                     return Err(false);
                                 }
-                                let anchor = capture_edit_reload_anchor(
-                                    true,
-                                    tab.reading.as_ref().map(|r| &r.scrolled),
-                                    tab.editing || tab.source_mode,
-                                    &tab.edit_scrolled,
-                                    &tab.edit_buffer,
-                                );
                                 edit.external_accept_inflight = true;
                                 edit.external_accept_gen = edit.external_accept_gen.wrapping_add(1);
                                 Ok((
                                     edit.external_accept_gen,
-                                    anchor,
                                     tab.edit_view.clone(),
                                     tab.path.clone(),
                                 ))
                             })
                     };
                     match accept_prep {
-                        Some(Ok((accept_gen, anchor, view_lock, rel_now))) => {
+                        Some(Ok((accept_gen, view_lock, rel_now))) => {
                             view_lock.set_editable(false);
                             let session_bg = Arc::clone(&session_id);
                             let rel_bg = rel_now.clone();
@@ -674,7 +702,6 @@ impl WindowInner {
                                 &session_id,
                                 accept_gen,
                                 edit_seq_before,
-                                anchor,
                                 accepted.map_err(|_| ()),
                                 true,
                                 crate::i18n::Key::ToastExternalRefreshed,
@@ -682,6 +709,7 @@ impl WindowInner {
                             );
                         }
                         Some(Err(true)) => win.refresh_document_tab(&path_now),
+                        Some(Err(false)) => {}
                         _ => {}
                     }
                 }

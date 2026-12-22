@@ -96,23 +96,28 @@ impl WindowInner {
             let comp_pre = completion.clone();
             live_preview.add_preedit_listener(Rc::new(move |active| {
                 comp_pre.set_preedit_active(active);
-                let (pre_path, replay_path) = {
+                let (pre_path, restyle, refresh) = {
                     let mut edit = edit_pre.borrow_mut();
                     edit.preedit_active = active;
-                    let p = edit.path.clone();
-                    let replay = (!active
-                        && std::mem::take(&mut edit.pending_restyle_after_preedit))
-                    .then(|| p.clone());
-                    (p, replay)
+                    (
+                        edit.path.clone(),
+                        !active && std::mem::take(&mut edit.pending_restyle_after_preedit),
+                        false,
+                    )
                 };
                 if let Some(win) = weak_win.upgrade() {
                     win.sync_format_toolbar_for_tab(&pre_path, true);
                 }
-                if let Some(path_now) = replay_path {
+                if restyle || refresh {
                     let weak_replay = weak_win.clone();
                     glib::idle_add_local_once(move || {
                         if let Some(win) = weak_replay.upgrade() {
-                            win.reapply_styles_for_tab(&path_now);
+                            if restyle {
+                                win.reapply_styles_for_tab(&pre_path);
+                            }
+                            if refresh {
+                                win.refresh_document_tab(&pre_path);
+                            }
                         }
                     });
                 }
@@ -183,8 +188,15 @@ impl WindowInner {
                     return;
                 }
                 let Some(win) = weak.upgrade() else { return };
-                if edit_state_ins.borrow().suppress {
-                    return;
+                {
+                    let edit = edit_state_ins.borrow();
+                    if edit.suppress {
+                        return;
+                    }
+                    if edit.rollback_pending {
+                        buf.stop_signal_emission_by_name("insert-text");
+                        return;
+                    }
                 }
                 if text.contains('\r') {
                     let normalized = normalize_line_endings(text);
@@ -205,16 +217,12 @@ impl WindowInner {
                 if let EditCommitOutcome::Rollback {
                     expected_seq,
                     rollback_gen,
-                    lock_view,
+                    ..
                 } = outcome
                 {
-                    if let (Some(locked), Some(view)) = (lock_view, weak_view.upgrade()) {
-                        let editable = win
-                            .state
-                            .borrow()
-                            .tab_by_identity(tab_id, vault_open_gen, Some(&session_ins))
-                            .map_or(!locked, |t| t.should_edit_view_be_editable(locked));
-                        view.set_editable(editable);
+                    buf.stop_signal_emission_by_name("insert-text");
+                    if let Some(view) = weak_view.upgrade() {
+                        view.set_editable(false);
                     }
                     schedule_buffer_rollback(
                         &win,
@@ -237,7 +245,17 @@ impl WindowInner {
             let session_del = Arc::clone(&session);
             let weak_buf = edit_buffer.downgrade();
             let weak_view = edit_view.downgrade();
-            edit_buffer.connect_delete_range(move |_, start, end| {
+            edit_buffer.connect_delete_range(move |buf, start, end| {
+                {
+                    let edit = edit_state_del.borrow();
+                    if edit.suppress {
+                        return;
+                    }
+                    if edit.rollback_pending {
+                        buf.stop_signal_emission_by_name("delete-range");
+                        return;
+                    }
+                }
                 let Some(win) = weak.upgrade() else { return };
                 let outcome = {
                     let mut edit = edit_state_del.borrow_mut();
@@ -256,16 +274,12 @@ impl WindowInner {
                 if let EditCommitOutcome::Rollback {
                     expected_seq,
                     rollback_gen,
-                    lock_view,
+                    ..
                 } = outcome
                 {
-                    if let (Some(locked), Some(view)) = (lock_view, weak_view.upgrade()) {
-                        let editable = win
-                            .state
-                            .borrow()
-                            .tab_by_identity(tab_id, vault_open_gen, Some(&session_del))
-                            .map_or(!locked, |t| t.should_edit_view_be_editable(locked));
-                        view.set_editable(editable);
+                    buf.stop_signal_emission_by_name("delete-range");
+                    if let Some(view) = weak_view.upgrade() {
+                        view.set_editable(false);
                     }
                     schedule_buffer_rollback(
                         &win,
@@ -277,6 +291,21 @@ impl WindowInner {
                         expected_seq,
                         rollback_gen,
                     );
+                }
+            });
+        }
+
+        {
+            let edit = edit_state.clone();
+            edit_buffer.connect_undo(move |buffer| {
+                if edit.borrow().rollback_pending {
+                    buffer.stop_signal_emission_by_name("undo");
+                }
+            });
+            let edit = edit_state.clone();
+            edit_buffer.connect_redo(move |buffer| {
+                if edit.borrow().rollback_pending {
+                    buffer.stop_signal_emission_by_name("redo");
                 }
             });
         }
@@ -897,48 +926,88 @@ fn schedule_buffer_rollback(
     expected_seq: u64,
     expected_rollback_gen: u64,
 ) {
+    use crate::window::mode_anchor::{capture_source_mode_anchor, launch_source_mode_anchor_sync};
+
+    let Some((cursor, bound, anchor, scroll_gen)) = win
+        .state
+        .borrow()
+        .tab_by_identity(tab_id, vault_open_gen, Some(session))
+        .map(|tab| {
+            let edit = edit_state.borrow();
+            let buffer = &tab.edit_buffer;
+            let anchor =
+                capture_source_mode_anchor(&tab.edit_view, buffer, &tab.edit_scrolled, &edit.text);
+            (
+                buffer.cursor_position(),
+                buffer.iter_at_mark(&buffer.selection_bound()).offset(),
+                anchor,
+                tab.edit_scroll_gen,
+            )
+        })
+    else {
+        return;
+    };
     let weak_win = Rc::downgrade(win);
     let edit_rb = Rc::clone(edit_state);
     let weak_b = weak_buf.clone();
     let session_id = Arc::clone(session);
     glib::idle_add_local_once(move || {
-        let Some(w) = weak_win.upgrade() else { return };
-        let Some(path_now) = w
+        let (Some(w), Some(buf)) = (weak_win.upgrade(), weak_b.upgrade()) else {
+            return;
+        };
+        let Some((path_now, view, readonly_source)) = w
             .state
             .borrow()
             .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
-            .map(|tab| tab.path.clone())
+            .map(|tab| {
+                (
+                    tab.path.clone(),
+                    tab.edit_view.clone(),
+                    tab.is_readonly_source(),
+                )
+            })
         else {
             return;
         };
-        let should_apply = {
-            let edit = edit_rb.borrow();
-            edit.edit_seq == expected_seq && edit.rollback_gen == expected_rollback_gen
-        };
-        if !should_apply {
-            return;
-        }
-        let authoritative = session_id.snapshot().ok();
-        if let Some(buf) = weak_b.upgrade() {
-            let text_to_set = {
-                let mut edit = edit_rb.borrow_mut();
-                if edit.edit_seq != expected_seq || edit.rollback_gen != expected_rollback_gen {
-                    return;
-                }
-                if let Some(snap) = authoritative {
-                    edit.text = snap.text;
-                    edit.revision = snap.revision;
-                }
+        let current_text = buf.text(&buf.start_iter(), &buf.end_iter(), true);
+        let replacement = {
+            let mut edit = edit_rb.borrow_mut();
+            if edit.edit_seq != expected_seq || edit.rollback_gen != expected_rollback_gen {
+                return;
+            }
+            if let Ok(snap) = session_id.snapshot() {
+                edit.set_text(snap.text);
+                edit.revision = snap.revision;
+            }
+            // 已拦截的单笔操作没有改动 GTK 缓冲区，保留其原生撤销记录。
+            (current_text.as_str() != edit.text).then(|| {
                 edit.suppress = true;
                 edit.last_applied_runs.clear();
                 edit.text.clone()
-            };
-            buf.set_text(&text_to_set);
-            edit_rb.borrow_mut().suppress = false;
+            })
+        };
+        if let Some(text) = replacement {
+            buf.set_text(&text);
+            let max = buf.char_count();
+            buf.select_range(
+                &buf.iter_at_offset(cursor.clamp(0, max)),
+                &buf.iter_at_offset(bound.clamp(0, max)),
+            );
+            launch_source_mode_anchor_sync(&w, &path_now, anchor.0, anchor.1, scroll_gen, 16);
         }
+        let (locked, deferred_save) = {
+            let mut edit = edit_rb.borrow_mut();
+            edit.suppress = false;
+            edit.rollback_pending = false;
+            (edit.is_edit_locked(), edit.save_after_rollback.take())
+        };
+        view.set_editable(!locked && !readonly_source);
         w.reapply_styles_for_tab(&path_now);
         crate::editor::live_preview_blocks_sync::refresh_edit_blocks_now(&w, &path_now);
         w.update_tab_notice(&path_now);
         w.update_tab_title(&path_now);
+        if let Some((choice, announce)) = deferred_save {
+            w.request_save(&path_now, choice, announce);
+        }
     });
 }

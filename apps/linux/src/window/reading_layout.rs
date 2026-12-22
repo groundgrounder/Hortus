@@ -312,7 +312,16 @@ impl WindowInner {
         restore_scroll: Option<ReadingScrollTarget>,
     ) {
         let is_standalone = self.is_standalone();
-        let (tab_id, vault_open_gen, session, generation, reading_viewport, is_mmd, tab_root) = {
+        let (
+            tab_id,
+            vault_open_gen,
+            session,
+            generation,
+            reading_viewport,
+            is_mmd,
+            tab_root,
+            blocks,
+        ) = {
             let mut st = self.state.borrow_mut();
             let open_gen = st.vault_open_gen;
             let Some(tab) = st.tabs.get_mut(note_path) else {
@@ -327,6 +336,7 @@ impl WindowInner {
                 tab.reading_viewport.clone(),
                 tab.is_mmd(),
                 tab.vault_root.clone(),
+                tab.live_preview_blocks.clone(),
             )
         };
         reading_viewport.set_max_content_width((!is_mmd).then_some(READING_COLUMN_MAX_WIDTH));
@@ -344,7 +354,12 @@ impl WindowInner {
             return;
         };
 
-        let content_width = self.reading_content_width_for(is_mmd);
+        let allocated = reading_viewport.last_allocated_width();
+        let content_width = if allocated > 0 {
+            f64::from(allocated)
+        } else {
+            self.reading_content_width_for(is_mmd)
+        };
         let font_size = services.config.snapshot().font_size;
         let dark = adw::StyleManager::default().is_dark();
         let main_thread = std::thread::current().id();
@@ -355,7 +370,9 @@ impl WindowInner {
         let diag_bg = Arc::clone(&services.diagram_engine);
         let math_bg = Arc::clone(&services.math_service);
 
+        let preparation = blocks.track_preparation();
         glib::MainContext::default().spawn_local(async move {
+            let _preparation = preparation;
             let rel_bg = rel.clone();
             let vault_bg = vault_root.clone();
             let res = gio::spawn_blocking(move || {
@@ -449,7 +466,7 @@ impl WindowInner {
                     tab.layout_width = content_width;
                     tab.surface_rebuilds = tab.surface_rebuilds.saturating_add(1);
                     let alloc_w = tab.reading_viewport.last_allocated_width();
-                    if alloc_w > 240 {
+                    if alloc_w > 0 {
                         tab.reading_viewport.set_settled_width(alloc_w);
                     }
                     let rev_ok = tab.edit_state.borrow().revision == prepared.revision;
@@ -533,12 +550,12 @@ impl WindowInner {
                     .map(|tab| tab.reading_viewport.last_allocated_width())
             })
             .unwrap_or(0);
-        if viewport_alloc > 240 {
-            return f64::from(viewport_alloc).max(260.0);
+        if viewport_alloc > 0 {
+            return f64::from(viewport_alloc);
         }
         let vp_w = self.reading_viewport_width_hint();
         let (col_w, _) = effective_reading_column_width(vp_w, max_w);
-        f64::from(col_w).max(260.0)
+        f64::from(col_w)
     }
 
     pub fn relayout_reading_width(&self, note_path: &str, target_width: f64) {
@@ -563,10 +580,14 @@ impl WindowInner {
         let Some(path) = self.active_tab_path() else {
             return;
         };
-        let target = f64::from(avail_w).max(260.0);
+        self.apply_tab_relayout_width(&path, avail_w);
+    }
+
+    pub(super) fn apply_tab_relayout_width(&self, path: &str, avail_w: i32) {
+        let target = f64::from(avail_w);
         let (loaded, using_edit_surface, current, viewport) = {
             let st = self.state.borrow();
-            let Some(tab) = st.tabs.get(&path) else {
+            let Some(tab) = st.tabs.get(path) else {
                 return;
             };
             (
@@ -586,7 +607,7 @@ impl WindowInner {
         if current > 0.0 && (target - current).abs() < 16.0 && !(first_settle && target < current) {
             return;
         }
-        self.relayout_reading_width(&path, target);
+        self.relayout_reading_width(path, target);
     }
 
     pub fn check_active_tab_width_alignment(self: &Rc<Self>) {
@@ -606,10 +627,10 @@ impl WindowInner {
                 tab.reading_viewport.clone(),
             )
         };
-        if !loaded || using_edit_surface || alloc_w <= 240 {
+        if !loaded || using_edit_surface || alloc_w <= 0 {
             return;
         }
-        let target = f64::from(alloc_w).max(260.0);
+        let target = f64::from(alloc_w);
         if current > 0.0 && (target - current).abs() >= 16.0 {
             viewport.mark_reflowed_width(alloc_w);
             self.relayout_reading_width(&path, target);
@@ -677,26 +698,27 @@ impl WindowInner {
         // 源码模式下 `editing` 与 `source_mode` 正交：在原 `edit_view` 上原位解锁/锁定编辑，保持滚动位置不变。
         if is_source_mode {
             let (
-                tab_id,
-                vault_open_gen,
                 new_editing,
                 locked,
                 should_save_dirty,
                 scroll_gen,
-                saved_vadj,
+                (anchor_char, anchor),
                 edit_view,
                 edit_buffer,
-                edit_scrolled,
                 content_stack,
                 find,
             ) = {
                 let mut st = self.state.borrow_mut();
-                let open_gen = st.vault_open_gen;
                 let Some(tab) = st.tabs.get_mut(&path) else {
                     return;
                 };
                 tab.mode_anchor.cancel();
-                let vadj_val = tab.edit_scrolled.vadjustment().value();
+                let anchor = crate::window::mode_anchor::capture_source_mode_anchor(
+                    &tab.edit_view,
+                    &tab.edit_buffer,
+                    &tab.edit_scrolled,
+                    &tab.edit_state.borrow().text,
+                );
                 let (locked, should_save_dirty) = if tab.editing {
                     let mut edit = tab.edit_state.borrow_mut();
                     if let Some(src) = edit.autosave_source.take() {
@@ -715,16 +737,13 @@ impl WindowInner {
                 tab.editing = !tab.editing;
                 tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
                 (
-                    tab.tab_id,
-                    open_gen,
                     tab.editing,
                     locked,
                     should_save_dirty,
                     tab.edit_scroll_gen,
-                    vadj_val,
+                    anchor,
                     tab.edit_view.clone(),
                     tab.edit_buffer.clone(),
-                    tab.edit_scrolled.clone(),
                     tab.content_stack.clone(),
                     tab.find.clone(),
                 )
@@ -738,10 +757,7 @@ impl WindowInner {
                     let cur_it = edit_buffer.iter_at_mark(&edit_buffer.get_insert());
                     let cur_loc = edit_view.iter_location(&cur_it);
                     if cur_loc.y() < vis.y() || cur_loc.y() >= vis.y() + vis.height().max(1) {
-                        let top_by =
-                            (saved_vadj - f64::from(edit_view.top_margin())).max(0.0) as i32;
-                        let (top_it, _) = edit_view.line_at_y(top_by);
-                        edit_buffer.place_cursor(&top_it);
+                        edit_buffer.place_cursor(&edit_buffer.iter_at_offset(anchor_char as i32));
                     }
                 }
                 if find.is_open() || find.has_targets() {
@@ -762,27 +778,14 @@ impl WindowInner {
                     self.request_save(&path, hortus_ffi::SaveChoice::Normal, false);
                 }
             }
-            let restore_scroll = |scrolled: &gtk4::ScrolledWindow, target: f64| {
-                let adj = scrolled.vadjustment();
-                let max_y = (adj.upper() - adj.page_size()).max(0.0);
-                adj.set_value(target.clamp(0.0, max_y));
-            };
-            restore_scroll(&edit_scrolled, saved_vadj);
-            let weak = Rc::downgrade(self);
-            glib::idle_add_local_once(move || {
-                let Some(win) = weak.upgrade() else { return };
-                let scrolled = {
-                    let st = win.state.borrow();
-                    st.tab_by_identity(tab_id, vault_open_gen, None)
-                        .filter(|t| t.edit_scroll_gen == scroll_gen)
-                        .map(|t| t.edit_scrolled.clone())
-                };
-                if let Some(sc) = scrolled {
-                    let adj = sc.vadjustment();
-                    let max_y = (adj.upper() - adj.page_size()).max(0.0);
-                    adj.set_value(saved_vadj.clamp(0.0, max_y));
-                }
-            });
+            crate::window::mode_anchor::launch_source_mode_anchor_sync(
+                self,
+                &path,
+                anchor_char,
+                anchor,
+                scroll_gen,
+                16,
+            );
             self.sync_active_outline_highlight();
             self.persist_window_session();
             return;

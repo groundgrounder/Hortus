@@ -211,6 +211,13 @@ impl WindowInner {
     }
 
     pub fn request_save(self: &Rc<Self>, path: &str, choice: SaveChoice, announce: bool) {
+        if let Some(tab) = self.state.borrow().tabs.get(path) {
+            let mut edit = tab.edit_state.borrow_mut();
+            if edit.rollback_pending {
+                edit.save_after_rollback = Some((choice, announce));
+                return;
+            }
+        }
         let active_inline_blocks = {
             let st = self.state.borrow();
             st.tabs
@@ -245,6 +252,13 @@ impl WindowInner {
                 vault_root,
             )
         };
+        {
+            let mut edit = edit_state.borrow_mut();
+            if edit.rollback_pending {
+                edit.save_after_rollback = Some((choice, announce));
+                return;
+            }
+        }
         let (save_temp, same_volume) = if session.is_standalone() {
             (PathBuf::new(), true)
         } else {

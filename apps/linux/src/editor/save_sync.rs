@@ -5,15 +5,13 @@
 //! 磁盘指纹对账、批量时间戳采集与热重载滚动/光标锚点辅助。
 
 use crate::editor::EditState;
-use gtk4::glib;
+use crate::window::mode_anchor::{ModeSwitchAnchor, capture_source_mode_anchor};
 use gtk4::prelude::*;
 use hortus_ffi::{
     DocumentIssue, DocumentOutline, DocumentPersistence, DocumentSession, DocumentUpdate,
     SourceStyles,
 };
-use std::cell::RefCell;
 use std::path::Path;
-use std::rc::Rc;
 use std::time::Instant;
 
 pub const MAX_CHECKPOINT_RETRIES: u32 = 5;
@@ -31,7 +29,7 @@ pub struct DiskStamp {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EditReloadAnchor {
     pub reading_fraction: Option<f64>,
-    pub edit_fraction: Option<f64>,
+    pub viewport: Option<(usize, ModeSwitchAnchor)>,
     pub cursor_offset: Option<i32>,
     pub selection_bound_offset: Option<i32>,
 }
@@ -405,94 +403,81 @@ pub fn capture_scrolled_fraction(scrolled: &gtk4::ScrolledWindow) -> Option<f64>
 }
 
 pub fn capture_edit_reload_anchor(
-    preserve_scroll: bool,
     reading_scrolled: Option<&gtk4::ScrolledWindow>,
     editing: bool,
     edit_scrolled: &gtk4::ScrolledWindow,
-    edit_buffer: &gtk4::TextBuffer,
+    view: &gtk4::TextView,
+    old_text: &str,
+    new_text: &str,
 ) -> EditReloadAnchor {
-    if !preserve_scroll {
-        return EditReloadAnchor::default();
-    }
     let reading_fraction = reading_scrolled.and_then(capture_scrolled_fraction);
-    let (edit_fraction, cursor_offset, selection_bound_offset) = if editing {
-        let insert = edit_buffer.get_insert();
-        let bound = edit_buffer.selection_bound();
-        let offset = edit_buffer.iter_at_mark(&insert).offset();
-        let bound_offset = edit_buffer.iter_at_mark(&bound).offset();
-        (
-            capture_scrolled_fraction(edit_scrolled),
-            Some(offset),
-            Some(bound_offset),
-        )
-    } else {
-        (None, None, None)
+    if !editing {
+        return EditReloadAnchor {
+            reading_fraction,
+            ..EditReloadAnchor::default()
+        };
+    }
+    let buffer = view.buffer();
+    let insert = buffer.cursor_position() as usize;
+    let bound = buffer.iter_at_mark(&buffer.selection_bound()).offset() as usize;
+    let (viewport_char, mut viewport) =
+        capture_source_mode_anchor(view, &buffer, edit_scrolled, old_text);
+
+    // A single changed interval is bounded by the common prefix and suffix. If it
+    // intersects a selection, use the mapped insertion point for both marks.
+    let prefix = old_text
+        .chars()
+        .zip(new_text.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_len = old_text.chars().count();
+    let new_len = new_text.chars().count();
+    let suffix = old_text
+        .chars()
+        .rev()
+        .zip(new_text.chars().rev())
+        .take((old_len - prefix).min(new_len - prefix))
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = old_len - suffix;
+    let new_end = new_len - suffix;
+    let map = |offset: usize| {
+        if offset < prefix {
+            offset
+        } else if offset >= old_end {
+            new_end + (offset.min(old_len) - old_end)
+        } else {
+            prefix
+        }
     };
+    let cursor = map(insert);
+    let selection_conflicts = insert.min(bound) < old_end && insert.max(bound) > prefix;
+    let bound = if selection_conflicts {
+        cursor
+    } else {
+        map(bound)
+    };
+    let viewport_char = map(viewport_char);
+    viewport.source_utf16 = new_text
+        .chars()
+        .take(viewport_char)
+        .map(char::len_utf16)
+        .sum::<usize>() as u64;
     EditReloadAnchor {
         reading_fraction,
-        edit_fraction,
-        cursor_offset,
-        selection_bound_offset,
+        viewport: Some((viewport_char, viewport)),
+        cursor_offset: Some(cursor as i32),
+        selection_bound_offset: Some(bound as i32),
     }
 }
 
-pub fn restore_edit_reload_anchor(
-    anchor: EditReloadAnchor,
-    edit_state: &Rc<RefCell<EditState>>,
-    edit_scrolled: &gtk4::ScrolledWindow,
-    edit_buffer: &gtk4::TextBuffer,
-) {
-    if let Some(offset) = anchor.cursor_offset {
-        let max_off = edit_buffer.char_count();
-        let ins = edit_buffer.iter_at_offset(offset.clamp(0, max_off));
-        if let Some(bound_off) = anchor.selection_bound_offset
-            && bound_off != offset
-        {
-            let bnd = edit_buffer.iter_at_offset(bound_off.clamp(0, max_off));
-            edit_buffer.select_range(&ins, &bnd);
-        } else {
-            edit_buffer.place_cursor(&ins);
-        }
-    }
-    let (expected_seq, expected_gen) = {
-        let mut edit = edit_state.borrow_mut();
-        edit.reload_anchor_gen = edit.reload_anchor_gen.wrapping_add(1);
-        (edit.edit_seq, edit.reload_anchor_gen)
-    };
-    if let Some(fraction) = anchor.edit_fraction {
-        let expected_insert = edit_buffer.iter_at_mark(&edit_buffer.get_insert()).offset();
-        let expected_bound = edit_buffer
-            .iter_at_mark(&edit_buffer.selection_bound())
-            .offset();
-        let adj_now = edit_scrolled.vadjustment();
-        let initial_scroll = adj_now.value();
-        let initial_upper = adj_now.upper();
-        let weak_scrolled = edit_scrolled.downgrade();
-        let weak_buf = edit_buffer.downgrade();
-        let edit_idle = Rc::clone(edit_state);
-        glib::idle_add_local_once(move || {
-            let (Some(scrolled), Some(buf)) = (weak_scrolled.upgrade(), weak_buf.upgrade()) else {
-                return;
-            };
-            {
-                let edit = edit_idle.borrow();
-                if edit.edit_seq != expected_seq || edit.reload_anchor_gen != expected_gen {
-                    return;
-                }
-            }
-            let cur_insert = buf.iter_at_mark(&buf.get_insert()).offset();
-            let cur_bound = buf.iter_at_mark(&buf.selection_bound()).offset();
-            let adj = scrolled.vadjustment();
-            let layout_revalidated = (adj.upper() - initial_upper).abs() > 1.0;
-            let user_scrolled = !layout_revalidated && (adj.value() - initial_scroll).abs() > 2.0;
-            if cur_insert != expected_insert || cur_bound != expected_bound || user_scrolled {
-                return;
-            }
-            let max = adj.upper() - adj.page_size();
-            if max > 0.0 {
-                adj.set_value((max * fraction).clamp(0.0, max));
-            }
-        });
+pub fn restore_edit_reload_selection(anchor: EditReloadAnchor, buffer: &gtk4::TextBuffer) {
+    if let (Some(offset), Some(bound)) = (anchor.cursor_offset, anchor.selection_bound_offset) {
+        let max = buffer.char_count();
+        buffer.select_range(
+            &buffer.iter_at_offset(offset.clamp(0, max)),
+            &buffer.iter_at_offset(bound.clamp(0, max)),
+        );
     }
 }
 
@@ -850,84 +835,32 @@ mod tests {
     }
 
     #[test]
-    fn f16_reload_anchor_preserves_selection_direction_and_cancels_on_user_move() {
+    fn f16_reload_anchor_preserves_selection_direction_and_maps_prefix_insert() {
         crate::platform::style::run_on_gtk_test_thread(
-            "f16_reload_anchor_preserves_selection_direction_and_cancels_on_user_move",
+            "f16_reload_anchor_preserves_selection_direction_and_maps_prefix_insert",
             || {
-                let buffer = gtk4::TextBuffer::new(None);
-                let long_text: String =
-                    (0..120).map(|i| format!("line-{i:03} content\n")).collect();
-                buffer.set_text(&long_text);
-                let view = gtk4::TextView::with_buffer(&buffer);
+                let old = "alpha 中😀 target word";
+                let prefix = "新😀\n".repeat(100);
+                let new = format!("{prefix}{old}");
+                let view = gtk4::TextView::new();
+                let buffer = view.buffer();
+                buffer.set_text(old);
                 let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
-                let win = gtk4::Window::builder()
-                    .default_width(480)
-                    .default_height(240)
-                    .child(&scrolled)
-                    .build();
-                win.present();
-                let ctx = glib::MainContext::default();
-                let ready = std::time::Instant::now() + std::time::Duration::from_millis(400);
-                while std::time::Instant::now() < ready {
-                    ctx.iteration(false);
-                    if scrolled.vadjustment().upper() > scrolled.vadjustment().page_size() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-
-                // 反向选区（insert < selection_bound）
-                let ins = buffer.iter_at_offset(5);
-                let bnd = buffer.iter_at_offset(14);
-                buffer.select_range(&ins, &bnd);
-                let adj = scrolled.vadjustment();
-                let max = (adj.upper() - adj.page_size()).max(0.0);
-                if max > 0.0 {
-                    adj.set_value(max * 0.5);
-                }
-
-                let anchor = capture_edit_reload_anchor(true, None, true, &scrolled, &buffer);
-                assert_eq!(anchor.cursor_offset, Some(5));
-                assert_eq!(anchor.selection_bound_offset, Some(14));
-
-                // 模拟重载重置缓冲并恢复锚点，验证选区方向保持一致
-                let edit_state = Rc::new(RefCell::new(EditState::new("anchor.md")));
-                buffer.set_text(&long_text);
-                adj.set_value(0.0);
-                restore_edit_reload_anchor(anchor, &edit_state, &scrolled, &buffer);
-                assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).offset(), 5);
-                assert_eq!(buffer.iter_at_mark(&buffer.selection_bound()).offset(), 14);
-
-                // idle 执行前模拟用户手动移动光标，必须取消旧滚动恢复
-                let moved = buffer.iter_at_offset(20);
-                buffer.place_cursor(&moved);
-                let scroll_before_idle = adj.value();
-                while ctx.pending() {
-                    ctx.iteration(false);
-                }
-                assert!(
-                    (adj.value() - scroll_before_idle).abs() <= 2.0,
-                    "user cursor move before idle must cancel reload scroll restore"
+                buffer.select_range(&buffer.iter_at_offset(9), &buffer.iter_at_offset(15));
+                let anchor = capture_edit_reload_anchor(None, true, &scrolled, &view, old, &new);
+                buffer.set_text(&new);
+                restore_edit_reload_selection(anchor, &buffer);
+                assert_eq!(buffer.cursor_position(), 309);
+                assert_eq!(buffer.iter_at_mark(&buffer.selection_bound()).offset(), 315);
+                let conflict = capture_edit_reload_anchor(
+                    None,
+                    true,
+                    &scrolled,
+                    &view,
+                    &new,
+                    &new.replace("target", "another"),
                 );
-
-                // 布局稳定时，idle 执行前用户手动滚动也必须取消旧滚动恢复
-                if max > 40.0 {
-                    adj.set_value(0.0);
-                    restore_edit_reload_anchor(anchor, &edit_state, &scrolled, &buffer);
-                    adj.set_value(max * 0.85);
-                    let user_scroll = adj.value();
-                    while ctx.pending() {
-                        ctx.iteration(false);
-                    }
-                    assert!(
-                        (adj.value() - user_scroll).abs() <= 2.0,
-                        "user manual scroll before idle must cancel reload scroll restore"
-                    );
-                }
-                win.close();
-                while ctx.pending() {
-                    ctx.iteration(false);
-                }
+                assert_eq!(conflict.cursor_offset, conflict.selection_bound_offset);
             },
         );
     }

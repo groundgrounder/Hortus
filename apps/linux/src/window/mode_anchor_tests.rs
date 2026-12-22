@@ -261,16 +261,16 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                 let cursor_char = choose_edit_cursor_char(&buffer, &blocks, anchor_char, false);
                 buffer.place_cursor(&buffer.iter_at_offset(cursor_char as i32));
                 guard.arm(ActiveEditAnchor {
-                    generation: 1,
                     anchor: r_anchor,
                     anchor_char_off: anchor_char,
                     measure: EditAnchorMeasure::LineTop,
                     expected_cursor: buffer.cursor_position(),
                     last_applied_scroll: None,
-                    last_applied_upper: None,
+                    last_allocation: None,
                     last_anchor_doc_y: None,
                     stable_ticks: 0,
                     deadline: Instant::now() + Duration::from_millis(450),
+                    focus_inline: false,
                 });
                 blocks.reposition_now();
                 assert!(
@@ -340,7 +340,6 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
             let cur_char = choose_edit_cursor_char(&buffer, &blocks, mid_char, false);
             buffer.place_cursor(&buffer.iter_at_offset(cur_char as i32));
             guard.arm(ActiveEditAnchor {
-                generation: 2,
                 anchor: ModeSwitchAnchor {
                     source_utf16: mapper.char_to_utf16(mid_char) as u64,
                     viewport_offset_y: 20.0,
@@ -349,10 +348,11 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                 measure: EditAnchorMeasure::LineTop,
                 expected_cursor: buffer.cursor_position(),
                 last_applied_scroll: None,
-                last_applied_upper: None,
+                last_allocation: None,
                 last_anchor_doc_y: None,
                 stable_ticks: 0,
                 deadline: Instant::now() + Duration::from_millis(450),
+                focus_inline: false,
             });
             assert!(guard.reapply_if_active(&edit_view, &buffer, &edit_scrolled));
             assert!(guard.is_active());

@@ -317,7 +317,27 @@ impl WindowInner {
 
         if next_source_mode {
             // 1. 先原子提交并关闭活动内层代码/表格编辑器，记录待落位的精准外层光标/选区
+            let inline_y = blocks_ctrl.active_inline_caret_y(&edit_scrolled);
+            let (mut anchor_char_off, mut anchor) = capture_source_mode_anchor(
+                &edit_view,
+                &edit_buffer,
+                &edit_scrolled,
+                &edit_state.borrow().text,
+            );
             let handoff_sel = blocks_ctrl.commit_and_close_inline_editors_with_cursor_handoff();
+            if let (Some(y), Some((insert, _))) = (inline_y, handoff_sel) {
+                anchor_char_off = insert;
+                anchor = ModeSwitchAnchor {
+                    source_utf16: edit_state
+                        .borrow()
+                        .text
+                        .chars()
+                        .take(insert)
+                        .map(char::len_utf16)
+                        .sum::<usize>() as u64,
+                    viewport_offset_y: y,
+                };
+            }
 
             // 2. 更新标签页状态，取消 380ms 块准备定时器并递增世代
             let scroll_gen = {
@@ -356,25 +376,14 @@ impl WindowInner {
             }
             edit_view.grab_focus();
 
-            // 4. 在未折叠的真实光标位置上捕获并启动保锚同步（不移动用户光标与选区）
-            let text_now = edit_state.borrow().text.clone();
-            let (anchor_char_off, anchor) = capture_source_mode_anchor(
-                &edit_view,
-                &edit_buffer,
-                &edit_scrolled,
-                &blocks_ctrl,
-                &text_now,
-            );
             launch_source_mode_anchor_sync(self, &path, anchor_char_off, anchor, scroll_gen, 10);
         } else {
-            let text_now = edit_state.borrow().text.clone();
             let current_rev = edit_state.borrow().revision;
             let (anchor_char_off, anchor) = capture_source_mode_anchor(
                 &edit_view,
                 &edit_buffer,
                 &edit_scrolled,
-                &blocks_ctrl,
-                &text_now,
+                &edit_state.borrow().text,
             );
 
             let scroll_gen = {
