@@ -10971,7 +10971,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发送消息时，Agent 会读取文件夹根目录中的 AGENTS.md。应用不会创建或修改该文件。"
+            "value": "若文件夹根目录存在 AGENTS.md，发送消息时 Agent 会自动读取。应用不会创建或修改该文件。"
           }
         }
       }
@@ -11004,6 +11004,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "流式输出"
+          }
+        }
+      }
+    },
+    "No models returned. Enter a model name manually.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No models returned. Enter a model name manually."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未返回可用模型，请手动输入。"
+          }
+        }
+      }
+    },
+    "Reached the tool step limit before finishing. Increase Max Steps in Agent settings if needed.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reached the tool step limit before finishing. Increase Max Steps in Agent settings if needed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已达到工具步数上限。如有需要，请在 Agent 设置中调高工具步数上限。"
+          }
+        }
+      }
+    },
+    "Request cancelled.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request cancelled."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求已取消。"
+          }
+        }
+      }
+    },
+    "The Agent session is closed. Start a new session to continue.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Agent session is closed. Start a new session to continue."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 会话已关闭，请新建会话后继续。"
           }
         }
       }

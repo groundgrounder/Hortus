@@ -38,10 +38,12 @@ enum AgentApiInspection {
             let openAI = model.addApiProfile()
             model.selectApiProvider("openai")
             secrets.saveKey("inspection-key", profileID: openAI)
+            model.api.refreshKeyStatus(openAI)
             let openAIProfile = try require(model.selectedApiProfile?.info)
             let anthropic = model.addApiProfile()
             model.selectApiProvider("anthropic")
             secrets.saveKey("inspection-key", profileID: anthropic)
+            model.api.refreshKeyStatus(anthropic)
             let anthropicProfile = try require(model.selectedApiProfile?.info)
             if dark {
                 model.selectProfile(anthropic)
