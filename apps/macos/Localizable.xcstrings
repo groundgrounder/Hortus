@@ -4193,6 +4193,38 @@
         }
       }
     },
+    "Refresh Models": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh Models"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新模型列表"
+          }
+        }
+      }
+    },
+    "Refreshing Models…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refreshing Models…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在刷新模型列表…"
+          }
+        }
+      }
+    },
     "Review session": {
       "localizations": {
         "en": {

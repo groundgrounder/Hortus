@@ -114,6 +114,7 @@ final class SettingsModel {
     @ObservationIgnored private var loadedHadProtocolProfiles = false
     /// 保留未通过解析的各配置档环境变量草稿，防止切换/新增/保存时静默丢弃用户输入。
     @ObservationIgnored private var rawEnvDraftByProfile: [String: (env: String, unset: String)] = [:]
+    @ObservationIgnored private var lastFetchedApiModels: [String: (format: ApiProviderFormat, baseUrl: String, models: [String])] = [:]
 
     init(application: ApplicationWorkspace,
          runtimeFactory: any AgentRuntimeFactory = ProductionAgentRuntimeFactory(),
@@ -122,6 +123,18 @@ final class SettingsModel {
         self.api = AgentApiSettings(secrets: application.agentApiSecrets, runtimeFactory: apiRuntimeFactory)
         self.runtimeFactory = runtimeFactory
         showToolbarLabels = application.showToolbarLabels
+        self.api.onModelsFetched = { [weak self] id, format, baseUrl, models in
+            guard let self else { return }
+            let normalized = AgentApiSessionBridge.normalizedModels(models)
+            guard !normalized.isEmpty else { return }
+            let normalizedURL = AgentApiConfiguration.validBaseURL(baseUrl) ?? baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.lastFetchedApiModels[id] = (format: format, baseUrl: normalizedURL, models: normalized)
+            if let saved = self.application.apiAgentProfiles.first(where: { $0.id == id }),
+               saved.format == format,
+               (AgentApiConfiguration.validBaseURL(saved.baseUrl) ?? saved.baseUrl) == normalizedURL {
+                self.application.applyApiModels(normalized, for: id)
+            }
+        }
     }
 
     var fontSizeIsValid: Bool {
@@ -176,6 +189,7 @@ final class SettingsModel {
             || current.info.proxyUrl != previous.info.proxyUrl
             || current.info.proxyProfile != previous.info.proxyProfile
         if connectionChanged {
+            lastFetchedApiModels.removeValue(forKey: current.id)
             api.cancelRequest()
             return
         }
@@ -641,6 +655,7 @@ final class SettingsModel {
         rawEnvDraftByProfile.removeValue(forKey: id)
         inactiveCLIProfiles.removeValue(forKey: id)
         inactiveAPIProfiles.removeValue(forKey: id)
+        lastFetchedApiModels.removeValue(forKey: id)
         api.discardDraft(id)
         let removedIndex = profileIDs.firstIndex(of: id)
         agentProfiles.removeAll { $0.id == id }
@@ -909,6 +924,7 @@ final class SettingsModel {
 
         inactiveCLIProfiles.removeAll()
         inactiveAPIProfiles.removeAll()
+        lastFetchedApiModels.removeAll()
         if let preferredDefault = info.agentDefaultProfile, profileIDs.contains(preferredDefault) {
             agentDefaultProfile = preferredDefault
         } else {
@@ -1086,11 +1102,13 @@ final class SettingsModel {
             let expected = force ? nil : digest
             let pendingShowToolbarLabels = showToolbarLabels
             let apiProfiles = apiProfilesToSave
+            let previousApiProfilesByID = Dictionary(uniqueKeysWithValues: application.apiAgentProfiles.map { ($0.id, $0) })
             let info = try await Task.detached {
                 try core.saveEditableConfigWithAllProfiles(input: input, agentProfiles: profilesToSave,
                     apiProfiles: apiProfiles, agentDefaultProfile: defaultProfileToSave,
                     externalEditor: editorToSave, expectedDigest: expected)
             }.value
+            let pendingFetchedModels = lastFetchedApiModels
             api.applySavedProfiles(apiProfiles)
             let keysSaved = api.commitKeys()
             application.applyShowToolbarLabels(pendingShowToolbarLabels)
@@ -1101,6 +1119,17 @@ final class SettingsModel {
                                       bodyFont: info.bodyFont,
                                       codeFont: info.codeFont,
                                       terminalFont: info.terminalFont)
+            for savedProfile in apiProfiles {
+                let normalizedURL = AgentApiConfiguration.validBaseURL(savedProfile.baseUrl) ?? savedProfile.baseUrl
+                if let fetched = pendingFetchedModels[savedProfile.id],
+                   fetched.format == savedProfile.format,
+                   fetched.baseUrl == normalizedURL {
+                    application.applyApiModels(fetched.models, for: savedProfile.id)
+                } else if let previous = previousApiProfilesByID[savedProfile.id],
+                          previous.format != savedProfile.format || previous.baseUrl != savedProfile.baseUrl {
+                    application.removeApiModels(for: savedProfile.id)
+                }
+            }
             application.applyAgentProfiles(info.agentProfiles, apiProfiles: apiProfiles,
                 defaultProfile: info.agentDefaultProfile)
             application.applyExternalEditor(editorToSave)

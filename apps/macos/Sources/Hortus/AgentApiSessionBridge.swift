@@ -153,35 +153,89 @@ final class AgentApiSessionBridge: Sendable {
     private let controls: Mutex<AgentSessionControlsInfo>
 
     private init(handle: ApiAgentSessionHandle, adapter: String, localSessionID: String,
-                 staging: URL, model: String, effort: String?, thoughtLevels: [AgentThoughtLevelOptionInfo]) {
+                 staging: URL, model: String, availableModels: [String], effort: String?,
+                 thoughtLevels: [AgentThoughtLevelOptionInfo]) {
         self.handle = handle
         self.adapter = adapter
         self.localSessionID = localSessionID
         self.staging = staging
-        let option = AgentModelOptionInfo(id: model, name: model, description: nil,
-                                         thoughtLevels: thoughtLevels, defaultThoughtLevelId: nil)
-        controls = Mutex(AgentSessionControlsInfo(models: [option], thoughtLevels: thoughtLevels,
+        let options = Self.buildModelOptions(
+            availableModels: availableModels,
+            currentModel: model,
+            thoughtLevels: thoughtLevels
+        )
+        controls = Mutex(AgentSessionControlsInfo(models: options, thoughtLevels: thoughtLevels,
             currentModelId: model, currentThoughtLevelId: effort ?? "default",
             modelConfigId: nil, thoughtLevelConfigId: nil))
     }
 
     static func start(profile: ApiAgentProfileInfo, connection: ApiConnectionConfigInfo,
                       vaultRoot: String, localSessionID: String, permissionMode: AgentPermissionMode,
-                      initialMessages: [ApiHistoryMessageInfo], effort: String?,
+                      initialMessages: [ApiHistoryMessageInfo], model: String? = nil,
+                      availableModels: [String] = [], effort: String?,
                       thoughtLevels: [AgentThoughtLevelOptionInfo],
                       factory: any AgentApiRuntimeFactory) throws -> AgentApiSessionBridge {
+        let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedModel = (trimmedModel?.isEmpty == false ? trimmedModel! : profile.model)
         let staging = try makeStagingDirectory(for: URL(fileURLWithPath: vaultRoot, isDirectory: true))
         do {
             let handle = try factory.makeRuntime().start(config: ApiSessionStartConfig(connection: connection,
-                vaultRoot: vaultRoot, temporary: staging.path, model: profile.model, reasoningEffort: effort,
+                vaultRoot: vaultRoot, temporary: staging.path, model: resolvedModel, reasoningEffort: effort,
                 temperature: profile.temperature, maxTokens: profile.maxTokens, maxSteps: profile.maxSteps,
                 permissionMode: permissionMode, initialMessages: initialMessages))
             return AgentApiSessionBridge(handle: handle, adapter: profile.format.adapterID,
-                localSessionID: localSessionID, staging: staging, model: profile.model, effort: effort,
-                thoughtLevels: thoughtLevels)
+                localSessionID: localSessionID, staging: staging, model: resolvedModel,
+                availableModels: availableModels, effort: effort, thoughtLevels: thoughtLevels)
         } catch {
             try? FileManager.default.removeItem(at: staging)
             throw error
+        }
+    }
+
+    static func normalizedModels(_ models: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in models {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
+    }
+
+    static func resolvedModelIDs(
+        for profile: ApiAgentProfileInfo,
+        cachedModels: [String]?,
+        selectedModel: String?
+    ) -> [String] {
+        let cached = cachedModels.map(normalizedModels) ?? []
+        var candidates = cached.isEmpty
+            ? normalizedModels(AgentApiConfiguration.preset(for: profile.baseUrl)?.models ?? [])
+            : cached
+        if let selected = selectedModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !selected.isEmpty, !candidates.contains(selected) {
+            candidates.append(selected)
+        }
+        let profileModel = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !profileModel.isEmpty, !candidates.contains(profileModel) {
+            candidates.append(profileModel)
+        }
+        return candidates
+    }
+
+    static func buildModelOptions(
+        availableModels: [String],
+        currentModel: String,
+        thoughtLevels: [AgentThoughtLevelOptionInfo]
+    ) -> [AgentModelOptionInfo] {
+        var models = normalizedModels(availableModels)
+        let trimmedCurrent = currentModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCurrent.isEmpty, !models.contains(trimmedCurrent) {
+            models.append(trimmedCurrent)
+        }
+        return models.map { model in
+            AgentModelOptionInfo(id: model, name: model, description: nil,
+                                 thoughtLevels: thoughtLevels, defaultThoughtLevelId: nil)
         }
     }
 
@@ -233,6 +287,19 @@ final class AgentApiSessionBridge: Sendable {
             AgentThoughtLevelOptionInfo(id: "medium", name: L10n.string("Medium"), description: nil),
             AgentThoughtLevelOptionInfo(id: "high", name: L10n.string("High"), description: nil),
         ]
+    }
+
+    func updateAvailableModels(_ models: [String], thoughtLevels: [AgentThoughtLevelOptionInfo]) {
+        let normalized = Self.normalizedModels(models)
+        guard !normalized.isEmpty else { return }
+        controls.withLock { state in
+            let currentModel = state.currentModelId ?? ""
+            state.models = Self.buildModelOptions(
+                availableModels: normalized,
+                currentModel: currentModel,
+                thoughtLevels: thoughtLevels
+            )
+        }
     }
 
     func controlsSnapshot() -> AgentSessionControlsInfo {

@@ -50,6 +50,7 @@ final class ApplicationWorkspace {
     private(set) var recoveredSessions = 0
     nonisolated static let showToolbarLabelsDefaultsKey = "HortusShowToolbarLabels"
     nonisolated static let showFormatToolbarDefaultsKey = "HortusShowFormatToolbar"
+    nonisolated static let apiModelsByProfileDefaultsKey = "HortusAgentApiModelsByProfile"
 
     var fontSize = 15.0
     var bodyFont: String?
@@ -62,6 +63,7 @@ final class ApplicationWorkspace {
     var showFormatToolbar = true
     var agentProfiles: [StructuredAgentProfileInfo] = []
     var apiAgentProfiles: [ApiAgentProfileInfo] = []
+    var apiModelsByProfile: [String: [String]] = [:]
     @ObservationIgnored let agentApiSecrets: any AgentApiSecretStore
     var agentDefaultProfile: String?
     var externalEditor: ExternalEditorConfigInfo = ExternalEditorConfigInfo(
@@ -115,6 +117,7 @@ final class ApplicationWorkspace {
         } else {
             showFormatToolbar = userDefaults.bool(forKey: Self.showFormatToolbarDefaultsKey)
         }
+        apiModelsByProfile = Self.loadApiModelsByProfile(from: userDefaults)
         let record = WindowRecord(layout: Layout(userDefaults: userDefaults), userDefaults: userDefaults)
         initial = record
         records = [record]
@@ -374,6 +377,7 @@ final class ApplicationWorkspace {
         guard let core else { return }
         record.lastVisible = visibility(record)
         record.workspace.configure(application: self, core: core, layout: record.layout)
+        record.workspace.agentPanel.syncApiModelsCache(apiModelsByProfile)
         record.layout.onSizeChange = { [weak self, weak record] in
             guard let self, let record, !self.restoring else { return }
             self.latestSize = record.layout.size
@@ -728,12 +732,68 @@ final class ApplicationWorkspace {
         )
     }
 
+    private static func loadApiModelsByProfile(from defaults: UserDefaults) -> [String: [String]] {
+        guard let data = defaults.data(forKey: apiModelsByProfileDefaultsKey),
+              let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) else {
+            return [:]
+        }
+        var cleaned: [String: [String]] = [:]
+        for (id, models) in decoded {
+            let normalized = AgentApiSessionBridge.normalizedModels(models)
+            if !normalized.isEmpty {
+                cleaned[id] = normalized
+            }
+        }
+        return cleaned
+    }
+
+    private func saveApiModelsByProfile() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(apiModelsByProfile) {
+            userDefaults.set(data, forKey: Self.apiModelsByProfileDefaultsKey)
+        }
+    }
+
+    func applyApiModels(_ models: [String], for profileID: String) {
+        let trimmedID = profileID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return }
+        let normalized = AgentApiSessionBridge.normalizedModels(models)
+        guard !normalized.isEmpty else { return }
+        if apiModelsByProfile[trimmedID] != normalized {
+            apiModelsByProfile[trimmedID] = normalized
+            saveApiModelsByProfile()
+        }
+        for record in records where !record.closing {
+            record.workspace.agentPanel.applyApiModels(normalized, for: trimmedID)
+        }
+    }
+
+    func removeApiModels(for profileID: String) {
+        guard apiModelsByProfile.removeValue(forKey: profileID) != nil else { return }
+        saveApiModelsByProfile()
+        for record in records where !record.closing {
+            record.workspace.agentPanel.syncApiModelsCache(apiModelsByProfile)
+        }
+    }
+
     func applyAgentProfiles(_ profiles: [StructuredAgentProfileInfo], apiProfiles: [ApiAgentProfileInfo]? = nil,
                             defaultProfile: String?) {
         self.agentProfiles = profiles
-        if let apiProfiles { self.apiAgentProfiles = apiProfiles }
+        if let apiProfiles {
+            self.apiAgentProfiles = apiProfiles
+            let validIDs = Set(apiProfiles.map(\.id))
+            let pruned = apiModelsByProfile.filter { validIDs.contains($0.key) }
+            if pruned.count != apiModelsByProfile.count {
+                apiModelsByProfile = pruned
+                saveApiModelsByProfile()
+            }
+        }
         self.agentDefaultProfile = defaultProfile
         for record in records where !record.closing {
+            if apiProfiles != nil {
+                record.workspace.agentPanel.syncApiModelsCache(apiModelsByProfile)
+            }
             record.workspace.agentPanel.syncProfiles(profiles, apiProfiles: self.apiAgentProfiles, defaultProfile: defaultProfile)
         }
     }

@@ -82,6 +82,7 @@ final class AgentApiSettings {
     var requestError: String?
     var modelsError: String?
     @ObservationIgnored var runtimeFactory: any AgentApiRuntimeFactory
+    @ObservationIgnored var onModelsFetched: ((String, ApiProviderFormat, String, [String]) -> Void)?
     @ObservationIgnored private let secrets: any AgentApiSecretStore
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var cancellation: ApiRequestCancellation?
@@ -250,7 +251,11 @@ final class AgentApiSettings {
             request = nil
             switch result {
             case let .success(.probe(value)): probe = value
-            case let .success(.models(value)): models = value
+            case let .success(.models(value)):
+                models = value
+                if !value.isEmpty {
+                    onModelsFetched?(id, info.format, info.baseUrl, value)
+                }
             case let .failure(error):
                 let message = AgentApiConfiguration.errorMessage(error)
                 switch kind {
