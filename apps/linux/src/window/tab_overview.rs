@@ -641,6 +641,7 @@ impl WindowInner {
 
     pub fn sync_active_tab_ui(self: &Rc<Self>) {
         let active_path = self.active_tab_path();
+        self.clear_inactive_source_highlights(active_path.as_deref());
         let visible = self.visible_tab_paths();
         self.sync_tab_editor_visibility(&visible);
         let Some(path) = active_path else {

@@ -242,10 +242,18 @@ impl WindowInner {
         });
     }
 
-    fn navigate_note(&self, path: &str, target: NoteNavTarget) {
+    pub(super) fn navigate_note(self: &Rc<Self>, path: &str, target: NoteNavTarget) {
         match target {
             NoteNavTarget::Heading(heading) => self.scroll_to_heading_title(path, &heading),
             NoteNavTarget::Utf16(offset) => self.scroll_to_utf16_offset(path, offset),
+            NoteNavTarget::SourceLine {
+                start_line,
+                end_line,
+                column,
+                enter_edit,
+            } => {
+                self.navigate_source_line(path, start_line, end_line, column, enter_edit);
+            }
         }
     }
 
@@ -385,6 +393,7 @@ impl WindowInner {
             .build();
         edit_view.add_css_class("hortus-note-view");
         sync_edit_view_for_kind(file_kind, &edit_view, initial_font_size);
+        self.bind_note_source_links(&edit_view, &shared_path);
         let edit_scrolled = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::External)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -421,6 +430,23 @@ impl WindowInner {
         live_preview.bind(&edit_view, &edit_buffer, &decoration_area, &edit_scrolled);
         live_preview.refresh_typography(initial_font_size);
         let live_preview_blocks = LivePreviewBlocksController::new();
+        let weak = Rc::downgrade(self);
+        let diagram_path = Rc::clone(&shared_path);
+        live_preview_blocks.set_on_diagram_source(Rc::new(move |first, last| {
+            let Some(win) = weak.upgrade() else { return };
+            let path = diagram_path.borrow().clone();
+            if win.focus_visible_note(&path) {
+                win.navigate_note(
+                    &path,
+                    NoteNavTarget::SourceLine {
+                        start_line: first,
+                        end_line: Some(last),
+                        column: None,
+                        enter_edit: false,
+                    },
+                );
+            }
+        }));
         live_preview_blocks.bind(&edit_view, &edit_buffer, &edit_scrolled, &live_preview);
         live_preview_blocks.bind_host(&edit_host);
         live_preview_blocks.bind_overlay(&edit_overlay);
@@ -595,6 +621,7 @@ impl WindowInner {
                     source_loaded: false,
                     reading_loaded: false,
                     pending_nav: nav_target,
+                    source_highlight: Default::default(),
                     notice,
                     notice_label,
                     notice_actions,
@@ -718,8 +745,9 @@ impl WindowInner {
                 tab.source_mode,
             )
         };
-        let host_cbs =
+        let mut host_cbs =
             make_live_block_host_callbacks(self, &shared_path, &env.vault_root, &services.core);
+        host_cbs.on_open_uri = Some(Rc::clone(&env.callbacks.on_open_external));
         live_preview_blocks.set_host_callbacks(host_cbs);
         let mut edit_blocks_payload =
             extract_edit_preview_from_reading(&prepared, &env, content_width);

@@ -13,12 +13,14 @@ use crate::terminal::TerminalHostCallbacks;
 use crate::window::actions::{apply_color_scheme, build_primary_menu};
 use crate::window::commands::WindowCommand;
 use crate::window::shell::WindowInner;
+#[cfg(test)]
 use gtk4::gio;
 use gtk4::prelude::*;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[cfg(test)]
 pub(super) fn external_agent_link(url: &str) -> bool {
     ["https://", "http://", "mailto:"].iter().any(|scheme| {
         url.get(..scheme.len())
@@ -194,12 +196,13 @@ impl WindowInner {
                         win.send_command(WindowCommand::OpenTagFromReading(tag));
                     }
                 }),
-                on_open_external: Rc::new(move |url: String| {
-                    if let Some(win) = weak_ag_ext.upgrade()
-                        && external_agent_link(&url)
-                    {
-                        let launcher = gtk4::UriLauncher::new(&url);
-                        launcher.launch(Some(&win.window), gio::Cancellable::NONE, |_| {});
+                on_open_external: Rc::new(move |destination| {
+                    if let Some(win) = weak_ag_ext.upgrade() {
+                        win.send_command(WindowCommand::FollowSourceLink {
+                            source_note: crate::agent::message_renderer::VIRTUAL_AGENT_DOC_ID
+                                .into(),
+                            link: super::source_nav::SourceLink::Markdown(destination),
+                        });
                     }
                 }),
                 on_export_diagram: Rc::new(move |kind, meta| {

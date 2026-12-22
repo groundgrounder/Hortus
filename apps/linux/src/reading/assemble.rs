@@ -33,7 +33,10 @@ use crate::render::media::{
     ImageBlock, PreparedMedia, TableBlock, build_image_widget, build_table_widget,
 };
 use gtk4::pango;
-use hortus_ffi::{EmbedContentInfo, KnowledgeMarkupInfo, ResolvedLinkInfo};
+use hortus_ffi::{
+    EmbedContentInfo, KnowledgeMarkupInfo, ResolvedLinkInfo, extract_markdown_link_at_utf16,
+    extract_wiki_link_at_utf16,
+};
 use libadwaita as adw;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -273,6 +276,7 @@ pub fn assemble_reading_segments(
     let mut block_breaks: Vec<BlockBreak> = Vec::new();
     let mut inline_anchors: Vec<(usize, gtk4::Widget, i32, u64, u64)> = Vec::new();
     let mut link_spans: Vec<LinkSpan> = Vec::new();
+    let mut markdown_link: Option<hortus_ffi::MarkdownLinkHitInfo> = None;
     let mut source_char_anchors: Vec<(u64, usize)> = Vec::new();
     let mut display_source_spans: Vec<DisplaySourceSpan> = Vec::with_capacity(model.runs.len());
     let mut callout_blocks: Vec<ReadingCalloutMeta> = Vec::new();
@@ -448,37 +452,48 @@ pub fn assemble_reading_segments(
                 }
             }
 
-            if final_mask & (1 << 18) != 0 {
-                if let Some(link) = find_link_at(&wiki_links, abs_src_u16) {
+            if final_mask & (1 << 18) != 0 && r_char_end > r_char_start {
+                let link = find_link_at(&wiki_links, abs_src_u16);
+                let action = if let Some(link) = link {
                     if link.resolved_path.is_none() {
                         final_mask |= 1 << 19;
                     }
-                    if r_char_end > r_char_start {
-                        link_spans.push(LinkSpan {
-                            char_start: r_char_start as i32,
-                            char_end: r_char_end as i32,
-                            action: LinkAction::Wiki {
-                                target: link.target.clone(),
-                                heading: link.heading.clone(),
-                                resolved_path: link.resolved_path.clone(),
-                            },
-                        });
-                    }
+                    Some(LinkAction::Wiki {
+                        target: link.target.clone(),
+                        heading: link.heading.clone(),
+                        resolved_path: link.resolved_path.clone(),
+                    })
+                } else {
+                    extract_wiki_link_at_utf16(source_text.to_owned(), abs_src_u16).map(|link| {
+                        LinkAction::Wiki {
+                            target: link.target,
+                            heading: link.heading,
+                            resolved_path: None,
+                        }
+                    })
+                };
+                if let Some(action) = action {
+                    link_spans.push(LinkSpan {
+                        char_start: r_char_start as i32,
+                        char_end: r_char_end as i32,
+                        action,
+                    });
                 }
-            } else if final_mask & 128 != 0
-                && let Some(url) = extract_markdown_url_around_utf16(
-                    source_text,
-                    &src_mapper,
-                    abs_src_u16,
-                    run.source_length,
-                )
-                && r_char_end > r_char_start
-            {
-                link_spans.push(LinkSpan {
-                    char_start: r_char_start as i32,
-                    char_end: r_char_end as i32,
-                    action: LinkAction::ExternalUrl(url),
-                });
+            } else if final_mask & 128 != 0 && r_char_end > r_char_start {
+                if !markdown_link
+                    .as_ref()
+                    .is_some_and(|hit| (hit.start_utf16..hit.end_utf16).contains(&abs_src_u16))
+                {
+                    markdown_link =
+                        extract_markdown_link_at_utf16(source_text.to_owned(), abs_src_u16);
+                }
+                if let Some(hit) = &markdown_link {
+                    link_spans.push(LinkSpan {
+                        char_start: r_char_start as i32,
+                        char_end: r_char_end as i32,
+                        action: LinkAction::ExternalUrl(hit.destination.clone()),
+                    });
+                }
             }
 
             if final_mask & (512 | 8192) != 0 && r_char_end > r_char_start {
@@ -675,6 +690,7 @@ pub fn assemble_reading_segments(
                 env.content_width,
                 Some(env.callbacks.on_open_note.clone()),
                 Some(env.callbacks.on_open_external.clone()),
+                Some(source_text),
             );
             let tbl_end_u16 = item
                 .block
@@ -1125,7 +1141,6 @@ pub fn make_diagram_callbacks(
     on_collapse_changed: Rc<dyn Fn(u32, Vec<String>, hortus_ffi::SceneData)>,
     on_scene_updated: Rc<dyn Fn(u32, hortus_ffi::SceneData)>,
 ) -> DiagramCallbacks {
-    let handle = env.handle.clone();
     let open_note = env.callbacks.on_open_note.clone();
     let export_cb = env.callbacks.on_export_diagram.clone();
     let focus_cb = env.callbacks.on_open_focus.clone();
@@ -1134,22 +1149,12 @@ pub fn make_diagram_callbacks(
     } else {
         Rc::new(std::cell::RefCell::new(note_path))
     };
-    let shared_link = Rc::clone(&shared_path);
     let shared_focus = Rc::clone(&shared_path);
 
     DiagramCallbacks {
         on_collapse_changed,
         on_scene_updated,
-        on_open_link: Rc::new(move |target, heading| {
-            let Some(ref handle) = handle else {
-                return;
-            };
-            let src = shared_link.borrow().clone();
-            let res = handle.resolve_link(src, target);
-            if let Some(resolved) = res.resolved_path {
-                (open_note)(resolved, heading);
-            }
-        }),
+        on_open_link: open_note,
         on_focus: Rc::new(move |ordinal| {
             let path = shared_focus.borrow().clone();
             (focus_cb)(path, ordinal);
@@ -1442,30 +1447,6 @@ fn find_char_near_utf16(
     text.get(b_start..b_end.min(text.len()))?
         .find(needle)
         .map(|rel| b_start + rel)
-}
-
-fn extract_markdown_url_around_utf16(
-    source: &str,
-    mapper: &Utf16Mapper,
-    start_u16: u64,
-    len_u16: u64,
-) -> Option<String> {
-    let b_start = mapper.utf16_to_byte(start_u16 as usize);
-    let b_end = mapper.utf16_to_byte((start_u16 + len_u16) as usize);
-    let tail = source.get(b_end.min(source.len())..)?;
-    if let Some(rest) = tail.strip_prefix("](")
-        && let Some(close) = rest.find(')')
-    {
-        let candidate = rest[..close].split_whitespace().next().unwrap_or("");
-        if candidate.starts_with("http://") || candidate.starts_with("https://") {
-            return Some(candidate.to_string());
-        }
-    }
-    let slice = source.get(b_start..b_end.min(source.len()))?;
-    if slice.starts_with("http://") || slice.starts_with("https://") {
-        return Some(slice.to_string());
-    }
-    None
 }
 
 #[cfg(test)]

@@ -851,7 +851,7 @@ impl TableBlock {
 
 /// 判断表格单元格是否包含双链或 Markdown 链接。
 pub(crate) fn cell_has_links(cell: &LocalTableCell) -> bool {
-    !cell.source.is_empty() && (cell.source.contains("[[") || cell.source.contains("]("))
+    cell.source.contains(['[', '<'])
 }
 
 /// 纯文本单元格判断：无行内样式、无行内公式、无双链/Markdown 链接时可直接走轻量 `gtk4::Label`。
@@ -885,6 +885,7 @@ pub(crate) fn build_table_cell_content_widget(
         require_ctrl_for_links,
         on_open_link,
         on_open_uri,
+        None,
         shared_table_cache,
     )
     .0
@@ -901,6 +902,7 @@ fn build_table_cell_content_widget_with_links(
     require_ctrl_for_links: bool,
     on_open_link: Option<LinkOpenCallback>,
     on_open_uri: Option<LinkOpenUriCallback>,
+    markdown_links: Option<Vec<(String, String)>>,
     shared_table_cache: &mut Option<(gtk4::TextTagTable, crate::platform::style::MaskTagSet)>,
 ) -> (gtk4::Widget, Option<CellLinkRanges>) {
     let is_plain = is_plain_table_cell(cell, cell_math_list);
@@ -1037,6 +1039,7 @@ fn build_table_cell_content_widget_with_links(
             &cell_mapper,
             &cell.runs,
             &cell.source,
+            markdown_links.unwrap_or_else(|| markdown_cell_links(&cell.source)),
             require_ctrl_for_links,
             on_open_link,
             on_open_uri,
@@ -1056,6 +1059,7 @@ pub fn build_table_widget(
     max_width: f64,
     on_open_link: Option<LinkOpenCallback>,
     on_open_uri: Option<LinkOpenUriCallback>,
+    document: Option<&str>,
 ) -> TableBlock {
     let block = &media.block;
     let cols = block.columns.len().max(1);
@@ -1071,6 +1075,13 @@ pub fn build_table_widget(
     let mut shared_table_cache: Option<(gtk4::TextTagTable, crate::platform::style::MaskTagSet)> =
         None;
     let mut reading_cells: Vec<ReadingTableCell> = Vec::with_capacity(rows * cols);
+    let document_context = document.map(|document| (document, Utf16Mapper::new(document)));
+    let mut source_cursor = document_context.as_ref().map_or(0, |(_, mapper)| {
+        mapper.utf16_to_byte(block.source_start as usize)
+    });
+    let source_limit = document_context.as_ref().map_or(0, |(_, mapper)| {
+        mapper.utf16_to_byte((block.source_start + block.source_length) as usize)
+    });
 
     for r in 0..rows {
         let is_header = r == 0;
@@ -1101,6 +1112,14 @@ pub fn build_table_widget(
             }
             frame.set_hexpand(true);
 
+            let links = document_context.as_ref().and_then(|(document, mapper)| {
+                let relative = document
+                    .get(source_cursor..source_limit)?
+                    .find(&cell.source)?;
+                let start = source_cursor + relative;
+                source_cursor = start + cell.source.len();
+                Some(markdown_links_in(document, mapper, start..source_cursor))
+            });
             let (content, link_ranges) = build_table_cell_content_widget_with_links(
                 cell,
                 cell_math_list,
@@ -1111,6 +1130,7 @@ pub fn build_table_widget(
                 false,
                 on_open_link.clone(),
                 on_open_uri.clone(),
+                links,
                 &mut shared_table_cache,
             );
             frame.append(&content);
@@ -1228,6 +1248,7 @@ fn attach_simple_cell_links(
     mapper: &Utf16Mapper,
     runs: &[LocalMediaRun],
     source: &str,
+    markdown_links: Vec<(String, String)>,
     require_ctrl: bool,
     on_open_link: Option<LinkOpenCallback>,
     on_open_uri: Option<LinkOpenUriCallback>,
@@ -1253,18 +1274,36 @@ fn attach_simple_cell_links(
         }
     }
     let mut search_from = 0usize;
-    for (label, url) in markdown_cell_links(source) {
-        if let Some(pos) = text.get(search_from..).and_then(|tail| tail.find(&label)) {
-            let byte_start = search_from + pos;
+    for (label, destination) in markdown_links {
+        let found = text
+            .get(search_from..)
+            .and_then(|tail| tail.find(&label))
+            .map(|pos| (search_from + pos, label.chars().count() as i32))
+            .or_else(|| {
+                runs.iter()
+                    .filter(|run| run.mask & 128 != 0)
+                    .find_map(|run| {
+                        let first = mapper.utf16_to_char(run.start as usize);
+                        let byte = mapper.char_to_byte(first);
+                        (byte >= search_from).then(|| {
+                            (
+                                byte,
+                                mapper.utf16_to_char((run.start + run.length) as usize) as i32
+                                    - first as i32,
+                            )
+                        })
+                    })
+            });
+        if let Some((byte_start, length)) = found {
             let char_start = mapper.byte_to_char(byte_start) as i32;
-            let char_end = char_start + label.chars().count() as i32;
-            search_from = byte_start + label.len();
+            let char_end = char_start + length;
+            search_from = mapper.char_to_byte(char_end as usize);
             if char_end > char_start
                 && !link_ranges
                     .iter()
                     .any(|(s, e, _)| char_start >= *s && char_start < *e)
             {
-                link_ranges.push((char_start, char_end, CellLinkAction::Uri(url)));
+                link_ranges.push((char_start, char_end, CellLinkAction::Uri(destination)));
             }
         }
     }
@@ -1276,6 +1315,7 @@ fn attach_simple_cell_links(
     let map = Rc::new(link_ranges);
     let click = gtk4::GestureClick::new();
     click.set_button(1);
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let tv_weak = tv.downgrade();
     click.connect_pressed(move |gesture, n_press, x, y| {
         if n_press != 1 {
@@ -1307,9 +1347,6 @@ fn attach_simple_cell_links(
             CellLinkAction::Uri(url) => {
                 if let Some(ref cb) = on_open_uri {
                     cb(url.clone());
-                } else if url.starts_with("http://") || url.starts_with("https://") {
-                    let launcher = gtk4::UriLauncher::new(url);
-                    launcher.launch(None::<&gtk4::Window>, gio::Cancellable::NONE, |_| {});
                 }
             }
         }
@@ -1318,37 +1355,47 @@ fn attach_simple_cell_links(
     Some(plain_ranges)
 }
 
-/// 从单元格 Markdown 源中提取 `[显示文字](url)` 形式的外链。
+/// Returns the visible label and destination for each Markdown link in a cell.
 pub fn markdown_cell_links(source: &str) -> Vec<(String, String)> {
+    markdown_links_in(source, &Utf16Mapper::new(source), 0..source.len())
+}
+
+fn markdown_links_in(
+    source: &str,
+    mapper: &Utf16Mapper,
+    range: std::ops::Range<usize>,
+) -> Vec<(String, String)> {
     let mut links = Vec::new();
-    let bytes = source.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] != b'[' {
-            index += 1;
+    let mut after = 0;
+    for (relative, _) in source[range.clone()]
+        .char_indices()
+        .filter(|(_, ch)| matches!(ch, '[' | '<'))
+    {
+        let offset = mapper.byte_to_utf16(range.start + relative) as u64;
+        if offset < after {
             continue;
         }
-        let Some(close) = source[index + 1..].find(']') else {
-            break;
-        };
-        let label_end = index + 1 + close;
-        if !source[label_end + 1..].starts_with('(') {
-            index = label_end + 1;
+        let Some(hit) = hortus_ffi::extract_markdown_link_at_utf16(source.to_owned(), offset)
+        else {
             continue;
-        }
-        let url_start = label_end + 2;
-        let Some(url_end_rel) = source[url_start..].find(')') else {
-            break;
         };
-        let url = &source[url_start..url_start + url_end_rel];
-        let label = &source[index + 1..label_end];
-        if !label.is_empty()
-            && !label.contains('[')
-            && (url.starts_with("http://") || url.starts_with("https://"))
+        after = hit.end_utf16;
+        let raw = &source
+            [mapper.utf16_to_byte(hit.start_utf16 as usize)..mapper.utf16_to_byte(after as usize)];
+        let label = if let Some(label) = raw
+            .strip_prefix('<')
+            .and_then(|text| text.strip_suffix('>'))
         {
-            links.push((label.to_string(), url.to_string()));
-        }
-        index = url_start + url_end_rel + 1;
+            label
+        } else if let Some(label) = raw
+            .strip_prefix('[')
+            .and_then(|text| text.split(']').next())
+        {
+            label
+        } else {
+            continue;
+        };
+        links.push((label.to_owned(), hit.destination));
     }
     links
 }
@@ -1396,7 +1443,10 @@ mod tests {
             ]
         );
         assert!(markdown_cell_links("[[内部双链]] 不是外链").is_empty());
-        assert!(markdown_cell_links("[相对](Assets/a.png)").is_empty());
+        assert_eq!(
+            markdown_cell_links("[相对](Assets/a.png)")[0].1,
+            "Assets/a.png"
+        );
     }
 
     #[test]
@@ -1520,7 +1570,7 @@ mod tests {
                     sanitized_svg_external_refs: 0,
                     sanitized_svg_scripts: 0,
                 };
-                let tbl = build_table_widget(&media, 600.0, None, None);
+                let tbl = build_table_widget(&media, 600.0, None, None, None);
                 let scroll = tbl.widget().downcast_ref::<gtk4::ScrolledWindow>().unwrap();
                 let viewport = scroll.child().unwrap();
                 let grid = viewport

@@ -268,6 +268,10 @@ pub(crate) const BASE_CSS: &str = r#"
     border: none;
 }
 
+.hortus-source-line-highlight {
+    box-shadow: inset 0 0 0 2px alpha(@accent_color, 0.55);
+}
+
 .hortus-reading-view,
 .hortus-embedded-reading-view {
     line-height: 1.58;

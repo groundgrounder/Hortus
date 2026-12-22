@@ -20,6 +20,7 @@ pub mod session;
 pub mod shell;
 pub mod sidebar_resize;
 pub mod source_mode;
+pub(crate) mod source_nav;
 pub mod standalone;
 pub mod state;
 pub mod tab_manager;
@@ -78,5 +79,7 @@ mod l31_pre_a_safety_tests;
 mod l31a_topbar_splits_tests;
 #[cfg(test)]
 mod l31b_note_splits_tests;
+#[cfg(test)]
+mod l32_source_nav_tests;
 
 pub use shell::HortusWindow;

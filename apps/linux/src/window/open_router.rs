@@ -111,7 +111,7 @@ fn ensure_services(
     Ok(services)
 }
 
-fn localize_standalone_error(raw: &str, display_path: &Path) -> String {
+pub(super) fn localize_standalone_error(raw: &str, display_path: &Path) -> String {
     let disp = display_path.display();
     match raw {
         "document.unsupported_file" => {

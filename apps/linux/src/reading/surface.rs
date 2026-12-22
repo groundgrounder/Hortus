@@ -282,8 +282,6 @@ pub struct ReadingSurfaceHandle {
 pub struct LinkDispatcher {
     spans: Rc<Vec<LinkSpan>>,
     callbacks: EmbedCallbacks,
-    handle: Option<Arc<VaultHandle>>,
-    src_note: Rc<RefCell<String>>,
     open_tag: Rc<dyn Fn(String)>,
 }
 
@@ -308,17 +306,11 @@ impl LinkDispatcher {
                 heading,
                 resolved_path,
             } => {
-                if let Some(p) = resolved_path {
-                    (self.callbacks.on_open_note)(p.clone(), heading.clone());
-                } else if let Some(ref handle) = self.handle {
-                    let src = self.src_note.borrow().clone();
-                    let res = handle.resolve_link(src, target.clone());
-                    if let Some(p) = res.resolved_path {
-                        (self.callbacks.on_open_note)(p, heading.clone());
-                    } else {
-                        (self.callbacks.on_open_note)(target.clone(), heading.clone());
-                    }
-                }
+                let target = resolved_path
+                    .as_ref()
+                    .filter(|_| heading.is_none() && !target.contains(':'))
+                    .unwrap_or(target);
+                (self.callbacks.on_open_note)(target.clone(), heading.clone());
             }
             LinkAction::ExternalUrl(url) => {
                 (self.callbacks.on_open_external)(url.clone());
@@ -571,6 +563,42 @@ impl ReadingSurfaceHandle {
         self.programmatic_scroll.set(true);
         adj.set_value((doc_y - anchor.viewport_offset_y).clamp(0.0, max_y));
         self.programmatic_scroll.set(false);
+    }
+
+    pub(crate) fn source_highlight_targets(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> (Vec<(gtk4::TextBuffer, i32, i32)>, Vec<gtk4::Widget>) {
+        let mut tags = Vec::new();
+        let mut cards = Vec::new();
+        for segment in &self.segments {
+            if segment.source_end() < start || segment.source_start() >= end.max(start + 1) {
+                continue;
+            }
+            if let ReadingSegment::Text(text) = segment {
+                let begin = map_source_utf16_to_reading_char(&text.source_anchors, start);
+                let mut first = text.buffer.iter_at_offset(begin);
+                first.set_line_offset(0);
+                let mut after = if end >= text.source_end {
+                    text.buffer.end_iter()
+                } else {
+                    text.buffer
+                        .iter_at_offset(map_source_utf16_to_reading_char(&text.source_anchors, end))
+                };
+                if !after.starts_line() && !after.forward_line() {
+                    after = text.buffer.end_iter();
+                }
+                if after.offset() <= first.offset() {
+                    after = first;
+                    after.forward_line();
+                }
+                tags.push((text.buffer.clone(), first.offset(), after.offset()));
+            } else {
+                cards.push(segment.widget().clone());
+            }
+        }
+        (tags, cards)
     }
 
     pub fn scroll_to_source_utf16(&self, target_utf16: u64) {
@@ -1027,6 +1055,20 @@ pub fn build_reading_surface(
                 ctx.clone(),
             );
         }
+        let callbacks = env.callbacks.clone();
+        crate::window::source_nav::bind_text_source_links(
+            &view,
+            false,
+            Rc::new(move |link| {
+                use crate::window::source_nav::SourceLink;
+                match link {
+                    SourceLink::Markdown(destination) => (callbacks.on_open_external)(destination),
+                    SourceLink::Wiki { target, heading } => {
+                        (callbacks.on_open_note)(target, heading)
+                    }
+                }
+            }),
+        );
         content_box.append(&view);
         let source_anchors =
             crate::platform::plain_text::build_plain_text_line_anchors(&prepared.source_text);
@@ -1859,6 +1901,18 @@ fn attach_reading_diagram_double_click(
     source_byte_end: u64,
     ctx: ReadingDoubleClickCtx,
 ) {
+    let source_ctx = ctx.clone();
+    card.set_on_source(Rc::new(move |first_line, last_line| {
+        source_ctx.emit(
+            source_byte_start,
+            source_byte_end,
+            12.0,
+            ReadingDoubleClickTarget::DiagramNode {
+                first_line,
+                last_line,
+            },
+        );
+    }));
     let root = card.widget().clone();
     let card_cb = card.clone();
     let click = gtk4::GestureClick::new();
@@ -2877,8 +2931,6 @@ fn install_text_segment(
         let dispatcher = Rc::new(LinkDispatcher {
             spans: spans.clone(),
             callbacks: env.callbacks.clone(),
-            handle: env.handle.clone(),
-            src_note: Rc::clone(&env.shared_note_path),
             open_tag: env.on_open_tag.clone(),
         });
 

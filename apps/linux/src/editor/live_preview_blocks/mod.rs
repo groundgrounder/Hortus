@@ -289,6 +289,7 @@ struct LivePreviewBlocksInner {
     set_owned_ranges_cb: RefCell<Option<OwnedRangesCallback>>,
     queue_overlay_draw_cb: RefCell<Option<Rc<dyn Fn()>>>,
     content_width_cb: RefCell<Option<ContentWidthCallback>>,
+    on_diagram_source: RefCell<Option<crate::render::diagram_card::DiagramSourceCallback>>,
     on_repositioned_cb: RefCell<Option<Rc<dyn Fn()>>>,
     is_completion_open_cb: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     format_toolbar_widget_check: RefCell<Option<FormatWidgetCheckCb>>,
@@ -456,6 +457,7 @@ impl LivePreviewBlocksController {
                 set_owned_ranges_cb: RefCell::new(None),
                 queue_overlay_draw_cb: RefCell::new(None),
                 content_width_cb: RefCell::new(None),
+                on_diagram_source: RefCell::new(None),
                 on_repositioned_cb: RefCell::new(None),
                 is_completion_open_cb: RefCell::new(None),
                 format_toolbar_widget_check: RefCell::new(None),
@@ -1374,6 +1376,25 @@ impl LivePreviewBlocksController {
                 Self::on_host_viewport_allocated(&inner, w, h, content);
             }
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diagram_for_test(&self, index: usize) -> Option<DiagramCard> {
+        self.inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .filter(|block| block.folded && block.mounted)
+            .filter_map(|block| block.diagram_card.clone())
+            .nth(index)
+    }
+
+    pub(crate) fn set_on_diagram_source(
+        &self,
+        callback: crate::render::diagram_card::DiagramSourceCallback,
+    ) {
+        self.inner.on_diagram_source.replace(Some(callback));
     }
 
     pub fn set_host_callbacks(&self, callbacks: LiveBlockHostCallbacks) {
@@ -3513,6 +3534,24 @@ impl LivePreviewBlocksController {
                     callbacks,
                     f64::from(col_w),
                 );
+                let weak = Rc::downgrade(inner);
+                let prepared_line = item.first_line as i64;
+                card.set_on_source(Rc::new(move |first, last| {
+                    let Some(inner) = weak.upgrade() else { return };
+                    let shift = inner
+                        .state
+                        .borrow()
+                        .blocks
+                        .iter()
+                        .find(|block| block.id == block_id && !block.dirty)
+                        .map(|block| block.first_line as i64 - prepared_line);
+                    let callback = inner.on_diagram_source.borrow().clone();
+                    if let (Some(shift), Some(callback)) = (shift, callback) {
+                        let line =
+                            |line| (i64::from(line) + shift).clamp(1, i64::from(u32::MAX)) as u32;
+                        callback(line(first), line(last));
+                    }
+                }));
                 let root_widget = card.widget().clone();
                 // 双击图表空白区进入源码编辑（保留单击折叠节点/专注/导出不冲突）
                 attach_double_click_to_edit(&root_widget, Rc::downgrade(inner), block_id);
@@ -4363,7 +4402,15 @@ fn attach_double_click_to_edit(
     click.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let weak_widget = widget.downgrade();
     click.connect_pressed(move |gesture, n_press, x, y| {
-        if n_press != 2 {
+        if n_press != 2
+            || gesture.current_event_state().intersects(
+                gtk4::gdk::ModifierType::CONTROL_MASK
+                    | gtk4::gdk::ModifierType::ALT_MASK
+                    | gtk4::gdk::ModifierType::SHIFT_MASK
+                    | gtk4::gdk::ModifierType::SUPER_MASK
+                    | gtk4::gdk::ModifierType::META_MASK,
+            )
+        {
             return;
         }
         if let Some(w) = weak_widget.upgrade()

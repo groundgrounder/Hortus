@@ -56,6 +56,7 @@ pub struct FocusRequest {
 pub struct FocusCallbacks {
     pub on_collapse_changed: Rc<dyn Fn(u32, Vec<String>, SceneData)>,
     pub on_open_link: Rc<dyn Fn(String, Option<String>)>,
+    pub on_source: Option<crate::render::diagram_card::DiagramSourceCallback>,
     pub on_export: Rc<dyn Fn(DiagramExportKind, DiagramExportMeta)>,
     pub on_exit: Rc<dyn Fn()>,
 }
@@ -504,12 +505,15 @@ impl FocusController {
         {
             let weak = Rc::downgrade(inner);
             let dd = did_drag.clone();
-            click.connect_released(move |_, _, x, y| {
-                if dd.get() {
+            click.connect_released(move |gesture, presses, x, y| {
+                if presses != 1 || dd.get() {
                     return;
                 }
                 if let Some(inner) = weak.upgrade() {
-                    Self::handle_canvas_click(&inner, x, y);
+                    let ctrl = gesture
+                        .current_event_state()
+                        .contains(gdk::ModifierType::CONTROL_MASK);
+                    Self::handle_canvas_click(&inner, x, y, ctrl);
                 }
             });
         }
@@ -526,7 +530,7 @@ impl FocusController {
         {
             let weak = Rc::downgrade(inner);
             let cp = cursor_pos.clone();
-            motion.connect_motion(move |_, x, y| {
+            motion.connect_motion(move |motion, x, y| {
                 cp.set((x, y));
                 let Some(inner) = weak.upgrade() else { return };
                 let mut redraw = false;
@@ -537,9 +541,17 @@ impl FocusController {
                         let sx = (x - st.offset_x) / st.scale;
                         let sy = (y - st.offset_y) / st.scale;
                         let hit = hit_test(&st.scene, sx, sy).cloned();
-                        pointer = hit
-                            .as_ref()
-                            .is_some_and(|h| h.can_collapse || h.link_target.is_some());
+                        let ctrl = motion
+                            .current_event_state()
+                            .contains(gdk::ModifierType::CONTROL_MASK);
+                        pointer = hit.as_ref().is_some_and(|hit| {
+                            if ctrl {
+                                st.callbacks.on_source.is_some()
+                                    && hit.source_end > hit.source_start
+                            } else {
+                                hit.can_collapse || hit.link_target.is_some()
+                            }
+                        });
                         redraw = match (&st.hovered, &hit) {
                             (None, None) => false,
                             (Some(a), Some(b)) => a.node_id != b.node_id,
@@ -650,6 +662,22 @@ impl FocusController {
                 }
             });
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node_point_for_test(&self, id: &str) -> Option<(gtk4::DrawingArea, f32, f32)> {
+        let session = self.inner.session.borrow();
+        let session = session.as_ref()?;
+        let node = session
+            .scene
+            .hit_regions
+            .iter()
+            .find(|hit| hit.node_id == id)?;
+        Some((
+            self.inner.drawing.clone(),
+            (session.offset_x + (node.rect.x + node.rect.width / 2.0) * session.scale) as f32,
+            (session.offset_y + (node.rect.y + node.rect.height / 2.0) * session.scale) as f32,
+        ))
     }
 
     pub fn root(&self) -> &gtk4::Overlay {
@@ -1202,8 +1230,9 @@ impl FocusController {
         }
     }
 
-    fn handle_canvas_click(inner: &Rc<FocusInner>, x: f64, y: f64) {
+    fn handle_canvas_click(inner: &Rc<FocusInner>, x: f64, y: f64, ctrl: bool) {
         enum ClickAction {
+            Source(u32, u32, crate::render::diagram_card::DiagramSourceCallback),
             Collapse {
                 note_path: String,
                 ordinal: u32,
@@ -1231,7 +1260,14 @@ impl FocusController {
             let Some(hit) = hit_test(&st.scene, sx, sy).cloned() else {
                 return;
             };
-            if hit.can_collapse {
+            if ctrl {
+                st.callbacks.on_source.as_ref().and_then(|callback| {
+                    crate::window::source_nav::diagram_source_lines(
+                        &st.source, st.mmd, st.ordinal, &hit,
+                    )
+                    .map(|(first, last)| ClickAction::Source(first, last, Rc::clone(callback)))
+                })
+            } else if hit.can_collapse {
                 if let Some(pos) = st.collapsed.iter().position(|id| id == &hit.node_id) {
                     st.collapsed.remove(pos);
                 } else {
@@ -1263,6 +1299,10 @@ impl FocusController {
         };
 
         match action {
+            Some(ClickAction::Source(first, last, callback)) => {
+                Self::close_inner(inner);
+                callback(first, last);
+            }
             Some(ClickAction::Link {
                 target,
                 heading,
@@ -1501,6 +1541,7 @@ mod tests {
         FocusCallbacks {
             on_collapse_changed: Rc::new(|_, _, _| {}),
             on_open_link: Rc::new(|_, _| {}),
+            on_source: None,
             on_export: Rc::new(|_, _| {}),
             on_exit: Rc::new(|| {}),
         }
@@ -1699,6 +1740,7 @@ mod tests {
                 //    最终场景必须归属 B，绝不被 A 覆写。
                 let make_cbs = || FocusCallbacks {
                     on_open_link: Rc::new(|_, _| {}),
+                    on_source: None,
                     on_export: Rc::new(|_, _| {}),
                     on_collapse_changed: Rc::new(|_, _, _| {}),
                     on_exit: Rc::new(|| {}),

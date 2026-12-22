@@ -29,6 +29,8 @@ pub struct DiagramCallbacks {
     pub on_export: Rc<dyn Fn(DiagramExportKind, DiagramExportMeta)>,
 }
 
+pub(crate) type DiagramSourceCallback = Rc<dyn Fn(u32, u32)>;
+
 struct DiagramCardState {
     note_path: String,
     source: Arc<str>,
@@ -45,6 +47,7 @@ struct DiagramCardState {
     drawing: gtk4::DrawingArea,
     engine: Arc<DiagramEngine>,
     callbacks: DiagramCallbacks,
+    on_source: RefCell<Option<DiagramSourceCallback>>,
 }
 
 /// `.hortus-diagram-card` 外壳零边框/零内边距（由 Mermaid 画布自带统一 14px 圆角与 1px 描边），水平 chrome 为 `0px`。
@@ -65,6 +68,24 @@ pub struct DiagramCard {
 }
 
 impl DiagramCard {
+    #[cfg(test)]
+    pub(crate) fn node_point_for_test(&self, id: &str) -> Option<(gtk4::DrawingArea, f32, f32)> {
+        let state = self.state.as_ref()?;
+        let scene = state.scene.borrow();
+        let node = scene.hit_regions.iter().find(|hit| hit.node_id == id)?;
+        Some((
+            state.drawing.clone(),
+            (node.rect.x + node.rect.width / 2.0) as f32,
+            (node.rect.y + node.rect.height / 2.0) as f32,
+        ))
+    }
+
+    pub(crate) fn set_on_source(&self, callback: DiagramSourceCallback) {
+        if let Some(state) = &self.state {
+            state.on_source.replace(Some(callback));
+        }
+    }
+
     pub fn widget(&self) -> &gtk4::Widget {
         &self.root
     }
@@ -368,6 +389,7 @@ pub fn build_diagram_card(
         drawing: drawing.clone(),
         engine,
         callbacks,
+        on_source: RefCell::new(None),
     });
 
     {
@@ -401,15 +423,22 @@ pub fn build_diagram_card(
     let motion = gtk4::EventControllerMotion::new();
     {
         let weak = Rc::downgrade(&state);
-        motion.connect_motion(move |_, x, y| {
+        motion.connect_motion(move |motion, x, y| {
             let Some(st) = weak.upgrade() else { return };
             let found = {
                 let s = st.scene.borrow();
                 hit_test(&s, x, y).cloned()
             };
-            let pointer = found
-                .as_ref()
-                .is_some_and(|h| h.can_collapse || h.link_target.is_some());
+            let ctrl = motion
+                .current_event_state()
+                .contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let pointer = found.as_ref().is_some_and(|hit| {
+                if ctrl {
+                    st.on_source.borrow().is_some() && hit.source_start < hit.source_end
+                } else {
+                    hit.can_collapse || hit.link_target.is_some()
+                }
+            });
             st.drawing
                 .set_cursor_from_name(if pointer { Some("pointer") } else { None });
             if let Some(ref hit) = found {
@@ -474,6 +503,21 @@ pub fn build_diagram_card(
                 hit_test(&s, x, y).cloned()
             };
             let Some(hit) = hit else { return };
+            if gesture
+                .current_event_state()
+                .contains(gtk4::gdk::ModifierType::CONTROL_MASK)
+            {
+                let callback = st.on_source.borrow().clone();
+                if let Some(callback) = callback
+                    && let Some((first, last)) = crate::window::source_nav::diagram_source_lines(
+                        &st.source, st.mmd, st.ordinal, &hit,
+                    )
+                {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    callback(first, last);
+                }
+                return;
+            }
             if hit.can_collapse {
                 gesture.set_state(gtk4::EventSequenceState::Claimed);
                 trigger_collapse_toggle(&st, &hit.node_id);

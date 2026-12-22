@@ -108,6 +108,7 @@ impl WindowInner {
         let shared_open = Rc::clone(&shared_path);
         let weak_open = Rc::downgrade(self);
         let weak_ext = Rc::downgrade(self);
+        let shared_external = Rc::clone(&shared_path);
         let weak_tag = Rc::downgrade(self);
         let weak_exp = Rc::downgrade(self);
         let weak_focus = Rc::downgrade(self);
@@ -125,12 +126,13 @@ impl WindowInner {
                     });
                 }
             }),
-            on_open_external: Rc::new(move |url| {
-                if let Some(win) = weak_ext.upgrade()
-                    && (url.starts_with("http://") || url.starts_with("https://"))
-                {
-                    let launcher = gtk4::UriLauncher::new(&url);
-                    launcher.launch(Some(&win.window), gio::Cancellable::NONE, |_| {});
+            on_open_external: Rc::new(move |destination| {
+                if let Some(win) = weak_ext.upgrade() {
+                    let source_note = shared_external.borrow().clone();
+                    win.send_command(WindowCommand::FollowSourceLink {
+                        source_note,
+                        link: super::source_nav::SourceLink::Markdown(destination),
+                    });
                 }
             }),
             on_open_tag: Rc::new(move |tag| {
@@ -203,53 +205,20 @@ impl WindowInner {
         }
     }
 
+    #[cfg(feature = "automation")]
     pub fn open_note_or_resolve(
         self: &Rc<Self>,
         source_note: &str,
         raw_target: &str,
         heading: Option<String>,
     ) {
-        if self.is_standalone() {
-            return;
-        }
-        let trimmed_target = raw_target.trim();
-        let has_path_hint =
-            raw_target.contains('/') || crate::core::is_supported_file_name(trimmed_target);
-        if has_path_hint {
-            let known = self
-                .state
-                .borrow()
-                .vault_handle()
-                .and_then(|handle| handle.read_note(raw_target.to_string()).ok())
-                .is_some();
-            if known {
-                self.open_note_at(raw_target, heading);
-                return;
-            }
-        }
-        let resolved = self
-            .state
-            .borrow()
-            .vault_handle()
-            .map(|handle| handle.resolve_link(source_note.to_string(), raw_target.to_string()));
-        if let Some(resolved) = resolved {
-            if let Some(path) = resolved.resolved_path {
-                self.open_note_at(&path, heading);
-            } else if resolved.candidates.len() > 1 {
-                self.show_toast(&crate::i18n::fmt2(
-                    crate::i18n::Key::ToastAmbiguousLink,
-                    raw_target,
-                    resolved.candidates.len(),
-                ));
-            } else {
-                self.show_toast(&crate::i18n::fmt1(
-                    crate::i18n::Key::ToastMissingLink,
-                    raw_target,
-                ));
-            }
-        } else {
-            self.open_note_at(raw_target, heading);
-        }
+        self.follow_source_link(
+            source_note,
+            super::source_nav::SourceLink::Wiki {
+                target: raw_target.into(),
+                heading,
+            },
+        );
     }
 
     pub fn refresh_all_reading_tabs(self: &Rc<Self>) {

@@ -4,6 +4,7 @@
 
 //! 窗口级串行指令：将 GTK 回调与跨模块动作收敛到单一非重入队列。
 
+use super::source_nav::SourceLink;
 use crate::core::{ColorSchemeChoice, PanelRegion, StaticToolKind};
 use crate::dock::DockTabId;
 use crate::services::{ConfigSnapshot, VaultRenameEvent};
@@ -19,6 +20,10 @@ pub enum WindowCommand {
     OpenNote {
         relpath: String,
         target: Option<NoteNavTarget>,
+    },
+    FollowSourceLink {
+        source_note: String,
+        link: SourceLink,
     },
     ResolveWikilink {
         source_note: String,
@@ -83,11 +88,20 @@ impl WindowInner {
     fn handle_command(self: &Rc<Self>, cmd: WindowCommand) {
         match cmd {
             WindowCommand::OpenNote { relpath, target } => self.open_note_target(&relpath, target),
+            WindowCommand::FollowSourceLink { source_note, link } => {
+                self.follow_source_link(&source_note, link)
+            }
             WindowCommand::ResolveWikilink {
                 source_note,
                 raw_target,
                 heading,
-            } => self.open_note_or_resolve(&source_note, &raw_target, heading),
+            } => self.follow_source_link(
+                &source_note,
+                SourceLink::Wiki {
+                    target: raw_target,
+                    heading,
+                },
+            ),
             WindowCommand::RelayoutTab { tab_id, avail_w } => {
                 self.apply_tab_relayout_width(tab_id, avail_w)
             }

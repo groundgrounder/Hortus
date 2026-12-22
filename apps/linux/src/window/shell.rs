@@ -167,6 +167,8 @@ pub struct WindowInner {
     pub outline_sync_pending: std::cell::Cell<bool>,
     pub commands: CommandQueue<WindowCommand>,
     pub options: CliOptions,
+    #[cfg(test)]
+    pub(super) source_launch_stub: super::source_nav::SourceLaunchStub,
 }
 
 #[derive(Clone)]
@@ -469,6 +471,8 @@ impl HortusWindow {
             outline_sync_pending: std::cell::Cell::new(false),
             commands: CommandQueue::new(),
             options,
+            #[cfg(test)]
+            source_launch_stub: RefCell::new(None),
         });
 
         let preloaded_svcs = inner.state.borrow().services.clone();
@@ -503,6 +507,7 @@ impl HortusWindow {
         inner.apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, DEFAULT_SIDEBAR_WIDTH);
         inner.register_actions();
         if is_standalone {
+            inner.register_linked_standalone();
             inner.disable_folder_only_actions_for_standalone();
             inner.sync_standalone_chrome_ui();
             inner.install_standalone_focus_out_autosave();

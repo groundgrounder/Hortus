@@ -33,6 +33,12 @@ pub fn allocate_tab_id() -> u64 {
 pub enum NoteNavTarget {
     Heading(String),
     Utf16(u64),
+    SourceLine {
+        start_line: u32,
+        end_line: Option<u32>,
+        column: Option<u32>,
+        enter_edit: bool,
+    },
 }
 
 pub struct OpenNoteTab {
@@ -74,6 +80,7 @@ pub struct OpenNoteTab {
     pub source_loaded: bool,
     pub reading_loaded: bool,
     pub pending_nav: Option<NoteNavTarget>,
+    pub(super) source_highlight: Rc<super::source_nav::LineHighlight>,
     pub notice: gtk4::Revealer,
     pub notice_label: gtk4::Label,
     pub notice_actions: gtk4::Box,

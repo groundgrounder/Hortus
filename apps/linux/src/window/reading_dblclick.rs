@@ -21,13 +21,24 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadingDoubleClickTarget {
     /// 段落、标题、列表、引用、Callout、行内公式（精准源字节偏移）。
-    Prose { exact_source_byte: u64 },
+    Prose {
+        exact_source_byte: u64,
+    },
     /// 代码块（正文点击携带内层 `TextView` 精确字符偏移；顶栏非按钮区为 `Some(0)`）。
-    CodeBlock { inner_char_offset: Option<usize> },
+    CodeBlock {
+        inner_char_offset: Option<usize>,
+    },
     /// 表格单元格（精确 `(row, col)`）。
-    TableCell { row: usize, col: usize },
+    TableCell {
+        row: usize,
+        col: usize,
+    },
     /// 块级公式、图片、Mermaid、嵌入笔记、Frontmatter、水平分隔线。
     SourceBlock,
+    DiagramNode {
+        first_line: u32,
+        last_line: u32,
+    },
 }
 
 /// 统一结构化阅读态双击意图，携带同版快照凭证与实测相对视口顶部像素 Y。
@@ -284,6 +295,34 @@ impl WindowInner {
             return;
         }
 
+        if let ReadingDoubleClickTarget::DiagramNode {
+            first_line,
+            last_line,
+        } = req.target
+        {
+            let valid = self
+                .state
+                .borrow()
+                .tabs
+                .get(&req.note_path)
+                .is_some_and(|tab| {
+                    !tab.editing
+                        && !tab.source_mode
+                        && tab.reading_loaded
+                        && tab.source_loaded
+                        && tab.reading_revision == req.reading_revision
+                        && tab.edit_state.borrow().revision == req.reading_revision
+                        && tab
+                            .reading
+                            .as_ref()
+                            .is_some_and(|reading| reading.surface_id() == req.surface_id)
+                });
+            if valid {
+                self.navigate_source_line(&req.note_path, first_line, Some(last_line), None, true);
+            }
+            return;
+        }
+
         let validated = {
             let mut st = self.state.borrow_mut();
             let Some(tab) = st.tabs.get_mut(&req.note_path) else {
@@ -378,7 +417,8 @@ impl WindowInner {
             ReadingDoubleClickTarget::TableCell { row, .. } => {
                 resolve_table_fallback_source_char(&edit_text, b0, row).min(total_chars)
             }
-            ReadingDoubleClickTarget::SourceBlock => start_char,
+            ReadingDoubleClickTarget::SourceBlock
+            | ReadingDoubleClickTarget::DiagramNode { .. } => start_char,
         };
 
         // 切栈前先落位外层光标，避免首帧闪现旧光标或旧展开块

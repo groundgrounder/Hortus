@@ -313,11 +313,13 @@ impl WindowInner {
         };
         let weak_collapse = Rc::downgrade(self);
         let weak_link = Rc::downgrade(self);
+        let weak_source = Rc::downgrade(self);
         let weak_export = Rc::downgrade(self);
         let weak_exit = Rc::downgrade(self);
         let return_pane = self.center_splits.focused_pane.get();
         let rel_collapse = note_path.to_string();
         let rel_link = note_path.to_string();
+        let rel_source = note_path.to_string();
         self.focus.open(
             req,
             FocusCallbacks {
@@ -343,6 +345,21 @@ impl WindowInner {
                         });
                     }
                 }),
+                on_source: Some(Rc::new(move |first, last| {
+                    if let Some(win) = weak_source.upgrade()
+                        && win.focus_visible_note(&rel_source)
+                    {
+                        win.navigate_note(
+                            &rel_source,
+                            super::state::NoteNavTarget::SourceLine {
+                                start_line: first,
+                                end_line: Some(last),
+                                column: None,
+                                enter_edit: true,
+                            },
+                        );
+                    }
+                })),
                 on_export: Rc::new(move |kind, meta| {
                     if let Some(win) = weak_export.upgrade() {
                         win.prompt_and_export_diagram(kind, meta);

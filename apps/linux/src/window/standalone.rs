@@ -146,6 +146,7 @@ pub struct StandaloneContext {
     pub file_kind: FileKind,
     pub syntax_language: Option<&'static str>,
     pub watch: Option<StandaloneWatchBridge>,
+    pending_nav: Option<super::state::NoteNavTarget>,
 }
 
 impl StandaloneContext {
@@ -160,6 +161,7 @@ impl StandaloneContext {
             file_kind: target.kind,
             syntax_language,
             watch: None,
+            pending_nav: None,
         }
     }
 
@@ -439,13 +441,19 @@ impl WindowInner {
             return;
         }
 
+        let pending_nav = self
+            .state
+            .borrow_mut()
+            .standalone
+            .as_mut()
+            .and_then(|ctx| ctx.pending_nav.take());
         let (tab_id, vault_open_gen, content_width) = self.create_note_tab_shell(
             &display_path,
             &parent_dir,
             file_kind,
             syntax_language,
             None,
-            None,
+            pending_nav,
             &services,
         );
         self.sync_standalone_chrome_ui();
@@ -935,4 +943,94 @@ impl WindowInner {
 #[cfg(test)]
 pub fn live_standalone_watch_threads() -> usize {
     LIVE_STANDALONE_WATCH_THREADS.load(Ordering::Acquire)
+}
+
+thread_local! {
+    static LINKED_STANDALONE_WINDOWS: std::cell::RefCell<Vec<std::rc::Weak<WindowInner>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl WindowInner {
+    pub(super) fn register_linked_standalone(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        LINKED_STANDALONE_WINDOWS.with(|windows| windows.borrow_mut().push(weak.clone()));
+        self.window.connect_destroy(move |_| {
+            LINKED_STANDALONE_WINDOWS.with(|windows| {
+                windows.borrow_mut().retain(|item| !item.ptr_eq(&weak));
+            });
+        });
+    }
+
+    pub(super) fn set_standalone_navigation(
+        self: &Rc<Self>,
+        target: Option<super::state::NoteNavTarget>,
+    ) {
+        let Some(target) = target else { return };
+        let pending = {
+            let mut state = self.state.borrow_mut();
+            let Some(context) = state.standalone.as_ref() else {
+                return;
+            };
+            let path = context.display_path_str();
+            if let Some(tab) = state.tabs.get_mut(&path) {
+                tab.pending_nav = Some(target);
+                if tab.source_loaded {
+                    tab.pending_nav.take().map(|target| (path, target))
+                } else {
+                    None
+                }
+            } else {
+                state.standalone.as_mut().unwrap().pending_nav = Some(target);
+                None
+            }
+        };
+        if let Some((path, target)) = pending {
+            self.navigate_note(&path, target);
+        }
+    }
+
+    pub(super) fn open_linked_standalone(
+        self: &Rc<Self>,
+        path: &Path,
+        navigation: Option<super::state::NoteNavTarget>,
+        services: Arc<crate::services::AppServices>,
+    ) {
+        let target = match hortus_vault::note::resolve_standalone_path(path) {
+            Ok(target) => target,
+            Err(error) => {
+                self.show_toast(&super::open_router::localize_standalone_error(
+                    &error.to_string(),
+                    path,
+                ));
+                return;
+            }
+        };
+        let Some(app) = self.window.application().and_downcast::<adw::Application>() else {
+            return;
+        };
+        let existing = LINKED_STANDALONE_WINDOWS.with(|windows| {
+            windows
+                .borrow()
+                .iter()
+                .filter_map(std::rc::Weak::upgrade)
+                .find(|win| {
+                    let st = win.state.borrow();
+                    !st.disposing
+                        && win.window.application().as_ref() == Some(app.upcast_ref())
+                        && st.standalone.as_ref().is_some_and(|ctx| {
+                            ctx.canonical_path == target.canonical_path
+                                || ctx.display_path == target.display_path
+                        })
+                })
+        });
+        if let Some(win) = existing {
+            win.window.present();
+            win.set_standalone_navigation(navigation);
+        } else {
+            let win =
+                HortusWindow::new_standalone(&app, target, CliOptions::default(), Some(services));
+            win.inner.set_standalone_navigation(navigation);
+            win.present();
+        }
+    }
 }
