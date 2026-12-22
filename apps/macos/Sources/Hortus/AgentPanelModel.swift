@@ -710,6 +710,7 @@ final class AgentPanelModel {
     var sessionControls: AgentSessionControlsInfo = AgentPanelModel.emptyControls
     var switchingModel = false
     var switchingThoughtLevel = false
+    var refreshingApiModels = false
 
     private(set) var currentSessionID: String?
     private(set) var currentExternalSessionID: String?
@@ -723,6 +724,7 @@ final class AgentPanelModel {
 
     /// 供单测或调试注入的依赖与观察钩子（默认均为生产行为）。
     @ObservationIgnored var autoPreConnectEnabled = true
+    @ObservationIgnored var silentApiModelsRefreshEnabled = true
     @ObservationIgnored var runtimeFactory: any AgentRuntimeFactory = ProductionAgentRuntimeFactory()
     @ObservationIgnored var apiRuntimeFactory: any AgentApiRuntimeFactory = ProductionAgentApiRuntimeFactory()
     @ObservationIgnored var apiSecrets: any AgentApiSecretStore = KeychainAgentApiSecretStore()
@@ -760,6 +762,13 @@ final class AgentPanelModel {
     @ObservationIgnored private var lastChangesRefreshAt: ContinuousClock.Instant?
     @ObservationIgnored private var pendingInitialPrompt: String?
     @ObservationIgnored private var lastKnownModelByProfile: [String: String] = [:]
+    @ObservationIgnored private var apiModelsByProfile: [String: [String]] = [:]
+    @ObservationIgnored private var apiModelsRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var apiModelsRefreshCancellation: ApiRequestCancellation?
+    @ObservationIgnored private var apiModelsRefreshSerial: UInt64 = 0
+    @ObservationIgnored private var silentApiModelsTask: Task<Void, Never>?
+    @ObservationIgnored private var silentApiModelsCancellation: ApiRequestCancellation?
+    @ObservationIgnored private var pendingSilentApiRefresh: (profileID: String, connection: ApiConnectionConfigInfo, factory: any AgentApiRuntimeFactory, bridge: AgentApiSessionBridge, thoughtLevels: [AgentThoughtLevelOptionInfo], generation: UInt64)?
     @ObservationIgnored private var userDefaults: UserDefaults
     private var persistedControlsByProfile: [String: PersistedAgentProfileControls] = [:]
     @ObservationIgnored private var userSelectedControlsInSession = false
@@ -781,6 +790,254 @@ final class AgentPanelModel {
     func setUserDefaults(_ defaults: UserDefaults) {
         userDefaults = defaults
         persistedControlsByProfile = Self.loadPersistedControls(from: defaults)
+        syncApiControlsIfIdle()
+    }
+
+    func syncApiModelsCache(_ cache: [String: [String]]) {
+        var cleaned: [String: [String]] = [:]
+        for (id, models) in cache {
+            let normalized = AgentApiSessionBridge.normalizedModels(models)
+            if !normalized.isEmpty {
+                cleaned[id] = normalized
+            }
+        }
+        apiModelsByProfile = cleaned
+        if case let .api(bridge)? = activeBox.currentHandle(),
+           bridge.handle.state() != "exited",
+           let profileID = currentSessionProfileID,
+           let models = cleaned[profileID] {
+            let thoughtLevels = AgentApiSessionBridge.thoughtLevels()
+            bridge.updateAvailableModels(models, thoughtLevels: thoughtLevels)
+            sessionControls = bridge.controlsSnapshot()
+            return
+        }
+        syncApiControlsIfIdle()
+    }
+
+    func applyApiModels(_ models: [String], for profileID: String) {
+        let normalized = AgentApiSessionBridge.normalizedModels(models)
+        guard !normalized.isEmpty else { return }
+        apiModelsByProfile[profileID] = normalized
+        if case let .api(bridge)? = activeBox.currentHandle(),
+           bridge.handle.state() != "exited",
+           currentSessionProfileID == profileID {
+            let thoughtLevels = AgentApiSessionBridge.thoughtLevels()
+            bridge.updateAvailableModels(normalized, thoughtLevels: thoughtLevels)
+            sessionControls = bridge.controlsSnapshot()
+            return
+        }
+        if activeBox.currentHandle() == nil || activeBox.currentHandle()?.isClosed() == true {
+            if selectedProfile?.id == profileID {
+                syncApiControlsIfIdle()
+            }
+        }
+    }
+
+    private func buildApiControls(
+        for profile: ApiAgentProfileInfo,
+        overrideModelId: String? = nil,
+        overrideThoughtLevelId: String? = nil
+    ) -> (controls: AgentSessionControlsInfo, modelId: String, availableModels: [String], effort: String?) {
+        let thoughtLevels = AgentApiSessionBridge.thoughtLevels()
+        let persisted = persistedControls(for: profile.id)
+
+        let rawModel = overrideModelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let persistedModel = persisted?.modelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedModel: String
+        if let rawModel, !rawModel.isEmpty {
+            resolvedModel = rawModel
+        } else if let persistedModel, !persistedModel.isEmpty {
+            resolvedModel = persistedModel
+        } else {
+            resolvedModel = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let availableIDs = AgentApiSessionBridge.resolvedModelIDs(
+            for: profile,
+            cachedModels: apiModelsByProfile[profile.id],
+            selectedModel: resolvedModel
+        )
+        let options = AgentApiSessionBridge.buildModelOptions(
+            availableModels: availableIDs,
+            currentModel: resolvedModel,
+            thoughtLevels: thoughtLevels
+        )
+
+        let rawEffort = overrideThoughtLevelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let persistedEffort = persisted?.thoughtLevelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profileEffort = profile.reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedThoughtLevelID: String
+        if let rawEffort, !rawEffort.isEmpty {
+            resolvedThoughtLevelID = rawEffort
+        } else if let persistedEffort, !persistedEffort.isEmpty {
+            resolvedThoughtLevelID = persistedEffort
+        } else if let profileEffort, !profileEffort.isEmpty {
+            resolvedThoughtLevelID = profileEffort
+        } else {
+            resolvedThoughtLevelID = "default"
+        }
+
+        let controls = AgentSessionControlsInfo(
+            models: options,
+            thoughtLevels: thoughtLevels,
+            currentModelId: resolvedModel.isEmpty ? nil : resolvedModel,
+            currentThoughtLevelId: resolvedThoughtLevelID,
+            modelConfigId: nil,
+            thoughtLevelConfigId: nil
+        )
+        let wireEffort = resolvedThoughtLevelID == "default" ? nil : resolvedThoughtLevelID
+        return (controls, resolvedModel, availableIDs, wireEffort)
+    }
+
+    private func syncApiControlsIfIdle() {
+        if let handle = activeBox.currentHandle(), !handle.isClosed() {
+            return
+        }
+        guard let api = selectedProfile?.apiProfile else {
+            if !sessionControls.models.isEmpty || !sessionControls.thoughtLevels.isEmpty {
+                sessionControls = Self.emptyControls
+            }
+            return
+        }
+        let built = buildApiControls(for: api)
+        controlsRevision &+= 1
+        sessionControls = built.controls
+    }
+
+    private func updateIdleApiControls(
+        profile: ApiAgentProfileInfo,
+        modelId: String?,
+        thoughtLevelId: String?
+    ) {
+        let currentModel = modelId ?? sessionControls.currentModelId
+        let currentThought = thoughtLevelId ?? sessionControls.currentThoughtLevelId
+        let built = buildApiControls(
+            for: profile,
+            overrideModelId: currentModel,
+            overrideThoughtLevelId: currentThought
+        )
+        controlsRevision &+= 1
+        sessionControls = built.controls
+        errorMessage = nil
+        recordUserConfirmedControls(
+            profileID: profile.id,
+            controls: built.controls,
+            fallbackModelId: modelId,
+            fallbackThoughtLevelId: thoughtLevelId
+        )
+        if let model = built.controls.currentModelId, !model.isEmpty {
+            lastKnownModelByProfile[profile.id] = model
+        }
+    }
+
+    private func cancelApiModelsRefresh() {
+        apiModelsRefreshSerial &+= 1
+        apiModelsRefreshCancellation?.cancel()
+        apiModelsRefreshTask?.cancel()
+        apiModelsRefreshCancellation = nil
+        apiModelsRefreshTask = nil
+        refreshingApiModels = false
+    }
+
+    private func cancelSilentApiModelsRefresh() {
+        pendingSilentApiRefresh = nil
+        silentApiModelsCancellation?.cancel()
+        silentApiModelsTask?.cancel()
+        silentApiModelsCancellation = nil
+        silentApiModelsTask = nil
+    }
+
+    func refreshApiModels() {
+        guard let api = selectedProfile?.apiProfile else { return }
+        cancelApiModelsRefresh()
+        apiModelsRefreshSerial &+= 1
+        let serial = apiModelsRefreshSerial
+        let cancellation = ApiRequestCancellation()
+        apiModelsRefreshCancellation = cancellation
+        refreshingApiModels = true
+        errorMessage = nil
+        let profileID = api.id
+        let secrets = apiSecrets
+        let factory = apiRuntimeFactory
+        apiModelsRefreshTask = Task { [weak self] in
+            let result = await Task.detached {
+                Result {
+                    let key = try secrets.readKey(profileID: profileID)
+                    let connection = try AgentApiConfiguration.connection(for: api, key: key)
+                    let runtime = try factory.makeRuntime()
+                    return try runtime.listApiModels(config: connection, cancellation: cancellation).models
+                }
+            }.value
+            guard let self,
+                  !Task.isCancelled,
+                  self.apiModelsRefreshSerial == serial,
+                  self.apiModelsRefreshCancellation === cancellation else { return }
+            self.apiModelsRefreshCancellation = nil
+            self.apiModelsRefreshTask = nil
+            self.refreshingApiModels = false
+            switch result {
+            case let .success(rawModels):
+                let normalized = AgentApiSessionBridge.normalizedModels(rawModels)
+                guard !normalized.isEmpty else { return }
+                self.applyApiModels(normalized, for: profileID)
+                self.workspace?.application?.applyApiModels(normalized, for: profileID)
+            case let .failure(error):
+                self.errorMessage = AgentApiConfiguration.errorMessage(error)
+            }
+        }
+    }
+
+    private func triggerPendingSilentApiModelsRefreshIfNeeded(generation: UInt64) {
+        guard silentApiModelsRefreshEnabled,
+              let pending = pendingSilentApiRefresh,
+              pending.generation == generation else {
+            return
+        }
+        pendingSilentApiRefresh = nil
+        startSilentApiModelsRefresh(
+            profileID: pending.profileID,
+            connection: pending.connection,
+            factory: pending.factory,
+            bridge: pending.bridge,
+            thoughtLevels: pending.thoughtLevels,
+            generation: pending.generation
+        )
+    }
+
+    private func startSilentApiModelsRefresh(
+        profileID: String,
+        connection: ApiConnectionConfigInfo,
+        factory: any AgentApiRuntimeFactory,
+        bridge: AgentApiSessionBridge,
+        thoughtLevels: [AgentThoughtLevelOptionInfo],
+        generation: UInt64
+    ) {
+        cancelSilentApiModelsRefresh()
+        let cancellation = ApiRequestCancellation()
+        silentApiModelsCancellation = cancellation
+        silentApiModelsTask = Task { [weak self, bridge] in
+            let result = await Task.detached {
+                Result {
+                    let runtime = try factory.makeRuntime()
+                    return try runtime.listApiModels(config: connection, cancellation: cancellation).models
+                }
+            }.value
+            guard let self,
+                  !Task.isCancelled,
+                  self.sessionGeneration == generation,
+                  self.silentApiModelsCancellation === cancellation else { return }
+            self.silentApiModelsCancellation = nil
+            self.silentApiModelsTask = nil
+            guard case let .success(rawModels) = result else { return }
+            let normalized = AgentApiSessionBridge.normalizedModels(rawModels)
+            guard !normalized.isEmpty else { return }
+            self.apiModelsByProfile[profileID] = normalized
+            bridge.updateAvailableModels(normalized, thoughtLevels: thoughtLevels)
+            if self.currentSessionProfileID == profileID {
+                self.sessionControls = bridge.controlsSnapshot()
+            }
+            self.workspace?.application?.applyApiModels(normalized, for: profileID)
+        }
     }
 
     func persistedControls(for profileID: String?) -> PersistedAgentProfileControls? {
@@ -1137,7 +1394,12 @@ final class AgentPanelModel {
             errorMessage = AgentProtocolBridge.localizeErrorKey("agent.turn_busy")
             return
         }
-        guard let handle = activeBox.currentHandle(), !handle.isClosed() else { return }
+        guard let handle = activeBox.currentHandle(), !handle.isClosed() else {
+            guard let api = selectedProfile?.apiProfile else { return }
+            if sessionControls.currentModelId == trimmed { return }
+            updateIdleApiControls(profile: api, modelId: trimmed, thoughtLevelId: nil)
+            return
+        }
         guard !switchingModel && !switchingThoughtLevel && !restoringControlsInFlight else { return }
         if sessionControls.currentModelId == trimmed { return }
 
@@ -1181,7 +1443,12 @@ final class AgentPanelModel {
             errorMessage = AgentProtocolBridge.localizeErrorKey("agent.turn_busy")
             return
         }
-        guard let handle = activeBox.currentHandle(), !handle.isClosed() else { return }
+        guard let handle = activeBox.currentHandle(), !handle.isClosed() else {
+            guard let api = selectedProfile?.apiProfile else { return }
+            if sessionControls.currentThoughtLevelId == trimmed { return }
+            updateIdleApiControls(profile: api, modelId: nil, thoughtLevelId: trimmed)
+            return
+        }
         guard !switchingModel && !switchingThoughtLevel && !restoringControlsInFlight else { return }
         if sessionControls.currentThoughtLevelId == trimmed { return }
 
@@ -1296,8 +1563,36 @@ final class AgentPanelModel {
                       defaultProfile: String?) {
         let previousSelected = selectedProfile
         let previousID = selectedProfileID
+        let previousApiByID = Dictionary(uniqueKeysWithValues: self.apiProfiles.map { ($0.id, $0) })
         structuredProfiles = allProfiles.filter { AgentProtocolBridge.isStructuredProfile($0) }
-        if let apiProfiles { self.apiProfiles = apiProfiles }
+        if let apiProfiles {
+            self.apiProfiles = apiProfiles
+            var persistedChanged = false
+            for next in apiProfiles {
+                guard let prev = previousApiByID[next.id], var entry = persistedControlsByProfile[next.id] else { continue }
+                let connectionChanged = prev.format != next.format || prev.baseUrl != next.baseUrl
+                if connectionChanged || prev.model != next.model {
+                    entry.modelId = nil
+                    entry.displayName = nil
+                    persistedChanged = true
+                }
+                if connectionChanged || prev.reasoningEffort != next.reasoningEffort {
+                    entry.thoughtLevelId = nil
+                    persistedChanged = true
+                }
+                if connectionChanged {
+                    apiModelsByProfile.removeValue(forKey: next.id)
+                }
+                if entry.modelId == nil && entry.thoughtLevelId == nil {
+                    persistedControlsByProfile.removeValue(forKey: next.id)
+                } else {
+                    persistedControlsByProfile[next.id] = entry
+                }
+            }
+            if persistedChanged {
+                savePersistedControls()
+            }
+        }
         let filtered = profiles
         let matchedCurrent = previousID.flatMap { id in filtered.first(where: { $0.id == id }) }
         if let matchedCurrent {
@@ -1332,18 +1627,23 @@ final class AgentPanelModel {
             sessionResumeBlocked = false
             phase = .idle
         }
+        syncApiControlsIfIdle()
         preConnectIfNeeded()
     }
 
     func selectProfile(_ id: String) {
         guard profiles.contains(where: { $0.id == id }) else { return }
         if selectedProfileID == id { return }
+        cancelApiModelsRefresh()
         selectedProfileID = id
         if hasBoundSession {
             if id == currentSessionProfileID && !sessionResumeUnavailable {
                 sessionResumeBlocked = false
             }
             return
+        }
+        if activeBox.currentHandle() == nil || activeBox.currentHandle()?.isClosed() == true {
+            syncApiControlsIfIdle()
         }
         let shouldRecycle = (activeBox.currentHandle() != nil && !phase.isBusy)
             || isPreConnectingWithoutPendingPrompt
@@ -1987,6 +2287,8 @@ final class AgentPanelModel {
         permissionSwitchTask = nil
         throttledRefreshTask?.cancel()
         throttledRefreshTask = nil
+        cancelApiModelsRefresh()
+        cancelSilentApiModelsRefresh()
         pendingInitialPrompt = nil
         pendingPromptSubmission = nil
         pendingSubmitToken = nil
@@ -2012,7 +2314,6 @@ final class AgentPanelModel {
         capabilities = nil
         activeTurnID = nil
         sessionPermissionMode = nil
-        sessionControls = Self.emptyControls
         switchingModel = false
         switchingThoughtLevel = false
         userSelectedControlsInSession = false
@@ -2034,6 +2335,7 @@ final class AgentPanelModel {
         pendingHistoryCleanupConfirmation = nil
         cancelInFlightHistorySearch()
         phase = .idle
+        syncApiControlsIfIdle()
         return gen
     }
 
@@ -2070,7 +2372,6 @@ final class AgentPanelModel {
         capabilities = nil
         activeTurnID = nil
         sessionPermissionMode = nil
-        sessionControls = Self.emptyControls
         switchingModel = false
         switchingThoughtLevel = false
         userSelectedControlsInSession = false
@@ -2084,6 +2385,7 @@ final class AgentPanelModel {
         transcriptTruncated = false
         errorMessage = nil
         phase = .idle
+        syncApiControlsIfIdle()
     }
 
     /// `TerminationGate` 嵌套退出循环专用回收入口，完成回调直接从持久化队列发出。
@@ -2101,6 +2403,8 @@ final class AgentPanelModel {
         permissionSwitchTask = nil
         throttledRefreshTask?.cancel()
         throttledRefreshTask = nil
+        cancelApiModelsRefresh()
+        cancelSilentApiModelsRefresh()
         pendingInitialPrompt = nil
         pendingPromptSubmission = nil
         pendingSubmitToken = nil
@@ -2153,6 +2457,7 @@ final class AgentPanelModel {
         pollTask = nil
         permissionSwitchTask?.cancel()
         permissionSwitchTask = nil
+        cancelSilentApiModelsRefresh()
         pendingInitialPrompt = nil
         pendingPromptSubmission = nil
         pendingSubmitToken = nil
@@ -2175,7 +2480,6 @@ final class AgentPanelModel {
         capabilities = nil
         activeTurnID = nil
         sessionPermissionMode = nil
-        sessionControls = Self.emptyControls
         switchingModel = false
         switchingThoughtLevel = false
         userSelectedControlsInSession = false
@@ -2192,6 +2496,7 @@ final class AgentPanelModel {
         } else if phase != .failed {
             phase = .idle
         }
+        syncApiControlsIfIdle()
         return gen
     }
 
@@ -2718,13 +3023,13 @@ final class AgentPanelModel {
         turnModel = nil
         capabilities = nil
         activeTurnID = nil
-        sessionControls = Self.emptyControls
         switchingModel = false
         switchingThoughtLevel = false
         resetActiveTimelineIndices()
         revertPendingPromptSubmission()
         phase = .failed
         errorMessage = message
+        syncApiControlsIfIdle()
     }
 
     private func startSessionFlow(
@@ -2794,7 +3099,14 @@ final class AgentPanelModel {
             capabilities = nil
         }
         activeTurnID = nil
-        sessionControls = Self.emptyControls
+        let apiLaunchControls: (controls: AgentSessionControlsInfo, modelId: String, availableModels: [String], effort: String?)?
+        if let api = profile.apiProfile {
+            apiLaunchControls = buildApiControls(for: api)
+            sessionControls = apiLaunchControls!.controls
+        } else {
+            apiLaunchControls = nil
+            sessionControls = Self.emptyControls
+        }
         switchingModel = false
         switchingThoughtLevel = false
 
@@ -2989,6 +3301,9 @@ final class AgentPanelModel {
             let connectResult: Result<(AgentPanelSession, AgentSessionControlsInfo, Bool, Bool), Error>
             if let api = profile.apiProfile, let apiConnection {
                 let messages = initialMessages
+                let launchModel = apiLaunchControls?.modelId ?? api.model
+                let launchAvailableModels = apiLaunchControls?.availableModels ?? []
+                let launchEffort = apiLaunchControls?.effort
                 connectResult = await Task.detached {
                     guard let inFlight = activeBox.beginOpenInFlight(matching: openCancellation) else {
                         return .failure(CoreError.Failure(kind: "agent.transport_closed"))
@@ -2998,7 +3313,8 @@ final class AgentPanelModel {
                         let bridge = try AgentApiSessionBridge.start(profile: api, connection: apiConnection,
                             vaultRoot: vaultRoot, localSessionID: resolvedLocalSessionID,
                             permissionMode: chosenPermission, initialMessages: messages,
-                            effort: api.reasoningEffort, thoughtLevels: thoughtLevels, factory: apiFactory)
+                            model: launchModel, availableModels: launchAvailableModels,
+                            effort: launchEffort, thoughtLevels: thoughtLevels, factory: apiFactory)
                         if openCancellation.isCancelled() || activeBox.isShuttingDown() {
                             try? bridge.close()
                             throw CoreError.Failure(kind: "agent.transport_closed")
@@ -3186,6 +3502,19 @@ final class AgentPanelModel {
                 self.pendingDeferredControlRestore = !isResuming && hitTurnBusy
                 self.applySessionControls(initialControls)
                 self.startEventPollLoop(handle: handle, generation: gen)
+                if case let .api(bridge) = handle,
+                   let api = profile.apiProfile,
+                   let apiConnection,
+                   self.silentApiModelsRefreshEnabled {
+                    self.pendingSilentApiRefresh = (
+                        profileID: api.id,
+                        connection: apiConnection,
+                        factory: apiFactory,
+                        bridge: bridge,
+                        thoughtLevels: thoughtLevels,
+                        generation: gen
+                    )
+                }
             case let .failure(error):
                 activeBox.markTerminalHandled()
                 persistence.enqueue {
@@ -3671,6 +4000,9 @@ final class AgentPanelModel {
                 if pendingDeferredControlRestore {
                     maybeRestoreDeferredControls(handle: handle, generation: generation)
                 }
+                if handle.isAPI && status == "completed" {
+                    triggerPendingSilentApiModelsRefreshIfNeeded(generation: generation)
+                }
             }
             persistTranscriptIfPossible()
             notifyChangesRefresh(immediate: true)
@@ -3714,8 +4046,10 @@ final class AgentPanelModel {
             currentExternalSessionID = nil
             currentSessionAdapter = nil
             phase = .idle
+            syncApiControlsIfIdle()
         } else {
             phase = .exited
+            syncApiControlsIfIdle()
         }
 
         let transcript = encodedTranscriptSnapshotForCurrentSession()

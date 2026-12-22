@@ -834,21 +834,10 @@ struct AgentPanelView: View {
             AgentCappedWidthLayout(maxWidth: mergedMaxWidth) {
                 Menu {
                     Section(L10n.string("Model")) {
-                        if model.availableModels.isEmpty {
-                            Text(L10n.string("Models appear after connecting"))
-                        } else {
-                            ForEach(model.availableModels, id: \.id) { option in
-                                Button {
-                                    model.selectModel(option.id)
-                                } label: {
-                                    HStack {
-                                        Text(option.name.isEmpty ? option.id : option.name)
-                                        if option.id == model.sessionControls.currentModelId {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            }
+                        modelMenuItems
+                        if model.selectedProfile?.apiProfile != nil {
+                            Divider()
+                            refreshApiModelsMenuButton
                         }
                     }
                     Divider()
@@ -884,10 +873,16 @@ struct AgentPanelView: View {
                                 .lineLimit(1)
                                 .fixedSize()
                         }
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(.secondary.opacity(0.75))
-                            .fixedSize()
+                        if model.refreshingApiModels {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .fixedSize()
+                        } else {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.secondary.opacity(0.75))
+                                .fixedSize()
+                        }
                     }
                     .padding(.horizontal, horizontalPad)
                     .frame(height: 24)
@@ -911,21 +906,10 @@ struct AgentPanelView: View {
             HStack(spacing: 2) {
                 AgentCappedWidthLayout(maxWidth: modelMaxWidth) {
                     Menu {
-                        if model.availableModels.isEmpty {
-                            Text(L10n.string("Models appear after connecting"))
-                        } else {
-                            ForEach(model.availableModels, id: \.id) { option in
-                                Button {
-                                    model.selectModel(option.id)
-                                } label: {
-                                    HStack {
-                                        Text(option.name.isEmpty ? option.id : option.name)
-                                        if option.id == model.sessionControls.currentModelId {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            }
+                        modelMenuItems
+                        if model.selectedProfile?.apiProfile != nil {
+                            Divider()
+                            refreshApiModelsMenuButton
                         }
                     } label: {
                         HStack(spacing: 3) {
@@ -934,9 +918,14 @@ struct AgentPanelView: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .semibold))
-                                .foregroundStyle(.secondary.opacity(0.75))
+                            if model.refreshingApiModels {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                                    .foregroundStyle(.secondary.opacity(0.75))
+                            }
                         }
                         .padding(.horizontal, horizontalPad)
                         .frame(height: 24)
@@ -993,6 +982,42 @@ struct AgentPanelView: View {
             }
             .frame(height: 24)
         }
+    }
+
+    @ViewBuilder
+    private var modelMenuItems: some View {
+        if model.availableModels.isEmpty {
+            Text(L10n.string("Models appear after connecting"))
+        } else {
+            ForEach(model.availableModels, id: \.id) { option in
+                Button {
+                    model.selectModel(option.id)
+                } label: {
+                    HStack {
+                        Text(option.name.isEmpty ? option.id : option.name)
+                        if option.id == model.sessionControls.currentModelId {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var refreshApiModelsMenuButton: some View {
+        Button {
+            model.refreshApiModels()
+        } label: {
+            HStack {
+                Text(model.refreshingApiModels
+                     ? L10n.string("Refreshing Models…")
+                     : L10n.string("Refresh Models"))
+                if !model.refreshingApiModels {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+        }
+        .disabled(model.refreshingApiModels)
     }
 
     private var attachContextMenu: some View {
