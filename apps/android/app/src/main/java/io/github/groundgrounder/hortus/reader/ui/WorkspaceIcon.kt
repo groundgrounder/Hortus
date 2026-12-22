@@ -29,7 +29,7 @@ import androidx.compose.ui.unit.dp
 
 internal enum class WorkspaceGlyph {
     LEFT, RIGHT, FOLDER, FILE, TEXT, DIAGRAM, SEARCH, TAG, OUTLINE, LINKS, CHANGES, AGENT,
-    CODE, EDIT, MORE, CLOSE, ADD_FILE, ADD_FOLDER, COLLAPSE, LOCATE, MENU, BACK, AGENT_NEW, AGENT_HISTORY, SETTINGS, AGENT_SEND, AGENT_STOP,
+    CODE, EDIT, MORE, CLOSE, ADD_FILE, ADD_FOLDER, COLLAPSE, LOCATE, MENU, BACK, AGENT_NEW, AGENT_HISTORY, SETTINGS, AGENT_SEND, AGENT_STOP, REFRESH,
 }
 
 @Composable
@@ -193,6 +193,18 @@ internal fun WorkspaceIcon(glyph: WorkspaceGlyph, modifier: Modifier, tint: Colo
                 WorkspaceGlyph.BACK -> {
                     polyline(11 to 5, 4 to 12, 11 to 19)
                     line(4, 12, 20, 12)
+                }
+                WorkspaceGlyph.REFRESH -> {
+                    drawArc(
+                        tint,
+                        startAngle = -60f,
+                        sweepAngle = 290f,
+                        useCenter = false,
+                        topLeft = Offset(4f, 4f),
+                        size = Size(16f, 16f),
+                        style = Stroke(1.7f, cap = StrokeCap.Round),
+                    )
+                    polyline(14 to 3, 18 to 6, 14 to 9)
                 }
             }
         }

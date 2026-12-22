@@ -96,7 +96,7 @@ internal fun WorkspacePanel(
             )
             WorkspaceTool.SEARCH -> SidebarSearch(viewModel, closeDrawer)
             WorkspaceTool.AGENT -> AgentPanel(viewModel, state)
-            WorkspaceTool.CHANGES -> WorkspaceEmpty(R.string.workspace_empty_changes)
+            WorkspaceTool.CHANGES -> ChangesPanel(viewModel, state)
             else -> {
                 val tab = when (tool) {
                     WorkspaceTool.OUTLINE -> KnowledgeTab.OUTLINE

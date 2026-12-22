@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus.agent
 
+import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.app.HortusServices
 import io.github.groundgrounder.hortus.core.AgentApprovalDecisionInput
+import io.github.groundgrounder.hortus.core.AgentHistoryItemInfo
 import io.github.groundgrounder.hortus.core.AgentPermissionMode
 import io.github.groundgrounder.hortus.core.ApiAgentEventInfo
 import io.github.groundgrounder.hortus.core.ApiAgentProfileInfo
 import io.github.groundgrounder.hortus.core.ApiAgentSessionHandle
+import io.github.groundgrounder.hortus.core.ApiHistoryMessageInfo
 import io.github.groundgrounder.hortus.core.ApiProviderFormat
 import io.github.groundgrounder.hortus.core.ApiRequestCancellation
 import io.github.groundgrounder.hortus.core.ApiSessionStartConfig
@@ -22,8 +25,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal data class AgentSessionNotice(
+    val messageRes: Int,
+    val arg: String? = null,
+)
+
 internal data class AgentPanelState(
     val profileId: String? = null,
+    val activeSessionId: String? = null,
     val model: String? = null,
     val effort: String? = null,
     val effortOverridden: Boolean = false,
@@ -36,12 +45,15 @@ internal data class AgentPanelState(
     val draft: String = "",
     val detachedNote: String? = null,
     val error: String? = null,
+    val notice: AgentSessionNotice? = null,
 )
 
 internal class AgentSessionController(
     private val services: HortusServices,
     private val stagingDirectory: (String) -> String,
     private val onVaultWritten: (root: String) -> Unit,
+    private val currentVault: () -> String? = { null },
+    private val onHistoryChanged: () -> Unit = {},
 ) {
     // The session owns this scope so ViewModel teardown can still finalize the snapshot.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -54,6 +66,15 @@ internal class AgentSessionController(
     private var profile: ApiAgentProfileInfo? = null
     private var disposed = false
     private var previousClose: Job? = null
+
+    val history = AgentHistoryController(
+        scope = scope,
+        services = services,
+        currentVault = currentVault,
+        activeSessionId = { active?.id },
+        activeSessionBusy = { _state.value.busy },
+        onHistoryChanged = onHistoryChanged,
+    )
 
     init {
         scope.launch {
@@ -86,6 +107,7 @@ internal class AgentSessionController(
 
     fun setDraft(value: String) { _state.value = _state.value.copy(draft = value) }
     fun detachNote(path: String) { _state.value = _state.value.copy(detachedNote = path) }
+    fun dismissNotice() { _state.value = _state.value.copy(notice = null) }
     fun setModel(value: String) {
         _state.value = _state.value.copy(model = value)
         control { it.setModel(value) }
@@ -140,13 +162,18 @@ internal class AgentSessionController(
                     if (attachment == null) text else "Current note (relative path): ${attachment}\n\n$text",
                 )
                 val safeText = session.redact(text)
-                val firstTurn = session.conversation.items.isEmpty()
+                val shouldSetTitle = session.conversation.items.isEmpty() && !session.hasExistingTitle
                 session.conversation = session.conversation.send(safeText)
-                _state.value = _state.value.copy(draft = "", detachedNote = null, conversation = session.conversation)
+                _state.value = _state.value.copy(
+                    draft = "", detachedNote = null, conversation = session.conversation,
+                    activeSessionId = session.id,
+                )
                 readTurn(session, handle)
-                if (firstTurn) {
+                if (shouldSetTitle) {
                     try {
                         services.withWorkspace { it.updateAgentSessionTitle(checkNotNull(session.id), safeText) }
+                        session.hasExistingTitle = true
+                        onHistoryChanged()
                     } catch (failure: Exception) {
                         if (active === session) report(AgentFailure("agent.history_failed"))
                     }
@@ -168,6 +195,84 @@ internal class AgentSessionController(
         }
     }
 
+    /**
+     * 原位续聊指定历史会话：保留原会话 ID 与快照审阅链路，还原对话时间线与
+     * `ApiHistoryMessageInfo` 历史上下文；若原配置档已删则回退可用配置档并提示。
+     */
+    fun resumeSession(
+        item: AgentHistoryItemInfo,
+        onResumed: () -> Unit = {},
+    ): Job = scope.launch {
+        if (disposed) return@launch
+        val sessionId = item.detail.base.id
+        if (active?.id == sessionId) {
+            _state.value = _state.value.copy(error = null)
+            onResumed()
+            return@launch
+        }
+        if (_state.value.busy) {
+            _state.value = _state.value.copy(error = "agent.turn_busy")
+            return@launch
+        }
+        if (!canResumeHistoryItem(item.hasUsableSnapshot, item.detail.adapter)) {
+            _state.value = _state.value.copy(error = "history.incomplete_session")
+            return@launch
+        }
+        try {
+            if (services.agentProfiles.state.value.profiles.isEmpty()) {
+                services.agentProfiles.reload()
+            }
+            val profiles = services.agentProfiles.state.value
+            val matchedProfile = item.detail.profileId?.let { id ->
+                profiles.profiles.firstOrNull { it.id == id }
+            }
+            val chosen = matchedProfile ?: profiles.preferred()
+            if (chosen == null) {
+                _state.value = _state.value.copy(error = "agent.no_profiles")
+                return@launch
+            }
+            val usedFallback = item.detail.profileId != null && matchedProfile == null
+
+            if (!services.agentRecovery.await()) throw AgentFailure("agent.history_failed")
+            closeActive()
+            previousClose?.join()
+
+            val rawTranscript = services.withWorkspace { it.loadAgentTranscript(sessionId) }
+            val decoded = withContext(Dispatchers.Default) { decodeAgentTranscript(rawTranscript) }
+            val record = services.withWorkspace { it.resumeLocalAgentSession(sessionId) }
+
+            val resumed = Session(record.base.vault, chosen).apply {
+                id = record.base.id
+                conversation = decoded.conversation
+                initialMessages = decoded.apiMessages
+                hasExistingTitle = !record.title.isNullOrBlank()
+                outcome = "exited"
+                started = false
+            }
+            active = resumed
+            profile = chosen
+            val notice = when {
+                usedFallback -> AgentSessionNotice(R.string.agent_history_profile_fallback, chosen.name)
+                decoded.corrupt -> AgentSessionNotice(R.string.agent_history_transcript_corrupt_notice)
+                decoded.truncated -> AgentSessionNotice(R.string.agent_history_transcript_truncated_notice)
+                else -> null
+            }
+            _state.value = AgentPanelState(
+                profileId = chosen.id,
+                activeSessionId = record.base.id,
+                conversation = decoded.conversation,
+                notice = notice,
+            )
+            reloadModels()
+            onHistoryChanged()
+            onResumed()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            report(failure)
+        }
+    }
+
     fun stop() {
         val session = active ?: return
         if (!_state.value.busy) return
@@ -181,13 +286,15 @@ internal class AgentSessionController(
         cancelModels()
         closeActive()
         _state.value = _state.value.copy(
+            activeSessionId = null,
             conversation = AgentConversation(), draft = "", detachedNote = null,
-            busy = false, error = null, modelsEmpty = false,
+            busy = false, error = null, modelsEmpty = false, notice = null,
         )
     }
 
     fun close() {
         disposed = true
+        history.cancelInFlight()
         newSession()
         scope.launch {
             modelJob?.join()
@@ -248,14 +355,17 @@ internal class AgentSessionController(
         session.snapshot = review
         try {
             if (!services.agentRecovery.await()) throw AgentFailure("agent.history_failed")
-            val record = try {
-                services.withWorkspace { it.beginAgentSessionWithCancellation(session.root, review) }
-            } catch (failure: Exception) {
-                if (failure is CancellationException) throw failure
-                throw AgentFailure("agent.snapshot_failed")
+            val sessionId = session.id ?: run {
+                val record = try {
+                    services.withWorkspace { it.beginAgentSessionWithCancellation(session.root, review) }
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    throw AgentFailure("agent.snapshot_failed")
+                }
+                session.id = record.id
+                if (!record.usable) throw AgentFailure("agent.snapshot_failed")
+                record.id
             }
-            session.id = record.id
-            if (!record.usable) throw AgentFailure("agent.snapshot_failed")
             if (session.stopRequested || session.ending) throw AgentFailure("agent.cancelled")
             val options = _state.value
             val initialized = withContext(Dispatchers.IO) {
@@ -264,7 +374,8 @@ internal class AgentSessionController(
                     selected.connection(key).usingAndroidProxy(), session.root, stagingDirectory(session.root),
                     options.model ?: selected.model,
                     if (options.effortOverridden) options.effort else selected.reasoningEffort,
-                    selected.temperature, selected.maxTokens, selected.maxSteps, options.mode, emptyList(),
+                    selected.temperature, selected.maxTokens, selected.maxSteps, options.mode,
+                    session.initialMessages,
                 )
                 AgentRuntimeSource.open().use { runtime -> runtime.start(config) } to key
             }
@@ -274,10 +385,14 @@ internal class AgentSessionController(
             if (session.stopRequested || session.ending) throw AgentFailure("agent.cancelled")
             services.withWorkspace { core ->
                 val adapter = if (selected.format == ApiProviderFormat.OPEN_AI) "openai" else "anthropic"
-                core.bindAgentSessionMeta(record.id, adapter, record.id, selected.id, null)
-                core.markAgentSession(record.id, "running", null)
+                core.bindAgentSessionMeta(sessionId, adapter, sessionId, selected.id, null)
+                core.markAgentSession(sessionId, "running", null)
             }
             session.started = true
+            if (active === session) {
+                _state.value = _state.value.copy(activeSessionId = sessionId)
+                onHistoryChanged()
+            }
         } finally {
             session.snapshot = null
             review.close()
@@ -369,6 +484,7 @@ internal class AgentSessionController(
                 val status = finalState ?: if (wasBusy) "cancelled" else session.outcome
                 try {
                     services.withWorkspace { it.markAgentSession(checkNotNull(session.id), status, null) }
+                    onHistoryChanged()
                 } catch (failure: Exception) {
                     if (failure is CancellationException) throw failure
                     if (active == null && !disposed) _state.value = _state.value.copy(error = "agent.history_failed")
@@ -376,7 +492,7 @@ internal class AgentSessionController(
             }
             session.redact = { it }
         }
-        _state.value = _state.value.copy(busy = false)
+        _state.value = _state.value.copy(busy = false, activeSessionId = null)
     }
 
     private fun report(failure: Exception) {
@@ -394,6 +510,8 @@ internal class AgentSessionController(
         var ending = false
         var stopRequested = false
         var outcome = "exited"
+        var hasExistingTitle = false
+        var initialMessages: List<ApiHistoryMessageInfo> = emptyList()
         var conversation = AgentConversation()
         var redact: (String) -> String = { it }
     }

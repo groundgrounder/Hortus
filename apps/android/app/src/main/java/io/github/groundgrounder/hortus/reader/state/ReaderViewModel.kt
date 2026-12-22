@@ -36,6 +36,7 @@ import io.github.groundgrounder.hortus.reader.model.ScrollTarget
 import io.github.groundgrounder.hortus.reader.model.SearchState
 import io.github.groundgrounder.hortus.reader.model.SearchTab
 import io.github.groundgrounder.hortus.reader.model.SideMode
+import io.github.groundgrounder.hortus.reader.model.selectRollbackStagingDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -109,7 +110,33 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     var agentSettingsFirst = false
         private set
 
-    val agentSession = AgentSessionController(services, ::agentStagingDirectory, ::refreshAgentWrites)
+    private val _changesRevision = MutableStateFlow(0L)
+    val changesRevision: StateFlow<Long> = _changesRevision.asStateFlow()
+
+    val agentSession: AgentSessionController = AgentSessionController(
+        services = services,
+        stagingDirectory = ::agentStagingDirectory,
+        onVaultWritten = { root ->
+            refreshAgentWrites(root)
+            _changesRevision.value += 1L
+        },
+        currentVault = { _readerState.value.vaultPath },
+        onHistoryChanged = { _changesRevision.value += 1L },
+    )
+
+    val changesController: ChangesController = ChangesController(
+        context = appContext,
+        scope = viewModelScope,
+        services = services,
+        currentVault = { _readerState.value.vaultPath },
+        preferredSessionId = { agentSession.state.value.activeSessionId },
+        stagingDirectory = ::rollbackStagingDirectoryOrNull,
+        hasUnsavedEdits = { paths ->
+            editorController.isActive && editorController.isDirty &&
+                _readerState.value.content?.path in paths
+        },
+        onAfterRollback = { root, _ -> refreshVaultAfterMutation(root, closeCleanEditorOnDelete = true) },
+    )
 
     init {
         viewModelScope.launch {
@@ -582,7 +609,10 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             )
             return
         }
-        if (_readerState.value.vaultPath != vaultPath) agentSession.newSession()
+        if (_readerState.value.vaultPath != vaultPath) {
+            agentSession.newSession()
+            changesController.reset()
+        }
         settingsRepository.preload()
         DebugProbes.incrementOpenCount()
         persistSessionPreference = persistPreference
@@ -956,54 +986,67 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         } ?: appContext.cacheDir
     }
 
-    private fun agentStagingDirectory(vault: String): String {
-        val root = File(vault).canonicalFile
-        val staging = renameStagingDirectory(vault).canonicalFile
-        val volume = android.system.Os.stat(root.path).st_dev
-        return listOfNotNull(staging, root.parentFile).firstOrNull {
-            !it.toPath().startsWith(root.toPath()) && it.canWrite() &&
-                runCatching { android.system.Os.stat(it.path).st_dev == volume }.getOrDefault(false)
-        }?.path ?: throw AgentFailure("agent.staging_failed")
-    }
+    private fun rollbackStagingDirectoryOrNull(vault: String): String? =
+        selectRollbackStagingDirectory(
+            vault = File(vault),
+            externalFilesDirs = appContext.getExternalFilesDirs(null).filterNotNull(),
+            dataDir = File(appContext.dataDir.path),
+            externalCacheDirs = appContext.externalCacheDirs.filterNotNull(),
+            internalCacheDir = appContext.cacheDir,
+            internalFilesDir = appContext.filesDir,
+            deviceOf = { dir -> runCatching { android.system.Os.stat(dir.path).st_dev }.getOrNull() },
+            canWrite = { dir -> dir.canWrite() },
+        )?.path
+
+    private fun agentStagingDirectory(vault: String): String =
+        rollbackStagingDirectoryOrNull(vault) ?: throw AgentFailure("agent.staging_failed")
 
     private fun refreshAgentWrites(root: String) {
         viewModelScope.launch {
-            loadMutex.withLock {
-                if (_readerState.value.vaultPath != root) return@withLock
-                try {
-                    vaultRepository.openVault(root, rescan = true)
-                    vaultRepository.awaitScan()
-                    val paths = vaultRepository.tree.value.mapTo(hashSetOf()) { it.path }
-                    val editing = editorController.isActive
-                    val focusedPath = _readerState.value.content?.path
-                    val removed = _documentPanes.value.panes.flatMap { it.tabs }
-                        .filterNot { it in paths || (editing && it == focusedPath) }.toSet()
-                    removed.forEach { path ->
-                        documentRepository.closeTab(path)
-                        _documentPanes.value = _documentPanes.value.close(path)
-                    }
-                    navigation.removePaths(removed)
-                    _paneContents.value = _paneContents.value - removed
-                    if (focusedPath in removed) {
-                        openRemainingTab()
-                    } else {
-                        syncController.refreshInternal()
-                    }
-                    val focused = _readerState.value.content?.path
-                    val updated = _paneContents.value.toMutableMap()
-                    for (path in _documentPanes.value.panes.mapNotNull { it.active }.distinct()) {
-                        if (path == focused) continue
-                        updated[path] = documentRepository.openNote(
-                            root, path, syncController.resolvedWidthPx(), bodySizePx.value, activate = false,
-                        )
-                    }
-                    _paneContents.value = updated
-                    loadWorkspaceKnowledge()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    notice(appContext.getString(R.string.file_operation_failed))
+            refreshVaultAfterMutation(root, closeCleanEditorOnDelete = false)
+        }
+    }
+
+    private suspend fun refreshVaultAfterMutation(root: String, closeCleanEditorOnDelete: Boolean) {
+        loadMutex.withLock {
+            if (_readerState.value.vaultPath != root) return@withLock
+            try {
+                vaultRepository.openVault(root, rescan = true)
+                vaultRepository.awaitScan()
+                val paths = vaultRepository.tree.value.mapTo(hashSetOf()) { it.path }
+                val editing = editorController.isActive
+                val focusedPath = _readerState.value.content?.path
+                val keepFocusedEditor = editing && (!closeCleanEditorOnDelete || editorController.isDirty)
+                val removed = _documentPanes.value.panes.flatMap { it.tabs }
+                    .filterNot { it in paths || (keepFocusedEditor && it == focusedPath) }.toSet()
+                if (closeCleanEditorOnDelete && editing && !editorController.isDirty && focusedPath in removed) {
+                    editorController.reset()
                 }
+                removed.forEach { path ->
+                    documentRepository.closeTab(path)
+                    _documentPanes.value = _documentPanes.value.close(path)
+                }
+                navigation.removePaths(removed)
+                _paneContents.value = _paneContents.value - removed
+                if (focusedPath in removed) {
+                    openRemainingTab()
+                } else {
+                    syncController.refreshInternal()
+                }
+                val focused = _readerState.value.content?.path
+                val updated = _paneContents.value.toMutableMap()
+                for (path in _documentPanes.value.panes.mapNotNull { it.active }.distinct()) {
+                    if (path == focused) continue
+                    updated[path] = documentRepository.openNote(
+                        root, path, syncController.resolvedWidthPx(), bodySizePx.value, activate = false,
+                    )
+                }
+                _paneContents.value = updated
+                loadWorkspaceKnowledge()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notice(appContext.getString(R.string.file_operation_failed))
             }
         }
     }
@@ -1041,6 +1084,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     internal suspend fun awaitSaveIdle() = editorController.awaitSaveIdle()
 
     override fun onCleared() {
+        changesController.cancelScans()
         agentSession.close()
         syncController.cancelAll()
         searchKnowledgeController.cancelAll()

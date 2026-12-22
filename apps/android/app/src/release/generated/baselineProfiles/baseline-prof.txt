@@ -16432,8 +16432,6 @@ SPLio/github/groundgrounder/hortus/reader/ui/DetailSlotArgs;->getDark()Z
 SPLio/github/groundgrounder/hortus/reader/ui/DetailSlotArgs;->getModifier()Landroidx/compose/ui/Modifier;
 SPLio/github/groundgrounder/hortus/reader/ui/DetailSlotArgs;->getPalette()Lio/github/groundgrounder/hortus/reader/model/ReaderPalette;
 SPLio/github/groundgrounder/hortus/reader/ui/DetailSlotArgs;->getState()Lio/github/groundgrounder/hortus/reader/model/ReaderUiState;
-Lio/github/groundgrounder/hortus/reader/ui/EditorScreenKt;
-SPLio/github/groundgrounder/hortus/reader/ui/EditorScreenKt;->ConflictDialog(Lio/github/groundgrounder/hortus/reader/state/ReaderViewModel;Lio/github/groundgrounder/hortus/reader/model/EditState;Landroidx/compose/runtime/Composer;I)V
 Lio/github/groundgrounder/hortus/reader/ui/FileTreeListKt;
 SPLio/github/groundgrounder/hortus/reader/ui/FileTreeListKt;->$r8$lambda$mC6qyPp1pXH-Xuu5yjznsCCco1w(Lkotlin/Pair;)Ljava/lang/Object;
 SPLio/github/groundgrounder/hortus/reader/ui/FileTreeListKt;->$r8$lambda$rCK8mp1bScYpd88Ld-iLvIWDdvw(Ljava/util/List;Lkotlin/jvm/functions/Function1;Landroidx/compose/runtime/snapshots/SnapshotStateMap;Ljava/lang/String;Landroidx/compose/foundation/lazy/LazyListScope;)Lkotlin/Unit;

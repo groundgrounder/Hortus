@@ -42,6 +42,9 @@ import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.core.model.TagNoteRow
 import io.github.groundgrounder.hortus.reader.model.KnowledgeState
 import io.github.groundgrounder.hortus.reader.model.KnowledgeTab
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.getValue
+import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 
 @Composable
@@ -57,7 +60,7 @@ internal fun KnowledgeSheet(
         Column(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 320.dp, max = 580.dp)
+                .heightIn(min = 380.dp, max = 640.dp)
                 .padding(bottom = 12.dp),
         ) {
             val tabs = if (knowledge.tab == KnowledgeTab.TAGS) {
@@ -76,7 +79,7 @@ internal fun KnowledgeSheet(
                 viewModel = viewModel,
                 knowledge = knowledge,
                 scope = "sheet",
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().weight(1f),
             )
         }
     }
@@ -108,7 +111,14 @@ internal fun KnowledgeTabContent(
             KnowledgeTab.OUTLINE -> OutlineList(viewModel, knowledge, scope)
             KnowledgeTab.BACKLINKS -> BacklinkList(viewModel, knowledge, scope)
             KnowledgeTab.TAGS -> TagList(viewModel, knowledge, scope, onOpenTagNote, keepTagList)
-            KnowledgeTab.CHANGES -> EmptyRow(stringResource(R.string.workspace_empty_changes))
+            KnowledgeTab.CHANGES -> {
+                val reader: ReaderUiState by viewModel.readerState.collectAsStateWithLifecycle()
+                ChangesPanel(
+                    viewModel = viewModel,
+                    reader = reader,
+                    onOpenedFile = viewModel::closeKnowledge,
+                )
+            }
         }
     }
 }

@@ -2,7 +2,181 @@
 package io.github.groundgrounder.hortus.agent
 
 import io.github.groundgrounder.hortus.core.ApiAgentEventInfo
+import io.github.groundgrounder.hortus.core.ApiHistoryMessageInfo
 import io.github.groundgrounder.hortus.core.settings.ConfigJson
+
+internal data class DecodedAgentTranscript(
+    val conversation: AgentConversation = AgentConversation(),
+    val apiMessages: List<ApiHistoryMessageInfo> = emptyList(),
+    val truncated: Boolean = false,
+    val corrupt: Boolean = false,
+)
+
+/**
+ * 解析本地 `transcript.json`（兼容 Android/Linux 与 macOS Swift Codable 两种格式），
+ * 还原界面对话时间线与用于续聊的 `ApiHistoryMessageInfo` 历史列表。
+ * 损坏或截断 JSON 会安全降级返回空对话并标记 `corrupt = true`，不会抛出异常。
+ */
+internal fun decodeAgentTranscript(json: String?): DecodedAgentTranscript {
+    if (json.isNullOrBlank()) return DecodedAgentTranscript()
+    val root = runCatching { ConfigJson.read(json) }.getOrNull()
+        ?: return DecodedAgentTranscript(corrupt = true)
+    val rawItems = root["items"] as? List<*>
+        ?: return DecodedAgentTranscript(corrupt = true)
+    val truncated = root["truncated"] as? Boolean ?: false
+
+    val messages = mutableListOf<AgentMessage>()
+    val apiMessages = mutableListOf<ApiHistoryMessageInfo>()
+    var pendingSteps = mutableListOf<AgentStep>()
+    var nextToolId = 1uL
+    var skippedMalformed = false
+
+    fun flushPendingSteps() {
+        if (pendingSteps.isNotEmpty()) {
+            messages.add(AgentMessage.Assistant(text = "", steps = pendingSteps.toList()))
+            pendingSteps = mutableListOf()
+        }
+    }
+
+    for (entry in rawItems) {
+        val obj = entry as? Map<*, *> ?: run {
+            skippedMalformed = true
+            continue
+        }
+        val kind = obj["kind"] as? String
+        when {
+            kind == "user" -> {
+                val text = obj["text"] as? String ?: run {
+                    skippedMalformed = true
+                    continue
+                }
+                flushPendingSteps()
+                messages.add(AgentMessage.User(text))
+                if (text.isNotBlank()) apiMessages.add(ApiHistoryMessageInfo.User(text))
+            }
+            kind == "assistant" -> {
+                val text = obj["text"] as? String ?: run {
+                    skippedMalformed = true
+                    continue
+                }
+                val steps = pendingSteps.toList()
+                pendingSteps = mutableListOf()
+                messages.add(AgentMessage.Assistant(text = text, steps = steps))
+                if (text.isNotBlank()) apiMessages.add(ApiHistoryMessageInfo.Assistant(text))
+            }
+            kind == "trace_group" -> {
+                val rawSteps = obj["steps"] as? List<*> ?: run {
+                    skippedMalformed = true
+                    continue
+                }
+                decodeTraceSteps(rawSteps, pendingSteps) { nextToolId++ }.also {
+                    if (it) skippedMalformed = true
+                }
+            }
+            kind == null -> {
+                val userPayload = swiftPayload(obj, "user")
+                val assistantPayload = swiftPayload(obj, "assistant")
+                val tracePayload = swiftPayload(obj, "traceGroup")
+                when {
+                    userPayload != null -> {
+                        val text = userPayload["text"] as? String ?: run {
+                            skippedMalformed = true
+                            continue
+                        }
+                        flushPendingSteps()
+                        messages.add(AgentMessage.User(text))
+                        if (text.isNotBlank()) apiMessages.add(ApiHistoryMessageInfo.User(text))
+                    }
+                    assistantPayload != null -> {
+                        val text = assistantPayload["text"] as? String ?: run {
+                            skippedMalformed = true
+                            continue
+                        }
+                        val steps = pendingSteps.toList()
+                        pendingSteps = mutableListOf()
+                        messages.add(AgentMessage.Assistant(text = text, steps = steps))
+                        if (text.isNotBlank()) apiMessages.add(ApiHistoryMessageInfo.Assistant(text))
+                    }
+                    tracePayload != null -> {
+                        val rawSteps = tracePayload["steps"] as? List<*> ?: run {
+                            skippedMalformed = true
+                            continue
+                        }
+                        decodeTraceSteps(rawSteps, pendingSteps) { nextToolId++ }.also {
+                            if (it) skippedMalformed = true
+                        }
+                    }
+                    else -> skippedMalformed = true
+                }
+            }
+            else -> skippedMalformed = true
+        }
+    }
+    flushPendingSteps()
+    return DecodedAgentTranscript(
+        conversation = AgentConversation(messages),
+        apiMessages = apiMessages,
+        truncated = truncated,
+        corrupt = skippedMalformed && messages.isEmpty(),
+    )
+}
+
+private fun swiftPayload(obj: Map<*, *>, key: String): Map<*, *>? {
+    val outer = obj[key] as? Map<*, *> ?: return null
+    return (outer["_0"] as? Map<*, *>) ?: outer
+}
+
+private fun decodeTraceSteps(
+    rawSteps: List<*>,
+    target: MutableList<AgentStep>,
+    nextId: () -> ULong,
+): Boolean {
+    var skipped = false
+    for (rawStep in rawSteps) {
+        val step = rawStep as? Map<*, *> ?: run {
+            skipped = true
+            continue
+        }
+        val stepKind = step["step_kind"] as? String
+        when (stepKind) {
+            "thought" -> {
+                val text = step["text"] as? String ?: run {
+                    skipped = true
+                    continue
+                }
+                if (text.isNotEmpty()) target.add(AgentStep.Thought(text))
+            }
+            "tool" -> {
+                val title = step["title"] as? String ?: ""
+                val status = step["status"] as? String ?: ""
+                val output = step["output"] as? String ?: ""
+                target.add(AgentStep.Tool(id = nextId(), kind = "", title = title, status = status, output = output))
+            }
+            null -> {
+                val thought = swiftPayload(step, "thought")
+                val tool = swiftPayload(step, "tool")
+                when {
+                    thought != null -> {
+                        val text = thought["text"] as? String ?: run {
+                            skipped = true
+                            continue
+                        }
+                        if (text.isNotEmpty()) target.add(AgentStep.Thought(text))
+                    }
+                    tool != null -> {
+                        val title = tool["title"] as? String ?: ""
+                        val status = tool["status"] as? String ?: ""
+                        val output = tool["output"] as? String ?: ""
+                        target.add(AgentStep.Tool(id = nextId(), kind = "", title = title, status = status, output = output))
+                    }
+                    else -> skipped = true
+                }
+            }
+            else -> skipped = true
+        }
+    }
+    return skipped
+}
 
 internal data class AgentConversation(val items: List<AgentMessage> = emptyList()) {
     fun send(text: String) = copy(items = items + AgentMessage.User(text) + AgentMessage.Assistant())

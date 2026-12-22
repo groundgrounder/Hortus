@@ -86,7 +86,12 @@ internal fun AgentSettings(store: AgentApiProfiles) {
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.workspace_agent), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(R.string.workspace_agent),
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
             TextButton(enabled = profiles.digest != null && !saving, onClick = {
                 error = null
                 editing = ApiAgentProfileInfo(

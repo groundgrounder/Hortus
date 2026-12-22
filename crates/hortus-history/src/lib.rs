@@ -693,6 +693,7 @@ impl Default for Cancellation {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     #[test]
     fn exclusive_history_directory_lock_blocks_an_independent_descriptor_until_closed() {
         use std::{fs::File, io, os::fd::AsRawFd};

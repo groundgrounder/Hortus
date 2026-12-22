@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus.agent
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,11 +69,28 @@ internal fun AgentPanel(
     val note = reader.content?.takeUnless { it.externalPreview }?.path
     val messages = state.conversation.items
     val list = rememberLazyListState()
-    var historyHint by remember { mutableStateOf(false) }
+    var historyOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(controller) { controller.loadProfiles() }
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex)
+    LaunchedEffect(messages.size, historyOpen) {
+        if (!historyOpen && messages.isNotEmpty()) list.scrollToItem(messages.lastIndex)
+    }
+    DisposableEffect(historyOpen) {
+        onDispose {
+            if (historyOpen) controller.history.cancelInFlight()
+        }
+    }
+    BackHandler(enabled = historyOpen) { historyOpen = false }
+
+    if (historyOpen) {
+        AgentHistoryPanel(
+            controller = controller,
+            activeSessionId = state.activeSessionId,
+            onBack = { historyOpen = false },
+            onResumed = { historyOpen = false },
+            modifier = modifier,
+        )
+        return
     }
 
     Column(modifier.fillMaxSize()) {
@@ -81,8 +101,11 @@ internal fun AgentPanel(
             if (onBack != null) WorkspaceButton(WorkspaceGlyph.BACK, R.string.reader_back, onClick = onBack)
             Box(Modifier.weight(1f)) {
                 if (selected == null) {
-                    Text(stringResource(R.string.workspace_agent), Modifier.padding(horizontal = 6.dp),
-                        style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        stringResource(R.string.workspace_agent),
+                        Modifier.padding(horizontal = 6.dp),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
                 } else QuietMenu(selected.name, stringResource(R.string.agent_profile)) { close ->
                     for (profile in profiles.profiles) DropdownMenuItem(text = { Text(profile.name) }, onClick = {
                         controller.selectProfile(profile)
@@ -91,17 +114,39 @@ internal fun AgentPanel(
                 }
             }
             WorkspaceButton(WorkspaceGlyph.AGENT_NEW, R.string.agent_new_session, enabled = selected != null) {
-                historyHint = false
+                historyOpen = false
                 controller.newSession()
             }
-            WorkspaceButton(WorkspaceGlyph.AGENT_HISTORY, R.string.agent_history) { historyHint = !historyHint }
+            WorkspaceButton(WorkspaceGlyph.AGENT_HISTORY, R.string.agent_history) {
+                historyOpen = true
+            }
             WorkspaceButton(WorkspaceGlyph.SETTINGS, R.string.agent_settings) { viewModel.openAgentSettings() }
         }
         HorizontalDivider()
-        if (historyHint) Text(
-            stringResource(R.string.agent_history_hint), Modifier.padding(10.dp),
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        state.notice?.let { notice ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (notice.arg == null) stringResource(notice.messageRes)
+                    else stringResource(notice.messageRes, notice.arg),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                WorkspaceButton(
+                    WorkspaceGlyph.CLOSE,
+                    R.string.agent_history_dismiss,
+                    Modifier.size(24.dp),
+                    onClick = controller::dismissNotice,
+                )
+            }
+            HorizontalDivider()
+        }
         if (selected == null) {
             Column(Modifier.padding(10.dp)) {
                 state.error?.let { AgentErrorText(it) }

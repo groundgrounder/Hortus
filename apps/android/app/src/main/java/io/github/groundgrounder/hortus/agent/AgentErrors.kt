@@ -36,6 +36,7 @@ internal fun agentErrorLabel(code: String): Int = when (code) {
     "agent.snapshot_failed" -> R.string.agent_error_snapshot
     "agent.history_failed" -> R.string.agent_error_history
     "agent.no_vault" -> R.string.agent_error_vault
+    "agent.no_profiles" -> R.string.agent_no_profiles
     "agent.profile_changed", "config.externally_modified" -> R.string.agent_error_profile_changed
-    else -> R.string.agent_error_local
+    else -> if (code.startsWith("history.")) historyErrorLabel(code) else R.string.agent_error_local
 }
