@@ -267,6 +267,64 @@ fn explicit_probe_and_models_use_only_the_requested_endpoint() {
 }
 
 #[test]
+fn list_api_models_supports_data_models_top_level_and_empty_shapes() {
+    let root = tempfile::tempdir().unwrap();
+    let start = config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi);
+    let runtime = mock(vec![
+        json!({"body":json!({"models":[
+            {"id":"deepseek-flash"},
+            {"name":"models/deepseek-v4-pro"},
+            "plain-model",
+            {"id":KEY},
+            {"id":"  "}
+        ]}).to_string()}),
+        json!({"body":json!([
+            {"id":"z-model"},
+            {"name":"a-model"},
+            "m-model",
+            KEY
+        ]).to_string()}),
+        json!({"body":"[]"}),
+        json!({"body":json!({"data":[]}).to_string()}),
+        json!({"body":json!({"models":[]}).to_string()}),
+        json!({"body":"{}"}),
+    ]);
+
+    assert_eq!(
+        runtime
+            .list_api_models(start.connection.clone(), ApiCancellation::new())
+            .unwrap()
+            .models,
+        [
+            "<redacted>",
+            "deepseek-flash",
+            "models/deepseek-v4-pro",
+            "plain-model"
+        ]
+    );
+    assert_eq!(
+        runtime
+            .list_api_models(start.connection.clone(), ApiCancellation::new())
+            .unwrap()
+            .models,
+        ["<redacted>", "a-model", "m-model", "z-model"]
+    );
+    for _ in 0..3 {
+        assert!(
+            runtime
+                .list_api_models(start.connection.clone(), ApiCancellation::new())
+                .unwrap()
+                .models
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        runtime.list_api_models(start.connection, ApiCancellation::new()),
+        Err(ApiError::ProtocolError)
+    );
+}
+
+#[test]
 fn http_sse_failures_and_timeouts_use_stable_safe_keys() {
     let root = tempfile::tempdir().unwrap();
     for (status, expected) in [

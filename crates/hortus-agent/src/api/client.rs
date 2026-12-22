@@ -423,10 +423,18 @@ impl Client {
             bytes.extend(chunk);
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::ProtocolError)?;
-        let data = value["data"].as_array().ok_or(ApiError::ProtocolError)?;
+        let data = value
+            .as_array()
+            .or_else(|| value.get("data").and_then(Value::as_array))
+            .or_else(|| value.get("models").and_then(Value::as_array))
+            .ok_or(ApiError::ProtocolError)?;
         let mut models: Vec<_> = data
             .iter()
-            .filter_map(|value| value["id"].as_str())
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("id").and_then(Value::as_str))
+                    .or_else(|| item.get("name").and_then(Value::as_str))
+            })
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(|id| redact(id, &self.config.api_key))
