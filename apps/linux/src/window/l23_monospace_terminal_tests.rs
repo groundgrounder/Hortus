@@ -470,6 +470,22 @@ fn l23_05_code_plain_text_diff_css_and_tag_table_sync_zero_regression() {
                     h.open_note("config.yaml");
                     pump_ms(80);
 
+                    // 重新选中 Code.md 并等待阅读态完成映射与非零宽度分配，
+                    // 防止后台未映射页以 0/1 px 宽度折行导致行高失真。
+                    h.open_note("Code.md");
+                    assert!(
+                        pump_until(4000, || {
+                            let st = h.win.inner.state.borrow();
+                            st.tabs
+                                .get("Code.md")
+                                .and_then(|tab| tab.reading.as_ref())
+                                .and_then(|reading| reading.text_views().into_iter().next())
+                                .is_some_and(|(rtv, _)| rtv.is_mapped() && rtv.width() > 200)
+                        }),
+                        "Code.md reading view should be mapped with non-zero width"
+                    );
+                    pump_ms(80);
+
                     // 验证编辑态与阅读态 TextTagTable 均使用已校验真等宽家族
                     {
                         let st = h.win.inner.state.borrow();
@@ -525,6 +541,17 @@ fn l23_05_code_plain_text_diff_css_and_tag_table_sync_zero_regression() {
                         (h0, h2)
                     };
                     h.win.inner.switch_edit_mode();
+                    assert!(
+                        pump_until(4000, || {
+                            let st = h.win.inner.state.borrow();
+                            st.tabs.get("Code.md").is_some_and(|tab| {
+                                tab.editing
+                                    && tab.edit_view.is_mapped()
+                                    && tab.edit_view.width() > 200
+                            })
+                        }),
+                        "Code.md edit view should be mapped with non-zero width"
+                    );
                     pump_ms(100);
                     let edit_line_heights = {
                         let st = h.win.inner.state.borrow();

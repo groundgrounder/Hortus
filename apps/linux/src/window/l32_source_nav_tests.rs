@@ -328,11 +328,20 @@ fn l32_a2_mermaid_nodes_from_reading_focus_and_live_preview() {
                 .clone()
         };
         let (canvas, x, y) = card.node_point_for_test("D").unwrap();
+        assert!(
+            pump_until(WAIT, || canvas.is_mapped()
+                && canvas.width() > 0
+                && canvas.height() > 0),
+            "mermaid canvas should be mapped with non-zero allocation"
+        );
         let mut mouse = XTestClient::connect();
         let (screen_x, screen_y) = mouse.widget_point_to_root(&canvas, x, y);
         mouse.click_at(screen_x, screen_y, pump_ms);
         assert!(!window.state.borrow().tabs["Diagrams.md"].editing);
-        pump_ms(420);
+        // 将光标移离节点并拉开超过 GTK 400 ms 双击合并窗口的间隔，
+        // 避免同坐标 Ctrl+单击被并成 n_press=2，也避免悬停提示残留遮挡点击。
+        mouse.move_pointer(screen_x, (screen_y - 300).max(8));
+        pump_ms(650);
         diagram_click((canvas, x, y));
         assert!(pump_until(WAIT, || source_line(window, "Diagrams.md", 16)));
         assert!(window.state.borrow().tabs["Diagrams.md"].editing);
@@ -375,6 +384,12 @@ fn l32_a2_mermaid_nodes_from_reading_focus_and_live_preview() {
 }
 
 fn diagram_click((canvas, x, y): (gtk4::DrawingArea, f32, f32)) {
+    assert!(
+        pump_until(WAIT, || canvas.is_mapped()
+            && canvas.width() > 0
+            && canvas.height() > 0),
+        "mermaid canvas should be mapped with non-zero allocation"
+    );
     let mut mouse = XTestClient::connect();
     let (x, y) = mouse.widget_point_to_root(&canvas, x, y);
     mouse.ctrl_click_at(x, y, pump_ms);
