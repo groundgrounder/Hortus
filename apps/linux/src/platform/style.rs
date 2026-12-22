@@ -610,10 +610,6 @@ pub(crate) const BASE_CSS: &str = r#"
     color: @accent_color;
 }
 
-.hortus-completion-popover {
-    min-width: 300px;
-}
-
 .hortus-completion-panel {
     background-color: @popover_bg_color;
     border: 1px solid alpha(currentColor, 0.12);

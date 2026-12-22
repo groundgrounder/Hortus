@@ -208,6 +208,17 @@ pub(crate) fn cached_inline_code_pills_for_test(
 }
 
 #[cfg(test)]
+pub(crate) fn cached_callout_cards_for_test(
+    cache: &CachedOverlayGeometry,
+) -> Vec<(i32, i32, CalloutKind)> {
+    cache
+        .callout_cards
+        .iter()
+        .map(|c| (c.y_top_buf, c.y_bot_buf, c.kind))
+        .collect()
+}
+
+#[cfg(test)]
 pub(crate) fn cached_overlay_counts_for_test(
     cache: &CachedOverlayGeometry,
 ) -> (usize, usize, usize) {

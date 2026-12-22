@@ -39,6 +39,32 @@ const MIN_COLUMN_WIDTH_PX: i32 = 160;
 const RESIZE_REFRESH_DEBOUNCE_MS: u64 = 180;
 const CODE_IDLE_SYNC_DEBOUNCE_MS: u64 = 1200;
 
+#[cfg(test)]
+thread_local! {
+    static INLINE_FOCUS_REGRAB_COUNT: Cell<usize> = const { Cell::new(0) };
+    static BLOCK_MOVE_OVERLAY_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_inline_focus_regrab_probe_for_test() {
+    INLINE_FOCUS_REGRAB_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn inline_focus_regrab_count_for_test() -> usize {
+    INLINE_FOCUS_REGRAB_COUNT.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_block_move_overlay_probe_for_test() {
+    BLOCK_MOVE_OVERLAY_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn block_move_overlay_count_for_test() -> usize {
+    BLOCK_MOVE_OVERLAY_COUNT.with(Cell::get)
+}
+
 mod inline_code;
 mod inline_table;
 mod prepare;
@@ -1112,7 +1138,13 @@ impl LivePreviewBlocksController {
             // 用户已把焦点移到编辑宿主以外的控件。
             return true;
         }
-        tv.is_mapped() && tv.grab_focus()
+        if tv.is_mapped() {
+            #[cfg(test)]
+            INLINE_FOCUS_REGRAB_COUNT.with(|c| c.set(c.get() + 1));
+            tv.grab_focus()
+        } else {
+            false
+        }
     }
 
     pub(crate) fn active_inline_caret_y(&self, scrolled: &gtk4::ScrolledWindow) -> Option<f64> {
@@ -1986,6 +2018,17 @@ impl LivePreviewBlocksController {
             .blocks
             .iter()
             .filter_map(|b| b.embed_card.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn diagram_cards(&self) -> Vec<DiagramCard> {
+        self.inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .filter_map(|b| b.diagram_card.clone())
             .collect()
     }
 
@@ -2943,6 +2986,8 @@ impl LivePreviewBlocksController {
             slot.set_visible(true);
             if is_child_of_view(&view, &slot) {
                 if last_pos != Some(pos) {
+                    #[cfg(test)]
+                    BLOCK_MOVE_OVERLAY_COUNT.with(|c| c.set(c.get() + 1));
                     view.move_overlay(&slot, pos.0, pos.1);
                 }
             } else {
@@ -3227,6 +3272,8 @@ impl LivePreviewBlocksController {
             slot.set_child_y_offset(top - y);
             let position = (x, y);
             if previous != Some(position) {
+                #[cfg(test)]
+                BLOCK_MOVE_OVERLAY_COUNT.with(|c| c.set(c.get() + 1));
                 view.move_overlay(&slot, x, y);
                 moved.push((id, position));
             }

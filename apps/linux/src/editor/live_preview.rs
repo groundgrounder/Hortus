@@ -15,6 +15,8 @@ use crate::editor::live_preview_math::{
     inline_math_for_line, measure_dollar_and_baseline, quantize_math_extra_px,
     remove_pooled_math_tags_on_range, shift_inline_math_for_delete, shift_inline_math_for_insert,
 };
+#[cfg(test)]
+use crate::editor::live_preview_overlay::cached_callout_cards_for_test;
 use crate::editor::live_preview_overlay::{
     CachedOverlayGeometry, draw_live_preview_overlay_cached, sample_live_preview_overlay_cache,
 };
@@ -58,6 +60,40 @@ pub(crate) const PROTECTED_BLOCK_MASK: u32 = MASK_CODE_BLOCK | MASK_FENCED_CODE 
 const LARGE_RANGE_LINE_THRESHOLD: usize = 64;
 const MAX_LIST_TAG_POOL: usize = 96;
 const MAX_PREFIX_WIDTH_CACHE: usize = 512;
+
+#[cfg(test)]
+thread_local! {
+    static TYPOGRAPHY_FULL_SCAN_COUNT: Cell<usize> = const { Cell::new(0) };
+    static INLINE_MATH_REFRESH_LINES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static LAST_MATH_SLOT_WIDTH: Cell<i32> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_live_preview_probes_for_test() {
+    TYPOGRAPHY_FULL_SCAN_COUNT.with(|c| c.set(0));
+    INLINE_MATH_REFRESH_LINES.with(|log| log.borrow_mut().clear());
+    LAST_MATH_SLOT_WIDTH.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn typography_full_scan_count_for_test() -> usize {
+    TYPOGRAPHY_FULL_SCAN_COUNT.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn inline_math_refresh_lines_for_test() -> Vec<(usize, usize)> {
+    INLINE_MATH_REFRESH_LINES.with(|log| log.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_math_slot_width_probe_for_test() {
+    LAST_MATH_SLOT_WIDTH.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn last_math_slot_width_for_test() -> i32 {
+    LAST_MATH_SLOT_WIDTH.with(Cell::get)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineDecoration {
@@ -962,6 +998,22 @@ impl LivePreviewController {
     /// 立即清空所有缓存的行内公式并清理其占位标签。
     pub fn clear_inline_math(&self) {
         self.set_inline_math(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub fn preedit_listener_count_for_test(&self) -> usize {
+        self.inner.state.borrow().preedit_listeners.len()
+    }
+
+    #[cfg(test)]
+    pub fn callout_cards_for_test(&self) -> Vec<(i32, i32, crate::platform::callout::CalloutKind)> {
+        let st = self.inner.state.borrow();
+        cached_callout_cards_for_test(&st.overlay_cache)
+    }
+
+    #[cfg(test)]
+    pub fn inline_math_items_for_test(&self) -> Vec<EditInlineMathItem> {
+        self.inner.state.borrow().inline_math.clone()
     }
 
     #[cfg(test)]
@@ -1928,6 +1980,8 @@ impl LivePreviewController {
         first_line: usize,
         last_line: usize,
     ) {
+        #[cfg(test)]
+        INLINE_MATH_REFRESH_LINES.with(|log| log.borrow_mut().push((first_line, last_line)));
         let total_lines = buffer.line_count().max(1) as usize;
         let f0 = first_line.min(total_lines - 1);
         let f1 = last_line.min(total_lines - 1);
@@ -2498,6 +2552,10 @@ impl LivePreviewController {
             return;
         };
         let total_lines = buffer.line_count().max(1) as usize;
+        #[cfg(test)]
+        if first_line == 0 && last_line.saturating_add(1) >= total_lines {
+            TYPOGRAPHY_FULL_SCAN_COUNT.with(|c| c.set(c.get() + 1));
+        }
         let f0 = first_line.min(total_lines - 1);
         let f1 = last_line.min(total_lines - 1);
         if f1 < f0 {
@@ -3269,6 +3327,8 @@ fn apply_line_math_tags(
         };
         let (dollar_w, _, _) = get_cached_dollar_metrics(view, dollar_metrics_cache, lvl);
         let slot_w = compute_math_slot_width_px(math, col_w);
+        #[cfg(test)]
+        LAST_MATH_SLOT_WIDTH.with(|c| c.set(slot_w));
         *max_cached_math_w = (*max_cached_math_w).max(slot_w);
         let q_px = quantize_math_extra_px(slot_w, dollar_w);
         if let Some(tag) = get_or_create_math_w_tag(buffer, math_w_pool, q_px) {

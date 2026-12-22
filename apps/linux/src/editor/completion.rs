@@ -117,7 +117,7 @@ impl LinkCompletion {
         let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         panel.add_css_class("hortus-completion-popover");
         panel.add_css_class("hortus-completion-panel");
-        panel.set_halign(gtk4::Align::Start);
+        panel.set_halign(gtk4::Align::Fill);
         panel.set_valign(gtk4::Align::Start);
         panel.set_can_focus(false);
         panel.set_focusable(false);
@@ -208,6 +208,30 @@ impl LinkCompletion {
     #[cfg(test)]
     pub fn is_preedit_active(&self) -> bool {
         self.inner.preedit_active.get()
+    }
+
+    #[cfg(test)]
+    pub fn popover_layout_for_test(&self) -> Option<(i32, i32, i32)> {
+        let overlay = self.inner.overlay.upgrade()?;
+        Some((
+            self.inner.panel.margin_start(),
+            self.inner.panel.width(),
+            overlay.width(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn popover_horizontal_bounds_for_test(&self) -> Option<(f64, f64, i32)> {
+        let overlay = self.inner.overlay.upgrade()?;
+        let origin = self
+            .inner
+            .panel
+            .compute_point(&overlay, &gtk4::graphene::Point::new(0.0, 0.0))?;
+        Some((
+            f64::from(origin.x()),
+            f64::from(self.inner.panel.width()),
+            overlay.width(),
+        ))
     }
 
     pub fn teardown(&self) {
@@ -657,9 +681,11 @@ impl LinkCompletion {
             .unwrap_or(point_bottom);
         let item_count = inner.state.borrow().items.len().clamp(1, 8) as i32;
         let est_height = (14 + item_count * 42).clamp(56, 240);
+        let overlay_w = overlay.width();
         let overlay_h = overlay.height().max(est_height);
-        let width = overlay.width().clamp(1, 320);
-        let margin_start = (point_bottom.x().max(0.0) as i32).min((overlay.width() - width).max(0));
+        let width = overlay_w.clamp(1, 320);
+        let margin_start = (point_bottom.x().max(0.0) as i32).min((overlay_w - width).max(0));
+        let margin_end = (overlay_w - width - margin_start).max(0);
         let below_y = point_bottom.y().max(0.0) as i32;
         let top_y = point_top.y().max(0.0) as i32;
         let margin_top = if below_y + est_height > overlay_h && top_y >= est_height {
@@ -672,6 +698,9 @@ impl LinkCompletion {
         }
         if inner.panel.margin_start() != margin_start {
             inner.panel.set_margin_start(margin_start);
+        }
+        if inner.panel.margin_end() != margin_end {
+            inner.panel.set_margin_end(margin_end);
         }
         if inner.panel.margin_top() != margin_top {
             inner.panel.set_margin_top(margin_top);
