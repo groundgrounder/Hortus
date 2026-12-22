@@ -141,12 +141,12 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         static let panels = [leftPanel, rightPanel]
     }
 
-    private static let buttonSize: CGFloat = ChromeMetrics.topbarTabHeight
-    private static let leftInterItemGap: CGFloat = 4
-    private static let rightInterItemGap: CGFloat = 8
-    private static let addItemSpacing: CGFloat = 8
-    private static let leadingTrafficLightX: CGFloat = 96
-    private static let trailingEdgeInset: CGFloat = 8
+    nonisolated private static let buttonSize: CGFloat = ChromeMetrics.topbarTabHeight
+    nonisolated static let defaultCustomItemViewerPadding: CGFloat = 8
+    nonisolated private static let rightMinimumItemGap: CGFloat = 8
+    nonisolated private static let addItemSpacing: CGFloat = 8
+    nonisolated private static let leadingTrafficLightX: CGFloat = 96
+    nonisolated private static let trailingEdgeInset: CGFloat = 8
 
     private weak var splitViewController: VaultSplitViewController?
     private weak var application: ApplicationWorkspace?
@@ -186,6 +186,12 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
     var systemContrast: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
     private var isSynchronizing = false
     private var deferredSyncScheduled = false
+    private var cachedCustomItemViewerPadding: CGFloat?
+    private static let maxViewerPaddingSampleRetries = 8
+    private var viewerPaddingSampleRetries = 0
+    #if DEBUG
+    var customItemViewerPaddingOverrideForTesting: CGFloat?
+    #endif
 
     private struct DesiredState {
         let leftShown: Bool
@@ -204,6 +210,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         let needsPostLayoutSlotSync: Bool
         let isReading: Bool
         let isSourceMode: Bool
+        let compactLeft: Bool
     }
 
     init(
@@ -271,6 +278,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             removeWindowObservers()
             observedWindow = window
             lastDisplayMode = toolbar.displayMode
+            viewerPaddingSampleRetries = 0
             updateWindowActiveState(window.isKeyWindow)
             let names: [Notification.Name] = [
                 NSWindow.didBecomeKeyNotification,
@@ -375,6 +383,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             if lastDisplayMode != toolbar.displayMode {
                 lastDisplayMode = toolbar.displayMode
                 displayModeChanged = true
+                viewerPaddingSampleRetries = 0
                 (window.windowController as? VaultWindowController)?.updateMinimumFrameSize()
             }
             updateWindowActiveState(window.isKeyWindow)
@@ -384,60 +393,181 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         reconcileToolbarItems(desired)
         updateDynamicButtonStates(desired)
         let editorTabsWidthChanged = updateHostWidths(desired)
+        let paddingSample = sampleCustomItemViewerPadding()
         ApplicationWorkspace.syncToolbarItemLabels(
             in: toolbar, isReading: desired.isReading,
-            compactLeft: desired.leftShown && desired.leftWidth < 200 && toolbar.displayMode == .iconAndLabel
+            compactLeft: desired.compactLeft
         )
-        if desired.needsPostLayoutSlotSync || displayModeChanged || (editorTabsWidthChanged && !desired.paneSlots.isEmpty) {
+        if desired.needsPostLayoutSlotSync || displayModeChanged || paddingSample.changed
+            || paddingSample.needsRetry
+            || (editorTabsWidthChanged && !desired.paneSlots.isEmpty) {
             scheduleDeferredSynchronize()
         }
     }
 
-    // MARK: - 预算与宽度计算（仅依赖永久锚点 `left-panel` / `right-panel`，零阈值正反馈）
+    // MARK: - 预算与宽度计算（仅依赖永久锚点 `left-panel` / `right-panel`，自适应实测容器水平内边距）
 
-    private func estimatedLabelWidth(_ text: String) -> CGFloat {
-        guard toolbar.displayMode == .iconAndLabel, !text.isEmpty else { return 0 }
+    nonisolated static func estimatedLabelWidth(_ text: String, displayMode: NSToolbar.DisplayMode) -> CGFloat {
+        guard displayMode == .iconAndLabel, !text.isEmpty else { return 0 }
         let font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        return ceil((text as NSString).size(withAttributes: [.font: font]).width) + 8
+        return ceil((text as NSString).size(withAttributes: [.font: font]).width) + 18
     }
 
-    private func leftFixedChromeWidth() -> CGFloat {
-        let estimatedSlot = max(Self.buttonSize, estimatedLabelWidth(L10n.string("Left Sidebar")))
-        let fallback = Self.leadingTrafficLightX + estimatedSlot + Self.leftInterItemGap
-        guard observedWindow != nil,
-              let panelButton = buttons[ItemID.leftPanel],
-              panelButton.window != nil else {
+    nonisolated static func measuredViewerPadding(
+        containerWidth: CGFloat,
+        hostWidth: CGFloat,
+        displayMode: NSToolbar.DisplayMode,
+        label: String
+    ) -> CGFloat? {
+        guard hostWidth > 1, containerWidth >= hostWidth - 0.5 else { return nil }
+        // 标签模式下短胶囊可能被文字标签撑宽容器，仅在宿主足够宽时采样，避免把标签宽度误计为容器内边距。
+        if displayMode == .iconAndLabel, !label.isEmpty {
+            let minNonLabelWidth = estimatedLabelWidth(label, displayMode: displayMode) + 16
+            guard hostWidth >= minNonLabelWidth else { return nil }
+        }
+        let delta = max(0, ceil(containerWidth - hostWidth))
+        return delta <= 24 ? delta : nil
+    }
+
+    nonisolated static func fixedChromeWidth(
+        region: Region,
+        displayMode: NSToolbar.DisplayMode,
+        measuredPanelAnchorExtent: CGFloat?,
+        viewerPadding: CGFloat,
+        compactLeft: Bool = false,
+        panelLabelText: String? = nil
+    ) -> CGFloat {
+        let resolvedLabel: String = panelLabelText ?? {
+            switch region {
+            case .left: compactLeft ? L10n.string("Sidebar") : L10n.string("Left Sidebar")
+            case .right: L10n.string("Right Sidebar")
+            }
+        }()
+        let estimatedSlot = max(Self.buttonSize, estimatedLabelWidth(resolvedLabel, displayMode: displayMode))
+        let leading = region == .left ? Self.leadingTrafficLightX : Self.trailingEdgeInset
+        // 右侧在移除 right-add 或紧贴分隔符时 AppKit 会将 right-panel 向左收紧约 5 pt，保留至少 8 pt 间距避免越界或溢出。
+        let effectivePadding = region == .right ? max(Self.rightMinimumItemGap, viewerPadding) : viewerPadding
+        let fallback = leading + estimatedSlot + effectivePadding
+        guard let anchor = measuredPanelAnchorExtent else {
             return fallback
         }
-        let container = panelButton.superview ?? panelButton
-        let rect = container.convert(container.bounds, to: nil)
-        guard rect.minX >= 60, rect.maxX >= 110, rect.maxX <= 240 else {
-            return fallback
+        let measured = anchor + effectivePadding
+        return displayMode == .iconAndLabel ? max(measured, fallback - 4) : measured
+    }
+
+    nonisolated static func addButtonReservation(
+        displayMode: NSToolbar.DisplayMode,
+        addLabelText: String? = nil
+    ) -> CGFloat {
+        let resolvedLabel = addLabelText ?? L10n.string("Add")
+        let addSlot = max(ToolbarToolSwitcherLayout.addButtonWidth, estimatedLabelWidth(resolvedLabel, displayMode: displayMode))
+        return addSlot + Self.addItemSpacing
+    }
+
+    private func resolvedCustomItemViewerPadding() -> CGFloat {
+        #if DEBUG
+        if let override = customItemViewerPaddingOverrideForTesting {
+            return max(0, override)
         }
-        let measured = rect.maxX + Self.leftInterItemGap
-        return toolbar.displayMode == .iconAndLabel ? max(measured, fallback - 4) : measured
+        #endif
+        return cachedCustomItemViewerPadding ?? Self.defaultCustomItemViewerPadding
+    }
+
+    private func isAdjacentToFlexibleSpace(_ id: NSToolbarItem.Identifier) -> Bool {
+        let items = toolbar.items
+        guard let index = items.firstIndex(where: { $0.itemIdentifier == id }) else { return false }
+        if index > 0 && items[index - 1].itemIdentifier == .flexibleSpace { return true }
+        if index + 1 < items.count && items[index + 1].itemIdentifier == .flexibleSpace { return true }
+        return false
+    }
+
+    private func sampleCustomItemViewerPadding() -> (changed: Bool, needsRetry: Bool) {
+        guard observedWindow != nil else { return (false, false) }
+        #if DEBUG
+        if customItemViewerPaddingOverrideForTesting != nil { return (false, false) }
+        #endif
+        var measuredValues: [CGFloat] = []
+        var sawUnlaidOutCandidate = false
+        for id in [ItemID.leftTools, ItemID.rightTools, ItemID.editorTabs] {
+            // 紧邻 .flexibleSpace 的项会被 AppKit 裁剪单侧容器内边距，不用于采样基准。
+            guard !isAdjacentToFlexibleSpace(id),
+                  let host = hostViews[id] else { continue }
+            guard host.window != nil,
+                  let container = host.superview,
+                  host.bounds.width > 1,
+                  container.bounds.height > 1 else {
+                sawUnlaidOutCandidate = true
+                continue
+            }
+            let label = itemsByID[id]?.label ?? ""
+            if let value = Self.measuredViewerPadding(
+                containerWidth: container.bounds.width,
+                hostWidth: host.bounds.width,
+                displayMode: toolbar.displayMode,
+                label: label
+            ) {
+                measuredValues.append(value)
+            }
+        }
+        guard let next = measuredValues.max() else {
+            if cachedCustomItemViewerPadding == nil, sawUnlaidOutCandidate,
+               viewerPaddingSampleRetries < Self.maxViewerPaddingSampleRetries {
+                viewerPaddingSampleRetries += 1
+                return (false, true)
+            }
+            return (false, false)
+        }
+        viewerPaddingSampleRetries = 0
+        if cachedCustomItemViewerPadding != next {
+            cachedCustomItemViewerPadding = next
+            return (true, false)
+        }
+        return (false, false)
+    }
+
+    private func estimatedLabelWidth(_ text: String) -> CGFloat {
+        Self.estimatedLabelWidth(text, displayMode: toolbar.displayMode)
+    }
+
+    private func leftFixedChromeWidth(compactLeft: Bool = false) -> CGFloat {
+        let anchor: CGFloat? = {
+            guard observedWindow != nil,
+                  let panelButton = buttons[ItemID.leftPanel],
+                  panelButton.window != nil else { return nil }
+            let container = panelButton.superview ?? panelButton
+            let rect = container.convert(container.bounds, to: nil)
+            guard rect.minX >= 60, rect.maxX >= 110, rect.maxX <= 240 else { return nil }
+            return rect.maxX
+        }()
+        return Self.fixedChromeWidth(
+            region: .left,
+            displayMode: toolbar.displayMode,
+            measuredPanelAnchorExtent: anchor,
+            viewerPadding: resolvedCustomItemViewerPadding(),
+            compactLeft: compactLeft
+        )
     }
 
     private func rightFixedChromeWidth(windowWidth: CGFloat) -> CGFloat {
-        let estimatedSlot = max(Self.buttonSize, estimatedLabelWidth(L10n.string("Right Sidebar")))
-        let fallback = Self.trailingEdgeInset + estimatedSlot + Self.rightInterItemGap
-        guard observedWindow != nil,
-              let panelButton = buttons[ItemID.rightPanel],
-              panelButton.window != nil else {
-            return fallback
-        }
-        let container = panelButton.superview ?? panelButton
-        let rect = container.convert(container.bounds, to: nil)
-        guard rect.maxX >= windowWidth - 28, rect.maxX <= windowWidth + 4, rect.minX > 0 else {
-            return fallback
-        }
-        let measured = (windowWidth - rect.minX) + Self.rightInterItemGap
-        return toolbar.displayMode == .iconAndLabel ? max(measured, fallback - 4) : measured
+        let anchor: CGFloat? = {
+            guard observedWindow != nil,
+                  let panelButton = buttons[ItemID.rightPanel],
+                  panelButton.window != nil else { return nil }
+            let container = panelButton.superview ?? panelButton
+            let rect = container.convert(container.bounds, to: nil)
+            guard rect.maxX >= windowWidth - 28, rect.maxX <= windowWidth + 4, rect.minX > 0 else { return nil }
+            return windowWidth - rect.minX
+        }()
+        return Self.fixedChromeWidth(
+            region: .right,
+            displayMode: toolbar.displayMode,
+            measuredPanelAnchorExtent: anchor,
+            viewerPadding: resolvedCustomItemViewerPadding()
+        )
     }
 
     private func addButtonReservation() -> CGFloat {
-        let addSlot = max(ToolbarToolSwitcherLayout.addButtonWidth, estimatedLabelWidth(L10n.string("Add")))
-        return addSlot + Self.addItemSpacing
+        Self.addButtonReservation(displayMode: toolbar.displayMode)
     }
 
     private func computeDesiredState() -> DesiredState {
@@ -476,18 +606,17 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         let leftGroups = leftShown ? (layout?.availableGroups(in: .left) ?? []) : []
         let rightGroups = rightShown ? (layout?.availableGroups(in: .right) ?? []) : []
         let addReservation = addButtonReservation()
+        let compactLeft = leftShown && leftWidth < 200 && toolbar.displayMode == .iconAndLabel
+        // 标签模式下工具宿主容器宽度至少等于本地化 "Tools" 标签宽度，避免窄栏挂载短胶囊后被系统裁入 » 溢出。
+        let minToolsSlot = max(Self.buttonSize, estimatedLabelWidth(L10n.string("Tools")))
 
         let leftResolution: ToolbarToolSwitcherLayout.Resolution? = leftGroups.isEmpty ? nil : {
-            var budget = ToolbarToolSwitcherLayout.availableWidth(
+            let budget = ToolbarToolSwitcherLayout.availableWidth(
                 for: .left,
                 sidebarWidth: leftWidth,
-                fixedChromeWidth: leftFixedChromeWidth()
+                fixedChromeWidth: leftFixedChromeWidth(compactLeft: compactLeft)
             )
-            // 图标模式下原生容器已包含按钮的右侧间距，窄栏可收回重复预留的间距。
-            if toolbar.displayMode == .iconOnly && budget < Self.buttonSize {
-                budget = min(Self.buttonSize, budget + Self.leftInterItemGap)
-            }
-            guard budget >= Self.buttonSize else { return nil }
+            guard budget >= minToolsSlot else { return nil }
             return ToolbarToolSwitcherLayout.resolve(
                 availableWidth: budget,
                 groupedTools: leftGroups.map(\.tabs),
@@ -503,7 +632,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
                 sidebarWidth: rightWidth,
                 fixedChromeWidth: rightFixedChromeWidth(windowWidth: windowWidth)
             )
-            guard budget >= Self.buttonSize else { return nil }
+            guard budget >= minToolsSlot else { return nil }
             return ToolbarToolSwitcherLayout.resolve(
                 availableWidth: budget,
                 groupedTools: rightGroups.map(\.tabs),
@@ -523,7 +652,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         let isReading = document?.reading ?? true
         let isSourceMode = document?.sourceMode ?? false
 
-        let centerLeading = leftShown ? (leftWidth + 12) : (leftFixedChromeWidth() + 8)
+        let centerLeading = leftShown ? (leftWidth + 12) : (leftFixedChromeWidth(compactLeft: compactLeft) + 8)
         let centerTrailing = windowWidth - (rightShown ? (rightWidth + 12) : (rightFixedChromeWidth(windowWidth: windowWidth) + 8))
         let centerSpan = max(0, centerTrailing - centerLeading)
         let sourceSlot: CGFloat = showsSourceMode
@@ -627,7 +756,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             paneSlots: paneSlots,
             needsPostLayoutSlotSync: needsPostLayoutSlotSync,
             isReading: isReading,
-            isSourceMode: isSourceMode
+            isSourceMode: isSourceMode,
+            compactLeft: compactLeft
         )
     }
 

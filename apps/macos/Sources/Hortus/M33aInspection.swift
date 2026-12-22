@@ -441,6 +441,7 @@ enum M33aInspection {
                 "platter_center_delta": entry.platter.map { abs(geometry($0).midX - entry.frame.midX) as Any } ?? NSNull(),
                 "label_frame": labelRect.map(toRectDict) ?? NSNull(),
                 "label_center_delta": labelRect.map { abs($0.midX - entry.frame.midX) as Any } ?? NSNull(),
+                "label_container_center_delta": labelRect.map { abs($0.midX - entry.containerRect.midX) as Any } ?? NSNull(),
                 "control_center_delta": abs(entry.containerRect.midX - entry.frame.midX),
                 "chevrons": entry.elements.filter { $0.identifier?.rawValue.hasSuffix("-chevron") == true }.count,
                 "group_dividers": entry.elements.filter { $0.identifier?.rawValue.hasPrefix("toolbar-group-divider-") == true }.count,
