@@ -3066,6 +3066,9 @@ impl LivePreviewBlocksController {
             st.viewport_w = width;
             st.viewport_h = height;
             st.content_w = col_w;
+            if let Some(bar) = &st.table_action_bar {
+                bar.sync_column_width(col_w);
+            }
             let mut slot_changed = false;
             let mut has_mounted = false;
             for blk in &st.blocks {

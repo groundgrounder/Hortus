@@ -1635,8 +1635,8 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 }
                 assert_eq!(
                     toggle_buttons.len(),
-                    3,
-                    "folder HeaderBar must have exactly 3 top-level ToggleButtons: left, source_mode, right"
+                    2,
+                    "folder chrome must contain the source and editing mode controls once each"
                 );
 
                 // 7. 保留 Agent 卡片风（未改为细线风）

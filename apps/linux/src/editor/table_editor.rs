@@ -1277,6 +1277,7 @@ fn is_cursor_on_last_display_line(tv: &gtk4::TextView) -> bool {
 #[derive(Clone)]
 pub struct TableFloatingActionBar {
     root: gtk4::Box,
+    groups: gtk4::FlowBox,
     btn_row_above: gtk4::Button,
     btn_row_below: gtk4::Button,
     btn_row_delete: gtk4::Button,
@@ -1427,6 +1428,7 @@ impl TableFloatingActionBar {
 
         Self {
             root,
+            groups,
             btn_row_above,
             btn_row_below,
             btn_row_delete,
@@ -1439,6 +1441,17 @@ impl TableFloatingActionBar {
             btn_edit_source,
             suppress_align_signal,
         }
+    }
+
+    pub(crate) fn sync_column_width(&self, width: i32) {
+        let compact = width < 420;
+        self.groups
+            .set_max_children_per_line(if compact { 1 } else { 3 });
+        self.root.set_orientation(if compact {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
     }
 
     pub fn widget(&self) -> &gtk4::Box {

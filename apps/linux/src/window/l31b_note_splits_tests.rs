@@ -70,6 +70,7 @@ fn l31b_capacity_alignment_controls_and_screenshots() {
             .center_splits
             .capacity(f64::from(window.center_splits.root.width()))
             >= 4));
+        shot(window, "05-sidebar-slots");
         let gamma = note(window, "Gamma.md", "# Gamma\n\nThree visible notes.\n");
         window.split_note_page(&gamma, window.center_splits.focused_pane.get());
         wait_for_panes(window, 3);
@@ -78,7 +79,6 @@ fn l31b_capacity_alignment_controls_and_screenshots() {
         assert_eq!(window.tab_overview.card_count(), 3);
         shot(window, "04-tab-overview");
         window.set_tab_overview_open(false);
-        shot(window, "05-sidebar-slots");
 
         let delta = note(window, "Delta.md", "# Delta\n\nFourth pane.\n");
         window.split_note_page(&delta, window.center_splits.focused_pane.get());
@@ -168,7 +168,7 @@ fn l31b_visible_inline_editor_is_preserved_and_transfer_keeps_session() {
                 tab.session.as_ref().unwrap()
             ));
         }
-        window.open_note_at("Code.md", None);
+        window.open_note_at("Code.md", Some("Below".into()));
         assert_eq!(window.active_tab_path().as_deref(), Some("Code.md"));
         assert_eq!(window.note_page_count(), 3);
         window.close_note_page(&beta);
@@ -203,7 +203,8 @@ fn l31b_background_reading_uses_pane_width_and_restores_topology() {
         wait_for_panes(window, 2);
         window.left_split.set_show_sidebar(false);
         window.right_split.set_show_sidebar(false);
-        assert!(pump_until(WAIT, || window.center_splits.root.width() > 1300));
+        assert!(pump_until(WAIT, || window.center_splits.root.width()
+            == window.left_split.width()));
         let splitter = window
             .center_splits
             .root
@@ -407,6 +408,8 @@ fn l31b_edit_blocks_follow_one_step_narrowing() {
         let window = &win.inner;
         window.left_split.set_show_sidebar(false);
         window.right_split.set_show_sidebar(false);
+        assert!(pump_until(WAIT, || window.center_splits.root.width()
+            == window.left_split.width()));
         let beta = note(window, "Beta.md", "# Wide pane\n");
         let first = window.center_splits.focused_pane.get();
         window.split_note_page(&beta, first);
@@ -491,6 +494,33 @@ fn l31b_edit_blocks_follow_one_step_narrowing() {
             wide.0, wide.1
         );
         blocks.commit_and_close_inline_editors(false);
+        close_test_window(win);
+    });
+}
+
+#[test]
+fn l31b_focus_switch_preserves_both_visible_toolbars_and_active_target() {
+    with_note_window("L31bFocus", |win| {
+        let window = &win.inner;
+        let alpha = note(window, "Alpha.md", "# Alpha\n\nFirst visible editor.\n");
+        window.switch_edit_mode();
+        let beta = note(window, "Beta.md", "# Beta\n\nSecond visible editor.\n");
+        window.switch_edit_mode();
+        window.split_note_page(&beta, window.center_splits.focused_pane.get());
+        wait_for_panes(window, 2);
+        window.select_note_page(&alpha);
+        assert_eq!(window.active_tab_path().as_deref(), Some("Alpha.md"));
+        let alpha_tab = window.state.borrow().tabs["Alpha.md"].tab_id;
+        let beta_tab = window.state.borrow().tabs["Beta.md"].tab_id;
+        assert!(window.visible_tab_ids().contains(&alpha_tab));
+        assert!(window.visible_tab_ids().contains(&beta_tab));
+        window.select_note_page(&beta);
+        assert_eq!(window.active_tab_path().as_deref(), Some("Beta.md"));
+        let gamma = note(window, "Gamma.md", "# Gamma\n");
+        assert_eq!(
+            window.pane_of_page(&gamma).unwrap().id,
+            window.center_splits.focused_pane.get()
+        );
         close_test_window(win);
     });
 }
