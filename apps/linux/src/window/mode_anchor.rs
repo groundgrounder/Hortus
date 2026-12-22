@@ -324,10 +324,12 @@ impl EditAnchorGuard {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn follow(
         self: &Rc<Self>,
         view: &gtk4::TextView,
         scrolled: &gtk4::ScrolledWindow,
+        host: &crate::platform::HortusEditHost,
         blocks: &LivePreviewBlocksController,
         anchor_char_off: usize,
         anchor: ModeSwitchAnchor,
@@ -351,19 +353,30 @@ impl EditAnchorGuard {
                     | EditAnchorMeasure::InlineTableCell { .. }
             ),
         });
-        self.reapply_with_blocks(view, &buffer, scrolled, Some(blocks));
+        let mapped = view.is_mapped() && view.width() > 0;
+        if mapped {
+            host.sync_margins_for_width(host.width());
+            self.reapply_with_blocks(view, &buffer, scrolled, Some(blocks));
+        }
         let weak = Rc::downgrade(self);
         let view = view.downgrade();
         let scrolled = scrolled.downgrade();
+        let host = host.downgrade();
         let blocks = blocks.downgrade();
         let source = glib::timeout_add_local(Duration::from_millis(24), move || {
             let Some(guard) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if let (Some(view), Some(scrolled), Some(blocks)) =
-                (view.upgrade(), scrolled.upgrade(), blocks.upgrade())
-            {
+            if let (Some(view), Some(scrolled), Some(host), Some(blocks)) = (
+                view.upgrade(),
+                scrolled.upgrade(),
+                host.upgrade(),
+                blocks.upgrade(),
+            ) {
                 let mapped = view.is_mapped() && view.width() > 0;
+                if !mapped {
+                    return glib::ControlFlow::Continue;
+                }
                 let focus_inline = guard
                     .active
                     .borrow()
@@ -377,6 +390,7 @@ impl EditAnchorGuard {
                         anchor.focus_inline = !finished;
                     }
                 }
+                host.sync_margins_for_width(host.width());
                 if guard.reapply_with_blocks(&view, &view.buffer(), &scrolled, Some(&blocks)) {
                     let pending =
                         blocks.has_pending_reposition() || blocks.has_pending_preparation();
@@ -605,12 +619,21 @@ pub(crate) fn launch_reading_dblclick_anchor_sync(
             (
                 tab.edit_view.clone(),
                 tab.edit_scrolled.clone(),
+                tab.edit_host.clone(),
                 tab.live_preview_blocks.clone(),
                 Rc::clone(&tab.mode_anchor),
             )
         });
-    if let Some((view, scrolled, blocks, guard)) = info {
-        guard.follow(&view, &scrolled, &blocks, anchor_char_off, anchor, measure);
+    if let Some((view, scrolled, host, blocks, guard)) = info {
+        guard.follow(
+            &view,
+            &scrolled,
+            &host,
+            &blocks,
+            anchor_char_off,
+            anchor,
+            measure,
+        );
     }
 }
 
@@ -634,6 +657,7 @@ pub(crate) fn launch_edit_anchor_sync(
                 tab.edit_view.clone(),
                 tab.edit_buffer.clone(),
                 tab.edit_scrolled.clone(),
+                tab.edit_host.clone(),
                 tab.live_preview_blocks.clone(),
                 Rc::clone(&tab.mode_anchor),
                 crate::core::utf16_offset_to_char_offset(
@@ -642,7 +666,7 @@ pub(crate) fn launch_edit_anchor_sync(
                 ),
             )
         });
-    let Some((view, buffer, scrolled, blocks, guard, char_off)) = info else {
+    let Some((view, buffer, scrolled, host, blocks, guard, char_off)) = info else {
         return;
     };
     let cursor = choose_edit_cursor_char(&buffer, &blocks, char_off, expand_block_at_anchor);
@@ -654,6 +678,7 @@ pub(crate) fn launch_edit_anchor_sync(
         guard.follow(
             &view,
             &scrolled,
+            &host,
             &blocks,
             char_off,
             anchor,

@@ -289,8 +289,9 @@ impl LinkCompletion {
                     let buffer = view.buffer();
                     let glyph = view.iter_location(&buffer.iter_at_mark(&buffer.get_insert()));
                     let viewport = view.visible_rect();
-                    if glyph.y() + glyph.height() <= viewport.y()
-                        || glyph.y() >= viewport.y() + viewport.height()
+                    if viewport.height() > 0
+                        && (glyph.y() + glyph.height() <= viewport.y()
+                            || glyph.y() >= viewport.y() + viewport.height())
                     {
                         Self::hide_inner(&inner);
                     }
@@ -628,7 +629,10 @@ impl LinkCompletion {
         }
         let rect = view.iter_location(&iter);
         let visible = view.visible_rect();
-        if rect.y() + rect.height() <= visible.y() || rect.y() >= visible.y() + visible.height() {
+        if visible.height() > 0
+            && (rect.y() + rect.height() <= visible.y()
+                || rect.y() >= visible.y() + visible.height())
+        {
             Self::hide_inner(inner);
             return;
         }

@@ -452,12 +452,14 @@ impl WindowInner {
             };
             let weak_view = edit_view.downgrade();
             let weak_scrolled = edit_scrolled.downgrade();
+            let weak_host = edit_host.downgrade();
             let weak_blocks = live_preview_blocks.downgrade();
             let weak_guard = Rc::downgrade(&mode_anchor);
             let current = move || {
                 Some((
                     weak_view.upgrade()?,
                     weak_scrolled.upgrade()?,
+                    weak_host.upgrade()?,
                     weak_blocks.upgrade()?,
                     weak_guard.upgrade()?,
                 ))
@@ -465,10 +467,11 @@ impl WindowInner {
             let navigate = current.clone();
             find.set_edit_navigation(
                 move |offset| {
-                    if let Some((view, scrolled, blocks, guard)) = navigate() {
+                    if let Some((view, scrolled, host, blocks, guard)) = navigate() {
                         guard.follow(
                             &view,
                             &scrolled,
+                            &host,
                             &blocks,
                             offset,
                             ModeSwitchAnchor::TOP,
@@ -477,13 +480,14 @@ impl WindowInner {
                     }
                 },
                 move || {
-                    if let Some((view, scrolled, blocks, guard)) = current() {
+                    if let Some((view, scrolled, host, blocks, guard)) = current() {
                         let (offset, anchor) =
                             capture_source_mode_anchor(&view, &view.buffer(), &scrolled, "");
                         view.grab_focus();
                         guard.follow(
                             &view,
                             &scrolled,
+                            &host,
                             &blocks,
                             offset,
                             anchor,

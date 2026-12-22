@@ -334,6 +334,7 @@ impl WindowInner {
                 tab.live_preview_blocks.is_table_editing(),
                 tab.edit_view.clone(),
                 tab.edit_scrolled.clone(),
+                tab.edit_host.clone(),
                 tab.live_preview_blocks.clone(),
                 Rc::clone(&tab.mode_anchor),
             )
@@ -351,6 +352,7 @@ impl WindowInner {
             is_editing_table_cell,
             view,
             scrolled,
+            host,
             blocks,
             anchor_guard,
         ) = snapshot;
@@ -373,7 +375,7 @@ impl WindowInner {
             } else {
                 crate::window::mode_anchor::EditAnchorMeasure::CursorTop
             };
-            anchor_guard.follow(&view, &scrolled, &blocks, offset, anchor, measure);
+            anchor_guard.follow(&view, &scrolled, &host, &blocks, offset, anchor, measure);
         }
 
         if !visible {

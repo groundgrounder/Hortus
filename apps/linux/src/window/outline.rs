@@ -219,7 +219,7 @@ impl WindowInner {
     pub fn scroll_to_utf16_offset(&self, note_path: &str, start_utf16: u64) {
         use crate::window::mode_anchor::{EditAnchorMeasure, ModeSwitchAnchor};
 
-        let (editing, reading, view, buffer, scrolled, blocks, guard, char_off) = {
+        let (editing, reading, view, buffer, scrolled, host, blocks, guard, char_off) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(note_path) else {
                 return;
@@ -230,6 +230,7 @@ impl WindowInner {
                 tab.edit_view.clone(),
                 tab.edit_buffer.clone(),
                 tab.edit_scrolled.clone(),
+                tab.edit_host.clone(),
                 tab.live_preview_blocks.clone(),
                 Rc::clone(&tab.mode_anchor),
                 utf16_offset_to_char_offset(&tab.edit_state.borrow().text, start_utf16 as usize),
@@ -248,6 +249,7 @@ impl WindowInner {
         guard.follow(
             &view,
             &scrolled,
+            &host,
             &blocks,
             iter.offset() as usize,
             ModeSwitchAnchor {

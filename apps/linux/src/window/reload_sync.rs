@@ -298,6 +298,7 @@ impl WindowInner {
             edit_state,
             edit_view,
             edit_scrolled,
+            edit_host,
             find,
             live_preview,
             live_preview_blocks,
@@ -316,6 +317,7 @@ impl WindowInner {
                     tab.edit_state.clone(),
                     tab.edit_view.clone(),
                     tab.edit_scrolled.clone(),
+                    tab.edit_host.clone(),
                     tab.find.clone(),
                     tab.live_preview.clone(),
                     tab.live_preview_blocks.clone(),
@@ -510,6 +512,7 @@ impl WindowInner {
             mode_anchor.follow(
                 &edit_view,
                 &edit_scrolled,
+                &edit_host,
                 &live_preview_blocks,
                 offset,
                 anchor,

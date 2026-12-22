@@ -73,6 +73,7 @@ fn l31_edit_b_01_navigation_and_user_scroll() {
         guard.follow(
             &editor.view,
             &editor.scrolled,
+            &editor.host,
             &editor.blocks,
             heading.offset() as usize,
             ModeSwitchAnchor {
