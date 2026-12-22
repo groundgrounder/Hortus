@@ -25,7 +25,7 @@ pub const API_PROVIDER_PRESETS: [ApiProviderPreset; 7] = [
         display_name: "DeepSeek",
         format: "openai",
         base_url: "https://api.deepseek.com/v1",
-        models: &["deepseek-chat", "deepseek-reasoner"],
+        models: &["deepseek-flash", "deepseek-v4-pro"],
         is_local: false,
     },
     ApiProviderPreset {
@@ -443,7 +443,7 @@ mod tests {
                 "DeepSeek",
                 "openai",
                 "https://api.deepseek.com/v1",
-                &["deepseek-chat", "deepseek-reasoner"][..],
+                &["deepseek-flash", "deepseek-v4-pro"][..],
                 false,
             ),
             (
