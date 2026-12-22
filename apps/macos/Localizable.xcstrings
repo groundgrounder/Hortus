@@ -10944,12 +10944,12 @@
         }
       }
     },
-    "Tool Step Limit": {
+    "Max Steps": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tool Step Limit"
+            "value": "Max Steps"
           }
         },
         "zh-Hans": {

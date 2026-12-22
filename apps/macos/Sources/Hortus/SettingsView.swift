@@ -777,6 +777,7 @@ private struct AgentSettingsView: View {
                         }
                     }
                 }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .onChange(of: advancedExpanded) { _, expanded in
                     guard expanded else { return }
                     Task { @MainActor in
@@ -1146,8 +1147,8 @@ private struct AgentSettingsView: View {
                         prompt: L10n.string("Optional")).frame(maxWidth: 120)
                 }
                 rowDivider
-                formRow(label: L10n.string("Tool Step Limit")) {
-                    apiTextField(L10n.string("Tool Step Limit"), text: apiBinding(\.maxSteps, default: "16"))
+                formRow(label: L10n.string("Max Steps")) {
+                    apiTextField(L10n.string("Max Steps"), text: apiBinding(\.maxSteps, default: "16"))
                         .frame(maxWidth: 120)
                 }
                 rowDivider
