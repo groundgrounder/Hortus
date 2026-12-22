@@ -5,6 +5,7 @@ import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -26,7 +27,11 @@ import io.github.groundgrounder.hortus.core.CoreEnvironment
 import io.github.groundgrounder.hortus.core.settings.LaunchExtras
 import io.github.groundgrounder.hortus.core.settings.ThemeMode
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.reader.ui.GlobalShortcut
 import io.github.groundgrounder.hortus.reader.ui.ReaderApp
+import io.github.groundgrounder.hortus.reader.ui.ShortcutKey
+import io.github.groundgrounder.hortus.reader.ui.androidKeyCodeToShortcutKey
+import io.github.groundgrounder.hortus.reader.ui.classifyGlobalShortcut
 import io.github.groundgrounder.hortus.ui.HortusTheme
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -44,6 +49,7 @@ class MainActivity : ComponentActivity() {
     internal val viewModel: ReaderViewModel by viewModels()
     internal var pendingIntentJob: Job? = null
         private set
+    private var shortcutHandler: ((GlobalShortcut) -> Boolean)? = null
     private var hasAccess by mutableStateOf(false)
     private var path by mutableStateOf("")
 
@@ -103,6 +109,7 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     hasAccess = hasAccess,
                     onRequestPermission = ::requestPermission,
+                    onRegisterShortcuts = { shortcutHandler = it },
                 )
             }
         }
@@ -169,6 +176,45 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         viewModel.setForeground(false)
         super.onPause()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            val key = androidKeyCodeToShortcutKey(event.keyCode)
+            if (key != ShortcutKey.ESCAPE) {
+                val shortcut = classifyGlobalShortcut(
+                    key = key,
+                    isKeyDown = true,
+                    repeatCount = event.repeatCount,
+                    isCtrl = event.isCtrlPressed,
+                    isMeta = event.isMetaPressed,
+                    isShift = event.isShiftPressed,
+                    isAlt = event.isAltPressed,
+                    isAnyComposing = viewModel.isAnyInputComposing,
+                )
+                if (shortcut != null && shortcutHandler?.invoke(shortcut) == true) {
+                    return true
+                }
+            }
+        }
+        val handled = super.dispatchKeyEvent(event)
+        if (handled) return true
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            val shortcut = classifyGlobalShortcut(
+                key = androidKeyCodeToShortcutKey(event.keyCode),
+                isKeyDown = true,
+                repeatCount = event.repeatCount,
+                isCtrl = event.isCtrlPressed,
+                isMeta = event.isMetaPressed,
+                isShift = event.isShiftPressed,
+                isAlt = event.isAltPressed,
+                isAnyComposing = viewModel.isAnyInputComposing,
+            )
+            if (shortcut == GlobalShortcut.ESCAPE && shortcutHandler?.invoke(shortcut) == true) {
+                return true
+            }
+        }
+        return false
     }
 
     override fun onStop() {

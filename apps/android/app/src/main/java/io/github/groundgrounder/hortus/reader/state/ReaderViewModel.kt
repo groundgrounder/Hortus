@@ -113,6 +113,10 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     private val _changesRevision = MutableStateFlow(0L)
     val changesRevision: StateFlow<Long> = _changesRevision.asStateFlow()
 
+    private val _sourceModeByPath = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val sourceModeByPath: StateFlow<Map<String, Boolean>> = _sourceModeByPath.asStateFlow()
+    private val sourceAnchors = mutableMapOf<String, Pair<Int, Int>>()
+
     val agentSession: AgentSessionController = AgentSessionController(
         services = services,
         stagingDirectory = ::agentStagingDirectory,
@@ -344,6 +348,8 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             _documentPanes.value = next
             _paneContents.value = _paneContents.value - path
             navigation.removePaths(setOf(path))
+            _sourceModeByPath.value = _sourceModeByPath.value - path
+            sourceAnchors.remove(path)
             documentRepository.closeTab(path)
             if (_readerState.value.content?.path == path) openRemainingTab()
         }
@@ -429,21 +435,28 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         DebugProbes.recordAction("scroll_source:$offset")
     }
 
-    fun startEditing() = startEditing(source = false)
+    val isAnyInputComposing: Boolean
+        get() = (editState.value.active && editState.value.field.composition != null) ||
+            agentSession.isInputComposing
 
-    fun toggleSourceEditing() {
-        if (!editorController.isActive) {
-            startEditing(source = true)
-        } else if (_readerState.value.content?.let { !it.isMmd && !it.isPlainText } == true) {
-            editorController.toggleSourceMode()
+    fun isSourceMode(content: NoteContent? = _readerState.value.content): Boolean = when {
+        content == null -> false
+        content.isMmd || content.isPlainText -> true
+        else -> _sourceModeByPath.value[content.path] == true
+    }
+
+    /** 仅切换当前 Markdown 笔记的源码模式，绝不开启或退出编辑态。 */
+    fun toggleSourceMode() {
+        val content = _readerState.value.content ?: return
+        if (!isMarkdownSourceToggleable(content)) return
+        val next = _sourceModeByPath.value[content.path] != true
+        _sourceModeByPath.value = _sourceModeByPath.value + (content.path to next)
+        if (editorController.isActive && editorController.editState.value.path == content.path) {
+            editorController.setSourceMode(next)
         }
     }
 
-    fun toggleEditing() {
-        if (editorController.isActive) finishEditing() else startEditing()
-    }
-
-    private fun startEditing(source: Boolean) {
+    fun startEditing() {
         if (editorController.isActive) return
         val content = _readerState.value.content ?: return
         if (!canEdit) {
@@ -453,14 +466,42 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         closeSearch()
         closeKnowledge()
         newNoteShortcuts.dismissNewNoteDialog()
-        val target = restoreTarget(content)
-        val offset = content.items.getOrNull(target?.itemIndex ?: 0)?.sourceStart ?: 0
+        val source = isSourceMode(content)
+        val savedSourceAnchor = if (source && isMarkdownSourceToggleable(content)) {
+            sourceAnchors[content.path]
+        } else {
+            null
+        }
+        val target = if (savedSourceAnchor == null) restoreTarget(content) else null
+        val offset = savedSourceAnchor?.first
+            ?: content.items.getOrNull(target?.itemIndex ?: 0)?.sourceStart
+            ?: 0
+        val offsetPx = savedSourceAnchor?.second ?: target?.offsetPx ?: 0
         editorAnchor = null
         editorController.startEditing(
             content, canEdit = true, sourceMode = source,
             offset = offset.coerceIn(0, content.sourceText.length),
-            offsetPx = target?.offsetPx ?: 0,
+            offsetPx = offsetPx.coerceAtLeast(0),
         )
+    }
+
+    fun toggleEditing() {
+        if (editorController.isActive) finishEditing() else startEditing()
+    }
+
+    fun updateReadOnlySourceAnchor(path: String, offset: Int, offsetPx: Int) {
+        if (!editState.value.active) {
+            sourceAnchors[path] = offset.coerceAtLeast(0) to offsetPx.coerceAtLeast(0)
+        }
+    }
+
+    fun readOnlySourceAnchor(path: String): Pair<Int, Int>? {
+        val edit = editState.value
+        val anchor = editorAnchor
+        if (!edit.active && edit.path == path && anchor?.sessionId == edit.sessionId) {
+            return anchor.offset to anchor.offsetPx
+        }
+        return sourceAnchors[path]
     }
 
     suspend fun openEditorDocument(content: NoteContent) =
@@ -625,6 +666,8 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         documentRepository.closeDocument()
         _documentPanes.value = DocumentPanes()
         _paneContents.value = emptyMap()
+        _sourceModeByPath.value = emptyMap()
+        sourceAnchors.clear()
         val previous = _readerState.value
         _readerState.value = ReaderUiState(
             loading = true, openSequence = previous.openSequence, embedVersion = previous.embedVersion,
@@ -943,6 +986,10 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             val moved = _documentPanes.value.panes.flatMap { it.tabs }.filter { matchesEntry(it, entry) }
             moved.forEach { documentRepository.closeTab(it) }
             navigation.renamePaths(transform)
+            _sourceModeByPath.value = _sourceModeByPath.value.mapKeys { (path, _) -> transform(path) }
+            val renamedAnchors = sourceAnchors.mapKeys { (path, _) -> transform(path) }
+            sourceAnchors.clear()
+            sourceAnchors.putAll(renamedAnchors)
             _documentPanes.value = _documentPanes.value.replacePaths(transform)
             _paneContents.value = _paneContents.value - (moved + result.rewrittenPaths).toSet()
             runCatching {
@@ -1027,6 +1074,8 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
                     _documentPanes.value = _documentPanes.value.close(path)
                 }
                 navigation.removePaths(removed)
+                _sourceModeByPath.value = _sourceModeByPath.value - removed
+                removed.forEach(sourceAnchors::remove)
                 _paneContents.value = _paneContents.value - removed
                 if (focusedPath in removed) {
                     openRemainingTab()
@@ -1063,6 +1112,8 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
         _paneContents.value = _paneContents.value - removed
         navigation.removePaths(removed)
+        _sourceModeByPath.value = _sourceModeByPath.value - removed
+        removed.forEach(sourceAnchors::remove)
         if (_readerState.value.content?.path in removed) openRemainingTab()
     }
 

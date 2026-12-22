@@ -11,7 +11,9 @@ import io.github.groundgrounder.hortus.core.diagramBlocks
 import io.github.groundgrounder.hortus.core.model.NoteContent
 import io.github.groundgrounder.hortus.core.syntaxLanguageForPath
 import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
+import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
 import io.github.groundgrounder.hortus.reader.render.PreparedMath
+import io.github.groundgrounder.hortus.reader.render.diagramUnitScale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -133,15 +135,29 @@ internal suspend fun prepareEditorPreviews(
                 add(EditorPreview.Image(SourceRange(image.sourceStart.toInt(), (image.sourceStart + image.sourceLength).toInt()), bitmap))
             }
         }
+        val unitScale = diagramUnitScale(bodySize, density)
+        val layoutWidth = (width / unitScale).toDouble()
         for (diagram in analysis.diagrams) {
             coroutineContext.ensureActive()
             val start = byteOffsets[diagram.fenceStart.toInt()] ?: continue
             var end = byteOffsets[diagram.fenceEnd.toInt()] ?: continue
             while (end > start && analysis.text[end - 1] in "\r\n") end--
             if (end <= start) continue
+            val ordinal = diagram.ordinal.toInt()
+            val collapsed = DiagramStateBus.nodes(content.vaultPath, content.path, ordinal)
+                ?: renderBridge.collapsedNodes(content.vaultPath, content.path, ordinal)
             val scene = renderBridge.renderDiagram(
-                content.vaultPath, content.path, analysis.text, false, diagram.ordinal.toInt(),
-                (width / density).toDouble(), dark, emptyList(), analysis.revision, width, density,
+                vaultPath = content.vaultPath,
+                documentKey = content.path,
+                engineText = analysis.text,
+                mmd = false,
+                ordinal = ordinal,
+                width = layoutWidth,
+                dark = dark,
+                collapsed = collapsed,
+                revision = analysis.revision,
+                previewContentWidthPx = width,
+                previewUnitScale = unitScale,
             ).scene ?: continue
             add(EditorPreview.Diagram(SourceRange(start, end), scene))
         }

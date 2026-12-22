@@ -33,6 +33,8 @@ import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.model.readerPalette
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 import io.github.groundgrounder.hortus.reader.state.WorkspaceTool
+import io.github.groundgrounder.hortus.reader.state.isMarkdownSourceToggleable
+import io.github.groundgrounder.hortus.reader.state.usesReadOnlySourceView
 import kotlinx.coroutines.launch
 
 @Composable
@@ -40,10 +42,25 @@ internal fun ReaderApp(
     viewModel: ReaderViewModel,
     hasAccess: Boolean,
     onRequestPermission: () -> Unit,
+    onRegisterShortcuts: (((GlobalShortcut) -> Boolean)?) -> Unit = {},
 ) {
     val state by viewModel.readerState.collectAsStateWithLifecycle()
     val settings by viewModel.appSettings.collectAsStateWithLifecycle()
     val settingsOpen by viewModel.settingsOpen.collectAsStateWithLifecycle()
+    var scaffoldShortcuts by remember { mutableStateOf<((GlobalShortcut) -> Boolean)?>(null) }
+    val latestScaffoldShortcuts by rememberUpdatedState(scaffoldShortcuts)
+    DisposableEffect(onRegisterShortcuts, viewModel) {
+        val handler: (GlobalShortcut) -> Boolean = { shortcut ->
+            if (shortcut == GlobalShortcut.ESCAPE && viewModel.settingsOpen.value) {
+                viewModel.closeSettings()
+                true
+            } else {
+                latestScaffoldShortcuts?.invoke(shortcut) ?: false
+            }
+        }
+        onRegisterShortcuts(handler)
+        onDispose { onRegisterShortcuts(null) }
+    }
     val palette = readerPalette()
     val dark = when (settings.themeMode) {
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
@@ -55,7 +72,13 @@ internal fun ReaderApp(
             if (state.vaultPath == null && state.content == null) {
                 HomeScreen(viewModel, hasAccess, onRequestPermission, state)
             } else {
-                ReaderScaffold(viewModel, state, palette, dark)
+                ReaderScaffold(
+                    viewModel = viewModel,
+                    state = state,
+                    palette = palette,
+                    dark = dark,
+                    onRegisterShortcuts = { scaffoldShortcuts = it },
+                )
             }
             if (settingsOpen) SettingsScreen(viewModel)
         }
@@ -68,18 +91,25 @@ private fun ReaderScaffold(
     state: ReaderUiState,
     palette: ReaderPalette,
     dark: Boolean,
+    onRegisterShortcuts: (((GlobalShortcut) -> Boolean)?) -> Unit,
 ) {
     val context = LocalContext.current
     val snackbarHost = remember { SnackbarHostState() }
     val tablet = LocalConfiguration.current.screenWidthDp >= 600
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
     val editState by viewModel.editState.collectAsStateWithLifecycle()
+    val sourceModeByPath by viewModel.sourceModeByPath.collectAsStateWithLifecycle()
     val knowledge by viewModel.knowledgeState.collectAsStateWithLifecycle()
     val newNoteState by viewModel.newNoteState.collectAsStateWithLifecycle()
     val bodySizePx by viewModel.bodySizePx.collectAsStateWithLifecycle()
     var chooseFolder by remember { mutableStateOf(false) }
     var fileRequest by remember { mutableStateOf<FileRequest?>(null) }
     var phoneAgent by remember { mutableStateOf(false) }
+    var editorFindOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(editState.active, editState.sessionId) {
+        editorFindOpen = false
+    }
 
     if (DebugProbes.enabled) {
         LaunchedEffect(tablet) { DebugProbes.recordLayoutMode(if (tablet) "tablet" else "phone") }
@@ -118,6 +148,92 @@ private fun ReaderScaffold(
         if (editState.active) keyboard?.hide()
         viewModel.toggleEditing()
     }
+    val latestShortcutHandler by rememberUpdatedState<(GlobalShortcut) -> Boolean> { shortcut ->
+        val blockedByModal = viewModel.settingsOpen.value || newNoteState.open || editState.issue != null
+        when (shortcut) {
+            GlobalShortcut.ESCAPE -> when (
+                resolveEscapeTarget(
+                    settingsOpen = viewModel.settingsOpen.value,
+                    searchOpen = searchState.open,
+                    editing = editState.active,
+                    editorFindOpen = editorFindOpen,
+                    knowledgeOpen = knowledge.open,
+                    phoneAgentOpen = phoneAgent,
+                    tablet = tablet,
+                )
+            ) {
+                EscapeTarget.SETTINGS -> {
+                    viewModel.closeSettings()
+                    true
+                }
+                EscapeTarget.SEARCH -> {
+                    viewModel.closeSearch()
+                    true
+                }
+                EscapeTarget.EDITOR_FIND -> {
+                    editorFindOpen = false
+                    true
+                }
+                EscapeTarget.KNOWLEDGE -> {
+                    viewModel.closeKnowledge()
+                    true
+                }
+                EscapeTarget.PHONE_AGENT -> {
+                    phoneAgent = false
+                    true
+                }
+                EscapeTarget.NONE -> false
+            }
+            GlobalShortcut.TOGGLE_EDIT -> {
+                if (!blockedByModal && state.content != null && viewModel.canEdit && !state.loading) {
+                    toggleEdit()
+                    true
+                } else {
+                    false
+                }
+            }
+            GlobalShortcut.TOGGLE_SOURCE_MODE -> {
+                if (!blockedByModal && isMarkdownSourceToggleable(state.content) && !state.loading) {
+                    viewModel.toggleSourceMode()
+                    true
+                } else {
+                    false
+                }
+            }
+            GlobalShortcut.OPEN_SEARCH -> {
+                if (!blockedByModal) {
+                    viewModel.openSearch()
+                    true
+                } else {
+                    false
+                }
+            }
+            GlobalShortcut.FIND_OR_SEARCH -> {
+                if (!blockedByModal) {
+                    if (editState.active) {
+                        editorFindOpen = !editorFindOpen
+                    } else {
+                        viewModel.openSearch()
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            GlobalShortcut.SAVE -> {
+                if (!blockedByModal && editState.active) {
+                    viewModel.saveEditedNote()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+    DisposableEffect(onRegisterShortcuts) {
+        onRegisterShortcuts { shortcut -> latestShortcutHandler(shortcut) }
+        onDispose { onRegisterShortcuts(null) }
+    }
     BackHandler(enabled = phoneAgent || searchState.open || viewModel.canGoBack()) {
         when {
             phoneAgent -> phoneAgent = false
@@ -134,11 +250,34 @@ private fun ReaderScaffold(
     }
 
     val detail: @Composable (ReaderUiState, Boolean, Modifier) -> Unit = { initial, focused, modifier ->
-        if (initial.content == null) {
+        val content = initial.content
+        if (content == null) {
             Box(modifier) { WorkspaceEmpty(R.string.workspace_no_file) }
-        } else if (editState.active && focused && editState.path == initial.content.path) {
+        } else if (editState.active && focused && editState.path == content.path) {
             key(editState.sessionId) {
-                EditorPane(viewModel, initial.content, editState, bodySizePx, palette, dark, tablet, modifier.imePadding())
+                EditorPane(
+                    viewModel = viewModel,
+                    content = content,
+                    edit = editState,
+                    bodySize = bodySizePx,
+                    palette = palette,
+                    dark = dark,
+                    tablet = tablet,
+                    modifier = modifier.imePadding(),
+                    findOpen = editorFindOpen,
+                    onFindOpenChange = { editorFindOpen = it },
+                )
+            }
+        } else if (usesReadOnlySourceView(editing = false, content = content, sourceModeByPath = sourceModeByPath)) {
+            key(content.path, content.vaultPath) {
+                ReadOnlySourcePane(
+                    viewModel = viewModel,
+                    content = content,
+                    bodySize = bodySizePx,
+                    palette = palette,
+                    tablet = tablet,
+                    modifier = modifier,
+                )
             }
         } else {
             ReaderDetail(viewModel, initial, bodySizePx, callbacks, palette, dark, modifier, tablet, focused)
@@ -288,13 +427,15 @@ internal fun WorkspaceEditorButton(
     sourceOnly: Boolean,
 ) {
     val content = state.content
+    val sourceModeByPath by viewModel.sourceModeByPath.collectAsStateWithLifecycle()
     if (sourceOnly) {
-        val toggleable = content?.let { !it.isPlainText && !it.isMmd } == true
+        val toggleable = isMarkdownSourceToggleable(content)
+        val active = toggleable && sourceModeByPath[content?.path] == true
         WorkspaceButton(
             WorkspaceGlyph.CODE, R.string.workspace_source,
-            enabled = viewModel.canEdit && (!edit.active || toggleable),
-            active = edit.active && edit.sourceMode,
-            onClick = viewModel::toggleSourceEditing,
+            enabled = toggleable && !state.loading,
+            active = active,
+            onClick = viewModel::toggleSourceMode,
         )
     } else {
         WorkspaceButton(

@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import io.github.groundgrounder.hortus.core.SceneColor
@@ -172,6 +173,7 @@ internal object SceneTextMetrics {
 
 internal object SceneRenderer {
     private class DrawScratch {
+        val clip = Rect()
         val clipF = RectF()
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -192,8 +194,8 @@ internal object SceneRenderer {
         var lastDashZoom = -1f
         var lastDashEffect: DashPathEffect? = null
 
-        fun reset(clip: android.graphics.Rect) {
-            clipF.set(clip)
+        fun setClip(left: Float, top: Float, right: Float, bottom: Float) {
+            clipF.set(left, top, right, bottom)
         }
 
         fun dashEffect(zoom: Float): DashPathEffect {
@@ -230,15 +232,24 @@ internal object SceneRenderer {
         translateY: Float = 0f,
         includeText: Boolean = true,
     ) {
-        val clip = canvas.clipBounds
-        val scratch = threadScratch.get()!!.apply { reset(clip) }
+        val scratch = threadScratch.get()!!
+        val hasClip = canvas.getClipBounds(scratch.clip)
+        val useClip = hasClip && !scratch.clip.isEmpty
+        if (useClip) {
+            scratch.setClip(
+                scratch.clip.left - translateX,
+                scratch.clip.top - translateY,
+                scratch.clip.right - translateX,
+                scratch.clip.bottom - translateY,
+            )
+        }
         canvas.save()
         canvas.translate(translateX, translateY)
         for (primitive in scene.primitives) {
             when (primitive) {
                 is ScenePrimitive.RoundedRect -> {
                     primitive.rect.writeTo(scratch.rect, zoom)
-                    if (RectF.intersects(scratch.rect, scratch.clipF)) {
+                    if (!useClip || RectF.intersects(scratch.rect, scratch.clipF)) {
                         scratch.fillPaint.color = colorInt(primitive.color, foreground)
                         val r = primitive.radius.toFloat() * zoom
                         canvas.drawRoundRect(scratch.rect, r, r, scratch.fillPaint)
@@ -301,7 +312,7 @@ internal object SceneRenderer {
                 }
                 is ScenePrimitive.Text -> {
                     if (!includeText) continue
-                    drawText(canvas, primitive.span, foreground, zoom, scratch)
+                    drawText(canvas, primitive.span, foreground, zoom, scratch, useClip)
                 }
             }
         }
@@ -314,6 +325,7 @@ internal object SceneRenderer {
         foreground: Int,
         zoom: Float,
         scratch: DrawScratch,
+        useClip: Boolean,
     ) {
         val supersample = 16f
         val size = span.fontSize.toFloat() * zoom
@@ -326,7 +338,7 @@ internal object SceneRenderer {
             x + (span.width * zoom).toFloat() + 4f,
             y + size * 0.6f,
         )
-        if (!RectF.intersects(scratch.textBounds, scratch.clipF)) return
+        if (useClip && !RectF.intersects(scratch.textBounds, scratch.clipF)) return
         SceneTextMetrics.configurePaint(scratch.textPaint, span, zoom, colorInt(span.color, foreground))
         canvas.save()
         canvas.translate(x, y)

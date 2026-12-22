@@ -37,6 +37,7 @@ import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.render.DiagramPreviewCache
 import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
+import io.github.groundgrounder.hortus.reader.render.SceneRenderer
 import io.github.groundgrounder.hortus.reader.render.diagramUnitScale
 import io.github.groundgrounder.hortus.reader.render.previewDrawZoom
 import kotlin.math.ceil
@@ -132,8 +133,8 @@ internal fun DiagramBlock(
                 append('/').append(collapsed.orEmpty().joinToString(","))
                 append('/').append(revision).append(':').append(engineText.hashCode())
             }
-            val renderNode = remember(scene, key) {
-                DiagramPreviewCache.renderNode(
+            val previewBitmap = remember(scene, key, contentWidth, canvasHeight, drawZoom, palette.textArgb) {
+                DiagramPreviewCache.bitmap(
                     key,
                     scene,
                     contentWidth,
@@ -168,8 +169,17 @@ internal fun DiagramBlock(
                     },
             ) {
                 drawIntoCanvas { canvas ->
-                    canvas.nativeCanvas.drawRenderNode(renderNode)
-                    DebugProbes.onDiagramPreviewReplayed()
+                    if (previewBitmap != null && !previewBitmap.isRecycled) {
+                        canvas.nativeCanvas.drawBitmap(previewBitmap, 0f, 0f, null)
+                        DebugProbes.onDiagramPreviewReplayed()
+                    } else {
+                        SceneRenderer.draw(
+                            canvas.nativeCanvas,
+                            scene,
+                            palette.textArgb,
+                            zoom = drawZoom,
+                        )
+                    }
                 }
             }
         } else {

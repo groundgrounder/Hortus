@@ -4,6 +4,7 @@ package io.github.groundgrounder.hortus.agent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,13 +39,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -61,15 +66,26 @@ internal fun AgentHistoryPanel(
     onBack: () -> Unit,
     onResumed: () -> Unit,
     modifier: Modifier = Modifier,
+    onComposingChange: (Boolean) -> Unit = {},
 ) {
     val historyController = controller.history
     val state by historyController.state.collectAsStateWithLifecycle()
     val untitled = stringResource(R.string.agent_history_untitled)
     var expandedId by remember { mutableStateOf<String?>(null) }
+    val rootFocus = remember { FocusRequester() }
 
-    LaunchedEffect(historyController) { historyController.refreshNow() }
+    LaunchedEffect(historyController) {
+        historyController.refreshNow()
+        rootFocus.requestFocus()
+    }
 
-    Column(modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+    Column(
+        modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.surface)
+            .focusRequester(rootFocus)
+            .focusable(),
+    ) {
         Row(
             Modifier.height(44.dp).fillMaxWidth().padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -101,6 +117,7 @@ internal fun AgentHistoryPanel(
                 query = state.query,
                 onQueryChange = historyController::setQuery,
                 onClear = { historyController.setQuery("") },
+                onComposingChange = onComposingChange,
             )
             Spacer(Modifier.height(6.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -307,9 +324,22 @@ private fun HistorySearchBox(
     query: String,
     onQueryChange: (String) -> Unit,
     onClear: () -> Unit,
+    onComposingChange: (Boolean) -> Unit,
 ) {
     val label = stringResource(R.string.agent_history_search)
     val shape = RoundedCornerShape(8.dp)
+    var fieldValue by remember { mutableStateOf(TextFieldValue(query, TextRange(query.length))) }
+    LaunchedEffect(query) {
+        if (fieldValue.text != query) {
+            fieldValue = TextFieldValue(query, TextRange(query.length))
+        }
+    }
+    LaunchedEffect(fieldValue.composition) {
+        onComposingChange(fieldValue.composition != null)
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { onComposingChange(false) }
+    }
     Row(
         Modifier
             .fillMaxWidth()
@@ -326,15 +356,18 @@ private fun HistorySearchBox(
         )
         Spacer(Modifier.width(6.dp))
         BasicTextField(
-            value = query,
-            onValueChange = onQueryChange,
+            value = fieldValue,
+            onValueChange = { next ->
+                fieldValue = next
+                if (next.text != query) onQueryChange(next.text)
+            },
             singleLine = true,
             modifier = Modifier.weight(1f).semantics { contentDescription = label },
             textStyle = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurface),
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             decorationBox = { inner ->
                 Box(contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) {
+                    if (fieldValue.text.isEmpty()) {
                         Text(
                             label,
                             style = MaterialTheme.typography.bodySmall,
@@ -347,7 +380,7 @@ private fun HistorySearchBox(
                 }
             },
         )
-        if (query.isNotEmpty()) {
+        if (fieldValue.text.isNotEmpty()) {
             WorkspaceButton(WorkspaceGlyph.CLOSE, R.string.search_clear, Modifier.size(24.dp), onClick = onClear)
         }
     }

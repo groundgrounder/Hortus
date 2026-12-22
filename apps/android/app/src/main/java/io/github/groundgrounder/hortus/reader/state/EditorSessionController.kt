@@ -87,9 +87,11 @@ internal class EditorSessionController(
         DebugProbes.recordAction("edit_start:${content.path}")
     }
 
-    fun toggleSourceMode() {
+    fun setSourceMode(sourceMode: Boolean) {
         val current = _editState.value
-        if (current.active) _editState.value = current.copy(sourceMode = !current.sourceMode)
+        if (current.active && current.sourceMode != sourceMode) {
+            _editState.value = current.copy(sourceMode = sourceMode)
+        }
     }
 
     fun updateEditText(value: TextFieldValue) {

@@ -11,10 +11,13 @@ import android.text.style.LeadingMarginSpan
 import android.text.style.LineHeightSpan
 import android.text.style.MetricAffectingSpan
 import android.text.style.ReplacementSpan
+import android.text.style.UpdateLayout
 import androidx.compose.ui.graphics.toArgb
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.render.SceneRenderer
+import io.github.groundgrounder.hortus.reader.render.previewDrawZoom
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 internal interface EditorSpan
 internal interface SearchHighlight
@@ -80,7 +83,7 @@ internal class EditorSearchSpan(private val color: Int) : android.text.style.Cha
 }
 
 internal class QuoteMargin(private val inset: Int, private val tint: Int, private val background: Int) :
-    LeadingMarginSpan, EditorSpan {
+    LeadingMarginSpan, UpdateLayout, EditorSpan {
     private val paint = Paint()
 
     override fun getLeadingMargin(first: Boolean): Int = inset
@@ -129,12 +132,58 @@ internal class RuleSpan(private val width: Int, private val color: Int) : Replac
     }
 }
 
-internal class CollapsedPreviewLine : LineHeightSpan, EditorSpan {
+internal fun computeLineSpacingExtraPx(
+    naturalHeight: Int,
+    multiplier: Float,
+    maxReferenceHeight: Int = naturalHeight,
+): Int {
+    if (naturalHeight <= 0 || !multiplier.isFinite() || multiplier <= 1.0f) return 0
+    val reference = minOf(naturalHeight, maxReferenceHeight.coerceAtLeast(1))
+    return (reference * (multiplier - 1.0f)).roundToInt().coerceAtLeast(0)
+}
+
+internal fun mediaDrawScale(
+    preview: EditorPreview,
+    intrinsicWidth: Float,
+    availableWidth: Int,
+    unitScale: Float,
+): Float = when (preview) {
+    is EditorPreview.Diagram ->
+        previewDrawZoom(preview.scene.width, availableWidth, unitScale).coerceAtLeast(0.01f)
+    else ->
+        (availableWidth / intrinsicWidth.coerceAtLeast(1f)).coerceAtMost(1f).coerceAtLeast(0.01f)
+}
+
+internal class TextLineSpacingSpan(
+    private val multiplier: Float,
+    private val maxReferenceHeightPx: Int,
+) : LineHeightSpan, UpdateLayout, EditorSpan {
+    override fun chooseHeight(
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        spanstartv: Int,
+        v: Int,
+        fm: Paint.FontMetricsInt,
+    ) {
+        val extra = computeLineSpacingExtraPx(fm.descent - fm.ascent, multiplier, maxReferenceHeightPx)
+        if (extra <= 0) return
+        val topExtra = extra / 2
+        val bottomExtra = extra - topExtra
+        fm.ascent -= topExtra
+        fm.descent += bottomExtra
+        fm.top = minOf(fm.top, fm.ascent)
+        fm.bottom = maxOf(fm.bottom, fm.descent)
+    }
+}
+
+internal class CollapsedPreviewLine : LineHeightSpan, UpdateLayout, EditorSpan {
     override fun chooseHeight(text: CharSequence, start: Int, end: Int, spanstartv: Int, v: Int, fm: Paint.FontMetricsInt) {
         fm.ascent = 0
         fm.descent = 0
         fm.top = 0
         fm.bottom = 0
+        fm.leading = 0
     }
 }
 
@@ -142,6 +191,8 @@ internal class MediaSpan(
     val preview: EditorPreview,
     private val availableWidth: Int,
     private val foreground: Int,
+    private val unitScale: Float = 1f,
+    private val blockPaddingPx: Int = 0,
 ) : ReplacementSpan(), EditorSpan {
     private val width: Float = when (preview) {
         is EditorPreview.Math -> preview.prepared?.width ?: 1f
@@ -153,34 +204,56 @@ internal class MediaSpan(
         is EditorPreview.Diagram -> preview.scene.height.toFloat()
         is EditorPreview.Image -> preview.bitmap.height.toFloat()
     }.coerceAtLeast(1f)
-    private val scale = (availableWidth / width).coerceAtMost(
-        if (preview is EditorPreview.Diagram) 2f else 1f,
-    ).coerceAtLeast(0.01f)
-    private val descent = (preview as? EditorPreview.Math)?.prepared?.descent?.times(scale) ?: 0f
+    val drawScale: Float = mediaDrawScale(preview, width, availableWidth, unitScale)
+    private val descent = (preview as? EditorPreview.Math)?.prepared?.descent?.times(drawScale) ?: 0f
 
     override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
         if (fm != null) {
-            fm.ascent = minOf(fm.ascent, -(ceil(height * scale - descent).toInt()))
-            fm.descent = maxOf(fm.descent, ceil(descent).toInt())
-            fm.top = minOf(fm.top, fm.ascent)
-            fm.bottom = maxOf(fm.bottom, fm.descent)
+            val padding = if (preview.block) blockPaddingPx.coerceAtLeast(0) else 0
+            val ascent = -(ceil(height * drawScale - descent).toInt() + padding)
+            val desc = ceil(descent).toInt() + padding
+            if (preview.block) {
+                fm.ascent = ascent
+                fm.descent = desc
+                fm.top = ascent
+                fm.bottom = desc
+            } else {
+                fm.ascent = minOf(fm.ascent, ascent)
+                fm.descent = maxOf(fm.descent, desc)
+                fm.top = minOf(fm.top, fm.ascent)
+                fm.bottom = maxOf(fm.bottom, fm.descent)
+            }
         }
-        return if (preview.block) availableWidth else ceil(width * scale).toInt().coerceAtMost(availableWidth)
+        return if (preview.block) availableWidth else ceil(width * drawScale).toInt().coerceAtMost(availableWidth)
     }
 
     override fun draw(canvas: Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int, y: Int, bottom: Int, paint: Paint) {
-        val centered = if (preview.block) (availableWidth - width * scale) / 2 else 0f
-        canvas.save()
-        canvas.translate(x + centered, y + descent - height * scale)
-        canvas.scale(scale, scale)
+        val centered = if (preview.block) (availableWidth - width * drawScale) / 2f else 0f
+        val topY = y + descent - height * drawScale
         when (preview) {
-            is EditorPreview.Math -> preview.prepared?.draw(canvas, 0f, 0f, foreground)
-            is EditorPreview.Diagram -> SceneRenderer.draw(canvas, preview.scene, foreground)
+            is EditorPreview.Diagram -> SceneRenderer.draw(
+                canvas,
+                preview.scene,
+                foreground,
+                zoom = drawScale,
+                translateX = x + centered,
+                translateY = topY,
+            )
+            is EditorPreview.Math -> {
+                canvas.save()
+                canvas.translate(x + centered, topY)
+                canvas.scale(drawScale, drawScale)
+                preview.prepared?.draw(canvas, 0f, 0f, foreground)
+                canvas.restore()
+            }
             is EditorPreview.Image -> {
+                canvas.save()
+                canvas.translate(x + centered, topY)
+                canvas.scale(drawScale, drawScale)
                 val bounds = RectF(0f, 0f, width, height)
                 canvas.drawBitmap(preview.bitmap, null, bounds, Paint(Paint.FILTER_BITMAP_FLAG))
+                canvas.restore()
             }
         }
-        canvas.restore()
     }
 }

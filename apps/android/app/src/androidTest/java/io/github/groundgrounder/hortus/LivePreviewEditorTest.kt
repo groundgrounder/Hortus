@@ -158,7 +158,9 @@ class LivePreviewEditorTest {
         }
 
         activity.join { viewModel.openNote("config.yaml") }
-        click(R.string.workspace_source)
+        val sourceToggle = checkNotNull(node(R.string.workspace_source))
+        assertFalse(sourceToggle.isEnabled)
+        click(R.string.reader_edit)
         await(activity) {
             nativeEditor()?.let { editor ->
                 editor.text.getSpans(0, editor.length(), EditorColorSpan::class.java).isNotEmpty()

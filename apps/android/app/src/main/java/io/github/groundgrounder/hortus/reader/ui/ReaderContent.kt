@@ -101,7 +101,7 @@ internal fun ReaderDetail(
 }
 
 @Composable
-private fun ReadOnlyBanner(content: NoteContent) {
+internal fun ReadOnlyBanner(content: NoteContent) {
     Row(
         Modifier
             .fillMaxWidth()

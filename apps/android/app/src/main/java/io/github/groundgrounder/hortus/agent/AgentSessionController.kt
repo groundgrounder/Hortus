@@ -105,6 +105,14 @@ internal class AgentSessionController(
         reloadModels()
     }
 
+    @Volatile
+    var isInputComposing: Boolean = false
+        private set
+
+    fun setInputComposing(composing: Boolean) {
+        isInputComposing = composing
+    }
+
     fun setDraft(value: String) { _state.value = _state.value.copy(draft = value) }
     fun detachNote(path: String) { _state.value = _state.value.copy(detachedNote = path) }
     fun dismissNotice() { _state.value = _state.value.copy(notice = null) }

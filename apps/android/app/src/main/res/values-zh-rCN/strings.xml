@@ -170,7 +170,8 @@
     <string name="workspace_hide_left">收起左侧栏</string>
     <string name="workspace_show_right">展开右侧栏</string>
     <string name="workspace_hide_right">收起右侧栏</string>
-    <string name="workspace_source">编辑源码</string>
+    <string name="workspace_source">源码模式</string>
+    <string name="source_view_body">只读源码</string>
     <string name="workspace_drop_below">拖到此处向下拆分</string>
     <string name="workspace_split_tool">拆分「%1$s」至下方</string>
     <string name="workspace_merge">合并此侧栏分组</string>

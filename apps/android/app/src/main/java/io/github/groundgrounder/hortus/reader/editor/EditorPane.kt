@@ -27,6 +27,7 @@ import io.github.groundgrounder.hortus.core.model.NoteContent
 import io.github.groundgrounder.hortus.core.settings.ReaderFont
 import io.github.groundgrounder.hortus.reader.model.EditState
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +46,8 @@ internal fun EditorPane(
     dark: Boolean,
     tablet: Boolean,
     modifier: Modifier,
+    findOpen: Boolean = false,
+    onFindOpenChange: (Boolean) -> Unit = {},
 ) {
     val settings by viewModel.appSettings.collectAsStateWithLifecycle()
     val markdown = !content.isMmd && !content.isPlainText
@@ -58,13 +61,17 @@ internal fun EditorPane(
     var previews by remember { mutableStateOf<List<EditorPreview>>(emptyList()) }
     var canUndo by remember { mutableStateOf(false) }
     var canRedo by remember { mutableStateOf(false) }
-    var searchOpen by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var replacement by remember { mutableStateOf("") }
     var resultIndex by remember { mutableStateOf(0) }
+    var wasFindOpen by remember { mutableStateOf(findOpen) }
     val currentText = edit.field.text
-    val matches = remember(currentText, query, searchOpen) {
-        if (searchOpen) EditorCommands.matches(currentText, query) else emptyList()
+    val matches = remember(currentText, query, findOpen) {
+        if (findOpen) EditorCommands.matches(currentText, query) else emptyList()
+    }
+    LaunchedEffect(findOpen) {
+        if (wasFindOpen && !findOpen) editor?.requestFocus()
+        wasFindOpen = findOpen
     }
     val index = if (matches.isEmpty()) -1 else resultIndex.coerceIn(matches.indices)
     val density = LocalDensity.current
@@ -88,7 +95,7 @@ internal fun EditorPane(
     }
 
     Column(modifier) {
-        if (searchOpen) {
+        if (findOpen) {
             EditorFindBar(
                 query = query, replacement = replacement, index = index, count = matches.size,
                 canChange = canChange,
@@ -109,8 +116,7 @@ internal fun EditorPane(
                     resultIndex = 0
                 },
                 close = {
-                    searchOpen = false
-                    editor?.requestFocus()
+                    onFindOpenChange(false)
                 },
             )
         }
@@ -146,7 +152,7 @@ internal fun EditorPane(
                     withContext(NonCancellable + Dispatchers.IO) { session?.close() }
                 }
             }
-            LaunchedEffect(analysis, width, bodySize, dark, edit.sourceMode) {
+            LaunchedEffect(analysis, width, bodySize, dark, edit.sourceMode, DiagramStateBus.version) {
                 if (!markdown || edit.sourceMode) {
                     previews = emptyList()
                 } else {
@@ -175,7 +181,16 @@ internal fun EditorPane(
                 },
                 modifier = Modifier.fillMaxSize().padding(horizontal = (maxWidth - columnWidth) / 2),
                 update = { view ->
-                    view.configure(palette, bodySize, gutter, font, settings.readerSpacing.multiplier, markdown, edit.sourceMode)
+                    view.configure(
+                        palette = palette,
+                        bodySize = bodySize,
+                        gutter = gutter,
+                        font = font,
+                        spacing = settings.readerSpacing.multiplier,
+                        markdown = markdown,
+                        sourceMode = edit.sourceMode,
+                        density = density.density,
+                    )
                 },
             )
             LaunchedEffect(editor, edit.externalTextVersion) {
@@ -190,11 +205,10 @@ internal fun EditorPane(
         EditorFormatBar(
             markdown = markdown, value = edit.field, editable = canChange,
             canUndo = canChange && canUndo, canRedo = canChange && canRedo,
-            searchOpen = searchOpen, saving = edit.saving, dirty = edit.dirty,
+            searchOpen = findOpen, saving = edit.saving, dirty = edit.dirty,
             format = { editor?.format(it) }, undo = { editor?.undo() }, redo = { editor?.redo() },
             find = {
-                searchOpen = !searchOpen
-                if (!searchOpen) editor?.requestFocus()
+                onFindOpenChange(!findOpen)
             },
         )
     }

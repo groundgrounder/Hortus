@@ -38,10 +38,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -70,8 +79,12 @@ internal fun AgentPanel(
     val messages = state.conversation.items
     val list = rememberLazyListState()
     var historyOpen by remember { mutableStateOf(false) }
-
+    var composerComposing by remember { mutableStateOf(false) }
+    var historyComposing by remember { mutableStateOf(false) }
     LaunchedEffect(controller) { controller.loadProfiles() }
+    LaunchedEffect(composerComposing, historyComposing) {
+        controller.setInputComposing(composerComposing || historyComposing)
+    }
     LaunchedEffect(messages.size, historyOpen) {
         if (!historyOpen && messages.isNotEmpty()) list.scrollToItem(messages.lastIndex)
     }
@@ -80,7 +93,41 @@ internal fun AgentPanel(
             if (historyOpen) controller.history.cancelInFlight()
         }
     }
+    DisposableEffect(controller) {
+        onDispose { controller.setInputComposing(false) }
+    }
     BackHandler(enabled = historyOpen) { historyOpen = false }
+
+    val panelModifier = modifier.onPreviewKeyEvent { event ->
+        val latest = controller.state.value
+        val latestCanStop = latest.busy || latest.conversation.items.any { message ->
+            message is AgentMessage.Assistant && message.approvals.any { it.disposition == null }
+        }
+        val decision = classifyAgentPanelKey(
+            key = androidKeyCodeToAgentKey(event.nativeKeyEvent.keyCode),
+            isKeyDown = event.type == KeyEventType.KeyDown,
+            isComposing = if (historyOpen) historyComposing else composerComposing,
+            isShift = event.isShiftPressed,
+            isCtrl = event.isCtrlPressed,
+            isMeta = event.isMetaPressed,
+            isAlt = event.isAltPressed,
+            historyOpen = historyOpen,
+            canStop = latestCanStop,
+            hasBack = onBack != null,
+            hasProfile = selected != null,
+        )
+        when (decision.action) {
+            AgentPanelAction.CLOSE_HISTORY -> historyOpen = false
+            AgentPanelAction.STOP_ACTIVE -> controller.stop()
+            AgentPanelAction.BACK_TO_NOTE -> onBack?.invoke()
+            AgentPanelAction.NEW_SESSION -> {
+                historyOpen = false
+                controller.newSession()
+            }
+            AgentPanelAction.NONE -> Unit
+        }
+        decision.consume
+    }
 
     if (historyOpen) {
         AgentHistoryPanel(
@@ -88,12 +135,13 @@ internal fun AgentPanel(
             activeSessionId = state.activeSessionId,
             onBack = { historyOpen = false },
             onResumed = { historyOpen = false },
-            modifier = modifier,
+            modifier = panelModifier,
+            onComposingChange = { historyComposing = it },
         )
         return
     }
 
-    Column(modifier.fillMaxSize()) {
+    Column(panelModifier.fillMaxSize()) {
         Row(
             Modifier.height(44.dp).fillMaxWidth().padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -184,6 +232,7 @@ internal fun AgentPanel(
             note?.takeUnless { it == state.detachedNote },
             controller,
             onSend = { controller.send(reader.vaultPath, note) },
+            onComposingChange = { composerComposing = it },
         )
     }
 }
@@ -197,7 +246,20 @@ private fun AgentComposer(
     note: String?,
     controller: AgentSessionController,
     onSend: () -> Unit,
+    onComposingChange: (Boolean) -> Unit,
 ) {
+    var fieldValue by remember(state.activeSessionId) {
+        mutableStateOf(TextFieldValue(state.draft, TextRange(state.draft.length)))
+    }
+    if (fieldValue.text != state.draft) {
+        fieldValue = TextFieldValue(state.draft, TextRange(state.draft.length))
+    }
+    LaunchedEffect(fieldValue.composition) {
+        onComposingChange(fieldValue.composition != null)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onComposingChange(false) }
+    }
     HorizontalDivider()
     Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp)) {
         if (note != null) Row(
@@ -213,17 +275,54 @@ private fun AgentComposer(
         }
         val label = stringResource(R.string.agent_input)
         BasicTextField(
-            value = state.draft,
-            onValueChange = controller::setDraft,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp).semantics {
-                contentDescription = label
+            value = fieldValue,
+            onValueChange = { next ->
+                fieldValue = next
+                if (next.text != state.draft) controller.setDraft(next.text)
             },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 6.dp)
+                .onPreviewKeyEvent { event ->
+                    val latest = controller.state.value
+                    val currentDraft = latest.draft
+                    val matchesLocal = fieldValue.text == currentDraft
+                    val decision = classifyAgentComposerKey(
+                        key = androidKeyCodeToAgentKey(event.nativeKeyEvent.keyCode),
+                        isKeyDown = event.type == KeyEventType.KeyDown,
+                        isComposing = matchesLocal && fieldValue.composition != null,
+                        isShift = event.isShiftPressed,
+                        isCtrl = event.isCtrlPressed,
+                        isMeta = event.isMetaPressed,
+                        isAlt = event.isAltPressed,
+                        busy = latest.busy,
+                        hasDraft = currentDraft.isNotBlank(),
+                    )
+                    when (decision.action) {
+                        AgentComposerAction.SEND -> onSend()
+                        AgentComposerAction.INSERT_NEWLINE -> {
+                            val selection = if (matchesLocal) fieldValue.selection else TextRange(currentDraft.length)
+                            val (updated, cursor) = insertNewlineAtRange(
+                                currentDraft,
+                                selection.start,
+                                selection.end,
+                            )
+                            fieldValue = TextFieldValue(updated, TextRange(cursor))
+                            controller.setDraft(updated)
+                        }
+                        AgentComposerAction.NONE -> Unit
+                    }
+                    decision.consume
+                }
+                .semantics {
+                    contentDescription = label
+                },
             textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             maxLines = 5,
             decorationBox = { input ->
                 Box {
-                    if (state.draft.isEmpty()) Text(label, style = MaterialTheme.typography.bodyMedium,
+                    if (fieldValue.text.isEmpty()) Text(label, style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     input()
                 }

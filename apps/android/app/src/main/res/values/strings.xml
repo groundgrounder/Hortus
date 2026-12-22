@@ -170,7 +170,8 @@
     <string name="workspace_hide_left">Hide left sidebar</string>
     <string name="workspace_show_right">Show right sidebar</string>
     <string name="workspace_hide_right">Hide right sidebar</string>
-    <string name="workspace_source">Edit source</string>
+    <string name="workspace_source">Source mode</string>
+    <string name="source_view_body">Read-only source</string>
     <string name="workspace_drop_below">Drop to split below</string>
     <string name="workspace_split_tool">Split %1$s below</string>
     <string name="workspace_merge">Merge sidebar groups</string>

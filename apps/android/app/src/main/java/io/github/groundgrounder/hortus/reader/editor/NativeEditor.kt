@@ -27,7 +27,9 @@ import androidx.core.view.doOnPreDraw
 import io.github.groundgrounder.hortus.core.MarkdownFormatAction
 import io.github.groundgrounder.hortus.core.applyMarkdownFormat
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.render.diagramUnitScale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal class NativeEditor(context: Context) : EditText(context) {
     private var ready = false
@@ -49,6 +51,8 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private var searchDirty = false
     private var markdown = true
     private var sourceMode = false
+    private var lineSpacing = 1.0f
+    private var displayDensity = context.resources.displayMetrics.density
     private val compositionObserver = object : SpanWatcher {
         override fun onSpanAdded(text: Spannable, what: Any, start: Int, end: Int) {
             if (text.getSpanFlags(what) and Spanned.SPAN_COMPOSING != 0) schedulePublish()
@@ -76,6 +80,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
         isVerticalScrollBarEnabled = true
         setHorizontallyScrolling(false)
         showSoftInputOnFocus = false
+        setLineSpacing(0f, 1.0f)
         addTextChangedListener(object : TextWatcher {
             private var previousSelection = EditorSelection(0)
 
@@ -133,24 +138,37 @@ internal class NativeEditor(context: Context) : EditText(context) {
         }
     }
 
-    fun configure(palette: ReaderPalette, bodySize: Float, gutter: Int, font: Typeface, spacing: Float, markdown: Boolean, sourceMode: Boolean) {
+    fun configure(
+        palette: ReaderPalette,
+        bodySize: Float,
+        gutter: Int,
+        font: Typeface,
+        spacing: Float,
+        markdown: Boolean,
+        sourceMode: Boolean,
+        density: Float = resources.displayMetrics.density,
+    ) {
         val colorsChanged = this.palette != palette
         val modeChanged = this.sourceMode != sourceMode
+        val spacingChanged = this.lineSpacing != spacing || this.displayDensity != density
         this.palette = palette
         this.markdown = markdown
         this.sourceMode = sourceMode
+        this.lineSpacing = spacing
+        this.displayDensity = density
         if (colorsChanged) {
             setTextColor(palette.textArgb)
             highlightColor = palette.accent.copy(alpha = 0.26f).toArgb()
         }
-        if (bodySize != textSize) setTextSize(TypedValue.COMPLEX_UNIT_PX, bodySize)
+        val sizeChanged = bodySize != textSize
+        if (sizeChanged) setTextSize(TypedValue.COMPLEX_UNIT_PX, bodySize)
         val face = if (!markdown || sourceMode) Typeface.MONOSPACE else font
         if (typeface != face) typeface = face
-        if (lineSpacingMultiplier != spacing) setLineSpacing(0f, spacing)
+        if (lineSpacingMultiplier != 1.0f || lineSpacingExtra != 0f) setLineSpacing(0f, 1.0f)
         if (paddingLeft != gutter) setPadding(gutter, gutter, gutter, gutter / 2)
-        if (colorsChanged || modeChanged) {
+        if (colorsChanged || modeChanged || spacingChanged || sizeChanged) {
             searchDirty = true
-            rebuildProjection(keepAnchor = modeChanged)
+            rebuildProjection(keepAnchor = modeChanged || spacingChanged || sizeChanged)
         }
     }
 
@@ -190,7 +208,20 @@ internal class NativeEditor(context: Context) : EditText(context) {
         val anchor = if (keepAnchor) viewport() else null
         val columns = (width - paddingLeft - paddingRight).coerceAtLeast(1)
         if (parsed != null) {
-            projection = ProjectionSpans(buffer, parsed, previews, colors, sourceMode, columns, textSize)
+            val unitScale = diagramUnitScale(textSize, displayDensity)
+            val blockMediaPaddingPx = (8f * displayDensity).roundToInt().coerceAtLeast(1)
+            projection = ProjectionSpans(
+                buffer,
+                parsed,
+                previews,
+                colors,
+                sourceMode,
+                columns,
+                textSize,
+                lineSpacing = lineSpacing,
+                unitScale = unitScale,
+                blockMediaPaddingPx = blockMediaPaddingPx,
+            )
             updateProjection()
         } else if (sourceMode) {
             clearProjection(buffer, SourceRange(0, buffer.length), composition())
