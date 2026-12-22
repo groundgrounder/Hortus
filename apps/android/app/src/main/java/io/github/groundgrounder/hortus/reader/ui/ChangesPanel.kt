@@ -21,10 +21,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -46,6 +46,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -228,9 +229,8 @@ internal fun ChangesPanel(
                 val selectedSessionId = selectedSession?.id.orEmpty()
                 val addFg = if (dark) Color(0xFF9CE3BE) else Color(0xFF134B2F)
                 val delFg = if (dark) Color(0xFFFFCBC8) else Color(0xFF8C1A13)
-                LazyColumn(
-                    Modifier.fillMaxWidth().heightIn(max = 140.dp),
-                ) {
+                val selectedEntry = state.selectedEntry
+                LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     items(summary.entries, key = { it.id }) { entry ->
                         val stats = state.lineStats[entryLineStatsKey(selectedSessionId, entry)]
                         ChangesEntryRow(
@@ -244,27 +244,27 @@ internal fun ChangesPanel(
                         )
                         HorizontalDivider()
                     }
-                }
-                HorizontalDivider(thickness = 1.dp, color = scheme.outline)
-                val selectedEntry = state.selectedEntry
-                if (selectedEntry != null) {
-                    ChangesDetailPane(
-                        entry = selectedEntry,
-                        detail = state.detail?.takeIf { it.entry.id == selectedEntry.id },
-                        loading = state.loadingDetail,
-                        canRestoreEntry = state.canRestoreSelectedEntry,
-                        canRestoreHunks = state.canRestoreCurrentHunks,
-                        restoring = state.restoring,
-                        dark = dark,
-                        onOpenFile = {
-                            val path = selectedEntry.newPath ?: return@ChangesDetailPane
-                            viewModel.openNote(path)
-                            onOpenedFile?.invoke()
-                        },
-                        onRestoreFile = { controller.requestRestoreEntry(selectedEntry) },
-                        onRestoreHunk = { index, hunk -> controller.requestRestoreHunk(index, hunk) },
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                    )
+                    item(key = "changes-detail-divider") {
+                        HorizontalDivider(thickness = 1.dp, color = scheme.outline)
+                    }
+                    if (selectedEntry != null) {
+                        changesDetailItems(
+                            entry = selectedEntry,
+                            detail = state.detail?.takeIf { it.entry.id == selectedEntry.id },
+                            loading = state.loadingDetail,
+                            canRestoreEntry = state.canRestoreSelectedEntry,
+                            canRestoreHunks = state.canRestoreCurrentHunks,
+                            restoring = state.restoring,
+                            dark = dark,
+                            onOpenFile = {
+                                val path = selectedEntry.newPath ?: return@changesDetailItems
+                                viewModel.openNote(path)
+                                onOpenedFile?.invoke()
+                            },
+                            onRestoreFile = { controller.requestRestoreEntry(selectedEntry) },
+                            onRestoreHunk = { index, hunk -> controller.requestRestoreHunk(index, hunk) },
+                        )
+                    }
                 }
             }
         }
@@ -410,8 +410,7 @@ private fun ChangesEntryRow(
     }
 }
 
-@Composable
-private fun ChangesDetailPane(
+private fun LazyListScope.changesDetailItems(
     entry: ReviewEntryInfo,
     detail: ReviewEntryDetail?,
     loading: Boolean,
@@ -422,119 +421,163 @@ private fun ChangesDetailPane(
     onOpenFile: () -> Unit,
     onRestoreFile: () -> Unit,
     onRestoreHunk: (Int, ReviewDiffHunk) -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    val scheme = MaterialTheme.colorScheme
     val canOpen = entry.newPath?.let { path ->
         entry.after?.kind == "file" && ReadableFile.fromPath(path) != null &&
             (detail == null || detail.entry.id != entry.id || detail.text)
     } ?: false
 
-    Column(
-        modifier
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text(
-                    entry.id,
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val oldPath = entry.oldPath
-                if (entry.change == "renamed" && oldPath != null) {
+    item(key = "changes-detail-header") {
+        ChangesDetailSlot(top = 5.dp) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
-                        stringResource(R.string.changes_renamed_from, oldPath),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
+                        entry.id,
+                        style = MaterialTheme.typography.labelLarge,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val oldPath = entry.oldPath
+                    if (entry.change == "renamed" && oldPath != null) {
+                        Text(
+                            stringResource(R.string.changes_renamed_from, oldPath),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-            }
-            TextButton(
-                onClick = onRestoreFile,
-                enabled = canRestoreEntry,
-                modifier = Modifier.heightIn(min = 28.dp),
-                contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp),
-            ) {
-                Text(
-                    stringResource(R.string.changes_restore_file),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (canRestoreEntry) scheme.error else scheme.onSurfaceVariant.copy(alpha = 0.45f),
-                    maxLines = 1,
-                )
-            }
-            if (canOpen) {
                 TextButton(
-                    onClick = onOpenFile,
+                    onClick = onRestoreFile,
+                    enabled = canRestoreEntry,
                     modifier = Modifier.heightIn(min = 28.dp),
                     contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp),
                 ) {
                     Text(
-                        stringResource(R.string.changes_open_file),
+                        stringResource(R.string.changes_restore_file),
                         style = MaterialTheme.typography.labelSmall,
+                        color = if (canRestoreEntry) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
                         maxLines = 1,
                     )
                 }
-            }
-        }
-
-        if (loading && detail == null) {
-            Text(
-                stringResource(R.string.knowledge_loading),
-                style = MaterialTheme.typography.bodySmall,
-                color = scheme.onSurfaceVariant,
-            )
-        } else if (detail != null) {
-            when {
-                detail.large -> SummaryNote(R.string.changes_large_summary)
-                detail.binary -> SummaryNote(R.string.changes_binary_summary)
-                detail.text -> {
-                    when {
-                        detail.contentIdentical -> SummaryNote(R.string.changes_identical_summary)
-                        detail.lineEndingsChanged && detail.hunks.isEmpty() -> SummaryNote(R.string.changes_line_endings_summary)
-                        detail.hunks.isEmpty() -> {
-                            val size = if (entry.change == "deleted") entry.before?.size else entry.after?.size
-                            if (size == 0uL) SummaryNote(R.string.changes_empty_file_summary)
-                            else SummaryNote(R.string.changes_identical_summary)
-                        }
-                    }
-                    detail.hunks.forEachIndexed { index, hunk ->
-                        DiffBlockView(
-                            index = index,
-                            hunk = hunk,
-                            dark = dark,
-                            canRestore = canRestoreHunks && !restoring,
-                            onRestore = { onRestoreHunk(index, hunk) },
+                if (canOpen) {
+                    TextButton(
+                        onClick = onOpenFile,
+                        modifier = Modifier.heightIn(min = 28.dp),
+                        contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.changes_open_file),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
                         )
                     }
-                    if (detail.oldNoFinalNewline || detail.newNoFinalNewline) {
-                        SummaryNote(R.string.changes_no_final_newline)
-                    }
                 }
-                entry.before?.kind == "symlink" || entry.after?.kind == "symlink" ->
-                    SummaryNote(R.string.changes_symlink_summary)
-                entry.after?.kind == "directory" || entry.before?.kind == "directory" ->
-                    SummaryNote(R.string.changes_directory_summary)
             }
         }
+    }
 
-        if (entry.before != null || entry.after != null) {
-            HorizontalDivider()
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    if (loading && detail == null) {
+        item(key = "changes-detail-loading") {
+            ChangesDetailSlot {
+                SummaryNote(R.string.knowledge_loading)
+            }
+        }
+    } else if (detail != null) {
+        when {
+            detail.large -> item(key = "changes-detail-summary") {
+                ChangesDetailSlot { SummaryNote(R.string.changes_large_summary) }
+            }
+            detail.binary -> item(key = "changes-detail-summary") {
+                ChangesDetailSlot { SummaryNote(R.string.changes_binary_summary) }
+            }
+            detail.text -> {
+                val summaryRes: Int? = when {
+                    detail.contentIdentical -> R.string.changes_identical_summary
+                    detail.lineEndingsChanged && detail.hunks.isEmpty() -> R.string.changes_line_endings_summary
+                    detail.hunks.isEmpty() -> {
+                        val size = if (entry.change == "deleted") entry.before?.size else entry.after?.size
+                        if (size == 0uL) R.string.changes_empty_file_summary
+                        else R.string.changes_identical_summary
+                    }
+                    else -> null
+                }
+                if (summaryRes != null) {
+                    item(key = "changes-detail-summary") {
+                        ChangesDetailSlot { SummaryNote(summaryRes) }
+                    }
+                }
+                detail.hunks.forEachIndexed { index, hunk ->
+                    item(key = "changes-detail-hunk-$index") {
+                        ChangesDetailSlot {
+                            DiffBlockView(
+                                index = index,
+                                hunk = hunk,
+                                dark = dark,
+                                canRestore = canRestoreHunks && !restoring,
+                                onRestore = { onRestoreHunk(index, hunk) },
+                            )
+                        }
+                    }
+                }
+                if (detail.oldNoFinalNewline || detail.newNoFinalNewline) {
+                    item(key = "changes-detail-final-newline") {
+                        ChangesDetailSlot { SummaryNote(R.string.changes_no_final_newline) }
+                    }
+                }
+            }
+            entry.before?.kind == "symlink" || entry.after?.kind == "symlink" -> item(key = "changes-detail-summary") {
+                ChangesDetailSlot { SummaryNote(R.string.changes_symlink_summary) }
+            }
+            entry.after?.kind == "directory" || entry.before?.kind == "directory" -> item(key = "changes-detail-summary") {
+                ChangesDetailSlot { SummaryNote(R.string.changes_directory_summary) }
+            }
+        }
+    }
+
+    if (entry.before != null || entry.after != null) {
+        item(key = "changes-detail-side-divider") {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 4.dp),
+            ) {
+                HorizontalDivider()
+            }
+        }
+        item(key = "changes-detail-side") {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 10.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 entry.before?.let { EntrySideSummary(R.string.changes_before_label, it) }
                 entry.after?.let { EntrySideSummary(R.string.changes_after_label, it) }
             }
         }
-        Spacer(Modifier.height(12.dp))
+    }
+    item(key = "changes-detail-spacer") {
+        Spacer(Modifier.fillMaxWidth().height(17.dp))
+    }
+}
+
+@Composable
+private fun ChangesDetailSlot(
+    top: Dp = 0.dp,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 10.dp, end = 10.dp, top = top, bottom = 4.dp),
+    ) {
+        content()
     }
 }
 
