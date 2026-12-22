@@ -1635,8 +1635,8 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                 }
                 assert_eq!(
                     toggle_buttons.len(),
-                    2,
-                    "folder chrome must contain the source and editing mode controls once each"
+                    3,
+                    "folder chrome must contain the two sidebar controls and source mode control once each"
                 );
 
                 // 7. 保留 Agent 卡片风（未改为细线风）
