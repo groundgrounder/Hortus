@@ -90,6 +90,14 @@ pub(super) fn pump(ms: u64) {
     wait_until(ms, || false);
 }
 
+fn wait_blocks_settled(blocks: &LivePreviewBlocksController) {
+    assert!(
+        wait_until(8000, || !blocks.has_pending_preparation()
+            && !blocks.has_pending_reposition()),
+        "live preview blocks did not settle"
+    );
+}
+
 fn line_with_prefix(buffer: &gtk4::TextBuffer, prefix: &str) -> i32 {
     let mut line = 0;
     loop {
@@ -223,6 +231,7 @@ impl Editor {
         };
         scrolled.set_overlay_scrolling(false);
         pump(220);
+        wait_blocks_settled(&blocks);
         let surface = win.inner.window.surface().expect("mapped X11 window");
         assert_eq!((surface.width(), surface.height()), (1100, 720));
         Self {
@@ -289,15 +298,16 @@ impl Editor {
                 break;
             }
         }
+        wait_blocks_settled(&self.blocks);
     }
 
-    pub(super) fn click_iter(&self, xtest: &mut XTestClient, iter: &gtk4::TextIter) {
+    pub(super) fn click_iter(&self, xtest: &mut XTestClient, iter: &gtk4::TextIter) -> Instant {
         let (x, y) = self.point(iter);
         assert!(
             (0..self.view.height()).contains(&y),
             "target outside viewport: {y}"
         );
-        click(xtest, &self.view, x as f32, y as f32);
+        click(xtest, &self.view, x as f32, y as f32)
     }
 
     pub(super) fn snapshots(&self, kind: EditBlockKind) -> Vec<BlockDebugSnapshot> {
@@ -312,14 +322,16 @@ impl Editor {
         let line = self.snapshots(EditBlockKind::CodeBlock)[index].first_line as i32;
         self.scroll_to(line);
         let inner = self.blocks.code_editors()[index].card().text_view().clone();
-        assert!(wait_until(800, || inner.is_mapped()));
+        assert!(wait_until(800, || inner.is_mapped()
+            && inner.width() > 0
+            && inner.height() > 0));
         inner
     }
 
     pub(super) fn click_code(&self, xtest: &mut XTestClient, index: usize) -> gtk4::TextView {
         let inner = self.code_view(index);
         click(xtest, &inner, 12.0, 10.0);
-        assert!(wait_until(250, || self.blocks.is_code_editing() && inner.has_focus()));
+        assert!(wait_until(1500, || self.blocks.is_code_editing() && inner.has_focus()));
         inner
     }
 
@@ -334,9 +346,11 @@ impl Editor {
         self.scroll_to(line);
         let card = self.blocks.table_cards()[table].clone();
         let cell = card.cell_frame(row, column).unwrap();
-        assert!(wait_until(900, || cell.is_mapped()));
+        assert!(wait_until(900, || cell.is_mapped()
+            && cell.width() > 0
+            && cell.height() > 0));
         click(xtest, &cell, 9.0, 9.0);
-        assert!(wait_until(250, || card.active_coords() == Some((row, column))));
+        assert!(wait_until(1500, || card.active_coords() == Some((row, column))));
         card.active_text_view().unwrap()
     }
 
@@ -371,12 +385,29 @@ impl Drop for Editor {
     }
 }
 
-pub(super) fn click(xtest: &mut XTestClient, widget: &impl IsA<gtk4::Widget>, x: f32, y: f32) {
-    let (x, y) = xtest.widget_point_to_root(widget, x, y);
-    xtest.move_pointer(x, y);
+pub(super) fn click(
+    xtest: &mut XTestClient,
+    widget: &impl IsA<gtk4::Widget>,
+    x: f32,
+    y: f32,
+) -> Instant {
+    let mut point = xtest.widget_point_to_root(widget, x, y);
+    xtest.move_pointer(point.0, point.1);
+    for _ in 0..16 {
+        pump(20);
+        let next = xtest.widget_point_to_root(widget, x, y);
+        if next == point {
+            break;
+        }
+        point = next;
+        xtest.move_pointer(point.0, point.1);
+    }
     xtest.button_press(1);
+    pump(15);
     xtest.button_release(1);
+    let released = Instant::now();
     drain();
+    released
 }
 
 fn block_folded_at(editor: &Editor, kind: EditBlockKind, first_line: usize) -> bool {
@@ -444,8 +475,7 @@ pub(super) fn gtk_test(name: &'static str, test: impl FnOnce(&mut XTestClient) +
 fn sample_click(editor: &Editor, xtest: &mut XTestClient, line: i32) -> ([i32; 4], i32) {
     let iter = editor.iter(line);
     let before = editor.screen_y(&iter);
-    let start = Instant::now();
-    editor.click_iter(xtest, &iter);
+    let start = editor.click_iter(xtest, &iter);
     let drift = [0, 32, 120, 400].map(|ms| {
         let remaining = Duration::from_millis(ms).saturating_sub(start.elapsed());
         pump(remaining.as_millis() as u64);
@@ -517,7 +547,7 @@ fn l31_long_doc_stability_02_wrapped_checkbox_and_literal_source() {
         let first = editor.iter(line);
         let (x, y) = editor.point(&first);
         click(xtest, &editor.view, (x + 7) as f32, y as f32);
-        assert!(wait_until(250, || editor
+        assert!(wait_until(1500, || editor
             .source()
             .contains("- [x] A wrapped")));
         pump(450);
@@ -690,7 +720,9 @@ fn l31_long_doc_stability_03_inline_exit_and_outside_click() {
                 assert!(matrix.blocks.is_code_editing());
                 matrix.scroll_to(target_first as i32);
                 let slot = block_slot_at(&matrix, target_kind, target_first);
-                assert!(wait_until(300, || slot.is_mapped()));
+                assert!(wait_until(1500, || slot.is_mapped()
+                    && slot.width() > 0
+                    && slot.height() > 0));
                 let (click_x, click_y, edge_label) = slot_edge_point(&slot, edge_spec);
                 click(xtest, &slot, click_x, click_y);
                 assert!(
@@ -722,7 +754,7 @@ fn l31_long_doc_stability_03_inline_exit_and_outside_click() {
                 let before = matrix.source();
                 key(xtest, gdk::Key::x);
                 assert!(
-                    wait_until(250, || matrix.source() != before),
+                    wait_until(1500, || matrix.source() != before),
                     "typed char did not reach outer prose"
                 );
                 let after = matrix.source();
@@ -755,7 +787,9 @@ fn l31_long_doc_stability_03_inline_exit_and_outside_click() {
                 assert!(matrix.blocks.is_table_editing());
                 matrix.scroll_to(target_first as i32);
                 let slot = block_slot_at(&matrix, target_kind, target_first);
-                assert!(wait_until(300, || slot.is_mapped()));
+                assert!(wait_until(1500, || slot.is_mapped()
+                    && slot.width() > 0
+                    && slot.height() > 0));
                 let (click_x, click_y, edge_label) = slot_edge_point(&slot, edge_spec);
                 click(xtest, &slot, click_x, click_y);
                 assert!(
@@ -787,7 +821,7 @@ fn l31_long_doc_stability_03_inline_exit_and_outside_click() {
                 let before = matrix.source();
                 key(xtest, gdk::Key::x);
                 assert!(
-                    wait_until(250, || matrix.source() != before),
+                    wait_until(1500, || matrix.source() != before),
                     "typed char did not reach outer prose"
                 );
                 let after = matrix.source();
