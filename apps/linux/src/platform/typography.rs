@@ -95,9 +95,37 @@ pub fn hr_rule_alpha(theme: crate::platform::style::ThemeContext) -> f32 {
     if theme.high_contrast { 0.42 } else { 0.20 }
 }
 
-/// 编辑态非活动无序列表前缀 `- ` / `* ` / `+ ` 的字符间距（Pango 单位）：15px 下约 6px（施加于标记及随后的空格），将标记槽扩宽至 ~16–18px 并与阅读态 `• ` 对齐。
+/// 编辑态非活动无序列表前缀 `- ` / `* ` / `+ ` 的字符间距（Pango 单位）：15px 下约 6px（施加于标记及随后的空格），作为无 `TextView` 实测上下文时的兜底默认值。
 pub fn edit_bullet_letter_spacing_pango(font_size: f64) -> i32 {
     scale_typography_px(6, font_size, false).max(4) * pango::SCALE
+}
+
+/// 实测跨字体统一的无序列表标记目标槽宽（px）：
+/// 15px 字号下基准为 17px，并取 `• `、`◦ `、`▪ `、`- ` 实测宽度的最大值，
+/// 保证在西文字体（如 DejaVu Sans）与 CJK 字体（如 Noto Sans CJK SC）下双态首字严格对齐。
+pub fn unordered_bullet_slot_width_px(view: &gtk4::TextView, font_size: f64) -> i32 {
+    let clamped = font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+    let base = (clamped * 1.13).round().max(12.0) as i32;
+    ["• ", "◦ ", "▪ ", "- "]
+        .into_iter()
+        .fold(base, |acc, prefix| {
+            acc.max(measure_prefix_width_px_with_spacing(
+                view, prefix, None, None, false,
+            ))
+        })
+}
+
+/// 计算将 2 字符无序列表前缀（如 `• `、`◦ `、`▪ ` 或 `- `）扩展至统一目标槽宽所需的 Pango `letter_spacing`。
+pub fn bullet_slot_letter_spacing_pango(
+    view: &gtk4::TextView,
+    prefix: &str,
+    font_size: f64,
+) -> i32 {
+    let target = unordered_bullet_slot_width_px(view, font_size);
+    let base_w = measure_prefix_width_px_with_spacing(view, prefix, None, None, false);
+    let chars = prefix.chars().count().max(1) as i32;
+    let delta_pango = (target - base_w).max(0) * pango::SCALE;
+    (delta_pango / chars).max(0)
 }
 
 /// 编辑态非活动未勾选任务 `[ ] ` 尾部 `] ` 的字符间距（Pango 单位），消除与 `[x] ` 字符宽差并保持 6–7px 留白。

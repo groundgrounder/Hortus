@@ -17,9 +17,9 @@ use crate::platform::style::{
 };
 use crate::platform::typography::{
     BLOCK_CARD_SPACING_PX, ListMarkerKind, MonotonicListStack, PAGE_BOTTOM_MARGIN_PX,
-    PAGE_TOP_MARGIN_PX, h1_rule_alpha, h1_rule_y, measure_prefix_width_px_with_spacing,
-    reading_list_layout_metrics, sync_first_line_no_top_pad, unified_list_above_px,
-    unified_prose_above_px, unordered_bullet_for_depth,
+    PAGE_TOP_MARGIN_PX, bullet_slot_letter_spacing_pango, h1_rule_alpha, h1_rule_y,
+    measure_prefix_width_px_with_spacing, reading_list_layout_metrics, sync_first_line_no_top_pad,
+    unified_list_above_px, unified_prose_above_px, unordered_bullet_for_depth,
 };
 #[cfg(feature = "automation")]
 use crate::reading::assemble::compute_stats;
@@ -2573,6 +2573,7 @@ fn apply_reading_list_layout(
     let tag_table = buffer.tag_table();
     let list_above_base = unified_list_above_px(layout.font_size, layout.embedded);
     let mut width_cache: HashMap<(String, bool), i32> = HashMap::new();
+    let mut bullet_sp_cache: HashMap<String, (i32, gtk4::TextTag)> = HashMap::new();
     let mut used_tags: HashMap<(i32, i32, i32), gtk4::TextTag> = HashMap::new();
 
     for meta in layout.lines.iter() {
@@ -2591,16 +2592,57 @@ fn apply_reading_list_layout(
         }
 
         let is_task = matches!(meta.kind, ListMarkerKind::Task { .. });
+        let is_unordered_sym =
+            meta.is_reading_symbol && matches!(meta.kind, ListMarkerKind::Unordered);
+        let bullet_sp = if is_unordered_sym {
+            let (sp, sp_tag) = bullet_sp_cache
+                .entry(meta.marker_text.clone())
+                .or_insert_with(|| {
+                    let sp = bullet_slot_letter_spacing_pango(
+                        text_view,
+                        &meta.marker_text,
+                        layout.font_size,
+                    );
+                    let tag_name = match meta.depth % 3 {
+                        0 => "reading_bullet_spacing",
+                        1 => "reading_bullet_spacing_1",
+                        _ => "reading_bullet_spacing_2",
+                    };
+                    let tag = if let Some(existing) = tag_table.lookup(tag_name) {
+                        existing
+                    } else {
+                        let created = gtk4::TextTag::builder().name(tag_name).build();
+                        tag_table.add(&created);
+                        created
+                    };
+                    tag.set_letter_spacing(sp);
+                    (sp, tag)
+                });
+            let ms = meta.marker_char_offset;
+            let me = ms + meta.marker_text.chars().count() as i32;
+            let total = buffer.char_count();
+            if ms >= 0 && me <= total {
+                buffer.apply_tag(
+                    sp_tag,
+                    &buffer.iter_at_offset(ms),
+                    &buffer.iter_at_offset(me),
+                );
+            }
+            Some(*sp)
+        } else {
+            None
+        };
         let marker_w = *width_cache
             .entry((meta.marker_text.clone(), is_task))
             .or_insert_with(|| {
                 let first_len = meta.marker_text.chars().next().map_or(0, char::len_utf8);
                 let semibold = is_task.then_some((0, first_len));
+                let sp_span = bullet_sp.map(|sp| (0, meta.marker_text.len(), sp));
                 measure_prefix_width_px_with_spacing(
                     text_view,
                     &meta.marker_text,
                     semibold,
-                    None,
+                    sp_span,
                     false,
                 )
             });

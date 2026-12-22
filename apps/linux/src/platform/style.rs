@@ -2658,6 +2658,11 @@ pub fn create_tag_table_for_mode_with_font(
         );
         table.add(
             &gtk4::TextTag::builder()
+                .name("reading_bullet_spacing")
+                .build(),
+        );
+        table.add(
+            &gtk4::TextTag::builder()
                 .name("reading_task_masked")
                 .strikethrough(false)
                 .underline(pango::Underline::None)
@@ -2833,6 +2838,17 @@ type GtkTestJob = (
     std::sync::mpsc::SyncSender<std::thread::Result<()>>,
 );
 
+#[cfg(test)]
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 /// 将同一测试进程内全部 GTK 单测串行派发至同一个常驻 GTK 主线程，
 /// 避免 `libtest` 为每个 `#[test]` 新建工作线程导致后续用例被跳过。
 #[cfg(test)]
@@ -2879,13 +2895,45 @@ pub(crate) fn run_on_gtk_test_thread(name: &'static str, f: impl FnOnce() + Send
         .expect("GTK test worker channel closed");
     match done_rx.recv().expect("GTK test worker dropped") {
         Ok(()) => eprintln!("PASS [non-skipped]: {name}"),
-        Err(payload) => std::panic::resume_unwind(payload),
+        Err(payload) => panic!(
+            "{name} panicked on GTK test thread: {}",
+            format_panic_payload(payload.as_ref())
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_on_gtk_test_thread_surfaces_panic_message() {
+        assert_eq!(format_panic_payload(&"static msg"), "static msg");
+        assert_eq!(
+            format_panic_payload(&String::from("owned msg")),
+            "owned msg"
+        );
+        assert_eq!(format_panic_payload(&42i32), "non-string panic payload");
+
+        if !ensure_virtual_screen_for_gtk_tests() {
+            eprintln!(
+                "skipping run_on_gtk_test_thread_surfaces_panic_message: headless environment"
+            );
+            return;
+        }
+        let res = std::panic::catch_unwind(|| {
+            run_on_gtk_test_thread("synthetic_gtk_panic_probe", || {
+                panic!("gtk_worker_assertion_detail_{}", 42);
+            });
+        });
+        let payload = res.expect_err("expected panic to propagate from GTK test thread");
+        let msg = format_panic_payload(payload.as_ref());
+        assert!(
+            msg.contains("synthetic_gtk_panic_probe")
+                && msg.contains("gtk_worker_assertion_detail_42"),
+            "unexpected propagated panic message: {msg:?}"
+        );
+    }
 
     #[test]
     fn virtual_screen_guard_rules_reject_real_desktop_and_allow_headless_or_xvfb() {

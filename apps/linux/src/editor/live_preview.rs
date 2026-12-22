@@ -25,7 +25,7 @@ use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
 use crate::platform::style::shift_applied_runs_for_delete;
 use crate::platform::typography::{
     BASE_FONT_SIZE, ListMarkerKind, MonotonicListStack, ParsedListLine, apply_edit_tab_stops,
-    apply_tag_table_typography, edit_bullet_letter_spacing_pango, edit_list_extra_left_margin,
+    apply_tag_table_typography, bullet_slot_letter_spacing_pango, edit_list_extra_left_margin,
     edit_task_checked_letter_spacing_pango, edit_task_unchecked_letter_spacing_pango,
     inspect_line_quote_and_indent, measure_prefix_width_px_with_spacing, parse_list_line,
     quantize_edit_hang_px, sync_first_line_no_top_pad, unified_list_above_px,
@@ -523,6 +523,9 @@ impl LivePreviewController {
             st.font_size
         };
         apply_edit_tab_stops(view, font_size);
+        if let Some(tag) = self.inner.live_bullet_spacing.upgrade() {
+            tag.set_letter_spacing(bullet_slot_letter_spacing_pango(view, "- ", font_size));
+        }
         sync_first_line_no_top_pad(buffer);
 
         let mut handlers = self.inner.handlers.borrow_mut();
@@ -813,6 +816,13 @@ impl LivePreviewController {
                 area.queue_draw();
             }
         } else {
+            if let (Some(view), Some(tag)) = (
+                self.inner.view.upgrade(),
+                self.inner.live_bullet_spacing.upgrade(),
+            ) {
+                let font_size = self.inner.state.borrow().font_size;
+                tag.set_letter_spacing(bullet_slot_letter_spacing_pango(&view, "- ", font_size));
+            }
             Self::invalidate_overlay_cache_inner(&self.inner, true);
             Self::refold_all_non_active(&self.inner);
             Self::queue_draw_inner(&self.inner);
@@ -1090,6 +1100,11 @@ impl LivePreviewController {
         }
         if let Some(buffer) = inner.buffer.upgrade() {
             apply_tag_table_typography(&buffer.tag_table(), false, font_size, false);
+            if let (Some(view), Some(tag)) =
+                (inner.view.upgrade(), inner.live_bullet_spacing.upgrade())
+            {
+                tag.set_letter_spacing(bullet_slot_letter_spacing_pango(&view, "- ", font_size));
+            }
             sync_first_line_no_top_pad(&buffer);
         }
         Self::invalidate_overlay_cache_inner(inner, true);
@@ -3025,10 +3040,12 @@ fn compute_edit_list_tag_params(
             vis.push(ch);
             let b1 = vis.len();
             if plan.decoration.bullet_char == Some(abs_char) {
+                let sp = bullet_slot_letter_spacing_pango(view, "- ", font_size);
                 bullet_sp_start = Some(b0);
-                spacing_span = Some((b0, b1, edit_bullet_letter_spacing_pango(font_size)));
+                spacing_span = Some((b0, b1, sp));
             } else if let Some(bs) = bullet_sp_start.take() {
-                spacing_span = Some((bs, b1, edit_bullet_letter_spacing_pango(font_size)));
+                let sp = bullet_slot_letter_spacing_pango(view, "- ", font_size);
+                spacing_span = Some((bs, b1, sp));
             } else if let Some((box_char, checked)) = plan.decoration.task_box {
                 if abs_char == box_char {
                     semi_start = Some(b0);
