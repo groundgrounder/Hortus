@@ -302,6 +302,119 @@ fn config_path(window: &WindowInner) -> PathBuf {
     )
 }
 
+fn diag_state(
+    window: &WindowInner,
+    stage: &str,
+    card: &crate::render::diagram_card::DiagramCard,
+    canvas: &gtk4::DrawingArea,
+    x: f32,
+    y: f32,
+    screen: (i16, i16),
+) -> String {
+    let state = window.state.borrow();
+    let tab = &state.tabs["Diagrams.md"];
+    let cursor = tab.edit_buffer.iter_at_mark(&tab.edit_buffer.get_insert());
+    let rv = tab.reading_scrolled.vadjustment();
+    let ev = tab.edit_scrolled.vadjustment();
+    let preview = &tab.live_preview_blocks;
+    let picked = canvas
+        .native()
+        .and_then(|native| {
+            let native_w: gtk4::Widget = native.upcast();
+            let pt = canvas.compute_point(&native_w, &gtk4::graphene::Point::new(x, y))?;
+            native_w
+                .pick(pt.x() as f64, pt.y() as f64, gtk4::PickFlags::DEFAULT)
+                .map(|w| {
+                    let classes = w
+                        .css_classes()
+                        .iter()
+                        .map(|c| c.to_string())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    format!(
+                        "{}({classes}) mapped={} {}x{}",
+                        w.type_().name(),
+                        w.is_mapped(),
+                        w.width(),
+                        w.height()
+                    )
+                })
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let canvas_pt = canvas
+        .native()
+        .and_then(|native| {
+            let native_w: gtk4::Widget = native.upcast();
+            canvas
+                .compute_point(&native_w, &gtk4::graphene::Point::new(x, y))
+                .map(|p| format!("({:.1},{:.1})", p.x(), p.y()))
+        })
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "stage={stage} gtk={}.{}.{} editing={} cursor_line={} highlight_active={} dirty={} focus_open={} native_pt={canvas_pt} screen=({},{}) win={}x{} canvas={}x{} mapped={} picked=[{picked}] card_pending_relayout={} has_pending_reposition={} has_pending_preparation={} read_vadj=({:.1}/{:.1}/{:.1}) edit_vadj=({:.1}/{:.1}/{:.1})",
+        gtk4::major_version(),
+        gtk4::minor_version(),
+        gtk4::micro_version(),
+        tab.editing,
+        cursor.line() + 1,
+        tab.source_highlight.is_active(),
+        tab.edit_state.borrow().dirty,
+        window.focus.is_open(),
+        screen.0,
+        screen.1,
+        window.window.width(),
+        window.window.height(),
+        canvas.width(),
+        canvas.height(),
+        canvas.is_mapped(),
+        card.has_pending_relayout_for_test(),
+        preview.has_pending_reposition(),
+        preview.has_pending_preparation(),
+        rv.value(),
+        rv.upper(),
+        rv.page_size(),
+        ev.value(),
+        ev.upper(),
+        ev.page_size(),
+    )
+}
+
+fn wait_reading_text_heights(window: &WindowInner, path: &str) -> Vec<(usize, i32, i32)> {
+    let settled = pump_until(WAIT, || {
+        let state = window.state.borrow();
+        let Some(reading) = state.tabs.get(path).and_then(|tab| tab.reading.as_ref()) else {
+            return false;
+        };
+        let mut count = 0usize;
+        let all_ok = reading.segments.iter().all(|seg| match seg {
+            ReadingSegment::Text(t) => {
+                count += 1;
+                t.view.is_mapped() && t.view.height() > 10 && t.view.height() < 200
+            }
+            _ => true,
+        });
+        count > 0 && all_ok
+    });
+    let state = window.state.borrow();
+    let heights = state.tabs[path]
+        .reading
+        .as_ref()
+        .unwrap()
+        .segments
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, seg)| match seg {
+            ReadingSegment::Text(t) => Some((idx, t.view.width(), t.view.height())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        settled,
+        "stage1_reading_card text segments did not converge to (10, 200)px: {heights:?}"
+    );
+    heights
+}
+
 #[test]
 fn l32_a2_mermaid_nodes_from_reading_focus_and_live_preview() {
     with_note_window("L32Mermaid", |win| {
@@ -311,6 +424,12 @@ fn l32_a2_mermaid_nodes_from_reading_focus_and_live_preview() {
         window.open_note_at("Diagrams.md", None);
         wait_for_note(window, "Diagrams.md");
         pump_ms(240);
+        // 显式锁定前驱与中间阅读态 TextView 已收敛为真实非零且未单字折行超高。
+        let text_heights = wait_reading_text_heights(window, "Diagrams.md");
+        assert!(
+            text_heights.len() >= 2,
+            "stage1_reading_card expected at least 2 text segments, got {text_heights:?}"
+        );
         let card = {
             let state = window.state.borrow();
             state.tabs["Diagrams.md"]
@@ -327,33 +446,81 @@ fn l32_a2_mermaid_nodes_from_reading_focus_and_live_preview() {
                 .unwrap()
                 .clone()
         };
+        assert!(
+            pump_until(WAIT, || !card.has_pending_relayout_for_test()),
+            "stage1_reading_card diagram relayout did not settle"
+        );
         let (canvas, x, y) = card.node_point_for_test("D").unwrap();
         assert!(
             pump_until(WAIT, || canvas.is_mapped()
                 && canvas.width() > 0
                 && canvas.height() > 0),
-            "mermaid canvas should be mapped with non-zero allocation"
+            "stage1_reading_card mermaid canvas should be mapped with non-zero allocation"
         );
         let mut mouse = XTestClient::connect();
         let (screen_x, screen_y) = mouse.widget_point_to_root(&canvas, x, y);
         mouse.click_at(screen_x, screen_y, pump_ms);
-        assert!(!window.state.borrow().tabs["Diagrams.md"].editing);
-        // 将光标移离节点并拉开超过 GTK 400 ms 双击合并窗口的间隔，
+        assert!(
+            !window.state.borrow().tabs["Diagrams.md"].editing,
+            "stage1_reading_card plain click entered edit: {}",
+            diag_state(
+                window,
+                "stage1_plain_click",
+                &card,
+                &canvas,
+                x,
+                y,
+                (screen_x, screen_y),
+            )
+        );
+        // 将光标移离节点与首张图卡并拉开超过 GTK 400 ms 双击合并窗口的间隔，
         // 避免同坐标 Ctrl+单击被并成 n_press=2，也避免悬停提示残留遮挡点击。
-        mouse.move_pointer(screen_x, (screen_y - 300).max(8));
+        mouse.move_pointer(16, 80);
         pump_ms(650);
-        diagram_click((canvas, x, y));
-        assert!(pump_until(WAIT, || source_line(window, "Diagrams.md", 16)));
-        assert!(window.state.borrow().tabs["Diagrams.md"].editing);
+        assert!(
+            pump_until(WAIT, || !card.has_pending_relayout_for_test()),
+            "stage1_reading_card diagram relayout did not settle before ctrl+click"
+        );
+        let (canvas, x, y) = card.node_point_for_test("D").unwrap();
+        let screen1 = diagram_click((canvas.clone(), x, y));
+        let ok1 = pump_until(WAIT, || source_line(window, "Diagrams.md", 16));
+        assert!(
+            ok1,
+            "stage1_reading_card ctrl+click timed out: {}",
+            diag_state(window, "stage1_reading_card", &card, &canvas, x, y, screen1,)
+        );
+        assert!(
+            window.state.borrow().tabs["Diagrams.md"].editing,
+            "stage1_reading_card editing flag false: {}",
+            diag_state(window, "stage1_reading_card", &card, &canvas, x, y, screen1,)
+        );
 
         window.switch_edit_mode();
         pump_ms(210);
         window.open_focus_mode("Diagrams.md", 2);
-        assert!(pump_until(WAIT, || window.focus.is_open()));
+        assert!(
+            pump_until(WAIT, || window.focus.is_open()),
+            "stage2_focus_mode did not open"
+        );
         pump_ms(320);
-        diagram_click(window.focus.node_point_for_test("D").unwrap());
-        assert!(pump_until(WAIT, || !window.focus.is_open()
-            && source_line(window, "Diagrams.md", 16)));
+        let (fcanvas, fx, fy) = window.focus.node_point_for_test("D").unwrap();
+        let fscreen = diagram_click((fcanvas.clone(), fx, fy));
+        let ok2 = pump_until(WAIT, || {
+            !window.focus.is_open() && source_line(window, "Diagrams.md", 16)
+        });
+        assert!(
+            ok2,
+            "stage2_focus_mode ctrl+click timed out: {}",
+            diag_state(
+                window,
+                "stage2_focus_mode",
+                &card,
+                &fcanvas,
+                fx,
+                fy,
+                fscreen,
+            )
+        );
 
         window.navigate_note(
             "Diagrams.md",
@@ -367,11 +534,36 @@ fn l32_a2_mermaid_nodes_from_reading_focus_and_live_preview() {
         let preview = window.state.borrow().tabs["Diagrams.md"]
             .live_preview_blocks
             .clone();
-        assert!(pump_until(WAIT, || preview.diagram_for_test(1).is_some()));
-        let card = preview.diagram_for_test(1).unwrap();
+        assert!(
+            pump_until(WAIT, || !preview.has_pending_preparation()
+                && !preview.has_pending_reposition()
+                && preview.diagram_for_test(1).is_some()),
+            "stage3_live_preview diagram did not become ready"
+        );
+        let card3 = preview.diagram_for_test(1).unwrap();
         pump_ms(240);
-        diagram_click(card.node_point_for_test("D").unwrap());
-        assert!(pump_until(WAIT, || source_line(window, "Diagrams.md", 16)));
+        assert!(
+            pump_until(WAIT, || !preview.has_pending_preparation()
+                && !preview.has_pending_reposition()
+                && !card3.has_pending_relayout_for_test()),
+            "stage3_live_preview layout/relayout did not settle"
+        );
+        let (pcanvas, px, py) = card3.node_point_for_test("D").unwrap();
+        let pscreen = diagram_click((pcanvas.clone(), px, py));
+        let ok3 = pump_until(WAIT, || source_line(window, "Diagrams.md", 16));
+        assert!(
+            ok3,
+            "stage3_live_preview ctrl+click timed out: {}",
+            diag_state(
+                window,
+                "stage3_live_preview",
+                &card3,
+                &pcanvas,
+                px,
+                py,
+                pscreen,
+            )
+        );
         assert_eq!(
             window.state.borrow().tabs["Diagrams.md"]
                 .edit_state
@@ -383,7 +575,7 @@ fn l32_a2_mermaid_nodes_from_reading_focus_and_live_preview() {
     });
 }
 
-fn diagram_click((canvas, x, y): (gtk4::DrawingArea, f32, f32)) {
+fn diagram_click((canvas, x, y): (gtk4::DrawingArea, f32, f32)) -> (i16, i16) {
     assert!(
         pump_until(WAIT, || canvas.is_mapped()
             && canvas.width() > 0
@@ -393,6 +585,7 @@ fn diagram_click((canvas, x, y): (gtk4::DrawingArea, f32, f32)) {
     let mut mouse = XTestClient::connect();
     let (x, y) = mouse.widget_point_to_root(&canvas, x, y);
     mouse.ctrl_click_at(x, y, pump_ms);
+    (x, y)
 }
 
 #[test]

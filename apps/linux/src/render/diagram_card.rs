@@ -141,6 +141,13 @@ impl DiagramCard {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_pending_relayout_for_test(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|st| st.pending_relayouts.get() > 0)
+    }
+
     #[cfg(feature = "automation")]
     pub fn is_relayout_pending(&self) -> bool {
         self.state

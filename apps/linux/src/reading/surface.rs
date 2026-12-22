@@ -265,6 +265,64 @@ fn alloc_surface_id() -> u64 {
     NEXT_SURFACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone, Default)]
+struct TextResizeCoalescer {
+    pending: Rc<std::cell::Cell<bool>>,
+    views: Rc<RefCell<Vec<glib::WeakRef<gtk4::TextView>>>>,
+}
+
+impl TextResizeCoalescer {
+    fn register(&self, view: &gtk4::TextView, container: &gtk4::Box) {
+        self.views.borrow_mut().push(view.downgrade());
+        let this = self.clone();
+        let container_weak = container.downgrade();
+        view.connect_map(move |_| {
+            this.schedule(container_weak.clone());
+        });
+    }
+
+    fn schedule(&self, container: glib::WeakRef<gtk4::Box>) {
+        if self.views.borrow().is_empty() || self.pending.replace(true) {
+            return;
+        }
+        let this = self.clone();
+        glib::idle_add_local_once(move || {
+            this.pending.set(false);
+            let mut queued = false;
+            let mut views = this.views.borrow_mut();
+            views.retain(|weak| {
+                let Some(tv) = weak.upgrade() else {
+                    return false;
+                };
+                if tv.is_mapped() {
+                    let w = tv.width();
+                    let h = tv.height();
+                    // GtkTextView(WordChar) 上报 ConstantSize + measure(H, -1) = (0, 0)，
+                    // 首次映射/切宽后可能滞留在 0px 塌缩态或单字折行超高态；仅在高度失配时补一次重排。
+                    let needs_resize = if w > 0 {
+                        let (_, nat_h, _, _) = tv.measure(gtk4::Orientation::Vertical, w);
+                        (h - nat_h).abs() > 1
+                    } else {
+                        true
+                    };
+                    if needs_resize {
+                        tv.queue_resize();
+                        queued = true;
+                    }
+                }
+                true
+            });
+            drop(views);
+            if queued
+                && let Some(box_w) = container.upgrade()
+                && box_w.is_mapped()
+            {
+                box_w.queue_resize();
+            }
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct ReadingSurfaceHandle {
     pub root: gtk4::Widget,
@@ -274,6 +332,7 @@ pub struct ReadingSurfaceHandle {
     surface_id: u64,
     scroll_token: Rc<std::cell::Cell<u64>>,
     programmatic_scroll: Rc<std::cell::Cell<bool>>,
+    text_resize: TextResizeCoalescer,
     #[cfg(feature = "automation")]
     pub stats: NoteReadingStats,
 }
@@ -431,6 +490,7 @@ impl ReadingSurfaceHandle {
                 _ => {}
             }
         }
+        self.text_resize.schedule(self.content_box.downgrade());
     }
 
     #[cfg(feature = "automation")]
@@ -1021,6 +1081,7 @@ pub fn build_reading_surface(
             surface_id,
             scroll_token: Rc::new(std::cell::Cell::new(0)),
             programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
+            text_resize: TextResizeCoalescer::default(),
             #[cfg(feature = "automation")]
             stats,
         };
@@ -1074,6 +1135,8 @@ pub fn build_reading_surface(
                 }
             }),
         );
+        let text_resize = TextResizeCoalescer::default();
+        text_resize.register(&view, &content_box);
         content_box.append(&view);
         let source_anchors =
             crate::platform::plain_text::build_plain_text_line_anchors(&prepared.source_text);
@@ -1096,6 +1159,7 @@ pub fn build_reading_surface(
             surface_id,
             scroll_token: Rc::new(std::cell::Cell::new(0)),
             programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
+            text_resize,
             #[cfg(feature = "automation")]
             stats,
         };
@@ -1116,8 +1180,15 @@ pub fn build_reading_surface(
         &embed_builder,
     );
 
-    let segments =
-        mount_assembled_segments(&content_box, assembled, env, false, dblclick_ctx.as_ref());
+    let text_resize = TextResizeCoalescer::default();
+    let segments = mount_assembled_segments(
+        &content_box,
+        assembled,
+        env,
+        false,
+        dblclick_ctx.as_ref(),
+        &text_resize,
+    );
 
     ReadingSurfaceHandle {
         root: content_box.clone().upcast(),
@@ -1127,6 +1198,7 @@ pub fn build_reading_surface(
         surface_id,
         scroll_token: Rc::new(std::cell::Cell::new(0)),
         programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
+        text_resize,
         #[cfg(feature = "automation")]
         stats,
     }
@@ -1178,7 +1250,8 @@ pub fn build_embedded_note_body(
     body_box.set_hexpand(true);
     body_box.set_halign(gtk4::Align::Fill);
 
-    let segments = mount_assembled_segments(&body_box, assembled, env, true, None);
+    let text_resize = TextResizeCoalescer::default();
+    let segments = mount_assembled_segments(&body_box, assembled, env, true, None, &text_resize);
     let mut nested_diagrams = Vec::new();
     let mut code_cards = Vec::new();
     let mut text_views = Vec::new();
@@ -1274,6 +1347,7 @@ pub fn build_embedded_note_body(
 pub struct InlineMarkdownSurface {
     root: gtk4::Box,
     segments: Rc<RefCell<Vec<ReadingSegment>>>,
+    text_resize: TextResizeCoalescer,
 }
 
 impl InlineMarkdownSurface {
@@ -1381,6 +1455,7 @@ impl InlineMarkdownSurface {
                 _ => {}
             }
         }
+        self.text_resize.schedule(self.root.downgrade());
     }
 
     /// 显式拆除全部子控件与分段引用，配合外层卡片销毁确保零 `Rc` 引用环。
@@ -1587,7 +1662,8 @@ pub fn build_inline_markdown_body(
     body_box.set_hexpand(true);
     body_box.set_halign(gtk4::Align::Fill);
 
-    let segments = mount_assembled_segments(&body_box, assembled, env, true, None);
+    let text_resize = TextResizeCoalescer::default();
+    let segments = mount_assembled_segments(&body_box, assembled, env, true, None, &text_resize);
     for seg in &segments {
         match seg {
             ReadingSegment::CodeBlock { card, .. } => {
@@ -1658,6 +1734,7 @@ pub fn build_inline_markdown_body(
     InlineMarkdownSurface {
         root: body_box,
         segments: Rc::new(RefCell::new(segments)),
+        text_resize,
     }
 }
 
@@ -1667,6 +1744,7 @@ fn mount_assembled_segments(
     env: &ReadingEnv,
     embedded: bool,
     dblclick_ctx: Option<&ReadingDoubleClickCtx>,
+    text_resize: &TextResizeCoalescer,
 ) -> Vec<ReadingSegment> {
     let mut segments = Vec::with_capacity(assembled.len());
     for (seg_idx, item) in assembled.into_iter().enumerate() {
@@ -1674,6 +1752,7 @@ fn mount_assembled_segments(
             AssembledSegment::Text(data) => {
                 let (widget_to_append, seg) =
                     install_text_segment(*data, env, embedded, seg_idx == 0, dblclick_ctx);
+                text_resize.register(&seg.view, container);
                 container.append(&widget_to_append);
                 segments.push(ReadingSegment::Text(seg));
             }
