@@ -14,6 +14,7 @@ use gtk4::glib;
 use hortus_config::{AgentProfile, EditableConfig, ExternalEditorConfig, ViewMode};
 use hortus_ffi::{CoreError, ExternalEditorConfigInfo, WorkspaceCore};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -154,7 +155,7 @@ struct MonitorState {
 }
 
 thread_local! {
-    static CONFIG_MONITOR: RefCell<Option<MonitorState>> = const { RefCell::new(None) };
+    static CONFIG_MONITORS: RefCell<HashMap<usize, MonitorState>> = RefCell::new(HashMap::new());
 }
 
 pub struct ConfigService {
@@ -198,17 +199,19 @@ impl ConfigService {
             &resolved_code.code_family,
         );
 
-        let already = CONFIG_MONITOR.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot
-                .as_ref()
-                .is_some_and(|monitor| monitor.owner.strong_count() == 0)
-                && let Some(mut monitor) = slot.take()
-                && let Some(timer) = monitor.debounce.take()
-            {
-                timer.remove();
-            }
-            slot.is_some()
+        let key = Arc::as_ptr(self) as usize;
+        let already = CONFIG_MONITORS.with(|monitors| {
+            let mut monitors = monitors.borrow_mut();
+            monitors.retain(|_, monitor| {
+                if monitor.owner.strong_count() > 0 {
+                    return true;
+                }
+                if let Some(timer) = monitor.debounce.take() {
+                    timer.remove();
+                }
+                false
+            });
+            monitors.contains_key(&key)
         });
         if already || snap.config_path.is_empty() {
             return;
@@ -252,9 +255,9 @@ impl ConfigService {
             let Some(svc) = svc_weak.upgrade() else {
                 return;
             };
-            CONFIG_MONITOR.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                let Some(state) = guard.as_mut() else {
+            CONFIG_MONITORS.with(|monitors| {
+                let mut monitors = monitors.borrow_mut();
+                let Some(state) = monitors.get_mut(&key) else {
                     return;
                 };
                 if let Some(old) = state.debounce.take() {
@@ -262,8 +265,8 @@ impl ConfigService {
                 }
                 let svc_deb = Arc::downgrade(&svc);
                 let src = glib::timeout_add_local_once(Duration::from_millis(120), move || {
-                    CONFIG_MONITOR.with(|inner_slot| {
-                        if let Some(s) = inner_slot.borrow_mut().as_mut() {
+                    CONFIG_MONITORS.with(|monitors| {
+                        if let Some(s) = monitors.borrow_mut().get_mut(&key) {
                             s.debounce = None;
                         }
                     });
@@ -275,12 +278,15 @@ impl ConfigService {
             });
         });
 
-        CONFIG_MONITOR.with(|slot| {
-            *slot.borrow_mut() = Some(MonitorState {
-                owner: Arc::downgrade(self),
-                _monitor: monitor,
-                debounce: None,
-            });
+        CONFIG_MONITORS.with(|monitors| {
+            monitors.borrow_mut().insert(
+                key,
+                MonitorState {
+                    owner: Arc::downgrade(self),
+                    _monitor: monitor,
+                    debounce: None,
+                },
+            );
         });
     }
 
