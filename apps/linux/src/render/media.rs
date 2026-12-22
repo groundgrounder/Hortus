@@ -786,7 +786,32 @@ impl ReadingTableCell {
 #[derive(Clone)]
 pub struct TableBlock {
     root: gtk4::Widget,
+    grid: gtk4::Grid,
+    column_widths: Vec<f64>,
     cells: Vec<ReadingTableCell>,
+}
+
+pub(crate) fn effective_frame_widths(raw_widths: &[f64], target_width: i32) -> Vec<i32> {
+    let cols = raw_widths.len().max(1);
+    let target = (target_width.max(160) - 2).max(cols as i32 * 40);
+    let base: Vec<f64> = raw_widths
+        .iter()
+        .map(|&width| width.max(40.0) + 20.0)
+        .collect();
+    let sum: f64 = base.iter().sum();
+    if sum >= f64::from(target) || sum <= 0.0 {
+        return base.into_iter().map(|width| width.round() as i32).collect();
+    }
+    let scale = f64::from(target) / sum;
+    let mut widths: Vec<i32> = base
+        .iter()
+        .map(|&width| (width * scale).floor() as i32)
+        .collect();
+    let used: i32 = widths.iter().sum();
+    if let Some(last) = widths.last_mut() {
+        *last += target - used;
+    }
+    widths
 }
 
 impl TableBlock {
@@ -796,6 +821,18 @@ impl TableBlock {
 
     pub fn cells(&self) -> &[ReadingTableCell] {
         &self.cells
+    }
+
+    pub fn relayout_to_width(&self, width: f64) {
+        let width = width.round().max(160.0) as i32;
+        if self.grid.width_request() == width {
+            return;
+        }
+        self.grid.set_width_request(width);
+        let widths = effective_frame_widths(&self.column_widths, width);
+        for cell in &self.cells {
+            cell.frame.set_width_request(widths[cell.col]);
+        }
     }
 
     /// 同步更新阅读态富文本表格单元格内行内代码标签的代码等宽字体家族。
@@ -1016,7 +1053,7 @@ fn build_table_cell_content_widget_with_links(
 /// 纯文本单元格使用轻量 `gtk4::Label`，富文本/含链接/公式单元格共享一张表级 `TextTagTable`。
 pub fn build_table_widget(
     media: &PreparedMedia,
-    _max_width: f64,
+    max_width: f64,
     on_open_link: Option<LinkOpenCallback>,
     on_open_uri: Option<LinkOpenUriCallback>,
 ) -> TableBlock {
@@ -1100,10 +1137,16 @@ pub fn build_table_widget(
         .build();
     scroll.add_css_class("hortus-table-wrap");
     crate::platform::viewport::install_vertical_scroll_passthrough(&scroll);
-    TableBlock {
+    let table = TableBlock {
         root: scroll.upcast(),
+        grid,
+        column_widths: (0..cols)
+            .map(|col| block.columns.get(col).copied().unwrap_or(100.0))
+            .collect(),
         cells: reading_cells,
-    }
+    };
+    table.relayout_to_width(max_width);
+    table
 }
 
 #[derive(Clone)]

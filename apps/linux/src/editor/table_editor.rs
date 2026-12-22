@@ -15,7 +15,7 @@ use crate::i18n::{Key, tr};
 use crate::platform::icons::{TableIconKind, create_table_icon_image};
 use crate::render::media::{
     LinkOpenCallback, LinkOpenUriCallback, LocalTableCell, PreparedMedia,
-    build_table_cell_content_widget, cell_has_links,
+    build_table_cell_content_widget, cell_has_links, effective_frame_widths,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -180,20 +180,7 @@ impl EditableTableCard {
     }
 
     fn effective_frame_widths(&self, raw_widths: &[f64]) -> Vec<i32> {
-        let cols = raw_widths.len().max(1);
-        let target = (self.inner.target_width.get().max(160) - 2).max(cols as i32 * 40);
-        let base: Vec<f64> = raw_widths.iter().map(|&w| w.max(40.0) + 20.0).collect();
-        let sum: f64 = base.iter().sum();
-        if sum >= f64::from(target) || sum <= 0.0 {
-            return base.into_iter().map(|w| w.round() as i32).collect();
-        }
-        let scale = f64::from(target) / sum;
-        let mut out: Vec<i32> = base.iter().map(|&w| (w * scale).floor() as i32).collect();
-        let used: i32 = out.iter().sum();
-        if let Some(last) = out.last_mut() {
-            *last += (target - used).max(0);
-        }
-        out
+        effective_frame_widths(raw_widths, self.inner.target_width.get())
     }
 
     fn sync_cell_frame_min_widths(&self) {

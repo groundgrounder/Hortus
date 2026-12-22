@@ -435,6 +435,7 @@ impl ReadingSurfaceHandle {
                 }
                 ReadingSegment::Diagram { card, .. } => card.relayout_to_width(avail_w),
                 ReadingSegment::Embed { embed, .. } => embed.relayout_to_width(avail_w),
+                ReadingSegment::Table { table, .. } => table.relayout_to_width(avail_w),
                 _ => {}
             }
         }
@@ -1329,6 +1330,7 @@ impl InlineMarkdownSurface {
                 }
                 ReadingSegment::Diagram { card, .. } => card.relayout_to_width(avail_w),
                 ReadingSegment::Embed { embed, .. } => embed.relayout_to_width(avail_w),
+                ReadingSegment::Table { table, .. } => table.relayout_to_width(avail_w),
                 _ => {}
             }
         }
