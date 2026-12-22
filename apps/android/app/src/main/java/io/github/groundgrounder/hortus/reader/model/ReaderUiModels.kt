@@ -104,6 +104,7 @@ internal data class ReaderCallbacks(
     val onOpenPath: (String, String?) -> Unit,
     val onFocus: (DiagramItem, SceneData, List<String>) -> Unit,
     val onNotice: (String) -> Unit,
+    val onDoubleTapEdit: ((Int, Int) -> Unit)? = null,
 )
 
 /**

@@ -9,13 +9,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -35,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -45,6 +51,7 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -82,12 +89,19 @@ internal fun AgentPanel(
     var historyOpen by remember { mutableStateOf(false) }
     var composerComposing by remember { mutableStateOf(false) }
     var historyComposing by remember { mutableStateOf(false) }
+    var composerFocused by remember { mutableStateOf(false) }
+    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
     LaunchedEffect(controller) { controller.loadProfiles() }
     LaunchedEffect(composerComposing, historyComposing) {
         controller.setInputComposing(composerComposing || historyComposing)
     }
     LaunchedEffect(messages.size, historyOpen) {
         if (!historyOpen && messages.isNotEmpty()) list.scrollToItem(messages.lastIndex)
+    }
+    LaunchedEffect(imeBottomPx > 0, composerFocused, historyOpen) {
+        if (!historyOpen && messages.isNotEmpty() && (imeBottomPx > 0 || composerFocused)) {
+            list.animateScrollToItem(messages.lastIndex)
+        }
     }
     DisposableEffect(historyOpen) {
         onDispose {
@@ -99,7 +113,9 @@ internal fun AgentPanel(
     }
     BackHandler(enabled = historyOpen) { historyOpen = false }
 
-    val panelModifier = modifier.onPreviewKeyEvent { event ->
+    val panelModifier = modifier
+        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+        .onPreviewKeyEvent { event ->
         val latest = controller.state.value
         val latestCanStop = latest.busy || latest.conversation.items.any { message ->
             message is AgentMessage.Assistant && message.approvals.any { it.disposition == null }
@@ -234,6 +250,7 @@ internal fun AgentPanel(
             controller,
             onSend = { controller.send(reader.vaultPath, note) },
             onComposingChange = { composerComposing = it },
+            onFocusChange = { composerFocused = it },
         )
     }
 }
@@ -248,6 +265,7 @@ private fun AgentComposer(
     controller: AgentSessionController,
     onSend: () -> Unit,
     onComposingChange: (Boolean) -> Unit,
+    onFocusChange: (Boolean) -> Unit = {},
 ) {
     var fieldValue by remember(state.activeSessionId) {
         mutableStateOf(TextFieldValue(state.draft, TextRange(state.draft.length)))
@@ -262,7 +280,7 @@ private fun AgentComposer(
         onDispose { onComposingChange(false) }
     }
     HorizontalDivider()
-    Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp)) {
+    Column(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 8.dp)) {
         if (note != null) Row(
             Modifier.fillMaxWidth().padding(start = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -284,6 +302,7 @@ private fun AgentComposer(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 4.dp, vertical = 6.dp)
+                .onFocusChanged { onFocusChange(it.isFocused) }
                 .onPreviewKeyEvent { event ->
                     val latest = controller.state.value
                     val currentDraft = latest.draft

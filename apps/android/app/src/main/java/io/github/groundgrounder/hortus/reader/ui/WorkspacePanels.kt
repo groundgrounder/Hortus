@@ -132,7 +132,11 @@ private fun SidebarSearch(viewModel: ReaderViewModel, closeDrawer: (() -> Unit)?
     val search by viewModel.searchState.collectAsStateWithLifecycle()
     val palette = readerPalette()
     LaunchedEffect(viewModel) { viewModel.showSidebarSearch() }
-    Column(Modifier.fillMaxSize()) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+    ) {
         OutlinedTextField(
             value = search.query,
             onValueChange = viewModel::setSearchQuery,

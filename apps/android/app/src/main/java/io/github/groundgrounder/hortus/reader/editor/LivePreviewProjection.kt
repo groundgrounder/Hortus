@@ -138,13 +138,15 @@ internal class LivePreviewProjection(private val text: String, private val runs:
                 ) add(marker)
             }
             if (lineRuns.any { it.mask and SourceMask.CALLOUT != 0 }) {
-                callout.find(source)?.groups?.get(1)?.let { marker ->
-                    val title = marker.range.last + 1
-                    if (source.substring(title).isNotBlank()) {
-                        val prefix = SourceRange(range.start + marker.range.first, range.start + title)
-                        if (marked(prefix, lineRuns) && reserved.none(prefix::overlaps)) add(prefix)
+                calloutTagRange(line, lineRuns)?.let { tagRange ->
+                    val afterTag = tagRange.end
+                    if (afterTag < range.end && text.substring(afterTag, range.end).isNotBlank()) {
+                        if (reserved.none(tagRange::overlaps)) add(tagRange)
                     }
                 }
+            }
+            for (linkMarker in inlineLinkHiddenMarkers(line, lineRuns, reserved)) {
+                if (none { it.overlaps(linkMarker) }) add(linkMarker)
             }
             for (match in inline.findAll(source)) {
                 val marker = SourceRange(range.start + match.range.first, range.start + match.range.last + 1)
@@ -177,6 +179,103 @@ internal class LivePreviewProjection(private val text: String, private val runs:
         }
     }
 
+    /**
+     * 查找非激活行中普通 Markdown 行内链接 `[text](destination)` 的待隐藏标记范围（`[` 与 `](destination)`）。
+     * 排除图片 `![alt](url)`、双链 `[[...]]`、行内代码、受保护块及已预留范围。
+     */
+    fun inlineLinkHiddenMarkers(
+        line: Int,
+        lineRuns: List<StyleRun>,
+        reserved: List<SourceRange> = emptyList(),
+    ): List<SourceRange> {
+        val range = lineContent(line)
+        if (lineRuns.any { it.mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE or SourceMask.FRONTMATTER) != 0 }) {
+            return emptyList()
+        }
+        val source = text.substring(range.start, range.end)
+        val blocked = SourceMask.IMAGE or SourceMask.FOOTNOTE or SourceMask.INLINE_CODE or SourceMask.PROTECTED
+        return buildList {
+            var i = 0
+            while (i < source.length) {
+                val ch = source[i]
+                if (ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (ch == '`') {
+                    var tickCount = 0
+                    while (i + tickCount < source.length && source[i + tickCount] == '`') tickCount++
+                    val close = source.indexOf("`".repeat(tickCount), i + tickCount)
+                    i = if (close >= 0) close + tickCount else i + tickCount
+                    continue
+                }
+                if (ch == '[' && (i == 0 || source[i - 1] != '!') && source.getOrNull(i + 1) != '[') {
+                    val closeBracket = findClosingBracket(source, i)
+                    if (closeBracket > i && source.getOrNull(closeBracket + 1) == '(') {
+                        val closeParen = findClosingParen(source, closeBracket + 1)
+                        if (closeParen > closeBracket + 1) {
+                            val openRange = SourceRange(range.start + i, range.start + i + 1)
+                            val labelRange = SourceRange(range.start + i + 1, range.start + closeBracket)
+                            val tailRange = SourceRange(range.start + closeBracket, range.start + closeParen + 1)
+                            val labelOk = labelRange.length == 0 || lineRuns.filter { it.range.overlaps(labelRange) }.let { touched ->
+                                touched.isNotEmpty() &&
+                                    touched.sumOf { it.range.intersect(labelRange).length } == labelRange.length &&
+                                    touched.all {
+                                        it.mask and SourceMask.LINK != 0 &&
+                                            it.mask and (SourceMask.IMAGE or SourceMask.WIKI) == 0
+                                    }
+                            }
+                            val markersOk = marked(openRange, lineRuns) && marked(tailRange, lineRuns) &&
+                                lineRuns.none {
+                                    (it.range.overlaps(openRange) || it.range.overlaps(tailRange)) &&
+                                        it.mask and blocked != 0
+                                }
+                            if (labelOk && markersOk &&
+                                reserved.none { it.overlaps(openRange) || it.overlaps(tailRange) }
+                            ) {
+                                add(openRange)
+                                add(tailRange)
+                            }
+                            i = closeParen + 1
+                            continue
+                        }
+                    }
+                }
+                i++
+            }
+        }
+    }
+
+    /**
+     * 查找非激活行中无序列表前缀符号（`-`、`*`、`+`）的范围；排除任务列表、代码块与强调/分割线。
+     */
+    fun unorderedListBullet(line: Int, lineRuns: List<StyleRun>): SourceRange? {
+        val range = lineContent(line)
+        if (lineRuns.any { it.mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE or SourceMask.FRONTMATTER or SourceMask.RULE) != 0 }) {
+            return null
+        }
+        val source = text.substring(range.start, range.end)
+        if (task.containsMatchIn(source)) return null
+        val match = unorderedBullet.find(source) ?: return null
+        val group = match.groups[1] ?: return null
+        val bulletRange = SourceRange(range.start + group.range.first, range.start + group.range.last + 1)
+        val nonBulletFlags = SourceMask.STRONG or SourceMask.EMPHASIS or SourceMask.QUOTE or SourceMask.PROTECTED
+        val touched = lineRuns.filter { it.range.overlaps(bulletRange) }
+        val isBulletMarker = touched.isNotEmpty() &&
+            touched.sumOf { it.range.intersect(bulletRange).length } == bulletRange.length &&
+            touched.all { it.mask and SourceMask.MARKER != 0 && it.mask and nonBulletFlags == 0 }
+        return bulletRange.takeIf { isBulletMarker }
+    }
+
+    fun calloutTagRange(line: Int, lineRuns: List<StyleRun>): SourceRange? {
+        val range = lineContent(line)
+        val source = text.substring(range.start, range.end)
+        val match = callout.find(source) ?: return null
+        val group = match.groups[1] ?: return null
+        val tagRange = SourceRange(range.start + group.range.first, range.start + group.range.last + 1)
+        return tagRange.takeIf { marked(it, lineRuns) }
+    }
+
     fun rule(line: Int, lineRuns: List<StyleRun>): SourceRange? {
         val range = lineContent(line)
         return range.takeIf { it.length > 0 && marked(it, lineRuns, SourceMask.RULE) }
@@ -184,9 +283,59 @@ internal class LivePreviewProjection(private val text: String, private val runs:
 
     companion object {
         private val structural = Regex("^[ \\t]{0,3}(#{1,6}(?:[ \\t]+|$)|>[ \\t]?)")
-        private val callout = Regex("""^[ 	]{0,3}>[ 	]*(\[![a-zA-Z-]+\][ 	]*)""")
+        private val callout = Regex("""^[ \t]{0,3}>[ \t]*(\[![a-zA-Z-]+\])[+-]?""")
         private val inline = Regex("\\*{1,3}|_{1,3}|~~|==|`+|\\[\\[|]]")
         private val task = Regex("^[ \\t]*([-+*][ \\t]+\\[[ xX]\\])(?:[ \\t]+|$)")
+        private val unorderedBullet = Regex("^[ \\t]*([-+*])[ \\t]+")
+
+        private fun findClosingBracket(source: String, openIndex: Int): Int {
+            var depth = 0
+            var i = openIndex
+            while (i < source.length) {
+                val ch = source[i]
+                if (ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (ch == '[') depth++
+                else if (ch == ']') {
+                    depth--
+                    if (depth == 0) return i
+                }
+                i++
+            }
+            return -1
+        }
+
+        private fun findClosingParen(source: String, openIndex: Int): Int {
+            var depth = 0
+            var inQuote: Char? = null
+            var i = openIndex
+            while (i < source.length) {
+                val ch = source[i]
+                if (ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (inQuote != null) {
+                    if (ch == inQuote) inQuote = null
+                    i++
+                    continue
+                }
+                if (ch == '"' || ch == '\'') {
+                    inQuote = ch
+                    i++
+                    continue
+                }
+                if (ch == '(') depth++
+                else if (ch == ')') {
+                    depth--
+                    if (depth == 0) return i
+                }
+                i++
+            }
+            return -1
+        }
 
         fun symmetricDifference(old: Set<Int>, new: Set<Int>): Set<Int> = (old - new) + (new - old)
     }

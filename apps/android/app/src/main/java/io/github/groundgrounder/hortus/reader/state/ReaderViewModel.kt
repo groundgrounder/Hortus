@@ -485,6 +485,28 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         )
     }
 
+    /** 双击阅读态正文时按精确源文本偏移进入编辑，保留当前正交源码模式。 */
+    fun startEditingAt(sourceOffset: Int, offsetPx: Int = 0) {
+        if (editorController.isActive) return
+        val content = _readerState.value.content ?: return
+        if (!canEdit) {
+            editorController.startEditing(content, canEdit = false)
+            return
+        }
+        closeSearch()
+        closeKnowledge()
+        newNoteShortcuts.dismissNewNoteDialog()
+        val source = isSourceMode(content)
+        editorAnchor = null
+        editorController.startEditing(
+            content,
+            canEdit = true,
+            sourceMode = source,
+            offset = sourceOffset.coerceIn(0, content.sourceText.length),
+            offsetPx = offsetPx.coerceAtLeast(0),
+        )
+    }
+
     fun toggleEditing() {
         if (editorController.isActive) finishEditing() else startEditing()
     }

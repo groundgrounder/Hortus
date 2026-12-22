@@ -233,6 +233,10 @@ internal class NativeEditor(context: Context) : EditText(context) {
                 lineSpacing = lineSpacing,
                 unitScale = unitScale,
                 blockMediaPaddingPx = blockMediaPaddingPx,
+                density = displayDensity,
+                frontmatterSummaryLabel = { count ->
+                    context.getString(io.github.groundgrounder.hortus.R.string.editor_frontmatter_summary, count)
+                },
             )
             updateProjection()
         } else if (sourceMode) {
@@ -493,7 +497,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
                 performClick()
                 return true
             }
-            if (hit is MediaSpan && text.getSpanStart(hit) >= 0) {
+            if ((hit is MediaSpan || hit is FrontmatterSummarySpan) && text.getSpanStart(hit) >= 0) {
                 val start = text.getSpanStart(hit)
                 cancelNativeTouch(event)
                 setSelection(start)
@@ -525,12 +529,14 @@ internal class NativeEditor(context: Context) : EditText(context) {
         val start = layout.getLineStart(line)
         val end = layout.getLineEnd(line)
         return text.getSpans(start, end, EditorSpan::class.java).firstOrNull { span ->
-            if (span !is TaskCheckboxSpan && span !is MediaSpan) return@firstOrNull false
+            if (span !is TaskCheckboxSpan && span !is MediaSpan && span !is FrontmatterSummarySpan) {
+                return@firstOrNull false
+            }
             val spanStart = text.getSpanStart(span)
             val spanEnd = text.getSpanEnd(span)
             if (spanStart !in start until end) return@firstOrNull false
             val left = layout.getPrimaryHorizontal(spanStart)
-            val right = if (span is TaskCheckboxSpan) {
+            val right = if (span is TaskCheckboxSpan || span is FrontmatterSummarySpan) {
                 left + span.getSize(paint, text, spanStart, spanEnd, null)
             } else if (spanEnd < end) layout.getPrimaryHorizontal(spanEnd) else layout.getLineRight(line)
             localX in minOf(left, right)..maxOf(left, right)

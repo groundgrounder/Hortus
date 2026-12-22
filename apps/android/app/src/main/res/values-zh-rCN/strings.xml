@@ -83,6 +83,7 @@
     <string name="editor_save">保存</string>
     <string name="editor_done">完成</string>
     <string name="editor_body">正文编辑器</string>
+    <string name="editor_frontmatter_summary">属性 · %1$d 项</string>
     <string name="editor_heading">二级标题</string>
     <string name="editor_bold">粗体</string>
     <string name="editor_italic">斜体</string>

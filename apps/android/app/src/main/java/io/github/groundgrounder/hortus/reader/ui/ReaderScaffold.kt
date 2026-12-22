@@ -140,6 +140,9 @@ private fun ReaderScaffold(
                 DiagramFocusActivity.start(context, token)
             },
             onNotice = viewModel::notice,
+            onDoubleTapEdit = { sourceOffset, offsetPx ->
+                if (viewModel.canEdit) viewModel.startEditingAt(sourceOffset, offsetPx)
+            },
         )
     }
 
@@ -287,7 +290,7 @@ private fun ReaderScaffold(
         when {
             searchState.open -> SearchOverlay(viewModel, searchState, palette)
             phoneAgent && !tablet -> AgentPanel(
-                viewModel, state, Modifier.statusBarsPadding().navigationBarsPadding().imePadding(),
+                viewModel, state, Modifier.statusBarsPadding(),
                 onBack = { phoneAgent = false },
             )
             tablet -> TabletWorkspace(

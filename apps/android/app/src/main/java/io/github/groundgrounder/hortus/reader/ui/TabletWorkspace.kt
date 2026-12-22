@@ -12,6 +12,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,7 +52,98 @@ private val TopRowHeight = 44.dp
 private val MinimumPaneWidth = 260.dp
 private val MinimumSidebarWidth = 150.dp
 private val MinimumGroupHeight = 110.dp
+private val MinimumFocusedGroupHeight = 240.dp
 private val GroupHandleHeight = 7.dp
+
+internal data class SidebarSplitPlan(
+    val showUpper: Boolean,
+    val showLower: Boolean,
+    val upperHeightDp: Float,
+    val lowerHeightDp: Float,
+    val showHandle: Boolean,
+)
+
+/**
+ * 计算平板侧栏上下分组的高度分配：
+ * 软键盘不可见或无聚焦组时严格按比例分配；
+ * 软键盘可见且某组持有输入焦点时，保底聚焦组可用高度，剩余不足时临时折叠非聚焦组。
+ */
+internal fun computeSidebarSplitPlan(
+    groupCount: Int,
+    totalHeightDp: Float,
+    handleHeightDp: Float,
+    minGroupHeightDp: Float,
+    minFocusedHeightDp: Float,
+    requestedUpperFraction: Float,
+    imeVisible: Boolean,
+    focusedGroupIndex: Int?,
+): SidebarSplitPlan {
+    val safeTotal = totalHeightDp.coerceAtLeast(0f)
+    if (groupCount <= 1) {
+        return SidebarSplitPlan(
+            showUpper = true,
+            showLower = false,
+            upperHeightDp = safeTotal,
+            lowerHeightDp = 0f,
+            showHandle = false,
+        )
+    }
+    val safeHandle = handleHeightDp.coerceAtLeast(0f)
+    val available = (safeTotal - safeHandle).coerceAtLeast(0f)
+    val clampedFraction = requestedUpperFraction.coerceIn(0f, 1f)
+    if (imeVisible && focusedGroupIndex != null && focusedGroupIndex in 0..1) {
+        val targetFocused = minFocusedHeightDp.coerceAtLeast(minGroupHeightDp)
+        if (available - targetFocused >= minGroupHeightDp) {
+            val rawUpper = (available * clampedFraction).coerceIn(minGroupHeightDp, available - minGroupHeightDp)
+            val upper = if (focusedGroupIndex == 0) {
+                rawUpper.coerceAtLeast(targetFocused)
+            } else {
+                rawUpper.coerceAtMost(available - targetFocused)
+            }
+            return SidebarSplitPlan(
+                showUpper = true,
+                showLower = true,
+                upperHeightDp = upper,
+                lowerHeightDp = (available - upper).coerceAtLeast(0f),
+                showHandle = true,
+            )
+        }
+        return if (focusedGroupIndex == 0) {
+            SidebarSplitPlan(
+                showUpper = true,
+                showLower = false,
+                upperHeightDp = safeTotal,
+                lowerHeightDp = 0f,
+                showHandle = false,
+            )
+        } else {
+            SidebarSplitPlan(
+                showUpper = false,
+                showLower = true,
+                upperHeightDp = 0f,
+                lowerHeightDp = safeTotal,
+                showHandle = false,
+            )
+        }
+    }
+    if (safeTotal >= minGroupHeightDp * 2f + safeHandle) {
+        val upper = (available * clampedFraction).coerceIn(minGroupHeightDp, available - minGroupHeightDp)
+        return SidebarSplitPlan(
+            showUpper = true,
+            showLower = true,
+            upperHeightDp = upper,
+            lowerHeightDp = (available - upper).coerceAtLeast(0f),
+            showHandle = true,
+        )
+    }
+    return SidebarSplitPlan(
+        showUpper = true,
+        showLower = false,
+        upperHeightDp = safeTotal,
+        lowerHeightDp = 0f,
+        showHandle = false,
+    )
+}
 
 @Composable
 internal fun TabletWorkspace(
@@ -258,44 +355,89 @@ private fun TabletSidebar(
             if (side == SidebarSide.RIGHT) outerActions()
         }
         HorizontalDivider()
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().navigationBarsPadding()) {
-            val split = layout.groups.size == 2 && maxHeight >= MinimumGroupHeight * 2 + GroupHandleHeight
-            val columns = if (split) layout.groups else listOf(layout.groups.first())
+        val density = LocalDensity.current
+        val imeVisible = WindowInsets.ime.getBottom(density) > 0
+        var focusedGroup by remember { mutableStateOf<Int?>(null) }
+        LaunchedEffect(imeVisible) {
+            if (!imeVisible) focusedGroup = null
+        }
+        BoxWithConstraints(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+        ) {
             val available = (maxHeight - GroupHandleHeight).coerceAtLeast(0.dp)
-            val upper = if (split) {
-                (available * layout.upperFraction).coerceIn(MinimumGroupHeight, available - MinimumGroupHeight)
-            } else available
-            val pixels = with(LocalDensity.current) { available.toPx() }
+            val pixels = with(density) { available.toPx() }
             var fraction by remember(layout.upperFraction, pixels) { mutableFloatStateOf(layout.upperFraction) }
+            val plan = computeSidebarSplitPlan(
+                groupCount = layout.groups.size,
+                totalHeightDp = maxHeight.value,
+                handleHeightDp = GroupHandleHeight.value,
+                minGroupHeightDp = MinimumGroupHeight.value,
+                minFocusedHeightDp = MinimumFocusedGroupHeight.value,
+                requestedUpperFraction = fraction,
+                imeVisible = imeVisible,
+                focusedGroupIndex = focusedGroup,
+            )
             Column(Modifier.fillMaxSize()) {
-                columns.forEachIndexed { index, group ->
-                    if (index > 0) {
-                        val dragHandle = rememberDraggableState { delta ->
-                            if (pixels > 0f) {
-                                val minimum = MinimumGroupHeight.value / available.value
-                                fraction = (fraction + delta / pixels).coerceIn(minimum, 1f - minimum)
+                if (plan.showUpper) {
+                    val index = 0
+                    val group = layout.groups[index]
+                    key(index) {
+                        Box(
+                            (if (plan.showLower) Modifier.height(plan.upperHeightDp.dp) else Modifier.weight(1f))
+                                .fillMaxWidth()
+                                .onFocusChanged { focusState ->
+                                    if (focusState.hasFocus) focusedGroup = index
+                                    else if (focusedGroup == index) focusedGroup = null
+                                }
+                                .workspaceDrop(drag, WorkspaceDrop.Group(side, index, DropRegion.PANEL)),
+                        ) {
+                            key(group.active) {
+                                WorkspacePanel(
+                                    group.active, viewModel, state, knowledge, dark, onFileRequest,
+                                    onOpen = { viewModel.openNote(it) }, onOpenBeside = onOpenBeside,
+                                )
                             }
                         }
-                        Box(
-                            Modifier.fillMaxWidth().height(GroupHandleHeight).draggable(
-                                state = dragHandle, orientation = Orientation.Vertical,
-                                onDragStopped = { viewModel.resizeSidebar(side, fraction) },
-                            ),
-                            contentAlignment = Alignment.Center,
-                        ) { HorizontalDivider() }
                     }
-                    val height = if (split && index == 0) {
-                        (available * fraction).coerceIn(MinimumGroupHeight, available - MinimumGroupHeight)
-                    } else upper
+                }
+                if (plan.showHandle) {
+                    val dragHandle = rememberDraggableState { delta ->
+                        if (pixels > 0f && available.value > 0f) {
+                            val minimum = (MinimumGroupHeight.value / available.value).coerceIn(0f, 0.5f)
+                            fraction = (fraction + delta / pixels).coerceIn(minimum, 1f - minimum)
+                        }
+                    }
                     Box(
-                        (if (index == 0 && split) Modifier.height(height) else Modifier.weight(1f))
-                            .fillMaxWidth().workspaceDrop(drag, WorkspaceDrop.Group(side, index, DropRegion.PANEL)),
-                    ) {
-                        key(group.active) {
-                            WorkspacePanel(
-                                group.active, viewModel, state, knowledge, dark, onFileRequest,
-                                onOpen = { viewModel.openNote(it) }, onOpenBeside = onOpenBeside,
-                            )
+                        Modifier.fillMaxWidth().height(GroupHandleHeight).draggable(
+                            state = dragHandle, orientation = Orientation.Vertical,
+                            onDragStopped = { viewModel.resizeSidebar(side, fraction) },
+                        ),
+                        contentAlignment = Alignment.Center,
+                    ) { HorizontalDivider() }
+                }
+                if (plan.showLower && layout.groups.size > 1) {
+                    val index = 1
+                    val group = layout.groups[index]
+                    key(index) {
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .onFocusChanged { focusState ->
+                                    if (focusState.hasFocus) focusedGroup = index
+                                    else if (focusedGroup == index) focusedGroup = null
+                                }
+                                .workspaceDrop(drag, WorkspaceDrop.Group(side, index, DropRegion.PANEL)),
+                        ) {
+                            key(group.active) {
+                                WorkspacePanel(
+                                    group.active, viewModel, state, knowledge, dark, onFileRequest,
+                                    onOpen = { viewModel.openNote(it) }, onOpenBeside = onOpenBeside,
+                                )
+                            }
                         }
                     }
                 }

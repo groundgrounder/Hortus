@@ -77,7 +77,10 @@ class And160EEndToEndTest {
         initialNote = "Mermaid.md",
     ) { _, activity ->
         await(activity) { Inspection.diagramRectsJson().length() > 0 }
-        // Wait several frames + trigger theme & width rebuilds to prove diagram never vanishes.
+        // Wait for the software GPU / initial frame to actually draw the diagram bitmap.
+        await(activity, { "diagramRects=${Inspection.diagramRectsJson()}" }) {
+            countNonBackgroundPixelsInDiagram(activity) > 200
+        }
         val initialPixels = countNonBackgroundPixelsInDiagram(activity)
         assertTrue("Expected diagram pixels in reading mode, got $initialPixels", initialPixels > 200)
 

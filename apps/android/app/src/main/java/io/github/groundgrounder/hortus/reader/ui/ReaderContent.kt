@@ -254,7 +254,11 @@ private fun ReaderContent(
                     revision = content.revision,
                     embedVersion = embedVersion,
                     ancestors = ancestors,
-                    callbacks = callbacks,
+                    callbacks = if (focused && !content.externalPreview && content.readOnlyReason == null) {
+                        callbacks
+                    } else {
+                        callbacks.copy(onDoubleTapEdit = null)
+                    },
                     modifier = Modifier
                         .then(
                             if (range != null && item !is TextItem) Modifier.background(palette.tagBackground)

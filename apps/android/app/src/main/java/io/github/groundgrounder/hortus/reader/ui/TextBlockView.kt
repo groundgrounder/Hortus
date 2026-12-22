@@ -13,6 +13,7 @@ import android.text.Spannable
 import android.text.SpannableString
 import android.text.style.BackgroundColorSpan
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ViewConfiguration
@@ -54,6 +55,32 @@ import io.github.groundgrounder.hortus.reader.render.PreparedMath
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * 将阅读态 TextItem 内的显示字符偏移反向映射为源文本 UTF-16 偏移。
+ */
+internal fun displayOffsetToSourceOffset(item: TextItem, displayOffset: Int, sourceLength: Int): Int {
+    val maxSource = sourceLength.coerceAtLeast(0)
+    val clamped = displayOffset.coerceIn(0, item.text.length)
+    val absDisplay = item.displayStart + clamped
+    val exactRun = item.runs.firstOrNull { absDisplay >= it.displayStart && absDisplay < it.displayEnd }
+        ?: item.runs.firstOrNull { absDisplay == it.displayEnd }
+    if (exactRun != null) {
+        val localDisplay = (absDisplay - exactRun.displayStart).coerceIn(0, exactRun.displayLength)
+        val mapped = if (exactRun.displayLength <= 0) 0
+        else ((localDisplay.toDouble() / exactRun.displayLength) * exactRun.sourceLength).roundToInt()
+        return (item.sourceStart + exactRun.sourceStart + mapped).coerceIn(0, maxSource)
+    }
+    if (item.runs.isNotEmpty()) {
+        val previous = item.runs.lastOrNull { it.displayEnd <= absDisplay }
+        if (previous != null) {
+            return (item.sourceStart + previous.sourceEnd).coerceIn(0, maxSource)
+        }
+        return (item.sourceStart + item.runs.first().sourceStart).coerceIn(0, maxSource)
+    }
+    return (item.sourceStart + clamped).coerceIn(0, maxSource)
+}
 
 internal data class ReaderTypography(val font: ReaderFont, val spacing: Float)
 internal val LocalReaderTypography = staticCompositionLocalOf { ReaderTypography(ReaderFont.SANS, 1.72f) }
@@ -68,6 +95,7 @@ internal class ReaderTextView(context: Context) : TextView(context) {
     var notePath: String = ""
     var onLink: ((TextLink) -> Unit)? = null
     var onTag: ((String) -> Unit)? = null
+    var onDoubleTapOffset: ((Int) -> Unit)? = null
     var onLayoutReady: (() -> Unit)? = null
 
     private var item: TextItem? = null
@@ -86,6 +114,23 @@ internal class ReaderTextView(context: Context) : TextView(context) {
     private var downX = 0f
     private var downY = 0f
     private var moved = false
+    private var previousDownInteractive = false
+    private var currentDownInteractive = false
+    private var doubleTapConsumed = false
+    private val doubleTapDetector = GestureDetector(
+        context,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(event: MotionEvent): Boolean {
+                val callback = onDoubleTapOffset ?: return false
+                if (previousDownInteractive || currentDownInteractive) return false
+                if (linkAt(event.x, event.y) != null || tagAt(event.x, event.y) != null) return false
+                val displayOffset = displayOffsetAt(event.x, event.y) ?: return false
+                doubleTapConsumed = true
+                callback(displayOffset)
+                return true
+            }
+        },
+    )
 
     init {
         includeFontPadding = false
@@ -118,12 +163,16 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         palette = null
         onLink = null
         onTag = null
+        onDoubleTapOffset = null
         links = emptyList()
         tags = emptyList()
         mathByOffset = emptyMap()
         mathLatex = emptyMap()
         appliedSpannable = null
         moved = false
+        previousDownInteractive = false
+        currentDownInteractive = false
+        doubleTapConsumed = false
         setText("", BufferType.SPANNABLE)
     }
 
@@ -139,6 +188,7 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         latex: Map<Int, String>,
         onLink: (TextLink) -> Unit,
         onTag: (String) -> Unit,
+        onDoubleTapOffset: ((Int) -> Unit)? = null,
         typography: ReaderTypography = ReaderTypography(ReaderFont.SANS, 1.72f),
     ) {
         this.item = item
@@ -155,6 +205,7 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         }
         this.onLink = onLink
         this.onTag = onTag
+        this.onDoubleTapOffset = onDoubleTapOffset
         val (left, right, _) = textBlockWidths(item, contentWidth.coerceAtLeast(1), density)
         val (top, bottom) = textBlockVerticalPadding(item, density)
         setPadding(left.toInt(), top.toInt(), right, bottom.toInt())
@@ -263,6 +314,15 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         return tags.firstOrNull { offset >= it.start && offset < it.end }
     }
 
+    private fun displayOffsetAt(x: Float, y: Float): Int? {
+        val layout = layout ?: return null
+        if (layout.lineCount <= 0) return null
+        val vertical = (y - totalPaddingTop).toInt().coerceIn(0, (layout.height - 1).coerceAtLeast(0))
+        val line = layout.getLineForVertical(vertical)
+        val horizontal = (x - totalPaddingLeft).coerceAtLeast(0f)
+        return layout.getOffsetForHorizontal(line, horizontal).coerceIn(0, text.length)
+    }
+
     override fun onTextContextMenuItem(id: Int): Boolean {
         if (id == android.R.id.copy && mathLatex.isNotEmpty()) {
             val start = min(selectionStart, selectionEnd).coerceAtLeast(0)
@@ -292,14 +352,30 @@ internal class ReaderTextView(context: Context) : TextView(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                downX = event.x
-                downY = event.y
-                moved = false
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (hypot(event.x - downX, event.y - downY) > touchSlop) moved = true
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            previousDownInteractive = currentDownInteractive
+            currentDownInteractive = linkAt(event.x, event.y) != null || tagAt(event.x, event.y) != null
+            doubleTapConsumed = false
+            downX = event.x
+            downY = event.y
+            moved = false
+        } else if (event.actionMasked == MotionEvent.ACTION_MOVE) {
+            if (hypot(event.x - downX, event.y - downY) > touchSlop) moved = true
+        }
+        if (onDoubleTapOffset != null) {
+            doubleTapDetector.onTouchEvent(event)
+            if (doubleTapConsumed) {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    val cancel = MotionEvent.obtain(event)
+                    cancel.action = MotionEvent.ACTION_CANCEL
+                    try {
+                        super.onTouchEvent(cancel)
+                    } finally {
+                        cancel.recycle()
+                    }
+                    (text as? Spannable)?.let(Selection::removeSelection)
+                }
+                return true
             }
         }
         val handled = super.onTouchEvent(event)
@@ -336,6 +412,8 @@ internal fun TextBlockView(
     sourceHighlight: IntRange? = null,
     measureSource: Int? = null,
     onSourceLineMeasured: ((Int) -> Unit)? = null,
+    onDoubleTapEdit: ((Int, Int) -> Unit)? = null,
+    sourceLength: Int = item.sourceStart + item.sourceLength,
 ) {
     val typography = LocalReaderTypography.current
     val context = LocalContext.current
@@ -487,6 +565,11 @@ internal fun TextBlockView(
                     latex = mathLatex,
                     onLink = onLink,
                     onTag = onTag,
+                    onDoubleTapOffset = onDoubleTapEdit?.let { callback ->
+                        { displayOffset ->
+                            callback(displayOffsetToSourceOffset(item, displayOffset, sourceLength), 0)
+                        }
+                    },
                     typography = typography,
                 )
                 val measure = onSourceLineMeasured

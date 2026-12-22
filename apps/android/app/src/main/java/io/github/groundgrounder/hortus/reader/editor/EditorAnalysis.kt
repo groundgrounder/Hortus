@@ -27,6 +27,10 @@ internal data class EditorAnalysis(
     val images: List<MediaBlock>,
     val diagrams: List<DiagramBlock>,
     val revision: Long,
+    val frontmatter: FrontmatterBlock? = null,
+    val fencedBlocks: List<FencedCodeBlock> = emptyList(),
+    val callouts: List<CalloutBlock> = emptyList(),
+    val codeRuns: List<PlainRun> = emptyList(),
 ) {
     val mathRanges: List<SourceRange> = math.map { it.sourceRange() }
 }
@@ -79,15 +83,41 @@ internal class EditorAnalyzer(
             styleRevision = styles.revision
         }
         val showMedia = markdown && preview
+        val projection = LivePreviewProjection(text, runs)
+        val frontmatter = if (markdown) parseFrontmatterBlock(text, projection) else null
+        val fencedBlocks = if (markdown) parseFencedCodeBlocks(text, projection, frontmatter) else emptyList()
+        val callouts = if (markdown) parseCalloutBlocks(text, projection, frontmatter, fencedBlocks) else emptyList()
+        val codeRuns = if (markdown) buildList {
+            if (frontmatter != null && frontmatter.contentRange.length > 0) {
+                val offset = frontmatter.contentRange.start
+                val yaml = text.substring(offset, frontmatter.contentRange.end)
+                for (run in PlainTextStyles.runs(yaml, "yaml", "")) {
+                    add(run.copy(range = SourceRange(run.range.start + offset, run.range.end + offset)))
+                }
+            }
+            for (block in fencedBlocks) {
+                if (block.isMermaid || block.contentRange.length <= 0) continue
+                val normalized = PlainTextStyles.normalizeLanguage(block.language) ?: continue
+                val offset = block.contentRange.start
+                val code = text.substring(offset, block.contentRange.end)
+                for (run in PlainTextStyles.runs(code, normalized, "")) {
+                    add(run.copy(range = SourceRange(run.range.start + offset, run.range.end + offset)))
+                }
+            }
+        } else emptyList()
         return EditorAnalysis(
             text,
-            LivePreviewProjection(text, runs),
+            projection,
             if (plain) PlainTextStyles.runs(text, language, extension) else emptyList(),
             if (showMedia) session.mathBlocks() else emptyList(),
             if (showMedia && width > 0) session.mediaBlocks(width.toDouble(), bodySize.toDouble())
                 .filter { it.imagePath.isNotEmpty() } else emptyList(),
             if (showMedia) diagramBlocks(text) else emptyList(),
             styleRevision?.toLong() ?: 0L,
+            frontmatter = frontmatter,
+            fencedBlocks = fencedBlocks,
+            callouts = callouts,
+            codeRuns = codeRuns,
         )
     }
 }

@@ -8,6 +8,7 @@ import android.graphics.Typeface
 import android.text.Layout
 import android.text.TextPaint
 import android.text.style.LeadingMarginSpan
+import android.text.style.LineBackgroundSpan
 import android.text.style.LineHeightSpan
 import android.text.style.MetricAffectingSpan
 import android.text.style.ReplacementSpan
@@ -16,6 +17,7 @@ import androidx.compose.ui.graphics.toArgb
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.render.SceneRenderer
 import io.github.groundgrounder.hortus.reader.render.previewDrawZoom
+import io.github.groundgrounder.hortus.reader.ui.headingScale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -34,8 +36,13 @@ internal class EditorTextSpan(
 ) : MetricAffectingSpan(), EditorSpan {
     override fun updateMeasureState(paint: TextPaint) {
         val heading = SourceMask.heading(mask)
-        if (!sourceMode && heading > 0) paint.textSize *= headingScale[heading - 1]
-        val mono = mask and (SourceMask.INLINE_CODE or SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE) != 0
+        if (!sourceMode && heading > 0) paint.textSize *= headingScale(heading)
+        val inlineCode = mask and SourceMask.INLINE_CODE != 0
+        val blockCode = mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE) != 0
+        val mono = inlineCode || blockCode
+        if (!sourceMode && (inlineCode || blockCode)) {
+            paint.textSize *= CODE_SIZE_SCALE
+        }
         val bold = mask and SourceMask.STRONG != 0 || !sourceMode && heading > 0
         val italic = mask and SourceMask.EMPHASIS != 0
         if (mono || bold || italic) {
@@ -47,6 +54,7 @@ internal class EditorTextSpan(
 
     override fun updateDrawState(paint: TextPaint) {
         updateMeasureState(paint)
+        val isBlockCode = mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE) != 0
         when {
             mask and (SourceMask.MARKER or SourceMask.COMMENT or SourceMask.FRONTMATTER) != 0 ->
                 paint.color = palette.mutedArgb
@@ -56,24 +64,30 @@ internal class EditorTextSpan(
         paint.isUnderlineText = mask and SourceMask.LINK != 0 && mask and SourceMask.MARKER == 0
         paint.isStrikeThruText = mask and SourceMask.STRIKE != 0
         when {
-            mask and SourceMask.INLINE_CODE != 0 -> paint.bgColor = palette.codeBackgroundArgb
+            mask and SourceMask.INLINE_CODE != 0 && !isBlockCode ->
+                paint.bgColor = palette.codeBackground.copy(alpha = 0.9f).toArgb()
             mask and SourceMask.HIGHLIGHT != 0 -> paint.bgColor = palette.highlight.toArgb()
             mask and SourceMask.TAG != 0 -> paint.bgColor = palette.tagBackground.toArgb()
         }
     }
 
     companion object {
-        private val headingScale = floatArrayOf(1.65f, 1.38f, 1.22f, 1.12f, 1.06f, 1f)
+        const val CODE_SIZE_SCALE = 0.94f
     }
 }
 
-internal class EditorColorSpan(private val color: Int, private val bold: Boolean = false) : MetricAffectingSpan(), EditorSpan {
+internal class EditorColorSpan(
+    private val color: Int,
+    private val bold: Boolean = false,
+    private val relativeSize: Float = 1f,
+) : MetricAffectingSpan(), EditorSpan {
     override fun updateDrawState(paint: TextPaint) {
         updateMeasureState(paint)
         paint.color = color
     }
 
     override fun updateMeasureState(paint: TextPaint) {
+        if (relativeSize != 1f) paint.textSize *= relativeSize
         if (bold) paint.typeface = Typeface.create(paint.typeface, Typeface.BOLD)
     }
 }
@@ -82,7 +96,152 @@ internal class EditorSearchSpan(private val color: Int) : android.text.style.Cha
     override fun updateDrawState(paint: TextPaint) { paint.bgColor = color }
 }
 
-internal class QuoteMargin(private val inset: Int, private val tint: Int, private val background: Int) :
+internal class BulletMarkerSpan(private val color: Int) : ReplacementSpan(), EditorSpan {
+    override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int =
+        ceil(paint.measureText("•")).toInt().coerceAtLeast(1)
+
+    override fun draw(
+        canvas: Canvas,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        x: Float,
+        top: Int,
+        y: Int,
+        bottom: Int,
+        paint: Paint,
+    ) {
+        val width = paint.measureText("•")
+        val radius = (paint.textSize * 0.125f).coerceAtLeast(1.5f)
+        val centerY = y - paint.textSize * 0.30f
+        val dotPaint = Paint(paint).apply {
+            isAntiAlias = true
+            style = Paint.Style.FILL
+            this.color = this@BulletMarkerSpan.color
+        }
+        canvas.drawCircle(x + width * 0.5f, centerY, radius, dotPaint)
+    }
+}
+
+internal class CodeBlockBackgroundSpan(
+    private val insetPx: Int,
+    private val backgroundColor: Int,
+    private val cornerRadiusPx: Float,
+    private val roundTop: Boolean,
+    private val roundBottom: Boolean,
+) : LineBackgroundSpan, LeadingMarginSpan, UpdateLayout, EditorSpan {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rect = RectF()
+
+    override fun getLeadingMargin(first: Boolean): Int = insetPx
+
+    override fun drawLeadingMargin(
+        canvas: Canvas,
+        p: Paint,
+        x: Int,
+        dir: Int,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        first: Boolean,
+        layout: Layout,
+    ) = Unit
+
+    override fun drawBackground(
+        canvas: Canvas,
+        p: Paint,
+        left: Int,
+        right: Int,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        lineNumber: Int,
+    ) {
+        if (bottom <= top) return
+        paint.color = backgroundColor
+        val topPx = top.toFloat()
+        val bottomPx = bottom.toFloat()
+        val leftPx = left.toFloat()
+        val rightPx = right.toFloat()
+        val isFirstLineOfParagraph = start == 0 || text.getOrNull(start - 1) == '\n'
+        val isLastLineOfParagraph = end >= text.length || text.getOrNull(end - 1) == '\n'
+        val drawTopRound = roundTop && isFirstLineOfParagraph && cornerRadiusPx > 0f
+        val drawBottomRound = roundBottom && isLastLineOfParagraph && cornerRadiusPx > 0f
+        if (!drawTopRound && !drawBottomRound) {
+            canvas.drawRect(leftPx, topPx, rightPx, bottomPx, paint)
+            return
+        }
+        val radius = minOf(cornerRadiusPx, (bottomPx - topPx) * 0.5f)
+        rect.set(leftPx, topPx, rightPx, bottomPx)
+        canvas.drawRoundRect(rect, radius, radius, paint)
+        // 用矩形补平不需要圆角的那一侧，使多行代码块拼合成无接缝整块底板。
+        if (!drawTopRound) {
+            canvas.drawRect(leftPx, topPx, rightPx, topPx + radius, paint)
+        }
+        if (!drawBottomRound) {
+            canvas.drawRect(leftPx, bottomPx - radius, rightPx, bottomPx, paint)
+        }
+    }
+}
+
+internal class FrontmatterSummarySpan(
+    private val label: String,
+    private val textColor: Int,
+    private val backgroundColor: Int,
+    private val horizontalPadPx: Float,
+    private val cornerRadiusPx: Float,
+) : ReplacementSpan(), EditorSpan {
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rect = RectF()
+
+    override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+        val originalSize = paint.textSize
+        paint.textSize = originalSize * SUMMARY_SCALE
+        val width = ceil(paint.measureText(label) + horizontalPadPx * 2f).toInt().coerceAtLeast(1)
+        paint.textSize = originalSize
+        return width
+    }
+
+    override fun draw(
+        canvas: Canvas,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        x: Float,
+        top: Int,
+        y: Int,
+        bottom: Int,
+        paint: Paint,
+    ) {
+        val textPaint = Paint(paint).apply {
+            isAntiAlias = true
+            textSize = paint.textSize * SUMMARY_SCALE
+            color = this@FrontmatterSummarySpan.textColor
+        }
+        val labelWidth = textPaint.measureText(label)
+        val metrics = textPaint.fontMetrics
+        val pillTop = y + metrics.ascent - verticalPadPx(textPaint.textSize)
+        val pillBottom = y + metrics.descent + verticalPadPx(textPaint.textSize)
+        bgPaint.color = backgroundColor
+        rect.set(x, pillTop, x + labelWidth + horizontalPadPx * 2f, pillBottom)
+        canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, bgPaint)
+        canvas.drawText(label, x + horizontalPadPx, y.toFloat(), textPaint)
+    }
+
+    private fun verticalPadPx(textSize: Float): Float = (textSize * 0.16f).coerceAtLeast(2f)
+
+    companion object {
+        private const val SUMMARY_SCALE = 0.84f
+    }
+}
+
+internal class QuoteMargin(private val inset: Int, val tint: Int, val background: Int) :
     LeadingMarginSpan, UpdateLayout, EditorSpan {
     private val paint = Paint()
 
@@ -92,12 +251,13 @@ internal class QuoteMargin(private val inset: Int, private val tint: Int, privat
         canvas: Canvas, p: Paint, x: Int, dir: Int, top: Int, baseline: Int, bottom: Int,
         text: CharSequence, start: Int, end: Int, first: Boolean, layout: Layout,
     ) {
+        if (bottom <= top) return
         val edge = x.toFloat()
         val opposite = if (dir > 0) layout.width.toFloat() else 0f
         paint.color = background
         canvas.drawRect(minOf(edge, opposite), top.toFloat(), maxOf(edge, opposite), bottom.toFloat(), paint)
         paint.color = tint
-        val line = edge + dir * maxOf(1f, inset / 7f)
+        val line = edge + dir * maxOf(1f, inset / 5.5f)
         canvas.drawRect(minOf(edge, line), top.toFloat(), maxOf(edge, line), bottom.toFloat(), paint)
     }
 }
@@ -157,6 +317,8 @@ internal fun mediaDrawScale(
 internal class TextLineSpacingSpan(
     private val multiplier: Float,
     private val maxReferenceHeightPx: Int,
+    private val topExtraPx: Int = 0,
+    private val bottomExtraPx: Int = 0,
 ) : LineHeightSpan, UpdateLayout, EditorSpan {
     override fun chooseHeight(
         text: CharSequence,
@@ -167,13 +329,59 @@ internal class TextLineSpacingSpan(
         fm: Paint.FontMetricsInt,
     ) {
         val extra = computeLineSpacingExtraPx(fm.descent - fm.ascent, multiplier, maxReferenceHeightPx)
-        if (extra <= 0) return
-        val topExtra = extra / 2
-        val bottomExtra = extra - topExtra
-        fm.ascent -= topExtra
-        fm.descent += bottomExtra
+        val topFromLine = extra / 2
+        val bottomFromLine = extra - topFromLine
+        val isFirstVisualLine = start == 0 || text.getOrNull(start - 1) == '\n'
+        val isLastVisualLine = end >= text.length || text.getOrNull(end - 1) == '\n'
+        val totalTop = topFromLine + if (isFirstVisualLine) topExtraPx.coerceAtLeast(0) else 0
+        val totalBottom = bottomFromLine + if (isLastVisualLine) bottomExtraPx.coerceAtLeast(0) else 0
+        if (totalTop <= 0 && totalBottom <= 0) return
+        fm.ascent -= totalTop
+        fm.descent += totalBottom
         fm.top = minOf(fm.top, fm.ascent)
         fm.bottom = maxOf(fm.bottom, fm.descent)
+    }
+}
+
+internal class CalloutLabelSpan(
+    private val label: String,
+    private val color: Int,
+) : ReplacementSpan(), EditorSpan {
+    override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+        val prev = paint.typeface
+        paint.typeface = Typeface.create(prev, Typeface.BOLD)
+        val width = ceil(paint.measureText(label)).toInt().coerceAtLeast(1)
+        paint.typeface = prev
+        return width
+    }
+
+    override fun draw(
+        canvas: Canvas,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        x: Float,
+        top: Int,
+        y: Int,
+        bottom: Int,
+        paint: Paint,
+    ) {
+        val drawPaint = Paint(paint).apply {
+            isAntiAlias = true
+            color = this@CalloutLabelSpan.color
+            typeface = Typeface.create(paint.typeface, Typeface.BOLD)
+        }
+        canvas.drawText(label, x, y.toFloat(), drawPaint)
+    }
+}
+
+internal class CompactBlankLineSpan(private val scale: Float = 0.50f) : LineHeightSpan, UpdateLayout, EditorSpan {
+    override fun chooseHeight(text: CharSequence, start: Int, end: Int, spanstartv: Int, v: Int, fm: Paint.FontMetricsInt) {
+        fm.ascent = (fm.ascent * scale).roundToInt()
+        fm.descent = (fm.descent * scale).roundToInt()
+        fm.top = fm.ascent
+        fm.bottom = fm.descent
+        fm.leading = 0
     }
 }
 

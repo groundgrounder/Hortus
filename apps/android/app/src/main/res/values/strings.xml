@@ -83,6 +83,7 @@
     <string name="editor_save">Save</string>
     <string name="editor_done">Done</string>
     <string name="editor_body">Document editor</string>
+    <string name="editor_frontmatter_summary">Properties · %1$d</string>
     <string name="editor_heading">Heading 2</string>
     <string name="editor_bold">Bold</string>
     <string name="editor_italic">Italic</string>
