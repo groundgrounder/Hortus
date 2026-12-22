@@ -92,6 +92,12 @@ enum AgentApiConfiguration {
             return L10n.string("The service is limiting requests. Try again later.")
         case "agent.tools_unsupported":
             return L10n.string("This model does not support tool calls. Choose another model in Agent settings.")
+        case "agent.step_limit":
+            return L10n.string("Reached the tool step limit before finishing. Increase Max Steps in Agent settings if needed.")
+        case "agent.cancelled":
+            return L10n.string("Request cancelled.")
+        case "agent.closed":
+            return L10n.string("The Agent session is closed. Start a new session to continue.")
         default:
             return AgentProtocolBridge.localizeErrorKey(kind)
         }

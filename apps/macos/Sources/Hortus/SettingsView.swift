@@ -457,6 +457,7 @@ private struct AgentSettingsView: View {
     @State private var keyRevealTask: Task<Void, Never>?
     @State private var advancedExpanded = false
     @State private var modelListVisible = false
+    @State private var modelPopoverTask: Task<Void, Never>?
 
     private var dark: Bool { colorScheme == .dark }
     private var increasedContrast: Bool { contrast == .increased }
@@ -523,12 +524,36 @@ private struct AgentSettingsView: View {
         }
         .onChange(of: model.selectedProfileID) {
             hideKey()
+            modelPopoverTask?.cancel()
+            modelPopoverTask = nil
+            modelListVisible = false
             advancedExpanded = false
         }
         .onChange(of: model.selectedProtocol) { hideKey() }
-        .onChange(of: model.api.models) { modelListVisible = model.api.models?.isEmpty == false }
-        .onChange(of: model.api.validation) { if model.api.validation != nil { advancedExpanded = true } }
+        .onChange(of: model.api.models) { _, models in
+            modelPopoverTask?.cancel()
+            modelPopoverTask = nil
+            guard let models, !models.isEmpty else {
+                modelListVisible = false
+                return
+            }
+            modelPopoverTask = Task { @MainActor in
+                await Task.yield()
+                guard !Task.isCancelled,
+                      model.api.request == nil,
+                      model.api.models?.isEmpty == false else { return }
+                modelListVisible = true
+            }
+        }
+        .onChange(of: model.api.validation) {
+            if model.api.validation != nil && model.api.validationIsAdvanced {
+                advancedExpanded = true
+            }
+        }
         .onDisappear {
+            modelPopoverTask?.cancel()
+            modelPopoverTask = nil
+            modelListVisible = false
             hideKey()
             model.cancelAgentConnectionTest()
         }
@@ -1019,38 +1044,58 @@ private struct AgentSettingsView: View {
                     apiTextField(L10n.string("Model"), text: apiBinding(\.info.model, default: ""))
                     Button(L10n.string("Fetch")) { model.fetchApiModels() }
                         .disabled(model.api.request != nil)
-                        .popover(isPresented: $modelListVisible, arrowEdge: .bottom) {
-                            ScrollView {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    ForEach(model.api.models ?? [], id: \.self) { name in
-                                        Button {
-                                            model.selectApiModel(name)
-                                            modelListVisible = false
-                                        } label: {
-                                            HStack {
-                                                Text(name)
-                                                    .font(.system(.body, design: .monospaced))
-                                                Spacer()
-                                                if name == profile.info.model { Image(systemName: "checkmark") }
-                                            }
-                                            .contentShape(.rect)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .padding(5)
-                                    }
-                                }
-                                .padding(8)
-                            }
-                            .frame(minWidth: 210, maxWidth: 340, maxHeight: 220)
-                        }
                     if model.api.request == .models {
                         ProgressView().controlSize(.small)
                         Button(L10n.string("Cancel")) { model.api.cancelRequest() }
                     }
                 }
-                if let models = model.api.models {
-                    Text(L10n.string("Loaded %d models", models.count))
-                        .font(.caption).foregroundStyle(.secondary)
+                .popover(isPresented: $modelListVisible, arrowEdge: .bottom) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(model.api.models ?? [], id: \.self) { name in
+                                Button {
+                                    model.selectApiModel(name)
+                                    modelListVisible = false
+                                } label: {
+                                    HStack {
+                                        Text(name)
+                                            .font(.system(.body, design: .monospaced))
+                                        Spacer()
+                                        if name == profile.info.model { Image(systemName: "checkmark") }
+                                    }
+                                    .contentShape(.rect)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(5)
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .frame(minWidth: 210, maxWidth: 340, maxHeight: 220)
+                }
+                if let error = model.api.modelsError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let models = model.api.models {
+                    if models.isEmpty {
+                        Text(L10n.string("No models returned. Enter a model name manually."))
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Button {
+                            modelListVisible = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(L10n.string("Loaded %d models", models.count))
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
         }
@@ -1099,7 +1144,7 @@ private struct AgentSettingsView: View {
                 revealedStoredKey = key ?? ""
             } catch {
                 guard !Task.isCancelled, model.selectedProfileID == id else { return }
-                model.api.requestError = AgentApiConfiguration.errorMessage(error)
+                model.api.recordKeyReadError(error)
             }
         }
     }
@@ -1175,7 +1220,11 @@ private struct AgentSettingsView: View {
                 }
                 Spacer()
             }
-            if let result = model.api.probe {
+            if let error = model.api.validation ?? model.api.requestError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let result = model.api.probe {
                 Label(L10n.string("%@ · %.2f s", result.model, Double(result.elapsedMs) / 1000),
                       systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
@@ -1185,10 +1234,6 @@ private struct AgentSettingsView: View {
                     if result.capabilities.interactiveApproval { capability(L10n.string("Approval")) }
                     if result.capabilities.readOnly { capability(L10n.string("Read-Only")) }
                 }
-            } else if let error = model.api.validation ?? model.api.requestError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(12)

@@ -166,8 +166,30 @@ final class SettingsModel {
 
     func updateApiProfile(_ update: (inout EditableApiAgentProfile) -> Void) {
         guard let index = api.profiles.firstIndex(where: { $0.id == selectedProfileID }) else { return }
+        let previous = api.profiles[index]
         update(&api.profiles[index])
-        api.cancelRequest()
+        let current = api.profiles[index]
+        guard current != previous else { return }
+        let connectionChanged = current.info.format != previous.info.format
+            || current.info.baseUrl != previous.info.baseUrl
+            || current.info.proxyMode != previous.info.proxyMode
+            || current.info.proxyUrl != previous.info.proxyUrl
+            || current.info.proxyProfile != previous.info.proxyProfile
+        if connectionChanged {
+            api.cancelRequest()
+            return
+        }
+        let generationChanged = current.info.model != previous.info.model
+            || current.info.reasoningEffort != previous.info.reasoningEffort
+            || current.info.temperature != previous.info.temperature
+            || current.info.maxTokens != previous.info.maxTokens
+            || current.info.maxSteps != previous.info.maxSteps
+            || current.temperature != previous.temperature
+            || current.maxTokens != previous.maxTokens
+            || current.maxSteps != previous.maxSteps
+        if generationChanged {
+            api.cancelProbe()
+        }
     }
 
     @discardableResult
@@ -189,6 +211,8 @@ final class SettingsModel {
     }
 
     func selectApiProvider(_ providerID: String) {
+        let currentProviderID = AgentApiConfiguration.preset(for: selectedApiProfile?.info.baseUrl ?? "")?.id ?? "custom"
+        if currentProviderID == providerID { return }
         guard let preset = AgentApiConfiguration.presets.first(where: { $0.id == providerID }) else {
             updateApiProfile { $0.info.baseUrl = "" }
             return
@@ -298,14 +322,16 @@ final class SettingsModel {
             return profile.name
         }
         set {
-            cancelAgentConnectionTest()
             if selectedApiProfile != nil {
                 updateApiProfile { $0.info.name = newValue }
                 return
             }
             guard let id = selectedProfileID,
                   let index = agentProfiles.firstIndex(where: { $0.id == id }) else { return }
-            agentProfiles[index].name = newValue
+            if agentProfiles[index].name != newValue {
+                cancelAgentConnectionTest()
+                agentProfiles[index].name = newValue
+            }
         }
     }
 
@@ -902,6 +928,7 @@ final class SettingsModel {
 
     struct ValidationError: Error, Equatable {
         let message: String
+        var isAdvanced: Bool = false
     }
 
     /// 保存前校验所有协议配置档的环境变量与代理配置，并保留 1.4.0 旧配置档无损写回。
@@ -1024,6 +1051,7 @@ final class SettingsModel {
             } catch let error as ValidationError {
                 selectProfile(draft.id)
                 api.validation = error.message
+                api.validationIsAdvanced = error.isAdvanced
                 statusMessage = error.message
                 statusIsError = true
                 return false

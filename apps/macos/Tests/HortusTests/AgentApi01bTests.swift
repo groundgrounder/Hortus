@@ -262,18 +262,169 @@ struct AgentApi01bTests {
 
         model.selectProfile(id)
         model.fetchApiModels()
-        try await Self.wait { model.api.models != nil || model.api.requestError != nil }
+        try await Self.wait { model.api.models != nil || model.api.modelsError != nil }
         #expect(model.api.models == ["first", "second"])
         model.selectApiModel("second")
         #expect(model.selectedApiProfile?.info.model == "second")
-        #expect(model.api.models == nil)
+        #expect(model.api.models == ["first", "second"])
         model.fetchApiModels()
         try await Self.wait { fixture.factory.calls == 6 }
         model.updateApiProfile { $0.temperature = "0.7" }
-        #expect(model.api.request == nil)
-        try await Task.sleep(for: .milliseconds(520))
-        #expect(model.api.models == nil)
+        #expect(model.api.request == .models)
+        try await Self.wait { model.api.models != nil || model.api.modelsError != nil }
+        #expect(model.api.models == ["stale"])
         #expect(model.api.requestError == nil)
+        #expect(model.api.modelsError == nil)
+        model.updateApiProfile { $0.info.baseUrl = "https://other.invalid/v1" }
+        #expect(model.api.models == nil)
+        #expect(model.api.probe == nil)
+    }
+
+    @Test func noOpCallbacksPreserveModelsRequestAndKeychainAndScopedInvalidation() async throws {
+        let fixture = try Fixture([
+            ["delay_ms": 200, "body": #"{"data":[{"id":"deepseek-flash"},{"id":"deepseek-v4-pro"}]}"#,
+             "expect_path": "/v1/models", "expect_headers": ["authorization": "Bearer stored-key"]],
+            ["body": Self.reply("OK"), "expect_path": "/v1/chat/completions"],
+            ["body": Self.reply("OK"), "expect_path": "/v1/chat/completions"],
+            ["body": "[]", "expect_path": "/v1/models"],
+            ["status": 401, "body": "stored-key", "expect_path": "/v1/models"],
+            ["delay_ms": 200, "body": #"{"models":[{"id":"kept-model"}]}"#, "expect_path": "/v1/models"],
+        ])
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        await model.load()
+        let id = model.addApiProfile()
+        let deepseek = try #require(AgentApiConfiguration.presets.first { $0.id == "deepseek" })
+        #expect(deepseek.models == ["deepseek-flash", "deepseek-v4-pro"])
+        #expect(model.selectedApiProfile?.info.model == "deepseek-flash")
+
+        fixture.secrets.saveKey("stored-key", profileID: id)
+        model.api.refreshKeyStatus(id)
+        #expect(model.api.hasStoredKey(id))
+        #expect(!model.api.hasKeyDraft(id))
+
+        model.fetchApiModels()
+        try await Self.wait { fixture.factory.calls == 1 }
+        model.updateApiProfile { _ in }
+        model.updateApiProfile { $0.info.name = $0.info.name }
+        model.selectedProfileName = model.selectedProfileName
+        model.selectedProfileName = "DeepSeek Primary"
+        model.api.setKeyDraft("", for: id)
+        model.selectApiProvider("deepseek")
+        model.updateApiProfile { $0.info.model = "deepseek-v4-pro" }
+        model.selectApiProvider("deepseek")
+        #expect(model.api.request == .models)
+        #expect(!model.api.hasKeyDraft(id))
+        #expect(fixture.secrets.readKey(profileID: id) == "stored-key")
+        #expect(model.selectedApiProfile?.info.model == "deepseek-v4-pro")
+
+        try await Self.wait { model.api.models != nil || model.api.modelsError != nil }
+        #expect(model.api.models == ["deepseek-flash", "deepseek-v4-pro"])
+        #expect(model.api.modelsError == nil)
+
+        model.testApiConnection()
+        try await Self.wait { model.api.probe != nil }
+        #expect(model.api.models == ["deepseek-flash", "deepseek-v4-pro"])
+        model.selectedProfileName = "DeepSeek Renamed"
+        #expect(model.api.probe != nil)
+        #expect(model.api.models == ["deepseek-flash", "deepseek-v4-pro"])
+        model.selectApiModel("deepseek-flash")
+        #expect(model.api.probe == nil)
+        #expect(model.api.models == ["deepseek-flash", "deepseek-v4-pro"])
+
+        model.testApiConnection()
+        try await Self.wait { model.api.probe != nil }
+        model.api.recordKeyReadError(AgentApiSecretError.unavailable)
+        #expect(model.api.probe == nil)
+        #expect(model.api.requestError == L10n.string("Could not access the API key in Keychain."))
+
+        model.fetchApiModels()
+        try await Self.wait { model.api.models != nil || model.api.modelsError != nil }
+        #expect(model.api.models == [])
+        #expect(model.api.modelsError == nil)
+
+        model.fetchApiModels()
+        try await Self.wait { model.api.modelsError != nil }
+        #expect(model.api.models == nil)
+        #expect(model.api.modelsError == L10n.string("Authentication failed. Check the API key and try again."))
+
+        model.api.setKeyDraft("override-key", for: id)
+        model.fetchApiModels()
+        try await Self.wait { fixture.factory.calls == 6 }
+        model.api.setKeyDraft("override-key", for: id)
+        #expect(model.api.request == .models)
+        model.api.setKeyDraft("", for: id)
+        #expect(model.api.request == nil)
+        #expect(model.api.hasKeyDraft(id))
+    }
+
+    @Test func apiErrorMappingsAndValidationScopeAreAccurate() async throws {
+        let fallback = L10n.string("Unable to complete the snapshot")
+        let stepLimit = AgentApiConfiguration.errorMessage("agent.step_limit")
+        let cancelled = AgentApiConfiguration.errorMessage("agent.cancelled")
+        let closed = AgentApiConfiguration.errorMessage("agent.closed")
+        #expect(stepLimit == L10n.string("Reached the tool step limit before finishing. Increase Max Steps in Agent settings if needed."))
+        #expect(cancelled == L10n.string("Request cancelled."))
+        #expect(closed == L10n.string("The Agent session is closed. Start a new session to continue."))
+        for message in [stepLimit, cancelled, closed] {
+            #expect(message != fallback)
+        }
+        #expect(Set([stepLimit, cancelled, closed]).count == 3)
+
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        await model.load()
+        _ = fixture.configureProfile()
+
+        model.updateApiProfile { $0.info.name = "" }
+        #expect(!(await model.save()))
+        #expect(model.api.validation != nil)
+        #expect(!model.api.validationIsAdvanced)
+
+        model.updateApiProfile {
+            $0.info.name = "Valid"
+            $0.info.baseUrl = "ftp://example.invalid/v1"
+        }
+        #expect(!(await model.save()))
+        #expect(!model.api.validationIsAdvanced)
+
+        model.updateApiProfile {
+            $0.info.baseUrl = "https://api.openai.com/v1"
+            $0.info.model = ""
+        }
+        #expect(!(await model.save()))
+        #expect(!model.api.validationIsAdvanced)
+
+        model.updateApiProfile {
+            $0.info.model = "gpt-5.2"
+            $0.info.proxyMode = .forceProxy
+            $0.info.proxyUrl = "invalid"
+        }
+        #expect(!(await model.save()))
+        #expect(!model.api.validationIsAdvanced)
+
+        model.updateApiProfile {
+            $0.info.proxyMode = .follow
+            $0.info.proxyUrl = nil
+            $0.temperature = "2.5"
+        }
+        #expect(!(await model.save()))
+        #expect(model.api.validationIsAdvanced)
+
+        model.updateApiProfile {
+            $0.temperature = ""
+            $0.maxTokens = "0"
+        }
+        #expect(!(await model.save()))
+        #expect(model.api.validationIsAdvanced)
+
+        model.updateApiProfile {
+            $0.maxTokens = ""
+            $0.maxSteps = "33"
+        }
+        #expect(!(await model.save()))
+        #expect(model.api.validationIsAdvanced)
     }
 
     @Test func missingKeyAndSnapshotFailureGateRuntimeStart() async throws {

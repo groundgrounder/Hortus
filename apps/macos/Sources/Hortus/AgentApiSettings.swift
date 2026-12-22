@@ -25,8 +25,8 @@ struct EditableApiAgentProfile: Identifiable, Equatable {
     }
 
     @MainActor func validated() throws -> ApiAgentProfileInfo {
-        func error(_ message: String) -> SettingsModel.ValidationError {
-            SettingsModel.ValidationError(message: message)
+        func error(_ message: String, isAdvanced: Bool = false) -> SettingsModel.ValidationError {
+            SettingsModel.ValidationError(message: message, isAdvanced: isAdvanced)
         }
         var result = info
         result.name = result.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -49,16 +49,16 @@ struct EditableApiAgentProfile: Identifiable, Equatable {
         let temperatureText = temperature.trimmingCharacters(in: .whitespacesAndNewlines)
         result.temperature = Double(temperatureText)
         if !temperatureText.isEmpty, result.temperature.map({ (0...2).contains($0) }) != true {
-            throw error(L10n.string("Enter a temperature from 0 to 2."))
+            throw error(L10n.string("Enter a temperature from 0 to 2."), isAdvanced: true)
         }
         let tokensText = maxTokens.trimmingCharacters(in: .whitespacesAndNewlines)
         result.maxTokens = UInt32(tokensText)
         if !tokensText.isEmpty, result.maxTokens.map({ $0 > 0 }) != true {
-            throw error(L10n.string("Enter a maximum output greater than zero."))
+            throw error(L10n.string("Enter a maximum output greater than zero."), isAdvanced: true)
         }
         result.maxSteps = UInt32(maxSteps.trimmingCharacters(in: .whitespacesAndNewlines))
         guard result.maxSteps.map({ (1...32).contains($0) }) == true else {
-            throw error(L10n.string("Enter a tool step limit from 1 to 32."))
+            throw error(L10n.string("Enter a tool step limit from 1 to 32."), isAdvanced: true)
         }
         return result
     }
@@ -75,10 +75,12 @@ final class AgentApiSettings {
 
     var profiles: [EditableApiAgentProfile] = []
     var validation: String?
+    var validationIsAdvanced = false
     var request: Request?
     var probe: ApiProbeResultInfo?
     var models: [String]?
     var requestError: String?
+    var modelsError: String?
     @ObservationIgnored var runtimeFactory: any AgentApiRuntimeFactory
     @ObservationIgnored private let secrets: any AgentApiSecretStore
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -127,6 +129,8 @@ final class AgentApiSettings {
     }
 
     func setKeyDraft(_ key: String, for id: String) {
+        if keyDrafts[id] == nil && key.isEmpty { return }
+        if keyDrafts[id] == key { return }
         keyDrafts[id] = key
         cancelRequest()
     }
@@ -166,6 +170,25 @@ final class AgentApiSettings {
         return succeeded
     }
 
+    func recordKeyReadError(_ error: Error) {
+        probe = nil
+        requestError = AgentApiConfiguration.errorMessage(error)
+    }
+
+    func cancelProbe() {
+        if request == .probe {
+            cancellation?.cancel()
+            task?.cancel()
+            cancellation = nil
+            task = nil
+            request = nil
+        }
+        probe = nil
+        requestError = nil
+        validation = nil
+        validationIsAdvanced = false
+    }
+
     func cancelRequest() {
         cancellation?.cancel()
         task?.cancel()
@@ -175,11 +198,27 @@ final class AgentApiSettings {
         probe = nil
         models = nil
         requestError = nil
+        modelsError = nil
         validation = nil
+        validationIsAdvanced = false
     }
 
     func start(_ kind: Request, for profile: EditableApiAgentProfile) {
-        cancelRequest()
+        cancellation?.cancel()
+        task?.cancel()
+        cancellation = nil
+        task = nil
+        request = nil
+        validation = nil
+        validationIsAdvanced = false
+        switch kind {
+        case .probe:
+            probe = nil
+            requestError = nil
+        case .models:
+            models = nil
+            modelsError = nil
+        }
         let cancellation = ApiRequestCancellation()
         self.cancellation = cancellation
         request = kind
@@ -212,7 +251,12 @@ final class AgentApiSettings {
             switch result {
             case let .success(.probe(value)): probe = value
             case let .success(.models(value)): models = value
-            case let .failure(error): requestError = AgentApiConfiguration.errorMessage(error)
+            case let .failure(error):
+                let message = AgentApiConfiguration.errorMessage(error)
+                switch kind {
+                case .probe: requestError = message
+                case .models: modelsError = message
+                }
             }
         }
     }
