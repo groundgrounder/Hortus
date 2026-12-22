@@ -24,13 +24,17 @@ pub(crate) enum BatchCloseScope {
 
 pub fn build_tab_context_menu() -> gio::Menu {
     let menu = gio::Menu::new();
+    populate_base_tab_context_menu(&menu);
+    menu
+}
+
+fn populate_base_tab_context_menu(menu: &gio::Menu) {
     menu.append(Some(tr(Key::MenuCloseTab)), Some("win.tab-menu-close"));
     menu.append(
         Some(tr(Key::MenuCloseOtherTabs)),
         Some("win.tab-menu-close-others"),
     );
     menu.append(Some(tr(Key::MenuCloseAllTabs)), Some("win.close-all-tabs"));
-    menu
 }
 
 impl WindowInner {
@@ -145,13 +149,14 @@ impl WindowInner {
     }
 
     pub(super) fn install_pane_menu(self: &Rc<Self>, pane: &Rc<CenterPane>) {
-        pane.view.set_menu_model(Some(&build_tab_context_menu()));
+        let menu = build_tab_context_menu();
+        pane.view.set_menu_model(Some(&menu));
         let weak = Rc::downgrade(self);
-        pane.view.connect_setup_menu(move |view, page| {
+        pane.view.connect_setup_menu(move |_view, page| {
             if let Some(win) = weak.upgrade() {
                 win.handle_tab_setup_menu(page);
                 if let Some(page) = page {
-                    view.set_menu_model(Some(&win.tab_context_menu(page)));
+                    win.rebuild_tab_context_menu(&menu, page);
                 }
             }
         });
@@ -164,11 +169,12 @@ impl WindowInner {
         });
     }
 
-    fn tab_context_menu(&self, page: &adw::TabPage) -> gio::Menu {
+    fn rebuild_tab_context_menu(&self, menu: &gio::Menu, page: &adw::TabPage) {
+        menu.remove_all();
         if self.is_standalone() {
-            return build_tab_context_menu();
+            populate_base_tab_context_menu(menu);
+            return;
         }
-        let menu = gio::Menu::new();
         let section = gio::Menu::new();
         section.append(Some(tr(Key::SplitRight)), Some("win.split-note-right"));
         if let Some(reason) = self.tab_split_reason(page) {
@@ -186,8 +192,9 @@ impl WindowInner {
             }
         }
         menu.append_section(None, &section);
-        menu.append_section(None, &build_tab_context_menu());
-        menu
+        let base = gio::Menu::new();
+        populate_base_tab_context_menu(&base);
+        menu.append_section(None, &base);
     }
 
     fn tab_split_reason(&self, page: &adw::TabPage) -> Option<Key> {

@@ -6,6 +6,7 @@ use super::l30_shell_readonly_source_tests::capture_window_rgba;
 use super::shell::WindowInner;
 use crate::test_support::{pump_until, wait_for_note, with_note_window};
 use gtk4::prelude::*;
+use gtk4::{gio, glib};
 use libadwaita as adw;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -40,6 +41,48 @@ fn wait_for_panes(window: &WindowInner, count: usize) {
             && panes.iter().map(|pane| pane.root.width()).sum::<i32>()
                 <= window.center_splits.root.width()
     }));
+}
+
+fn find_tab(root: &gtk4::Widget, name: &str) -> Option<gtk4::Widget> {
+    if let Some(label) = root.downcast_ref::<gtk4::Label>()
+        && label.label() == name
+    {
+        let mut parent = root.parent();
+        while let Some(widget) = parent {
+            if widget.css_name() == "tab" {
+                return Some(widget);
+            }
+            parent = widget.parent();
+        }
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(tab) = find_tab(&widget, name) {
+            return Some(tab);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+fn collect_menu_entries(menu: &gio::MenuModel, out: &mut Vec<(String, Option<String>)>) {
+    for idx in 0..menu.n_items() {
+        let label = menu
+            .item_attribute_value(idx, "label", Some(glib::VariantTy::STRING))
+            .and_then(|v| v.str().map(str::to_string));
+        let action = menu
+            .item_attribute_value(idx, "action", Some(glib::VariantTy::STRING))
+            .and_then(|v| v.str().map(str::to_string));
+        if let Some(label) = label {
+            out.push((label, action));
+        }
+        if let Some(section) = menu.item_link(idx, gio::MENU_LINK_SECTION) {
+            collect_menu_entries(&section, out);
+        }
+        if let Some(submenu) = menu.item_link(idx, gio::MENU_LINK_SUBMENU) {
+            collect_menu_entries(&submenu, out);
+        }
+    }
 }
 
 #[test]
@@ -305,28 +348,6 @@ fn l31b_native_drag_between_panes_and_to_split_edge() {
     use super::audit_l17b_lifecycle_tests::pump_ms;
     use crate::editor::l19a_xtest_helper::XTestClient;
 
-    fn find_tab(root: &gtk4::Widget, name: &str) -> Option<gtk4::Widget> {
-        if let Some(label) = root.downcast_ref::<gtk4::Label>()
-            && label.label() == name
-        {
-            let mut parent = root.parent();
-            while let Some(widget) = parent {
-                if widget.css_name() == "tab" {
-                    return Some(widget);
-                }
-                parent = widget.parent();
-            }
-        }
-        let mut child = root.first_child();
-        while let Some(widget) = child {
-            if let Some(tab) = find_tab(&widget, name) {
-                return Some(tab);
-            }
-            child = widget.next_sibling();
-        }
-        None
-    }
-
     fn drag_tab(x: &mut XTestClient, tab: &gtk4::Widget, end: (i16, i16), window: &WindowInner) {
         let start = x.widget_point_to_root(tab, (tab.width() * 2 / 5) as f32, 12.0);
         eprintln!(
@@ -494,6 +515,140 @@ fn l31b_edit_blocks_follow_one_step_narrowing() {
             wide.0, wide.1
         );
         blocks.commit_and_close_inline_editors(false);
+        close_test_window(win);
+    });
+}
+
+fn right_click_tab(
+    x: &mut crate::editor::l19a_xtest_helper::XTestClient,
+    tabs: &adw::TabBar,
+    name: &str,
+) {
+    use super::audit_l17b_lifecycle_tests::pump_ms;
+    let tab =
+        find_tab(tabs.upcast_ref(), name).unwrap_or_else(|| panic!("native tab not found: {name}"));
+    assert!(pump_until(WAIT, || tab.width() > 0 && tab.height() > 0));
+    let (rx, ry) = x.widget_point_to_root(&tab, (tab.width() * 2 / 5) as f32, 12.0);
+    x.right_click_at(rx, ry, pump_ms);
+}
+
+fn dismiss_tab_popover(
+    x: &mut crate::editor::l19a_xtest_helper::XTestClient,
+    window: &WindowInner,
+) {
+    use super::audit_l17b_lifecycle_tests::pump_ms;
+    x.press_key(gtk4::gdk::Key::Escape, pump_ms);
+    assert!(
+        pump_until(WAIT, || window
+            .state
+            .borrow()
+            .tab_menu_target
+            .upgrade()
+            .is_none()),
+        "tab popover dismissal must clear tab_menu_target"
+    );
+}
+
+#[test]
+fn l31b_tab_context_menu_keeps_single_model_and_survives_right_click() {
+    use super::audit_l17b_lifecycle_tests::pump_ms;
+    use crate::editor::l19a_xtest_helper::XTestClient;
+    use crate::i18n::{Key, fmt1, tr};
+
+    with_note_window("L31bTabContextMenu", |win| {
+        let window = &win.inner;
+        let alpha = note(window, "Alpha.md", "# Alpha\n\nFirst note.\n");
+        let beta = note(window, "Beta.md", "# Beta\n\nSecond note.\n");
+        let pane = window.pane_of_page(&alpha).expect("alpha pane");
+        assert_eq!(
+            window.pane_of_page(&beta).expect("beta pane").id,
+            pane.id,
+            "both notes must start in the same pane"
+        );
+        pump_ms(200);
+
+        let model_before = pane.view.menu_model().expect("tab menu model attached");
+        let ptr_before = model_before.as_ptr() as usize;
+        let mut x = XTestClient::connect();
+
+        right_click_tab(&mut x, &pane.tabs, "Alpha.md");
+        assert!(
+            pump_until(WAIT, || window.state.borrow().tab_menu_target.upgrade()
+                == Some(alpha.clone())),
+            "right click must open the tab context menu for Alpha.md"
+        );
+        let model_after = pane.view.menu_model().expect("tab menu model attached");
+        assert_eq!(
+            model_after.as_ptr() as usize,
+            ptr_before,
+            "single-pane right click must keep the same menu_model instance"
+        );
+        let mut single_entries = Vec::new();
+        collect_menu_entries(&model_after, &mut single_entries);
+        assert!(
+            single_entries.iter().any(|(label, action)| {
+                action.as_deref() == Some("win.split-note-right")
+                    && label.as_str() == tr(Key::SplitRight)
+            }),
+            "single-pane menu must offer Split Right: {single_entries:?}"
+        );
+        for action in [
+            "win.tab-menu-close",
+            "win.tab-menu-close-others",
+            "win.close-all-tabs",
+        ] {
+            assert!(
+                single_entries
+                    .iter()
+                    .any(|(_, entry_action)| entry_action.as_deref() == Some(action)),
+                "single-pane menu missing {action}: {single_entries:?}"
+            );
+        }
+        assert!(
+            !single_entries
+                .iter()
+                .any(|(_, action)| action.as_deref() == Some("win.move-note-to-split")),
+            "single-pane menu must not offer move-to-split: {single_entries:?}"
+        );
+        dismiss_tab_popover(&mut x, window);
+
+        window.split_note_page(&beta, pane.id);
+        wait_for_panes(window, 2);
+        assert_eq!(
+            window.pane_of_page(&alpha).expect("alpha pane").id,
+            pane.id,
+            "Alpha.md must remain in the original pane"
+        );
+
+        right_click_tab(&mut x, &pane.tabs, "Alpha.md");
+        assert!(
+            pump_until(WAIT, || window.state.borrow().tab_menu_target.upgrade()
+                == Some(alpha.clone())),
+            "second right click must open the tab context menu for Alpha.md"
+        );
+        let model_split = pane.view.menu_model().expect("tab menu model attached");
+        assert_eq!(
+            model_split.as_ptr() as usize,
+            ptr_before,
+            "split-pane right click must update the same menu_model instance in place"
+        );
+        let mut split_entries = Vec::new();
+        collect_menu_entries(&model_split, &mut split_entries);
+        assert!(
+            split_entries.iter().any(|(label, action)| {
+                action.as_deref() == Some("win.move-note-to-split")
+                    && label == &fmt1(Key::MoveToSplit, 2)
+            }),
+            "split-pane menu must offer Move to Split 2: {split_entries:?}"
+        );
+        assert!(
+            split_entries.iter().any(|(label, action)| {
+                action.as_deref() == Some("win.split-note-right")
+                    && label.as_str() == tr(Key::SplitRight)
+            }),
+            "split-pane menu must still offer Split Right: {split_entries:?}"
+        );
+        dismiss_tab_popover(&mut x, window);
         close_test_window(win);
     });
 }
