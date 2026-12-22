@@ -16,7 +16,7 @@ use std::rc::Rc;
 pub const MIN_SIDEBAR_WIDTH: f64 = 180.0;
 pub const MAX_SIDEBAR_WIDTH: f64 = 480.0;
 pub const DEFAULT_SIDEBAR_WIDTH: f64 = 280.0;
-pub const MIN_CENTER_CONTENT_WIDTH: f64 = 320.0;
+pub const MIN_CENTER_CONTENT_WIDTH: f64 = 260.0;
 const COLLAPSED_CENTER_RESERVE: f64 = 64.0;
 const HANDLE_HIT_WIDTH: i32 = 6;
 const HANDLE_LINE_WIDTH: i32 = 2;
@@ -647,10 +647,10 @@ mod tests {
         assert!((wide_l - 380.0).abs() < 0.01);
         assert!((wide_r - 360.0).abs() < 0.01);
 
-        // 中间正文区至少保留 320px。
+        // 中间正文区至少保留 260px。
         let max_left_on_900 =
             compute_sidebar_max_width(900.0, 350.0, false, MIN_CENTER_CONTENT_WIDTH);
-        assert!((max_left_on_900 - 230.0).abs() < 0.01);
+        assert!((max_left_on_900 - 290.0).abs() < 0.01);
         let max_collapsed = compute_sidebar_max_width(420.0, 0.0, true, MIN_CENTER_CONTENT_WIDTH);
         assert!((max_collapsed - 356.0).abs() < 0.01);
     }

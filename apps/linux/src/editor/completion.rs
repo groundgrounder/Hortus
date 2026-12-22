@@ -19,7 +19,9 @@ use std::time::Duration;
 struct CompletionState {
     handle: Option<Arc<VaultHandle>>,
     generation: u64,
-    link_start: Option<u64>,
+    link_start: Option<usize>,
+    items_generation: Option<u64>,
+    query: String,
     expected_cursor_char: Option<usize>,
     is_embed: bool,
     items: Vec<LinkCompletionInfo>,
@@ -32,6 +34,7 @@ struct CompletionState {
 struct CompletionHandlers {
     buffer_handlers: Vec<(glib::WeakRef<gtk4::TextBuffer>, glib::SignalHandlerId)>,
     view_handlers: Vec<(glib::WeakRef<gtk4::TextView>, glib::SignalHandlerId)>,
+    scroll_handler: Option<(gtk4::Adjustment, glib::SignalHandlerId)>,
     focus_ctrl: Option<(glib::WeakRef<gtk4::TextView>, gtk4::EventControllerFocus)>,
     key_ctrl: Option<(glib::WeakRef<gtk4::TextView>, gtk4::EventControllerKey)>,
 }
@@ -47,6 +50,9 @@ impl CompletionHandlers {
             if let Some(view) = weak.upgrade() {
                 view.disconnect(id);
             }
+        }
+        if let Some((adj, id)) = self.scroll_handler.take() {
+            adj.disconnect(id);
         }
         if let Some((weak, ctrl)) = self.focus_ctrl.take()
             && let Some(view) = weak.upgrade()
@@ -78,6 +84,7 @@ struct CompletionInner {
     enabled: Cell<bool>,
     preedit_active: Cell<bool>,
     queries: Cell<u32>,
+    tracking_popup: Cell<bool>,
 }
 
 impl Drop for CompletionInner {
@@ -112,7 +119,6 @@ impl LinkCompletion {
         panel.add_css_class("hortus-completion-panel");
         panel.set_halign(gtk4::Align::Start);
         panel.set_valign(gtk4::Align::Start);
-        panel.set_size_request(320, -1);
         panel.set_can_focus(false);
         panel.set_focusable(false);
         panel.set_visible(false);
@@ -132,6 +138,7 @@ impl LinkCompletion {
             enabled: Cell::new(true),
             preedit_active: Cell::new(false),
             queries: Cell::new(0),
+            tracking_popup: Cell::new(false),
         });
         {
             let weak = Rc::downgrade(&inner);
@@ -272,6 +279,26 @@ impl LinkCompletion {
 
         let mut handlers = self.inner.handlers.borrow_mut();
 
+        if let Some(adj) = view.vadjustment() {
+            let weak = Rc::downgrade(&self.inner);
+            let id = adj.connect_value_changed(move |_| {
+                if let Some(inner) = weak.upgrade()
+                    && inner.panel.is_visible()
+                    && let Some(view) = inner.view.upgrade()
+                {
+                    let buffer = view.buffer();
+                    let glyph = view.iter_location(&buffer.iter_at_mark(&buffer.get_insert()));
+                    let viewport = view.visible_rect();
+                    if glyph.y() + glyph.height() <= viewport.y()
+                        || glyph.y() >= viewport.y() + viewport.height()
+                    {
+                        Self::hide_inner(&inner);
+                    }
+                }
+            });
+            handlers.scroll_handler = Some((adj, id));
+        }
+
         {
             let weak = Rc::downgrade(&self.inner);
             let id = buffer.connect_changed(move |buf| {
@@ -399,39 +426,47 @@ impl LinkCompletion {
         }
         st.generation = st.generation.wrapping_add(1);
         st.items.clear();
+        st.items_generation = None;
+        st.query.clear();
         st.link_start = None;
         st.expected_cursor_char = None;
         st.is_embed = false;
     }
 
     fn validate_or_hide_on_cursor_move(inner: &Rc<CompletionInner>, buffer: &gtk4::TextBuffer) {
-        let (link_start, expected_cursor, is_embed, active) = {
-            let st = inner.state.borrow();
-            (
-                st.link_start,
-                st.expected_cursor_char,
-                st.is_embed,
-                inner.panel.is_visible() || st.link_start.is_some() || st.debounce_source.is_some(),
-            )
-        };
-        if !active {
-            return;
-        }
-        let cursor_char = buffer.iter_at_mark(&buffer.get_insert()).offset().max(0) as usize;
-        if expected_cursor != Some(cursor_char) {
-            Self::hide_inner(inner);
-            return;
-        }
-        let Some(link_start) = link_start else {
-            Self::hide_inner(inner);
-            return;
-        };
-        let text = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        if validate_completion_span(&text, link_start, cursor_char, is_embed).is_none() {
+        let active = inner.state.borrow().link_start.is_some();
+        if active && Self::validated_span(inner, buffer).is_none() {
             Self::hide_inner(inner);
         }
+    }
+
+    fn validated_span(
+        inner: &CompletionInner,
+        buffer: &gtk4::TextBuffer,
+    ) -> Option<(usize, usize, bool)> {
+        if inner.preedit_active.get() || buffer.has_selection() {
+            return None;
+        }
+        let st = inner.state.borrow();
+        let start = st.link_start?;
+        let insert = buffer.iter_at_mark(&buffer.get_insert());
+        let cursor = insert.offset() as usize;
+        if st.expected_cursor_char != Some(cursor) || start > cursor {
+            return None;
+        }
+        let start_iter = buffer.iter_at_offset(start as i32);
+        if start_iter.line() != insert.line() {
+            return None;
+        }
+        let open = if st.is_embed { "![[" } else { "[[" };
+        let raw = buffer.text(&start_iter, &insert, true);
+        if raw.strip_prefix(open) != Some(st.query.as_str()) {
+            return None;
+        }
+        let mut end = insert;
+        end.forward_chars(2);
+        let closer = buffer.text(&insert, &end, true) == "]]";
+        Some((start, cursor + if closer { 2 } else { 0 }, st.is_embed))
     }
 
     fn move_selection(inner: &Rc<CompletionInner>, down: bool) {
@@ -480,22 +515,6 @@ impl LinkCompletion {
         let prefix_chars_before_open = prefix[..open].chars().count() - usize::from(embed);
         let link_start_char = line_start_iter.offset().max(0) as usize + prefix_chars_before_open;
 
-        // 仅在确认处于未闭合 `[[` 上下文时才构造补全候选文本。
-        let text = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        let mapper = Utf16Mapper::new(&text);
-        let link_start_u16 = mapper.char_to_utf16(link_start_char) as u64;
-        let cursor_byte = mapper.char_to_byte(cursor_char);
-        let has_closer = text.get(cursor_byte..).is_some_and(|s| s.starts_with("]]"));
-        let mut candidate = text;
-        if !has_closer {
-            let ins = if query.is_empty() { "x]]" } else { "]]" };
-            candidate.insert_str(cursor_byte, ins);
-        } else if query.is_empty() {
-            candidate.insert(cursor_byte, 'x');
-        }
-
         let generation = {
             let mut st = inner.state.borrow_mut();
             if st.handle.is_none() {
@@ -505,11 +524,15 @@ impl LinkCompletion {
                 old.remove();
             }
             st.generation = st.generation.wrapping_add(1);
-            st.link_start = Some(link_start_u16);
+            st.items.clear();
+            st.items_generation = None;
+            st.query.clone_from(&query);
+            st.link_start = Some(link_start_char);
             st.expected_cursor_char = Some(cursor_char);
             st.is_embed = embed;
             st.generation
         };
+        inner.panel.set_visible(false);
         inner.queries.set(inner.queries.get() + 1);
 
         let weak_timer = Rc::downgrade(inner);
@@ -527,10 +550,29 @@ impl LinkCompletion {
                 st.handle.clone()
             };
             let Some(handle) = handle else { return };
+            let Some(view) = view_weak.upgrade() else {
+                return;
+            };
+            let buffer = view.buffer();
+            let Some((_, end, _)) = Self::validated_span(&inner, &buffer) else {
+                return;
+            };
+            let mut candidate = buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                .to_string();
             let weak_done = Rc::downgrade(&inner);
             let view_weak = view_weak.clone();
             glib::MainContext::default().spawn_local(async move {
                 let items = gio::spawn_blocking(move || {
+                    let mapper = Utf16Mapper::new(&candidate);
+                    let cursor_byte = mapper.char_to_byte(cursor_char);
+                    let link_start_u16 = mapper.char_to_utf16(link_start_char) as u64;
+                    if end == cursor_char {
+                        candidate
+                            .insert_str(cursor_byte, if query.is_empty() { "x]]" } else { "]]" });
+                    } else if query.is_empty() {
+                        candidate.insert(cursor_byte, 'x');
+                    }
                     handle.link_completions_at(candidate, link_start_u16, query, 8)
                 })
                 .await
@@ -548,6 +590,7 @@ impl LinkCompletion {
                         return;
                     }
                     st.items = items;
+                    st.items_generation = Some(generation);
                     st.selected = 0;
                     if st.items.is_empty() {
                         drop(st);
@@ -579,23 +622,16 @@ impl LinkCompletion {
         };
         let buffer = view.buffer();
         let iter = buffer.iter_at_mark(&buffer.get_insert());
-        let cursor_char = iter.offset().max(0) as usize;
-        let (link_start, expected_cursor, is_embed) = {
-            let st = inner.state.borrow();
-            (st.link_start, st.expected_cursor_char, st.is_embed)
-        };
-        let text = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        if expected_cursor != Some(cursor_char)
-            || link_start.is_none_or(|ls| {
-                validate_completion_span(&text, ls, cursor_char, is_embed).is_none()
-            })
-        {
+        if Self::validated_span(inner, &buffer).is_none() {
             Self::hide_inner(inner);
             return;
         }
         let rect = view.iter_location(&iter);
+        let visible = view.visible_rect();
+        if rect.y() + rect.height() <= visible.y() || rect.y() >= visible.y() + visible.height() {
+            Self::hide_inner(inner);
+            return;
+        }
         let (x, y_bottom) = view.buffer_to_window_coords(
             gtk4::TextWindowType::Widget,
             rect.x(),
@@ -618,7 +654,8 @@ impl LinkCompletion {
         let item_count = inner.state.borrow().items.len().clamp(1, 8) as i32;
         let est_height = (14 + item_count * 42).clamp(56, 240);
         let overlay_h = overlay.height().max(est_height);
-        let margin_start = (point_bottom.x().max(0.0) as i32).min((overlay.width() - 340).max(0));
+        let width = overlay.width().clamp(1, 320);
+        let margin_start = (point_bottom.x().max(0.0) as i32).min((overlay.width() - width).max(0));
         let below_y = point_bottom.y().max(0.0) as i32;
         let top_y = point_top.y().max(0.0) as i32;
         let margin_top = if below_y + est_height > overlay_h && top_y >= est_height {
@@ -626,27 +663,45 @@ impl LinkCompletion {
         } else {
             below_y.clamp(0, (overlay_h - est_height).max(0))
         };
-        inner.panel.set_margin_start(margin_start);
-        inner.panel.set_margin_top(margin_top);
+        if inner.panel.width_request() != width {
+            inner.panel.set_size_request(width, -1);
+        }
+        if inner.panel.margin_start() != margin_start {
+            inner.panel.set_margin_start(margin_start);
+        }
+        if inner.panel.margin_top() != margin_top {
+            inner.panel.set_margin_top(margin_top);
+        }
         inner.panel.set_visible(true);
-        inner.panel.queue_resize();
+        if !inner.tracking_popup.replace(true) {
+            let weak = Rc::downgrade(inner);
+            view.add_tick_callback(move |view, _| {
+                let Some(inner) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if inner.panel.is_visible() {
+                    Self::show_at_cursor(&inner, view);
+                }
+                if inner.panel.is_visible() {
+                    glib::ControlFlow::Continue
+                } else {
+                    inner.tracking_popup.set(false);
+                    glib::ControlFlow::Break
+                }
+            });
+        }
     }
 
     fn accept_impl(inner: &Rc<CompletionInner>) {
-        let (target, link_start, expected_cursor, is_embed) = {
+        let target = {
             let st = inner.state.borrow();
+            if st.items_generation != Some(st.generation) || inner.preedit_active.get() {
+                return;
+            }
             let Some(item) = st.items.get(st.selected) else {
                 return;
             };
-            let Some(link_start) = st.link_start else {
-                return;
-            };
-            (
-                item.insert_target.clone(),
-                link_start,
-                st.expected_cursor_char,
-                st.is_embed,
-            )
+            item.insert_target.clone()
         };
         let Some(view) = inner.view.upgrade() else {
             Self::hide_inner(inner);
@@ -657,22 +712,10 @@ impl LinkCompletion {
             return;
         }
         let buffer = view.buffer();
-        let cursor_char = buffer.iter_at_mark(&buffer.get_insert()).offset().max(0) as usize;
-        if expected_cursor != Some(cursor_char) {
-            Self::hide_inner(inner);
-            return;
-        }
-        let text = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        let Some((start_char, embed, cursor_byte)) =
-            validate_completion_span(&text, link_start, cursor_char, is_embed)
-        else {
+        let Some((start_char, delete_end, embed)) = Self::validated_span(inner, &buffer) else {
             Self::hide_inner(inner);
             return;
         };
-        let has_closer = text.get(cursor_byte..).is_some_and(|s| s.starts_with("]]"));
-        let delete_end = cursor_char + if has_closer { 2 } else { 0 };
         let insert = if embed {
             format!("![[{target}]]")
         } else {
@@ -699,7 +742,8 @@ impl LinkCompletion {
 }
 
 /// 实时校验 `link_start..cursor` 仍处于有效未闭合 `[[` 或 `![[` 同行上下文内，防止过期偏移误删正文。
-pub fn validate_completion_span(
+#[cfg(test)]
+fn validate_completion_span(
     text: &str,
     link_start_u16: u64,
     cursor_char: usize,
@@ -761,6 +805,14 @@ fn render_completion_items(list: &gtk4::ListBox, state: &CompletionState) {
         row.set_activatable(true);
         row.set_focusable(false);
         let label = entry_row(&item.title, None, Some(&item.path));
+        if let Some(path_label) = label.last_child().and_downcast::<gtk4::Label>() {
+            path_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            path_label.set_hexpand(true);
+        }
+        if let Some(title_label) = label.first_child().and_downcast::<gtk4::Label>() {
+            title_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            title_label.set_hexpand(true);
+        }
         label.set_margin_start(4);
         label.set_margin_end(4);
         row.set_child(Some(&label));
@@ -1024,6 +1076,8 @@ mod tests {
                     let mut st = completion.inner.state.borrow_mut();
                     st.link_start = Some(0);
                     st.expected_cursor_char = Some(5);
+                    st.items_generation = Some(st.generation);
+                    st.query = "Tar".into();
                     st.items = vec![LinkCompletionInfo {
                         path: "Target.md".into(),
                         title: "Target".into(),

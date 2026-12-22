@@ -52,7 +52,7 @@ pub const DIAGRAM_CARD_HORIZONTAL_CHROME: f64 = 0.0;
 
 /// 计算传入图引擎的内容宽度：扣除外框 padding/border，避免多余 10px 横向滚动条。
 pub fn diagram_render_width(avail_w: f64) -> f64 {
-    (avail_w - DIAGRAM_CARD_HORIZONTAL_CHROME).max(240.0)
+    (avail_w - DIAGRAM_CARD_HORIZONTAL_CHROME).max(160.0)
 }
 
 /// 原生块级 Mermaid 图表卡片句柄，支持原地宽度重排而不销毁重建控件。
@@ -250,8 +250,8 @@ fn trigger_collapse_toggle(st: &Rc<DiagramCardState>, node_id: &str) {
     let token = st.rerender_gen.get().wrapping_add(1);
     st.rerender_gen.set(token);
     let prev = st.previous.borrow().clone();
-    // F36：直接采用 `last_width.max(240.0)`，避免取 `drawing.width()` 将窄窗缩放锁死在旧宽画布上。
-    let cur_width = st.last_width.get().max(240.0);
+    // F36：直接采用 `last_width.max(160.0)`，避免取 `drawing.width()` 将窄窗缩放锁死在旧宽画布上。
+    let cur_width = st.last_width.get().max(160.0);
     let dark = adw::StyleManager::default().is_dark();
     let engine_bg = Arc::clone(&st.engine);
     let src_bg = st.source.clone();
@@ -357,7 +357,7 @@ pub fn build_diagram_card(
         hovered: RefCell::new(None),
         last_width: Cell::new(
             if (diagram_render_width(content_width) - initial_scene_w).abs() > 16.0 {
-                initial_scene_w.max(240.0)
+                initial_scene_w.max(160.0)
             } else {
                 diagram_render_width(content_width)
             },
@@ -706,7 +706,7 @@ mod tests {
                     "last_width must shrink to target narrow width"
                 );
 
-                // 2. 窄窗状态下再次点击折叠/展开：cur_width 使用 last_width.max(240.0)，不再被旧宽画布锁死
+                // 2. 窄窗状态下再次点击折叠/展开：cur_width 使用 last_width.max(160.0)，不再被旧宽画布锁死
                 let wide_content_w = card.drawing_content_width_for_test();
                 // 模拟旧宽 drawing_content_width 残留或先扩再缩场景：缩到 260px 后再展开
                 card.relayout_to_width(260.0);

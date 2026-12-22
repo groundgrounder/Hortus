@@ -60,6 +60,88 @@ pub fn utf16_range_to_char_range(
     (char_start.unwrap_or(chars), chars)
 }
 
+/// Sparse offsets for the editable copy. Rebuild only between the checkpoints
+/// bordering an edit, including when a paragraph contains many wrapped lines.
+#[derive(Default)]
+pub(crate) struct EditOffsets {
+    points: Vec<TextOffset>,
+    byte_len: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TextOffset {
+    pub chars: usize,
+    pub byte: usize,
+    pub utf16: usize,
+}
+
+impl EditOffsets {
+    const STRIDE: usize = 256;
+
+    fn extend_points(points: &mut Vec<TextOffset>, text: &str, mut offset: TextOffset) {
+        let mut since_last = 0;
+        for ch in text.chars() {
+            offset.chars += 1;
+            offset.byte += ch.len_utf8();
+            offset.utf16 += ch.len_utf16();
+            since_last += 1;
+            if since_last == Self::STRIDE || ch == '\n' {
+                points.push(offset);
+                since_last = 0;
+            }
+        }
+    }
+
+    pub(crate) fn at(&mut self, text: &str, chars: usize) -> Option<TextOffset> {
+        if self.points.is_empty() || self.byte_len != text.len() {
+            self.points.clear();
+            self.points.push(TextOffset::default());
+            Self::extend_points(&mut self.points, text, TextOffset::default());
+            self.byte_len = text.len();
+        }
+        let idx = self.points.partition_point(|at| at.chars <= chars) - 1;
+        let mut offset = self.points[idx];
+        for ch in text[offset.byte..].chars().take(chars - offset.chars) {
+            offset.byte += ch.len_utf8();
+            offset.utf16 += ch.len_utf16();
+            offset.chars += 1;
+        }
+        (offset.chars == chars).then_some(offset)
+    }
+
+    pub(crate) fn replace(
+        &mut self,
+        text: &mut String,
+        start: TextOffset,
+        end: TextOffset,
+        replacement: &str,
+    ) {
+        let first = self.points.partition_point(|at| at.byte <= start.byte) - 1;
+        let tail = self.points.partition_point(|at| at.byte <= end.byte);
+        let left = self.points[first];
+        let old_right = self.points.get(tail).map_or(text.len(), |at| at.byte);
+
+        text.replace_range(start.byte..end.byte, replacement);
+        let bytes_added = replacement.len();
+        let chars_added = replacement.chars().count();
+        let utf16_added = replacement.encode_utf16().count();
+        let new_right = old_right - (end.byte - start.byte) + bytes_added;
+        let mut points = Vec::new();
+        Self::extend_points(&mut points, &text[left.byte..new_right], left);
+        for at in &mut self.points[tail..] {
+            at.chars = at.chars - (end.chars - start.chars) + chars_added;
+            at.byte = at.byte - (end.byte - start.byte) + bytes_added;
+            at.utf16 = at.utf16 - (end.utf16 - start.utf16) + utf16_added;
+        }
+        // A trailing saved checkpoint may also have been generated from the slice.
+        if points.last().is_some_and(|at| at.byte == new_right) && tail < self.points.len() {
+            points.pop();
+        }
+        self.points.splice(first + 1..tail, points);
+        self.byte_len = text.len();
+    }
+}
+
 /// 线性预扫描一次字符串，提供 O(log N) 精确 UTF-16 ↔ Unicode char ↔ UTF-8 byte 索引转换。
 pub struct Utf16Mapper {
     utf16_offsets: Vec<usize>,
@@ -113,6 +195,7 @@ impl Utf16Mapper {
             .unwrap_or_else(|| *self.utf16_offsets.last().unwrap_or(&0))
     }
 
+    #[cfg(test)]
     pub fn try_char_to_utf16(&self, char_index: usize) -> Option<usize> {
         self.utf16_offsets.get(char_index).copied()
     }
@@ -124,6 +207,7 @@ impl Utf16Mapper {
             .unwrap_or_else(|| *self.byte_offsets.last().unwrap_or(&0))
     }
 
+    #[cfg(test)]
     pub fn try_char_to_byte(&self, char_index: usize) -> Option<usize> {
         self.byte_offsets.get(char_index).copied()
     }

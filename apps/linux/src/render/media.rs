@@ -698,9 +698,15 @@ pub fn build_image_widget(
         )));
         hint.add_css_class("dim-label");
         hint.add_css_class("caption");
+        hint.set_wrap(true);
+        hint.set_wrap_mode(pango::WrapMode::WordChar);
         let open_btn = gtk4::Button::with_label(&block.image_target);
         open_btn.add_css_class("link");
         open_btn.add_css_class("flat");
+        if let Some(label) = open_btn.child().and_downcast::<gtk4::Label>() {
+            label.set_ellipsize(pango::EllipsizeMode::Middle);
+            label.set_max_width_chars(1);
+        }
         let uri = block.image_target.clone();
         let win_weak = parent_window.map(glib::object::ObjectExt::downgrade);
         open_btn.connect_clicked(move |_| {

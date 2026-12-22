@@ -71,7 +71,7 @@ pub fn is_format_shortcut(
 struct QuerySnapshot {
     is_table_cell: bool,
     table_coords: Option<(usize, usize)>,
-    text: String,
+    cell_text: Option<String>,
     sel: (usize, usize),
     revision: u64,
     outer_edit_seq: Option<u64>,
@@ -332,6 +332,10 @@ impl WindowInner {
                 is_read_only_or_locked,
                 tab.live_preview_blocks.is_code_editing(),
                 tab.live_preview_blocks.is_table_editing(),
+                tab.edit_view.clone(),
+                tab.edit_scrolled.clone(),
+                tab.live_preview_blocks.clone(),
+                Rc::clone(&tab.mode_anchor),
             )
         };
         let (
@@ -345,9 +349,33 @@ impl WindowInner {
             is_read_only_or_locked,
             is_editing_code_block,
             is_editing_table_cell,
+            view,
+            scrolled,
+            blocks,
+            anchor_guard,
         ) = snapshot;
 
+        let preserve = (toolbar.root().is_visible() != visible
+            && view.is_mapped()
+            && !anchor_guard.is_active())
+        .then(|| {
+            crate::window::mode_anchor::capture_source_mode_anchor(
+                &view,
+                &view.buffer(),
+                &scrolled,
+                "",
+            )
+        });
         toolbar.set_visible_policy(visible);
+        if let Some((offset, anchor)) = preserve {
+            let measure = if offset == view.buffer().cursor_position() as usize {
+                crate::window::mode_anchor::EditAnchorMeasure::VisibleCursorTop
+            } else {
+                crate::window::mode_anchor::EditAnchorMeasure::CursorTop
+            };
+            anchor_guard.follow(&view, &scrolled, &blocks, offset, anchor, measure);
+        }
+
         if !visible {
             sync_state.borrow_mut().cancel();
             return;
@@ -501,25 +529,17 @@ impl WindowInner {
             Some(QuerySnapshot {
                 is_table_cell: true,
                 table_coords: Some((row, col)),
-                text,
+                cell_text: Some(text),
                 sel: (sel_s, sel_e),
                 revision,
                 outer_edit_seq: None,
             })
         } else {
-            let text = tab
-                .edit_buffer
-                .text(
-                    &tab.edit_buffer.start_iter(),
-                    &tab.edit_buffer.end_iter(),
-                    true,
-                )
-                .to_string();
             let sel = buffer_selection_chars(&tab.edit_buffer);
             Some(QuerySnapshot {
                 is_table_cell: false,
                 table_coords: None,
-                text,
+                cell_text: None,
                 sel,
                 revision,
                 outer_edit_seq: Some(edit_seq),
@@ -538,28 +558,41 @@ impl WindowInner {
         else {
             return;
         };
-        let expected_len = snap.text.len();
+        let expected_len = snap.cell_text.as_ref().map(String::len);
         let expected_rev = snap.revision;
         let expected_seq = snap.outer_edit_seq;
         let expected_coords = snap.table_coords;
         let expected_sel = snap.sel;
         let is_table_cell = snap.is_table_cell;
-        let text_bg = snap.text;
+        let text_bg = snap.cell_text;
 
         let weak = Rc::downgrade(self);
         let session_id = Arc::clone(&session);
         glib::MainContext::default().spawn_local(async move {
             let ctx_res = gio::spawn_blocking(move || {
-                compute_format_context_for_chars(
-                    text_bg,
+                let text = match text_bg {
+                    Some(text) => text,
+                    None => {
+                        let snapshot = session.snapshot().ok()?;
+                        if snapshot.revision != expected_rev {
+                            return None;
+                        }
+                        snapshot.text
+                    }
+                };
+                if !is_table_cell && text.chars().count() > 20_000 {
+                    return None;
+                }
+                Some(compute_format_context_for_chars(
+                    text,
                     expected_sel.0,
                     expected_sel.1,
                     is_table_cell,
-                )
+                ))
             })
             .await;
 
-            let (Some(win), Ok(ctx)) = (weak.upgrade(), ctx_res) else {
+            let (Some(win), Ok(Some(ctx))) = (weak.upgrade(), ctx_res) else {
                 return;
             };
             let focus_open_now = win.focus.is_open();
@@ -604,7 +637,7 @@ impl WindowInner {
                     if !tab.live_preview_blocks.is_table_editing()
                         || Some((cr, cc)) != expected_coords
                         || (cs, ce) != expected_sel
-                        || ctext.len() != expected_len
+                        || Some(ctext.len()) != expected_len
                     {
                         return;
                     }

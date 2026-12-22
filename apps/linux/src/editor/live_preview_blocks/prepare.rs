@@ -162,9 +162,16 @@ struct BlockSpanInfo {
     standalone_line: bool,
 }
 
+fn line_start_bytes(text: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(byte, _)| byte + 1))
+        .collect()
+}
+
 fn utf16_span_to_block_info(
     source_text: &str,
     mapper: &Utf16Mapper,
+    line_starts: &[usize],
     start_u16: u64,
     len_u16: u64,
 ) -> Option<BlockSpanInfo> {
@@ -187,12 +194,12 @@ fn utf16_span_to_block_info(
     if b1 <= b0 {
         return None;
     }
-    let first_line = source_text[..b0].bytes().filter(|&b| b == b'\n').count();
-    let last_line = source_text[..b1].bytes().filter(|&b| b == b'\n').count();
-    let line_start_b = source_text[..b0].rfind('\n').map_or(0, |idx| idx + 1);
-    let line_end_b = source_text[b1..]
-        .find('\n')
-        .map_or(source_text.len(), |idx| b1 + idx);
+    let first_line = line_starts.partition_point(|&start| start <= b0) - 1;
+    let last_line = line_starts.partition_point(|&start| start <= b1) - 1;
+    let line_start_b = line_starts[first_line];
+    let line_end_b = line_starts
+        .get(last_line + 1)
+        .map_or(source_text.len(), |next| next - 1);
     let prefix_empty = source_text[line_start_b..b0].trim().is_empty();
     let suffix_empty = source_text[b1..line_end_b].trim().is_empty();
     Some(BlockSpanInfo {
@@ -213,6 +220,7 @@ struct EditBlocksBuildContext<'a> {
     source_text: &'a str,
     model: &'a DecodedReadingModel,
     src_mapper: &'a Utf16Mapper,
+    line_starts: &'a [usize],
     core: &'a Arc<WorkspaceCore>,
     handle: Option<&'a Arc<VaultHandle>>,
     diagram_engine: &'a Arc<DiagramEngine>,
@@ -275,6 +283,8 @@ fn build_edit_blocks_payload(
         extract_fenced_code_blocks_for_edit(ctx.model, ctx.source_text, ctx.src_mapper);
     let blocks = collect_prepared_edit_blocks(
         ctx.source_text,
+        ctx.src_mapper,
+        ctx.line_starts,
         &shared_source,
         ctx.note_path,
         ctx.vault_root,
@@ -448,6 +458,7 @@ pub fn prepare_edit_blocks_bg(
         Vec::new()
     };
 
+    let line_starts = line_start_bytes(&source_text);
     let mut prepared_embeds: HashMap<usize, PreparedEmbedEntry> = HashMap::new();
     let has_standalone_embed = prepared_media.iter().any(|item| {
         item.block.columns.is_empty()
@@ -456,6 +467,7 @@ pub fn prepare_edit_blocks_bg(
             && utf16_span_to_block_info(
                 &source_text,
                 &src_mapper,
+                &line_starts,
                 item.block.source_start,
                 item.block.source_length,
             )
@@ -474,6 +486,7 @@ pub fn prepare_edit_blocks_bg(
             let Some(span) = utf16_span_to_block_info(
                 &source_text,
                 &src_mapper,
+                &line_starts,
                 item.block.source_start,
                 item.block.source_length,
             ) else {
@@ -489,7 +502,7 @@ pub fn prepare_edit_blocks_bg(
                     heading: link.heading.clone(),
                     alias: link.alias.clone(),
                     ancestors: vec![req.note_path.clone()],
-                    width: req.content_width.max(240.0),
+                    width: req.content_width.max(160.0),
                     font_size: req.font_size,
                     dark: req.dark,
                     vault_root: req.vault_root.clone(),
@@ -520,6 +533,7 @@ pub fn prepare_edit_blocks_bg(
         source_text: &source_text,
         model: &model,
         src_mapper: &src_mapper,
+        line_starts: &line_starts,
         core: &req.core,
         handle: req.handle.as_ref(),
         diagram_engine: &req.diagram_engine,
@@ -623,6 +637,7 @@ pub fn extract_edit_blocks_from_reading(
         source_text,
         model: &prepared.model,
         src_mapper: &mapper,
+        line_starts: &line_start_bytes(source_text),
         core,
         handle,
         diagram_engine,
@@ -810,6 +825,8 @@ fn extract_frontmatter_for_edit(
 #[allow(clippy::too_many_arguments)]
 fn collect_prepared_edit_blocks(
     source_text: &str,
+    mapper: &Utf16Mapper,
+    line_starts: &[usize],
     shared_source: &Arc<str>,
     note_path: &str,
     vault_root: &str,
@@ -828,7 +845,6 @@ fn collect_prepared_edit_blocks(
     font_size: f64,
     width_bucket: i32,
 ) -> Vec<PreparedEditBlock> {
-    let mapper = Utf16Mapper::new(source_text);
     let theme_bytes = [
         u8::from(dark),
         u8::from(high_contrast),
@@ -840,7 +856,7 @@ fn collect_prepared_edit_blocks(
     let mut blocks = Vec::new();
 
     if let Some((first_line, last_line, source_start_char, source_end_char, end_byte, fields)) =
-        extract_frontmatter_for_edit(source_text, &mapper)
+        extract_frontmatter_for_edit(source_text, mapper)
     {
         let snippet = source_text.get(0..end_byte).unwrap_or("");
         let prop_label = crate::i18n::tr(crate::i18n::Key::ReadingPropertiesLabel);
@@ -867,7 +883,9 @@ fn collect_prepared_edit_blocks(
     }
 
     for (u16_start, u16_len, diag) in diagrams {
-        let Some(span) = utf16_span_to_block_info(source_text, &mapper, u16_start, u16_len) else {
+        let Some(span) =
+            utf16_span_to_block_info(source_text, mapper, line_starts, u16_start, u16_len)
+        else {
             continue;
         };
         let snippet = source_text
@@ -907,7 +925,8 @@ fn collect_prepared_edit_blocks(
         }
         let Some(span) = utf16_span_to_block_info(
             source_text,
-            &mapper,
+            mapper,
+            line_starts,
             m.block.source_start,
             m.block.source_length,
         ) else {
@@ -944,7 +963,8 @@ fn collect_prepared_edit_blocks(
         let is_embed = !is_table && item.block.image_wiki && item.reason.starts_with("embed.");
         let Some(span) = utf16_span_to_block_info(
             source_text,
-            &mapper,
+            mapper,
+            line_starts,
             item.block.source_start,
             item.block.source_length,
         ) else {
@@ -1048,7 +1068,9 @@ fn collect_prepared_edit_blocks(
     }
 
     for (u16_start, u16_len, code, language) in fenced_code {
-        let Some(span) = utf16_span_to_block_info(source_text, &mapper, u16_start, u16_len) else {
+        let Some(span) =
+            utf16_span_to_block_info(source_text, mapper, line_starts, u16_start, u16_len)
+        else {
             continue;
         };
         let snippet = source_text

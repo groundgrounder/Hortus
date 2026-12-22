@@ -30,6 +30,8 @@ struct FindMatch {
 
 type RevealMatchCallback = Rc<dyn Fn(Option<(usize, usize)>)>;
 
+type EditNavigation = Rc<dyn Fn(usize)>;
+
 #[derive(Default)]
 struct FindState {
     targets: Vec<FindTarget>,
@@ -38,6 +40,8 @@ struct FindState {
     content_box: glib::WeakRef<gtk4::Box>,
     on_reveal_match: Option<RevealMatchCallback>,
     on_before_mutate: Option<Rc<dyn Fn()>>,
+    edit_navigation: Option<EditNavigation>,
+    restore_focus: Option<Rc<dyn Fn()>>,
     editable: bool,
     matches: Vec<FindMatch>,
     current: usize,
@@ -171,7 +175,7 @@ impl FindBar {
             let weak = Rc::downgrade(inner);
             inner.bar.connect_search_mode_enabled_notify(move |bar| {
                 if !bar.is_search_mode() {
-                    let (targets, view, reveal) = weak
+                    let (targets, view, reveal, restore_focus) = weak
                         .upgrade()
                         .map(|inner| {
                             let mut st = inner.state.borrow_mut();
@@ -182,14 +186,21 @@ impl FindBar {
                                 st.targets.clone(),
                                 st.targets.first().and_then(|t| t.view.upgrade()),
                                 st.on_reveal_match.clone(),
+                                st.scrolled
+                                    .upgrade()
+                                    .is_none()
+                                    .then(|| st.restore_focus.clone())
+                                    .flatten(),
                             )
                         })
-                        .unwrap_or((Vec::new(), None, None));
+                        .unwrap_or_default();
                     Self::clear_target_highlights(&targets);
                     if let Some(cb) = reveal {
                         cb(None);
                     }
-                    if let Some(view) = view {
+                    if let Some(restore) = restore_focus {
+                        restore();
+                    } else if let Some(view) = view {
                         view.grab_focus();
                     }
                 }
@@ -219,7 +230,7 @@ impl FindBar {
                     if inner.state.borrow().query != query {
                         return;
                     }
-                    Self::recompute(&inner, true, true);
+                    Self::recompute_inner(&inner, None, true, false, false);
                 });
                 inner.state.borrow_mut().debounce_source = Some(id);
             });
@@ -319,6 +330,16 @@ impl FindBar {
     }
 
     /// 设置查找/替换前同步冲刷钩子（用于在进入查询、单个替换或全部替换前先提交并收起原位编辑草稿）。
+    pub(crate) fn set_edit_navigation(
+        &self,
+        navigate: impl Fn(usize) + 'static,
+        restore_focus: impl Fn() + 'static,
+    ) {
+        let mut st = self.inner.state.borrow_mut();
+        st.edit_navigation = Some(Rc::new(navigate));
+        st.restore_focus = Some(Rc::new(restore_focus));
+    }
+
     pub fn set_on_before_mutate(&self, cb: Option<Rc<dyn Fn()>>) {
         self.inner.state.borrow_mut().on_before_mutate = cb;
     }
@@ -494,7 +515,7 @@ impl FindBar {
         self.inner.bar.set_search_mode(true);
         self.inner.entry.grab_focus();
         self.inner.entry.select_region(0, -1);
-        Self::recompute(&self.inner, true, true);
+        Self::recompute(&self.inner, true, false);
     }
 
     #[cfg(any(test, feature = "automation"))]
@@ -573,6 +594,8 @@ impl FindBar {
             st.content_box.set(None);
             st.on_reveal_match = None;
             st.on_before_mutate = None;
+            st.edit_navigation = None;
+            st.restore_focus = None;
             st.matches.clear();
             std::mem::take(&mut st.targets)
         };
@@ -581,36 +604,40 @@ impl FindBar {
 
     fn close_impl(inner: &Rc<FindBarInner>) {
         inner.bar.set_search_mode(false);
-        let view = inner
-            .state
-            .borrow()
-            .targets
-            .first()
-            .and_then(|t| t.view.upgrade());
-        if let Some(view) = view {
-            view.grab_focus();
-        }
     }
 
     fn next_impl(inner: &Rc<FindBarInner>) {
-        {
-            let mut st = inner.state.borrow_mut();
-            if st.matches.is_empty() {
-                return;
-            }
-            st.current = (st.current + 1) % st.matches.len();
-        }
-        Self::refresh_view(inner, true);
+        Self::navigate(inner, true);
     }
 
     fn prev_impl(inner: &Rc<FindBarInner>) {
+        Self::navigate(inner, false);
+    }
+
+    fn navigate(inner: &Rc<FindBarInner>, forward: bool) {
+        let pending = inner.state.borrow_mut().debounce_source.take();
+        let is_pending = pending.is_some();
+        if let Some(source) = pending {
+            source.remove();
+        }
+        // The inline editor may commit new text. Recompute before using match offsets.
+        Self::recompute_inner(inner, None, true, false, true);
         {
             let mut st = inner.state.borrow_mut();
-            if st.matches.is_empty() {
+            let len = st.matches.len();
+            if len == 0 {
                 return;
             }
-            let len = st.matches.len();
-            st.current = (st.current + len - 1) % len;
+            st.current = if is_pending && forward {
+                0
+            } else if forward {
+                (st.current + 1) % len
+            } else {
+                (st.current + len - 1) % len
+            };
+            inner
+                .status
+                .set_label(&format!("{}/{}", st.current + 1, len));
         }
         Self::refresh_view(inner, true);
     }
@@ -844,6 +871,12 @@ impl FindBar {
             (st.matches.len(), st.current, st.query.is_empty())
         };
         Self::refresh_view(inner, scroll);
+        if matches_len == 0 && flush_before && !scroll {
+            let reveal = inner.state.borrow().on_reveal_match.clone();
+            if let Some(reveal) = reveal {
+                reveal(None);
+            }
+        }
         if matches_len == 0 {
             inner.status.set_label(if is_empty_query {
                 ""
@@ -858,7 +891,7 @@ impl FindBar {
     }
 
     fn refresh_view(inner: &Rc<FindBarInner>, scroll: bool) {
-        let (targets, matches, current, scrolled, content_box, reveal) = {
+        let (targets, matches, current, scrolled, content_box, reveal, edit_navigation) = {
             let st = inner.state.borrow();
             (
                 st.targets.clone(),
@@ -867,11 +900,13 @@ impl FindBar {
                 st.scrolled.upgrade(),
                 st.content_box.upgrade(),
                 st.on_reveal_match.clone(),
+                st.edit_navigation.clone(),
             )
         };
         Self::apply_highlights(inner, &targets, &matches, current);
         if matches.is_empty() {
-            if scrolled.is_none()
+            if scroll
+                && scrolled.is_none()
                 && let Some(cb) = reveal
             {
                 cb(None);
@@ -908,8 +943,10 @@ impl FindBar {
                 let max_y = (adj.upper() - adj.page_size()).max(0.0);
                 adj.set_value(target_y.min(max_y));
             }
+        } else if let Some(navigate) = edit_navigation {
+            navigate(m.start);
         } else {
-            view.scroll_to_iter(&mut iter, 0.2, false, 0.0, 0.3);
+            view.scroll_to_iter(&mut iter, 0.2, true, 0.0, 0.3);
         }
     }
 

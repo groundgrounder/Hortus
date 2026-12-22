@@ -1290,6 +1290,7 @@ fn is_cursor_on_last_display_line(tv: &gtk4::TextView) -> bool {
 #[derive(Clone)]
 pub struct TableFloatingActionBar {
     root: gtk4::Box,
+    separators: [gtk4::Separator; 2],
     btn_row_above: gtk4::Button,
     btn_row_below: gtk4::Button,
     btn_row_delete: gtk4::Button,
@@ -1411,23 +1412,30 @@ impl TableFloatingActionBar {
             btn_edit_source.connect_clicked(move |_| cb(TableAction::EditSource));
         }
 
-        let sep = || gtk4::Separator::new(gtk4::Orientation::Vertical);
-        root.append(&btn_row_above);
-        root.append(&btn_row_below);
-        root.append(&btn_row_delete);
-        root.append(&sep());
-        root.append(&btn_col_left);
-        root.append(&btn_col_right);
-        root.append(&btn_col_delete);
-        root.append(&sep());
-        root.append(&btn_align_left);
-        root.append(&btn_align_center);
-        root.append(&btn_align_right);
-        root.append(&sep());
-        root.append(&btn_edit_source);
+        let rows = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        rows.append(&btn_row_above);
+        rows.append(&btn_row_below);
+        rows.append(&btn_row_delete);
+        let columns = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        columns.append(&btn_col_left);
+        columns.append(&btn_col_right);
+        columns.append(&btn_col_delete);
+        let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        actions.append(&btn_align_left);
+        actions.append(&btn_align_center);
+        actions.append(&btn_align_right);
+        actions.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+        actions.append(&btn_edit_source);
+        let separators = std::array::from_fn(|_| gtk4::Separator::new(gtk4::Orientation::Vertical));
+        root.append(&rows);
+        root.append(&separators[0]);
+        root.append(&columns);
+        root.append(&separators[1]);
+        root.append(&actions);
 
         Self {
             root,
+            separators,
             btn_row_above,
             btn_row_below,
             btn_row_delete,
@@ -1439,6 +1447,18 @@ impl TableFloatingActionBar {
             btn_align_right,
             btn_edit_source,
             suppress_align_signal,
+        }
+    }
+
+    pub(crate) fn sync_column_width(&self, width: i32) {
+        let compact = width < 420;
+        self.root.set_orientation(if compact {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        for separator in &self.separators {
+            separator.set_visible(!compact);
         }
     }
 

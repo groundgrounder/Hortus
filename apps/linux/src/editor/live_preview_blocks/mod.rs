@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const PAD_STEP_PX: i32 = 2;
-const MAX_PAD_TAG_POOL: usize = 64;
+const MAX_PAD_TAG_POOL: usize = 16;
 const MAX_BLOCK_PAD_PX: i32 = 16_384;
 const WIDTH_BUCKET_PX: i32 = 16;
 const MIN_COLUMN_WIDTH_PX: i32 = 160;
@@ -56,6 +56,7 @@ type DiagramSceneCallback = Rc<dyn Fn(u32, hortus_ffi::SceneData)>;
 type PauseCursorReflow = Rc<dyn Fn(bool)>;
 type OwnedRangesCallback = Rc<dyn Fn(Vec<(usize, usize)>)>;
 type FormatWidgetCheckCb = Rc<dyn Fn(&gtk4::Widget) -> bool>;
+type ContentWidthCallback = Box<dyn Fn(i32)>;
 type FormatPopoverActiveCb = Rc<dyn Fn() -> bool>;
 type FormatContextChangedCb = Rc<dyn Fn(bool)>;
 type FormatShortcutCb = Rc<dyn Fn(hortus_ffi::MarkdownFormatAction) -> bool>;
@@ -146,6 +147,7 @@ struct BlocksState {
     last_width_bucket: i32,
     last_col_w: i32,
     viewport_w: i32,
+    content_w: i32,
     viewport_h: i32,
     next_block_id: u64,
     blocks: Vec<ManagedBlock>,
@@ -185,6 +187,7 @@ impl Default for BlocksState {
             last_width_bucket: 0,
             last_col_w: 0,
             viewport_w: 0,
+            content_w: 0,
             viewport_h: 0,
             next_block_id: 0,
             blocks: Vec::new(),
@@ -259,6 +262,7 @@ struct LivePreviewBlocksInner {
     live_masked: glib::WeakRef<gtk4::TextTag>,
     set_owned_ranges_cb: RefCell<Option<OwnedRangesCallback>>,
     queue_overlay_draw_cb: RefCell<Option<Rc<dyn Fn()>>>,
+    content_width_cb: RefCell<Option<ContentWidthCallback>>,
     on_repositioned_cb: RefCell<Option<Rc<dyn Fn()>>>,
     is_completion_open_cb: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     format_toolbar_widget_check: RefCell<Option<FormatWidgetCheckCb>>,
@@ -268,6 +272,7 @@ struct LivePreviewBlocksInner {
     state: RefCell<BlocksState>,
     handlers: RefCell<BlocksHandlers>,
     repositioning: Cell<bool>,
+    pending_preparation: Rc<()>,
     tall_scroll_pending: Cell<bool>,
     viewport_anchor: RefCell<Rc<super::viewport_anchor::EditViewportAnchor>>,
     pause_cursor_reflow: RefCell<Option<PauseCursorReflow>>,
@@ -423,6 +428,7 @@ impl LivePreviewBlocksController {
                 live_masked: glib::WeakRef::new(),
                 set_owned_ranges_cb: RefCell::new(None),
                 queue_overlay_draw_cb: RefCell::new(None),
+                content_width_cb: RefCell::new(None),
                 on_repositioned_cb: RefCell::new(None),
                 is_completion_open_cb: RefCell::new(None),
                 format_toolbar_widget_check: RefCell::new(None),
@@ -432,6 +438,7 @@ impl LivePreviewBlocksController {
                 state: RefCell::new(BlocksState::default()),
                 handlers: RefCell::new(BlocksHandlers::default()),
                 repositioning: Cell::new(false),
+                pending_preparation: Rc::default(),
                 tall_scroll_pending: Cell::new(false),
                 viewport_anchor: RefCell::new(Rc::default()),
                 pause_cursor_reflow: RefCell::new(None),
@@ -448,6 +455,8 @@ impl LivePreviewBlocksController {
     ) {
         self.teardown();
 
+        *self.inner.content_width_cb.borrow_mut() =
+            Some(Box::new(live_preview.column_width_callback()));
         self.inner.view.set(Some(view));
         self.inner.buffer.set(Some(buffer));
         self.inner.scrolled.set(Some(scrolled));
@@ -996,7 +1005,12 @@ impl LivePreviewBlocksController {
             Self::reconcile_visibility_inner(&self.inner, false);
             Self::reposition_all_inner(&self.inner);
         }
-        self.ensure_active_inline_focus();
+        if let Some(view) = self
+            .active_inline_view()
+            .filter(gtk4::prelude::WidgetExt::is_mapped)
+        {
+            view.grab_focus();
+        }
         true
     }
 
@@ -1049,7 +1063,12 @@ impl LivePreviewBlocksController {
             Self::reconcile_visibility_inner(&self.inner, false);
             Self::reposition_all_inner(&self.inner);
         }
-        self.ensure_active_inline_focus();
+        if let Some(view) = self
+            .active_inline_view()
+            .filter(gtk4::prelude::WidgetExt::is_mapped)
+        {
+            view.grab_focus();
+        }
         true
     }
 
@@ -1058,32 +1077,53 @@ impl LivePreviewBlocksController {
         Self::reposition_all_inner(&self.inner);
     }
 
-    /// 确保当前活动的原位代码块或表格单元格编辑器已获焦（用于首次映射覆盖槽位后的帧收敛）。
-    pub fn ensure_active_inline_focus(&self) {
-        let target_tv = {
-            let st = self.inner.state.borrow();
-            if let Some(ref sess) = st.code_session {
-                st.blocks
-                    .iter()
-                    .find(|b| b.id == sess.block_id)
-                    .and_then(|b| b.code_editor.as_ref())
-                    .map(|ed| ed.card().text_view().clone())
-            } else if let Some(ref sess) = st.table_session {
-                st.blocks
-                    .iter()
-                    .find(|b| b.id == sess.block_id)
-                    .and_then(|b| b.table_card.as_ref())
-                    .and_then(|card| card.active_text_view())
-            } else {
-                None
-            }
-        };
-        if let Some(tv) = target_tv
-            && tv.is_mapped()
-            && !tv.has_focus()
-        {
-            tv.grab_focus();
+    fn active_inline_view(&self) -> Option<gtk4::TextView> {
+        let st = self.inner.state.borrow();
+        if let Some(ref sess) = st.code_session {
+            st.blocks
+                .iter()
+                .find(|b| b.id == sess.block_id)
+                .and_then(|b| b.code_editor.as_ref())
+                .map(|ed| ed.card().text_view().clone())
+        } else if let Some(ref sess) = st.table_session {
+            st.blocks
+                .iter()
+                .find(|b| b.id == sess.block_id)
+                .and_then(|b| b.table_card.as_ref())
+                .and_then(|card| card.active_text_view())
+        } else {
+            None
         }
+    }
+
+    /// 映射后仅在焦点仍停在外层编辑器时补交一次原位焦点。
+    pub(crate) fn ensure_active_inline_focus(&self) -> bool {
+        let Some(tv) = self.active_inline_view() else {
+            return true;
+        };
+        let outer = self.inner.view.upgrade();
+        let host = self.inner.host.upgrade();
+        if let Some(focus) = tv.root().and_then(|root| root.focus())
+            && Some(&focus) != outer.as_ref().map(|view| view.upcast_ref())
+            && !host
+                .as_ref()
+                .is_some_and(|host| focus.is_ancestor(host.upcast_ref::<gtk4::Widget>()))
+        {
+            // 用户已把焦点移到编辑宿主以外的控件。
+            return true;
+        }
+        tv.is_mapped() && tv.grab_focus()
+    }
+
+    pub(crate) fn active_inline_caret_y(&self, scrolled: &gtk4::ScrolledWindow) -> Option<f64> {
+        let view = self
+            .active_inline_view()
+            .filter(gtk4::prelude::WidgetExt::is_mapped)?;
+        let (caret, _) = view.cursor_locations(None);
+        let (_, y) =
+            view.buffer_to_window_coords(gtk4::TextWindowType::Widget, caret.x(), caret.y());
+        view.compute_point(scrolled, &gtk4::graphene::Point::new(0.0, y as f32))
+            .map(|point| f64::from(point.y()))
     }
 
     /// 实测当前活动代码块卡片内目标字符行在编辑滚动文档空间中的精确 Y 坐标。
@@ -1275,9 +1315,12 @@ impl LivePreviewBlocksController {
     pub fn bind_host(&self, host: &crate::platform::HortusEditHost) {
         self.inner.host.set(Some(host));
         let weak = Rc::downgrade(&self.inner);
-        host.connect_viewport_allocated(move |w, h| {
+        host.connect_viewport_allocated(move |w, h, content| {
             if let Some(inner) = weak.upgrade() {
-                Self::on_host_viewport_allocated(&inner, w, h);
+                if let Some(cb) = inner.content_width_cb.borrow().as_ref() {
+                    cb(content);
+                }
+                Self::on_host_viewport_allocated(&inner, w, h, content);
             }
         });
     }
@@ -1838,6 +1881,18 @@ impl LivePreviewBlocksController {
         }
     }
 
+    pub(crate) fn track_preparation(&self) -> Rc<()> {
+        Rc::clone(&self.inner.pending_preparation)
+    }
+
+    pub(crate) fn has_pending_preparation(&self) -> bool {
+        Rc::strong_count(&self.inner.pending_preparation) > 1
+    }
+
+    pub(crate) fn cancel_viewport_anchor(&self) {
+        self.inner.viewport_anchor.borrow().cancel();
+    }
+
     pub fn has_pending_reposition(&self) -> bool {
         self.inner.state.borrow().reposition_source.is_some()
     }
@@ -1940,6 +1995,10 @@ impl LivePreviewBlocksController {
     }
 
     pub fn effective_column_width(&self, fallback: f64) -> f64 {
+        let content = self.inner.state.borrow().content_w;
+        if content > 0 {
+            return f64::from(content);
+        }
         self.inner
             .view
             .upgrade()
@@ -2169,6 +2228,7 @@ impl LivePreviewBlocksController {
         Self::notify_owned_ranges(&self.inner, Vec::new());
         *self.inner.set_owned_ranges_cb.borrow_mut() = None;
         *self.inner.queue_overlay_draw_cb.borrow_mut() = None;
+        *self.inner.content_width_cb.borrow_mut() = None;
         *self.inner.pause_cursor_reflow.borrow_mut() = None;
         *self.inner.on_repositioned_cb.borrow_mut() = None;
         *self.inner.is_completion_open_cb.borrow_mut() = None;
@@ -2309,7 +2369,7 @@ impl LivePreviewBlocksController {
                     blk.last_line = new_last;
                     inline_self_write = true;
                     changed_any = true;
-                } else if pre_edit_last < blk.first_line {
+                } else if pre_edit_last < blk.first_line && line_delta != 0 {
                     // 严格位于块之前：仅平移行号，保留已渲染控件与活跃原位编辑会话不闪烁
                     let new_first = ((blk.first_line as isize) + line_delta).max(0) as usize;
                     let new_last = ((blk.last_line as isize) + line_delta).max(0) as usize;
@@ -2323,7 +2383,7 @@ impl LivePreviewBlocksController {
                         shifted_code_range = Some((blk.id, blk.first_line, blk.last_line));
                     }
                     changed_any = true;
-                } else if edit_first <= blk.last_line {
+                } else if pre_edit_last >= blk.first_line && edit_first <= blk.last_line {
                     if active_table_id == Some(blk.id) {
                         external_touched_active_table = true;
                         if let Some(ref card) = blk.table_card {
@@ -2709,7 +2769,12 @@ impl LivePreviewBlocksController {
         inner.repositioning.set(true);
 
         let total_lines = buffer.line_count().max(1) as usize;
-        let col_w = compute_effective_column_width(&view, 640.0);
+        let content = inner.state.borrow().content_w;
+        let col_w = if content > 0 {
+            content
+        } else {
+            compute_effective_column_width(&view, 640.0)
+        };
         let col_x = view.left_margin().max(0);
         let vis = view.visible_rect();
         let (cached_w, cached_h, old_width, font_size, rows, mut pad_tags) = {
@@ -2772,6 +2837,7 @@ impl LivePreviewBlocksController {
                 card.relayout_to_width(f64::from(effective_w));
             }
             slot.set_viewport_bounds(effective_w, max_vw, max_vh);
+            slot.fit_oversize_content(effective_w, max_vh);
             let height = slot.measure_full_height(effective_w);
             let first_iter = buffer
                 .iter_at_line(first as i32)
@@ -2921,11 +2987,17 @@ impl LivePreviewBlocksController {
         }
     }
 
-    fn on_host_viewport_allocated(inner: &Rc<LivePreviewBlocksInner>, width: i32, height: i32) {
+    fn on_host_viewport_allocated(
+        inner: &Rc<LivePreviewBlocksInner>,
+        width: i32,
+        height: i32,
+        content: i32,
+    ) {
         let side_offset = crate::platform::viewport::expected_edit_side_offset(width);
         let max_vw = (width - 2).max(1);
         let max_vh = block_viewport_height(height);
-        let col_w = (width - side_offset * 2).clamp(1, max_vw);
+        let col_w = content.clamp(1, max_vw);
+        let old_content = inner.state.borrow().content_w;
         let changed = {
             let Ok(mut st) = inner.state.try_borrow_mut() else {
                 return;
@@ -2933,6 +3005,10 @@ impl LivePreviewBlocksController {
             let dims_changed = st.viewport_w != width || st.viewport_h != height;
             st.viewport_w = width;
             st.viewport_h = height;
+            st.content_w = col_w;
+            if let Some(bar) = &st.table_action_bar {
+                bar.sync_column_width(col_w);
+            }
             let mut slot_changed = false;
             let mut has_mounted = false;
             for blk in &st.blocks {
@@ -2957,7 +3033,9 @@ impl LivePreviewBlocksController {
             }
             (dims_changed || slot_changed) && !st.blocks.is_empty()
         };
-        if changed {
+        if old_content != col_w {
+            Self::on_view_geometry_changed(inner);
+        } else if changed {
             Self::schedule_reposition_inner(inner);
         }
     }
@@ -3182,7 +3260,12 @@ impl LivePreviewBlocksController {
         let Some(view) = inner.view.upgrade() else {
             return;
         };
-        let col_w = compute_effective_column_width(&view, 640.0);
+        let content = inner.state.borrow().content_w;
+        let col_w = if content > 0 {
+            content
+        } else {
+            compute_effective_column_width(&view, 640.0)
+        };
         let new_bucket = quantize_width_bucket(f64::from(col_w));
 
         let (bucket_changed, needs_table_refresh, diagrams_to_relayout, embeds_to_relayout) = {

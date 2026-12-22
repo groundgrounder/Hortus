@@ -29,12 +29,12 @@ use std::fmt::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-const NOTE: &str = "long.md";
+pub(super) const NOTE: &str = "long.md";
 const DUPLICATE_CODE: &str = "```text\nA\n```\n\n";
 const MID_PROSE: &str = "Middle prose target.";
 static NEXT_TEST_APP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn long_document() -> String {
+pub(super) fn long_document() -> String {
     let mut text = String::from(
         "---\ntitle: Long document\nstatus: current\ntags: [editor]\nauthor: Example\nlayout: test\nlang: en\nsection: notes\nversion: 1\nreviewed: true\ncategory: samples\n---\n\n# Long document\n\n",
     );
@@ -65,14 +65,14 @@ fn long_document() -> String {
     text
 }
 
-fn drain() {
+pub(super) fn drain() {
     let ctx = glib::MainContext::default();
     while ctx.pending() {
         ctx.iteration(false);
     }
 }
 
-fn wait_until(ms: u64, mut ready: impl FnMut() -> bool) -> bool {
+pub(super) fn wait_until(ms: u64, mut ready: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_millis(ms);
     loop {
         drain();
@@ -86,7 +86,7 @@ fn wait_until(ms: u64, mut ready: impl FnMut() -> bool) -> bool {
     }
 }
 
-fn pump(ms: u64) {
+pub(super) fn pump(ms: u64) {
     wait_until(ms, || false);
 }
 
@@ -152,20 +152,20 @@ fn decorated_overlay_document() -> String {
     text
 }
 
-struct Editor {
+pub(super) struct Editor {
     _dir: tempfile::TempDir,
     _app: libadwaita::Application,
-    win: HortusWindow,
-    host: crate::platform::HortusEditHost,
-    scrolled: gtk4::ScrolledWindow,
-    view: gtk4::TextView,
-    buffer: gtk4::TextBuffer,
-    blocks: LivePreviewBlocksController,
-    path: &'static str,
+    pub(super) win: HortusWindow,
+    pub(super) host: crate::platform::HortusEditHost,
+    pub(super) scrolled: gtk4::ScrolledWindow,
+    pub(super) view: gtk4::TextView,
+    pub(super) buffer: gtk4::TextBuffer,
+    pub(super) blocks: LivePreviewBlocksController,
+    pub(super) path: &'static str,
 }
 
 impl Editor {
-    fn new(path: &'static str, text: &str) -> Self {
+    pub(super) fn new(path: &'static str, text: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("vault");
         std::fs::create_dir(&vault).unwrap();
@@ -238,24 +238,24 @@ impl Editor {
         }
     }
 
-    fn source(&self) -> String {
+    pub(super) fn source(&self) -> String {
         self.buffer
             .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true)
             .into()
     }
 
-    fn line(&self, prefix: &str) -> i32 {
+    pub(super) fn line(&self, prefix: &str) -> i32 {
         self.source()
             .lines()
             .position(|line| line.starts_with(prefix))
             .unwrap_or_else(|| panic!("missing fixture line {prefix}")) as i32
     }
 
-    fn cursor(&self) -> gtk4::TextIter {
+    pub(super) fn cursor(&self) -> gtk4::TextIter {
         self.buffer.iter_at_mark(&self.buffer.get_insert())
     }
 
-    fn iter(&self, line: i32) -> gtk4::TextIter {
+    pub(super) fn iter(&self, line: i32) -> gtk4::TextIter {
         self.buffer.iter_at_line(line).expect("fixture line")
     }
 
@@ -268,14 +268,14 @@ impl Editor {
         )
     }
 
-    fn screen_y(&self, iter: &gtk4::TextIter) -> i32 {
+    pub(super) fn screen_y(&self, iter: &gtk4::TextIter) -> i32 {
         let rect = self.view.iter_location(iter);
         self.view
             .buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, rect.y())
             .1
     }
 
-    fn scroll_to(&self, line: i32) {
+    pub(super) fn scroll_to(&self, line: i32) {
         let preview = self.win.inner.state.borrow().tabs[self.path]
             .live_preview
             .clone();
@@ -291,7 +291,7 @@ impl Editor {
         }
     }
 
-    fn click_iter(&self, xtest: &mut XTestClient, iter: &gtk4::TextIter) {
+    pub(super) fn click_iter(&self, xtest: &mut XTestClient, iter: &gtk4::TextIter) {
         let (x, y) = self.point(iter);
         assert!(
             (0..self.view.height()).contains(&y),
@@ -300,7 +300,7 @@ impl Editor {
         click(xtest, &self.view, x as f32, y as f32);
     }
 
-    fn snapshots(&self, kind: EditBlockKind) -> Vec<BlockDebugSnapshot> {
+    pub(super) fn snapshots(&self, kind: EditBlockKind) -> Vec<BlockDebugSnapshot> {
         self.blocks
             .debug_snapshots()
             .into_iter()
@@ -316,14 +316,14 @@ impl Editor {
         inner
     }
 
-    fn click_code(&self, xtest: &mut XTestClient, index: usize) -> gtk4::TextView {
+    pub(super) fn click_code(&self, xtest: &mut XTestClient, index: usize) -> gtk4::TextView {
         let inner = self.code_view(index);
         click(xtest, &inner, 12.0, 10.0);
         assert!(wait_until(250, || self.blocks.is_code_editing() && inner.has_focus()));
         inner
     }
 
-    fn click_cell(
+    pub(super) fn click_cell(
         &self,
         xtest: &mut XTestClient,
         table: usize,
@@ -340,7 +340,7 @@ impl Editor {
         card.active_text_view().unwrap()
     }
 
-    fn payload(&self) -> PreparedEditBlocksPayload {
+    pub(super) fn payload(&self) -> PreparedEditBlocksPayload {
         let state = self.win.inner.state.borrow();
         let tab = &state.tabs[self.path];
         let services = state.services.as_ref().unwrap();
@@ -371,7 +371,7 @@ impl Drop for Editor {
     }
 }
 
-fn click(xtest: &mut XTestClient, widget: &impl IsA<gtk4::Widget>, x: f32, y: f32) {
+pub(super) fn click(xtest: &mut XTestClient, widget: &impl IsA<gtk4::Widget>, x: f32, y: f32) {
     let (x, y) = xtest.widget_point_to_root(widget, x, y);
     xtest.move_pointer(x, y);
     xtest.button_press(1);
@@ -389,7 +389,11 @@ fn block_folded_at(editor: &Editor, kind: EditBlockKind, first_line: usize) -> b
         .unwrap_or_else(|| panic!("missing {kind:?} block at line {first_line}"))
 }
 
-fn block_slot_at(editor: &Editor, kind: EditBlockKind, first_line: usize) -> LiveBlockSlot {
+pub(super) fn block_slot_at(
+    editor: &Editor,
+    kind: EditBlockKind,
+    first_line: usize,
+) -> LiveBlockSlot {
     let snapshots = editor.blocks.debug_snapshots();
     let slots = editor.blocks.block_slots();
     assert_eq!(snapshots.len(), slots.len());
@@ -415,11 +419,11 @@ fn slot_edge_point(slot: &LiveBlockSlot, spec: usize) -> (f32, f32, &'static str
     }
 }
 
-fn key(xtest: &mut XTestClient, key: gdk::Key) {
+pub(super) fn key(xtest: &mut XTestClient, key: gdk::Key) {
     xtest.press_key(key, |_| drain());
 }
 
-fn gtk_test(name: &'static str, test: impl FnOnce(&mut XTestClient) + Send + 'static) {
+pub(super) fn gtk_test(name: &'static str, test: impl FnOnce(&mut XTestClient) + Send + 'static) {
     run_on_gtk_test_thread(name, move || {
         let guard = GtkLogGuard::install();
         let settings = gtk4::Settings::default().unwrap();
@@ -913,6 +917,7 @@ fn l31_long_doc_stability_05_stale_overlay_and_local_height_swap() {
             None,
             None,
             &[],
+            None,
         );
         let initial_upper = adj.upper();
         {
@@ -961,6 +966,7 @@ fn l31_long_doc_stability_05_stale_overlay_and_local_height_swap() {
                         None,
                         None,
                         &[],
+                        None,
                     );
                 });
             })

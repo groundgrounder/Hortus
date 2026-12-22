@@ -156,7 +156,7 @@ mod imp {
                     .translate(&gtk4::graphene::Point::new(side_offset as f32, 0.0));
                 child.allocate(col_w, height, baseline, Some(transform));
             }
-            let avail_w = col_w.max(MIN_VIEWPORT_WIDTH);
+            let avail_w = col_w;
             if self.last_allocated_w.get() != avail_w {
                 self.last_allocated_w.set(avail_w);
                 self.resize_alloc_count
@@ -401,11 +401,14 @@ mod edit_layout_imp {
             if let Some(child) = widget.first_child()
                 && child.should_layout()
             {
-                // 缩窗/开底栏首帧在 idle 收缩块槽位之前，以纯缓存 min_overlay_size 下限分配子滚动窗并由宿主 Overflow::Hidden 裁剪，
-                // 杜绝 allocate 内 queue_resize() 的同时消除 GtkTextViewChild 的 Allocation width/height too small 告警。
+                // Child minima include mounted TextView overlays and can change
+                // immediately when a narrow column wraps more text.
+                let allocated_width = width.max(min_overlay_w);
+                let (child_min_height, _, _, _) =
+                    child.measure(gtk4::Orientation::Vertical, allocated_width);
                 child.allocate(
-                    width.max(min_overlay_w),
-                    height.max(min_overlay_h),
+                    allocated_width,
+                    height.max(min_overlay_h).max(child_min_height),
                     baseline,
                     None,
                 );
@@ -428,7 +431,7 @@ impl HortusEditLayout {
     }
 }
 
-type ViewportAllocatedCallback = Rc<dyn Fn(i32, i32)>;
+type ViewportAllocatedCallback = Rc<dyn Fn(i32, i32, i32)>;
 
 mod edit_imp {
     use super::*;
@@ -441,6 +444,7 @@ mod edit_imp {
         pub hadj_guard: RefCell<Option<(glib::WeakRef<gtk4::Adjustment>, glib::SignalHandlerId)>>,
         pub last_width: Cell<i32>,
         pub last_height: Cell<i32>,
+        pub content_width: Cell<i32>,
         pub min_overlay_size: Cell<(i32, i32)>,
         pub idle_source: RefCell<Option<glib::SourceId>>,
         pub on_viewport_allocated: RefCell<Option<ViewportAllocatedCallback>>,
@@ -522,9 +526,11 @@ mod edit_imp {
                 let effective_h = if h > 0 { h } else { imp.last_height.get() };
                 obj.sync_margins_for_width(effective_w);
                 if effective_w > 0 && effective_h > 0 {
+                    let content = obj.content_width(effective_w);
+                    imp.content_width.set(content);
                     let cb = imp.on_viewport_allocated.borrow().clone();
                     if let Some(cb) = cb {
-                        cb(effective_w, effective_h);
+                        cb(effective_w, effective_h, content);
                     }
                 }
             });
@@ -556,7 +562,7 @@ impl HortusEditHost {
     }
 
     /// 绑定分配周期外（单次合并 idle）视口尺寸变更通知，杜绝在 `LayoutManager::allocate` 内部触发 `queue_resize()`。
-    pub fn connect_viewport_allocated(&self, cb: impl Fn(i32, i32) + 'static) {
+    pub fn connect_viewport_allocated(&self, cb: impl Fn(i32, i32, i32) + 'static) {
         *self.imp().on_viewport_allocated.borrow_mut() = Some(Rc::new(cb));
     }
 
@@ -599,13 +605,35 @@ impl HortusEditHost {
             .is_some_and(|s| s.hadjustment().value().abs() > 0.01);
         let dims_changed =
             imp.last_width.get() != width || (height > 0 && imp.last_height.get() != height);
-        if dims_changed || margins_stale || hadj_drifted {
+        if dims_changed
+            || margins_stale
+            || hadj_drifted
+            || self.content_width(width) != imp.content_width.get()
+        {
             imp.last_width.set(width);
             if height > 0 {
                 imp.last_height.set(height);
             }
             imp.schedule_margin_sync();
         }
+    }
+
+    fn content_width(&self, host_width: i32) -> i32 {
+        let expected = expected_edit_side_offset(host_width);
+        let view_width = self
+            .imp()
+            .edit_view
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade)
+            .map_or(host_width, |view| {
+                if view.width() > 0 {
+                    view.width().min(host_width)
+                } else {
+                    host_width
+                }
+            });
+        (view_width - expected * 2).max(1)
     }
 
     pub fn set_child(&self, child: Option<&impl IsA<gtk4::Widget>>) {

@@ -13,6 +13,8 @@ mod l19a_pointer_ime_tests;
 #[cfg(test)]
 pub(crate) mod l19a_xtest_helper;
 #[cfg(test)]
+mod l31_edit_b_tests;
+#[cfg(test)]
 mod l31_long_doc_stability_tests;
 pub mod live_preview;
 pub mod live_preview_blocks;

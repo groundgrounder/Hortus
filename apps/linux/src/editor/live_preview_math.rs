@@ -268,43 +268,31 @@ pub fn inline_math_for_line(
     &items[first..last]
 }
 
-/// 计算新旧行内公式列表发生变化的最小字符闭区间 `(lo, hi)`，完全一致返回 `None`。
-pub fn diff_inline_math_char_span(
-    old_items: &[EditInlineMathItem],
-    new_items: &[EditInlineMathItem],
-) -> Option<(usize, usize)> {
-    let mut prefix = 0usize;
-    let common = old_items.len().min(new_items.len());
-    while prefix < common && old_items[prefix].same_visual_entry(&new_items[prefix]) {
-        prefix += 1;
+/// Return only spans with a changed visual entry. Both snapshots are in source order.
+pub(crate) fn changed_inline_math_spans(
+    old: &[EditInlineMathItem],
+    new: &[EditInlineMathItem],
+) -> Vec<(usize, usize)> {
+    use std::cmp::Ordering;
+    let mut old = old.iter().peekable();
+    let mut new = new.iter().peekable();
+    let mut changed = Vec::new();
+    let span = |item: &EditInlineMathItem| (item.char_start, item.char_end);
+    while let (Some(before), Some(after)) = (old.peek(), new.peek()) {
+        match span(before).cmp(&span(after)) {
+            Ordering::Less => changed.push(span(old.next().unwrap())),
+            Ordering::Greater => changed.push(span(new.next().unwrap())),
+            Ordering::Equal => {
+                if !before.same_visual_entry(after) {
+                    changed.push(span(before));
+                }
+                old.next();
+                new.next();
+            }
+        }
     }
-    if prefix == old_items.len() && prefix == new_items.len() {
-        return None;
-    }
-    let mut old_end = old_items.len();
-    let mut new_end = new_items.len();
-    while old_end > prefix
-        && new_end > prefix
-        && old_items[old_end - 1].same_visual_entry(&new_items[new_end - 1])
-    {
-        old_end -= 1;
-        new_end -= 1;
-    }
-    let mut lo = usize::MAX;
-    let mut hi = 0usize;
-    for item in &old_items[prefix..old_end] {
-        lo = lo.min(item.char_start);
-        hi = hi.max(item.char_end);
-    }
-    for item in &new_items[prefix..new_end] {
-        lo = lo.min(item.char_start);
-        hi = hi.max(item.char_end);
-    }
-    if lo == usize::MAX {
-        None
-    } else {
-        Some((lo, hi))
-    }
+    changed.extend(old.chain(new).map(span));
+    changed
 }
 
 /// 测量当前 `TextView` 在指定标题级别（`0` 为正文，`1..=6` 为 H1–H6）下单个 `'$'` 字形宽度、未加行距的字体盒高与基线偏移。

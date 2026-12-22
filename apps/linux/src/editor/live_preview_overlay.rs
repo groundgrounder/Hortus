@@ -11,9 +11,10 @@
 //!   **严格零调用** `line_at_y()` / `line_yrange()` / `iter_location()` / `cursor_locations()`。
 
 use crate::editor::live_preview::{
-    MASK_CALLOUT, MASK_INLINE_CODE, PROTECTED_BLOCK_MASK, analyze_line_live_preview_with_math,
-    is_line_expanded, is_line_in_ranges, line_has_callout_header, line_is_quote_like,
-    line_text_without_newline, runs_for_line, seed_list_stack_before_line,
+    ListBoundaries, MASK_CALLOUT, MASK_INLINE_CODE, PROTECTED_BLOCK_MASK,
+    analyze_line_live_preview_with_math, is_line_expanded, is_line_in_ranges,
+    line_has_callout_header, line_is_quote_like, line_text_without_newline, runs_for_line,
+    seed_list_stack_before_line,
 };
 use crate::editor::live_preview_math::{
     EditInlineMathItem, draw_inline_math_in_slot, inline_math_for_line, measure_dollar_and_baseline,
@@ -33,8 +34,6 @@ use gtk4::cairo;
 use gtk4::graphene;
 use gtk4::prelude::*;
 use std::sync::Arc;
-
-const MAX_CALLOUT_LOOKBACK_LINES: usize = 64;
 
 #[cfg(test)]
 std::thread_local! {
@@ -236,6 +235,7 @@ pub(crate) fn sample_live_preview_overlay_cache(
     active_lines: Option<(usize, usize)>,
     find_exposed: Option<(usize, usize)>,
     owned_block_ranges: &[(usize, usize)],
+    list_boundaries: Option<&ListBoundaries>,
 ) {
     #[cfg(test)]
     IN_OVERLAY_DRAW_FUNC.with(|in_draw| {
@@ -283,8 +283,14 @@ pub(crate) fn sample_live_preview_overlay_cache(
 
     let mut active_callout_kind = detect_preceding_callout_kind(buffer, runs, first_line);
     let mut current_callout: Option<CachedCalloutCard> = None;
-    let visible_list_depths =
-        compute_visible_list_depths(buffer, runs, owned_block_ranges, first_line, last_line);
+    let visible_list_depths = compute_visible_list_depths(
+        buffer,
+        runs,
+        owned_block_ranges,
+        first_line,
+        last_line,
+        list_boundaries,
+    );
     let mut dollar_metrics: [Option<(i32, f64, f64)>; 7] = [None; 7];
 
     for line_idx in first_line..=last_line {
@@ -923,9 +929,8 @@ fn detect_preceding_callout_kind(
     if first_line == 0 || !line_is_quote_like(buffer, runs, first_line) {
         return None;
     }
-    let min_line = first_line.saturating_sub(MAX_CALLOUT_LOOKBACK_LINES);
     let mut line = first_line;
-    while line > min_line {
+    while line > 0 {
         line -= 1;
         if line_has_callout_header(buffer, runs, line) {
             if let Some(it) = buffer.iter_at_line(line as i32) {
@@ -956,10 +961,12 @@ fn compute_visible_list_depths(
     owned_block_ranges: &[(usize, usize)],
     first_line: usize,
     last_line: usize,
+    boundaries: Option<&ListBoundaries>,
 ) -> Vec<usize> {
     let visible_len = last_line.saturating_sub(first_line) + 1;
     let mut depths = vec![0usize; visible_len];
-    let mut stack = seed_list_stack_before_line(buffer, runs, owned_block_ranges, first_line);
+    let mut stack =
+        seed_list_stack_before_line(buffer, runs, owned_block_ranges, first_line, boundaries);
     for line_idx in first_line..=last_line {
         let owned = is_line_in_ranges(line_idx, owned_block_ranges);
         if owned {

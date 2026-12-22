@@ -19,6 +19,7 @@ mod slot_imp {
 
     pub struct LiveBlockSlot {
         pub child: RefCell<Option<gtk4::Widget>>,
+        pub limited_content: RefCell<Option<gtk4::Widget>>,
         pub target_width: Cell<i32>,
         pub max_viewport_width: Cell<i32>,
         pub max_viewport_height: Cell<i32>,
@@ -32,6 +33,7 @@ mod slot_imp {
         fn default() -> Self {
             Self {
                 child: RefCell::new(None),
+                limited_content: RefCell::new(None),
                 target_width: Cell::new(640),
                 max_viewport_width: Cell::new(0),
                 max_viewport_height: Cell::new(0),
@@ -151,6 +153,7 @@ impl LiveBlockSlot {
     /// 卸下当前子控件并隐藏壳体（用于复用 `GtkTextViewChild` 内已挂载槽位，严禁销毁共享覆盖祖先）。
     pub fn clear_child(&self) {
         let imp = self.imp();
+        self.remove_height_limit();
         *imp.on_height_changed.borrow_mut() = None;
         if let Some(old) = imp.child.borrow_mut().take() {
             old.unparent();
@@ -163,6 +166,7 @@ impl LiveBlockSlot {
 
     /// 复用已挂载的空槽位承载新块子控件。
     pub fn replace_child(&self, target_width: i32, child: &impl IsA<gtk4::Widget>) {
+        self.remove_height_limit();
         let imp = self.imp();
         if let Some(old) = imp.child.borrow_mut().take() {
             old.unparent();
@@ -220,6 +224,72 @@ impl LiveBlockSlot {
 
     pub fn set_on_height_changed(&self, cb: Option<Rc<dyn Fn()>>) {
         *self.imp().on_height_changed.borrow_mut() = cb;
+    }
+
+    /// An exceptional card uses its own vertical adjustment when a single
+    /// paragraph pad cannot reserve enough room for its natural height.
+    pub(crate) fn fit_oversize_content(&self, width: i32, viewport_height: i32) {
+        let imp = self.imp();
+        let original = imp
+            .limited_content
+            .borrow()
+            .clone()
+            .or_else(|| imp.child.borrow().clone());
+        let Some(original) = original else { return };
+        let (min, natural, _, _) = original.measure(gtk4::Orientation::Vertical, width);
+        let pad_limit =
+            super::MAX_BLOCK_PAD_PX - 2 * crate::platform::typography::BLOCK_CARD_SPACING_PX;
+        if min.max(natural) <= pad_limit {
+            self.remove_height_limit();
+            return;
+        }
+        let height = if viewport_height > 0 {
+            viewport_height.min(pad_limit)
+        } else {
+            pad_limit
+        };
+        if imp.limited_content.borrow().is_some() {
+            if let Some(scroll) = imp
+                .child
+                .borrow()
+                .as_ref()
+                .and_then(|widget| widget.downcast_ref::<gtk4::ScrolledWindow>())
+                && scroll.min_content_height() != height
+            {
+                scroll.set_min_content_height(height);
+            }
+            return;
+        }
+        original.unparent();
+        let scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .min_content_height(height)
+            .child(&original)
+            .build();
+        scroll.set_parent(self);
+        *imp.child.borrow_mut() = Some(scroll.upcast());
+        *imp.limited_content.borrow_mut() = Some(original);
+    }
+
+    fn remove_height_limit(&self) {
+        let imp = self.imp();
+        let Some(original) = imp.limited_content.borrow_mut().take() else {
+            return;
+        };
+        if let Some(scroll) = imp
+            .child
+            .borrow_mut()
+            .take()
+            .and_downcast::<gtk4::ScrolledWindow>()
+        {
+            if let Some(viewport) = scroll.child().and_downcast::<gtk4::Viewport>() {
+                viewport.set_child(gtk4::Widget::NONE);
+            }
+            scroll.unparent();
+        }
+        original.set_parent(self);
+        *imp.child.borrow_mut() = Some(original);
     }
 
     pub fn measure_full_height(&self, col_w: i32) -> i32 {

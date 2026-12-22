@@ -261,10 +261,13 @@ impl WindowInner {
             let weak = Rc::downgrade(self);
             let shared_vp = Rc::clone(&shared_path);
             reading_viewport.connect_relayout_width(move |avail_w| {
-                if let Some(win) = weak.upgrade()
-                    && win.active_tab_path().as_deref() == Some(shared_vp.borrow().as_str())
-                {
-                    win.send_command(WindowCommand::RelayoutActiveTab(avail_w));
+                if let Some(win) = weak.upgrade() {
+                    let path = shared_vp.borrow().clone();
+                    if win.active_tab_path().as_deref() == Some(path.as_str()) {
+                        win.send_command(WindowCommand::RelayoutActiveTab(avail_w));
+                    } else {
+                        win.apply_tab_relayout_width(&path, avail_w);
+                    }
                 }
             });
         }
@@ -443,6 +446,53 @@ impl WindowInner {
         let find = FindBar::new();
         find.set_on_reveal_match(live_preview.reveal_match_callback());
         find.set_on_before_mutate(Some(live_preview_blocks.before_find_mutate_callback()));
+        {
+            use crate::window::mode_anchor::{
+                EditAnchorMeasure, ModeSwitchAnchor, capture_source_mode_anchor,
+            };
+            let weak_view = edit_view.downgrade();
+            let weak_scrolled = edit_scrolled.downgrade();
+            let weak_blocks = live_preview_blocks.downgrade();
+            let weak_guard = Rc::downgrade(&mode_anchor);
+            let current = move || {
+                Some((
+                    weak_view.upgrade()?,
+                    weak_scrolled.upgrade()?,
+                    weak_blocks.upgrade()?,
+                    weak_guard.upgrade()?,
+                ))
+            };
+            let navigate = current.clone();
+            find.set_edit_navigation(
+                move |offset| {
+                    if let Some((view, scrolled, blocks, guard)) = navigate() {
+                        guard.follow(
+                            &view,
+                            &scrolled,
+                            &blocks,
+                            offset,
+                            ModeSwitchAnchor::TOP,
+                            EditAnchorMeasure::FindMatch,
+                        );
+                    }
+                },
+                move || {
+                    if let Some((view, scrolled, blocks, guard)) = current() {
+                        let (offset, anchor) =
+                            capture_source_mode_anchor(&view, &view.buffer(), &scrolled, "");
+                        view.grab_focus();
+                        guard.follow(
+                            &view,
+                            &scrolled,
+                            &blocks,
+                            offset,
+                            anchor,
+                            EditAnchorMeasure::CursorTop,
+                        );
+                    }
+                },
+            );
+        }
         let page_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         page_wrap.append(&notice);
         page_wrap.append(find.root());
@@ -457,10 +507,6 @@ impl WindowInner {
             let comp_check = completion.clone();
             live_preview_blocks
                 .set_completion_popup_check(Some(Rc::new(move || comp_check.is_popup_visible())));
-            let comp_pre = completion.clone();
-            live_preview.add_preedit_listener(Rc::new(move |active| {
-                comp_pre.set_preedit_active(active);
-            }));
         }
         if !is_standalone && let Some(handle) = vault_handle {
             completion.set_handle(Arc::clone(handle));
@@ -478,6 +524,7 @@ impl WindowInner {
         let mut init_edit = EditState::new(relpath);
         init_edit.file_kind = file_kind;
         init_edit.syntax_language = syntax_language;
+        let edit_state = Rc::new(RefCell::new(init_edit));
         let vault_open_gen = {
             let mut st = self.state.borrow_mut();
             st.tabs.insert(
@@ -527,7 +574,7 @@ impl WindowInner {
                         crate::window::format_toolbar::FormatToolbarSync::default(),
                     )),
                     mode_anchor,
-                    edit_state: Rc::new(RefCell::new(init_edit)),
+                    edit_state,
                 },
             );
             st.vault_open_gen
@@ -652,7 +699,7 @@ impl WindowInner {
             }
             edit.file_kind = file_kind;
             edit.syntax_language = syntax_language;
-            edit.text = text.clone();
+            edit.set_text(text.clone());
             edit.revision = revision;
             edit.dirty = initial_dirty;
             edit.read_only_reason = initial_read_only.clone();
@@ -795,8 +842,8 @@ impl WindowInner {
         drop(old);
 
         let alloc_w = viewport.last_allocated_width();
-        if alloc_w > 240 {
-            let clamped = f64::from(alloc_w).max(260.0);
+        if alloc_w > 0 {
+            let clamped = f64::from(alloc_w);
             let needs_relayout = clamped < content_width || (clamped - content_width).abs() >= 16.0;
             viewport.set_settled_width(alloc_w);
             if needs_relayout {

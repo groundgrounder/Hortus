@@ -512,8 +512,11 @@ impl WindowInner {
             .map(|t| t.path.clone())
     }
 
-    pub fn sync_active_tab_ui(self: &Rc<Self>) {
-        let active_path = self.active_tab_path();
+    pub(super) fn visible_tab_paths(&self) -> HashSet<String> {
+        self.active_tab_path().into_iter().collect()
+    }
+
+    pub(crate) fn sync_tab_editor_visibility(&self, visible: &HashSet<String>) {
         let (inactive_blocks, inactive_lps): (
             Vec<LivePreviewBlocksController>,
             Vec<LivePreviewController>,
@@ -522,7 +525,7 @@ impl WindowInner {
             let mut blks = Vec::new();
             let mut lps = Vec::new();
             for t in st.tabs.values() {
-                if active_path.as_deref() != Some(t.path.as_str()) {
+                if !visible.contains(&t.path) {
                     if t.live_preview_blocks.is_inline_editing() {
                         blks.push(t.live_preview_blocks.clone());
                     }
@@ -539,6 +542,11 @@ impl WindowInner {
         for lp in inactive_lps {
             lp.reset_preedit();
         }
+    }
+
+    pub fn sync_active_tab_ui(self: &Rc<Self>) {
+        let active_path = self.active_tab_path();
+        self.sync_tab_editor_visibility(&self.visible_tab_paths());
         let Some(path) = active_path else {
             self.sync_source_mode_ui();
             self.render_outline_empty(tr(Key::NoNoteOpen));

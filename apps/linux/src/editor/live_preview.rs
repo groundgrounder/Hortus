@@ -10,8 +10,8 @@
 
 use crate::core::task_toggle_at;
 use crate::editor::live_preview_math::{
-    EditInlineMathItem, compute_math_slot_width_px, compute_math_vpad_params,
-    diff_inline_math_char_span, get_or_create_math_vpad_tag, get_or_create_math_w_tag,
+    EditInlineMathItem, changed_inline_math_spans, compute_math_slot_width_px,
+    compute_math_vpad_params, get_or_create_math_vpad_tag, get_or_create_math_w_tag,
     inline_math_for_line, measure_dollar_and_baseline, quantize_math_extra_px,
     remove_pooled_math_tags_on_range, shift_inline_math_for_delete, shift_inline_math_for_insert,
 };
@@ -32,7 +32,7 @@ use crate::platform::typography::{
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 pub(crate) const MASK_MARKER: u32 = 1;
@@ -58,7 +58,6 @@ pub(crate) const PROTECTED_BLOCK_MASK: u32 = MASK_CODE_BLOCK | MASK_FENCED_CODE 
 const LARGE_RANGE_LINE_THRESHOLD: usize = 64;
 const MAX_LIST_TAG_POOL: usize = 96;
 const MAX_PREFIX_WIDTH_CACHE: usize = 512;
-const MAX_LIST_LOOKBACK_LINES: usize = 192;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineDecoration {
@@ -113,7 +112,7 @@ struct LivePreviewState {
     preedit_line_range: Option<(usize, usize)>,
     preedit_sync_source: Option<glib::SourceId>,
     pending_deferred_dirty_lines: Option<(usize, usize)>,
-    pending_deferred_inline_math: bool,
+    pending_deferred_inline_math: Vec<usize>,
     pending_deferred_refold: bool,
     preedit_listeners: Vec<PreeditListener>,
     overlay_cache: CachedOverlayGeometry,
@@ -149,7 +148,7 @@ impl Default for LivePreviewState {
             preedit_line_range: None,
             preedit_sync_source: None,
             pending_deferred_dirty_lines: None,
-            pending_deferred_inline_math: false,
+            pending_deferred_inline_math: Vec::new(),
             pending_deferred_refold: false,
             preedit_listeners: Vec::new(),
             overlay_cache: CachedOverlayGeometry::default(),
@@ -211,6 +210,8 @@ impl LivePreviewHandlers {
     }
 }
 
+pub(crate) type ListBoundaries = RefCell<BTreeMap<usize, usize>>;
+
 struct LivePreviewInner {
     view: glib::WeakRef<gtk4::TextView>,
     buffer: glib::WeakRef<gtk4::TextBuffer>,
@@ -226,6 +227,7 @@ struct LivePreviewInner {
     live_math_fallback: glib::WeakRef<gtk4::TextTag>,
     callout_icon_indent: glib::WeakRef<gtk4::TextTag>,
     task_done_text: glib::WeakRef<gtk4::TextTag>,
+    list_boundaries: ListBoundaries,
     state: RefCell<LivePreviewState>,
     handlers: RefCell<LivePreviewHandlers>,
     reentrant_guard: Cell<bool>,
@@ -413,6 +415,7 @@ impl LivePreviewController {
                 live_math_fallback: glib::WeakRef::new(),
                 callout_icon_indent: glib::WeakRef::new(),
                 task_done_text: glib::WeakRef::new(),
+                list_boundaries: ListBoundaries::default(),
                 state: RefCell::new(LivePreviewState::default()),
                 handlers: RefCell::new(LivePreviewHandlers::default()),
                 reentrant_guard: Cell::new(false),
@@ -642,7 +645,7 @@ impl LivePreviewController {
             let id = view.connect_left_margin_notify(move |_| {
                 if let Some(inner) = weak.upgrade() {
                     Self::invalidate_overlay_cache_inner(&inner, true);
-                    Self::on_column_width_maybe_changed(&inner);
+                    Self::on_column_width_maybe_changed(&inner, None);
                     Self::queue_draw_inner(&inner);
                 }
             });
@@ -653,7 +656,7 @@ impl LivePreviewController {
             let id = view.connect_right_margin_notify(move |_| {
                 if let Some(inner) = weak.upgrade() {
                     Self::invalidate_overlay_cache_inner(&inner, true);
-                    Self::on_column_width_maybe_changed(&inner);
+                    Self::on_column_width_maybe_changed(&inner, None);
                     Self::queue_draw_inner(&inner);
                 }
             });
@@ -747,7 +750,7 @@ impl LivePreviewController {
                 st.folded_any = false;
                 st.owned_block_ranges.clear();
                 st.pending_deferred_dirty_lines = None;
-                st.pending_deferred_inline_math = false;
+                st.pending_deferred_inline_math.clear();
                 st.pending_deferred_refold = false;
                 st.overlay_cache.clear();
                 if let Some(src) = st.overlay_resample_source.take() {
@@ -789,6 +792,7 @@ impl LivePreviewController {
             }
         };
         if changed {
+            self.inner.list_boundaries.borrow_mut().clear();
             Self::invalidate_overlay_cache_inner(&self.inner, true);
             Self::queue_draw_inner(&self.inner);
         }
@@ -873,6 +877,10 @@ impl LivePreviewController {
             st.runs.extend_from_slice(new_runs);
             (st.enabled, st.preedit_active, st.folded_any, dirty)
         };
+        if let Some((start, _)) = dirty_char_span {
+            let line = buffer.iter_at_offset(start.min(total_chars) as i32).line() as usize;
+            drop(self.inner.list_boundaries.borrow_mut().split_off(&line));
+        }
         if !enabled {
             sync_first_line_no_top_pad(&buffer);
             return;
@@ -917,37 +925,36 @@ impl LivePreviewController {
             self.inner.state.borrow_mut().inline_math = new_items;
             return;
         };
-        let total_chars = buffer.char_count().max(0) as usize;
-        let (enabled, preedit, was_folded, dirty_char_span) = {
+        let total = buffer.char_count() as usize;
+        let lines = {
             let mut st = self.inner.state.borrow_mut();
-            let dirty = diff_inline_math_char_span(&st.inline_math, &new_items);
-            if dirty.is_none() {
+            let spans = changed_inline_math_spans(&st.inline_math, &new_items);
+            if spans.is_empty() {
                 return;
             }
             st.inline_math = new_items;
             st.max_cached_math_w = 0;
-            if st.enabled && st.preedit_active {
-                st.pending_deferred_inline_math = true;
+            if !st.enabled || !st.folded_any {
+                return;
             }
-            (st.enabled, st.preedit_active, st.folded_any, dirty)
+            let line_at =
+                |offset: usize| buffer.iter_at_offset(offset.min(total) as i32).line() as usize;
+            let mut lines: Vec<_> = spans
+                .into_iter()
+                .flat_map(|(start, end)| line_at(start)..=line_at(end.saturating_sub(1).max(start)))
+                .collect();
+            lines.sort_unstable();
+            lines.dedup();
+            if st.preedit_active {
+                st.pending_deferred_inline_math.extend(lines);
+                return;
+            }
+            lines
         };
-        if !enabled || !was_folded || preedit {
-            return;
-        }
+        Self::preserve_viewport_inner(&self.inner, None);
         Self::invalidate_overlay_cache_inner(&self.inner, true);
-        if let Some((dirty_start, dirty_end)) = dirty_char_span {
-            let total_lines = buffer.line_count().max(1) as usize;
-            let first_line = (buffer
-                .iter_at_offset(dirty_start.min(total_chars) as i32)
-                .line()
-                .max(0) as usize)
-                .min(total_lines - 1);
-            let last_line = (buffer
-                .iter_at_offset(dirty_end.min(total_chars) as i32)
-                .line()
-                .max(0) as usize)
-                .min(total_lines - 1);
-            Self::refresh_non_active_line_range(&self.inner, &buffer, first_line, last_line);
+        for line in lines {
+            Self::refresh_non_active_line_range(&self.inner, &buffer, line, line);
         }
         Self::queue_draw_inner(&self.inner);
     }
@@ -982,6 +989,7 @@ impl LivePreviewController {
     /// 字号或字体变更及初始化时同步更新编辑态标题段距、紧凑制表位、列表负值悬挂缩进与行内公式槽宽；
     /// 并追加一次轻量 idle 重算以待 GTK4 CSS 字体级联生效后用新字体重新测量字宽与覆盖层胶囊坐标。
     pub fn refresh_typography(&self, font_size: f64) {
+        Self::preserve_viewport_inner(&self.inner, None);
         Self::apply_typography_now(&self.inner, font_size);
         {
             let mut st = self.inner.state.borrow_mut();
@@ -991,28 +999,32 @@ impl LivePreviewController {
             let weak = Rc::downgrade(&self.inner);
             st.typography_resample_source = Some(glib::idle_add_local_once(move || {
                 let Some(inner) = weak.upgrade() else { return };
-                let (preedit, current_size) = {
+                let enabled = {
                     let mut st = inner.state.borrow_mut();
                     st.typography_resample_source = None;
-                    (st.preedit_active, st.font_size)
+                    st.prefix_width_cache.clear();
+                    st.max_cached_prefix_w = 0;
+                    st.dollar_metrics_cache = [None; 7];
+                    st.max_cached_math_w = 0;
+                    if st.preedit_active {
+                        st.pending_deferred_refold = true;
+                        return;
+                    }
+                    st.enabled && st.folded_any
                 };
-                if !preedit {
-                    Self::apply_typography_now(&inner, current_size);
+                if enabled && let Some(buffer) = inner.buffer.upgrade() {
+                    let total = buffer.line_count().max(1) as usize;
+                    Self::refresh_hang_all_lines(&inner, &buffer, 0, total - 1);
+                    Self::refresh_inline_math_lines(&inner, &buffer);
                 }
+                Self::invalidate_overlay_cache_inner(&inner, true);
+                Self::queue_draw_inner(&inner);
             }));
         }
     }
 
     fn apply_typography_now(inner: &Rc<LivePreviewInner>, font_size: f64) {
-        let (enabled, has_math) = {
-            let mut st = inner.state.borrow_mut();
-            st.font_size = font_size;
-            st.prefix_width_cache.clear();
-            st.max_cached_prefix_w = 0;
-            st.dollar_metrics_cache = [None; 7];
-            st.max_cached_math_w = 0;
-            (st.enabled, !st.inline_math.is_empty())
-        };
+        inner.state.borrow_mut().font_size = font_size;
         if let Some(view) = inner.view.upgrade() {
             apply_edit_tab_stops(&view, font_size);
             if view.has_css_class("hortus-plain-text-view") {
@@ -1025,13 +1037,6 @@ impl LivePreviewController {
         if let Some(buffer) = inner.buffer.upgrade() {
             apply_tag_table_typography(&buffer.tag_table(), false, font_size, false);
             sync_first_line_no_top_pad(&buffer);
-            if enabled && inner.state.borrow().folded_any {
-                let total_lines = buffer.line_count().max(1) as usize;
-                Self::refresh_hang_all_lines(inner, &buffer, 0, total_lines - 1);
-                if has_math {
-                    Self::refresh_inline_math_lines(inner, &buffer);
-                }
-            }
         }
         Self::invalidate_overlay_cache_inner(inner, true);
         Self::queue_draw_inner(inner);
@@ -1262,6 +1267,7 @@ impl LivePreviewController {
         self.inner.live_math_fallback.set(None);
         self.inner.callout_icon_indent.set(None);
         self.inner.task_done_text.set(None);
+        self.inner.list_boundaries.borrow_mut().clear();
         let mut st = self.inner.state.borrow_mut();
         if let Some(src) = st.preedit_sync_source.take() {
             src.remove();
@@ -1275,7 +1281,7 @@ impl LivePreviewController {
         st.preedit_active = false;
         st.preedit_line_range = None;
         st.pending_deferred_dirty_lines = None;
-        st.pending_deferred_inline_math = false;
+        st.pending_deferred_inline_math.clear();
         st.pending_deferred_refold = false;
         st.preedit_listeners.clear();
         st.overlay_cache.clear();
@@ -1391,6 +1397,7 @@ impl LivePreviewController {
             active_lines,
             find_exposed,
             &owned,
+            Some(&inner.list_boundaries),
         );
         cache.layout_key.layout_gen = generation;
         let mut st = inner.state.borrow_mut();
@@ -1525,7 +1532,7 @@ impl LivePreviewController {
                     std::mem::take(&mut st.pending_deferred_refold),
                 )
             } else {
-                (None, false, false)
+                (None, Vec::new(), false)
             };
             (active, st.enabled, range, dr, dm, dref)
         };
@@ -1589,8 +1596,11 @@ impl LivePreviewController {
                     Self::refresh_non_active_line_range(inner, &buffer, first, last);
                     Self::emit_block_event(inner, LivePreviewBlockEvent::InlineLayoutChanged);
                 }
-                if deferred_math {
-                    Self::refresh_inline_math_lines(inner, &buffer);
+                let mut math = deferred_math;
+                math.sort_unstable();
+                math.dedup();
+                for line in math {
+                    Self::refresh_non_active_line_range(inner, &buffer, line, line);
                 }
             }
             Self::queue_draw_inner(inner);
@@ -1607,6 +1617,7 @@ impl LivePreviewController {
         let insert_pos = (location_after.offset().max(0) as usize).saturating_sub(inserted_chars);
         let added_nl = text.bytes().filter(|&b| b == b'\n').count();
         let edited_line = buffer.iter_at_offset(insert_pos as i32).line().max(0) as usize;
+        drop(inner.list_boundaries.borrow_mut().split_off(&edited_line));
         let (enabled, preedit, should_refold_edited) = {
             let mut st = inner.state.borrow_mut();
             st.known_char_count = buffer.char_count().max(0) as usize;
@@ -1705,6 +1716,9 @@ impl LivePreviewController {
                         );
                     }
                 }
+            }
+            if let Some((line, _, _)) = span {
+                drop(inner.list_boundaries.borrow_mut().split_off(&line));
             }
             if st.enabled
                 && st.preedit_active
@@ -2191,7 +2205,13 @@ impl LivePreviewController {
             ref mut max_cached_math_w,
             ..
         } = *st;
-        let mut list_stack = seed_list_stack_before_line(buffer, runs, owned_block_ranges, f0);
+        let mut list_stack = seed_list_stack_before_line(
+            buffer,
+            runs,
+            owned_block_ranges,
+            f0,
+            Some(&inner.list_boundaries),
+        );
         let first_char = line_iter.offset().max(0) as usize;
         let mut run_cursor = runs.partition_point(|&(_, e, _)| e <= first_char);
         let mut math_cursor = inline_math.partition_point(|m| m.char_end <= first_char);
@@ -2414,11 +2434,20 @@ impl LivePreviewController {
         }
     }
 
-    fn on_column_width_maybe_changed(inner: &Rc<LivePreviewInner>) {
+    pub(crate) fn column_width_callback(&self) -> impl Fn(i32) + use<> {
+        let weak = Rc::downgrade(&self.inner);
+        move |width| {
+            if let Some(inner) = weak.upgrade() {
+                Self::on_column_width_maybe_changed(&inner, Some(width));
+            }
+        }
+    }
+
+    fn on_column_width_maybe_changed(inner: &Rc<LivePreviewInner>, width: Option<i32>) {
         let Some(view) = inner.view.upgrade() else {
             return;
         };
-        let col_w = current_edit_column_width(&view);
+        let col_w = width.unwrap_or_else(|| current_edit_column_width(&view));
         let (needs_list_refresh, needs_math_refresh, invalidated) = {
             let mut st = inner.state.borrow_mut();
             let prev = st.last_col_w;
@@ -2444,6 +2473,9 @@ impl LivePreviewController {
         };
         if invalidated && let Some(area) = inner.overlay_area.upgrade() {
             area.queue_draw();
+        }
+        if needs_list_refresh || needs_math_refresh {
+            Self::preserve_viewport_inner(inner, None);
         }
         if let Some(buffer) = inner.buffer.upgrade() {
             if needs_list_refresh {
@@ -2488,7 +2520,13 @@ impl LivePreviewController {
             ref mut max_cached_prefix_w,
             ..
         } = *st;
-        let mut list_stack = seed_list_stack_before_line(buffer, runs, owned_block_ranges, f0);
+        let mut list_stack = seed_list_stack_before_line(
+            buffer,
+            runs,
+            owned_block_ranges,
+            f0,
+            Some(&inner.list_boundaries),
+        );
         let first_char = line_iter.offset().max(0) as usize;
         let mut run_cursor = runs.partition_point(|&(_, e, _)| e <= first_char);
 
@@ -2561,9 +2599,8 @@ impl LivePreviewController {
         if start_line >= total_lines {
             return;
         }
-        let max_scan = (start_line + MAX_LIST_LOOKBACK_LINES).min(total_lines - 1);
         let mut last_list_line = None;
-        for line in start_line..=max_scan {
+        for line in start_line..total_lines {
             if is_line_in_ranges(line, &inner.state.borrow().owned_block_ranges) {
                 break;
             }
@@ -2636,6 +2673,7 @@ impl LivePreviewController {
                 owned_block_ranges,
                 line_idx,
                 &parsed,
+                &inner.list_boundaries,
             );
             (parsed, depth)
         });
@@ -2741,14 +2779,19 @@ pub(crate) fn seed_list_stack_before_line(
     runs: &[(usize, usize, u32)],
     owned_block_ranges: &[(usize, usize)],
     first_line: usize,
+    boundaries: Option<&ListBoundaries>,
 ) -> MonotonicListStack {
     let mut stack = MonotonicListStack::new();
     if first_line == 0 {
         return stack;
     }
-    let min_lookback = first_line.saturating_sub(MAX_LIST_LOOKBACK_LINES);
+    let mut cache = boundaries.map(RefCell::borrow_mut);
     let mut start_line = first_line;
-    while start_line > min_lookback {
+    while start_line > 0 {
+        if let Some(&boundary) = cache.as_ref().and_then(|known| known.get(&start_line)) {
+            start_line = boundary;
+            break;
+        }
         let prev = start_line - 1;
         if is_line_in_ranges(prev, owned_block_ranges) {
             break;
@@ -2778,6 +2821,15 @@ pub(crate) fn seed_list_stack_before_line(
         }
         break;
     }
+    if let Some(known) = &mut cache {
+        if known.len() > 4096 {
+            known.clear();
+        }
+        for line in (start_line..=first_line).step_by(64) {
+            known.insert(line, start_line);
+        }
+        known.insert(first_line, start_line);
+    }
     for line_idx in start_line..first_line {
         if is_line_in_ranges(line_idx, owned_block_ranges) {
             stack.reset();
@@ -2802,12 +2854,14 @@ fn compute_edit_list_depth_at_line(
     owned_block_ranges: &[(usize, usize)],
     line_idx: usize,
     parsed: &ParsedListLine,
+    boundaries: &ListBoundaries,
 ) -> usize {
     // O(1) 快路径：无前导缩进的顶层列表项深度恒为 0，无需任何向上回溯
     if parsed.indent_cols == 0 {
         return 0;
     }
-    let mut stack = seed_list_stack_before_line(buffer, runs, owned_block_ranges, line_idx);
+    let mut stack =
+        seed_list_stack_before_line(buffer, runs, owned_block_ranges, line_idx, Some(boundaries));
     let Some(it) = buffer.iter_at_line(line_idx as i32) else {
         return 0;
     };

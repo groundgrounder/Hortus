@@ -273,7 +273,9 @@ pub fn refresh_edit_blocks_now(win: &Rc<WindowInner>, path: &str) {
     let session_id = Arc::clone(&session);
     let weak = Rc::downgrade(win);
 
+    let preparation = blocks_ctrl.track_preparation();
     glib::MainContext::default().spawn_local(async move {
+        let _preparation = preparation;
         let res = gio::spawn_blocking(move || {
             prepare_edit_blocks_bg(&PrepareEditBlocksRequest {
                 note_path: rel_bg,

@@ -456,7 +456,7 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
                         heading: link.heading.clone(),
                         alias: link.alias.clone(),
                         ancestors: vec![req.note_path.clone()],
-                        width: req.content_width.max(240.0),
+                        width: req.content_width.max(160.0),
                         font_size: req.font_size,
                         dark: req.dark,
                         vault_root: req.vault_root.clone(),
