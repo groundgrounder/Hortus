@@ -186,11 +186,21 @@ struct M32Tests {
             #expect(ToolbarToolContextMenuView.targetView(for: plainLeft) == nil)
         }
 
-        // 4. 极窄左侧栏（180 pt 紧凑下拉胶囊）右键同样精确命中且绝不误触笔记标签
-        layout.size[.left] = 180
+        // 4. 窄左侧栏（196 pt：在 macOS 27.3 0 pt 与 27.0.1 8 pt 容器内边距下均稳定处于紧凑下拉胶囊且严守 8 pt 竖缝）右键同样精确命中且绝不误触笔记标签
+        layout.size[.left] = 196
         try await settle(260)
         let narrowToolViews = walkAll(themeFrame).compactMap { $0 as? ToolbarToolContextMenuView }.filter(\.isToolbarItem)
-        let leftCompactTool = try #require(narrowToolViews.first { layout.region(containing: $0.tool) == .left })
+        let leftNarrowTools = narrowToolViews.filter { layout.region(containing: $0.tool) == .left }
+        #expect(leftNarrowTools.count == 1, "左侧栏 196 pt 应处于紧凑下拉模式且仅含 1 枚可见工具视图")
+        let leftCompactTool = try #require(leftNarrowTools.first)
+        let leftHost = try #require(window.toolbar?.visibleItems?.first {
+            $0.itemIdentifier == ShellToolbarController.ItemID.leftTools
+        }?.view)
+        #expect(
+            walkAll(leftHost).contains { $0.identifier?.rawValue == "toolbar-left-chevron" },
+            "左侧栏 196 pt 必须呈现紧凑下拉按钮"
+        )
+        #expect(leftHost.bounds.width <= ToolbarToolSwitcherLayout.compactPickerPreferredWidth + 0.5)
         let compactRect = frameInWindow(leftCompactTool, targetWindow: window)
         let compactRight = try makeRightClickEvent(at: NSPoint(x: compactRect.midX, y: compactRect.midY), window: window)
         #expect(ToolbarToolContextMenuView.targetView(for: compactRight) === leftCompactTool)

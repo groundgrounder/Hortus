@@ -68,7 +68,14 @@ struct M33ShellTests {
         #expect(defaultIDs[sepIndex + 2].rawValue == "standalone-toggle-outline")
         #expect(window.delegate === shell && window.contentViewController === shell.splitController)
         #expect(window.minSize == NSSize(width: 620, height: 440))
-        #expect(window.frame.size == NSSize(width: 920, height: 760))
+        #expect(StandaloneToolbarLayout.defaultWindowWidth == 920)
+        #expect(StandaloneToolbarLayout.defaultWindowHeight == 760)
+        let expectedFrame = window.constrainFrameRect(
+            NSRect(origin: window.frame.origin, size: NSSize(width: 920, height: 760)),
+            to: window.screen
+        )
+        #expect(abs(window.frame.width - expectedFrame.width) <= 0.5)
+        #expect(abs(window.frame.height - expectedFrame.height) <= 0.5)
         #expect(window.styleMask.contains(.fullSizeContentView))
         #expect(window.toolbarStyle == .unified && window.titleVisibility == .hidden)
         #expect(!window.titlebarAppearsTransparent && window.titlebarSeparatorStyle == .none)

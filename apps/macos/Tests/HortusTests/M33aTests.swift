@@ -398,13 +398,13 @@ struct M33aTests {
         }
         layout.visible[.left] = true
         layout.visible[.right] = true
-        layout.size[.left] = 340
-        layout.size[.right] = 340
+        layout.size[.left] = 360
+        layout.size[.right] = 360
 
         let window = try #require(application.vaultController(for: record).window)
-        window.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 760), display: true)
-        application.applyShowToolbarLabels(true)
         TestWindowSupport.present(window)
+        TestWindowSupport.setFrameFittingScreenHeight(window, origin: NSPoint(x: 60, y: 60), size: NSSize(width: 1320, height: 760))
+        application.applyShowToolbarLabels(true)
         defer {
             application.applyShowToolbarLabels(false)
             window.close()
@@ -431,14 +431,26 @@ struct M33aTests {
             "right-add", "right-tools", "right-panel",
         ]
         let standalonePlatterIDs = Set(["left-panel", "left-add", "source-mode", "read-edit-toggle", "right-add", "right-panel"])
+        let flexAdjacentIDs = Set(["source-mode", "read-edit-toggle", "right-add"])
         var recordedDeltas: [String: CGFloat] = [:]
         for id in expectedLabeledIDs {
-            let entry = try #require(items[id], "开启文字标签且左右侧栏 340 pt 时必须可见 \(id)")
+            let entry = try #require(items[id], "开启文字标签且左右侧栏 360 pt 时必须可见 \(id)")
             let labelFrame = try #require(entry["label_frame"] as? [String: CGFloat], "\(id) 必须采集到非空 label_frame")
             #expect((labelFrame["width"] ?? 0) > 0 && (labelFrame["height"] ?? 0) > 0)
             let delta = try #require(entry["label_center_delta"] as? CGFloat, "\(id) 必须采集到非空数值 label_center_delta")
             recordedDeltas[id] = delta
-            #expect(delta <= 1.0, "\(id) 文字标签相对控件居中偏差超出阈值：\(delta)")
+            if flexAdjacentIDs.contains(id) {
+                let containerDelta = try #require(
+                    entry["label_container_center_delta"] as? CGFloat,
+                    "\(id) 必须采集到非空数值 label_container_center_delta"
+                )
+                #expect(
+                    min(delta, containerDelta) <= 1.0 && delta <= 2.5,
+                    "\(id) 紧邻 flexibleSpace 的文字标签居中偏差超出系统间距范围：control=\(delta), container=\(containerDelta)"
+                )
+            } else {
+                #expect(delta <= 1.0, "\(id) 文字标签相对控件居中偏差超出阈值：\(delta)")
+            }
             if standalonePlatterIDs.contains(id) {
                 #expect(entry["in_platter"] as? Bool == true)
                 #expect((entry["platter_center_delta"] as? CGFloat ?? 99) <= 1.0)
@@ -1607,8 +1619,10 @@ struct M33aTests {
         layout.size[.right] = 304
 
         let mainWindow = try #require(application.vaultController(for: record).window)
-        mainWindow.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 740), display: true)
         TestWindowSupport.present(mainWindow)
+        let mainBaselineSize = TestWindowSupport.setFrameFittingScreenHeight(
+            mainWindow, origin: NSPoint(x: 60, y: 60), size: NSSize(width: 1320, height: 740)
+        )
         defer { mainWindow.close() }
 
         func settle(_ window: NSWindow, ms: Int = 120) async throws {
@@ -1627,7 +1641,7 @@ struct M33aTests {
         assertSplitFillsWindow(
             mainSplitView,
             in: mainWindow,
-            expectedWindowSize: CGSize(width: 1320, height: 740),
+            expectedWindowSize: mainBaselineSize,
             tag: "main-baseline-1320x740"
         )
 
@@ -1654,7 +1668,7 @@ struct M33aTests {
             assertSplitFillsWindow(
                 mainSplitView,
                 in: mainWindow,
-                expectedWindowSize: CGSize(width: 1320, height: 740),
+                expectedWindowSize: mainBaselineSize,
                 tag: "main-drag1031-redraw-\(step)"
             )
         }
@@ -1668,13 +1682,15 @@ struct M33aTests {
             (1320, 740, 260, 250),
         ]
         for (width, height, leftW, rightW) in mainResizeSequence {
-            mainWindow.setFrame(NSRect(x: 60, y: 60, width: width, height: height), display: true)
+            let expectedSize = TestWindowSupport.setFrameFittingScreenHeight(
+                mainWindow, origin: NSPoint(x: 60, y: 60), size: NSSize(width: width, height: height)
+            )
             layout.size = [.left: leftW, .right: rightW]
             try await settle(mainWindow, ms: 140)
             assertSplitFillsWindow(
                 mainSplitView,
                 in: mainWindow,
-                expectedWindowSize: CGSize(width: width, height: height),
+                expectedWindowSize: expectedSize,
                 tag: "main-drag1031-resize-\(Int(width))x\(Int(height))"
             )
         }
@@ -1682,7 +1698,9 @@ struct M33aTests {
         NSLayoutConstraint.deactivate(mainDragConstraints1320)
 
         // 960×640 窗口下激活总宽小于 960 的临时拖拽约束（190 + 360 + 190 = 740 < 960）
-        mainWindow.setFrame(NSRect(x: 60, y: 60, width: 960, height: 640), display: true)
+        let main960Size = TestWindowSupport.setFrameFittingScreenHeight(
+            mainWindow, origin: NSPoint(x: 60, y: 60), size: NSSize(width: 960, height: 640)
+        )
         try await settle(mainWindow, ms: 140)
         let mainDragConstraints960 = makeDragWidthConstraints(
             mainSplitView.arrangedSubviews,
@@ -1696,17 +1714,19 @@ struct M33aTests {
         assertSplitFillsWindow(
             mainSplitView,
             in: mainWindow,
-            expectedWindowSize: CGSize(width: 960, height: 640),
+            expectedWindowSize: main960Size,
             tag: "main-drag740-on-960x640"
         )
 
-        mainWindow.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 740), display: true)
+        let mainExpandedSize = TestWindowSupport.setFrameFittingScreenHeight(
+            mainWindow, origin: NSPoint(x: 60, y: 60), size: NSSize(width: 1320, height: 740)
+        )
         layout.size = [.left: 280, .right: 280]
         try await settle(mainWindow, ms: 140)
         assertSplitFillsWindow(
             mainSplitView,
             in: mainWindow,
-            expectedWindowSize: CGSize(width: 1320, height: 740),
+            expectedWindowSize: mainExpandedSize,
             tag: "main-drag740-expand-1320x740"
         )
 
@@ -1715,7 +1735,7 @@ struct M33aTests {
         assertSplitFillsWindow(
             mainSplitView,
             in: mainWindow,
-            expectedWindowSize: CGSize(width: 1320, height: 740),
+            expectedWindowSize: mainExpandedSize,
             tag: "main-post-drag-1320x740"
         )
         let mainPostMetrics = M33aInspection.measure(mainWindow, layout: layout)
@@ -1739,9 +1759,11 @@ struct M33aTests {
 
         let standaloneWindowController = try #require(standaloneApp.standaloneWindowControllers[standaloneController.id])
         let standaloneWindow = try #require(standaloneWindowController.window)
-        standaloneWindow.setFrame(NSRect(x: 80, y: 80, width: 960, height: 640), display: true)
         standaloneWindowController.show()
         TestWindowSupport.present(standaloneWindow)
+        let standaloneBaselineSize = TestWindowSupport.setFrameFittingScreenHeight(
+            standaloneWindow, origin: NSPoint(x: 80, y: 80), size: NSSize(width: 960, height: 640)
+        )
         defer { standaloneWindow.close() }
 
         try await settle(standaloneWindow, ms: 320)
@@ -1752,7 +1774,7 @@ struct M33aTests {
         assertSplitFillsWindow(
             standaloneSplitView,
             in: standaloneWindow,
-            expectedWindowSize: CGSize(width: 960, height: 640),
+            expectedWindowSize: standaloneBaselineSize,
             tag: "standalone-baseline-960x640"
         )
 
@@ -1783,7 +1805,7 @@ struct M33aTests {
             assertSplitFillsWindow(
                 standaloneSplitView,
                 in: standaloneWindow,
-                expectedWindowSize: CGSize(width: 960, height: 640),
+                expectedWindowSize: standaloneBaselineSize,
                 tag: "standalone-drag702-redraw-\(step)"
             )
         }
@@ -1796,15 +1818,19 @@ struct M33aTests {
             (1480, 740, 260),
             (1320, 740, 240),
         ]
+        var lastStandaloneExpectedSize = standaloneBaselineSize
         for (width, height, outlineW) in standaloneResizeSequence {
-            standaloneWindow.setFrame(NSRect(x: 80, y: 80, width: width, height: height), display: true)
+            let expectedSize = TestWindowSupport.setFrameFittingScreenHeight(
+                standaloneWindow, origin: NSPoint(x: 80, y: 80), size: NSSize(width: width, height: height)
+            )
+            lastStandaloneExpectedSize = expectedSize
             standaloneController.outlineWidth = outlineW
             standaloneController.toggleSourceMode()
             try await settle(standaloneWindow, ms: 140)
             assertSplitFillsWindow(
                 standaloneSplitView,
                 in: standaloneWindow,
-                expectedWindowSize: CGSize(width: width, height: height),
+                expectedWindowSize: expectedSize,
                 tag: "standalone-drag702-resize-\(Int(width))x\(Int(height))"
             )
         }
@@ -1814,7 +1840,7 @@ struct M33aTests {
         assertSplitFillsWindow(
             standaloneSplitView,
             in: standaloneWindow,
-            expectedWindowSize: CGSize(width: 1320, height: 740),
+            expectedWindowSize: lastStandaloneExpectedSize,
             tag: "standalone-post-drag-1320x740"
         )
         let standalonePostMetrics = M33aInspection.measureStandalone(standaloneWindow, controller: standaloneController)

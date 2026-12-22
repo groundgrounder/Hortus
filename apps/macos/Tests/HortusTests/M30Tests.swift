@@ -134,6 +134,86 @@ struct M30Tests {
         }
     }
 
+    @Test(arguments: [0, 8])
+    func toolbarViewerPaddingBudgetAcrossLocalesAndVersions(viewerPadding: Int) {
+        let padding = CGFloat(viewerPadding)
+        let widths: [CGFloat] = [180, 188, 196, 215, 220, 290, 291, 292, 293, 302, 304, 306, 340, 360]
+        let singleLeft: [[ToolID]] = [[.tool(.files), .tool(.search), .tool(.tags)]]
+        let multiLeft: [[ToolID]] = [[.tool(.files), .tool(.tags)], [.tool(.search)]]
+        let locales: [(name: String, leftPanel: String, tools: String, add: String)] = [
+            ("en", "Left Sidebar", "Tools", "Add"),
+            ("zh-Hans", "左侧栏", "工具", "添加"),
+        ]
+
+        // 采样守卫：标签模式下短胶囊（如 44 pt）不得把文字标签宽度误计为容器内边距。
+        #expect(ShellToolbarController.measuredViewerPadding(
+            containerWidth: 52, hostWidth: 44, displayMode: .iconAndLabel, label: "Tools"
+        ) == nil)
+        #expect(ShellToolbarController.measuredViewerPadding(
+            containerWidth: 118, hostWidth: 110, displayMode: .iconAndLabel, label: "Tools"
+        ) == 8)
+        #expect(ShellToolbarController.measuredViewerPadding(
+            containerWidth: 110, hostWidth: 110, displayMode: .iconAndLabel, label: "Tools"
+        ) == 0)
+        #expect(ShellToolbarController.measuredViewerPadding(
+            containerWidth: 52, hostWidth: 44, displayMode: .iconOnly, label: "Tools"
+        ) == 8)
+        #expect(ShellToolbarController.estimatedLabelWidth("Left Sidebar", displayMode: .iconAndLabel) == 82)
+
+        for locale in locales {
+            for mode: NSToolbar.DisplayMode in [.iconOnly, .iconAndLabel] {
+                let anchor: CGFloat = mode == .iconOnly ? 136
+                    : (locale.name == "en" ? 174 : 96 + ShellToolbarController.estimatedLabelWidth(locale.leftPanel, displayMode: mode))
+                let addReservation = ShellToolbarController.addButtonReservation(displayMode: mode, addLabelText: locale.add)
+                let toolsLabelWidth = ShellToolbarController.estimatedLabelWidth(locale.tools, displayMode: mode)
+                let minToolsSlot = max(ChromeMetrics.topbarTabHeight, toolsLabelWidth)
+                for (grouped, groups) in [(false, singleLeft), (true, multiLeft)] {
+                    let selections = groups.compactMap(\.first)
+                    for width in widths {
+                        let compactLeft = mode == .iconAndLabel && width < 200
+                        let panelLabel = compactLeft ? (locale.name == "en" ? "Sidebar" : "左侧栏") : locale.leftPanel
+                        let fixed = ShellToolbarController.fixedChromeWidth(
+                            region: .left,
+                            displayMode: mode,
+                            measuredPanelAnchorExtent: anchor,
+                            viewerPadding: padding,
+                            compactLeft: compactLeft,
+                            panelLabelText: panelLabel
+                        )
+                        let budget = ToolbarToolSwitcherLayout.availableWidth(
+                            for: .left, sidebarWidth: width, fixedChromeWidth: fixed
+                        )
+                        guard budget >= minToolsSlot else {
+                            continue
+                        }
+                        let resolution = ToolbarToolSwitcherLayout.resolve(
+                            availableWidth: budget,
+                            groupedTools: groups,
+                            selections: selections,
+                            active: selections.first,
+                            addReservation: addReservation
+                        )
+                        #expect(resolution.capsuleWidth >= ChromeMetrics.topbarTabHeight,
+                                "\(locale.name) pad=\(viewerPadding) grouped=\(grouped) w=\(width): capsuleWidth < 36")
+                        let actualToolsContainer = max(resolution.capsuleWidth + padding, toolsLabelWidth)
+                        let actualAddWidth: CGFloat = resolution.mode == .full ? addReservation : 0
+                        let containerMaxX = anchor + actualToolsContainer + actualAddWidth
+                        #expect(containerMaxX <= width - ToolbarToolSwitcherLayout.seamSafetyMargin + 0.001,
+                                "\(locale.name) mode=\(mode.rawValue) pad=\(viewerPadding) grouped=\(grouped) w=\(width): containerMaxX=\(containerMaxX) > \(width - 8)")
+                        if !grouped && mode == .iconOnly && width == 196 {
+                            #expect(resolution.mode == .compactPicker,
+                                    "w=196 pad=\(viewerPadding) 必须稳定命中 .compactPicker，实测 \(resolution.mode)")
+                        }
+                        if !grouped && mode == .iconAndLabel && locale.name == "en" && width == 360 {
+                            #expect(resolution.mode == .full,
+                                    "英文 .iconAndLabel w=360 pad=\(viewerPadding) 必须稳定命中 .full，实测 \(resolution.mode)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Test func a2RightToolbarSwitcherMirrorsLeftAndPreservesSeamMarginAcrossWidths() async throws {
         _ = NSApplication.shared
 
@@ -907,8 +987,8 @@ struct M30Tests {
         layout.size[.right] = 315
 
         let window = try #require(application.vaultController(for: record).window)
-        window.setFrame(NSRect(x: 60, y: 60, width: 1340, height: 760), display: true)
         TestWindowSupport.present(window)
+        TestWindowSupport.setFrameFittingScreenHeight(window, origin: NSPoint(x: 60, y: 60), size: NSSize(width: 1340, height: 760))
         defer { window.close() }
 
         func settle(_ ms: Int = 280) async throws {
@@ -1035,8 +1115,8 @@ struct M30Tests {
         #expect(abs(narrowLeftCap.height - 36) <= 1.0 && abs(narrowRightCap.height - 36) <= 1.0)
 
         // 2d. 开启「显示工具栏文字标签（.iconAndLabel）」：全部文字标签齐全且 6 圆钮保持 36 × 36 pt
-        layout.size[.left] = 340
-        layout.size[.right] = 340
+        layout.size[.left] = 360
+        layout.size[.right] = 360
         application.applyShowToolbarLabels(true)
         try await settle(280)
         #expect(toolbar.displayMode == .iconAndLabel)
@@ -1070,7 +1150,7 @@ struct M30Tests {
             }
         }
         try checkFullToolbar()
-        try checkSeamMargins(leftWidth: 340, rightWidth: 340)
+        try checkSeamMargins(leftWidth: 360, rightWidth: 360)
         application.applyShowToolbarLabels(false)
 
         await workspace.releaseDocuments()

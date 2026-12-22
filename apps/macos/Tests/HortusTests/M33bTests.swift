@@ -402,10 +402,10 @@ struct M33bTests {
         defer { window.close() }
         let noteSplit = try #require(shell.splitController.noteSplitController)
 
-        window.setFrame(NSRect(x: 60, y: 60, width: 1380, height: 760), display: true)
         layout.visible = [.left: true, .right: true]
         layout.size = [.left: 240, .right: 240]
         TestWindowSupport.present(window)
+        TestWindowSupport.setFrameFittingScreenHeight(window, origin: NSPoint(x: 60, y: 60), size: NSSize(width: 1380, height: 760))
         try await fixture.openAndWait(["Note1.md", "Note2.md", "Note3.md"])
         try await settle(window, ms: 340)
 
@@ -440,7 +440,8 @@ struct M33bTests {
 
         // 拖拽正文内部分隔线：遵循 260 pt 下限且松手后将新比例写回 Workspace（修复 v1 captureRatio 死代码）
         let nativeNoteSplit = try #require(noteSplit.splitView as? HortusSplitView)
-        let seamX = nativeNoteSplit.arrangedSubviews[0].frame.maxX
+        let firstNotePaneView = try #require(nativeNoteSplit.arrangedSubviews.first)
+        let seamX = firstNotePaneView.frame.maxX
         let seamPoint = nativeNoteSplit.convert(NSPoint(x: seamX, y: nativeNoteSplit.bounds.midY), to: nil)
         let downEvent = try #require(NSEvent.mouseEvent(
             with: .leftMouseDown, location: seamPoint, modifierFlags: [],
@@ -451,6 +452,7 @@ struct M33bTests {
         let clampedLow = noteSplit.splitView(nativeNoteSplit, constrainSplitPosition: 100, ofSubviewAt: 0)
         #expect(clampedLow >= NoteSplitPolicy.minPaneWidth - 0.5)
 
+        try #require(ws.panes.count >= 2)
         let ratioBefore = ws.panes[0].ratio
         nativeNoteSplit.trackMouseDown(with: downEvent) {
             #expect(noteSplit.isUserDraggingDivider)
@@ -491,7 +493,8 @@ struct M33bTests {
         }
         layout.visible = [.left: false, .right: false]
         ws.updatePaneRatios([0.5, 0.5])
-        window.setFrame(NSRect(x: 60, y: 60, width: 960, height: 700), display: true)
+        TestWindowSupport.setFrameFittingScreenHeight(window, origin: NSPoint(x: 60, y: 60), size: NSSize(width: 960, height: 700))
+        try #require(ws.panes.count >= 2)
         ws.focusPane(ws.panes[0].id)
         try await fixture.openAndWait(["Note4.md", "Note5.md", "Note6.md", "Note7.md", "Note8.md", "Note9.md"])
         ws.focusPane(ws.panes[1].id)
@@ -535,10 +538,10 @@ struct M33bTests {
         defer { window.close() }
         let noteSplit = try #require(shell.splitController.noteSplitController)
 
-        window.setFrame(NSRect(x: 60, y: 60, width: 1380, height: 760), display: true)
         fixture.record.layout.visible = [.left: true, .right: true]
         fixture.record.layout.size = [.left: 240, .right: 260]
         TestWindowSupport.present(window)
+        TestWindowSupport.setFrameFittingScreenHeight(window, origin: NSPoint(x: 60, y: 60), size: NSSize(width: 1380, height: 760))
         try await fixture.openAndWait(["Alpha.md", "Beta.md", "Diagram.mmd"])
         #expect(ws.splitTabRight("Beta.md"))
         try await settle(window, ms: 380)
@@ -550,6 +553,7 @@ struct M33bTests {
         // 两栏均切为 Markdown 编辑态 -> 必须仅焦点分栏显示唯一 1 条底部格式栏
         docA.reading = false
         docB.reading = false
+        try #require(ws.panes.count >= 2)
         ws.focusPane(ws.panes[0].id, selecting: "Alpha.md")
         try await settle(window, ms: 400)
 
@@ -563,7 +567,8 @@ struct M33bTests {
             $0.identifier?.rawValue.hasPrefix("format-toolbar-pane-") == true && !$0.isHiddenOrHasHiddenAncestor
         }
         #expect(formatBars1.count == 1)
-        #expect(formatBars1[0].identifier?.rawValue == "format-toolbar-pane-" + ws.panes[0].id.uuidString)
+        let formatBar1 = try #require(formatBars1.first)
+        #expect(formatBar1.identifier?.rawValue == "format-toolbar-pane-" + ws.panes[0].id.uuidString)
 
         // 点击/聚焦栏 2 的 DiagramTextView -> 立即切焦至栏 2，格式栏、EditorFind、Agent 上下文全部切换至 Beta.md
         #expect(window.makeFirstResponder(viewB))
@@ -577,7 +582,8 @@ struct M33bTests {
             $0.identifier?.rawValue.hasPrefix("format-toolbar-pane-") == true && !$0.isHiddenOrHasHiddenAncestor
         }
         #expect(formatBars2.count == 1)
-        #expect(formatBars2[0].identifier?.rawValue == "format-toolbar-pane-" + ws.panes[1].id.uuidString)
+        let formatBar2 = try #require(formatBars2.first)
+        #expect(formatBar2.identifier?.rawValue == "format-toolbar-pane-" + ws.panes[1].id.uuidString)
 
         // 校验选区归属隔离：把未聚焦栏 1 的内嵌模拟视图作为 firstResponder，SendToTerminalSelection 绝不能误取旧栏选区
         let fakeEmbedded = DiagramTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
@@ -610,14 +616,16 @@ struct M33bTests {
         let modelA = TabContextMenuModel.build(for: "Alpha.md", in: ws)
         #expect(modelA.canSplitRight)
         #expect(modelA.moveTargets.count == 1)
-        #expect(modelA.moveTargets[0].displayIndex == 2)
+        let moveTargetA = try #require(modelA.moveTargets.first)
+        #expect(moveTargetA.displayIndex == 2)
         #expect(modelA.canCloseOthers)
 
         let modelB = TabContextMenuModel.build(for: "Beta.md", in: ws)
         #expect(!modelB.canSplitRight, "仅 1 标签的分栏禁用 Split Right")
         #expect(!modelB.canCloseOthers, "仅 1 标签的分栏禁用 Close Other Tabs")
         #expect(modelB.moveTargets.count == 1)
-        #expect(modelB.moveTargets[0].displayIndex == 1)
+        let moveTargetB = try #require(modelB.moveTargets.first)
+        #expect(moveTargetB.displayIndex == 1)
 
         // 验证同窗拖拽右缘拆栏 & 跨栏拖入合并均保留同一 NoteDocument 与 NSUndoManager 撤销栈
         ws.focusPane(ws.panes[0].id, selecting: "Alpha.md")
@@ -641,7 +649,7 @@ struct M33bTests {
         let splitWindow = app.finishTabDrag(payloadSplit, at: rightEdgeScreenPt)
         #expect(splitWindow == nil)
         #expect(ws.activeTabDropTarget == nil)
-        #expect(ws.panes.count == 3)
+        try #require(ws.panes.count == 3)
         #expect(ws.panes[2].tabPaths == ["Alpha.md"])
         try await settle(window, ms: 320)
         let movedViewA = try #require(docA.mountedTextView)
@@ -651,6 +659,7 @@ struct M33bTests {
 
         // 2) 同窗拖至栏 2 顶栏标签轨合并
         let geomsAfterSplit = noteSplit.paneGeometriesInWindow()
+        try #require(geomsAfterSplit.count >= 2)
         let targetPane1 = geomsAfterSplit[1]
         let toolbarBand = try #require(shell.splitController.toolbarController?.editorTabsHostFrameInWindow)
         let railWindowPt = NSPoint(x: targetPane1.frameInWindow.midX, y: toolbarBand.midY)
@@ -659,7 +668,7 @@ struct M33bTests {
         app.updateTabDrag(payloadMerge, at: railScreenPt)
         #expect(ws.activeTabDropTarget == .mergeIntoPane(paneID: targetPane1.paneID))
         _ = app.finishTabDrag(payloadMerge, at: railScreenPt)
-        #expect(ws.panes.count == 2)
+        try #require(ws.panes.count == 2)
         #expect(ws.panes[1].tabPaths.contains("Alpha.md"))
         try await settle(window, ms: 320)
         let mergedViewA = try #require(docA.mountedTextView)
@@ -673,9 +682,10 @@ struct M33bTests {
         let payloadOut = try #require(app.beginTabDrag(workspace: ws, path: "Alpha.md"))
         let tornOut = try #require(app.finishTabDrag(payloadOut, at: outsidePoint))
         #expect(tornOut.workspace.tabs.map(\.path) == ["Alpha.md"])
+        let tornPane = try #require(tornOut.workspace.panes.first)
         #expect(tornOut.workspace.panes.count == 1)
-        #expect(tornOut.workspace.panes[0].tabPaths == ["Alpha.md"])
-        #expect(tornOut.workspace.panes[0].selected == "Alpha.md")
+        #expect(tornPane.tabPaths == ["Alpha.md"])
+        #expect(tornPane.selected == "Alpha.md")
         #expect(tornOut.workspace.selected == "Alpha.md")
         #expect(tornOut.workspace.tabs.first?.document === docA)
     }

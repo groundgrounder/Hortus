@@ -555,8 +555,10 @@ struct M28Tests {
         #expect(record.workspace.tabs.isEmpty)
 
         let window = try #require(application.vaultController(for: record).window)
-        window.setFrame(NSRect(x: 100, y: 100, width: 1280, height: 720), display: true)
         TestWindowSupport.present(window)
+        TestWindowSupport.setFrameFittingScreenHeight(
+            window, origin: NSPoint(x: 100, y: 100), size: NSSize(width: 1280, height: 720)
+        )
         defer { window.close() }
 
         func settle(_ ms: Int = 220) async throws {
@@ -568,11 +570,35 @@ struct M28Tests {
         try await settle(260)
         let toolbar = try #require(window.toolbar)
         #expect(toolbar.displayMode == .iconOnly)
+        #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "editor-tabs" })
+
+        // 默认 304 pt 侧栏：左右工具区均可见且全部可见项严守 >= 8 pt 竖缝余量
+        // （macOS 27.0.1 容器内边距 +8 pt 下 left-add 需 306 pt，304 pt 时主动收起不越缝）。
+        #expect(record.layout.size[.left] == Layout.defaultSidebarWidth)
+        let defaultMetrics = M33aInspection.measure(window, layout: record.layout)
+        let defaultItems = try #require(defaultMetrics["items"] as? [String: [String: Any]])
+        #expect(defaultItems["left-tools"] != nil)
+        #expect(defaultItems["right-tools"] != nil)
+        let defaultLeftWidth = try #require(defaultMetrics["left_width"] as? CGFloat)
+        let defaultRightWidth = try #require(defaultMetrics["right_width"] as? CGFloat)
+        for (id, entry) in defaultItems {
+            let container = try #require(entry["container"] as? [String: CGFloat])
+            let minX = try #require(container["x"])
+            let width = try #require(container["width"])
+            if id.hasPrefix("left-") {
+                #expect(minX + width <= defaultLeftWidth - 8.0, "默认 304 pt 左栏 \(id) 越界：\(minX + width) > \(defaultLeftWidth - 8.0)")
+            } else if id.hasPrefix("right-") {
+                #expect(minX >= window.frame.width - defaultRightWidth + 8.0, "默认 304 pt 右栏 \(id) 越界：\(minX) < \(window.frame.width - defaultRightWidth + 8.0)")
+            }
+        }
+
+        // 左栏调至 310 pt（macOS 27.0.1 +8 pt 容器内边距下 298 <= 310 - 8 = 302 可完整容纳 left-add）
+        record.layout.size[.left] = 310
+        try await settle(220)
         let switcherIDs = toolbar.items.map(\.itemIdentifier.rawValue).filter {
             $0.hasSuffix("-tools") || $0.hasSuffix("-add")
         }
         #expect(switcherIDs == ["left-tools", "left-add", "right-add", "right-tools"])
-        #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "editor-tabs" })
 
         // 空标签页开启下方文字标签 -> 立即切换 .iconAndLabel
         application.applyShowToolbarLabels(true)

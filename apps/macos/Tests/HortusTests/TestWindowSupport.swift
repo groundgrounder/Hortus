@@ -49,6 +49,25 @@ enum TestWindowSupport {
         }
     }
 
+    /// 在窗口上屏后设置目标窗框：保留目标宽度，高度钳位至当前屏幕可用高度，兼容 1024×768 虚拟屏与常规屏。
+    @discardableResult
+    static func setFrameFittingScreenHeight(
+        _ window: NSWindow,
+        origin: NSPoint,
+        size: NSSize,
+        display: Bool = true
+    ) -> NSSize {
+        guard let visible = (window.screen ?? NSScreen.main)?.visibleFrame else {
+            window.setFrame(NSRect(origin: origin, size: size), display: display)
+            return window.frame.size
+        }
+        let fittedHeight = min(size.height, visible.height)
+        let clampedY = max(visible.minY, min(origin.y, visible.maxY - fittedHeight))
+        let fitted = NSSize(width: size.width, height: fittedHeight)
+        window.setFrame(NSRect(origin: NSPoint(x: origin.x, y: clampedY), size: fitted), display: display)
+        return window.frame.size
+    }
+
     /// 以相对父窗层级挂载并显示子窗口，不越过用户前台应用。
     static func presentChild(_ child: NSWindow, of parent: NSWindow) {
         configure(child)
