@@ -44,6 +44,11 @@ internal class DocumentRepository(
 
     val currentPath: String? get() = notePath
 
+    // The preview session analyzes drafts without changing the save session's
+    // disk baseline or publishing uncommitted text to readers and the index.
+    suspend fun openEditorDocument(vaultRoot: String, path: String): DocumentSession =
+        sessionMutex.withLock { openDocumentSession(vaultRoot, path) }
+
     suspend fun openNote(
         vaultRoot: String,
         path: String,

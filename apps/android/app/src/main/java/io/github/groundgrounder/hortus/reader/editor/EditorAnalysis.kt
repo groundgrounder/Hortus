@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package io.github.groundgrounder.hortus.reader.editor
+
+import android.graphics.Bitmap
+import io.github.groundgrounder.hortus.core.DiagramBlock
+import io.github.groundgrounder.hortus.core.DocumentSession
+import io.github.groundgrounder.hortus.core.MathBlock
+import io.github.groundgrounder.hortus.core.MediaBlock
+import io.github.groundgrounder.hortus.core.SceneData
+import io.github.groundgrounder.hortus.core.diagramBlocks
+import io.github.groundgrounder.hortus.core.model.NoteContent
+import io.github.groundgrounder.hortus.core.syntaxLanguageForPath
+import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
+import io.github.groundgrounder.hortus.reader.render.PreparedMath
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
+
+internal data class EditorAnalysis(
+    val text: String,
+    val projection: LivePreviewProjection,
+    val plainRuns: List<PlainRun>,
+    val math: List<MathBlock>,
+    val images: List<MediaBlock>,
+    val diagrams: List<DiagramBlock>,
+    val revision: Long,
+) {
+    val mathRanges: List<SourceRange> = math.map { it.sourceRange() }
+}
+
+internal class EditorAnalyzer(
+    private val session: DocumentSession,
+    content: NoteContent,
+) {
+    private val markdown = !content.isMmd && !content.isPlainText
+    private val plain = content.isPlainText
+    private val extension = content.path.substringAfterLast('.').lowercase()
+    private val language = if (plain) syntaxLanguageForPath(content.path) else null
+    private var text = session.initial().text.orEmpty()
+    private var styleRevision: ULong? = null
+    private var runs = emptyList<StyleRun>()
+
+    fun analyze(next: String, width: Int, bodySize: Float, preview: Boolean): EditorAnalysis {
+        if (text != next) {
+            val (range, replacement) = EditorCommands.difference(text, next)
+            session.replace(range.start.toULong(), range.length.toULong(), replacement)
+            val shift = replacement.length - range.length
+            runs = buildList {
+                for (run in runs) {
+                    if (run.range.start < range.start) {
+                        add(run.copy(range = SourceRange(run.range.start, minOf(run.range.end, range.start))))
+                    }
+                    if (run.range.end > range.end) {
+                        add(run.copy(range = SourceRange(maxOf(run.range.start, range.end) + shift, run.range.end + shift)))
+                    }
+                }
+            }
+            text = next
+        }
+        if (!plain) {
+            val revision = styleRevision
+            val styles = session.sourceStyles(revision ?: 0uL, revision == null)
+            val updates = decodeSourceStyles(styles.packedRuns, text.length)
+            if (updates.isNotEmpty()) {
+                val affected = SourceRange(updates.first().range.start, updates.last().range.end)
+                runs = buildList {
+                    runs.filterTo(this) { it.range.end <= affected.start }
+                    runs.firstOrNull { it.range.start < affected.start && it.range.end > affected.start }
+                        ?.let { add(it.copy(range = SourceRange(it.range.start, affected.start))) }
+                    addAll(updates)
+                    runs.firstOrNull { it.range.start < affected.end && it.range.end > affected.end }
+                        ?.let { add(it.copy(range = SourceRange(affected.end, it.range.end))) }
+                    runs.filterTo(this) { it.range.start >= affected.end }
+                }
+            }
+            styleRevision = styles.revision
+        }
+        val showMedia = markdown && preview
+        return EditorAnalysis(
+            text,
+            LivePreviewProjection(text, runs),
+            if (plain) PlainTextStyles.runs(text, language, extension) else emptyList(),
+            if (showMedia) session.mathBlocks() else emptyList(),
+            if (showMedia && width > 0) session.mediaBlocks(width.toDouble(), bodySize.toDouble())
+                .filter { it.imagePath.isNotEmpty() } else emptyList(),
+            if (showMedia) diagramBlocks(text) else emptyList(),
+            styleRevision?.toLong() ?: 0L,
+        )
+    }
+}
+
+internal sealed interface EditorPreview {
+    val range: SourceRange
+    val block: Boolean
+
+    data class Math(
+        override val range: SourceRange,
+        override val block: Boolean,
+        val prepared: PreparedMath?,
+    ) : EditorPreview
+
+    data class Image(override val range: SourceRange, val bitmap: Bitmap) : EditorPreview {
+        override val block = false
+    }
+
+    data class Diagram(override val range: SourceRange, val scene: SceneData) : EditorPreview {
+        override val block = true
+    }
+}
+
+private fun MathBlock.sourceRange() = SourceRange(sourceStart.toInt(), (sourceStart + sourceLength).toInt())
+
+internal suspend fun prepareEditorPreviews(
+    analysis: EditorAnalysis,
+    content: NoteContent,
+    renderBridge: ItemRenderBridge,
+    width: Int,
+    bodySize: Float,
+    density: Float,
+    dark: Boolean,
+): List<EditorPreview> = withContext(Dispatchers.Default) {
+    val formulas = renderBridge.prepareMath(analysis.math, bodySize)
+    val byteOffsets = if (analysis.diagrams.isNotEmpty()) utf8Offsets(analysis.text) else emptyMap()
+    buildList {
+        analysis.math.zip(formulas).forEach { (block, result) ->
+            add(EditorPreview.Math(block.sourceRange(), block.block, result.prepared))
+        }
+        for (image in analysis.images) {
+            coroutineContext.ensureActive()
+            val bitmap = renderBridge.loadImage(image.imagePath, width, image.imageWidth?.toInt()).bitmap
+            if (bitmap != null) {
+                add(EditorPreview.Image(SourceRange(image.sourceStart.toInt(), (image.sourceStart + image.sourceLength).toInt()), bitmap))
+            }
+        }
+        for (diagram in analysis.diagrams) {
+            coroutineContext.ensureActive()
+            val start = byteOffsets[diagram.fenceStart.toInt()] ?: continue
+            var end = byteOffsets[diagram.fenceEnd.toInt()] ?: continue
+            while (end > start && analysis.text[end - 1] in "\r\n") end--
+            if (end <= start) continue
+            val scene = renderBridge.renderDiagram(
+                content.vaultPath, content.path, analysis.text, false, diagram.ordinal.toInt(),
+                (width / density).toDouble(), dark, emptyList(), analysis.revision, width, density,
+            ).scene ?: continue
+            add(EditorPreview.Diagram(SourceRange(start, end), scene))
+        }
+    }.filter { it.range.start >= 0 && it.range.length > 0 && it.range.end <= analysis.text.length }
+        .sortedBy { it.range.start }
+}
+
+private fun utf8Offsets(text: String): Map<Int, Int> = buildMap {
+    var byte = 0
+    var unit = 0
+    while (unit < text.length) {
+        put(byte, unit)
+        val point = text.codePointAt(unit)
+        unit += Character.charCount(point)
+        byte += when {
+            point < 0x80 -> 1
+            point < 0x800 -> 2
+            point < 0x10000 -> 3
+            else -> 4
+        }
+    }
+    put(byte, unit)
+}

@@ -11,6 +11,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -21,6 +22,8 @@ import io.github.groundgrounder.hortus.core.settings.ThemeMode
 import io.github.groundgrounder.hortus.focus.DiagramFocusActivity
 import io.github.groundgrounder.hortus.focus.FocusPayload
 import io.github.groundgrounder.hortus.focus.FocusPayloads
+import io.github.groundgrounder.hortus.reader.editor.EditorPane
+import io.github.groundgrounder.hortus.reader.model.EditState
 import io.github.groundgrounder.hortus.reader.model.KnowledgeState
 import io.github.groundgrounder.hortus.reader.model.KnowledgeTab
 import io.github.groundgrounder.hortus.reader.model.ReaderCallbacks
@@ -83,7 +86,7 @@ private fun ReaderScaffold(
     LaunchedEffect(state.vaultPath, state.content?.path) { viewModel.loadWorkspaceKnowledge() }
     val callbacks = remember(viewModel, dark, context) {
         ReaderCallbacks(
-            onLink = viewModel::followLink,
+            onLink = { link, path, text -> viewModel.followLink(link, path, text) },
             onTag = viewModel::openTagInText,
             onOpenPath = viewModel::openPath,
             onFocus = { item, scene, collapsed ->
@@ -109,10 +112,16 @@ private fun ReaderScaffold(
         )
     }
 
+    val keyboard = LocalSoftwareKeyboardController.current
+    val toggleEdit: () -> Unit = {
+        if (editState.active) keyboard?.hide()
+        viewModel.toggleEditing()
+    }
     BackHandler(enabled = phoneAgent || searchState.open || viewModel.canGoBack()) {
         when {
             phoneAgent -> phoneAgent = false
             searchState.open -> viewModel.closeSearch()
+            editState.active -> toggleEdit()
             else -> viewModel.back()
         }
     }
@@ -126,6 +135,10 @@ private fun ReaderScaffold(
     val detail: @Composable (ReaderUiState, Boolean, Modifier) -> Unit = { initial, focused, modifier ->
         if (initial.content == null) {
             Box(modifier) { WorkspaceEmpty(R.string.workspace_no_file) }
+        } else if (editState.active && focused && editState.path == initial.content.path) {
+            key(editState.sessionId) {
+                EditorPane(viewModel, initial.content, editState, bodySizePx, palette, dark, tablet, modifier.imePadding())
+            }
         } else {
             ReaderDetail(viewModel, initial, bodySizePx, callbacks, palette, dark, modifier, tablet, focused)
         }
@@ -133,7 +146,6 @@ private fun ReaderScaffold(
     Box(Modifier.fillMaxSize()) {
         when {
             searchState.open -> SearchOverlay(viewModel, searchState, palette)
-            editState.active -> EditorScreen(viewModel, state, editState)
             phoneAgent && !tablet -> Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                 Row(
                     Modifier.height(44.dp).fillMaxWidth().padding(horizontal = 6.dp),
@@ -146,10 +158,10 @@ private fun ReaderScaffold(
                 WorkspaceEmpty(R.string.workspace_empty_agent)
             }
             tablet -> TabletWorkspace(
-                viewModel, state, knowledge, { chooseFolder = true }, { fileRequest = it }, detail,
+                viewModel, state, knowledge, editState, dark, toggleEdit, { chooseFolder = true }, { fileRequest = it }, detail,
             )
             else -> PhoneWorkspace(
-                viewModel, state, knowledge, { chooseFolder = true }, { fileRequest = it }, { phoneAgent = true },
+                viewModel, state, knowledge, editState, dark, toggleEdit, { chooseFolder = true }, { fileRequest = it }, { phoneAgent = true },
                 detail = { modifier -> detail(state, true, modifier) },
             )
         }
@@ -170,6 +182,9 @@ private fun PhoneWorkspace(
     viewModel: ReaderViewModel,
     state: ReaderUiState,
     knowledge: KnowledgeState,
+    edit: EditState,
+    dark: Boolean,
+    onToggleEdit: () -> Unit,
     onPickFolder: () -> Unit,
     onFileRequest: (FileRequest) -> Unit,
     onAgent: () -> Unit,
@@ -197,7 +212,7 @@ private fun PhoneWorkspace(
                     }
                 }
                 WorkspacePanel(
-                    drawerTool, viewModel, state, knowledge, onFileRequest,
+                    drawerTool, viewModel, state, knowledge, dark, onFileRequest,
                     onOpen = { viewModel.openNote(it); closeDrawer() },
                     showHeader = false,
                     closeDrawer = closeDrawer,
@@ -219,27 +234,30 @@ private fun PhoneWorkspace(
                     maxLines = 1,
                     modifier = Modifier.weight(1f),
                 )
-                WorkspaceButton(WorkspaceGlyph.EDIT, R.string.reader_edit, enabled = viewModel.canEdit, onClick = viewModel::startEditing)
+                WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = true)
+                WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = false)
                 WorkspaceMore(viewModel, state, onPickFolder)
             }
             HorizontalDivider()
             detail(Modifier.weight(1f).fillMaxWidth())
-            HorizontalDivider()
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 42.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.OUTLINE) }, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.knowledge_outline), maxLines = 1)
-                }
-                TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.BACKLINKS) }, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.knowledge_backlinks), maxLines = 1)
-                }
-                TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.CHANGES) }, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.workspace_changes), maxLines = 1)
-                }
-                TextButton(onClick = onAgent, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.workspace_agent), maxLines = 1)
+            if (!edit.active) {
+                HorizontalDivider()
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.OUTLINE) }, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.knowledge_outline), maxLines = 1)
+                    }
+                    TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.BACKLINKS) }, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.knowledge_backlinks), maxLines = 1)
+                    }
+                    TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.CHANGES) }, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.workspace_changes), maxLines = 1)
+                    }
+                    TextButton(onClick = onAgent, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.workspace_agent), maxLines = 1)
+                    }
                 }
             }
         }
@@ -264,5 +282,32 @@ internal fun WorkspaceMore(viewModel: ReaderViewModel, state: ReaderUiState, onP
             WorkspaceMenuItem(R.string.workspace_reset) { menu = false; viewModel.resetWorkspace() }
             WorkspaceMenuItem(R.string.settings_title) { menu = false; viewModel.openSettings() }
         }
+    }
+}
+
+@Composable
+internal fun WorkspaceEditorButton(
+    viewModel: ReaderViewModel,
+    state: ReaderUiState,
+    edit: EditState,
+    onToggleEdit: () -> Unit,
+    sourceOnly: Boolean,
+) {
+    val content = state.content
+    if (sourceOnly) {
+        val toggleable = content?.let { !it.isPlainText && !it.isMmd } == true
+        WorkspaceButton(
+            WorkspaceGlyph.CODE, R.string.workspace_source,
+            enabled = viewModel.canEdit && (!edit.active || toggleable),
+            active = edit.active && edit.sourceMode,
+            onClick = viewModel::toggleSourceEditing,
+        )
+    } else {
+        WorkspaceButton(
+            WorkspaceGlyph.EDIT, if (edit.active) R.string.editor_done else R.string.reader_edit,
+            enabled = viewModel.canEdit && !state.loading,
+            active = edit.active,
+            onClick = onToggleEdit,
+        )
     }
 }

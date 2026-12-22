@@ -334,6 +334,7 @@ internal fun TextBlockView(
     onTag: (String) -> Unit,
     modifier: Modifier = Modifier,
     sourceHighlight: IntRange? = null,
+    measureSource: Int? = null,
     onSourceLineMeasured: ((Int) -> Unit)? = null,
 ) {
     val typography = LocalReaderTypography.current
@@ -489,7 +490,14 @@ internal fun TextBlockView(
                     typography = typography,
                 )
                 val measure = onSourceLineMeasured
-                val offset = displayHighlight.firstOrNull()?.first
+                val offset = if (measureSource == null) displayHighlight.firstOrNull()?.first else {
+                    item.runs.firstOrNull { item.sourceStart + it.sourceEnd > measureSource }
+                        ?.let { run ->
+                            val relative = (measureSource - item.sourceStart - run.sourceStart).coerceAtLeast(0)
+                            val scale = run.displayLength.toDouble() / run.sourceLength.coerceAtLeast(1)
+                            (run.displayStart - item.displayStart + (relative * scale).toInt()).coerceIn(0, view.length())
+                        } ?: 0
+                }
                 if (measure != null && offset != null) view.post {
                     if (view.itemKey == item.key && view.layout != null) {
                         measure(view.layout.getLineTop(view.layout.getLineForOffset(offset)))

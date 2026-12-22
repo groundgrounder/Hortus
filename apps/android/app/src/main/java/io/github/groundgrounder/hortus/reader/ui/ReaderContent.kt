@@ -153,17 +153,22 @@ private fun ReaderContent(
         )
     }
     var highlight by remember(content.path) { mutableStateOf<IntRange?>(null) }
+    var sourceAnchor by remember(content.path) { mutableStateOf(initialTarget?.sourceAnchor) }
     var measuredOffset by remember(content.path, openSequence) { mutableStateOf<Pair<Int, Int>?>(null) }
     LaunchedEffect(scrollTarget, content.items.size, openSequence) {
         val target = scrollTarget ?: return@LaunchedEffect
         if (content.items.isEmpty()) return@LaunchedEffect
         val index = target.itemIndex.coerceIn(content.items.indices)
         highlight = target.highlightSource
+        sourceAnchor = target.sourceAnchor
         listState.scrollToItem(index, target.offsetPx)
         if (focused) viewModel.consumeScrollTarget()
     }
     LaunchedEffect(measuredOffset) {
-        measuredOffset?.let { (index, offset) -> listState.scrollToItem(index, offset) }
+        measuredOffset?.let { (index, offset) ->
+            sourceAnchor = null
+            listState.scrollToItem(index, offset)
+        }
     }
     LaunchedEffect(highlight, openSequence) {
         if (highlight != null) {
@@ -223,9 +228,15 @@ private fun ReaderContent(
                 val range = highlight?.takeIf {
                     it.first < item.sourceStart + item.sourceLength && it.last >= item.sourceStart
                 }
-                val lineMeasure: ((Int) -> Unit)? = if (range != null && range.first in
-                    item.sourceStart until item.sourceStart + item.sourceLength
-                ) { offset -> if (offset > 0) measuredOffset = index to offset } else null
+                val measureSource = sourceAnchor?.takeIf {
+                    it in item.sourceStart until item.sourceStart + item.sourceLength
+                }
+                val lineMeasure: ((Int) -> Unit)? = when {
+                    measureSource != null -> { offset -> measuredOffset = index to (offset + (initialTarget?.offsetPx ?: 0)) }
+                    range != null && range.first in item.sourceStart until item.sourceStart + item.sourceLength ->
+                        { offset -> if (offset > 0) measuredOffset = index to offset }
+                    else -> null
+                }
                 ReaderItemView(
                     item = item,
                     engineText = content.sourceText,
@@ -248,6 +259,7 @@ private fun ReaderContent(
                         .padding(vertical = 1.dp)
                         .debugItemBounds(item.key, item.blockId),
                     sourceHighlight = range,
+                    measureSource = measureSource,
                     onSourceLineMeasured = lineMeasure,
                 )
             }

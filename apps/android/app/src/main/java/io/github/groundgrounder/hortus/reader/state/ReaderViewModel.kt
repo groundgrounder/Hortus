@@ -387,7 +387,22 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         DebugProbes.recordAction("scroll_source:$offset")
     }
 
-    fun startEditing() {
+    fun startEditing() = startEditing(source = false)
+
+    fun toggleSourceEditing() {
+        if (!editorController.isActive) {
+            startEditing(source = true)
+        } else if (_readerState.value.content?.let { !it.isMmd && !it.isPlainText } == true) {
+            editorController.toggleSourceMode()
+        }
+    }
+
+    fun toggleEditing() {
+        if (editorController.isActive) finishEditing() else startEditing()
+    }
+
+    private fun startEditing(source: Boolean) {
+        if (editorController.isActive) return
         val content = _readerState.value.content ?: return
         if (!canEdit) {
             editorController.startEditing(content, canEdit = false)
@@ -396,10 +411,30 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         closeSearch()
         closeKnowledge()
         newNoteShortcuts.dismissNewNoteDialog()
-        editorController.startEditing(content, canEdit = true)
+        val target = restoreTarget(content)
+        val offset = content.items.getOrNull(target?.itemIndex ?: 0)?.sourceStart ?: 0
+        editorAnchor = null
+        editorController.startEditing(
+            content, canEdit = true, sourceMode = source,
+            offset = offset.coerceIn(0, content.sourceText.length),
+            offsetPx = target?.offsetPx ?: 0,
+        )
     }
 
+    suspend fun openEditorDocument(content: NoteContent) =
+        documentRepository.openEditorDocument(content.vaultPath, content.path)
+
     fun updateEditText(value: TextFieldValue) = editorController.updateEditText(value)
+    private var editorAnchor: EditorAnchor? = null
+
+    fun updateEditorAnchor(sessionId: Long, offset: Int, offsetPx: Int) {
+        if (editState.value.active && editState.value.sessionId == sessionId) {
+            editorAnchor = EditorAnchor(sessionId, offset, offsetPx)
+        }
+    }
+
+    private data class EditorAnchor(val sessionId: Long, val offset: Int, val offsetPx: Int)
+
     fun finishEditing(): Job? = editorController.finishEditing()
     fun saveEditedNote(): Job? = editorController.saveEditedNote()
     fun keepMine(): Job? = editorController.keepMine()
@@ -657,26 +692,28 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
     }
 
-    fun followLink(link: TextLink): Job? {
-        val content = _readerState.value.content ?: return null
+    fun followLink(link: TextLink): Job? =
+        _readerState.value.content?.let { followLink(link, it.path, it.sourceText) }
+
+    fun followLink(link: TextLink, sourcePath: String, sourceText: String): Job? {
+        val root = _readerState.value.content?.vaultPath ?: return null
         val token = openRequestSeq.incrementAndGet()
         return viewModelScope.launch {
             val resolution = if (link.resolution == "markdown") {
                 withContext(Dispatchers.IO) {
                     val offset = link.sourceOffset ?: return@withContext null
-                    val hit = extractMarkdownLinkAtUtf16(content.sourceText, offset.toULong())
+                    val hit = extractMarkdownLinkAtUtf16(sourceText, offset.toULong())
                         ?: return@withContext null
                     resolveSourceLink(
-                        hit.destination, File(content.vaultPath, content.path).absolutePath,
-                        content.vaultPath, false,
+                        hit.destination, File(root, sourcePath).absolutePath, root, false,
                     )
                 }
             } else {
-                vaultRepository.resolveWikiSourceLink(content.path, link.target, link.heading)
+                vaultRepository.resolveWikiSourceLink(sourcePath, link.target, link.heading)
             }
             if (openRequestSeq.get() != token) return@launch
             val path = when (resolution?.kind) {
-                "same_document" -> content.path
+                "same_document" -> sourcePath
                 "vault_note" -> resolution.vaultRelativePath
                 else -> null
             }
@@ -759,10 +796,26 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     fun updateAnchor(blockId: Long, offsetPx: Int) =
         navigation.updateAnchor(_readerState.value.content?.path, blockId, offsetPx)
 
-    fun updateAnchor(path: String, blockId: Long, offsetPx: Int, focused: Boolean) =
+    fun updateAnchor(path: String, blockId: Long, offsetPx: Int, focused: Boolean) {
+        if (focused && !editState.value.active && editState.value.path == path) editorAnchor = null
         navigation.updateAnchor(path, blockId, offsetPx, focused)
+    }
 
-    fun restoreTarget(content: NoteContent): ScrollTarget? = navigation.restoreTarget(content)
+    fun restoreTarget(content: NoteContent): ScrollTarget? {
+        val edit = editState.value
+        val anchor = editorAnchor
+        if (!edit.active && edit.path == content.path && anchor?.sessionId == edit.sessionId) {
+            val index = content.items.indexOfFirst { it.sourceStart + it.sourceLength > anchor.offset }
+            val item = content.items.getOrNull(index) ?: content.items.lastOrNull()
+            if (item != null) {
+                val offsetPx = if (index >= 0) anchor.offsetPx else 0
+                navigation.updateAnchor(content.path, item.blockId, offsetPx)
+                val targetIndex = if (index >= 0) index else content.items.lastIndex
+                return ScrollTarget(targetIndex, offsetPx, sourceAnchor = anchor.offset)
+            }
+        }
+        return navigation.restoreTarget(content)
+    }
 
     fun setContentWidth(width: Int) = syncController.setContentWidth(width)
     fun refresh() = syncController.refresh()

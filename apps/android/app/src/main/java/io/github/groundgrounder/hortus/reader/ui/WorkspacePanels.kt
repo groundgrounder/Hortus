@@ -73,6 +73,7 @@ internal fun WorkspacePanel(
     viewModel: ReaderViewModel,
     state: ReaderUiState,
     knowledge: KnowledgeState,
+    dark: Boolean,
     onFileRequest: (FileRequest) -> Unit,
     onOpen: (String) -> Unit,
     onOpenBeside: ((String) -> Unit)? = null,
@@ -84,6 +85,7 @@ internal fun WorkspacePanel(
         when (tool) {
             WorkspaceTool.FILES -> FileTreeList(
                 entries = state.tree,
+                dark = dark,
                 currentPath = state.content?.path,
                 onOpen = onOpen,
                 viewModel = viewModel,

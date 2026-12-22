@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package io.github.groundgrounder.hortus.reader.editor
+
+import android.content.Context
+import android.graphics.Typeface
+import android.os.SystemClock
+import android.text.Editable
+import android.text.InputType
+import android.text.SpanWatcher
+import android.text.Spannable
+import android.text.Spanned
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ViewConfiguration
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
+import android.widget.EditText
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.core.view.doOnPreDraw
+import io.github.groundgrounder.hortus.core.MarkdownFormatAction
+import io.github.groundgrounder.hortus.core.applyMarkdownFormat
+import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import kotlin.math.abs
+
+internal class NativeEditor(context: Context) : EditText(context) {
+    private var ready = false
+    private var mutating = false
+    private var scheduled = false
+    private var inputNesting = 0
+    private var composingEdit: TextFieldValue? = null
+    private var published = TextFieldValue("")
+    private var projection: ProjectionSpans? = null
+    private var analysis: EditorAnalysis? = null
+    private var previews = emptyList<EditorPreview>()
+    private var initialAnchor: Pair<Int, Int>? = null
+    private var palette: ReaderPalette? = null
+    private var searchRanges = emptyList<SourceRange>()
+    private var searchIndex = -1
+    private var touch = 0f to 0f
+    private var touchStart = 0L
+    private var touchedReplacement: EditorSpan? = null
+    private var searchDirty = false
+    private var markdown = true
+    private var sourceMode = false
+    private val compositionObserver = object : SpanWatcher {
+        override fun onSpanAdded(text: Spannable, what: Any, start: Int, end: Int) {
+            if (text.getSpanFlags(what) and Spanned.SPAN_COMPOSING != 0) schedulePublish()
+        }
+
+        override fun onSpanRemoved(text: Spannable, what: Any, start: Int, end: Int) {
+            if (what !is EditorSpan && what !is SearchHighlight) schedulePublish()
+        }
+
+        override fun onSpanChanged(text: Spannable, what: Any, oldStart: Int, oldEnd: Int, newStart: Int, newEnd: Int) {
+            if (text.getSpanFlags(what) and Spanned.SPAN_COMPOSING != 0) schedulePublish()
+        }
+    }
+    var onValue: (TextFieldValue) -> Unit = {}
+    var onHistory: (Boolean, Boolean) -> Unit = { _, _ -> }
+    var onViewport: (Int, Int) -> Unit = { _, _ -> }
+    private val history = EditorHistory()
+
+    init {
+        background = null
+        gravity = Gravity.TOP or Gravity.START
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
+        setSingleLine(false)
+        isVerticalScrollBarEnabled = true
+        setHorizontallyScrolling(false)
+        showSoftInputOnFocus = false
+        addTextChangedListener(object : TextWatcher {
+            private var previousSelection = EditorSelection(0)
+
+            override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {
+                if (mutating) return
+                previousSelection = selection()
+            }
+
+            override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {
+                if (mutating) return
+                pendingChangeStart = start
+                pendingChangeCount = count
+            }
+
+            override fun afterTextChanged(s: Editable) {
+                if (mutating || !ready) return
+                projection = null
+                val composing = composition()
+                val start = pendingChangeStart
+                if (start >= 0) {
+                    val inserted = s.subSequence(start, start + pendingChangeCount).toString()
+                    clearChangedLines(s, SourceRange(start, start + pendingChangeCount), composing)
+                    if (markdown && composing == null && inserted == "\n" &&
+                        previousSelection.start == previousSelection.end && inputNesting <= 1
+                    ) {
+                        EditorCommands.listContinuation(s, start)?.let { (range, replacement) ->
+                            mutate {
+                                s.replace(range.start, range.end, replacement)
+                                setSelection(range.start + replacement.length)
+                            }
+                        }
+                    }
+                }
+                searchDirty = true
+                if (inputNesting == 0) publish()
+            }
+
+            private var pendingChangeStart = -1
+            private var pendingChangeCount = 0
+
+        })
+        ready = true
+    }
+
+    fun install(value: TextFieldValue, initialOffset: Int, initialInLinePx: Int) {
+        installText(value)
+        initialAnchor = initialOffset to initialInLinePx
+        requestFocus()
+        doOnPreDraw {
+            showSoftInputOnFocus = true
+            val anchor = initialAnchor
+            initialAnchor = null
+            if (anchor != null) restoreViewport(anchor)
+            if (analysis != null) reportViewport()
+        }
+    }
+
+    fun configure(palette: ReaderPalette, bodySize: Float, gutter: Int, font: Typeface, spacing: Float, markdown: Boolean, sourceMode: Boolean) {
+        val colorsChanged = this.palette != palette
+        val modeChanged = this.sourceMode != sourceMode
+        this.palette = palette
+        this.markdown = markdown
+        this.sourceMode = sourceMode
+        if (colorsChanged) {
+            setTextColor(palette.textArgb)
+            highlightColor = palette.accent.copy(alpha = 0.26f).toArgb()
+        }
+        if (bodySize != textSize) setTextSize(TypedValue.COMPLEX_UNIT_PX, bodySize)
+        val face = if (!markdown || sourceMode) Typeface.MONOSPACE else font
+        if (typeface != face) typeface = face
+        if (lineSpacingMultiplier != spacing) setLineSpacing(0f, spacing)
+        if (paddingLeft != gutter) setPadding(gutter, gutter, gutter, gutter / 2)
+        if (colorsChanged || modeChanged) {
+            searchDirty = true
+            rebuildProjection(keepAnchor = modeChanged)
+        }
+    }
+
+    fun syncExternal(value: TextFieldValue) {
+        if (published.text != value.text && composition() == null && text.toString() == published.text) {
+            installText(value)
+        }
+    }
+
+    private fun installText(value: TextFieldValue) {
+        mutate {
+            setText(value.text, BufferType.EDITABLE)
+            val buffer = editableText
+            buffer.setSpan(compositionObserver, 0, buffer.length, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
+            setSelection(value.selection.start, value.selection.end)
+        }
+        published = value
+        composingEdit = null
+        analysis = null
+        projection = null
+        previews = emptyList()
+        history.clear()
+        reportHistory()
+    }
+
+    fun setAnalysis(result: EditorAnalysis, media: List<EditorPreview>) {
+        if (result.text != text.toString()) return
+        analysis = result
+        previews = media
+        rebuildProjection(keepAnchor = initialAnchor == null)
+    }
+
+    private fun rebuildProjection(keepAnchor: Boolean) {
+        val colors = palette ?: return
+        val buffer = editableText
+        val parsed = analysis?.takeIf { it.text == buffer.toString() }
+        val anchor = if (keepAnchor) viewport() else null
+        val columns = (width - paddingLeft - paddingRight).coerceAtLeast(1)
+        if (parsed != null) {
+            projection = ProjectionSpans(buffer, parsed, previews, colors, sourceMode, columns, textSize)
+            updateProjection()
+        } else if (sourceMode) {
+            clearProjection(buffer, SourceRange(0, buffer.length), composition())
+        }
+        if (anchor != null) doOnPreDraw { restoreViewport(anchor) }
+        else doOnPreDraw { reportViewport() }
+    }
+
+    private fun updateProjection() {
+        projection?.update(selection().range(), composition())
+        applySearch()
+    }
+
+    fun setSearch(matches: List<SourceRange>, index: Int) {
+        searchRanges = matches
+        searchIndex = index
+        searchDirty = true
+        applySearch()
+    }
+
+    private fun applySearch() {
+        val composing = composition()
+        if (!searchDirty || composing != null) return
+        val buffer = editableText
+        buffer.getSpans(0, buffer.length, SearchHighlight::class.java).forEach(buffer::removeSpan)
+        searchRanges.forEachIndexed { index, range ->
+            if (range.end <= buffer.length) {
+                val color = if (index == searchIndex) highlightColor else palette?.highlight?.toArgb() ?: highlightColor
+                buffer.setSpan(EditorSearchSpan(color), range.start, range.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        searchDirty = false
+    }
+
+    private fun clearChangedLines(buffer: Editable, changed: SourceRange, composing: SourceRange?) {
+        var start = changed.start
+        while (start > 0 && buffer[start - 1] !in "\r\n") start--
+        var end = changed.end
+        while (end < buffer.length && buffer[end] !in "\r\n") end++
+        clearProjection(buffer, SourceRange(start, end), composing)
+    }
+
+    private fun clearProjection(buffer: Editable, range: SourceRange, composing: SourceRange?) {
+        for (span in buffer.getSpans(range.start, range.end, EditorSpan::class.java)) {
+            val covered = SourceRange(buffer.getSpanStart(span), buffer.getSpanEnd(span))
+            if (composing?.overlaps(covered) != true) buffer.removeSpan(span)
+        }
+    }
+
+    fun find(range: SourceRange) {
+        if (composition() != null) return
+        setSelection(range.start, range.end)
+        updateProjection()
+        doOnPreDraw { if (!bringPointIntoView(range.start)) reportViewport() }
+    }
+
+    fun format(action: MarkdownFormatAction) {
+        if (!markdown || composition() != null) return
+        val selection = selection().range()
+        val result = applyMarkdownFormat(text.toString(), selection.start.toULong(), selection.end.toULong(), action)
+        if (!result.changed) return
+        replace(
+            SourceRange(result.replaceStart.toInt(), (result.replaceStart + result.replaceLength).toInt()),
+            result.replacement,
+            EditorSelection(result.selectionStart.toInt(), result.selectionEnd.toInt()),
+        )
+    }
+
+    fun replace(range: SourceRange, replacement: String, selection: EditorSelection = EditorSelection(range.start + replacement.length)) {
+        if (composition() != null || range.end > length()) return
+        publish()
+        replaceRaw(range, replacement, selection)
+        publish(typing = false)
+    }
+
+    private fun replaceRaw(range: SourceRange, replacement: String, selection: EditorSelection) {
+        mutate {
+            val buffer = editableText
+            buffer.replace(range.start, range.end, replacement)
+            clearChangedLines(buffer, SourceRange(range.start, range.start + replacement.length), null)
+            setSelection(selection.start, selection.end)
+        }
+        projection = null
+        searchDirty = true
+    }
+
+    fun undo(): Boolean = applyHistory(undo = true)
+    fun redo(): Boolean = applyHistory(undo = false)
+
+    private fun applyHistory(undo: Boolean): Boolean {
+        if (composition() != null) return false
+        publish()
+        val change = (if (undo) history.undo() else history.redo()) ?: return false
+        val old = if (undo) change.inserted else change.removed
+        val new = if (undo) change.removed else change.inserted
+        replaceRaw(SourceRange(change.start, change.start + old.length), new, if (undo) change.before else change.after)
+        publish(record = false)
+        return true
+    }
+
+    override fun onTextContextMenuItem(id: Int): Boolean = when (id) {
+        android.R.id.undo -> undo()
+        android.R.id.redo -> redo()
+        else -> super.onTextContextMenuItem(id)
+    }
+
+    override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean = when {
+        event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Z -> if (event.isShiftPressed) redo() else undo()
+        event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Y -> redo()
+        else -> super.onKeyShortcut(keyCode, event)
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val base = super.onCreateInputConnection(outAttrs) ?: return null
+        return object : InputConnectionWrapper(base, false) {
+            override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean = duringInput {
+                super.setComposingText(text, newCursorPosition)
+            }
+
+            override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean = duringInput {
+                super.commitText(text, newCursorPosition)
+            }
+
+            override fun finishComposingText(): Boolean = duringInput { super.finishComposingText() }
+
+        }
+    }
+
+    private inline fun duringInput(block: () -> Boolean): Boolean {
+        inputNesting++
+        return try {
+            block()
+        } finally {
+            inputNesting--
+            if (inputNesting == 0) publish()
+        }
+    }
+
+    override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+        super.onSelectionChanged(selStart, selEnd)
+        schedulePublish()
+    }
+
+    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+        super.onScrollChanged(l, t, oldl, oldt)
+        if (ready) reportViewport()
+    }
+
+    fun publish(typing: Boolean = true, record: Boolean = true) {
+        if (!ready || mutating) return
+        val snapshot = snapshot()
+        val old = published
+        if (snapshot.text != old.text && searchDirty) searchRanges = emptyList()
+        published = snapshot
+        val composition = snapshot.composition
+        if (composition != null) {
+            if (composingEdit == null) composingEdit = old
+        } else {
+            val before = composingEdit ?: old
+            composingEdit = null
+            if (record && before.text != snapshot.text) {
+                val (range, replacement) = EditorCommands.difference(before.text, snapshot.text)
+                val edit = EditorChange(
+                    range.start, before.text.substring(range.start, range.end), replacement,
+                    EditorSelection(before.selection.start, before.selection.end), selection(),
+                )
+                val simple = typing && before === old && replacement.length in 1..2 &&
+                    replacement.none { it == '\n' || it == '\r' }
+                history.record(edit, SystemClock.uptimeMillis().takeIf { simple })
+            } else if (before.selection != snapshot.selection) {
+                history.stopMerging()
+            }
+        }
+        updateProjection()
+        if (snapshot != old) onValue(snapshot)
+        reportHistory()
+    }
+
+    private fun reportHistory() {
+        val enabled = composition() == null
+        onHistory(enabled && history.canUndo, enabled && history.canRedo)
+    }
+
+    private fun schedulePublish() {
+        if (!ready || scheduled || mutating) return
+        scheduled = true
+        post {
+            scheduled = false
+            if (isAttachedToWindow) publish()
+        }
+    }
+
+    private fun snapshot(): TextFieldValue {
+        val selection = selection()
+        return TextFieldValue(
+            text.toString(), TextRange(selection.start, selection.end),
+            composition()?.let { TextRange(it.start, it.end) },
+        )
+    }
+
+    private fun selection(): EditorSelection {
+        val length = text?.length ?: 0
+        return EditorSelection(selectionStart.coerceIn(0, length), selectionEnd.coerceIn(0, length))
+    }
+
+    private fun composition(): SourceRange? {
+        val buffer = editableText ?: return null
+        val start = BaseInputConnection.getComposingSpanStart(buffer)
+        val end = BaseInputConnection.getComposingSpanEnd(buffer)
+        return if (start >= 0 && end > start) SourceRange(start, end) else null
+    }
+
+    private inline fun mutate(block: () -> Unit) {
+        mutating = true
+        try {
+            block()
+        } finally {
+            mutating = false
+        }
+    }
+
+    private fun viewport(): Pair<Int, Int>? {
+        val layout = layout ?: return null
+        val line = layout.getLineForVertical(scrollY)
+        return layout.getLineStart(line) to (scrollY - layout.getLineTop(line))
+    }
+
+    private fun restoreViewport(anchor: Pair<Int, Int>) {
+        val layout = layout ?: return
+        val line = layout.getLineForOffset(anchor.first.coerceIn(0, length()))
+        val maximum = (layout.height - height + totalPaddingTop + totalPaddingBottom).coerceAtLeast(0)
+        scrollTo(0, (layout.getLineTop(line) + anchor.second).coerceIn(0, maximum))
+        reportViewport()
+    }
+
+    private fun reportViewport() {
+        if (initialAnchor == null) viewport()?.let { onViewport(it.first, it.second) }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            touch = event.x to event.y
+            touchStart = event.eventTime
+            touchedReplacement = replacementAt(event.x, event.y)
+        }
+        if (event.actionMasked == MotionEvent.ACTION_UP && event.eventTime - touchStart < ViewConfiguration.getLongPressTimeout() &&
+            composition() == null && !hasSelection() &&
+            abs(event.x - touch.first) + abs(event.y - touch.second) < 12 * resources.displayMetrics.density
+        ) {
+            val hit = touchedReplacement
+            touchedReplacement = null
+            if (hit is TaskCheckboxSpan && text.getSpanStart(hit) >= 0) {
+                val start = text.getSpanStart(hit)
+                val mark = text.indexOf('[', start) + 1
+                cancelNativeTouch(event)
+                replace(SourceRange(mark, mark + 1), if (hit.checked) " " else "x", selection())
+                performClick()
+                return true
+            }
+            if (hit is MediaSpan && text.getSpanStart(hit) >= 0) {
+                val start = text.getSpanStart(hit)
+                cancelNativeTouch(event)
+                setSelection(start)
+                publish()
+                doOnPreDraw { bringPointIntoView(start) }
+                performClick()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun cancelNativeTouch(event: MotionEvent) {
+        val cancel = MotionEvent.obtain(event)
+        cancel.action = MotionEvent.ACTION_CANCEL
+        try {
+            super.onTouchEvent(cancel)
+        } finally {
+            cancel.recycle()
+        }
+    }
+
+    private fun replacementAt(x: Float, y: Float): EditorSpan? {
+        val layout = layout ?: return null
+        val localX = x - totalPaddingLeft + scrollX
+        val localY = (y - totalPaddingTop + scrollY).toInt()
+        if (localY !in 0 until layout.height) return null
+        val line = layout.getLineForVertical(localY)
+        val start = layout.getLineStart(line)
+        val end = layout.getLineEnd(line)
+        return text.getSpans(start, end, EditorSpan::class.java).firstOrNull { span ->
+            if (span !is TaskCheckboxSpan && span !is MediaSpan) return@firstOrNull false
+            val spanStart = text.getSpanStart(span)
+            val spanEnd = text.getSpanEnd(span)
+            if (spanStart !in start until end) return@firstOrNull false
+            val left = layout.getPrimaryHorizontal(spanStart)
+            val right = if (span is TaskCheckboxSpan) {
+                left + span.getSize(paint, text, spanStart, spanEnd, null)
+            } else if (spanEnd < end) layout.getPrimaryHorizontal(spanEnd) else layout.getLineRight(line)
+            localX in minOf(left, right)..maxOf(left, right)
+        }
+    }
+}

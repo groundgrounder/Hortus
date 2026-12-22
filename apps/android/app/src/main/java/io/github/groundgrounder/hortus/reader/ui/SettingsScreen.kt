@@ -225,7 +225,11 @@ private fun ReaderTypographySection(settings: AppSettings, viewModel: ReaderView
 @Composable
 private fun <T> ReadingChoices(title: Int, current: T, options: List<Pair<T, Int>>, onSelect: (T) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(stringResource(title), style = MaterialTheme.typography.titleSmall)
+        Text(
+            stringResource(title),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
             options.forEachIndexed { index, (value, label) ->
                 SegmentedButton(

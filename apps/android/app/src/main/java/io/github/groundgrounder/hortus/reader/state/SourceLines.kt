@@ -14,7 +14,7 @@ internal data class SourceLines(val start: Int, val end: Int) {
             line++
             if (line <= start) first = offset
         }
-        return first until text.length.coerceAtLeast(first + 1)
+        return first until text.length
     }
 
     companion object {

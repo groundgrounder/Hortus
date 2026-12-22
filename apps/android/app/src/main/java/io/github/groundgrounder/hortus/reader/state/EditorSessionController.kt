@@ -3,6 +3,7 @@ package io.github.groundgrounder.hortus.reader.state
 
 import android.content.Context
 import android.os.SystemClock
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.R
@@ -53,7 +54,14 @@ internal class EditorSessionController(
         _editState.value = EditState()
     }
 
-    fun startEditing(content: NoteContent, canEdit: Boolean) {
+    fun startEditing(
+        content: NoteContent,
+        canEdit: Boolean,
+        sourceMode: Boolean = false,
+        offset: Int = 0,
+        offsetPx: Int = 0,
+    ) {
+        if (isActive) return
         if (!canEdit) {
             onNotice(
                 appContext.getString(
@@ -66,12 +74,21 @@ internal class EditorSessionController(
         pendingAutoSaveAfterComposition = false
         _editState.value = EditState(
             active = true,
-            field = TextFieldValue(content.sourceText),
+            path = content.path,
+            sourceMode = sourceMode || content.isMmd || content.isPlainText,
+            initialOffset = offset,
+            initialOffsetPx = offsetPx,
+            field = TextFieldValue(content.sourceText, TextRange(offset)),
             savedText = content.sourceText,
             sessionId = SystemClock.uptimeMillis(),
             readOnlyReason = content.readOnlyReason,
         )
         DebugProbes.recordAction("edit_start:${content.path}")
+    }
+
+    fun toggleSourceMode() {
+        val current = _editState.value
+        if (current.active) _editState.value = current.copy(sourceMode = !current.sourceMode)
     }
 
     fun updateEditText(value: TextFieldValue) {
@@ -147,7 +164,7 @@ internal class EditorSessionController(
                 if (text != null) {
                     _editState.value = _editState.value.copy(
                         active = false,
-                        field = TextFieldValue(text),
+                        field = TextFieldValue(text, _editState.value.field.selection),
                         savedText = text,
                         dirty = false,
                         saving = false,
@@ -256,7 +273,7 @@ internal class EditorSessionController(
             null
         }
         if (update == null) {
-            DebugProbes.recordSaveIssue("io.failure")
+            reportSaveFailed("io.failure")
             _editState.value = _editState.value.copy(saving = false, issue = "save_failed", lastSaveOk = false)
             return false
         }
@@ -308,6 +325,7 @@ internal class EditorSessionController(
                 false
             }
             DocumentIssue.SAVE_FAILED, DocumentIssue.RECOVERY -> {
+                reportSaveFailed(update.issue.name)
                 _editState.value = _editState.value.copy(saving = false, issue = "save_failed", lastSaveOk = false)
                 false
             }
@@ -328,6 +346,11 @@ internal class EditorSessionController(
         }
     }
 
+    private fun reportSaveFailed(issue: String) {
+        DebugProbes.recordSaveIssue(issue)
+        onNotice(appContext.getString(R.string.editor_save_failed))
+    }
+
     suspend fun handleExternalRefreshWhileEditing(): Boolean {
         val update = try {
             withContext(Dispatchers.IO) { documentRepository.refreshSession() }
@@ -346,7 +369,8 @@ internal class EditorSessionController(
         if (text != null) {
             withContext(Dispatchers.IO) { documentRepository.acceptExternal(update.revision.toLong()) }
             _editState.value = _editState.value.copy(
-                field = TextFieldValue(text),
+                field = TextFieldValue(text, _editState.value.field.selection),
+                externalTextVersion = _editState.value.externalTextVersion + 1,
                 savedText = text,
                 dirty = false,
                 issue = null,

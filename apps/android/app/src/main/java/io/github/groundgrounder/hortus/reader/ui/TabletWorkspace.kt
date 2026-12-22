@@ -33,6 +33,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.DebugProbes.debugPaneWidth
 import io.github.groundgrounder.hortus.R
+import io.github.groundgrounder.hortus.reader.model.EditState
 import io.github.groundgrounder.hortus.reader.model.KnowledgeState
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.state.DocumentPane
@@ -52,6 +53,9 @@ internal fun TabletWorkspace(
     viewModel: ReaderViewModel,
     state: ReaderUiState,
     knowledge: KnowledgeState,
+    edit: EditState,
+    dark: Boolean,
+    onToggleEdit: () -> Unit,
     onPickFolder: () -> Unit,
     onFileRequest: (FileRequest) -> Unit,
     detail: @Composable (ReaderUiState, Boolean, Modifier) -> Unit,
@@ -102,7 +106,7 @@ internal fun TabletWorkspace(
         Row(Modifier.fillMaxSize()) {
             if (leftVisible) {
                 TabletSidebar(
-                    viewModel, SidebarSide.LEFT, layout.left, state, knowledge, drag, onDrop, onFileRequest,
+                    viewModel, SidebarSide.LEFT, layout.left, state, knowledge, dark, drag, onDrop, onFileRequest,
                     onOpenBeside = if (canSplit) ({ viewModel.openInNewPane(it) }) else null,
                     modifier = Modifier.width(leftWidth).debugPaneWidth(isSide = true),
                     outerActions = {
@@ -138,10 +142,7 @@ internal fun TabletWorkspace(
                                     WorkspaceButton(WorkspaceGlyph.FOLDER, R.string.reader_open_folder, onClick = onPickFolder)
                                 }
                                 if (index == 0) {
-                                    WorkspaceButton(
-                                        WorkspaceGlyph.CODE, R.string.workspace_source,
-                                        enabled = viewModel.canEdit, onClick = viewModel::startEditing,
-                                    )
+                                    WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = true)
                                 }
                                 Row(
                                     Modifier.weight(1f).horizontalScroll(rememberScrollState()),
@@ -160,10 +161,7 @@ internal fun TabletWorkspace(
                                     }
                                 }
                                 if (index == panes.lastIndex) {
-                                    WorkspaceButton(
-                                        WorkspaceGlyph.EDIT, R.string.reader_edit,
-                                        enabled = viewModel.canEdit, onClick = viewModel::startEditing,
-                                    )
+                                    WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = false)
                                 }
                                 if (index == panes.lastIndex && !rightVisible) {
                                     sideToggle(SidebarSide.RIGHT)
@@ -200,7 +198,7 @@ internal fun TabletWorkspace(
             if (rightVisible) {
                 VerticalDivider()
                 TabletSidebar(
-                    viewModel, SidebarSide.RIGHT, layout.right, state, knowledge, drag, onDrop, onFileRequest,
+                    viewModel, SidebarSide.RIGHT, layout.right, state, knowledge, dark, drag, onDrop, onFileRequest,
                     onOpenBeside = if (canSplit) ({ viewModel.openInNewPane(it) }) else null,
                     modifier = Modifier.width(rightWidth),
                     outerActions = {
@@ -220,6 +218,7 @@ private fun TabletSidebar(
     layout: SidebarLayout,
     state: ReaderUiState,
     knowledge: KnowledgeState,
+    dark: Boolean,
     drag: WorkspaceDrag,
     onDrop: (WorkspaceDragItem, WorkspaceDrop) -> Unit,
     onFileRequest: (FileRequest) -> Unit,
@@ -294,7 +293,7 @@ private fun TabletSidebar(
                     ) {
                         key(group.active) {
                             WorkspacePanel(
-                                group.active, viewModel, state, knowledge, onFileRequest,
+                                group.active, viewModel, state, knowledge, dark, onFileRequest,
                                 onOpen = { viewModel.openNote(it) }, onOpenBeside = onOpenBeside,
                             )
                         }

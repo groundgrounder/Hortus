@@ -24,6 +24,7 @@ internal data class ScrollTarget(
     val itemIndex: Int,
     val offsetPx: Int,
     val highlightSource: IntRange? = null,
+    val sourceAnchor: Int? = null,
 )
 internal data class ReaderAnchor(val blockId: Long, val offsetPx: Int)
 
@@ -70,6 +71,11 @@ internal data class KnowledgeState(
 
 internal data class EditState(
     val active: Boolean = false,
+    val path: String? = null,
+    val sourceMode: Boolean = false,
+    val initialOffset: Int = 0,
+    val initialOffsetPx: Int = 0,
+    val externalTextVersion: Int = 0,
     val field: TextFieldValue = TextFieldValue(""),
     val savedText: String = "",
     val dirty: Boolean = false,
@@ -93,7 +99,7 @@ internal data class NewNoteState(
 
 @Immutable
 internal data class ReaderCallbacks(
-    val onLink: (TextLink) -> Unit,
+    val onLink: (TextLink, String, String) -> Unit,
     val onTag: (String) -> Unit,
     val onOpenPath: (String, String?) -> Unit,
     val onFocus: (DiagramItem, SceneData, List<String>) -> Unit,

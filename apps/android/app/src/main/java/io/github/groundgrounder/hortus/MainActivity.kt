@@ -5,6 +5,7 @@ import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -76,11 +77,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @Suppress("DEPRECATION") // Receives IME insets on API 29 with edge-to-edge.
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CoreEnvironment.initialize(this)
         viewModel.markActivityCreated()
         enableEdgeToEdge()
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         refreshPermission()
         setContent {
             val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()

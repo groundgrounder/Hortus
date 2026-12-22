@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
@@ -34,15 +35,19 @@ internal fun WorkspaceButton(
     label: Int,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    active: Boolean = false,
     onClick: () -> Unit,
 ) {
     val description = stringResource(label)
     Box(
-        modifier.size(32.dp).semantics { contentDescription = description }
+        modifier.size(32.dp).semantics {
+            contentDescription = description
+            if (active) selected = true
+        }
             .clickable(role = Role.Button, enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        val color = MaterialTheme.colorScheme.onSurfaceVariant
+        val color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
         WorkspaceIcon(glyph, Modifier.size(18.dp), if (enabled) color else color.copy(alpha = 0.38f))
     }
 }

@@ -18,7 +18,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -39,6 +38,7 @@ internal data class FileRequest(val action: FileAction, val entry: TreeEntry? = 
 internal fun FileTreeList(
     entries: List<TreeEntry>,
     currentPath: String?,
+    dark: Boolean,
     onOpen: (String) -> Unit,
     modifier: Modifier = Modifier,
     viewModel: ReaderViewModel,
@@ -140,7 +140,7 @@ internal fun FileTreeList(
                         }
                         val tint = when (glyph) {
                             WorkspaceGlyph.FOLDER -> MaterialTheme.colorScheme.primary
-                            WorkspaceGlyph.DIAGRAM -> if (isSystemInDarkTheme()) Color(0xFF5CCDBE) else Color(0xFF14796F)
+                            WorkspaceGlyph.DIAGRAM -> if (dark) Color(0xFF5CCDBE) else Color(0xFF14796F)
                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                         }
                         WorkspaceIcon(glyph, Modifier.size(15.dp), tint)

@@ -54,6 +54,7 @@ internal fun ReaderItemView(
     callbacks: ReaderCallbacks,
     modifier: Modifier = Modifier,
     sourceHighlight: IntRange? = null,
+    measureSource: Int? = null,
     onSourceLineMeasured: ((Int) -> Unit)? = null,
 ) {
     when (item) {
@@ -64,10 +65,11 @@ internal fun ReaderItemView(
             palette = palette,
             renderBridge = renderBridge,
             notePath = notePath,
-            onLink = callbacks.onLink,
+            onLink = { callbacks.onLink(it, notePath, engineText) },
             onTag = callbacks.onTag,
             modifier = modifier,
             sourceHighlight = sourceHighlight,
+            measureSource = measureSource,
             onSourceLineMeasured = onSourceLineMeasured,
         )
         is TableItem -> TableBlockView(
