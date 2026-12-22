@@ -536,7 +536,7 @@ impl WindowInner {
                 tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
             }
         }
-        let (highlight, reading, view, buffer, offsets) = {
+        let (highlight, reading, view, buffer, offsets, tab_id, open_generation) = {
             let state = self.state.borrow();
             let Some(tab) = state.tabs.get(path) else {
                 return;
@@ -556,12 +556,30 @@ impl WindowInner {
                 tab.edit_view.clone(),
                 tab.edit_buffer.clone(),
                 offsets,
+                tab.tab_id,
+                state.vault_open_gen,
             )
         };
         let (start, end, cursor) = offsets;
         if let Some(reading) = reading {
             self.restore_note_pane_focus(self.center_splits.focused_pane.get());
             reading.scroll_to_source_utf16(start);
+            super::outline::schedule_reading_scroll_restore(
+                Rc::downgrade(self),
+                tab_id,
+                open_generation,
+                reading.surface_id(),
+                super::reading_layout::ReadingScrollTarget::Anchor(
+                    super::mode_anchor::ModeSwitchAnchor {
+                        source_utf16: start,
+                        viewport_offset_y: if start == 0 { 0.0 } else { 12.0 },
+                    },
+                ),
+                reading.scroll_token(),
+                0.0,
+                0,
+                12,
+            );
             let (tags, cards) = reading.source_highlight_targets(start, end);
             highlight.show(tags, cards);
         } else {

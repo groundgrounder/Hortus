@@ -189,6 +189,17 @@ fn l32_a1_reading_and_editor_links_cross_splits_and_clear_highlight() {
         };
         window.close_note_page(&page);
         assert!(pump_until(WAIT, || highlight.upgrade().is_none()));
+        put_note(window, "New target.txt", &target);
+        window.follow_source_link(
+            "docs/Source.md",
+            SourceLink::Markdown("../New%20target.txt#L44".into()),
+        );
+        wait_for_note(window, "New target.txt");
+        assert!(pump_until(WAIT, || {
+            let state = window.state.borrow();
+            let tab = &state.tabs["New target.txt"];
+            tab.source_highlight.is_active() && tab.reading_scrolled.vadjustment().value() > 200.0
+        }));
         close_test_window(win);
     });
 }
