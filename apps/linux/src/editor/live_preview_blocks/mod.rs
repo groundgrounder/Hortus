@@ -302,6 +302,7 @@ struct LivePreviewBlocksInner {
     repositioning: Cell<bool>,
     pending_preparation: Rc<()>,
     tall_scroll_pending: Cell<bool>,
+    last_gtk418_overlay_vis_y: Cell<Option<i32>>,
     viewport_anchor: RefCell<Rc<super::viewport_anchor::EditViewportAnchor>>,
     pause_cursor_reflow: RefCell<Option<PauseCursorReflow>>,
 }
@@ -470,6 +471,7 @@ impl LivePreviewBlocksController {
                 repositioning: Cell::new(false),
                 pending_preparation: Rc::default(),
                 tall_scroll_pending: Cell::new(false),
+                last_gtk418_overlay_vis_y: Cell::new(None),
                 viewport_anchor: RefCell::new(Rc::default()),
                 pause_cursor_reflow: RefCell::new(None),
             }),
@@ -3005,6 +3007,7 @@ impl LivePreviewBlocksController {
         // Coordinate queries run after the pad changes have reached the layout.
         let mut safe_h = 0;
         let mut safe_w = 0;
+        let mut moved_or_added = false;
         let mut positions = Vec::with_capacity(measurements.len());
         for (id, first, height, top_gap, _, slot, last_pos) in measurements {
             let first_iter = buffer
@@ -3025,12 +3028,14 @@ impl LivePreviewBlocksController {
                     #[cfg(test)]
                     BLOCK_MOVE_OVERLAY_COUNT.with(|c| c.set(c.get() + 1));
                     view.move_overlay(&slot, pos.0, pos.1);
+                    moved_or_added = true;
                 }
             } else {
                 if slot.parent().is_some() {
                     slot.unparent();
                 }
                 view.add_overlay(&slot, pos.0, pos.1);
+                moved_or_added = true;
             }
             safe_w = safe_w.max(col_x + effective_w + 2);
             safe_h = safe_h.max(height.min(if max_vh > 0 { max_vh } else { 236 }) + 4);
@@ -3058,6 +3063,7 @@ impl LivePreviewBlocksController {
         }
 
         inner.repositioning.set(false);
+        Self::queue_resize_overlay_container_for_gtk418(inner, moved_or_added);
         inner.viewport_anchor.borrow().settle_soon();
         Self::queue_overlay_draw(inner);
         Self::queue_floating_bar_reposition(inner);
@@ -3254,23 +3260,55 @@ impl LivePreviewBlocksController {
         glib::idle_add_local_once(move || {
             if let Some(inner) = weak.upgrade() {
                 inner.tall_scroll_pending.set(false);
-                Self::sync_tall_blocks_for_scroll(&inner);
+                let moved = Self::sync_tall_blocks_for_scroll(&inner);
+                Self::queue_resize_overlay_container_for_gtk418(&inner, moved);
                 Self::queue_floating_bar_reposition(&inner);
             }
         });
     }
 
-    fn sync_tall_blocks_for_scroll(inner: &Rc<LivePreviewBlocksInner>) {
-        if inner.repositioning.get() {
+    fn queue_resize_overlay_container_for_gtk418(inner: &Rc<LivePreviewBlocksInner>, force: bool) {
+        if !(gtk4::major_version() == 4 && gtk4::minor_version() < 20) {
             return;
         }
         let Some(view) = inner.view.upgrade() else {
             return;
         };
+        let vis_y = view.visible_rect().y();
+        let prev = inner.last_gtk418_overlay_vis_y.get();
+        if !force && prev == Some(vis_y) {
+            return;
+        }
+        let overlay_parent = {
+            let Ok(st) = inner.state.try_borrow() else {
+                return;
+            };
+            st.blocks
+                .iter()
+                .find_map(|b| find_overlay_container(&view, &b.slot))
+                .or_else(|| {
+                    st.free_slots
+                        .iter()
+                        .find_map(|slot| find_overlay_container(&view, slot))
+                })
+        };
+        if let Some(parent) = overlay_parent {
+            inner.last_gtk418_overlay_vis_y.set(Some(vis_y));
+            parent.queue_resize();
+        }
+    }
+
+    fn sync_tall_blocks_for_scroll(inner: &Rc<LivePreviewBlocksInner>) -> bool {
+        if inner.repositioning.get() {
+            return false;
+        }
+        let Some(view) = inner.view.upgrade() else {
+            return false;
+        };
         let visible = view.visible_rect();
         let (viewport_h, blocks) = {
             let Ok(st) = inner.state.try_borrow() else {
-                return;
+                return false;
             };
             (
                 st.viewport_h,
@@ -3296,7 +3334,7 @@ impl LivePreviewBlocksController {
         };
         let max_height = block_viewport_height(height);
         if max_height == 0 {
-            return;
+            return false;
         }
         let x = view.left_margin().max(0);
         let mut moved = Vec::new();
@@ -3321,7 +3359,9 @@ impl LivePreviewBlocksController {
                     block.last_pos = Some(position);
                 }
             }
+            return true;
         }
+        false
     }
 
     fn schedule_reposition_inner(inner: &Rc<LivePreviewBlocksInner>) {
@@ -4519,6 +4559,13 @@ fn close_and_unparent_popover(pop: &gtk4::Popover) {
     }
 }
 
+fn find_overlay_container(view: &gtk4::TextView, slot: &LiveBlockSlot) -> Option<gtk4::Widget> {
+    let view_widget: &gtk4::Widget = view.upcast_ref();
+    let parent = slot.parent()?;
+    (parent.parent().as_ref() == Some(view_widget) && parent.type_().name() == "GtkTextViewChild")
+        .then_some(parent)
+}
+
 /// 彻底卸载 `GtkTextView::add_overlay` 内部的 `GtkTextViewChild` 覆盖层容器：
 /// GTK4 4.22 中 `gtk_text_view_remove(view, overlay_child)` 对直接子块会告警不移除，
 /// 传入其内部容器 `GtkTextViewChild` 会由 GTK 原生完整触发 `gtk_text_view_child_dispose` 零告警清理全部覆盖控件。
@@ -4527,17 +4574,14 @@ fn detach_overlay_container(
     blocks: &mut [ManagedBlock],
     free_slots: &mut Vec<LiveBlockSlot>,
 ) {
-    let view_widget: &gtk4::Widget = view.upcast_ref();
-    let find_overlay = |slot: &LiveBlockSlot| {
-        let parent = slot.parent()?;
-        (parent.parent().as_ref() == Some(view_widget)
-            && parent.type_().name() == "GtkTextViewChild")
-            .then_some(parent)
-    };
     let overlay_parent = blocks
         .iter()
-        .find_map(|b| find_overlay(&b.slot))
-        .or_else(|| free_slots.iter().find_map(find_overlay));
+        .find_map(|b| find_overlay_container(view, &b.slot))
+        .or_else(|| {
+            free_slots
+                .iter()
+                .find_map(|s| find_overlay_container(view, s))
+        });
     if let Some(parent) = overlay_parent {
         view.remove(&parent);
         drop(parent);

@@ -28,6 +28,34 @@ pub(crate) struct GtkLogGuard {
     handlers: Vec<(&'static str, glib::LogHandlerId)>,
 }
 
+fn is_known_gtk418_upstream_warning(domain: &str, level: glib::LogLevel, message: &str) -> bool {
+    is_known_gtk418_warning_for_version(
+        gtk4::major_version(),
+        gtk4::minor_version(),
+        domain,
+        level,
+        message,
+    )
+}
+
+fn is_known_gtk418_warning_for_version(
+    major: u32,
+    minor: u32,
+    domain: &str,
+    level: glib::LogLevel,
+    message: &str,
+) -> bool {
+    if major != 4 || minor >= 20 {
+        return false;
+    }
+    if domain != "Gtk" || level != glib::LogLevel::Warning {
+        return false;
+    }
+    message.starts_with("Broken accounting of active state for widget ")
+        || (message.starts_with("Trying to snapshot GtkGizmo ")
+            && message.ends_with(" without a current allocation"))
+}
+
 impl GtkLogGuard {
     pub(crate) fn install() -> Self {
         let messages = Arc::new(Mutex::new(Vec::new()));
@@ -47,16 +75,18 @@ impl GtkLogGuard {
                         field("GLIB_DOMAIN").filter(|domain| LOG_DOMAINS.contains(domain))
                     {
                         let message = field("MESSAGE").unwrap_or_default();
-                        let mut listeners = STRUCTURED_LOGS.lock().unwrap();
-                        listeners.retain(|listener| {
-                            let Some(sink) = listener.upgrade() else {
-                                return false;
-                            };
-                            sink.lock()
-                                .unwrap()
-                                .push(format!("[{domain}:{level:?}] {message}"));
-                            true
-                        });
+                        if !is_known_gtk418_upstream_warning(domain, level, message) {
+                            let mut listeners = STRUCTURED_LOGS.lock().unwrap();
+                            listeners.retain(|listener| {
+                                let Some(sink) = listener.upgrade() else {
+                                    return false;
+                                };
+                                sink.lock()
+                                    .unwrap()
+                                    .push(format!("[{domain}:{level:?}] {message}"));
+                                true
+                            });
+                        }
                     }
                 }
                 glib::log_writer_default(level, fields)
@@ -74,7 +104,11 @@ impl GtkLogGuard {
             let sink = Arc::clone(&messages);
             let id =
                 glib::log_set_handler(Some(domain), levels, false, false, move |dom, lvl, msg| {
-                    let text = format!("[{}:{lvl:?}] {msg}", dom.unwrap_or(""));
+                    let dom_name = dom.unwrap_or("");
+                    if is_known_gtk418_upstream_warning(dom_name, lvl, msg) {
+                        return;
+                    }
+                    let text = format!("[{dom_name}:{lvl:?}] {msg}");
                     if let Ok(mut guard) = sink.lock() {
                         guard.push(text);
                     }
@@ -533,4 +567,66 @@ fn read_xauth_counted(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     let out = data[*pos..*pos + len].to_vec();
     *pos += len;
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gtk418_warning_exemption_is_strictly_version_and_prefix_scoped() {
+        let active_msg = "Broken accounting of active state for widget 0x1234(GtkBox)";
+        let gizmo_msg = "Trying to snapshot GtkGizmo 0x5678 without a current allocation";
+        assert!(is_known_gtk418_warning_for_version(
+            4,
+            18,
+            "Gtk",
+            glib::LogLevel::Warning,
+            active_msg
+        ));
+        assert!(is_known_gtk418_warning_for_version(
+            4,
+            18,
+            "Gtk",
+            glib::LogLevel::Warning,
+            gizmo_msg
+        ));
+        // GTK 4.20+ 必须严格零告警，绝不豁免
+        assert!(!is_known_gtk418_warning_for_version(
+            4,
+            20,
+            "Gtk",
+            glib::LogLevel::Warning,
+            active_msg
+        ));
+        assert!(!is_known_gtk418_warning_for_version(
+            4,
+            22,
+            "Gtk",
+            glib::LogLevel::Warning,
+            gizmo_msg
+        ));
+        // Critical/其他域/任意其他 Gtk Warning 均绝不豁免
+        assert!(!is_known_gtk418_warning_for_version(
+            4,
+            18,
+            "Gtk",
+            glib::LogLevel::Critical,
+            active_msg
+        ));
+        assert!(!is_known_gtk418_warning_for_version(
+            4,
+            18,
+            "GLib",
+            glib::LogLevel::Warning,
+            active_msg
+        ));
+        assert!(!is_known_gtk418_warning_for_version(
+            4,
+            18,
+            "Gtk",
+            glib::LogLevel::Warning,
+            "Some other Gtk warning"
+        ));
+    }
 }
