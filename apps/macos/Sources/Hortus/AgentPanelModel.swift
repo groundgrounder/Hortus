@@ -727,7 +727,7 @@ final class AgentPanelModel {
     @ObservationIgnored var silentApiModelsRefreshEnabled = true
     @ObservationIgnored var runtimeFactory: any AgentRuntimeFactory = ProductionAgentRuntimeFactory()
     @ObservationIgnored var apiRuntimeFactory: any AgentApiRuntimeFactory = ProductionAgentApiRuntimeFactory()
-    @ObservationIgnored var apiSecrets: any AgentApiSecretStore = KeychainAgentApiSecretStore()
+    @ObservationIgnored var apiSecrets: any AgentApiSecretStore = FileAgentApiSecretStore.shared
     @ObservationIgnored var hortusCLIOverride: HortusCLIOverride = .automatic
     @ObservationIgnored var loginPathOverride: String?
     @ObservationIgnored var loginProxyEnvironmentOverride: [String: String]?
@@ -1568,26 +1568,38 @@ final class AgentPanelModel {
         if let apiProfiles {
             self.apiProfiles = apiProfiles
             var persistedChanged = false
+            var selectedConnectionChanged = false
             for next in apiProfiles {
-                guard let prev = previousApiByID[next.id], var entry = persistedControlsByProfile[next.id] else { continue }
-                let connectionChanged = prev.format != next.format || prev.baseUrl != next.baseUrl
-                if connectionChanged || prev.model != next.model {
+                guard let prev = previousApiByID[next.id] else { continue }
+                let endpointChanged = prev.format != next.format || prev.baseUrl != next.baseUrl
+                let connectionChanged = endpointChanged
+                    || prev.proxyMode != next.proxyMode
+                    || prev.proxyUrl != next.proxyUrl
+                if connectionChanged && next.id == previousID {
+                    selectedConnectionChanged = true
+                }
+                if endpointChanged {
+                    apiModelsByProfile.removeValue(forKey: next.id)
+                }
+                guard var entry = persistedControlsByProfile[next.id] else { continue }
+                if endpointChanged || prev.model != next.model {
                     entry.modelId = nil
                     entry.displayName = nil
                     persistedChanged = true
                 }
-                if connectionChanged || prev.reasoningEffort != next.reasoningEffort {
+                if endpointChanged || prev.reasoningEffort != next.reasoningEffort {
                     entry.thoughtLevelId = nil
                     persistedChanged = true
-                }
-                if connectionChanged {
-                    apiModelsByProfile.removeValue(forKey: next.id)
                 }
                 if entry.modelId == nil && entry.thoughtLevelId == nil {
                     persistedControlsByProfile.removeValue(forKey: next.id)
                 } else {
                     persistedControlsByProfile[next.id] = entry
                 }
+            }
+            if selectedConnectionChanged {
+                cancelApiModelsRefresh()
+                cancelSilentApiModelsRefresh()
             }
             if persistedChanged {
                 savePersistedControls()

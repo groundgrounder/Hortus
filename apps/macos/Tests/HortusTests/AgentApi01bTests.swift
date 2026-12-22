@@ -370,7 +370,7 @@ struct AgentApi01bTests {
         try await Self.wait { model.api.probe != nil }
         model.api.recordKeyReadError(AgentApiSecretError.unavailable)
         #expect(model.api.probe == nil)
-        #expect(model.api.requestError == L10n.string("Could not access the API key in Keychain."))
+        #expect(model.api.requestError == L10n.string("Could not access the saved API key."))
 
         model.fetchApiModels()
         try await Self.wait { model.api.models != nil || model.api.modelsError != nil }
@@ -816,6 +816,194 @@ struct AgentApi01bTests {
         try await Self.wait { !panel1.refreshingApiModels }
         #expect(panel1.errorMessage == L10n.string("Authentication failed. Check the API key and try again."))
         #expect(panel1.availableModels.map(\.id) == expectedRefreshed)
+    }
+
+    @Test func fileSecretStorePermissionsRoundTripAndRejectsSymlinkOrDirectory() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hortus-secret-store-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeDir = root.appendingPathComponent("Hortus", isDirectory: true)
+        let storeFile = storeDir.appendingPathComponent("api-keys.json", isDirectory: false)
+        let store = FileAgentApiSecretStore(fileURL: storeFile)
+
+        #expect(!store.hasKey(profileID: "p1"))
+        #expect(try store.readKey(profileID: "p1") == nil)
+        try store.deleteKey(profileID: "p1")
+        #expect(!FileManager.default.fileExists(atPath: storeDir.path))
+
+        try store.saveKey("first-secret", profileID: "p1")
+        var dirStat = stat()
+        #expect(lstat(storeDir.path, &dirStat) == 0)
+        #expect((dirStat.st_mode & S_IFMT) == S_IFDIR)
+        #expect((dirStat.st_mode & 0o777) == 0o700)
+        var fileStat = stat()
+        #expect(lstat(storeFile.path, &fileStat) == 0)
+        #expect((fileStat.st_mode & S_IFMT) == S_IFREG)
+        #expect((fileStat.st_mode & 0o777) == 0o600)
+        #expect(store.hasKey(profileID: "p1"))
+        #expect(try store.readKey(profileID: "p1") == "first-secret")
+
+        let entries = try FileManager.default.contentsOfDirectory(atPath: storeDir.path)
+        #expect(entries == ["api-keys.json"])
+        let raw = try Data(contentsOf: storeFile)
+        let json = try #require(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        #expect(json["version"] as? Int == 1)
+        #expect((json["keys"] as? [String: String])?["p1"] == "first-secret")
+
+        #expect(chmod(storeDir.path, 0o755) == 0)
+        try store.saveKey("updated-secret", profileID: "p1")
+        try store.saveKey("second-secret", profileID: "p2")
+        #expect(lstat(storeDir.path, &dirStat) == 0)
+        #expect((dirStat.st_mode & 0o777) == 0o700)
+        #expect(lstat(storeFile.path, &fileStat) == 0)
+        #expect((fileStat.st_mode & 0o777) == 0o600)
+
+        let reloaded = FileAgentApiSecretStore(fileURL: storeFile)
+        #expect(try reloaded.readKey(profileID: "p1") == "updated-secret")
+        #expect(try reloaded.readKey(profileID: "p2") == "second-secret")
+
+        try reloaded.deleteKey(profileID: "p1")
+        try reloaded.deleteKey(profileID: "missing")
+        #expect(!reloaded.hasKey(profileID: "p1"))
+        #expect(try reloaded.readKey(profileID: "p1") == nil)
+        #expect(try reloaded.readKey(profileID: "p2") == "second-secret")
+        #expect(lstat(storeFile.path, &fileStat) == 0)
+        #expect((fileStat.st_mode & 0o777) == 0o600)
+
+        let symlinkDir = root.appendingPathComponent("symlink-case", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let victimFile = root.appendingPathComponent("victim.txt", isDirectory: false)
+        try "original".write(to: victimFile, atomically: true, encoding: .utf8)
+        let symlinkURL = symlinkDir.appendingPathComponent("api-keys.json", isDirectory: false)
+        #expect(symlink(victimFile.path, symlinkURL.path) == 0)
+        let symlinkStore = FileAgentApiSecretStore(fileURL: symlinkURL)
+        #expect(!symlinkStore.hasKey(profileID: "p1"))
+        do { _ = try symlinkStore.readKey(profileID: "p1"); Issue.record("Expected unavailable for symlink read") }
+        catch AgentApiSecretError.unavailable {}
+        do { try symlinkStore.saveKey("bad", profileID: "p1"); Issue.record("Expected unavailable for symlink save") }
+        catch AgentApiSecretError.unavailable {}
+        do { try symlinkStore.deleteKey(profileID: "p1"); Issue.record("Expected unavailable for symlink delete") }
+        catch AgentApiSecretError.unavailable {}
+        #expect(try String(contentsOf: victimFile, encoding: .utf8) == "original")
+
+        let dirTargetParent = root.appendingPathComponent("dir-case", isDirectory: true)
+        let dirTargetURL = dirTargetParent.appendingPathComponent("api-keys.json", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirTargetURL, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let dirTargetStore = FileAgentApiSecretStore(fileURL: dirTargetURL)
+        #expect(!dirTargetStore.hasKey(profileID: "p1"))
+        do { _ = try dirTargetStore.readKey(profileID: "p1"); Issue.record("Expected unavailable for directory read") }
+        catch AgentApiSecretError.unavailable {}
+        do { try dirTargetStore.saveKey("bad", profileID: "p1"); Issue.record("Expected unavailable for directory save") }
+        catch AgentApiSecretError.unavailable {}
+        do { try dirTargetStore.deleteKey(profileID: "p1"); Issue.record("Expected unavailable for directory delete") }
+        catch AgentApiSecretError.unavailable {}
+
+        let outsideDir = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let parentLink = root.appendingPathComponent("linked-parent", isDirectory: false)
+        #expect(symlink(outsideDir.path, parentLink.path) == 0)
+        let parentLinkStore = FileAgentApiSecretStore(fileURL: parentLink.appendingPathComponent("api-keys.json"))
+        do { _ = try parentLinkStore.readKey(profileID: "p1"); Issue.record("Expected unavailable for symlink parent read") }
+        catch AgentApiSecretError.unavailable {}
+        do { try parentLinkStore.saveKey("bad", profileID: "p1"); Issue.record("Expected unavailable for symlink parent save") }
+        catch AgentApiSecretError.unavailable {}
+        do { try parentLinkStore.deleteKey(profileID: "p1"); Issue.record("Expected unavailable for symlink parent delete") }
+        catch AgentApiSecretError.unavailable {}
+
+        let corruptURL = root.appendingPathComponent("corrupt/api-keys.json", isDirectory: false)
+        try FileManager.default.createDirectory(at: corruptURL.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try "{not-json".write(to: corruptURL, atomically: true, encoding: .utf8)
+        let corruptStore = FileAgentApiSecretStore(fileURL: corruptURL)
+        do {
+            _ = try corruptStore.readKey(profileID: "p1")
+            Issue.record("Expected unavailable for corrupt file")
+        } catch let error as AgentApiSecretError {
+            #expect(!String(describing: error).contains(corruptURL.path))
+        }
+    }
+
+    @Test func syncProfilesCancelsInFlightRefreshOnConnectionChanges() async throws {
+        let standardControlsBefore = UserDefaults.standard.data(forKey: AgentPanelModel.profileControlsDefaultsKey)
+        let standardModelsBefore = UserDefaults.standard.data(forKey: ApplicationWorkspace.apiModelsByProfileDefaultsKey)
+        defer {
+            #expect(UserDefaults.standard.data(forKey: AgentPanelModel.profileControlsDefaultsKey) == standardControlsBefore)
+            #expect(UserDefaults.standard.data(forKey: ApplicationWorkspace.apiModelsByProfileDefaultsKey) == standardModelsBefore)
+        }
+
+        let fixture = try Fixture([
+            ["delay_ms": 250, "body": #"{"data":[{"id":"stale-url-model"}]}"#, "expect_path": "/v1/models"],
+            ["delay_ms": 250, "body": #"{"data":[{"id":"stale-proxy-model"}]}"#, "expect_path": "/v1/models"],
+            ["delay_ms": 250, "body": #"{"data":[{"id":"stale-format-model"}]}"#, "expect_path": "/v1/models"],
+            ["delay_ms": 250, "body": #"{"data":[{"id":"stale-proxy-url-model"}]}"#, "expect_path": "/v1/models"],
+        ])
+        defer { fixture.cleanup() }
+
+        let baseProfile = ApiAgentProfileInfo(
+            id: "api-cancel",
+            name: "Primary",
+            format: .openAi,
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-5.2",
+            proxyMode: .follow,
+            proxyUrl: nil,
+            proxyProfile: nil,
+            reasoningEffort: nil,
+            temperature: nil,
+            maxTokens: nil,
+            maxSteps: nil
+        )
+        let panel = try await fixture.panel(profile: baseProfile, key: "test-key")
+
+        let proxyChanged = ApiAgentProfileInfo(
+            id: baseProfile.id, name: baseProfile.name, format: baseProfile.format,
+            baseUrl: baseProfile.baseUrl, model: baseProfile.model,
+            proxyMode: .forceDirect, proxyUrl: nil, proxyProfile: nil,
+            reasoningEffort: nil, temperature: nil, maxTokens: nil, maxSteps: nil
+        )
+        let proxyURLChanged = ApiAgentProfileInfo(
+            id: baseProfile.id, name: baseProfile.name, format: baseProfile.format,
+            baseUrl: baseProfile.baseUrl, model: baseProfile.model,
+            proxyMode: .forceProxy, proxyUrl: "http://127.0.0.1:7890", proxyProfile: nil,
+            reasoningEffort: nil, temperature: nil, maxTokens: nil, maxSteps: nil
+        )
+        let formatChanged = ApiAgentProfileInfo(
+            id: baseProfile.id, name: baseProfile.name, format: .anthropic,
+            baseUrl: baseProfile.baseUrl, model: baseProfile.model,
+            proxyMode: .forceProxy, proxyUrl: "http://127.0.0.1:7890", proxyProfile: nil,
+            reasoningEffort: nil, temperature: nil, maxTokens: nil, maxSteps: nil
+        )
+        let urlChanged = ApiAgentProfileInfo(
+            id: baseProfile.id, name: baseProfile.name, format: .anthropic,
+            baseUrl: "https://example.invalid/v1", model: baseProfile.model,
+            proxyMode: .forceProxy, proxyUrl: "http://127.0.0.1:7890", proxyProfile: nil,
+            reasoningEffort: nil, temperature: nil, maxTokens: nil, maxSteps: nil
+        )
+
+        let steps: [(ApiAgentProfileInfo, String)] = [
+            (proxyChanged, "stale-url-model"),
+            (proxyURLChanged, "stale-proxy-model"),
+            (formatChanged, "stale-format-model"),
+            (urlChanged, "stale-proxy-url-model"),
+        ]
+        var expectedCalls = 0
+        for (nextProfile, staleModel) in steps {
+            expectedCalls += 1
+            panel.refreshApiModels()
+            #expect(panel.refreshingApiModels)
+            try await Self.wait { fixture.factory.calls == expectedCalls }
+            panel.syncProfiles([], apiProfiles: [nextProfile], defaultProfile: nextProfile.id)
+            #expect(!panel.refreshingApiModels)
+            try await Task.sleep(for: .milliseconds(320))
+            #expect(!panel.availableModels.map(\.id).contains(staleModel))
+            #expect(panel.errorMessage == nil)
+        }
     }
 
     private static func text(_ panel: AgentPanelModel) -> String {

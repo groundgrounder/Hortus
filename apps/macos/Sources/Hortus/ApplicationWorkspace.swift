@@ -108,7 +108,7 @@ final class ApplicationWorkspace {
     @ObservationIgnored let userDefaults: UserDefaults
 
     init(userDefaults: UserDefaults = .standard,
-         agentApiSecrets: any AgentApiSecretStore = KeychainAgentApiSecretStore()) {
+         agentApiSecrets: any AgentApiSecretStore = FileAgentApiSecretStore.shared) {
         self.userDefaults = userDefaults
         self.agentApiSecrets = agentApiSecrets
         showToolbarLabels = userDefaults.bool(forKey: Self.showToolbarLabelsDefaultsKey)

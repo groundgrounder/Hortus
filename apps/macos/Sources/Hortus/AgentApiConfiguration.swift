@@ -74,7 +74,7 @@ enum AgentApiConfiguration {
 
     @MainActor static func errorMessage(_ error: Error) -> String {
         if error is AgentApiSecretError {
-            return L10n.string("Could not access the API key in Keychain.")
+            return L10n.string("Could not access the saved API key.")
         }
         if let kind = AgentProtocolBridge.errorKind(of: error) {
             return errorMessage(kind)
