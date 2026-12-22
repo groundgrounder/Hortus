@@ -316,7 +316,13 @@ fn l32_a2_mermaid_nodes_from_reading_focus_and_live_preview() {
                 .unwrap()
                 .clone()
         };
-        diagram_click(card.node_point_for_test("D").unwrap());
+        let (canvas, x, y) = card.node_point_for_test("D").unwrap();
+        let mut mouse = XTestClient::connect();
+        let (screen_x, screen_y) = mouse.widget_point_to_root(&canvas, x, y);
+        mouse.click_at(screen_x, screen_y, pump_ms);
+        assert!(!window.state.borrow().tabs["Diagrams.md"].editing);
+        pump_ms(420);
+        diagram_click((canvas, x, y));
         assert!(pump_until(WAIT, || source_line(window, "Diagrams.md", 16)));
         assert!(window.state.borrow().tabs["Diagrams.md"].editing);
 

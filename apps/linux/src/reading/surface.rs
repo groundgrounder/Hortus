@@ -1487,6 +1487,37 @@ impl InlineMarkdownSurface {
     }
 
     #[cfg(test)]
+    pub(crate) fn click_markdown_link(&self, label: &str) -> bool {
+        self.segments.borrow().iter().any(|segment| {
+            let ReadingSegment::Text(text) = segment else {
+                return false;
+            };
+            let raw = text
+                .buffer
+                .slice(&text.buffer.start_iter(), &text.buffer.end_iter(), true);
+            let Some(byte) = raw.find(label) else {
+                return false;
+            };
+            let offset = raw[..byte].chars().count() as i32;
+            if !text.link_spans.iter().any(|span| {
+                (span.char_start..span.char_end).contains(&offset)
+                    && matches!(span.action, LinkAction::ExternalUrl(_))
+            }) {
+                return false;
+            }
+            let rect = text.view.iter_location(&text.buffer.iter_at_offset(offset));
+            let (x, y) = text.view.buffer_to_window_coords(
+                gtk4::TextWindowType::Widget,
+                rect.x() + rect.width().max(2) / 2,
+                rect.y() + rect.height().max(2) / 2,
+            );
+            text.link_dispatcher.as_ref().is_some_and(|dispatcher| {
+                dispatcher.activate_at_point(&text.view, f64::from(x), f64::from(y))
+            })
+        })
+    }
+
+    #[cfg(test)]
     pub fn click_tag(&self, tag_name: &str) -> bool {
         let needle = tag_name.trim_start_matches('#');
         for seg in self.segments.borrow().iter() {

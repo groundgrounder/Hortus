@@ -530,6 +530,7 @@ fn rich_sample_markdown() -> &'static str {
     concat!(
         "## Native Pipeline Summary\n\n",
         "- Direct memory parsing for [[Target]] and #architecture\n",
+        "- [Jump to source](Target.md#L3)\n",
         "- Inline math $E = mc^2$ with **bold** and `inline_code`\n\n",
         "```rust\n",
         "fn render_native(width: f64) -> f64 {\n",
@@ -662,6 +663,17 @@ fn l27b_a1_in_memory_rich_rendering_blocks_wikilink_and_zero_temp_files() {
                     }),
                     "clicking [[Target]] in assistant reply must open Target.md"
                 );
+                assert!(surface.click_markdown_link("Jump to source"));
+                assert!(pump_until(4000, || {
+                    win.inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("Target.md")
+                        .is_some_and(|tab| {
+                            tab.source_highlight.is_active() && !tab.edit_state.borrow().dirty
+                        })
+                }));
 
                 // 点击 #architecture 路由到标签面板。
                 assert!(surface.click_tag("architecture"));
