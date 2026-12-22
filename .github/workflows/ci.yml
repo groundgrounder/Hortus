@@ -82,9 +82,15 @@ jobs:
             libglib2.0-dev \
             librsvg2-common \
             webp-pixbuf-loader \
+            fontconfig \
+            fonts-dejavu-core \
+            fonts-liberation \
+            fonts-noto-core \
+            fonts-noto-cjk \
             gsettings-desktop-schemas \
             adwaita-icon-theme \
             hicolor-icon-theme
+          fc-cache -f
 
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

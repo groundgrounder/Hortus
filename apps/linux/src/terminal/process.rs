@@ -71,7 +71,8 @@ pub fn user_shell_program() -> String {
     resolve_shell_program(env_shell.as_deref())
 }
 
-/// 带超时的子进程标准输出读取：超时后主动 `kill()` 并 `wait()` 回收，避免启动阻塞。
+/// 带超时的子进程标准输出读取：Unix 下为子进程建立独立进程组，超时或出错时向整组发 `SIGKILL`
+/// 并回收直接子进程，避免 Shell 衍生子命令继续持有 stdout 写端导致阻塞。
 pub fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: std::time::Duration,
@@ -80,6 +81,11 @@ pub fn run_command_with_timeout(
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().ok()?;
     let reader = child.stdout.take().map(|mut stdout| {
         std::thread::spawn(move || {
@@ -99,8 +105,7 @@ pub fn run_command_with_timeout(
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_process_group_and_wait(&mut child);
                     if let Some(handle) = reader {
                         let _ = handle.join();
                     }
@@ -109,8 +114,7 @@ pub fn run_command_with_timeout(
                 std::thread::sleep(std::time::Duration::from_millis(15));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process_group_and_wait(&mut child);
                 if let Some(handle) = reader {
                     let _ = handle.join();
                 }
@@ -118,6 +122,22 @@ pub fn run_command_with_timeout(
             }
         }
     }
+}
+
+fn kill_child_process_group_and_wait(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = i32::try_from(child.id()) {
+            unsafe {
+                let self_pgid = libc::getpgid(0);
+                if should_signal_pgid(pgid, self_pgid) {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub const PROXY_ENV_KEYS: [&str; 8] = [
@@ -518,7 +538,38 @@ mod tests {
         let slow_out =
             run_command_with_timeout(&mut slow_cmd, std::time::Duration::from_millis(120));
         assert!(slow_out.is_none());
-        assert!(started.elapsed() < std::time::Duration::from_millis(1000));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1000),
+            "sh -c 'sleep 5' should be reaped within 1s, took {:?}",
+            started.elapsed()
+        );
+
+        let pid_file = tempfile::NamedTempFile::new().expect("pidfile");
+        let bg_started = std::time::Instant::now();
+        let mut bg_cmd = Command::new("/bin/sh");
+        bg_cmd.env("HORTUS_TEST_PID_FILE", pid_file.path());
+        bg_cmd.args(["-c", "sleep 5 & echo $! > \"$HORTUS_TEST_PID_FILE\"; wait"]);
+        let bg_out = run_command_with_timeout(&mut bg_cmd, std::time::Duration::from_millis(120));
+        assert!(bg_out.is_none());
+        assert!(
+            bg_started.elapsed() < std::time::Duration::from_millis(1000),
+            "sh -c 'sleep 5 & wait' should be reaped within 1s, took {:?}",
+            bg_started.elapsed()
+        );
+        let sleep_pid: i32 = std::fs::read_to_string(pid_file.path())
+            .expect("read sleep pid file")
+            .trim()
+            .parse()
+            .expect("parse sleep pid");
+        assert!(sleep_pid > 0);
+        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while is_pid_alive(sleep_pid) && std::time::Instant::now() < reap_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !is_pid_alive(sleep_pid),
+            "descendant sleep process {sleep_pid} should be killed on timeout"
+        );
     }
 
     #[cfg(unix)]
