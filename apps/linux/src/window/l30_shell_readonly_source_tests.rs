@@ -1619,10 +1619,11 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                     "folder HeaderBar must only contain primary menu button (no dock + buttons)"
                 );
                 let mut toggle_buttons = Vec::new();
+                let sides = win.inner.chrome.sides.as_ref().unwrap();
                 for slot in [
-                    &win.inner.chrome.left_chrome_slot,
+                    &sides[0].row,
                     &win.inner.center_splits.focused().bar.row,
-                    &win.inner.chrome.right_chrome_slot,
+                    &sides[1].row,
                 ] {
                     find_descendants_matching(
                         slot.upcast_ref(),

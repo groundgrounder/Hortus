@@ -47,6 +47,19 @@ fn walk(root: &gtk4::Widget, visitor: &mut impl FnMut(&gtk4::Widget)) {
     }
 }
 
+fn find_toggle(root: &gtk4::Widget, icon: &str) -> gtk4::ToggleButton {
+    let mut found = None;
+    walk(root, &mut |w| {
+        if found.is_none()
+            && let Some(btn) = w.downcast_ref::<gtk4::ToggleButton>()
+            && btn.icon_name().as_deref() == Some(icon)
+        {
+            found = Some(btn.clone());
+        }
+    });
+    found.unwrap_or_else(|| panic!("missing toggle button with icon {icon}"))
+}
+
 fn check_slots(win: &HortusWindow) {
     let w = &win.inner;
     let chrome = &w.chrome;
@@ -57,15 +70,14 @@ fn check_slots(win: &HortusWindow) {
     } else {
         &note_pane.bar.row
     };
+    let left_toggle = find_toggle(w.window.upcast_ref(), "sidebar-show-symbolic");
+    let right_toggle = find_toggle(w.window.upcast_ref(), "sidebar-show-right-symbolic");
     for (i, split, slot) in [
         (0, &w.left_split, &chrome.left_chrome_slot),
         (1, &w.right_split, &chrome.right_chrome_slot),
     ] {
-        let host = if split.shows_sidebar() && !split.is_collapsed() {
-            &sides[i].row
-        } else {
-            center
-        };
+        let docked = split.shows_sidebar() && !split.is_collapsed();
+        let host = if docked { &sides[i].row } else { center };
         assert_eq!(slot.parent().as_ref(), Some(host.upcast_ref()));
         assert_eq!(
             if i == 0 {
@@ -76,6 +88,39 @@ fn check_slots(win: &HortusWindow) {
             .as_ref(),
             Some(slot.upcast_ref())
         );
+        if i == 0 {
+            if docked {
+                assert_eq!(left_toggle.parent().as_ref(), Some(sides[0].row.upcast_ref()));
+                assert_eq!(sides[0].row.last_child().as_ref(), Some(left_toggle.upcast_ref()));
+                assert!(
+                    slot.last_child()
+                        .is_some_and(|child| child.has_css_class("hortus-header-sep"))
+                );
+            } else {
+                assert_eq!(left_toggle.parent().as_ref(), Some(slot.upcast_ref()));
+                let sep = slot.last_child().expect("left_sep");
+                assert!(sep.has_css_class("hortus-header-sep"));
+                assert_eq!(sep.prev_sibling().as_ref(), Some(left_toggle.upcast_ref()));
+            }
+        } else if docked {
+            assert_eq!(
+                right_toggle.parent().as_ref(),
+                Some(sides[1].row.upcast_ref())
+            );
+            assert_eq!(
+                sides[1].row.first_child().as_ref(),
+                Some(right_toggle.upcast_ref())
+            );
+            assert!(
+                slot.first_child()
+                    .is_some_and(|child| child.has_css_class("hortus-header-sep"))
+            );
+        } else {
+            assert_eq!(right_toggle.parent().as_ref(), Some(slot.upcast_ref()));
+            let sep = slot.first_child().expect("header_sep");
+            assert!(sep.has_css_class("hortus-header-sep"));
+            assert_eq!(sep.next_sibling().as_ref(), Some(right_toggle.upcast_ref()));
+        }
     }
     let mut controls = [0, 0];
     let mut menus = 0;
@@ -139,6 +184,13 @@ fn l31a_topbars_slots_and_drawers() {
             check_slots(&win);
         }
         capture(&win, "04-hidden");
+        let left_toggle = find_toggle(w.window.upcast_ref(), "sidebar-show-symbolic");
+        let right_toggle = find_toggle(w.window.upcast_ref(), "sidebar-show-right-symbolic");
+        left_toggle.emit_clicked();
+        right_toggle.emit_clicked();
+        assert!(pump_until(2000, || w.left_split.shows_sidebar()
+            && w.right_split.shows_sidebar()));
+        check_slots(&win);
         w.left_split.set_show_sidebar(true);
         w.right_split.set_show_sidebar(true);
         pump_ms(260);
@@ -248,15 +300,42 @@ fn l31a_split_capacity_roundtrip_and_weights() {
             assert!(!tr(Key::DockNoRoom).contains(unit));
         }
         let mut separators = 0;
+        let mut sep_widgets = Vec::new();
         walk(
             d.strip_bar_widget(Right).unwrap().upcast_ref(),
             &mut |child| {
                 if child.has_css_class("hortus-dock-group-sep") {
                     separators += 1;
+                    sep_widgets.push(child.clone());
                 }
             },
         );
         assert_eq!(separators, 3);
+        let first_sep = &sep_widgets[0];
+        let prev_chip = first_sep.prev_sibling().expect("chip before sep");
+        let next_chip = first_sep.next_sibling().expect("chip after sep");
+        let prev_b = prev_chip.compute_bounds(&w.window).expect("prev chip bounds");
+        let next_b = next_chip.compute_bounds(&w.window).expect("next chip bounds");
+        let split_gap = next_b.x() - (prev_b.x() + prev_b.width());
+        assert!(
+            split_gap >= 12.0,
+            "dock group separator gap must be clearly visible (>=12px), got {split_gap:.1}px"
+        );
+        assert!(
+            !crate::platform::style::BASE_CSS
+                .contains(".hortus-note-pane.multi-pane.focused .hortus-tab-bar tab:selected"),
+            "BASE_CSS must not keep focused split tab bottom underline rule"
+        );
+        assert!(
+            crate::platform::style::BASE_CSS
+                .contains(".hortus-sidebar-region separator.hortus-dock-group-sep"),
+            "BASE_CSS must override sidebar separator specificity for dock group separator"
+        );
+        assert!(
+            crate::platform::style::HIGH_CONTRAST_CSS
+                .contains(".hortus-sidebar-region separator.hortus-dock-group-sep"),
+            "HIGH_CONTRAST_CSS must override sidebar separator specificity for dock group separator"
+        );
         let layout = d.export_layout_state(230., true, 330., false);
         layout.validate().unwrap();
         let groups = &layout.regions["right"].groups;
@@ -502,6 +581,86 @@ fn l31a_standalone_and_dynamic_center() {
         let weak = row.downgrade();
         close_test_window(solo);
         assert!(weak.upgrade().is_none());
+        close_test_window(win);
+    });
+}
+
+#[test]
+fn l33c_capture_topbar_splits_evidence() {
+    let Some(out_dir_raw) = std::env::var_os("HORTUS_L33C_EVIDENCE_DIR") else {
+        return;
+    };
+    let out_dir = std::path::PathBuf::from(out_dir_raw);
+    with_window("L33cEvidence", move |win| {
+        let w = &win.inner;
+        let d = &w.panels().tool_dock;
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("demo-vault");
+        std::fs::create_dir(&vault).unwrap();
+        let doc_a = "# Architecture\n\nHortus keeps layout geometry in Rust and renders natively with GTK4.\n\n- Left sidebar toggle at inner right edge\n- Right sidebar toggle at inner left edge\n- Clear separator spacing between split dock groups\n- No harsh underline on focused split tab\n";
+        let doc_b = "# Notes\n\nSplit note panes stay calm and restrained:\n\n| Area | Update |\n| --- | --- |\n| Left toggle | Inner right of left bar |\n| Right toggle | Inner left of right bar |\n| Dock sep | 1px line, 0 7px margin |\n| Focus tab | Subtle bar tint only |\n";
+        std::fs::write(vault.join("Architecture.md"), doc_a).unwrap();
+        std::fs::write(vault.join("Notes.md"), doc_b).unwrap();
+
+        w.window.set_default_size(1440, 860);
+        w.open_vault_path(vault);
+        assert!(pump_until(4000, || w.window.title().as_deref()
+            == Some("demo-vault")
+            && w.state.borrow().scan_complete));
+
+        assert!(d.split_tab(Static(Search)));
+        assert!(d.split_tab(Static(Outline)));
+        assert!(d.split_tab(Static(Agent)));
+        w.open_note_at("Architecture.md", None);
+        assert!(pump_until(4000, || w
+            .state
+            .borrow()
+            .tabs
+            .get("Architecture.md")
+            .is_some_and(|t| t.reading_loaded)));
+        w.open_note_at("Notes.md", None);
+        assert!(pump_until(4000, || w
+            .state
+            .borrow()
+            .tabs
+            .get("Notes.md")
+            .is_some_and(|t| t.reading_loaded)));
+        let page_b = w.state.borrow().tabs["Notes.md"].page.clone();
+        let first_pane = w.center_splits.focused_pane.get();
+        w.split_note_page(&page_b, first_pane);
+        assert!(pump_until(4000, || {
+            let panes = w.center_splits.panes.borrow();
+            panes.len() == 2 && panes.iter().all(|p| p.root.width() >= 260)
+        }));
+        pump_ms(300);
+
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mgr = adw::StyleManager::default();
+        let prev = mgr.color_scheme();
+        for (scheme, file_name) in [
+            (adw::ColorScheme::ForceDark, "topbar-splits-polish-dark.png"),
+            (
+                adw::ColorScheme::ForceLight,
+                "topbar-splits-polish-light.png",
+            ),
+        ] {
+            mgr.set_color_scheme(scheme);
+            pump_ms(300);
+            let path = out_dir.join(file_name);
+            let (cw, ch, _) = capture_window_rgba(&w.window, &path).unwrap();
+            eprintln!("L33c captured {file_name} ({cw}x{ch})");
+        }
+        mgr.set_color_scheme(prev);
+        let status = std::process::Command::new("sha256sum")
+            .current_dir(&out_dir)
+            .args([
+                "topbar-splits-polish-dark.png",
+                "topbar-splits-polish-light.png",
+            ])
+            .output()
+            .expect("sha256sum");
+        assert!(status.status.success(), "sha256sum failed");
+        std::fs::write(out_dir.join("evidence.sha256"), &status.stdout).unwrap();
         close_test_window(win);
     });
 }

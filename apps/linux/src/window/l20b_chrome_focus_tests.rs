@@ -321,10 +321,12 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
         || {
             let log_guard = GtkLogGuard::install();
             run_isolated_window("org.hortus.test.L20bHeader", 1320, 840, |win| {
-                // 1. 左侧顶栏控件（自左向右 3 枚）：left_toggle -> open_vault_btn -> overview_btn（无 + 按钮）
+                // 1. 展开态：左侧顶栏槽位 [WindowControls · open_vault_btn · overview_btn · left_sep] · strip · left_toggle（最右）
+                let left_row = &win.inner.chrome.sides.as_ref().unwrap()[0].row;
+                let right_row = &win.inner.chrome.sides.as_ref().unwrap()[1].row;
                 let mut left_toggles = Vec::new();
                 find_descendants_matching(
-                    win.inner.chrome.left_chrome_slot.upcast_ref(),
+                    left_row.upcast_ref(),
                     &|w| {
                         w.downcast_ref::<gtk4::ToggleButton>().is_some_and(|b| {
                             b.icon_name().as_deref() == Some("sidebar-show-symbolic")
@@ -335,12 +337,25 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 assert_eq!(
                     left_toggles.len(),
                     1,
-                    "header bar should have exactly one left sidebar toggle"
+                    "left topbar should have exactly one left sidebar toggle"
                 );
                 let left_toggle = left_toggles[0]
                     .clone()
                     .downcast::<gtk4::ToggleButton>()
                     .unwrap();
+                assert_eq!(
+                    left_row.last_child().as_ref(),
+                    Some(left_toggle.upcast_ref()),
+                    "docked left_toggle must sit at the rightmost edge of left.row"
+                );
+                assert!(
+                    win.inner
+                        .chrome
+                        .left_chrome_slot
+                        .last_child()
+                        .is_some_and(|w| w.has_css_class("hortus-header-sep")),
+                    "docked left_chrome_slot should end with left_sep"
+                );
 
                 let mut header_add_btns = Vec::new();
                 find_descendants_matching(
@@ -408,9 +423,18 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 );
 
                 let header_mid = win.inner.window.width() as f32 * 0.5;
+                let left_add = win
+                    .inner
+                    .panels()
+                    .tool_dock
+                    .add_button_widget(PanelRegion::Left)
+                    .expect("left inline strip add button");
                 let left_toggle_b = left_toggle
                     .compute_bounds(&win.inner.window)
                     .expect("left_toggle bounds");
+                let left_add_b = left_add
+                    .compute_bounds(&win.inner.window)
+                    .expect("left_add bounds");
                 let open_b = open_btn
                     .compute_bounds(&win.inner.window)
                     .expect("open_vault_btn bounds");
@@ -418,10 +442,15 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     .compute_bounds(&win.inner.window)
                     .expect("overview_btn bounds");
                 assert!(
-                    left_toggle_b.x() + left_toggle_b.width() <= open_b.x() + 0.5
-                        && open_b.x() + open_b.width() <= overview_b.x() + 0.5
-                        && overview_b.x() + overview_b.width() < header_mid,
-                    "left header icons must be ordered left-to-right on left half (mid={header_mid}): toggle={left_toggle_b:?} open={open_b:?} overview={overview_b:?}"
+                    open_b.x() + open_b.width() <= overview_b.x() + 0.5
+                        && overview_b.x() + overview_b.width() <= left_add_b.x() + 0.5
+                        && left_add_b.x() + left_add_b.width() <= left_toggle_b.x() + 0.5
+                        && left_toggle_b.x() + left_toggle_b.width() < header_mid,
+                    "docked left topbar icons must be ordered [open overview ... + left_toggle] (mid={header_mid}): open={open_b:?} overview={overview_b:?} add={left_add_b:?} toggle={left_toggle_b:?}"
+                );
+                assert!(
+                    left_toggle_b.x() - (left_add_b.x() + left_add_b.width()) >= 2.0,
+                    "docked left_toggle should keep breathing room from left + button: add={left_add_b:?} toggle={left_toggle_b:?}"
                 );
 
                 // 空状态页主按钮文案保持不变
@@ -461,7 +490,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
 
                 let mut right_toggles = Vec::new();
                 find_descendants_matching(
-                    win.inner.chrome.right_chrome_slot.upcast_ref(),
+                    right_row.upcast_ref(),
                     &|w| {
                         w.downcast_ref::<gtk4::ToggleButton>().is_some_and(|b| {
                             b.icon_name().as_deref() == Some("sidebar-show-right-symbolic")
@@ -472,13 +501,24 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 assert_eq!(
                     right_toggles.len(),
                     1,
-                    "header bar should have exactly one right sidebar toggle"
+                    "right topbar should have exactly one right sidebar toggle"
                 );
                 let right_toggle = right_toggles[0]
                     .clone()
                     .downcast::<gtk4::ToggleButton>()
                     .unwrap();
+                assert_eq!(
+                    right_row.first_child().as_ref(),
+                    Some(right_toggle.upcast_ref()),
+                    "docked right_toggle must sit at the leftmost edge of right.row"
+                );
 
+                let right_add = win
+                    .inner
+                    .panels()
+                    .tool_dock
+                    .add_button_widget(PanelRegion::Right)
+                    .expect("right inline strip add button");
                 let mode_b = win
                     .inner
                     .mode_toggle_btn
@@ -490,6 +530,9 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 let right_toggle_b = right_toggle
                     .compute_bounds(&win.inner.window)
                     .expect("right_toggle bounds");
+                let right_add_b = right_add
+                    .compute_bounds(&win.inner.window)
+                    .expect("right_add bounds");
                 let menu_b = win
                     .inner
                     .primary_menu_button
@@ -497,10 +540,15 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     .expect("primary_menu_button bounds");
                 assert!(
                     mode_b.x() > header_mid
-                        && mode_b.x() + mode_b.width() <= sep_b.x() + 0.5
-                        && sep_b.x() + sep_b.width() <= right_toggle_b.x() + 0.5
-                        && right_toggle_b.x() + right_toggle_b.width() <= menu_b.x() + 0.5,
-                    "right header icons must follow [mode | right_toggle menu] on right half (mid={header_mid}): mode={mode_b:?} sep={sep_b:?} right_toggle={right_toggle_b:?} menu={menu_b:?}"
+                        && mode_b.x() + mode_b.width() <= right_toggle_b.x() + 0.5
+                        && right_toggle_b.x() + right_toggle_b.width() <= right_add_b.x() + 0.5
+                        && right_add_b.x() + right_add_b.width() <= sep_b.x() + 0.5
+                        && sep_b.x() + sep_b.width() <= menu_b.x() + 0.5,
+                    "docked right topbar icons must follow [mode | right_toggle + ... | menu] (mid={header_mid}): mode={mode_b:?} right_toggle={right_toggle_b:?} add={right_add_b:?} sep={sep_b:?} menu={menu_b:?}"
+                );
+                assert!(
+                    right_add_b.x() - (right_toggle_b.x() + right_toggle_b.width()) >= 2.0,
+                    "docked right_toggle should keep breathing room from right + button: toggle={right_toggle_b:?} add={right_add_b:?}"
                 );
 
                 // 3. 左右侧栏 strip_bar 各自内联承载行末 `+` 按钮（list-add-symbolic），位于 ScrolledWindow 外侧
