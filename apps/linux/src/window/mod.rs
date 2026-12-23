@@ -83,5 +83,7 @@ mod l31b_note_splits_tests;
 mod l32_source_nav_tests;
 #[cfg(test)]
 mod l33a_agent_cli_presets_probe_tests;
+#[cfg(test)]
+mod l33b_agent_history_management_tests;
 
 pub use shell::HortusWindow;

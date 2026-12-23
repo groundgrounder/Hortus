@@ -724,6 +724,8 @@ fn collect_button_labels(container: &gtk4::Box) -> Vec<String> {
     while let Some(widget) = child {
         if let Some(btn) = widget.downcast_ref::<gtk4::Button>() {
             collect_labels_recursive(btn.upcast_ref(), &mut out);
+        } else if let Some(inner) = widget.downcast_ref::<gtk4::Box>() {
+            out.extend(collect_button_labels(inner));
         }
         child = widget.next_sibling();
     }
