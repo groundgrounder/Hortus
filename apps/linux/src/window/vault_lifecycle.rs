@@ -288,6 +288,10 @@ impl WindowInner {
                         return;
                     }
                     win.panels().terminal_host.apply_font(term_font);
+                    win.panels().agent_panel.set_api_services(
+                        Arc::clone(&services.api_secrets),
+                        Arc::clone(&services.api_models_cache),
+                    );
                     win.sync_agent_profiles_menus(&cfg_snap);
                     let resolved_code = crate::platform::monospace::resolve_code_font(
                         cfg_snap.code_font.as_deref(),
@@ -768,6 +772,10 @@ impl WindowInner {
                         let st = win.state.borrow();
                         (st.login_path.clone(), st.login_proxy_env.clone())
                     };
+                    win.panels().agent_panel.set_api_services(
+                        Arc::clone(&services.api_secrets),
+                        Arc::clone(&services.api_models_cache),
+                    );
                     win.panels().agent_panel.set_vault_context(
                         Arc::clone(&services.core),
                         Some(ctx.root.clone()),

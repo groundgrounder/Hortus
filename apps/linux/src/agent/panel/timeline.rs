@@ -372,6 +372,15 @@ impl AgentPanel {
                 self.scroll_to_bottom_if_sticky();
                 self.persist_active_transcript();
                 self.emit_turn_settled();
+                if status == TurnStatus::Completed
+                    && let Some(crate::agent::api_session_bridge::PanelProfile::Api(api)) =
+                        self.selected_profile()
+                {
+                    let sid = self.inner.state.borrow().active_local_session_id.clone();
+                    if let Some(sid) = sid {
+                        self.maybe_start_silent_api_models_refresh(&api, &sid);
+                    }
+                }
             }
             AgentEvent::ControlsUpdated(controls) => {
                 {
@@ -441,6 +450,9 @@ impl AgentPanel {
                 if had_local_snapshot {
                     self.persist_active_transcript();
                     self.emit_turn_settled();
+                }
+                if self.selected_profile().is_some_and(|p| p.is_api()) {
+                    self.refresh_api_models_controls();
                 }
             }
         }

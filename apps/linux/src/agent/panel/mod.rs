@@ -17,6 +17,7 @@ mod timeline;
 mod ui;
 mod widgets;
 
+use crate::agent::api_session_bridge::PanelProfile;
 use crate::agent::cards::{
     ApprovalCard, AssistantMessageCard, ThoughtCard, ToolCard, TraceGroup, UserMessageCard,
 };
@@ -29,19 +30,21 @@ use crate::agent::transcript::AgentPersistenceHandle;
 use crate::platform::style::ThemeContext;
 use crate::render::diagram::{DiagramExportKind, DiagramExportMeta};
 use crate::render::math::MathRenderService;
+use crate::services::api_secret_store::{ApiModelsCache, ApiSecretStore};
 use crate::services::ui_prefs::AgentChoices;
+use crate::settings::dialog::{ApiRuntimeFactory, LiveApiRuntimeFactory};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{
     ApprovalId, ItemId, ModelId, PermissionMode, SessionControls, TurnId, TurnUsage,
 };
-use hortus_config::AgentProfile;
-use hortus_ffi::{DiagramEngine, VaultHandle, WorkspaceCore};
+use hortus_config::{AgentProfile, ApiAgentProfile};
+use hortus_ffi::{ApiRequestCancellation, DiagramEngine, VaultHandle, WorkspaceCore};
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -135,12 +138,24 @@ pub(super) struct AgentPanelState {
     login_path: Option<String>,
     login_proxy_env: BTreeMap<String, String>,
     runtime_factory: Arc<dyn RuntimeFactory>,
+    api_runtime_factory: Arc<dyn ApiRuntimeFactory>,
+    api_secrets: Option<Arc<dyn ApiSecretStore>>,
+    api_models_cache: Option<Arc<ApiModelsCache>>,
+    silent_api_models_refresh_enabled: bool,
+    api_models_refreshing: bool,
+    api_models_refresh_gen: u64,
+    api_models_refresh_cancel: Option<Arc<ApiRequestCancellation>>,
+    silent_api_models_gen: u64,
+    silent_api_models_cancel: Option<Arc<ApiRequestCancellation>>,
+    silent_refreshed_session_ids: HashSet<String>,
     #[cfg(test)]
     is_process_runtime_factory: bool,
     auto_preconnect_enabled: bool,
     #[cfg(test)]
     allow_process_preconnect_in_test: bool,
-    structured_profiles: Vec<AgentProfile>,
+    profiles: Vec<PanelProfile>,
+    api_idle_choices: HashMap<String, AgentChoices>,
+    pending_api_key: Option<String>,
     selected_profile_id: Option<String>,
     suppress_profile_combo: bool,
     callbacks: Option<AgentPanelCallbacks>,
@@ -148,7 +163,7 @@ pub(super) struct AgentPanelState {
     session_gen: u64,
     session_lock: Arc<Mutex<()>>,
     active_session_profile_id: Option<String>,
-    active_adapter: Option<hortus_agent::Adapter>,
+    active_adapter: Option<String>,
     resume_blocked: bool,
     needs_resume: bool,
     snapshot_cancel_flag: Option<Arc<AtomicBool>>,
@@ -162,7 +177,7 @@ pub(super) struct AgentPanelState {
     hidden_auto_approvals: Vec<ApprovalId>,
     truncated: bool,
     turn_started: Option<Instant>,
-    deferred_profiles: Option<(Vec<AgentProfile>, Option<String>)>,
+    deferred_profiles: Option<(Vec<AgentProfile>, Vec<ApiAgentProfile>, Option<String>)>,
     selected_permission_mode: PermissionMode,
     session_permission_mode: PermissionMode,
     narrow_merge_controls: bool,
@@ -226,12 +241,24 @@ impl Default for AgentPanelState {
             login_path: None,
             login_proxy_env: BTreeMap::new(),
             runtime_factory: Arc::new(ProcessRuntimeFactory),
+            api_runtime_factory: Arc::new(LiveApiRuntimeFactory),
+            api_secrets: None,
+            api_models_cache: None,
+            silent_api_models_refresh_enabled: true,
+            api_models_refreshing: false,
+            api_models_refresh_gen: 0,
+            api_models_refresh_cancel: None,
+            silent_api_models_gen: 0,
+            silent_api_models_cancel: None,
+            silent_refreshed_session_ids: HashSet::new(),
             #[cfg(test)]
             is_process_runtime_factory: true,
             auto_preconnect_enabled: true,
             #[cfg(test)]
             allow_process_preconnect_in_test: false,
-            structured_profiles: Vec::new(),
+            profiles: Vec::new(),
+            api_idle_choices: HashMap::new(),
+            pending_api_key: None,
             selected_profile_id: None,
             suppress_profile_combo: false,
             callbacks: None,
@@ -331,6 +358,8 @@ pub(super) struct AgentPanelInner {
     model_search_entry: gtk4::SearchEntry,
     model_scroll: gtk4::ScrolledWindow,
     model_menu_box: gtk4::Box,
+    model_refresh_sep: gtk4::Separator,
+    model_refresh_btn: gtk4::Button,
     thought_btn: gtk4::MenuButton,
     thought_label: gtk4::Label,
     thought_popover: gtk4::Popover,
@@ -342,6 +371,8 @@ pub(super) struct AgentPanelInner {
     combined_mt_search_entry: gtk4::SearchEntry,
     combined_mt_scroll: gtk4::ScrolledWindow,
     combined_mt_menu_box: gtk4::Box,
+    combined_mt_refresh_sep: gtk4::Separator,
+    combined_mt_refresh_btn: gtk4::Button,
     #[cfg_attr(not(test), allow(dead_code))]
     attach_btn: gtk4::MenuButton,
     attach_popover: gtk4::Popover,
@@ -413,6 +444,35 @@ impl AgentPanel {
         let mut st = self.inner.state.borrow_mut();
         st.runtime_factory = factory;
         st.is_process_runtime_factory = false;
+    }
+
+    #[cfg(test)]
+    pub fn set_api_runtime_factory(&self, factory: Arc<dyn ApiRuntimeFactory>) {
+        self.inner.state.borrow_mut().api_runtime_factory = factory;
+    }
+
+    #[cfg(test)]
+    pub fn set_silent_api_models_refresh_enabled(&self, enabled: bool) {
+        self.inner
+            .state
+            .borrow_mut()
+            .silent_api_models_refresh_enabled = enabled;
+    }
+
+    pub fn set_api_services(
+        &self,
+        secrets: Arc<dyn ApiSecretStore>,
+        models_cache: Arc<ApiModelsCache>,
+    ) {
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.api_secrets = Some(secrets);
+            st.api_models_cache = Some(models_cache);
+        }
+        let no_client = self.inner.state.borrow().active_client.is_none();
+        if no_client && self.selected_profile().is_some_and(|p| p.is_api()) {
+            self.refresh_api_models_controls();
+        }
     }
 
     #[cfg(test)]

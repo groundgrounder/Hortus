@@ -3,12 +3,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{AgentPanel, LIVE_SNAPSHOTS, PendingTurnDraft, SnapshotGuard, derive_session_title};
+use crate::agent::api_session_bridge::{
+    PanelProfile, api_connection_changed, normalize_panel_adapter, resolve_api_key_for_request,
+};
 use crate::agent::context_chips::compose_prompt_with_context;
 use crate::agent::history_popover::short_session_id;
-use crate::agent::protocol_bridge::{is_structured_profile, parse_profile_adapter};
+use crate::agent::protocol_bridge::is_structured_profile;
 use crate::agent::session_controller::{
-    CommandKind, ControllerEvent, PanelSessionPhase, SessionStartMode, SessionStartRequest,
-    spawn_session_actor,
+    ApiSessionStartRequest, CommandKind, ControllerEvent, PanelSessionPhase, SessionStartMode,
+    SessionStartRequest, spawn_api_session_actor, spawn_session_actor,
 };
 use crate::agent::transcript::{
     first_user_title_from_transcript, transcript_from_replayed_entries,
@@ -19,7 +22,7 @@ use crate::services::ui_prefs::AgentChoices;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{AgentEvent, PermissionMode, SessionControls};
-use hortus_config::AgentProfile;
+use hortus_config::{AgentProfile, ApiAgentProfile};
 use hortus_ffi::AgentSessionDetailInfo;
 use libadwaita as adw;
 use std::collections::HashMap;
@@ -28,49 +31,84 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 impl AgentPanel {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_profiles(&self, profiles: Vec<AgentProfile>, default_profile: Option<String>) {
+        self.set_all_profiles(profiles, Vec::new(), default_profile);
+    }
+
+    pub fn set_all_profiles(
+        &self,
+        cli_profiles: Vec<AgentProfile>,
+        api_profiles: Vec<ApiAgentProfile>,
+        default_profile: Option<String>,
+    ) {
         if self.has_active_turn() {
-            self.inner.state.borrow_mut().deferred_profiles = Some((profiles, default_profile));
+            self.inner.state.borrow_mut().deferred_profiles =
+                Some((cli_profiles, api_profiles, default_profile));
             return;
         }
-        let filtered: Vec<AgentProfile> =
-            profiles.into_iter().filter(is_structured_profile).collect();
-        let (selected_idx, should_reset_idle_session) = {
+        let filtered_cli: Vec<AgentProfile> = cli_profiles
+            .into_iter()
+            .filter(is_structured_profile)
+            .collect();
+        let mut combined: Vec<PanelProfile> =
+            Vec::with_capacity(filtered_cli.len() + api_profiles.len());
+        combined.extend(filtered_cli.into_iter().map(PanelProfile::Cli));
+        combined.extend(api_profiles.iter().cloned().map(PanelProfile::Api));
+
+        let (selected_idx, should_reset_idle_session, cancel_refresh, is_next_api) = {
             let mut st = self.inner.state.borrow_mut();
             let prev_selected = st
                 .selected_profile_id
                 .as_deref()
-                .and_then(|id| st.structured_profiles.iter().find(|p| p.id == id))
+                .and_then(|id| st.profiles.iter().find(|p| p.id() == id))
                 .cloned();
-            st.structured_profiles = filtered;
+            st.profiles = combined;
             let keep = st
                 .selected_profile_id
                 .as_deref()
-                .and_then(|cur| st.structured_profiles.iter().position(|p| p.id == cur));
+                .and_then(|cur| st.profiles.iter().position(|p| p.id() == cur));
             let idx = keep
                 .or_else(|| {
                     default_profile
                         .as_deref()
-                        .and_then(|def| st.structured_profiles.iter().position(|p| p.id == def))
+                        .and_then(|def| st.profiles.iter().position(|p| p.id() == def))
                 })
-                .or_else(|| (!st.structured_profiles.is_empty()).then_some(0));
-            let next_selected = idx.and_then(|i| st.structured_profiles.get(i)).cloned();
-            st.selected_profile_id = next_selected.as_ref().map(|p| p.id.clone());
+                .or_else(|| (!st.profiles.is_empty()).then_some(0));
+            let next_selected = idx.and_then(|i| st.profiles.get(i)).cloned();
+            st.selected_profile_id = next_selected.as_ref().map(|p| p.id().to_string());
             st.suppress_profile_combo = true;
-            (idx, prev_selected != next_selected)
+
+            let cancel_refresh = match (prev_selected.as_ref(), next_selected.as_ref()) {
+                (Some(PanelProfile::Api(prev)), Some(PanelProfile::Api(next)))
+                    if prev.id == next.id =>
+                {
+                    let (any_conn, endpoint) = api_connection_changed(prev, next);
+                    any_conn.then(|| endpoint.then(|| prev.id.clone()))
+                }
+                (Some(PanelProfile::Api(_)), _) => Some(None),
+                _ => None,
+            };
+            let is_next_api = next_selected.as_ref().is_some_and(PanelProfile::is_api);
+            (
+                idx,
+                prev_selected != next_selected,
+                cancel_refresh,
+                is_next_api,
+            )
         };
+
+        if let Some(clear_for) = cancel_refresh {
+            self.cancel_api_models_refreshes(clear_for.as_deref());
+        }
 
         let (labels, profile_names): (Vec<String>, HashMap<String, String>) = {
             let st = self.inner.state.borrow();
-            let mut names = HashMap::with_capacity(st.structured_profiles.len());
-            let mut list = Vec::with_capacity(st.structured_profiles.len());
-            for p in &st.structured_profiles {
-                let display = if p.name.trim().is_empty() {
-                    p.id.clone()
-                } else {
-                    p.name.clone()
-                };
-                names.insert(p.id.clone(), display.clone());
+            let mut names = HashMap::with_capacity(st.profiles.len());
+            let mut list = Vec::with_capacity(st.profiles.len());
+            for p in &st.profiles {
+                let display = p.display_name();
+                names.insert(p.id().to_string(), display.clone());
                 list.push(display);
             }
             (list, names)
@@ -83,21 +121,26 @@ impl AgentPanel {
             self.inner.profile_combo.set_selected(idx as u32);
         }
         self.inner.state.borrow_mut().suppress_profile_combo = false;
-        self.sync_controls_ui();
-        self.sync_stack_page();
+        let no_client = self.inner.state.borrow().active_client.is_none();
         if should_reset_idle_session {
             self.profile_changed();
+        } else if is_next_api && no_client {
+            self.refresh_api_models_controls();
+        } else {
+            self.sync_controls_ui();
         }
+        self.sync_stack_page();
         if self.inner.root.is_mapped() {
             self.preconnect_if_needed();
         }
     }
 
     pub(super) fn profile_changed(&self) {
+        self.cancel_api_models_refreshes(None);
         self.persist_active_transcript();
         self.detach_client();
         self.clear_error_banner();
-        let bound = {
+        let (bound, is_api) = {
             let mut st = self.inner.state.borrow_mut();
             let bound = st.active_local_session_id.is_some();
             st.phase = if bound {
@@ -105,16 +148,25 @@ impl AgentPanel {
             } else {
                 PanelSessionPhase::Idle
             };
+            st.pending_api_key = None;
             st.session_model = None;
             st.session_controls = SessionControls::default();
             st.last_rendered_controls = None;
-            bound
+            let is_api = st
+                .selected_profile_id
+                .as_deref()
+                .and_then(|id| st.profiles.iter().find(|p| p.id() == id))
+                .is_some_and(PanelProfile::is_api);
+            (bound, is_api)
         };
+        if is_api {
+            self.refresh_api_models_controls();
+        }
         if bound && !self.can_resume() {
             let st = self.inner.state.borrow();
-            let missing = !st.structured_profiles.iter().any(|profile| {
-                Some(&profile.id) == st.active_session_profile_id.as_ref()
-                    && parse_profile_adapter(profile.adapter.as_deref()) == st.active_adapter
+            let missing = !st.profiles.iter().any(|profile| {
+                Some(profile.id()) == st.active_session_profile_id.as_deref()
+                    && profile.adapter_str() == st.active_adapter.as_deref()
             });
             drop(st);
             self.show_resume_block(tr(if missing {
@@ -126,7 +178,7 @@ impl AgentPanel {
         self.sync_phase_ui();
     }
 
-    /// 面板可见时按需后台预连接当前选中配置档（0 快照、失败后不自动死循环重试）。
+    /// 面板可见时按需后台预连接当前选中配置档（仅 CLI 生效；API 配置档零冷启动请求、零读密钥）。
     pub fn preconnect_if_needed(&self) {
         if self.inner.stack.visible_child_name().as_deref() != Some("chat") {
             return;
@@ -148,14 +200,14 @@ impl AgentPanel {
             }
             st.selected_profile_id
                 .as_deref()
-                .and_then(|id| st.structured_profiles.iter().find(|p| p.id == id))
-                .or_else(|| st.structured_profiles.first())
+                .and_then(|id| st.profiles.iter().find(|p| p.id() == id))
+                .or_else(|| st.profiles.first())
                 .cloned()
         };
-        let Some(profile) = profile else {
+        let Some(PanelProfile::Cli(cli)) = profile else {
             return;
         };
-        self.start_session_actor(profile, SessionStartMode::Preconnect);
+        self.start_session_actor(cli, SessionStartMode::Preconnect);
     }
 
     pub fn focus_input(&self) {
@@ -166,6 +218,7 @@ impl AgentPanel {
 
     /// 切换文件夹前主动关闭活跃会话并清空当前对话状态，避免跨库写入或线程泄漏。
     pub fn reset_for_vault_switch(&self) {
+        self.cancel_api_models_refreshes(None);
         self.persist_active_transcript();
         self.close_active_session_internal();
         {
@@ -179,6 +232,8 @@ impl AgentPanel {
             st.active_local_session_id = None;
             st.active_session_title = None;
             st.preconnected_handle_live = false;
+            st.pending_api_key = None;
+            st.silent_refreshed_session_ids.clear();
             st.session_model = None;
             st.session_controls = SessionControls::default();
             st.last_rendered_controls = None;
@@ -197,6 +252,7 @@ impl AgentPanel {
 
     /// 窗口关闭/销毁时非阻塞终止后台会话线程并解除全部回调与引用环。
     pub fn teardown(&self) {
+        self.cancel_api_models_refreshes(None);
         self.persist_active_transcript();
         self.close_active_session_internal();
         let (handlers, resize_src) = {
@@ -225,6 +281,10 @@ impl AgentPanel {
         let mut st = self.inner.state.borrow_mut();
         st.callbacks = None;
         st.core = None;
+        st.api_secrets = None;
+        st.api_models_cache = None;
+        st.pending_api_key = None;
+        st.silent_refreshed_session_ids.clear();
         if let Some(handle) = st.persistence.take() {
             // 最后一个句柄会等待队列排空，移到后台释放。
             gtk4::gio::spawn_blocking(move || drop(handle));
@@ -257,23 +317,33 @@ impl AgentPanel {
     }
 
     pub fn new_session(&self) {
+        self.cancel_api_models_refreshes(None);
         self.persist_active_transcript();
         self.close_active_session_internal();
         self.clear_conversation_cards();
         self.clear_context_chips();
         self.clear_error_banner();
-        {
+        let is_api = {
             let mut st = self.inner.state.borrow_mut();
             st.phase = PanelSessionPhase::Idle;
             st.active_local_session_id = None;
             st.active_session_title = None;
             st.preconnected_handle_live = false;
+            st.pending_api_key = None;
+            st.silent_refreshed_session_ids.clear();
             st.session_model = None;
             st.session_controls = SessionControls::default();
             st.last_rendered_controls = None;
             st.turn_usage = None;
             st.pending_first_turn_draft = None;
             st.last_error = None;
+            st.selected_profile_id
+                .as_deref()
+                .and_then(|id| st.profiles.iter().find(|p| p.id() == id))
+                .is_some_and(PanelProfile::is_api)
+        };
+        if is_api {
+            self.refresh_api_models_controls();
         }
         self.sync_stack_page();
         self.sync_phase_ui();
@@ -310,16 +380,24 @@ impl AgentPanel {
         self.clear_conversation_cards();
         self.clear_context_chips();
         self.clear_error_banner();
-        {
+        let is_api = {
             let mut st = self.inner.state.borrow_mut();
             st.phase = PanelSessionPhase::Idle;
             st.active_session_title = None;
+            st.pending_api_key = None;
             st.session_model = None;
             st.session_controls = SessionControls::default();
             st.last_rendered_controls = None;
             st.turn_usage = None;
             st.pending_first_turn_draft = None;
             st.last_error = None;
+            st.selected_profile_id
+                .as_deref()
+                .and_then(|id| st.profiles.iter().find(|p| p.id() == id))
+                .is_some_and(PanelProfile::is_api)
+        };
+        if is_api {
+            self.refresh_api_models_controls();
         }
         self.sync_stack_page();
         self.sync_phase_ui();
@@ -361,6 +439,24 @@ impl AgentPanel {
         if resume && !self.can_resume() {
             self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
             return false;
+        }
+        if let PanelProfile::Api(ref api) = profile
+            && (phase != PanelSessionPhase::Ready || resume)
+        {
+            let secrets = self.inner.state.borrow().api_secrets.clone();
+            let Some(secrets) = secrets else {
+                self.show_error_banner(tr(Key::SettingsApiKeyReadFailed));
+                return false;
+            };
+            match resolve_api_key_for_request(api, secrets.as_ref()) {
+                Ok(key) => {
+                    self.inner.state.borrow_mut().pending_api_key = Some(key);
+                }
+                Err(err_key) => {
+                    self.show_error_banner(tr(err_key));
+                    return false;
+                }
+            }
         }
         self.clear_error_banner();
         let mut st = self.inner.state.borrow_mut();
@@ -474,7 +570,7 @@ impl AgentPanel {
                     match sent {
                         None => {
                             if let Some(profile) = panel.selected_profile() {
-                                panel.start_session_actor(
+                                panel.start_panel_session_actor(
                                     profile,
                                     SessionStartMode::Start { local_id, title },
                                 );
@@ -485,6 +581,7 @@ impl AgentPanel {
                     }
                 }
                 failure => {
+                    st.pending_api_key = None;
                     st.phase = if st.preconnected_handle_live {
                         PanelSessionPhase::Ready
                     } else {
@@ -509,10 +606,10 @@ impl AgentPanel {
             && st.active_session_profile_id == st.selected_profile_id
             && self
                 .selected_profile()
-                .is_some_and(|p| parse_profile_adapter(p.adapter.as_deref()) == st.active_adapter)
+                .is_some_and(|p| p.adapter_str() == st.active_adapter.as_deref())
     }
 
-    pub(super) fn resume_bound(&self, profile: AgentProfile, load_history: bool) {
+    pub(super) fn resume_bound(&self, profile: PanelProfile, load_history: bool) {
         if !self.can_resume() {
             self.detach_client();
             self.restore_pending_first_turn_draft();
@@ -521,6 +618,29 @@ impl AgentPanel {
             self.sync_phase_ui();
             return;
         }
+        if let PanelProfile::Api(ref api) = profile {
+            let need_key = self.inner.state.borrow().pending_api_key.is_none();
+            if need_key {
+                let secrets = self.inner.state.borrow().api_secrets.clone();
+                let Some(secrets) = secrets else {
+                    self.restore_pending_first_turn_draft();
+                    self.show_error_banner(tr(Key::SettingsApiKeyReadFailed));
+                    self.sync_phase_ui();
+                    return;
+                };
+                match resolve_api_key_for_request(api, secrets.as_ref()) {
+                    Ok(key) => {
+                        self.inner.state.borrow_mut().pending_api_key = Some(key);
+                    }
+                    Err(err_key) => {
+                        self.restore_pending_first_turn_draft();
+                        self.show_error_banner(tr(err_key));
+                        self.sync_phase_ui();
+                        return;
+                    }
+                }
+            }
+        }
         let st = self.inner.state.borrow();
         let mode = SessionStartMode::Resume {
             local_id: st.active_local_session_id.clone().unwrap(),
@@ -528,7 +648,7 @@ impl AgentPanel {
             load_history: load_history || !st.has_messages,
         };
         drop(st);
-        self.start_session_actor(profile, mode);
+        self.start_panel_session_actor(profile, mode);
     }
 
     pub fn resume_session(&self, detail: AgentSessionDetailInfo) {
@@ -560,21 +680,18 @@ impl AgentPanel {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        // 优先严格按 `profile_id` 匹配（同属 `acp` 的不同配置档绝不串引擎）；
+        // 优先严格按 `profile_id` 匹配（同属 `acp` 或 `openai` 的不同配置档绝不串引擎）；
         // 仅当旧记录无 `profile_id` 时才回退按 `adapter` 匹配。
+        let target_adapter = normalize_panel_adapter(detail.adapter.as_deref());
         let matched = if let Some(ref pid) = requested_profile_id {
             let st = self.inner.state.borrow();
-            st.structured_profiles
+            st.profiles
                 .iter()
                 .enumerate()
-                .find(|(_, p)| {
-                    p.id == *pid
-                        && parse_profile_adapter(p.adapter.as_deref())
-                            == parse_profile_adapter(detail.adapter.as_deref())
-                })
+                .find(|(_, p)| p.id() == *pid && p.adapter_str() == target_adapter)
                 .map(|(idx, p)| (idx, p.clone()))
         } else {
-            let Some(target_adapter) = parse_profile_adapter(detail.adapter.as_deref()) else {
+            let Some(target_adapter) = target_adapter else {
                 self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
                 return;
             };
@@ -582,20 +699,14 @@ impl AgentPanel {
             let cur_matches = st
                 .selected_profile_id
                 .as_deref()
-                .and_then(|id| {
-                    st.structured_profiles
-                        .iter()
-                        .enumerate()
-                        .find(|(_, p)| p.id == id)
-                })
-                .filter(|(_, p)| {
-                    parse_profile_adapter(p.adapter.as_deref()) == Some(target_adapter)
-                });
+                .and_then(|id| st.profiles.iter().enumerate().find(|(_, p)| p.id() == id))
+                .filter(|(_, p)| p.adapter_str() == Some(target_adapter));
             cur_matches
                 .or_else(|| {
-                    st.structured_profiles.iter().enumerate().find(|(_, p)| {
-                        parse_profile_adapter(p.adapter.as_deref()) == Some(target_adapter)
-                    })
+                    st.profiles
+                        .iter()
+                        .enumerate()
+                        .find(|(_, p)| p.adapter_str() == Some(target_adapter))
                 })
                 .map(|(idx, p)| (idx, p.clone()))
         };
@@ -609,12 +720,13 @@ impl AgentPanel {
             return;
         };
 
+        self.cancel_api_models_refreshes(None);
         self.persist_active_transcript();
         self.close_active_session_internal();
 
         {
             let mut st = self.inner.state.borrow_mut();
-            st.selected_profile_id = Some(profile.id.clone());
+            st.selected_profile_id = Some(profile.id().to_string());
             st.suppress_profile_combo = true;
         }
         self.inner.profile_combo.set_selected(idx as u32);
@@ -627,8 +739,8 @@ impl AgentPanel {
         {
             let mut st = self.inner.state.borrow_mut();
             st.active_local_session_id = Some(detail.base.id);
-            st.active_session_profile_id = Some(profile.id.clone());
-            st.active_adapter = parse_profile_adapter(profile.adapter.as_deref());
+            st.active_session_profile_id = Some(profile.id().to_string());
+            st.active_adapter = profile.adapter_str().map(str::to_string);
             st.active_external_session_id = Some(ext_id.clone());
             st.active_session_title = detail.title.filter(|t| !t.trim().is_empty());
         }
@@ -686,6 +798,130 @@ impl AgentPanel {
         self.sync_phase_ui();
     }
 
+    pub(super) fn start_panel_session_actor(&self, profile: PanelProfile, mode: SessionStartMode) {
+        match profile {
+            PanelProfile::Cli(cli) => self.start_session_actor(cli, mode),
+            PanelProfile::Api(api) => self.start_api_session_actor(api, mode),
+        }
+    }
+
+    pub(super) fn start_api_session_actor(&self, profile: ApiAgentProfile, mode: SessionStartMode) {
+        if let SessionStartMode::Start { local_id, .. } = &mode {
+            let persistence = self.ensure_persistence();
+            let st = self.inner.state.borrow();
+            persistence.claim_session(local_id, st.session_gen.wrapping_add(1));
+        }
+        self.detach_client();
+        let permission_mode = self.selected_permission_mode();
+        let persistence = self.ensure_persistence();
+        let (
+            gen_id,
+            core,
+            vault_root,
+            login_proxy_env,
+            api_runtime_factory,
+            api_key,
+            initial_model,
+            initial_effort,
+            available_models,
+        ) = {
+            let mut st = self.inner.state.borrow_mut();
+            let (Some(core), Some(vault_root)) = (st.core.clone(), st.vault_root.clone()) else {
+                return;
+            };
+            let api_key = st.pending_api_key.take().unwrap_or_default();
+            let cached = st
+                .api_models_cache
+                .as_ref()
+                .and_then(|c| c.models(&profile.id));
+            let idle_choice = st.api_idle_choices.get(&profile.id).cloned();
+            let initial_model = st
+                .session_controls
+                .current_model_id
+                .clone()
+                .or_else(|| idle_choice.as_ref().and_then(|c| c.model.clone()))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| profile.model.clone());
+            let initial_effort = st
+                .session_controls
+                .current_thought_level_id
+                .clone()
+                .or_else(|| idle_choice.as_ref().and_then(|c| c.thought.clone()))
+                .or_else(|| profile.reasoning_effort.clone());
+            let available_models = crate::agent::api_session_bridge::resolved_api_model_ids(
+                &profile,
+                cached.as_deref(),
+                Some(initial_model.as_str()),
+            );
+            st.session_gen = st.session_gen.wrapping_add(1);
+            st.phase = PanelSessionPhase::Connecting;
+            st.restore = AgentChoices::default();
+            st.session_permission_mode = permission_mode;
+            st.active_session_profile_id = Some(profile.id.clone());
+            st.active_adapter = Some(
+                crate::agent::api_session_bridge::api_adapter_str(&profile.format).to_string(),
+            );
+            st.active_text_seg = None;
+            st.active_thought_seg = None;
+            st.active_trace_group = None;
+            st.active_trace_timeline_idx = None;
+            st.last_assistant_by_turn.clear();
+            st.thought_cards.clear();
+            st.thought_order.clear();
+            st.tool_cards.clear();
+            st.tool_order.clear();
+            st.tool_groups.clear();
+            st.approval_cards.clear();
+            st.approval_order.clear();
+            st.hidden_auto_approvals.clear();
+            st.preconnected_handle_live = false;
+            st.active_turn = None;
+            st.session_model = None;
+            st.turn_usage = None;
+            st.last_changes_notify = None;
+            (
+                st.session_gen,
+                core,
+                vault_root,
+                st.login_proxy_env.clone(),
+                Arc::clone(&st.api_runtime_factory),
+                api_key,
+                initial_model,
+                initial_effort,
+                available_models,
+            )
+        };
+        self.sync_phase_ui();
+
+        let (client, queue) = spawn_api_session_actor(ApiSessionStartRequest {
+            session_lock: self.inner.state.borrow().session_lock.clone(),
+            gen_id,
+            core,
+            persistence,
+            runtime_factory: api_runtime_factory,
+            vault_root,
+            login_proxy_env,
+            profile,
+            api_key,
+            initial_model,
+            initial_effort,
+            available_models,
+            permission_mode,
+            mode,
+        });
+        self.inner.state.borrow_mut().active_client = Some(client);
+
+        let weak = Rc::downgrade(&self.inner);
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(ev) = queue.next().await {
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                (AgentPanel { inner }).handle_controller_event(ev);
+            }
+        });
+    }
+
     pub(super) fn start_session_actor(&self, profile: AgentProfile, mode: SessionStartMode) {
         if let SessionStartMode::Start { local_id, .. } = &mode {
             // 权限重建可能恰逢旧进程绑定完成，先转交快照，忽略迟到的旧退出状态。
@@ -721,7 +957,9 @@ impl AgentPanel {
             st.restore = AgentChoices::default();
             st.session_permission_mode = permission_mode;
             st.active_session_profile_id = Some(profile.id.clone());
-            st.active_adapter = parse_profile_adapter(profile.adapter.as_deref());
+            st.active_adapter =
+                crate::agent::protocol_bridge::parse_profile_adapter(profile.adapter.as_deref())
+                    .map(|a| crate::agent::protocol_bridge::adapter_name(a).to_string());
             st.active_text_seg = None;
             st.active_thought_seg = None;
             st.active_trace_group = None;
@@ -795,7 +1033,8 @@ impl AgentPanel {
             | ControllerEvent::ConnectFailed { gen_id, .. }
             | ControllerEvent::ReplayedHistory { gen_id, .. }
             | ControllerEvent::Agent { gen_id, .. }
-            | ControllerEvent::CommandError { gen_id, .. } => *gen_id,
+            | ControllerEvent::CommandError { gen_id, .. }
+            | ControllerEvent::TurnError { gen_id, .. } => *gen_id,
         };
         if self.inner.state.borrow().session_gen != ev_gen {
             return;
@@ -843,6 +1082,21 @@ impl AgentPanel {
             ControllerEvent::ControlChanged { controls, .. } => {
                 let mut st = self.inner.state.borrow_mut();
                 st.controls_busy = false;
+                if let Some(ref pid) = st.active_session_profile_id
+                    && st
+                        .profiles
+                        .iter()
+                        .any(|p| p.id() == pid.as_str() && p.is_api())
+                {
+                    let pid = pid.clone();
+                    st.api_idle_choices.insert(
+                        pid,
+                        AgentChoices {
+                            model: controls.current_model_id.clone(),
+                            thought: controls.current_thought_level_id.clone(),
+                        },
+                    );
+                }
                 if std::mem::take(&mut st.remember_control)
                     && let (Some(core), Some(id)) = (&st.core, &st.active_session_profile_id)
                     && let Some(h) = &st.persistence
@@ -956,6 +1210,12 @@ impl AgentPanel {
                 self.show_error_banner(&error);
                 self.sync_phase_ui();
             }
+            ControllerEvent::TurnError {
+                error, retryable, ..
+            } => {
+                self.show_error_banner_with_retry(&error, retryable);
+                self.sync_phase_ui();
+            }
             ControllerEvent::Agent { event, .. } => self.handle_agent_event(event),
         }
     }
@@ -999,12 +1259,12 @@ impl AgentPanel {
         self.sync_phase_ui();
     }
 
-    pub(super) fn selected_profile(&self) -> Option<AgentProfile> {
+    pub(super) fn selected_profile(&self) -> Option<PanelProfile> {
         let st = self.inner.state.borrow();
         st.selected_profile_id
             .as_deref()
-            .and_then(|id| st.structured_profiles.iter().find(|p| p.id == id))
-            .or_else(|| st.structured_profiles.first())
+            .and_then(|id| st.profiles.iter().find(|p| p.id() == id))
+            .or_else(|| st.profiles.first())
             .cloned()
     }
 
