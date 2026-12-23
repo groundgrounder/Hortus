@@ -14,7 +14,7 @@ use crate::agent::context_chips::{
     ContextChip, add_active_note_chip, add_selection_chip, chip_compact_label, chip_icon_name,
     chip_tooltip, compose_prompt_with_context,
 };
-use crate::agent::history_popover::{HistoryPopover, short_session_id};
+use crate::agent::history_popover::{HistoryPopover, HistoryPopoverCallbacks, short_session_id};
 use crate::agent::message_renderer::{
     AgentLinkCallbacks, AgentRenderContext, effective_agent_render_width,
     spawn_render_assistant_markdown,
@@ -374,6 +374,8 @@ struct AgentPanelInner {
     perm_readonly_btn: gtk4::Button,
     perm_readonly_check: gtk4::Image,
     send_stop_btn: gtk4::Button,
+    #[cfg_attr(not(test), allow(dead_code))]
+    history_btn: gtk4::MenuButton,
     history_popover: HistoryPopover,
     auto_scroll: Cell<bool>,
     suppressing_scroll: Cell<bool>,
@@ -938,6 +940,7 @@ impl AgentPanel {
             perm_readonly_btn,
             perm_readonly_check,
             send_stop_btn,
+            history_btn,
             history_popover,
             auto_scroll: Cell::new(true),
             suppressing_scroll: Cell::new(false),
@@ -958,6 +961,71 @@ impl AgentPanel {
                     (AgentPanel { inner }).resume_session(rec);
                 }
             }));
+
+        let weak_busy = Rc::downgrade(&panel.inner);
+        let weak_current = Rc::downgrade(&panel.inner);
+        let weak_win = Rc::downgrade(&panel.inner);
+        let weak_adapters = Rc::downgrade(&panel.inner);
+        let weak_renamed = Rc::downgrade(&panel.inner);
+        let weak_deleted = Rc::downgrade(&panel.inner);
+        panel
+            .inner
+            .history_popover
+            .set_callbacks(HistoryPopoverCallbacks {
+                active_busy_session_id: Some(Rc::new(move || {
+                    let inner = weak_busy.upgrade()?;
+                    let st = inner.state.borrow();
+                    if st.phase.is_busy() {
+                        st.active_local_session_id.clone()
+                    } else {
+                        None
+                    }
+                })),
+                current_session_id: Some(Rc::new(move || {
+                    let inner = weak_current.upgrade()?;
+                    inner.state.borrow().active_local_session_id.clone()
+                })),
+                parent_window: Some(Rc::new(move || {
+                    let inner = weak_win.upgrade()?;
+                    inner
+                        .state
+                        .borrow()
+                        .parent_window
+                        .as_ref()
+                        .and_then(glib::WeakRef::upgrade)
+                })),
+                available_adapters: Some(Rc::new(move || {
+                    let Some(inner) = weak_adapters.upgrade() else {
+                        return Vec::new();
+                    };
+                    inner
+                        .state
+                        .borrow()
+                        .structured_profiles
+                        .iter()
+                        .filter_map(|p| {
+                            p.adapter
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_ascii_lowercase)
+                        })
+                        .collect()
+                })),
+                on_renamed: Some(Rc::new(move |id, title| {
+                    if let Some(inner) = weak_renamed.upgrade() {
+                        (AgentPanel { inner })
+                            .apply_renamed_current_session_title_if_needed(&id, title.as_deref());
+                    }
+                })),
+                on_deleted: Some(Rc::new(move |deleted_ids| {
+                    if let Some(inner) = weak_deleted.upgrade() {
+                        let panel = AgentPanel { inner };
+                        panel.reset_displayed_session_after_deletion(&deleted_ids);
+                        panel.emit_changes_dirty();
+                    }
+                })),
+            });
 
         let weak_prof = Rc::downgrade(&panel.inner);
         panel
@@ -1741,6 +1809,49 @@ impl AgentPanel {
         if self.inner.stack.visible_child_name().as_deref() == Some("chat") {
             self.preconnect_if_needed();
         }
+    }
+
+    /// 重命名当前展示的历史会话时同步更新内存中的会话标题。
+    pub fn apply_renamed_current_session_title_if_needed(&self, id: &str, title: Option<&str>) {
+        let mut st = self.inner.state.borrow_mut();
+        if st.active_local_session_id.as_deref() == Some(id) {
+            st.active_session_title = title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+
+    /// 删除的会话若包含当前面板正在展示的已结束会话，则干净复位至空闲态且不留悬空引用。
+    pub fn reset_displayed_session_after_deletion(&self, deleted_ids: &[String]) {
+        let should_reset = {
+            let st = self.inner.state.borrow();
+            !st.phase.is_busy()
+                && st
+                    .active_local_session_id
+                    .as_deref()
+                    .is_some_and(|cur| deleted_ids.iter().any(|id| id == cur))
+        };
+        if !should_reset {
+            return;
+        }
+        self.close_active_session_internal();
+        self.clear_conversation_cards();
+        self.clear_context_chips();
+        self.clear_error_banner();
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.phase = PanelSessionPhase::Idle;
+            st.active_session_title = None;
+            st.session_model = None;
+            st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
+            st.turn_usage = None;
+            st.pending_first_turn_draft = None;
+            st.last_error = None;
+        }
+        self.sync_stack_page();
+        self.sync_phase_ui();
     }
 
     pub fn phase(&self) -> PanelSessionPhase {
@@ -5077,6 +5188,32 @@ impl AgentPanel {
     #[cfg(test)]
     pub fn history_popover(&self) -> &HistoryPopover {
         &self.inner.history_popover
+    }
+
+    #[cfg(test)]
+    pub fn history_button(&self) -> &gtk4::MenuButton {
+        &self.inner.history_btn
+    }
+
+    #[cfg(test)]
+    pub fn active_session_title_for_test(&self) -> Option<String> {
+        self.inner.state.borrow().active_session_title.clone()
+    }
+
+    #[cfg(test)]
+    pub fn active_local_session_id_for_test(&self) -> Option<String> {
+        self.inner.state.borrow().active_local_session_id.clone()
+    }
+
+    #[cfg(test)]
+    pub fn bind_session_for_test(&self, id: &str, title: Option<&str>, phase: PanelSessionPhase) {
+        let mut st = self.inner.state.borrow_mut();
+        st.active_local_session_id = Some(id.to_string());
+        st.active_session_title = title.map(str::to_string);
+        st.phase = phase;
+        st.has_messages = true;
+        drop(st);
+        self.sync_phase_ui();
     }
 
     #[cfg(test)]
