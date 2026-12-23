@@ -220,17 +220,14 @@ internal fun parseCalloutBlocks(
 }
 
 internal fun syntaxTokenColor(token: PlainToken, palette: ReaderPalette): Int {
-    val surfaceLuminance = 0.2126f * palette.surface.red +
-        0.7152f * palette.surface.green +
-        0.0722f * palette.surface.blue
-    val dark = surfaceLuminance < 0.5f
+    val dark = palette.dark
     return when (token) {
-        PlainToken.KEY, PlainToken.HEADER -> palette.accentArgb
-        PlainToken.COMMENT, PlainToken.SEPARATOR -> palette.mutedArgb
-        PlainToken.KEYWORD -> if (dark) Color(0xFF9ACBB8).toArgb() else Color(0xFF235347).toArgb()
-        PlainToken.TYPE -> if (dark) Color(0xFFA2C4DC).toArgb() else Color(0xFF2D5D7B).toArgb()
-        PlainToken.STRING -> if (dark) Color(0xFFA8C99A).toArgb() else Color(0xFF336946).toArgb()
-        PlainToken.NUMBER -> if (dark) Color(0xFFD6B284).toArgb() else Color(0xFF8A5A2F).toArgb()
-        PlainToken.LITERAL -> if (dark) Color(0xFFD9A3A0).toArgb() else Color(0xFF9A3E36).toArgb()
+        PlainToken.KEY, PlainToken.HEADER -> if (dark) Color(0xFFC6A0F6).toArgb() else Color(0xFF6D3FA0).toArgb()
+        PlainToken.COMMENT, PlainToken.SEPARATOR -> if (dark) Color(0xFF7E8D86).toArgb() else Color(0xFF73807A).toArgb()
+        PlainToken.KEYWORD -> if (dark) Color(0xFFC6A0F6).toArgb() else Color(0xFF6D3FA0).toArgb()
+        PlainToken.TYPE -> if (dark) Color(0xFF7DC4E4).toArgb() else Color(0xFF1D6278).toArgb()
+        PlainToken.STRING -> if (dark) Color(0xFF8BD5A4).toArgb() else Color(0xFF236C47).toArgb()
+        PlainToken.NUMBER -> if (dark) Color(0xFFE6B86E).toArgb() else Color(0xFF8A5306).toArgb()
+        PlainToken.LITERAL -> if (dark) Color(0xFFF2B4B0).toArgb() else Color(0xFFB42B23).toArgb()
     }
 }

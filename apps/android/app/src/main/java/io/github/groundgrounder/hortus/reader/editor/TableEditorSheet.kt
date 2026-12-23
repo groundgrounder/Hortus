@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -509,9 +510,10 @@ private fun TableActionBar(
             VerticalDivider(Modifier.height(18.dp).padding(horizontal = 2.dp), color = palette.rule)
             TableSourceButton(enabled = enabled, palette = palette, onClick = onSource)
         }
-        VerticalDivider(Modifier.height(20.dp).padding(horizontal = 3.dp), color = palette.rule)
-        TableTextAction(R.string.reader_cancel, enabled = enabled, color = palette.muted, bold = false, onClick = onCancel)
-        TableTextAction(R.string.editor_done, enabled = enabled, color = palette.accent, bold = true, onClick = onDone)
+        VerticalDivider(Modifier.height(20.dp).padding(horizontal = 4.dp), color = palette.rule)
+        TableActionPill(R.string.reader_cancel, enabled = enabled, primary = false, palette = palette, onClick = onCancel)
+        Spacer(Modifier.width(4.dp))
+        TableActionPill(R.string.editor_done, enabled = enabled, primary = true, palette = palette, onClick = onDone)
     }
 }
 
@@ -526,12 +528,12 @@ private fun TableSourceButton(
     Row(
         Modifier
             .height(32.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 6.dp)
+            .padding(horizontal = 7.dp)
             .semantics { contentDescription = label },
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         WorkspaceIcon(WorkspaceGlyph.CODE, Modifier.size(15.dp), tint)
         Text(
@@ -544,28 +546,41 @@ private fun TableSourceButton(
 }
 
 @Composable
-private fun TableTextAction(
+private fun TableActionPill(
     labelRes: Int,
     enabled: Boolean,
-    color: Color,
-    bold: Boolean,
+    primary: Boolean,
+    palette: ReaderPalette,
     onClick: () -> Unit,
 ) {
     val label = stringResource(labelRes)
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(8.dp)
+    val bg = when {
+        primary && enabled -> scheme.primary
+        primary -> scheme.primary.copy(alpha = 0.38f)
+        else -> Color.Transparent
+    }
+    val fg = when {
+        primary -> scheme.onPrimary
+        enabled -> palette.muted
+        else -> palette.muted.copy(alpha = 0.34f)
+    }
     Box(
         Modifier
-            .height(32.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .height(30.dp)
+            .clip(shape)
+            .background(bg)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 8.dp)
+            .padding(horizontal = if (primary) 13.dp else 9.dp)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
-            color = if (enabled) color else color.copy(alpha = 0.34f),
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Medium,
+            color = fg,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
     }
@@ -586,11 +601,11 @@ private fun TableGlyphButton(
         active -> palette.accent
         else -> palette.muted
     }
-    val bg = if (active) palette.accent.copy(alpha = 0.12f) else Color.Transparent
+    val bg = if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
     Box(
         Modifier
-            .size(28.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .size(30.dp)
+            .clip(RoundedCornerShape(8.dp))
             .background(bg)
             .semantics {
                 contentDescription = label
@@ -601,7 +616,7 @@ private fun TableGlyphButton(
     ) {
         Canvas(Modifier.size(16.dp)) {
             scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
-                fun line(x1: Float, y1: Float, x2: Float, y2: Float, stroke: Float = 1.7f) {
+                fun line(x1: Float, y1: Float, x2: Float, y2: Float, stroke: Float = 1.65f) {
                     drawLine(tint, Offset(x1, y1), Offset(x2, y2), stroke, StrokeCap.Round)
                 }
                 when (glyph) {

@@ -73,6 +73,7 @@ internal fun ReaderItemView(
             onSourceLineMeasured = onSourceLineMeasured,
             onDoubleTapEdit = callbacks.onDoubleTapEdit,
             sourceLength = engineText.length,
+            engineText = engineText,
         )
         is TableItem -> TableBlockView(
             item.media,

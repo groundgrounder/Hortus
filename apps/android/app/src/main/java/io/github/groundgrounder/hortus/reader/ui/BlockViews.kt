@@ -19,6 +19,7 @@ import android.text.style.TypefaceSpan
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +40,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.asImageBitmap
@@ -178,8 +180,14 @@ internal fun TableBlockView(
     } else {
         Modifier.fillMaxWidth()
     }
-    Column(modifier.fillMaxWidth()) {
-        Box(scrollContainerModifier) {
+    val tableShape = RoundedCornerShape(11.dp)
+    Column(modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Box(
+            scrollContainerModifier
+                .background(palette.surface, tableShape)
+                .border(1.dp, palette.rule, tableShape)
+                .clip(tableShape),
+        ) {
             Canvas(
                 if (needsHorizontalScroll) {
                     Modifier.requiredWidth(tableWidthDp).height(tableHeightDp)

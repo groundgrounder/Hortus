@@ -159,18 +159,82 @@ internal fun headingScale(level: Int): Float = when (level) {
 
 private fun maskAt(run: ReadingRun): Int = run.mask
 
+internal class RoundedTaskCheckboxSpan(
+    private val checked: Boolean,
+    private val accentColor: Int,
+    private val borderColor: Int,
+    private val paperColor: Int,
+    private val checkColor: Int,
+) : ReplacementSpan() {
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val rect = RectF()
+
+    override fun getSize(
+        paint: Paint,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        fm: Paint.FontMetricsInt?,
+    ): Int = ceil(paint.textSize * 1.15f).toInt().coerceAtLeast(1)
+
+    override fun draw(
+        canvas: AndroidCanvas,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        x: Float,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        paint: Paint,
+    ) {
+        val boxSize = paint.textSize * 0.88f
+        val fm = paint.fontMetrics
+        val centerY = baseline + (fm.ascent + fm.descent) * 0.5f
+        val left = x + (paint.textSize * 0.08f)
+        val boxTop = centerY - boxSize * 0.5f
+        val radius = boxSize * 0.28f
+        rect.set(left, boxTop, left + boxSize, boxTop + boxSize)
+        if (checked) {
+            fillPaint.color = accentColor
+            canvas.drawRoundRect(rect, radius, radius, fillPaint)
+            strokePaint.color = checkColor
+            strokePaint.strokeWidth = max(1.5f, boxSize * 0.13f)
+            val path = android.graphics.Path().apply {
+                moveTo(left + boxSize * 0.24f, boxTop + boxSize * 0.52f)
+                lineTo(left + boxSize * 0.43f, boxTop + boxSize * 0.70f)
+                lineTo(left + boxSize * 0.77f, boxTop + boxSize * 0.31f)
+            }
+            canvas.drawPath(path, strokePaint)
+        } else {
+            fillPaint.color = paperColor
+            canvas.drawRoundRect(rect, radius, radius, fillPaint)
+            strokePaint.color = borderColor
+            strokePaint.strokeWidth = max(1.2f, boxSize * 0.09f)
+            canvas.drawRoundRect(rect, radius, radius, strokePaint)
+        }
+    }
+}
+
 internal fun textBlockVerticalPadding(item: TextItem, density: Float): Pair<Float, Float> {
     val top = when {
-        item.headingLevel > 0 -> 14f * density
+        item.headingLevel == 1 -> 12f * density
+        item.headingLevel > 0 -> 16f * density
         item.code -> 10f * density
-        item.callout != null -> 10f * density
+        item.callout != null -> 4f * density
         item.quote -> 6f * density
         else -> 2f * density
     }
     val bottom = when {
+        item.headingLevel == 1 -> 12f * density
         item.headingLevel > 0 -> 6f * density
-        item.code -> 12f * density
-        item.callout != null -> 10f * density
+        item.code -> 10f * density
+        item.callout != null -> 4f * density
         item.quote -> 6f * density
         else -> 8f * density
     }
@@ -178,8 +242,8 @@ internal fun textBlockVerticalPadding(item: TextItem, density: Float): Pair<Floa
 }
 
 internal fun textBlockWidths(item: TextItem, contentWidth: Int, density: Float): Triple<Float, Int, Int> {
-    val codePadding = if (item.code) 10f * density else 0f
-    val quotePadding = if (item.callout != null || item.quote) 14f * density else 0f
+    val codePadding = if (item.code) 12f * density else 0f
+    val quotePadding = if (item.quote && item.callout == null) 14f * density else 0f
     val textWidth = max(1, (contentWidth - codePadding * 2 - quotePadding).toInt())
     return Triple(codePadding + quotePadding, codePadding.toInt(), textWidth)
 }
@@ -364,14 +428,54 @@ internal fun buildTextSpannable(
         )
     }
     if (item.taskLine) {
-        val first = item.text.indexOfFirst { !it.isWhitespace() }
-        if (first >= 0 && first + 1 <= item.text.length) {
-            spannable.setSpan(
-                ForegroundColorSpan(palette.accentArgb),
-                first,
-                min(first + 1, item.text.length),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
+        var idx = 0
+        while (idx < item.text.length) {
+            val lineStart = idx
+            val nextNl = item.text.indexOf('\n', idx).let { if (it < 0) item.text.length else it }
+            var first = lineStart
+            while (first < nextNl && item.text[first].isWhitespace()) first++
+            if (first < nextNl) {
+                val ch = item.text[first]
+                if (ch == '☐' || ch == '☑') {
+                    val checked = ch == '☑'
+                    val border = if (palette.dark) 0xFF56635D.toInt() else 0xFFB8C2BC.toInt()
+                    val checkColor = if (palette.dark) 0xFF0C291F.toInt() else 0xFFFFFFFF.toInt()
+                    spannable.setSpan(
+                        RoundedTaskCheckboxSpan(
+                            checked = checked,
+                            accentColor = palette.accentArgb,
+                            borderColor = border,
+                            paperColor = palette.surface.toArgbCompat(),
+                            checkColor = checkColor,
+                        ),
+                        first,
+                        first + 1,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    if (checked && first + 1 < nextNl) {
+                        val textStart = (first + 1).let { s ->
+                            var p = s
+                            while (p < nextNl && item.text[p] == ' ') p++
+                            p
+                        }
+                        if (textStart < nextNl) {
+                            spannable.setSpan(
+                                ForegroundColorSpan(palette.mutedArgb),
+                                textStart,
+                                nextNl,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                            spannable.setSpan(
+                                StrikethroughSpan(),
+                                textStart,
+                                nextNl,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                        }
+                    }
+                }
+            }
+            idx = nextNl + 1
         }
     }
     for (formula in item.inlineMath) {

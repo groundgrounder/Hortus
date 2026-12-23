@@ -84,7 +84,7 @@ internal fun AgentHistoryPanel(
     Column(
         modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.surface)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
             .focusRequester(rootFocus)
             .focusable(),
     ) {
@@ -208,7 +208,12 @@ internal fun AgentHistoryPanel(
             }
         } else {
             val listState = rememberLazyListState()
-            LazyColumn(Modifier.weight(1f).fillMaxWidth().verticalScrollbar(listState), state = listState) {
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth().verticalScrollbar(listState),
+                state = listState,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 items(state.items, key = { it.detail.base.id }) { item ->
                     val id = item.detail.base.id
                     val isCurrent = activeSessionId == id
@@ -232,7 +237,6 @@ internal fun AgentHistoryPanel(
                         onRename = { historyController.openRename(item) },
                         onDelete = { historyController.requestDelete(item) },
                     )
-                    HorizontalDivider()
                 }
             }
         }
@@ -455,13 +459,16 @@ private fun HistorySessionRow(
         if (item.hasUsableSnapshot) add(stringResource(R.string.agent_history_snapshot_available))
     }
 
+    val cardShape = RoundedCornerShape(11.dp)
     Column(
         Modifier
             .fillMaxWidth()
-            .background(if (isCurrent) scheme.onSurface.copy(alpha = 0.05f) else Color.Transparent)
+            .clip(cardShape)
+            .background(scheme.surfaceContainerLowest, cardShape)
+            .border(1.dp, if (isCurrent) scheme.primary.copy(alpha = 0.45f) else scheme.outlineVariant, cardShape)
             .clickable(enabled = !busy, onClick = onPrimaryClick)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
             Modifier.fillMaxWidth(),
@@ -524,44 +531,34 @@ private fun HistorySessionRow(
             )
         }
         Row(
-            Modifier.fillMaxWidth().padding(start = 7.dp),
+            Modifier.fillMaxWidth().padding(start = 13.dp, top = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (resumable) {
-                TextButton(
-                    onClick = onPrimaryClick,
+                HistoryActionChip(
+                    labelRes = R.string.agent_history_resume,
+                    background = scheme.primaryContainer,
+                    foreground = scheme.onPrimaryContainer,
                     enabled = !busy,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        stringResource(R.string.agent_history_resume),
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
+                    onClick = onPrimaryClick,
+                )
             }
-            TextButton(
-                onClick = onRename,
+            HistoryActionChip(
+                labelRes = R.string.agent_history_rename,
+                background = scheme.surfaceContainerLow,
+                foreground = scheme.onSurfaceVariant,
                 enabled = !busy,
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    stringResource(R.string.agent_history_rename),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = scheme.onSurfaceVariant,
-                )
-            }
-            TextButton(
-                onClick = onDelete,
+                onClick = onRename,
+            )
+            Spacer(Modifier.weight(1f))
+            HistoryActionChip(
+                labelRes = R.string.agent_history_delete,
+                background = Color.Transparent,
+                foreground = if (deletable && !busy) scheme.error else scheme.onSurfaceVariant.copy(alpha = 0.4f),
                 enabled = deletable && !busy,
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    stringResource(R.string.agent_history_delete),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (deletable && !busy) scheme.error else scheme.onSurfaceVariant.copy(alpha = 0.4f),
-                )
-            }
+                onClick = onDelete,
+            )
         }
         if (!deletable) {
             Text(
@@ -571,6 +568,33 @@ private fun HistorySessionRow(
                 color = scheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+@Composable
+private fun HistoryActionChip(
+    labelRes: Int,
+    background: Color,
+    foreground: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(7.dp)
+    Box(
+        Modifier
+            .height(26.dp)
+            .clip(shape)
+            .background(background)
+            .clickable(enabled = enabled, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
+            .padding(horizontal = 9.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            stringResource(labelRes),
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+            color = foreground,
+            maxLines = 1,
+        )
     }
 }
 

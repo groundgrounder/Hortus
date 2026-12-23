@@ -3,16 +3,24 @@
 package io.github.groundgrounder.hortus.reader.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -336,14 +344,19 @@ private fun PhoneWorkspace(
     val tools = remember { listOf(WorkspaceTool.FILES, WorkspaceTool.SEARCH, WorkspaceTool.TAGS) }
     var drawerTool by remember { mutableStateOf(WorkspaceTool.FILES) }
     val closeDrawer: () -> Unit = { scope.launch { drawerState.close() } }
+    val scheme = MaterialTheme.colorScheme
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
             ModalDrawerSheet(
-                Modifier.widthIn(max = 330.dp),
-                drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                Modifier.widthIn(max = 312.dp),
+                drawerContainerColor = scheme.surfaceContainerLow,
             ) {
-                TabRow(selectedTabIndex = tools.indexOf(drawerTool)) {
+                TabRow(
+                    selectedTabIndex = tools.indexOf(drawerTool),
+                    containerColor = scheme.surfaceContainerLow,
+                    divider = { HorizontalDivider(color = scheme.outlineVariant) },
+                ) {
                     tools.forEach { tool ->
                         Tab(
                             selected = tool == drawerTool,
@@ -355,53 +368,105 @@ private fun PhoneWorkspace(
                 WorkspacePanel(
                     drawerTool, viewModel, state, knowledge, dark, onFileRequest,
                     onOpen = { viewModel.openNote(it); closeDrawer() },
+                    onSwitchFolder = { closeDrawer(); onPickFolder() },
                     showHeader = false,
                     closeDrawer = closeDrawer,
                 )
             }
         },
     ) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .background(scheme.surfaceContainerLowest)
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
             Row(
-                Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 6.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .background(scheme.surfaceContainerLowest)
+                    .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 WorkspaceButton(WorkspaceGlyph.MENU, R.string.reader_menu) { scope.launch { drawerState.open() } }
                 Text(
                     state.content?.title ?: state.vaultPath?.substringAfterLast('/') ?: stringResource(R.string.app_name),
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     overflow = TextOverflow.Ellipsis,
                     maxLines = 1,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
                 )
                 WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = true)
                 WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = false)
                 WorkspaceMore(viewModel, state, onPickFolder)
             }
-            HorizontalDivider()
+            HorizontalDivider(color = scheme.outlineVariant)
             detail(Modifier.weight(1f).fillMaxWidth())
             if (!edit.active) {
-                HorizontalDivider()
+                HorizontalDivider(color = scheme.outlineVariant)
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .height(46.dp)
+                        .background(scheme.surfaceContainerLow)
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.OUTLINE) }, modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.knowledge_outline), maxLines = 1)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        PhoneBottomPill(WorkspaceGlyph.OUTLINE, R.string.knowledge_outline) {
+                            viewModel.openKnowledge(KnowledgeTab.OUTLINE)
+                        }
+                        PhoneBottomPill(WorkspaceGlyph.LINKS, R.string.knowledge_backlinks) {
+                            viewModel.openKnowledge(KnowledgeTab.BACKLINKS)
+                        }
+                        PhoneBottomPill(WorkspaceGlyph.CHANGES, R.string.workspace_changes) {
+                            viewModel.openKnowledge(KnowledgeTab.CHANGES)
+                        }
                     }
-                    TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.BACKLINKS) }, modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.knowledge_backlinks), maxLines = 1)
-                    }
-                    TextButton(onClick = { viewModel.openKnowledge(KnowledgeTab.CHANGES) }, modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.workspace_changes), maxLines = 1)
-                    }
-                    TextButton(onClick = onAgent, modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.workspace_agent), maxLines = 1)
-                    }
+                    PhoneBottomPill(WorkspaceGlyph.AGENT, R.string.workspace_agent, raised = true, onClick = onAgent)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PhoneBottomPill(
+    glyph: WorkspaceGlyph,
+    labelRes: Int,
+    raised: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(9.dp)
+    val bg = if (raised) scheme.surfaceContainerLowest else Color.Transparent
+    val borderMod = if (raised) Modifier.border(1.dp, scheme.outlineVariant, shape) else Modifier
+    val tint = if (raised) scheme.primary else scheme.onSurfaceVariant
+    Row(
+        Modifier
+            .height(32.dp)
+            .clip(shape)
+            .background(bg)
+            .then(borderMod)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        WorkspaceIcon(glyph, Modifier.size(15.dp), tint)
+        Text(
+            stringResource(labelRes),
+            style = MaterialTheme.typography.labelMedium,
+            color = tint,
+            maxLines = 1,
+        )
     }
 }
 

@@ -716,7 +716,7 @@ private fun DiffLineRow(
             Modifier.width(24.dp),
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
-            color = fg.copy(alpha = 0.72f),
+            color = if (added || removed) fg else scheme.onSurfaceVariant,
             textAlign = TextAlign.End,
             softWrap = false,
         )
@@ -725,7 +725,7 @@ private fun DiffLineRow(
             Modifier.width(24.dp),
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
-            color = fg.copy(alpha = 0.72f),
+            color = if (added || removed) fg else scheme.onSurfaceVariant,
             textAlign = TextAlign.End,
             softWrap = false,
         )

@@ -243,10 +243,20 @@ internal sealed interface AgentMessage {
 
         fun withTool(event: ApiAgentEventInfo.ToolUpdated): Assistant {
             val existing = steps.filterIsInstance<AgentStep.Tool>().firstOrNull { it.id == event.itemId }
+            val nextContent = event.content.takeIf { it.isNotEmpty() }?.joinToString("\n").orEmpty()
+            val status = event.status ?: existing?.status.orEmpty()
+            val capturedInput = when {
+                !existing?.inputSummary.isNullOrEmpty() -> existing!!.inputSummary
+                status == "pending" || status == "in_progress" -> nextContent
+                else -> ""
+            }
             val step = AgentStep.Tool(
-                event.itemId, event.kind ?: existing?.kind.orEmpty(),
-                event.title ?: existing?.title.orEmpty(), event.status ?: existing?.status.orEmpty(),
-                event.content.takeIf { it.isNotEmpty() }?.joinToString("\n") ?: existing?.output.orEmpty(),
+                id = event.itemId,
+                kind = event.kind ?: existing?.kind.orEmpty(),
+                title = event.title ?: existing?.title.orEmpty(),
+                status = status,
+                output = nextContent.ifEmpty { existing?.output.orEmpty() },
+                inputSummary = capturedInput,
             )
             return copy(steps = if (existing == null) steps + step else steps.map {
                 if (it == existing) step else it
@@ -261,7 +271,14 @@ internal sealed interface AgentMessage {
 
 internal sealed interface AgentStep {
     data class Thought(val text: String) : AgentStep
-    data class Tool(val id: ULong, val kind: String, val title: String, val status: String, val output: String) : AgentStep
+    data class Tool(
+        val id: ULong,
+        val kind: String,
+        val title: String,
+        val status: String,
+        val output: String,
+        val inputSummary: String = "",
+    ) : AgentStep
 }
 
 internal data class AgentApproval(val id: ULong, val title: String, val disposition: String? = null)

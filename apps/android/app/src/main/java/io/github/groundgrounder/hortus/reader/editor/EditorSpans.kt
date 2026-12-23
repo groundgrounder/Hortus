@@ -244,9 +244,13 @@ internal class FrontmatterSummarySpan(
     }
 }
 
-internal class QuoteMargin(private val inset: Int, val tint: Int, val background: Int) :
-    LeadingMarginSpan, UpdateLayout, EditorSpan {
-    private val paint = Paint()
+internal class QuoteMargin(
+    private val inset: Int,
+    val tint: Int,
+    val background: Int,
+    private val borderColor: Int? = null,
+) : LeadingMarginSpan, UpdateLayout, EditorSpan {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     override fun getLeadingMargin(first: Boolean): Int = inset
 
@@ -257,11 +261,25 @@ internal class QuoteMargin(private val inset: Int, val tint: Int, val background
         if (bottom <= top) return
         val edge = x.toFloat()
         val opposite = if (dir > 0) layout.width.toFloat() else 0f
+        val left = minOf(edge, opposite)
+        val right = maxOf(edge, opposite)
+        paint.style = Paint.Style.FILL
         paint.color = background
-        canvas.drawRect(minOf(edge, opposite), top.toFloat(), maxOf(edge, opposite), bottom.toFloat(), paint)
-        paint.color = tint
-        val line = edge + dir * maxOf(1f, inset / 5.5f)
-        canvas.drawRect(minOf(edge, line), top.toFloat(), maxOf(edge, line), bottom.toFloat(), paint)
+        canvas.drawRect(left, top.toFloat(), right, bottom.toFloat(), paint)
+        if (borderColor != null) {
+            paint.color = borderColor
+            val stroke = 2f
+            canvas.drawRect(left, top.toFloat(), left + stroke, bottom.toFloat(), paint)
+            canvas.drawRect(right - stroke, top.toFloat(), right, bottom.toFloat(), paint)
+            val isFirstLine = start == 0 || text.getOrNull(start - 1) == '\n'
+            val isLastLine = end >= text.length || text.getOrNull(end - 1) == '\n'
+            if (isFirstLine) canvas.drawRect(left, top.toFloat(), right, top.toFloat() + stroke, paint)
+            if (isLastLine) canvas.drawRect(left, bottom.toFloat() - stroke, right, bottom.toFloat(), paint)
+        } else {
+            paint.color = tint
+            val line = edge + dir * maxOf(1f, inset / 6.5f)
+            canvas.drawRect(minOf(edge, line), top.toFloat(), maxOf(edge, line), bottom.toFloat(), paint)
+        }
     }
 }
 
@@ -270,19 +288,40 @@ internal class TaskCheckboxSpan(val checked: Boolean, private val color: Int) : 
         ceil(paint.textSize * 1.38f).toInt()
 
     override fun draw(canvas: Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int, y: Int, bottom: Int, paint: Paint) {
+        val boxSize = paint.textSize * 0.88f
+        val fm = paint.fontMetrics
+        val centerY = y + (fm.ascent + fm.descent) * 0.5f
+        val left = x + maxOf(1f, paint.textSize * 0.08f)
+        val boxTop = centerY - boxSize * 0.5f
+        val box = RectF(left, boxTop, left + boxSize, boxTop + boxSize)
+        val radius = boxSize * 0.28f
         val pen = Paint(paint).apply {
-            this.color = this@TaskCheckboxSpan.color
-            strokeWidth = maxOf(1f, textSize / 12f)
             isAntiAlias = true
-            style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
         }
-        val size = paint.textSize * 0.72f
-        val box = RectF(x + pen.strokeWidth, y - size, x + size + pen.strokeWidth, y.toFloat())
-        canvas.drawRoundRect(box, size / 6, size / 6, pen)
         if (checked) {
-            canvas.drawLine(box.left + size * 0.20f, box.top + size * 0.51f, box.left + size * 0.43f, box.top + size * 0.72f, pen)
-            canvas.drawLine(box.left + size * 0.43f, box.top + size * 0.72f, box.left + size * 0.81f, box.top + size * 0.28f, pen)
+            pen.color = color
+            pen.style = Paint.Style.FILL
+            canvas.drawRoundRect(box, radius, radius, pen)
+            val luminance = 0.2126f * ((color shr 16) and 0xFF) / 255f +
+                0.7152f * ((color shr 8) and 0xFF) / 255f +
+                0.0722f * (color and 0xFF) / 255f
+            pen.color = if (luminance > 0.5f) 0xFF0C291F.toInt() else 0xFFFFFFFF.toInt()
+            pen.style = Paint.Style.STROKE
+            pen.strokeWidth = maxOf(1.5f, boxSize * 0.13f)
+            val path = android.graphics.Path().apply {
+                moveTo(box.left + boxSize * 0.24f, box.top + boxSize * 0.52f)
+                lineTo(box.left + boxSize * 0.43f, box.top + boxSize * 0.70f)
+                lineTo(box.left + boxSize * 0.77f, box.top + boxSize * 0.31f)
+            }
+            canvas.drawPath(path, pen)
+        } else {
+            pen.color = color
+            pen.alpha = 140
+            pen.style = Paint.Style.STROKE
+            pen.strokeWidth = maxOf(1.2f, boxSize * 0.09f)
+            canvas.drawRoundRect(box, radius, radius, pen)
         }
     }
 }

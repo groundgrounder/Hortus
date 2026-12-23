@@ -5,8 +5,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import io.github.groundgrounder.hortus.core.settings.DEFAULT_READER_BODY_SP
+import io.github.groundgrounder.hortus.ui.HortusPaletteTokens
 
 internal const val READER_BODY_SP = DEFAULT_READER_BODY_SP
 
@@ -16,6 +18,7 @@ internal data class ReaderPalette(
     val muted: Color,
     val accent: Color,
     val codeBackground: Color,
+    val codeHeaderBackground: Color,
     val highlight: Color,
     val tagBackground: Color,
     val quoteBackground: Color,
@@ -23,45 +26,65 @@ internal data class ReaderPalette(
     val rule: Color,
     val error: Color,
     val surface: Color,
+    val chrome: Color,
+    val dark: Boolean = false,
 ) {
     val textArgb: Int get() = text.toArgb()
     val mutedArgb: Int get() = muted.toArgb()
     val accentArgb: Int get() = accent.toArgb()
     val errorArgb: Int get() = error.toArgb()
     val codeBackgroundArgb: Int get() = codeBackground.toArgb()
+    val codeHeaderBackgroundArgb: Int get() = codeHeaderBackground.toArgb()
     val ruleArgb: Int get() = rule.toArgb()
 }
 
 @Composable
 internal fun readerPalette(): ReaderPalette {
     val scheme = MaterialTheme.colorScheme
+    val dark = scheme.surfaceContainerLowest.luminance() < 0.5f
     return ReaderPalette(
         text = scheme.onSurface,
         muted = scheme.onSurfaceVariant,
         accent = scheme.primary,
-        codeBackground = scheme.surfaceVariant,
-        highlight = Color(0xFFFFE082).copy(alpha = 0.38f),
-        tagBackground = scheme.primary.copy(alpha = 0.12f),
-        quoteBackground = scheme.surfaceVariant.copy(alpha = 0.55f),
-        calloutBackground = scheme.primary.copy(alpha = 0.08f),
+        codeBackground = if (dark) Color(0xFF191E1C) else Color(0xFFF4F7F5),
+        codeHeaderBackground = if (dark) Color(0xFF202624) else Color(0xFFECF1EE),
+        highlight = if (dark) Color(0x40E6B86E) else Color(0x57ECC85C),
+        tagBackground = scheme.primaryContainer,
+        quoteBackground = scheme.surfaceContainerLow,
+        calloutBackground = if (dark) HortusPaletteTokens.darkSuccessSoft else HortusPaletteTokens.lightSuccessSoft,
         rule = scheme.outlineVariant,
         error = scheme.error,
-        surface = scheme.surface,
+        surface = scheme.surfaceContainerLowest,
+        chrome = scheme.surfaceContainerLow,
+        dark = dark,
     )
 }
 
 internal fun calloutAccent(kind: String, palette: ReaderPalette): Color = when (kind) {
-    "warning", "caution", "attention" -> Color(0xFFC77C02)
+    "warning", "caution", "attention" -> if (palette.dark) HortusPaletteTokens.darkAmber else HortusPaletteTokens.lightAmber
     "danger", "error", "bug", "failure" -> palette.error
-    "success", "check", "done" -> Color(0xFF2E7D4F)
-    "tip", "hint", "important" -> Color(0xFF2F6B8A)
-    "question", "help", "faq" -> Color(0xFF7A5AA6)
-    "example" -> Color(0xFF8A5A2F)
+    "success", "check", "done", "tip", "hint" -> if (palette.dark) HortusPaletteTokens.darkSuccess else HortusPaletteTokens.lightSuccess
+    "important", "info", "note" -> if (palette.dark) HortusPaletteTokens.darkInfo else HortusPaletteTokens.lightInfo
+    "question", "help", "faq" -> if (palette.dark) Color(0xFFC2A3EA) else Color(0xFF6D3FA0)
+    "example" -> if (palette.dark) Color(0xFFD6B284) else Color(0xFF7B5733)
     else -> palette.accent
 }
 
-internal fun calloutBackground(kind: String, palette: ReaderPalette): Color =
-    calloutAccent(kind, palette).copy(alpha = 0.10f)
+internal fun calloutBackground(kind: String, palette: ReaderPalette): Color = when (kind) {
+    "warning", "caution", "attention" -> if (palette.dark) HortusPaletteTokens.darkAmberSoft else HortusPaletteTokens.lightAmberSoft
+    "danger", "error", "bug", "failure" -> if (palette.dark) HortusPaletteTokens.darkDangerSoft else HortusPaletteTokens.lightDangerSoft
+    "success", "check", "done", "tip", "hint" -> if (palette.dark) HortusPaletteTokens.darkSuccessSoft else HortusPaletteTokens.lightSuccessSoft
+    "important", "info", "note" -> if (palette.dark) HortusPaletteTokens.darkInfoSoft else HortusPaletteTokens.lightInfoSoft
+    else -> calloutAccent(kind, palette).copy(alpha = if (palette.dark) 0.12f else 0.08f)
+}
+
+internal fun calloutBorder(kind: String, palette: ReaderPalette): Color = when (kind) {
+    "warning", "caution", "attention" -> if (palette.dark) HortusPaletteTokens.darkAmberBorder else HortusPaletteTokens.lightAmberBorder
+    "danger", "error", "bug", "failure" -> palette.error.copy(alpha = 0.24f)
+    "success", "check", "done", "tip", "hint" -> if (palette.dark) HortusPaletteTokens.darkSuccessBorder else HortusPaletteTokens.lightSuccessBorder
+    "important", "info", "note" -> if (palette.dark) HortusPaletteTokens.darkInfoBorder else HortusPaletteTokens.lightInfoBorder
+    else -> calloutAccent(kind, palette).copy(alpha = 0.22f)
+}
 
 internal fun Color.toArgbCompat(): Int = android.graphics.Color.argb(
     (alpha * 255).toInt().coerceIn(0, 255),

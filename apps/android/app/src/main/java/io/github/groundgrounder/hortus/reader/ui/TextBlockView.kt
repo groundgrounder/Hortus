@@ -11,7 +11,10 @@ import android.text.Layout
 import android.text.Selection
 import android.text.Spannable
 import android.text.SpannableString
+import android.text.Spanned
 import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
@@ -19,11 +22,28 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.TextView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -33,25 +53,40 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.groundgrounder.hortus.DebugProbes
 import io.github.groundgrounder.hortus.DebugProbes.debugTextHits
+import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.core.model.LoadedImage
 import io.github.groundgrounder.hortus.core.settings.ReaderFont
 import io.github.groundgrounder.hortus.core.model.TextItem
 import io.github.groundgrounder.hortus.core.model.TextLink
 import io.github.groundgrounder.hortus.core.model.TextTag
+import io.github.groundgrounder.hortus.reader.editor.PlainTextStyles
+import io.github.groundgrounder.hortus.reader.editor.PlainToken
+import io.github.groundgrounder.hortus.reader.editor.syntaxTokenColor
 import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.calloutAccent
 import io.github.groundgrounder.hortus.reader.model.calloutBackground
+import io.github.groundgrounder.hortus.reader.model.calloutBorder
 import io.github.groundgrounder.hortus.reader.model.toArgbCompat
 import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 import io.github.groundgrounder.hortus.reader.render.PreparedMath
+import kotlinx.coroutines.delay
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -82,8 +117,8 @@ internal fun displayOffsetToSourceOffset(item: TextItem, displayOffset: Int, sou
     return (item.sourceStart + clamped).coerceIn(0, maxSource)
 }
 
-internal data class ReaderTypography(val font: ReaderFont, val spacing: Float)
-internal val LocalReaderTypography = staticCompositionLocalOf { ReaderTypography(ReaderFont.SANS, 1.72f) }
+internal data class ReaderTypography(val font: ReaderFont, val spacing: Float, val tablet: Boolean = false)
+internal val LocalReaderTypography = staticCompositionLocalOf { ReaderTypography(ReaderFont.SANS, 1.72f, false) }
 
 /**
  * 原生 TextView 承载阅读文本：系统负责选择手柄、复制工具栏和文本绘制。
@@ -234,34 +269,14 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         if (item != null && palette != null) {
             val density = resources.displayMetrics.density
             val fullWidth = width.toFloat()
-            if (item.code) {
-                bgPaint.color = palette.codeBackgroundArgb
-                canvas.drawRoundRect(
-                    0f,
-                    0f,
-                    fullWidth,
-                    height.toFloat(),
-                    8f * density,
-                    8f * density,
-                    bgPaint,
-                )
-            }
-            if (item.callout != null) {
-                bgPaint.color = calloutBackground(item.callout.kind, palette).toArgbCompat()
-                canvas.drawRoundRect(
-                    0f,
-                    0f,
-                    fullWidth,
-                    height.toFloat(),
-                    8f * density,
-                    8f * density,
-                    bgPaint,
-                )
-                bgPaint.color = calloutAccent(item.callout.kind, palette).toArgbCompat()
-                canvas.drawRect(0f, 0f, 3f * density, height.toFloat(), bgPaint)
-            } else if (item.quote) {
+            if (item.headingLevel == 1) {
                 bgPaint.color = palette.ruleArgb
-                canvas.drawRect(0f, 0f, 3f * density, height.toFloat(), bgPaint)
+                val y = height.toFloat() - max(1f, density * 0.8f)
+                canvas.drawRect(0f, y, fullWidth, height.toFloat(), bgPaint)
+            }
+            if (item.quote && item.callout == null) {
+                bgPaint.color = palette.ruleArgb
+                canvas.drawRect(0f, 0f, 2.5f * density, height.toFloat(), bgPaint)
             }
             if (item.rule) {
                 bgPaint.color = palette.ruleArgb
@@ -414,9 +429,43 @@ internal fun TextBlockView(
     onSourceLineMeasured: ((Int) -> Unit)? = null,
     onDoubleTapEdit: ((Int, Int) -> Unit)? = null,
     sourceLength: Int = item.sourceStart + item.sourceLength,
+    engineText: String = "",
 ) {
     val typography = LocalReaderTypography.current
     val context = LocalContext.current
+    if (item.isFrontmatterBlock()) {
+        val raw = if (engineText.isNotEmpty() && item.sourceStart in 0..engineText.length) {
+            val end = (item.sourceStart + item.sourceLength).coerceIn(item.sourceStart, engineText.length)
+            engineText.substring(item.sourceStart, end).ifBlank { item.text }
+        } else {
+            item.text
+        }
+        val properties = remember(raw) { parseFrontmatterProperties(raw) }
+        if (properties.isNotEmpty()) {
+            FrontmatterBar(
+                properties = properties,
+                tablet = typography.tablet,
+                modifier = modifier,
+                onDoubleTapEdit = onDoubleTapEdit?.let { cb ->
+                    { cb(item.sourceStart.coerceIn(0, sourceLength), 0) }
+                },
+            )
+            return
+        }
+    }
+    if (item.code) {
+        val (language, rawCode) = remember(item.key, engineText, item.sourceStart, item.sourceLength, item.text) {
+            if (engineText.isNotEmpty() && item.fenced) extractFencedCodeMeta(engineText, item)
+            else null to item.text
+        }
+        ReaderCodeBlockCard(
+            language = language,
+            code = rawCode.trimEnd('\n'),
+            palette = palette,
+            modifier = modifier,
+        )
+        return
+    }
     val composeDensity = LocalDensity.current
     val density = composeDensity.density
     val blockScale = headingScale(item.headingLevel)
@@ -537,7 +586,94 @@ internal fun TextBlockView(
             }
         }
     }
-    Column(modifier.fillMaxWidth()) {
+    val callout = item.callout
+    if (callout != null) {
+        val cardShape = RoundedCornerShape(12.dp)
+        val accentColor = calloutAccent(callout.kind, palette)
+        val bgColor = calloutBackground(callout.kind, palette)
+        val borderColor = calloutBorder(callout.kind, palette)
+        val iconGlyph = when (callout.kind) {
+            "warning", "caution", "attention", "danger", "error", "bug", "failure" -> WorkspaceGlyph.WARNING
+            "tip", "hint", "success", "check", "done" -> WorkspaceGlyph.LIGHTBULB
+            else -> WorkspaceGlyph.INFO
+        }
+        Column(
+            modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp)
+                .clip(cardShape)
+                .background(bgColor, cardShape)
+                .border(1.dp, borderColor, cardShape)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                WorkspaceIcon(
+                    iconGlyph,
+                    Modifier.padding(top = 6.dp).size(16.dp),
+                    accentColor,
+                )
+                AndroidView(
+                    factory = { ctx ->
+                        ReaderTextView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                            )
+                            if (DebugProbes.enabled) {
+                                onLayoutReady = { DebugProbes.refreshTextLayout(this) }
+                            }
+                            textView = this
+                        }
+                    },
+                    update = { view ->
+                        textView = view
+                        view.configure(
+                            item = item,
+                            notePath = notePath,
+                            blockSize = blockSize,
+                            contentWidth = contentWidth,
+                            palette = palette,
+                            density = density,
+                            spannable = visibleText,
+                            math = mathByLocal,
+                            latex = mathLatex,
+                            onLink = onLink,
+                            onTag = onTag,
+                            onDoubleTapOffset = onDoubleTapEdit?.let { callback ->
+                                { displayOffset ->
+                                    callback(displayOffsetToSourceOffset(item, displayOffset, sourceLength), 0)
+                                }
+                            },
+                            typography = typography,
+                        )
+                        if (DebugProbes.enabled) DebugProbes.refreshTextLayout(view)
+                    },
+                    onReset = { view ->
+                        textView = null
+                        view.resetForReuse()
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .debugTextHits(item.links.isNotEmpty() || item.tags.isNotEmpty()) {
+                            textView?.let(DebugProbes::refreshTextHits)
+                        },
+                )
+            }
+            for ((formula, reason) in failures) {
+                Text(
+                    "${formula.displaySource}: ${localizedRenderError(context, reason)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.error,
+                    modifier = Modifier.padding(start = 24.dp),
+                )
+            }
+        }
+    } else Column(modifier.fillMaxWidth()) {
         AndroidView(
             factory = { context ->
                 ReaderTextView(context).apply {
@@ -612,6 +748,223 @@ internal fun TextBlockView(
     if (DebugProbes.enabled) {
         DisposableEffect(item.key) {
             onDispose { DebugProbes.clearTextHits("text:${item.key}") }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FrontmatterBar(
+    properties: List<FrontmatterProperty>,
+    tablet: Boolean,
+    modifier: Modifier = Modifier,
+    onDoubleTapEdit: (() -> Unit)? = null,
+) {
+    var expanded by remember(tablet, properties.size) { mutableStateOf(tablet) }
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(9.dp)
+    val label = stringResource(R.string.frontmatter_label)
+    val summary = stringResource(R.string.editor_frontmatter_summary, properties.size)
+    Column(
+        modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp, bottom = 10.dp)
+            .clip(shape)
+            .background(scheme.surfaceContainerLow, shape)
+            .clickable(role = Role.Button) { expanded = !expanded }
+            .padding(horizontal = 11.dp, vertical = 8.dp),
+    ) {
+        if (!expanded) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    summary,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = scheme.onSurfaceVariant,
+                )
+                WorkspaceIcon(WorkspaceGlyph.CHEVRON_DOWN, Modifier.size(13.dp), scheme.onSurfaceVariant)
+            }
+        } else {
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = scheme.onSurfaceVariant,
+                    )
+                    VerticalDivider(Modifier.height(12.dp), color = scheme.outline)
+                }
+                val tagsLabel = stringResource(R.string.knowledge_tags)
+                for (prop in properties) {
+                    val isTag = prop.key.equals("tags", ignoreCase = true) ||
+                        prop.key.equals("tag", ignoreCase = true) ||
+                        prop.key == tagsLabel
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            prop.key,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                        if (prop.isList && prop.values.isNotEmpty()) {
+                            for (value in prop.values) {
+                                Text(
+                                    value,
+                                    Modifier
+                                        .background(
+                                            if (isTag) scheme.primaryContainer else scheme.surfaceContainerLowest,
+                                            RoundedCornerShape(5.dp),
+                                        )
+                                        .then(
+                                            if (isTag) Modifier
+                                            else Modifier.border(1.dp, scheme.outlineVariant, RoundedCornerShape(5.dp)),
+                                        )
+                                        .padding(horizontal = 7.dp, vertical = 1.dp),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                    color = if (isTag) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+                                )
+                            }
+                        } else if (prop.values.isNotEmpty()) {
+                            Text(
+                                prop.values.joinToString(", "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+            if (onDoubleTapEdit != null) {
+                // Keep click-to-collapse primary; long-tap or double-tap editing happens on body.
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderCodeBlockCard(
+    language: String?,
+    code: String,
+    palette: ReaderPalette,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    var copied by remember(code) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_400L)
+            copied = false
+        }
+    }
+    val highlighted = remember(code, language, palette) {
+        val normalized = PlainTextStyles.normalizeLanguage(language)
+        val runs = if (normalized != null) PlainTextStyles.runs(code, normalized, "") else emptyList()
+        SpannableString(code).apply {
+            for (run in runs) {
+                val start = run.range.start.coerceIn(0, code.length)
+                val end = run.range.end.coerceIn(start, code.length)
+                if (end <= start) continue
+                setSpan(
+                    ForegroundColorSpan(syntaxTokenColor(run.token, palette)),
+                    start,
+                    end,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+                if (run.token == PlainToken.KEYWORD || run.token == PlainToken.HEADER) {
+                    setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+        }
+    }
+    val shape = RoundedCornerShape(12.dp)
+    val copyLabel = stringResource(if (copied) R.string.agent_code_copied else R.string.settings_copy_link)
+    Column(
+        modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp)
+            .clip(shape)
+            .background(palette.codeBackground, shape)
+            .border(1.dp, palette.rule, shape),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(32.dp)
+                .background(palette.codeHeaderBackground)
+                .padding(start = 12.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                language.orEmpty(),
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                ),
+                color = palette.muted,
+                maxLines = 1,
+            )
+            Row(
+                Modifier
+                    .height(24.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(role = Role.Button) {
+                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("code", code))
+                        copied = true
+                    }
+                    .padding(horizontal = 7.dp)
+                    .semantics { contentDescription = copyLabel },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                WorkspaceIcon(
+                    if (copied) WorkspaceGlyph.CHECK else WorkspaceGlyph.COPY,
+                    Modifier.size(13.dp),
+                    if (copied) palette.accent else palette.muted,
+                )
+                Text(
+                    copyLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (copied) palette.accent else palette.muted,
+                    maxLines = 1,
+                )
+            }
+        }
+        HorizontalDivider(color = palette.rule)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    TextView(ctx).apply {
+                        typeface = Typeface.MONOSPACE
+                        setTextIsSelectable(true)
+                        setLineSpacing(0f, 1.48f)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    }
+                },
+                update = { view ->
+                    view.setTextColor(palette.textArgb)
+                    view.setText(highlighted, TextView.BufferType.SPANNABLE)
+                },
+            )
         }
     }
 }

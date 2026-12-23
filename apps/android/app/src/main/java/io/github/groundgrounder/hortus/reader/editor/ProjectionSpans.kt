@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.toArgb
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.calloutAccent
 import io.github.groundgrounder.hortus.reader.model.calloutBackground
+import io.github.groundgrounder.hortus.reader.model.calloutBorder
 import io.github.groundgrounder.hortus.reader.model.toArgbCompat
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -370,7 +371,8 @@ internal class ProjectionSpans(
             val inset = (bodySize * 0.8f).roundToInt().coerceAtLeast(1)
             val accentArgb = calloutAccent(callout.kind, palette).toArgbCompat()
             val bgArgb = calloutBackground(callout.kind, palette).toArgbCompat()
-            addParagraphSpan(QuoteMargin(inset, accentArgb, bgArgb), full)
+            val borderArgb = calloutBorder(callout.kind, palette).toArgbCompat()
+            addParagraphSpan(QuoteMargin(inset, accentArgb, bgArgb, borderColor = borderArgb), full)
             applyText(runs, excluded)
             if (line == callout.headerLine) {
                 applyOverlay(content, excluded, EditorColorSpan(palette.textArgb, bold = true))

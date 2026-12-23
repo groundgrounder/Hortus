@@ -2,6 +2,7 @@
 package io.github.groundgrounder.hortus.reader.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -23,6 +24,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -200,23 +203,30 @@ internal fun TabletWorkspace(
                 Modifier.workspaceDrop(drag, WorkspaceDrop.Group(side, 0, DropRegion.TOGGLE)),
             ) { viewModel.toggleSidebar(side) }
         }
-        Row(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxSize().background(scheme.surfaceContainerLow)) {
             if (leftVisible) {
                 TabletSidebar(
-                    viewModel, SidebarSide.LEFT, layout.left, state, knowledge, dark, drag, onDrop, onFileRequest,
+                    viewModel = viewModel,
+                    side = SidebarSide.LEFT,
+                    layout = layout.left,
+                    state = state,
+                    knowledge = knowledge,
+                    dark = dark,
+                    drag = drag,
+                    onDrop = onDrop,
+                    onFileRequest = onFileRequest,
                     onOpenBeside = if (canSplit) ({ viewModel.openInNewPane(it) }) else null,
+                    onSwitchFolder = onPickFolder,
                     modifier = Modifier.width(leftWidth).debugPaneWidth(isSide = true),
-                    outerActions = {
-                        sideToggle(SidebarSide.LEFT)
-                        WorkspaceButton(WorkspaceGlyph.FOLDER, R.string.reader_open_folder, onClick = onPickFolder)
-                    },
+                    seamToggle = { sideToggle(SidebarSide.LEFT) },
+                    outerEdgeAction = null,
                 )
-                VerticalDivider()
+                VerticalDivider(color = scheme.outlineVariant)
             }
             Row(Modifier.weight(1f).fillMaxHeight().debugPaneWidth(isSide = false)) {
                 panes.forEachIndexed { index, pane ->
                     key(pane.id) {
-                        if (index > 0) VerticalDivider()
+                        if (index > 0) VerticalDivider(color = scheme.outlineVariant)
                         val focused = documents.focusedId == pane.id
                         val shown = if (focused) state else state.copy(
                             content = pane.active?.let(contents::get),
@@ -224,26 +234,25 @@ internal fun TabletWorkspace(
                             scrollTarget = null,
                         )
                         Column(
-                            Modifier.weight(1f).fillMaxHeight().background(scheme.surface)
+                            Modifier.weight(1f).fillMaxHeight().background(scheme.surfaceContainerLowest)
                                 .workspaceDrop(drag, WorkspaceDrop.Pane(pane.id)),
                         ) {
                             Row(
                                 Modifier.fillMaxWidth()
-                                    .background(if (focused) scheme.surface else scheme.surfaceContainerLow)
-                                    .statusBarsPadding().height(TopRowHeight).padding(horizontal = 5.dp),
+                                    .background(if (focused) scheme.surfaceContainerLowest else scheme.surfaceContainerLow)
+                                    .statusBarsPadding().height(TopRowHeight).padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
                                 if (index == 0 && !leftVisible) {
                                     sideToggle(SidebarSide.LEFT)
-                                    WorkspaceButton(WorkspaceGlyph.FOLDER, R.string.reader_open_folder, onClick = onPickFolder)
                                 }
                                 if (index == 0) {
                                     WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = true)
                                 }
                                 Row(
-                                    Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(horizontal = 3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     if (state.content?.externalPreview == true) {
@@ -265,7 +274,7 @@ internal fun TabletWorkspace(
                                     WorkspaceMore(viewModel, state, onPickFolder)
                                 }
                             }
-                            HorizontalDivider()
+                            HorizontalDivider(color = scheme.outlineVariant)
                             val focusOnTouch = if (focused) Modifier else Modifier.pointerInput(pane.id) {
                                 awaitPointerEventScope {
                                     while (true) {
@@ -293,15 +302,22 @@ internal fun TabletWorkspace(
                 }
             }
             if (rightVisible) {
-                VerticalDivider()
+                VerticalDivider(color = scheme.outlineVariant)
                 TabletSidebar(
-                    viewModel, SidebarSide.RIGHT, layout.right, state, knowledge, dark, drag, onDrop, onFileRequest,
+                    viewModel = viewModel,
+                    side = SidebarSide.RIGHT,
+                    layout = layout.right,
+                    state = state,
+                    knowledge = knowledge,
+                    dark = dark,
+                    drag = drag,
+                    onDrop = onDrop,
+                    onFileRequest = onFileRequest,
                     onOpenBeside = if (canSplit) ({ viewModel.openInNewPane(it) }) else null,
+                    onSwitchFolder = onPickFolder,
                     modifier = Modifier.width(rightWidth),
-                    outerActions = {
-                        sideToggle(SidebarSide.RIGHT)
-                        WorkspaceMore(viewModel, state, onPickFolder)
-                    },
+                    seamToggle = { sideToggle(SidebarSide.RIGHT) },
+                    outerEdgeAction = { WorkspaceMore(viewModel, state, onPickFolder) },
                 )
             }
         }
@@ -320,29 +336,40 @@ private fun TabletSidebar(
     onDrop: (WorkspaceDragItem, WorkspaceDrop) -> Unit,
     onFileRequest: (FileRequest) -> Unit,
     onOpenBeside: ((String) -> Unit)?,
+    onSwitchFolder: (() -> Unit)?,
     modifier: Modifier,
-    outerActions: @Composable RowScope.() -> Unit,
+    seamToggle: @Composable RowScope.() -> Unit,
+    outerEdgeAction: (@Composable RowScope.() -> Unit)?,
 ) {
     val scheme = MaterialTheme.colorScheme
     Column(modifier.fillMaxHeight().background(scheme.surfaceContainerLow)) {
         Row(
-            Modifier.fillMaxWidth().statusBarsPadding().height(TopRowHeight).padding(horizontal = 5.dp),
+            Modifier.fillMaxWidth().statusBarsPadding().height(TopRowHeight).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            if (side == SidebarSide.LEFT) outerActions()
+            if (side == SidebarSide.RIGHT) {
+                // 内缝镜像对称：右栏开关停靠在右栏最左，紧贴正文右缝。
+                seamToggle()
+                Spacer(Modifier.weight(1f))
+            }
             Row(
-                Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                Modifier
+                    .then(if (side == SidebarSide.LEFT) Modifier.weight(1f) else Modifier)
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 layout.groups.forEachIndexed { index, group ->
                     if (index > 0) {
-                        VerticalDivider(Modifier.padding(horizontal = 3.dp).height(15.dp))
+                        VerticalDivider(
+                            Modifier.padding(horizontal = 4.dp).height(16.dp),
+                            color = scheme.outline,
+                        )
                     }
                     Row(
                         Modifier.workspaceDrop(drag, WorkspaceDrop.Group(side, index, DropRegion.STRIP)),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         group.tools.forEach { tool ->
                             key(tool) {
@@ -352,9 +379,14 @@ private fun TabletSidebar(
                     }
                 }
             }
-            if (side == SidebarSide.RIGHT) outerActions()
+            if (side == SidebarSide.LEFT) {
+                // 内缝镜像对称：左栏开关停靠在左栏最右，紧贴正文左缝。
+                seamToggle()
+            } else if (outerEdgeAction != null) {
+                outerEdgeAction()
+            }
         }
-        HorizontalDivider()
+        HorizontalDivider(color = scheme.outlineVariant)
         val density = LocalDensity.current
         val imeVisible = WindowInsets.ime.getBottom(density) > 0
         var focusedGroup by remember { mutableStateOf<Int?>(null) }
@@ -397,7 +429,9 @@ private fun TabletSidebar(
                             key(group.active) {
                                 WorkspacePanel(
                                     group.active, viewModel, state, knowledge, dark, onFileRequest,
-                                    onOpen = { viewModel.openNote(it) }, onOpenBeside = onOpenBeside,
+                                    onOpen = { viewModel.openNote(it) },
+                                    onOpenBeside = onOpenBeside,
+                                    onSwitchFolder = onSwitchFolder,
                                 )
                             }
                         }
@@ -416,7 +450,7 @@ private fun TabletSidebar(
                             onDragStopped = { viewModel.resizeSidebar(side, fraction) },
                         ),
                         contentAlignment = Alignment.Center,
-                    ) { HorizontalDivider() }
+                    ) { HorizontalDivider(color = scheme.outlineVariant) }
                 }
                 if (plan.showLower && layout.groups.size > 1) {
                     val index = 1
@@ -435,7 +469,9 @@ private fun TabletSidebar(
                             key(group.active) {
                                 WorkspacePanel(
                                     group.active, viewModel, state, knowledge, dark, onFileRequest,
-                                    onOpen = { viewModel.openNote(it) }, onOpenBeside = onOpenBeside,
+                                    onOpen = { viewModel.openNote(it) },
+                                    onOpenBeside = onOpenBeside,
+                                    onSwitchFolder = onSwitchFolder,
                                 )
                             }
                         }
@@ -470,19 +506,30 @@ private fun ToolSlot(
     var menu by remember { mutableStateOf(false) }
     val label = stringResource(tool.label)
     val scheme = MaterialTheme.colorScheme
+    val dark = scheme.surfaceContainerLowest.luminance() < 0.5f
     val group = layout.groupOf(tool)
+    val shape = RoundedCornerShape(8.dp)
+    val bg = when {
+        !active -> Color.Transparent
+        dark -> scheme.surfaceContainerHigh
+        else -> scheme.surfaceContainerLowest
+    }
+    val borderMod = if (active && !dark) {
+        Modifier.border(1.dp, scheme.outlineVariant, shape)
+    } else Modifier
     Box {
         Box(
-            Modifier.size(30.dp).clip(RoundedCornerShape(6.dp))
-                .then(if (active) Modifier.background(scheme.primaryContainer) else Modifier)
+            Modifier.size(32.dp).clip(shape)
+                .background(bg)
+                .then(borderMod)
                 .workspaceDrag(drag, WorkspaceDragItem.Tool(tool), { menu = true }, onDrop)
                 .semantics { contentDescription = label; selected = active }
                 .clickable(role = Role.Button) { viewModel.activateTool(side, tool) },
             contentAlignment = Alignment.Center,
         ) {
             WorkspaceIcon(
-                tool.glyph, Modifier.size(17.dp),
-                if (active) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+                tool.glyph, Modifier.size(18.dp),
+                if (active) scheme.primary else scheme.onSurfaceVariant,
             )
         }
         DropdownMenu(menu, onDismissRequest = { menu = false }) {
@@ -521,31 +568,40 @@ private fun DocumentTab(
     var menu by remember { mutableStateOf(false) }
     val active = pane.active == path
     val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(8.dp)
+    val selectedTab = active && focused
     Box {
         Row(
-            Modifier.height(30.dp).widthIn(max = 176.dp).clip(RoundedCornerShape(6.dp))
-                .then(if (active && focused) Modifier.background(scheme.surfaceContainer) else Modifier)
+            Modifier.height(30.dp).widthIn(max = 196.dp).clip(shape)
+                .then(
+                    if (selectedTab) {
+                        Modifier
+                            .background(scheme.surfaceContainerLow)
+                            .border(1.dp, scheme.outlineVariant, shape)
+                    } else Modifier,
+                )
                 .drawBehind {
-                    if (active && focused && panes.size > 1) {
+                    if (selectedTab && panes.size > 1) {
                         val y = size.height - 1.dp.toPx()
-                        drawLine(scheme.primary, Offset(8.dp.toPx(), y), Offset(size.width - 8.dp.toPx(), y), 2.dp.toPx())
+                        drawLine(scheme.primary, Offset(10.dp.toPx(), y), Offset(size.width - 10.dp.toPx(), y), 2.dp.toPx())
                     }
                 }
                 .workspaceDrag(drag, WorkspaceDragItem.Tab(path), { menu = true }, onDrop)
                 .semantics { selected = active }
                 .clickable { viewModel.openNote(path) }
-                .padding(start = 8.dp, end = 2.dp),
+                .padding(start = 11.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Text(
                 path.substringAfterLast('/'),
                 modifier = Modifier.weight(1f, fill = false),
                 style = MaterialTheme.typography.labelMedium,
-                color = if (active && focused) scheme.onSurface else scheme.onSurfaceVariant,
-                fontWeight = if (active && focused) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selectedTab) scheme.onSurface else scheme.onSurfaceVariant,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            WorkspaceButton(WorkspaceGlyph.CLOSE, R.string.workspace_close_tab, Modifier.size(22.dp)) {
+            WorkspaceButton(WorkspaceGlyph.CLOSE, R.string.workspace_close_tab, Modifier.size(18.dp)) {
                 viewModel.closeTab(path)
             }
         }

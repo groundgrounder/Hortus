@@ -4,6 +4,7 @@ package io.github.groundgrounder.hortus.agent
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -11,7 +12,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
@@ -57,6 +60,8 @@ import io.github.groundgrounder.hortus.reader.editor.TableModel
 import io.github.groundgrounder.hortus.reader.editor.syntaxTokenColor
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.readerPalette
+import io.github.groundgrounder.hortus.reader.ui.WorkspaceGlyph
+import io.github.groundgrounder.hortus.reader.ui.WorkspaceIcon
 import kotlinx.coroutines.delay
 
 @Composable
@@ -112,40 +117,50 @@ private fun AgentCodeBlock(
     val highlighted = remember(block.code, block.language, palette) {
         highlightAgentCode(block.code, block.language, palette)
     }
-    val shape = RoundedCornerShape(8.dp)
+    val shape = RoundedCornerShape(10.dp)
     val copyLabel = stringResource(if (copied) R.string.agent_code_copied else R.string.settings_copy_link)
     Column(
         Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(palette.codeBackground, shape),
+            .background(palette.codeBackground, shape)
+            .border(1.dp, palette.rule, shape),
     ) {
         DisableSelection {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 3.dp),
+                    .height(30.dp)
+                    .background(palette.codeHeaderBackground)
+                    .padding(start = 10.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     block.language.orEmpty(),
                     Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = palette.muted,
                     maxLines = 1,
                 )
-                Box(
+                Row(
                     Modifier
-                        .clip(RoundedCornerShape(4.dp))
+                        .height(22.dp)
+                        .clip(RoundedCornerShape(5.dp))
                         .clickable(role = Role.Button) {
                             val clipboard = context.getSystemService(ClipboardManager::class.java)
                             clipboard?.setPrimaryClip(ClipData.newPlainText("code", block.code))
                             copied = true
                         }
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .padding(horizontal = 6.dp)
                         .semantics { contentDescription = copyLabel },
-                    contentAlignment = Alignment.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    WorkspaceIcon(
+                        if (copied) WorkspaceGlyph.CHECK else WorkspaceGlyph.COPY,
+                        Modifier.size(12.dp),
+                        if (copied) palette.accent else palette.muted,
+                    )
                     Text(
                         copyLabel,
                         style = MaterialTheme.typography.labelSmall,
@@ -155,7 +170,7 @@ private fun AgentCodeBlock(
                 }
             }
         }
-        HorizontalDivider(color = palette.rule.copy(alpha = 0.45f), thickness = 0.5.dp)
+        HorizontalDivider(color = palette.rule)
         Box(
             Modifier
                 .fillMaxWidth()

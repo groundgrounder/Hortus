@@ -58,6 +58,8 @@ internal fun KnowledgeSheet(
     ModalBottomSheet(
         onDismissRequest = viewModel::closeKnowledge,
         sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
     ) {
         Column(
             Modifier
@@ -68,12 +70,15 @@ internal fun KnowledgeSheet(
             val tabs = if (knowledge.tab == KnowledgeTab.TAGS) {
                 listOf(KnowledgeTab.OUTLINE, KnowledgeTab.BACKLINKS, KnowledgeTab.TAGS)
             } else listOf(KnowledgeTab.OUTLINE, KnowledgeTab.BACKLINKS, KnowledgeTab.CHANGES)
-            TabRow(selectedTabIndex = tabs.indexOf(knowledge.tab)) {
+            TabRow(
+                selectedTabIndex = tabs.indexOf(knowledge.tab),
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
                 for (tab in tabs) {
                     Tab(
                         selected = knowledge.tab == tab,
                         onClick = { viewModel.selectKnowledgeTab(tab) },
-                        text = { Text(stringResource(tab.label())) },
+                        text = { Text(stringResource(tab.label()), maxLines = 1) },
                     )
                 }
             }

@@ -76,8 +76,9 @@ internal fun ReaderDetail(
             val gutter = if (content?.isMmd == true) 8.dp else 24.dp
             val contentWidth = with(density) { (maxWidth - gutter * 2).roundToPx() }.coerceAtLeast(1)
             val typography = ReaderTypography(
-                if (content?.isPlainText == true) ReaderFont.MONO else settings.readerFont,
-                settings.readerSpacing.multiplier,
+                font = if (content?.isPlainText == true) ReaderFont.MONO else settings.readerFont,
+                spacing = settings.readerSpacing.multiplier,
+                tablet = tablet,
             )
             CompositionLocalProvider(LocalReaderTypography provides typography) {
                 ReaderContent(

@@ -6,25 +6,27 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
@@ -40,20 +42,21 @@ import kotlinx.coroutines.withContext
 private enum class FormatTool(
     val action: MarkdownFormatAction,
     val title: Int,
-    val glyph: String,
+    val icon: WorkspaceGlyph,
     val block: Boolean = false,
+    val separatorAfter: Boolean = false,
     val active: (MarkdownFormatContext) -> Boolean = { false },
 ) {
-    HEADING(MarkdownFormatAction.HEADING2, R.string.editor_heading, "H2", true, { it.headingLevel.toInt() == 2 }),
-    BOLD(MarkdownFormatAction.BOLD, R.string.editor_bold, "B", active = { it.bold }),
-    ITALIC(MarkdownFormatAction.ITALIC, R.string.editor_italic, "I", active = { it.italic }),
-    CODE(MarkdownFormatAction.INLINE_CODE, R.string.editor_code, "</>", active = { it.inlineCode }),
-    WIKI(MarkdownFormatAction.WIKILINK, R.string.editor_wikilink, "[[]]", active = { it.wikilink }),
-    LIST(MarkdownFormatAction.UNORDERED_LIST, R.string.editor_list, "≡", true, { it.unorderedList }),
-    TASK(MarkdownFormatAction.TASK_LIST, R.string.editor_task, "☑", true, { it.taskList }),
-    QUOTE(MarkdownFormatAction.BLOCKQUOTE, R.string.editor_quote, "❯", true, { it.blockquote }),
-    TABLE(MarkdownFormatAction.TABLE, R.string.editor_table, "▤", true, { it.table }),
-    MATH(MarkdownFormatAction.INLINE_MATH, R.string.editor_math, "$", active = { it.inlineMath }),
+    HEADING(MarkdownFormatAction.HEADING2, R.string.editor_heading, WorkspaceGlyph.FMT_H2, block = true, active = { it.headingLevel.toInt() == 2 }),
+    BOLD(MarkdownFormatAction.BOLD, R.string.editor_bold, WorkspaceGlyph.FMT_BOLD, active = { it.bold }),
+    ITALIC(MarkdownFormatAction.ITALIC, R.string.editor_italic, WorkspaceGlyph.FMT_ITALIC, active = { it.italic }),
+    CODE(MarkdownFormatAction.INLINE_CODE, R.string.editor_code, WorkspaceGlyph.FMT_CODE, active = { it.inlineCode }),
+    WIKI(MarkdownFormatAction.WIKILINK, R.string.editor_wikilink, WorkspaceGlyph.FMT_WIKILINK, separatorAfter = true, active = { it.wikilink }),
+    LIST(MarkdownFormatAction.UNORDERED_LIST, R.string.editor_list, WorkspaceGlyph.FMT_LIST, block = true, active = { it.unorderedList }),
+    TASK(MarkdownFormatAction.TASK_LIST, R.string.editor_task, WorkspaceGlyph.FMT_TASK, block = true, active = { it.taskList }),
+    QUOTE(MarkdownFormatAction.BLOCKQUOTE, R.string.editor_quote, WorkspaceGlyph.FMT_QUOTE, block = true, active = { it.blockquote }),
+    TABLE(MarkdownFormatAction.TABLE, R.string.editor_table, WorkspaceGlyph.FMT_TABLE, block = true, active = { it.table }),
+    MATH(MarkdownFormatAction.INLINE_MATH, R.string.editor_math, WorkspaceGlyph.FMT_MATH, separatorAfter = true, active = { it.inlineMath }),
 }
 
 @Composable
@@ -80,33 +83,49 @@ internal fun EditorFormatBar(
             }
         }
     }
-    HorizontalDivider()
+    val scheme = MaterialTheme.colorScheme
+    HorizontalDivider(color = scheme.outlineVariant)
     Row(
-        Modifier.fillMaxWidth().height(42.dp).padding(horizontal = 4.dp),
+        Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .background(scheme.surfaceContainerLow)
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             if (markdown) FormatTool.entries.forEach { tool ->
                 val active = context?.let(tool.active) == true
                 val opensExistingTable = tool == FormatTool.TABLE && context?.table == true && !sourceMode
                 val enabled = editable && context?.formattingDisabled != true &&
                     (!tool.block || context?.blockFormattingDisabled != true || opensExistingTable)
-                ToolButton(tool.title, tool.glyph, enabled, active, tool == FormatTool.ITALIC) { format(tool.action) }
+                ToolButton(tool.title, tool.icon, enabled, active) { format(tool.action) }
+                if (tool.separatorAfter) {
+                    VerticalDivider(
+                        Modifier.height(16.dp).padding(horizontal = 4.dp),
+                        color = scheme.outline,
+                    )
+                }
             }
-            ToolButton(R.string.editor_undo, "↶", canUndo, onClick = undo)
-            ToolButton(R.string.editor_redo, "↷", canRedo, onClick = redo)
+            ToolButton(R.string.editor_undo, WorkspaceGlyph.UNDO, canUndo, onClick = undo)
+            ToolButton(R.string.editor_redo, WorkspaceGlyph.REDO, canRedo, onClick = redo)
         }
         if (saving || dirty) {
             Text(
                 stringResource(if (saving) R.string.editor_saving else R.string.editor_unsaved),
-                Modifier.padding(horizontal = 4.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                Modifier.padding(horizontal = 6.dp),
+                color = scheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
             )
         }
-        ToolButton(R.string.editor_find_replace, enabled = true, active = searchOpen, icon = WorkspaceGlyph.SEARCH, onClick = find)
+        ToolButton(R.string.editor_find_replace, WorkspaceGlyph.SEARCH, enabled = true, active = searchOpen, onClick = find)
     }
 }
 
@@ -126,20 +145,31 @@ internal fun EditorFindBar(
     close: () -> Unit,
 ) {
     val focus = remember { FocusRequester() }
+    val scheme = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth().height(42.dp).padding(horizontal = 6.dp),
+        Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .background(scheme.surfaceContainerLow)
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         FindField(R.string.editor_find, query, onQuery, Modifier.weight(1f).focusRequester(focus), next)
-        Text("${index + 1}/$count", Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.labelSmall)
-        ToolButton(R.string.editor_previous_match, "↑", count > 0 && canChange, compact = true, onClick = previous)
-        ToolButton(R.string.editor_next_match, "↓", count > 0 && canChange, compact = true, onClick = next)
+        Text(
+            if (count == 0) "0/0" else "${index + 1}/$count",
+            Modifier.padding(horizontal = 4.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = scheme.onSurfaceVariant,
+        )
+        ToolButton(R.string.editor_previous_match, WorkspaceGlyph.ARROW_UP, count > 0 && canChange, compact = true, onClick = previous)
+        ToolButton(R.string.editor_next_match, WorkspaceGlyph.ARROW_DOWN, count > 0 && canChange, compact = true, onClick = next)
         FindField(R.string.editor_replace, replacement, onReplacement, Modifier.weight(1f), replace)
-        ToolButton(R.string.editor_replace_match, "↵", count > 0 && canChange, compact = true, onClick = replace)
-        ToolButton(R.string.editor_replace_all, "↵↵", count > 0 && canChange, compact = true, onClick = replaceAll)
-        ToolButton(R.string.editor_close_find, enabled = true, icon = WorkspaceGlyph.CLOSE, compact = true, onClick = close)
+        ToolButton(R.string.editor_replace_match, WorkspaceGlyph.REPLACE, count > 0 && canChange, compact = true, onClick = replace)
+        ToolButton(R.string.editor_replace_all, WorkspaceGlyph.REPLACE_ALL, count > 0 && canChange, compact = true, onClick = replaceAll)
+        ToolButton(R.string.editor_close_find, WorkspaceGlyph.CLOSE, enabled = true, compact = true, onClick = close)
     }
-    HorizontalDivider()
+    HorizontalDivider(color = scheme.outlineVariant)
     LaunchedEffect(Unit) { focus.requestFocus() }
 }
 
@@ -156,12 +186,16 @@ private fun FindField(label: Int, value: String, onValue: (String) -> Unit, modi
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { action() }),
         decorationBox = { field ->
-            Column(Modifier.padding(horizontal = 2.dp)) {
-                Box(Modifier.padding(vertical = 4.dp)) {
-                    if (value.isEmpty()) Text(description, color = colors.onSurfaceVariant, style = style, maxLines = 1)
-                    field()
-                }
-                HorizontalDivider()
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(30.dp)
+                    .background(colors.surfaceContainerLowest, RoundedCornerShape(7.dp))
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (value.isEmpty()) Text(description, color = colors.onSurfaceVariant, style = style, maxLines = 1)
+                field()
             }
         },
     )
@@ -170,33 +204,30 @@ private fun FindField(label: Int, value: String, onValue: (String) -> Unit, modi
 @Composable
 private fun ToolButton(
     label: Int,
-    glyph: String = "",
+    icon: WorkspaceGlyph,
     enabled: Boolean,
     active: Boolean = false,
-    italic: Boolean = false,
-    icon: WorkspaceGlyph? = null,
     compact: Boolean = false,
     onClick: () -> Unit,
 ) {
     val description = stringResource(label)
     val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(8.dp)
+    val background = if (active) colors.primaryContainer else Color.Transparent
     val color = when {
-        !enabled -> colors.onSurfaceVariant.copy(alpha = 0.38f)
-        active -> colors.primary
+        !enabled -> colors.onSurfaceVariant.copy(alpha = 0.36f)
+        active -> colors.onPrimaryContainer
         else -> colors.onSurfaceVariant
     }
     Box(
-        Modifier.width(if (compact) 28.dp else 37.dp).fillMaxHeight()
+        Modifier
+            .size(width = if (compact) 28.dp else 34.dp, height = 32.dp)
+            .clip(shape)
+            .background(background)
             .semantics { contentDescription = description; selected = active }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        if (icon != null) WorkspaceIcon(icon, Modifier.size(17.dp), color)
-        else Text(
-            glyph, color = color, style = MaterialTheme.typography.labelLarge,
-            fontStyle = if (italic) FontStyle.Italic else FontStyle.Normal,
-            fontWeight = if (active || glyph == "B") FontWeight.Bold else FontWeight.Medium,
-        )
-        if (active) Box(Modifier.align(Alignment.BottomCenter).width(20.dp).height(2.dp).background(color))
+        WorkspaceIcon(icon, Modifier.size(16.dp), color)
     }
 }
