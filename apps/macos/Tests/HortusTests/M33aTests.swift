@@ -198,7 +198,9 @@ struct M33aTests {
         }
         layout.visible[.left] = true
         layout.visible[.right] = true
-        layout.size[.left] = 304
+        // macOS 27.0.1 容器内边距 +8 pt 下左侧栏 3 工具 + left-add 完整态需 >= 306 pt（见 M28Tests.swift:576），
+        // 初始基准取 320 pt 以双版本稳定展示全部 6 枚独立圆钮；下方守缝矩阵仍实测 304 pt。
+        layout.size[.left] = 320
         layout.size[.right] = 304
 
         let window = try #require(application.vaultController(for: record).window)

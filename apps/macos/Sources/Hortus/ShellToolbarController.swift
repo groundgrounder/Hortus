@@ -446,7 +446,9 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         let estimatedSlot = max(Self.buttonSize, estimatedLabelWidth(resolvedLabel, displayMode: displayMode))
         let leading = region == .left ? Self.leadingTrafficLightX : Self.trailingEdgeInset
         // 右侧在移除 right-add 或紧贴分隔符时 AppKit 会将 right-panel 向左收紧约 5 pt，保留至少 8 pt 间距避免越界或溢出。
-        let effectivePadding = region == .right ? max(Self.rightMinimumItemGap, viewerPadding) : viewerPadding
+        // macOS 27.0.1 上 right-tools 自身 NSToolbarItemViewer 还会额外包裹 viewerPadding（+8 pt，左右各 4 pt），
+        // 两项为叠加关系而非取最大值；viewerPadding == 0 时与原先 max(...) 数值完全等价。
+        let effectivePadding = region == .right ? Self.rightMinimumItemGap + viewerPadding : viewerPadding
         let fallback = leading + estimatedSlot + effectivePadding
         guard let anchor = measuredPanelAnchorExtent else {
             return fallback

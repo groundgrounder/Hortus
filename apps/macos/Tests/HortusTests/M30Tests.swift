@@ -140,9 +140,9 @@ struct M30Tests {
         let widths: [CGFloat] = [180, 188, 196, 215, 220, 290, 291, 292, 293, 302, 304, 306, 340, 360]
         let singleLeft: [[ToolID]] = [[.tool(.files), .tool(.search), .tool(.tags)]]
         let multiLeft: [[ToolID]] = [[.tool(.files), .tool(.tags)], [.tool(.search)]]
-        let locales: [(name: String, leftPanel: String, tools: String, add: String)] = [
-            ("en", "Left Sidebar", "Tools", "Add"),
-            ("zh-Hans", "左侧栏", "工具", "添加"),
+        let locales: [(name: String, leftPanel: String, rightPanel: String, tools: String, add: String)] = [
+            ("en", "Left Sidebar", "Right Sidebar", "Tools", "Add"),
+            ("zh-Hans", "左侧栏", "右侧栏", "工具", "添加"),
         ]
 
         // 采样守卫：标签模式下短胶囊（如 44 pt）不得把文字标签宽度误计为容器内边距。
@@ -207,6 +207,79 @@ struct M30Tests {
                         if !grouped && mode == .iconAndLabel && locale.name == "en" && width == 360 {
                             #expect(resolution.mode == .full,
                                     "英文 .iconAndLabel w=360 pad=\(viewerPadding) 必须稳定命中 .full，实测 \(resolution.mode)")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 右侧栏跨版本（viewerPadding 0 / 8）与跨语言预算矩阵：3 分组复现 macOS 27.0.1 下 w=215/216 的越缝场景。
+        let rightWidths: [CGFloat] = [180, 215, 216, 220, 260, 304, 320, 360]
+        let singleRight: [[ToolID]] = [[.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)]]
+        let multiRight: [[ToolID]] = [
+            [.tool(.outline)], [.tool(.backlinks)], [.tool(.changes), .tool(.agent)],
+        ]
+        let rightMinimumItemGap: CGFloat = 8
+        for locale in locales {
+            for mode: NSToolbar.DisplayMode in [.iconOnly, .iconAndLabel] {
+                let anchor: CGFloat
+                if mode == .iconOnly {
+                    // iconOnly 下 right-panel 容器自右缘向内约 48 pt（尾缘 8 + 36 圆钮 + 4 间距）。
+                    anchor = 48
+                } else {
+                    // 标签模式下 right-panel 胶囊由文字撑宽，锚点 = 尾缘 8 + 4 间距 + 标签槽宽。
+                    anchor = 12 + ShellToolbarController.estimatedLabelWidth(locale.rightPanel, displayMode: mode)
+                }
+                let addReservation = ShellToolbarController.addButtonReservation(displayMode: mode, addLabelText: locale.add)
+                let toolsLabelWidth = ShellToolbarController.estimatedLabelWidth(locale.tools, displayMode: mode)
+                let minToolsSlot = max(ChromeMetrics.topbarTabHeight, toolsLabelWidth)
+                for (grouped, groups) in [(false, singleRight), (true, multiRight)] {
+                    let selections = groups.compactMap(\.first)
+                    for width in rightWidths {
+                        let fixed = ShellToolbarController.fixedChromeWidth(
+                            region: .right,
+                            displayMode: mode,
+                            measuredPanelAnchorExtent: anchor,
+                            viewerPadding: padding,
+                            panelLabelText: locale.rightPanel
+                        )
+                        let budget = ToolbarToolSwitcherLayout.availableWidth(
+                            for: .right, sidebarWidth: width, fixedChromeWidth: fixed
+                        )
+                        guard budget >= minToolsSlot else {
+                            continue
+                        }
+                        let resolution = ToolbarToolSwitcherLayout.resolve(
+                            availableWidth: budget,
+                            groupedTools: groups,
+                            selections: selections,
+                            active: selections.first,
+                            addReservation: addReservation
+                        )
+                        #expect(resolution.capsuleWidth >= ChromeMetrics.topbarTabHeight,
+                                "right \(locale.name) pad=\(viewerPadding) grouped=\(grouped) w=\(width): capsuleWidth < 36")
+                        let actualToolsContainer = max(resolution.capsuleWidth + padding, toolsLabelWidth)
+                        let actualAddWidth: CGFloat = resolution.mode == .full ? addReservation : 0
+                        let occupied = anchor + rightMinimumItemGap + actualToolsContainer + actualAddWidth
+                        #expect(occupied <= width - ToolbarToolSwitcherLayout.seamSafetyMargin + 0.001,
+                                "right \(locale.name) mode=\(mode.rawValue) pad=\(viewerPadding) grouped=\(grouped) w=\(width): occupied=\(occupied) > \(width - 8)")
+                        if grouped && mode == .iconOnly && viewerPadding == 8 && (width == 215 || width == 216) {
+                            #expect(resolution.mode == .overflow,
+                                    "right \(locale.name) pad=8 w=\(width) 必须主动降为溢出态，实测 \(resolution.mode)")
+                            #expect(resolution.visibleTools.count == 2 && resolution.capsuleWidth == 106,
+                                    "right \(locale.name) pad=8 w=\(width) 3 分组必须降为 2 组（106 pt），实测 \(resolution.visibleTools.count) 组 \(resolution.capsuleWidth) pt")
+                        }
+                        if mode == .iconOnly && (width == 304 || width == 320) {
+                            #expect(resolution.mode == .full,
+                                    "right \(locale.name) pad=\(viewerPadding) grouped=\(grouped) w=\(width) 必须维持 .full，实测 \(resolution.mode)")
+                        }
+                        if mode == .iconAndLabel && width == 360 {
+                            #expect(resolution.mode == .full,
+                                    "right \(locale.name) pad=\(viewerPadding) grouped=\(grouped) w=360 必须维持 .full，实测 \(resolution.mode)")
+                        }
+                        if mode == .iconOnly && width == 180 {
+                            #expect(budget >= 36,
+                                    "right \(locale.name) pad=\(viewerPadding) w=180 预算不得消失，实测 \(budget)")
                         }
                     }
                 }
