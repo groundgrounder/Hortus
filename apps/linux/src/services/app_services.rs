@@ -4,6 +4,9 @@
 
 use crate::platform::fonts::ensure_katex_fonts_registered_sync;
 use crate::render::math::MathRenderService;
+#[cfg(test)]
+use crate::services::api_secret_store::InMemoryApiSecretStore;
+use crate::services::api_secret_store::{ApiModelsCache, ApiSecretStore, FileApiSecretStore};
 use crate::services::config_service::ConfigService;
 use crate::services::vault_registry::VaultRegistry;
 use crate::services::window_registry::WindowRegistry;
@@ -24,6 +27,8 @@ pub struct AppServices {
     pub vaults: Arc<VaultRegistry>,
     pub windows: Arc<WindowRegistry>,
     pub config: Arc<ConfigService>,
+    pub api_secrets: Arc<dyn ApiSecretStore>,
+    pub api_models_cache: Arc<ApiModelsCache>,
 }
 
 static DARK_NOTIFY_ONCE: Once = Once::new();
@@ -37,6 +42,9 @@ impl AppServices {
         let font_warning = ensure_katex_fonts_registered_sync().err();
         let windows = Arc::new(WindowRegistry::new());
         let config = ConfigService::new(Arc::clone(&core), Arc::clone(&windows));
+        let api_secrets: Arc<dyn ApiSecretStore> =
+            Arc::new(FileApiSecretStore::default_for_core(&core));
+        let api_models_cache = ApiModelsCache::default_for_core(&core);
         let services = Arc::new(Self {
             core,
             diagram_engine,
@@ -44,12 +52,27 @@ impl AppServices {
             vaults: Arc::new(VaultRegistry::new()),
             windows,
             config,
+            api_secrets,
+            api_models_cache,
         });
         Ok((services, font_warning))
     }
 
     #[cfg(test)]
     pub fn init_for_test(core: Arc<WorkspaceCore>) -> Arc<Self> {
+        Self::init_for_test_with_secrets(
+            core,
+            Arc::new(InMemoryApiSecretStore::new()),
+            ApiModelsCache::in_memory(),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn init_for_test_with_secrets(
+        core: Arc<WorkspaceCore>,
+        api_secrets: Arc<dyn ApiSecretStore>,
+        api_models_cache: Arc<ApiModelsCache>,
+    ) -> Arc<Self> {
         let diagram_engine = DiagramEngine::new().expect("DiagramEngine::new");
         let windows = Arc::new(WindowRegistry::new());
         let config = ConfigService::new(Arc::clone(&core), Arc::clone(&windows));
@@ -60,6 +83,8 @@ impl AppServices {
             vaults: Arc::new(VaultRegistry::new()),
             windows,
             config,
+            api_secrets,
+            api_models_cache,
         })
     }
 
