@@ -90,7 +90,7 @@ See [Mermaid diagrams](docs/mermaid.md) for the full 22-type list, layout rules,
   <sub>macOS native Agent panel (demo session)</sub>
 </p>
 
-- **Agent panel**: Press `⌘⇧A` / `Ctrl+Shift+A` to run a locally installed CLI over ACP or Codex inside the right sidebar. Replies stream as native Markdown, highlighted code, LaTeX math, and Mermaid diagrams with approval prompts, model controls, context chips, and `0600` local transcripts.
+- **Agent panel**: Press `⌘⇧A` / `Ctrl+Shift+A` to run a locally installed CLI from 13 built-in presets over ACP or Codex inside the right sidebar, with on-demand connection testing in Settings. Replies stream as native Markdown, highlighted code, LaTeX math, and Mermaid diagrams with approval prompts, model controls, context chips, `0600` local transcripts, and session history search, rename, and cleanup.
 - **Snapshot restore**: Before sending the first Agent message, Hortus creates a full-folder copy-on-write snapshot in app data (APFS or reflink where supported, skipping `.git` and symlinks). Review line-level changes in the **Changes** panel and restore by block, file, or session after digest verification.
 - **Local tooling**: The built-in terminal (`` ⌃` `` / `Ctrl+J`) starts at the folder root with `HORTUS_VAULT` and the bundled `hortus` CLI on `PATH`. Both `hortus` CLI and stdio `hortus mcp` stay strictly offline and read-only.
 
@@ -98,21 +98,21 @@ See [Agent workflows](docs/agent.md) for CLI subcommands, MCP configuration, and
 
 ## Install
 
-Download `v1.5.2` packages and native SHA-256 digests from [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
+Download `v1.5.3` packages and native SHA-256 digests from [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
 
-| Platform | Stack | Requirements | Packages (`v1.5.2`) |
+| Platform | Stack | Requirements | Packages (`v1.5.3`) |
 | --- | --- | --- | --- |
-| **macOS** | AppKit, SwiftUI, TextKit 2, SwiftTerm | macOS 26.0+, Apple Silicon | [`Hortus-1.5.2-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.5.2-arm64.tar.gz`][dl-mac-cli] |
-| **Linux** | GTK4, libadwaita, VTE4, Cairo/Pango | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.5.2_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.5.2-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.5.2-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.5.2-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Jetpack Compose, Canvas, UniFFI | Android 10+ (API 29+), `arm64-v8a`, no `INTERNET` permission | [`Hortus-1.5.2-android-arm64.apk`][dl-android] |
+| **macOS** | AppKit, SwiftUI, TextKit 2, SwiftTerm | macOS 26.0+, Apple Silicon | [`Hortus-1.5.3-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.5.3-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | GTK4, libadwaita, VTE4, Cairo/Pango | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.5.3_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.5.3-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.5.3-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.5.3-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Jetpack Compose, Canvas, UniFFI | Android 10+ (API 29+), `arm64-v8a`, no `INTERNET` permission | [`Hortus-1.5.3-android-arm64.apk`][dl-android] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.2/Hortus-1.5.2-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.2/hortus-cli-1.5.2-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.2/hortus-linux_1.5.2_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.2/hortus-linux-1.5.2-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.2/hortus-linux-1.5.2-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.2/hortus-cli-1.5.2-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.2/Hortus-1.5.2-android-arm64.apk
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/Hortus-1.5.3-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/hortus-cli-1.5.3-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/hortus-linux_1.5.3_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/hortus-linux-1.5.3-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/hortus-linux-1.5.3-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/hortus-cli-1.5.3-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/Hortus-1.5.3-android-arm64.apk
 
 ### macOS
 

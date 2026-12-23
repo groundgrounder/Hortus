@@ -43,6 +43,7 @@
     <binary>hortus-gtk</binary>
   </provides>
   <releases>
+    <release version="1.5.3" date="2026-12-24"/>
     <release version="1.5.2" date="2026-12-23"/>
     <release version="1.5.1" date="2026-12-19"/>
     <release version="1.5.0" date="2026-12-18"/>

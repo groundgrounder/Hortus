@@ -8,8 +8,10 @@ Hortus 将本机 Agent 工作流直接放入桌面工作区，同时保留只读
 
 ## 对话面板
 
-在 macOS 按 `⌘⇧A`、在 Linux 按 `Ctrl+Shift+A` 打开右侧栏的原生 Agent 对话面板。Hortus 通过标准 ACP（`agy`, `omp` 等兼容客户端）或 Codex（`codex app-server`）启动本机已安装的命令行程序。
+在 macOS 按 `⌘⇧A`、在 Linux 按 `Ctrl+Shift+A` 打开右侧栏的原生 Agent 对话面板。Hortus 在共享配置层统一维护 13 项内置 CLI 预设，覆盖 Codex（`codex app-server`）以及 Antigravity CLI, OMP, Claude Code, OpenCode, Hermes, Pi, Gemini CLI, GitHub Copilot, Kimi CLI, Qwen Code, Goose 和 Kiro CLI 等标准 ACP 客户端。
 
+- **连接测试**：在「设置 → Agent」按需点击**测试连接**发起 `initialize` 握手探测，展示服务端名称、版本以及声明的能力标签（恢复、MCP、审批、只读），支持取消、超时和进程清理。
+- **会话历史**：支持跨会话标题和本地对话正文搜索并展示命中摘要，按适配器和状态筛选，行内重命名、单条删除以及已结束会话批量清理。运行中的会话受保护不可删除；删除带可用快照的会话前会显示快照体积并确认改动无法再恢复，不会修改用户文件夹内容。
 - **流式排版**：回复直接以原生 Markdown、高亮代码、LaTeX 公式和 Mermaid 图表呈现，工具调用和思考轨迹可原地展开。
 - **会话控制**：支持将当前笔记或选区附为上下文片段、响应权限审批、切换模型和思考强度（取决于客户端支持）、复制或单步撤销插入回复；按 `Esc` 可中止当前回合。
 - **本地存储**：会话记录以 `0600` 权限保存在平台应用数据目录中（滚动上限 8 MB）。重新打开可恢复的会话即可沿用原有快照继续对话。

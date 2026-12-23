@@ -8,8 +8,10 @@ Hortus integrates local AI Agent workflows directly into the desktop workspace w
 
 ## Native panel
 
-Press `⌘⇧A` on macOS or `Ctrl+Shift+A` on Linux to open the native Agent panel in the right sidebar. Hortus launches a locally installed CLI through standard ACP (`agy`, `omp`, or compatible clients) or Codex (`codex app-server`).
+Press `⌘⇧A` on macOS or `Ctrl+Shift+A` on Linux to open the native Agent panel in the right sidebar. Hortus manages 13 built-in CLI presets from a single shared registry, covering Codex (`codex app-server`) and standard ACP clients (Antigravity CLI, OMP, Claude Code, OpenCode, Hermes, Pi, Gemini CLI, GitHub Copilot, Kimi CLI, Qwen Code, Goose, and Kiro CLI).
 
+- **Connection test**: Run **Test Connection** on demand in **Settings → Agent** to probe the `initialize` handshake, displaying the server name, version, and advertised capabilities (`Resume`, `MCP`, `Approval`, `Read-Only`) with cancellation, timeout, and process cleanup.
+- **Session history**: Search across session titles and local transcripts with matched snippet previews, filter by adapter or state, rename sessions inline, delete individual ended sessions, or batch-clean ended sessions. Active sessions remain protected from deletion; deleting a session with a usable snapshot shows its size and confirms that changes can no longer be restored without modifying user folders.
 - **Streaming output**: Replies render natively as Markdown, highlighted code, LaTeX math, and Mermaid diagrams. Tool traces and thinking steps expand inline.
 - **Turn controls**: Attach the active note or selection as context, approve or deny permission requests, switch models or reasoning effort when supported, copy or insert replies with single-step undo, and press `Esc` to stop the current turn.
 - **Local storage**: Session transcripts are stored in the platform app data directory with `0600` permissions (rolling cap of 8 MB). Reopen a resumable session to continue with its existing snapshot.
