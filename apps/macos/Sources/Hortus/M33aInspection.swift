@@ -55,6 +55,10 @@ enum M33aInspection {
             layout.splitTool(in: .right, preferredTool: .tool(.backlinks), usableHeight: 640)
             layout.splitTool(in: .right, preferredTool: .tool(.changes), usableHeight: 640)
         }
+        if arguments.contains("--sidebar-collapsed") {
+            layout.visible[.left] = false
+            layout.visible[.right] = false
+        }
         try await settle(window)
         var scrolledCount = 0
         if let scrollOffset {

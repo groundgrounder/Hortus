@@ -1114,6 +1114,8 @@ struct M30Tests {
             let rightTools = try measureControl("right-tools", probeID: "toolbar-right-tools-capsule")
             let rightPanel = try measureControl("right-panel", probeID: "toolbar-right-panel")
             #expect(leftTools.maxX <= leftAdd.minX)
+            #expect(leftAdd.maxX <= leftPanel.minX)
+            #expect(rightPanel.maxX <= rightAdd.minX)
             #expect(rightAdd.maxX <= rightTools.minX)
 
             let circles: [(String, CGRect)] = [
@@ -1149,12 +1151,31 @@ struct M30Tests {
 
         func checkSeamMargins(leftWidth: CGFloat, rightWidth: CGFloat) throws {
             let visible = Set(window.toolbar?.visibleItems?.map(\.itemIdentifier.rawValue) ?? [])
-            let leftToolsContainer = try measureContainer(visible.contains("left-add") ? "left-add" : "left-tools")
-            let rightToolsContainer = try measureContainer(visible.contains("right-add") ? "right-add" : "right-tools")
-            let leftMargin = leftWidth - leftToolsContainer.maxX
-            let rightMargin = rightToolsContainer.minX - (window.frame.width - rightWidth)
+            let leftPanelControl = try measureControl("left-panel", probeID: "toolbar-left-panel")
+            let rightPanelControl = try measureControl("right-panel", probeID: "toolbar-right-panel")
+            let leftPanelContainer = try measureContainer("left-panel")
+            let rightPanelContainer = try measureContainer("right-panel")
+            let leftMargin = leftWidth - leftPanelControl.maxX
+            let rightMargin = rightPanelControl.minX - (window.frame.width - rightWidth)
+            let leftContainerMargin = leftWidth - leftPanelContainer.maxX
+            let rightContainerMargin = rightPanelContainer.minX - (window.frame.width - rightWidth)
             #expect(leftMargin >= 8.0, "左栏 \(leftWidth) pt 竖缝余量必须 >= 8 pt，实测 \(leftMargin)")
             #expect(rightMargin >= 8.0, "右栏 \(rightWidth) pt 竖缝余量必须 >= 8 pt，实测 \(rightMargin)")
+            #expect(leftContainerMargin >= 4.0, "左栏 \(leftWidth) pt 贴缝容器透明留白必须 >= 4 pt，实测 \(leftContainerMargin)")
+            #expect(rightContainerMargin >= 4.0, "右栏 \(rightWidth) pt 贴缝容器透明留白必须 >= 4 pt，实测 \(rightContainerMargin)")
+            if visible.contains("left-tools") {
+                let leftOuterContainer = try measureContainer(visible.contains("left-add") ? "left-add" : "left-tools")
+                #expect(leftOuterContainer.maxX <= leftPanelContainer.minX,
+                        "左栏 \(leftWidth) pt 工具区必须位于 left-panel 左侧：\(leftOuterContainer.maxX) > \(leftPanelContainer.minX)")
+            }
+            if visible.contains("right-tools") {
+                let rightInnerContainer = try measureContainer(visible.contains("right-add") ? "right-add" : "right-tools")
+                let rightToolsContainer = try measureContainer("right-tools")
+                #expect(rightPanelContainer.maxX <= rightInnerContainer.minX,
+                        "右栏 \(rightWidth) pt right-panel 必须位于工具区左侧：\(rightPanelContainer.maxX) > \(rightInnerContainer.minX)")
+                #expect(rightToolsContainer.maxX <= window.frame.width,
+                        "右栏 \(rightWidth) pt right-tools 不得越出窗口右缘：\(rightToolsContainer.maxX) > \(window.frame.width)")
+            }
             print("顶栏实际竖缝 left_width=\(leftWidth) left_margin=\(leftMargin) right_width=\(rightWidth) right_margin=\(rightMargin)")
         }
 

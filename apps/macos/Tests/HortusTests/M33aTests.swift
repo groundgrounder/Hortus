@@ -428,12 +428,12 @@ struct M33aTests {
 
         let items = try #require(metrics["items"] as? [String: [String: Any]])
         let expectedLabeledIDs = [
-            "left-panel", "left-tools", "left-add",
+            "left-tools", "left-add", "left-panel",
             "source-mode", "read-edit-toggle",
-            "right-add", "right-tools", "right-panel",
+            "right-panel", "right-add", "right-tools",
         ]
         let standalonePlatterIDs = Set(["left-panel", "left-add", "source-mode", "read-edit-toggle", "right-add", "right-panel"])
-        let flexAdjacentIDs = Set(["source-mode", "read-edit-toggle", "right-add"])
+        let flexAdjacentIDs = Set(["left-add", "left-panel", "source-mode", "read-edit-toggle", "right-panel", "right-add"])
         var recordedDeltas: [String: CGFloat] = [:]
         for id in expectedLabeledIDs {
             let entry = try #require(items[id], "开启文字标签且左右侧栏 360 pt 时必须可见 \(id)")
@@ -1107,21 +1107,44 @@ struct M33aTests {
             #expect(metrics["first_responder_in_toolbar"] as? Bool == false, "\(tag): first_responder_in_toolbar")
             #expect(metrics["window_constraints_reported"] as? Int == 0, "\(tag): window_constraints_reported")
 
-            // 1. 左侧栏内所有可见 left-* 项严格留在左侧栏（maxX <= leftWidth - 8.0，零放宽）
+            // 1. 左侧栏内所有可见 left-* 项严格留在左侧栏（maxX <= leftWidth - 8.0，零放宽）且满足方案 A 顺序
             if leftShown {
-                for id in ["left-panel", "left-tools", "left-add"] {
+                for id in ["left-tools", "left-add", "left-panel"] {
                     if let entry = items[id], let control = entry["control"] as? [String: CGFloat],
                        let container = entry["container"] as? [String: CGFloat] {
                         let controlMaxX = (control["x"] ?? 0) + (control["width"] ?? 0)
                         let containerMaxX = (container["x"] ?? 0) + (container["width"] ?? 0)
+                        // 紧贴 .sidebarTrackingSeparator 的 left-panel 其可见控件严守 >= 8 pt，
+                        // 系统 NSToolbarItemViewer 外框在分隔符侧保留 4 pt 透明留白（与 source-mode 一致）。
+                        let containerMargin: CGFloat = id == "left-panel" ? 4.0 : 8.0
                         #expect(controlMaxX <= expectedLeftWidth - 8.0,
                                 "\(tag): \(id) controlMaxX=\(controlMaxX) crossed left seam \(expectedLeftWidth - 8.0)")
-                        #expect(containerMaxX <= expectedLeftWidth - 8.0,
-                                "\(tag): \(id) containerMaxX=\(containerMaxX) crossed left seam \(expectedLeftWidth - 8.0)")
+                        #expect(containerMaxX <= expectedLeftWidth - containerMargin,
+                                "\(tag): \(id) containerMaxX=\(containerMaxX) crossed left seam \(expectedLeftWidth - containerMargin)")
+                    }
+                }
+                if let leftToolsCtrl = items["left-tools"]?["control"] as? [String: CGFloat],
+                   let leftAddCtrl = items["left-add"]?["control"] as? [String: CGFloat] {
+                    #expect((leftToolsCtrl["x"] ?? 0) + (leftToolsCtrl["width"] ?? 0) <= (leftAddCtrl["x"] ?? 0),
+                            "\(tag): left-tools must stay left of left-add")
+                }
+                if let leftPanelCtrl = items["left-panel"]?["control"] as? [String: CGFloat] {
+                    let outerID = items["left-add"] != nil ? "left-add" : "left-tools"
+                    if let outerCtrl = items[outerID]?["control"] as? [String: CGFloat] {
+                        #expect((outerCtrl["x"] ?? 0) + (outerCtrl["width"] ?? 0) <= (leftPanelCtrl["x"] ?? 0),
+                                "\(tag): \(outerID) must stay left of left-panel")
                     }
                 }
             } else {
                 #expect(metrics["left_panel_visible"] as? Bool == true, "\(tag): left-panel must stay visible when collapsed")
+                let sepIdx = toolbar.items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator } ?? -1
+                let leftIDs = sepIdx >= 0 ? toolbar.items[0..<sepIdx].map(\.itemIdentifier) : []
+                #expect(leftIDs == [ShellToolbarController.ItemID.leftPanel],
+                        "\(tag): collapsed left section must contain only left-panel, got \(leftIDs)")
+                if let leftPanelCtrl = items["left-panel"]?["control"] as? [String: CGFloat] {
+                    #expect((leftPanelCtrl["x"] ?? -1) >= 0 && (leftPanelCtrl["x"] ?? 0) + (leftPanelCtrl["width"] ?? 0) <= windowWidth,
+                            "\(tag): collapsed left-panel out of window bounds")
+                }
             }
 
             // 2. 中间正文列项严格留在中间正文列内（零放宽）
@@ -1150,21 +1173,53 @@ struct M33aTests {
                 }
             }
 
-            // 3. 右侧栏内所有可见 right-* 项严格留在右侧栏（minX >= windowWidth - rightWidth + 8.0，零放宽）
+            // 3. 右侧栏内所有可见 right-* 项严格留在右侧栏（minX >= windowWidth - rightWidth + 8.0，零放宽）且满足方案 A 顺序
             if rightShown {
-                for id in ["right-add", "right-tools", "right-panel"] {
+                for id in ["right-panel", "right-add", "right-tools"] {
                     if let entry = items[id], let control = entry["control"] as? [String: CGFloat],
                        let container = entry["container"] as? [String: CGFloat] {
                         let controlMinX = control["x"] ?? 0
                         let containerMinX = container["x"] ?? 0
+                        let controlMaxX = controlMinX + (control["width"] ?? 0)
+                        // 紧贴 .inspectorTrackingSeparator 的 right-panel 其可见控件严守 >= 8 pt，
+                        // 系统 NSToolbarItemViewer 外框在分隔符侧保留 4 pt 透明留白（与 read-edit-toggle 一致）。
+                        let containerMargin: CGFloat = id == "right-panel" ? 4.0 : 8.0
                         #expect(controlMinX >= windowWidth - expectedRightWidth + 8.0,
                                 "\(tag): \(id) controlMinX=\(controlMinX) crossed right seam \(windowWidth - expectedRightWidth + 8.0)")
-                        #expect(containerMinX >= windowWidth - expectedRightWidth + 8.0,
-                                "\(tag): \(id) containerMinX=\(containerMinX) crossed right seam \(windowWidth - expectedRightWidth + 8.0)")
+                        #expect(containerMinX >= windowWidth - expectedRightWidth + containerMargin,
+                                "\(tag): \(id) containerMinX=\(containerMinX) crossed right seam \(windowWidth - expectedRightWidth + containerMargin)")
+                        #expect(controlMaxX <= windowWidth,
+                                "\(tag): \(id) controlMaxX=\(controlMaxX) crossed window right edge \(windowWidth)")
                     }
+                }
+                if let rightPanelCtrl = items["right-panel"]?["control"] as? [String: CGFloat] {
+                    let nextID = items["right-add"] != nil ? "right-add" : "right-tools"
+                    if let nextCtrl = items[nextID]?["control"] as? [String: CGFloat] {
+                        #expect((rightPanelCtrl["x"] ?? 0) + (rightPanelCtrl["width"] ?? 0) <= (nextCtrl["x"] ?? 0),
+                                "\(tag): right-panel must stay left of \(nextID)")
+                    }
+                }
+                if let rightAddCtrl = items["right-add"]?["control"] as? [String: CGFloat],
+                   let rightToolsCtrl = items["right-tools"]?["control"] as? [String: CGFloat] {
+                    #expect((rightAddCtrl["x"] ?? 0) + (rightAddCtrl["width"] ?? 0) <= (rightToolsCtrl["x"] ?? 0),
+                            "\(tag): right-add must stay left of right-tools")
                 }
             } else {
                 #expect(metrics["right_panel_visible"] as? Bool == true, "\(tag): right-panel must stay visible when collapsed")
+                let inspIdx = toolbar.items.firstIndex { $0.itemIdentifier == .inspectorTrackingSeparator } ?? -1
+                let rightIDs = inspIdx >= 0 ? toolbar.items[(inspIdx + 1)...].map(\.itemIdentifier) : []
+                #expect(rightIDs == [ShellToolbarController.ItemID.rightPanel],
+                        "\(tag): collapsed right section must contain only right-panel, got \(rightIDs)")
+                if let rightPanelCtrl = items["right-panel"]?["control"] as? [String: CGFloat] {
+                    let minX = rightPanelCtrl["x"] ?? -1
+                    let maxX = minX + (rightPanelCtrl["width"] ?? 0)
+                    #expect(minX >= 0 && maxX <= windowWidth,
+                            "\(tag): collapsed right-panel out of window bounds: \(minX)...\(maxX) vs \(windowWidth)")
+                    if let readEditCtrl = items["read-edit-toggle"]?["control"] as? [String: CGFloat] {
+                        #expect((readEditCtrl["x"] ?? 0) + (readEditCtrl["width"] ?? 0) <= minX,
+                                "\(tag): collapsed right-panel must stay right of read-edit-toggle")
+                    }
+                }
             }
 
             // 4. 所有可见独立圆钮保持各自独立 36×36 pt 原生 NSToolbarPlatterView（同时直检 platter 自身宽高）

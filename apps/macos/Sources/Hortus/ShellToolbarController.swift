@@ -445,9 +445,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         }()
         let estimatedSlot = max(Self.buttonSize, estimatedLabelWidth(resolvedLabel, displayMode: displayMode))
         let leading = region == .left ? Self.leadingTrafficLightX : Self.trailingEdgeInset
-        // 右侧在移除 right-add 或紧贴分隔符时 AppKit 会将 right-panel 向左收紧约 5 pt，保留至少 8 pt 间距避免越界或溢出。
-        // macOS 27.0.1 上 right-tools 自身 NSToolbarItemViewer 还会额外包裹 viewerPadding（+8 pt，左右各 4 pt），
-        // 两项为叠加关系而非取最大值；viewerPadding == 0 时与原先 max(...) 数值完全等价。
+        // 左侧栏展开时 left-panel 位于 .sidebarTrackingSeparator 内侧，右侧栏展开时 right-panel 位于 .inspectorTrackingSeparator 内侧，
+        // 两者容器各自紧邻 .flexibleSpace，需以固定边缘占位 + 按钮容器自身宽度估算预算。
         let effectivePadding = region == .right ? Self.rightMinimumItemGap + viewerPadding : viewerPadding
         let fallback = leading + estimatedSlot + effectivePadding
         guard let anchor = measuredPanelAnchorExtent else {
@@ -538,8 +537,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
                   panelButton.window != nil else { return nil }
             let container = panelButton.superview ?? panelButton
             let rect = container.convert(container.bounds, to: nil)
-            guard rect.minX >= 60, rect.maxX >= 110, rect.maxX <= 240 else { return nil }
-            return rect.maxX
+            guard rect.width >= 30, rect.width <= 160 else { return nil }
+            return Self.leadingTrafficLightX + rect.width
         }()
         return Self.fixedChromeWidth(
             region: .left,
@@ -550,15 +549,15 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         )
     }
 
-    private func rightFixedChromeWidth(windowWidth: CGFloat) -> CGFloat {
+    private func rightFixedChromeWidth() -> CGFloat {
         let anchor: CGFloat? = {
             guard observedWindow != nil,
                   let panelButton = buttons[ItemID.rightPanel],
                   panelButton.window != nil else { return nil }
             let container = panelButton.superview ?? panelButton
             let rect = container.convert(container.bounds, to: nil)
-            guard rect.maxX >= windowWidth - 28, rect.maxX <= windowWidth + 4, rect.minX > 0 else { return nil }
-            return windowWidth - rect.minX
+            guard rect.width >= 30, rect.width <= 160 else { return nil }
+            return Self.trailingEdgeInset + rect.width
         }()
         return Self.fixedChromeWidth(
             region: .right,
@@ -632,7 +631,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             let budget = ToolbarToolSwitcherLayout.availableWidth(
                 for: .right,
                 sidebarWidth: rightWidth,
-                fixedChromeWidth: rightFixedChromeWidth(windowWidth: windowWidth)
+                fixedChromeWidth: rightFixedChromeWidth()
             )
             guard budget >= minToolsSlot else { return nil }
             return ToolbarToolSwitcherLayout.resolve(
@@ -655,7 +654,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         let isSourceMode = document?.sourceMode ?? false
 
         let centerLeading = leftShown ? (leftWidth + 12) : (leftFixedChromeWidth(compactLeft: compactLeft) + 8)
-        let centerTrailing = windowWidth - (rightShown ? (rightWidth + 12) : (rightFixedChromeWidth(windowWidth: windowWidth) + 8))
+        let centerTrailing = windowWidth - (rightShown ? (rightWidth + 12) : (rightFixedChromeWidth() + 8))
         let centerSpan = max(0, centerTrailing - centerLeading)
         let sourceSlot: CGFloat = showsSourceMode
             ? max(44, estimatedLabelWidth(L10n.string("Source")) + 8)
@@ -791,16 +790,40 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         let wantsRightAdd = desired.rightResolution?.mode == .full
         let wantsRightTools = desired.rightResolution != nil
 
-        // 1. 左侧栏区间 [0 ..< sidebarSepIndex]：仅增删 left-tools / left-add，绝不触碰 left-panel 与 .sidebarTrackingSeparator
-        reconcilePresence(ItemID.leftAdd, want: wantsLeftAdd) { items in
-            items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator }
-        }
+        // 1. 左侧栏区间 [0 ..< sidebarSepIndex]：展开态 [left-tools] [left-add?] [.flexibleSpace] [left-panel]，
+        //    收起/无工具态 [left-panel]；绝不触碰 left-panel 与 .sidebarTrackingSeparator。
         reconcilePresence(ItemID.leftTools, want: wantsLeftTools) { items in
             if let addIdx = items.firstIndex(where: { $0.itemIdentifier == ItemID.leftAdd }) {
                 return addIdx
             }
-            return items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator }
+            if let sepIdx = items.firstIndex(where: { $0.itemIdentifier == .sidebarTrackingSeparator }),
+               let flexIdx = items[0..<sepIdx].firstIndex(where: { $0.itemIdentifier == .flexibleSpace }) {
+                return flexIdx
+            }
+            return items.firstIndex { $0.itemIdentifier == ItemID.leftPanel }
         }
+        reconcilePresence(ItemID.leftAdd, want: wantsLeftAdd) { items in
+            if let toolsIdx = items.firstIndex(where: { $0.itemIdentifier == ItemID.leftTools }) {
+                return toolsIdx + 1
+            }
+            if let sepIdx = items.firstIndex(where: { $0.itemIdentifier == .sidebarTrackingSeparator }),
+               let flexIdx = items[0..<sepIdx].firstIndex(where: { $0.itemIdentifier == .flexibleSpace }) {
+                return flexIdx
+            }
+            return items.firstIndex { $0.itemIdentifier == ItemID.leftPanel }
+        }
+        reconcileSectionFlexibleSpace(
+            want: wantsLeftTools,
+            range: { items in
+                guard let sepIdx = items.firstIndex(where: { $0.itemIdentifier == .sidebarTrackingSeparator }) else {
+                    return nil
+                }
+                return 0..<sepIdx
+            },
+            insertionIndex: { items in
+                items.firstIndex { $0.itemIdentifier == ItemID.leftPanel }
+            }
+        )
 
         // 2. 中间正文列区间 (sidebarSepIndex ..< inspectorSepIndex)：保持双 .flexibleSpace 稳定居中
         reconcilePresence(ItemID.sourceMode, want: desired.showsSourceMode) { items in
@@ -822,15 +845,51 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             items.firstIndex { $0.itemIdentifier == .inspectorTrackingSeparator }
         }
 
-        // 3. 右侧栏区间 (inspectorSepIndex ..< end)：仅在 .flexibleSpace 与 right-panel 间增删 right-add / right-tools
+        // 3. 右侧栏区间 (inspectorSepIndex ..< end)：展开态 [right-panel] [.flexibleSpace] [right-add?] [right-tools]，
+        //    收起/无工具态 [right-panel]；绝不触碰 .inspectorTrackingSeparator 与 right-panel。
+        reconcileSectionFlexibleSpace(
+            want: wantsRightTools,
+            range: { items in
+                guard let inspIdx = items.firstIndex(where: { $0.itemIdentifier == .inspectorTrackingSeparator }) else {
+                    return nil
+                }
+                return (inspIdx + 1)..<items.count
+            },
+            insertionIndex: { items in
+                items.firstIndex { $0.itemIdentifier == ItemID.rightPanel }.map { $0 + 1 }
+            }
+        )
         reconcilePresence(ItemID.rightAdd, want: wantsRightAdd) { items in
             if let toolsIdx = items.firstIndex(where: { $0.itemIdentifier == ItemID.rightTools }) {
                 return toolsIdx
             }
-            return items.firstIndex { $0.itemIdentifier == ItemID.rightPanel }
+            return items.count
         }
         reconcilePresence(ItemID.rightTools, want: wantsRightTools) { items in
-            items.firstIndex { $0.itemIdentifier == ItemID.rightPanel }
+            items.count
+        }
+    }
+
+    private func reconcileSectionFlexibleSpace(
+        want: Bool,
+        range: ([NSToolbarItem]) -> Range<Int>?,
+        insertionIndex: ([NSToolbarItem]) -> Int?
+    ) {
+        let items = toolbar.items
+        guard let section = range(items) else { return }
+        let flexIndices = section.filter { items[$0].itemIdentifier == .flexibleSpace }
+        if want {
+            if flexIndices.isEmpty, let targetIndex = insertionIndex(items) {
+                toolbar.insertItem(withItemIdentifier: .flexibleSpace, at: targetIndex)
+            } else if flexIndices.count > 1 {
+                for extra in flexIndices.dropFirst().reversed() {
+                    toolbar.removeItem(at: extra)
+                }
+            }
+        } else {
+            for existing in flexIndices.reversed() {
+                toolbar.removeItem(at: existing)
+            }
         }
     }
 
@@ -973,13 +1032,15 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         let desired = computeDesiredState()
         applyHostedModels(desired)
-        var ids: [NSToolbarItem.Identifier] = [ItemID.leftPanel]
+        var ids: [NSToolbarItem.Identifier] = []
         if desired.leftResolution != nil {
             ids.append(ItemID.leftTools)
             if desired.leftResolution?.mode == .full {
                 ids.append(ItemID.leftAdd)
             }
+            ids.append(.flexibleSpace)
         }
+        ids.append(ItemID.leftPanel)
         ids.append(.sidebarTrackingSeparator)
         if desired.showsSourceMode {
             ids.append(ItemID.sourceMode)
@@ -993,24 +1054,24 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             ids.append(ItemID.readEditToggle)
         }
         ids.append(.inspectorTrackingSeparator)
-        ids.append(.flexibleSpace)
+        ids.append(ItemID.rightPanel)
         if desired.rightResolution != nil {
+            ids.append(.flexibleSpace)
             if desired.rightResolution?.mode == .full {
                 ids.append(ItemID.rightAdd)
             }
             ids.append(ItemID.rightTools)
         }
-        ids.append(ItemID.rightPanel)
         return ids
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
-            ItemID.leftPanel, ItemID.leftTools, ItemID.leftAdd,
+            ItemID.leftTools, ItemID.leftAdd, .flexibleSpace, ItemID.leftPanel,
             .sidebarTrackingSeparator,
-            ItemID.sourceMode, .flexibleSpace, ItemID.editorTabs, ItemID.readEditToggle,
+            ItemID.sourceMode, ItemID.editorTabs, ItemID.readEditToggle,
             .inspectorTrackingSeparator,
-            ItemID.rightAdd, ItemID.rightTools, ItemID.rightPanel,
+            ItemID.rightPanel, ItemID.rightAdd, ItemID.rightTools,
             .space,
         ]
     }

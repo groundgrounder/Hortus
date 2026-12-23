@@ -582,19 +582,41 @@ struct M28Tests {
         let defaultLeftWidth = try #require(defaultMetrics["left_width"] as? CGFloat)
         let defaultRightWidth = try #require(defaultMetrics["right_width"] as? CGFloat)
         for (id, entry) in defaultItems {
+            let control = try #require(entry["control"] as? [String: CGFloat])
             let container = try #require(entry["container"] as? [String: CGFloat])
-            let minX = try #require(container["x"])
-            let width = try #require(container["width"])
+            let ctrlMinX = try #require(control["x"])
+            let ctrlWidth = try #require(control["width"])
+            let contMinX = try #require(container["x"])
+            let contWidth = try #require(container["width"])
             if id.hasPrefix("left-") {
-                #expect(minX + width <= defaultLeftWidth - 8.0, "默认 304 pt 左栏 \(id) 越界：\(minX + width) > \(defaultLeftWidth - 8.0)")
+                let containerMargin: CGFloat = id == "left-panel" ? 4.0 : 8.0
+                #expect(ctrlMinX + ctrlWidth <= defaultLeftWidth - 8.0, "默认 304 pt 左栏 \(id) 控件越界：\(ctrlMinX + ctrlWidth) > \(defaultLeftWidth - 8.0)")
+                #expect(contMinX + contWidth <= defaultLeftWidth - containerMargin, "默认 304 pt 左栏 \(id) 容器越界：\(contMinX + contWidth) > \(defaultLeftWidth - containerMargin)")
             } else if id.hasPrefix("right-") {
-                #expect(minX >= window.frame.width - defaultRightWidth + 8.0, "默认 304 pt 右栏 \(id) 越界：\(minX) < \(window.frame.width - defaultRightWidth + 8.0)")
+                let containerMargin: CGFloat = id == "right-panel" ? 4.0 : 8.0
+                #expect(ctrlMinX >= window.frame.width - defaultRightWidth + 8.0, "默认 304 pt 右栏 \(id) 控件越界：\(ctrlMinX) < \(window.frame.width - defaultRightWidth + 8.0)")
+                #expect(contMinX >= window.frame.width - defaultRightWidth + containerMargin, "默认 304 pt 右栏 \(id) 容器越界：\(contMinX) < \(window.frame.width - defaultRightWidth + containerMargin)")
             }
         }
 
         // 左栏调至 310 pt（macOS 27.0.1 +8 pt 容器内边距下 298 <= 310 - 8 = 302 可完整容纳 left-add）
         record.layout.size[.left] = 310
         try await settle(220)
+        let expandedIDs = toolbar.items.map(\.itemIdentifier)
+        #expect(expandedIDs == [
+            ShellToolbarController.ItemID.leftTools,
+            ShellToolbarController.ItemID.leftAdd,
+            .flexibleSpace,
+            ShellToolbarController.ItemID.leftPanel,
+            .sidebarTrackingSeparator,
+            .flexibleSpace,
+            .flexibleSpace,
+            .inspectorTrackingSeparator,
+            ShellToolbarController.ItemID.rightPanel,
+            .flexibleSpace,
+            ShellToolbarController.ItemID.rightAdd,
+            ShellToolbarController.ItemID.rightTools,
+        ])
         let switcherIDs = toolbar.items.map(\.itemIdentifier.rawValue).filter {
             $0.hasSuffix("-tools") || $0.hasSuffix("-add")
         }
@@ -605,10 +627,19 @@ struct M28Tests {
         try await settle(200)
         #expect(toolbar.displayMode == .iconAndLabel)
 
-        // 空标签页收起并重新展开左右侧栏 -> 展开后文字标签 100% 恢复，且工具栏无残留焦点蓝框
+        // 空标签页收起并重新展开左右侧栏 -> 收起态无多余弹性占位，展开后文字标签与顺序 100% 恢复，且工具栏无残留焦点蓝框
         record.layout.visible[.left] = false
         record.layout.visible[.right] = false
         try await settle(180)
+        let collapsedIDs = toolbar.items.map(\.itemIdentifier)
+        #expect(collapsedIDs == [
+            ShellToolbarController.ItemID.leftPanel,
+            .sidebarTrackingSeparator,
+            .flexibleSpace,
+            .flexibleSpace,
+            .inspectorTrackingSeparator,
+            ShellToolbarController.ItemID.rightPanel,
+        ])
         #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "left-tools" })
         #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "right-tools" })
 
@@ -617,6 +648,12 @@ struct M28Tests {
         try await settle(220)
         let restoredLeft = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == "left-tools" })
         let restoredRight = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == "right-tools" })
+        let restoredLeftSep = try #require(toolbar.items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator })
+        let restoredLeftPanel = try #require(toolbar.items.firstIndex { $0.itemIdentifier == ShellToolbarController.ItemID.leftPanel })
+        let restoredRightSep = try #require(toolbar.items.firstIndex { $0.itemIdentifier == .inspectorTrackingSeparator })
+        let restoredRightPanel = try #require(toolbar.items.firstIndex { $0.itemIdentifier == ShellToolbarController.ItemID.rightPanel })
+        #expect(restoredLeftPanel == restoredLeftSep - 1)
+        #expect(restoredRightPanel == restoredRightSep + 1)
         #expect(toolbar.displayMode == .iconAndLabel)
         #expect(restoredLeft.label == L10n.string("Tools"))
         #expect(restoredRight.label == L10n.string("Tools"))

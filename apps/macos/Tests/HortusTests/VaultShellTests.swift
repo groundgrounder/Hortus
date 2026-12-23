@@ -232,9 +232,16 @@ struct VaultShellTests {
                         let frame = try #require(item[key] as? [String: CGFloat])
                         let x = try #require(frame["x"])
                         let size = try #require(frame["width"])
-                        #expect(x + size <= measured - 8, "\(locale) \(width) \(id) \(key)")
+                        let seamMargin: CGFloat = (id == "left-panel" && key == "container") ? 4.0 : 8.0
+                        #expect(x + size <= measured - seamMargin, "\(locale) \(width) \(id) \(key)")
                         if id == "left-tools" { #expect(size >= 36) }
                     }
+                }
+                if let leftTools = items["left-tools"]?["control"] as? [String: CGFloat],
+                   let leftPanel = items["left-panel"]?["control"] as? [String: CGFloat] {
+                    let toolsMaxX = (leftTools["x"] ?? 0) + (leftTools["width"] ?? 0)
+                    let panelMinX = leftPanel["x"] ?? 0
+                    #expect(toolsMaxX <= panelMinX, "\(locale) \(width) left-tools must stay left of left-panel")
                 }
             }
         }
