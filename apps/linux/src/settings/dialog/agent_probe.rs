@@ -10,8 +10,8 @@ use crate::agent::protocol_bridge::{
 };
 use crate::i18n::{Key, fmt1, tr};
 use crate::settings::agent_profile_form::{
-    adapter_from_protocol_index, build_proxy_for_ui, is_detected_agent_configured, parse_arguments,
-    parse_env_overrides, parse_env_unset, validate_proxy_url,
+    EditableProfile, adapter_from_protocol_index, build_proxy_for_ui, is_detected_agent_configured,
+    parse_arguments, parse_env_overrides, parse_env_unset, validate_proxy_url,
 };
 use gtk4::gio;
 use gtk4::glib;
@@ -72,6 +72,10 @@ impl SettingsDialog {
     }
 
     pub(super) fn sync_conn_test_ui(inner: &Rc<SettingsInner>) {
+        if Self::selected_api_profile(inner).is_some() {
+            Self::sync_api_conn_test_ui(inner);
+            return;
+        }
         let (testing, result, has_selection) = {
             let st = inner.state.borrow();
             (
@@ -177,13 +181,19 @@ impl SettingsDialog {
     }
 
     pub(super) fn start_connection_test_impl(inner: &Rc<SettingsInner>) {
+        if Self::selected_api_profile(inner).is_some() {
+            Self::start_api_connection_test_impl(inner);
+            return;
+        }
         Self::cancel_connection_test(inner);
         Self::sync_selected_profile_from_fields(inner, false);
 
         let selected_profile = {
             let st = inner.state.borrow();
             st.selected_profile
-                .and_then(|idx| st.profiles.get(idx).cloned())
+                .and_then(|idx| st.profiles.get(idx))
+                .and_then(EditableProfile::as_cli)
+                .cloned()
         };
         let Some(mut profile) = selected_profile else {
             return;
@@ -354,9 +364,15 @@ impl SettingsDialog {
         }
         let unadded: Vec<Arc<DiscoveredProtocolAgentInfo>> = {
             let st = inner.state.borrow();
+            let cli_profiles: Vec<hortus_config::AgentProfile> = st
+                .profiles
+                .iter()
+                .filter_map(EditableProfile::as_cli)
+                .cloned()
+                .collect();
             st.discovered
                 .iter()
-                .filter(|agent| !is_detected_agent_configured(agent, &st.profiles))
+                .filter(|agent| !is_detected_agent_configured(agent, &cli_profiles))
                 .cloned()
                 .collect()
         };
@@ -387,20 +403,24 @@ impl SettingsDialog {
     }
 
     pub(super) fn probe_agent_async(inner: &Rc<SettingsInner>) {
-        let (core, login_path, p_gen, has_selection) = {
+        let (core, login_path, p_gen, is_cli_selected) = {
             let mut st = inner.state.borrow_mut();
             if st.suppress_probe {
                 return;
             }
             st.probe_gen = st.probe_gen.wrapping_add(1);
+            let is_cli = st
+                .selected_profile
+                .and_then(|idx| st.profiles.get(idx))
+                .is_some_and(|p| !p.is_api());
             (
                 Arc::clone(&st.services.core),
                 st.login_path.clone(),
                 st.probe_gen,
-                st.selected_profile.is_some(),
+                is_cli,
             )
         };
-        if !has_selection {
+        if !is_cli_selected {
             inner.probe_row.set_visible(false);
             inner.state.borrow_mut().last_probe = None;
             return;

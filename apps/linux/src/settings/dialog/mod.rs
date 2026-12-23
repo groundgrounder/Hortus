@@ -7,6 +7,7 @@
 
 mod agent_page;
 mod agent_probe;
+mod api_requests;
 mod appearance;
 #[cfg(test)]
 mod dialog_tests;
@@ -15,25 +16,28 @@ mod persistence;
 #[cfg(any(test, feature = "automation"))]
 mod test_hooks;
 
+pub use api_requests::{ApiRuntimeFactory, LiveApiRuntimeFactory};
 pub(crate) use external_editor::external_editor_error_key;
 
 use crate::agent::protocol_bridge::{ProcessRuntimeFactory, RuntimeFactory};
 use crate::core::ColorSchemeChoice;
 use crate::i18n::{Key, tr};
 use crate::services::AppServices;
+use crate::settings::agent_profile_form::EditableProfile;
 #[cfg(test)]
 use crate::settings::agent_profile_form::ProtocolAgentPreset;
 use crate::settings::font_picker::{FontOption, FontPickerRows};
+use api_requests::ApiProbeFeedback;
 use external_editor::ExternalEditorRows;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{ProbeOutcome, RuntimeError};
 use hortus_config::AgentProfile;
-use hortus_ffi::{AgentProbeInfo, DiscoveredProtocolAgentInfo};
+use hortus_ffi::{AgentProbeInfo, ApiRequestCancellation, DiscoveredProtocolAgentInfo};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -69,11 +73,27 @@ struct SettingsState {
     login_path: Option<String>,
     login_proxy_env: BTreeMap<String, String>,
     runtime_factory: Arc<dyn RuntimeFactory>,
+    api_runtime_factory: Arc<dyn ApiRuntimeFactory>,
     conn_timeout_ms: u64,
     conn_test_gen: u64,
     conn_testing: bool,
     conn_cancel: Option<Arc<AtomicBool>>,
     conn_result: Option<ConnTestFeedback>,
+    api_probe_gen: u64,
+    api_probe_testing: bool,
+    api_probe_cancel: Option<Arc<ApiRequestCancellation>>,
+    api_probe_result: Option<ApiProbeFeedback>,
+    api_models_gen: u64,
+    api_models_loading: bool,
+    api_models_cancel: Option<Arc<ApiRequestCancellation>>,
+    api_models_list: BTreeMap<String, Vec<String>>,
+    api_models_empty: BTreeMap<String, bool>,
+    api_models_error: BTreeMap<String, String>,
+    api_models_popover_items: Vec<String>,
+    api_popup_source: Option<glib::SourceId>,
+    api_key_drafts: BTreeMap<String, String>,
+    api_key_removals: BTreeSet<String>,
+    suppress_api_provider: bool,
     digest: String,
     probe_gen: u64,
     presented: bool,
@@ -101,7 +121,8 @@ struct SettingsState {
     code_font_options: Vec<FontOption>,
     terminal_font_options: Vec<FontOption>,
     discovered: Vec<Arc<DiscoveredProtocolAgentInfo>>,
-    profiles: Vec<AgentProfile>,
+    profiles: Vec<EditableProfile>,
+    initial_api_profile_ids: BTreeSet<String>,
     preserved_legacy_profiles: Vec<AgentProfile>,
     legacy_default_profile: Option<String>,
     legacy_agent_command: Option<String>,
@@ -130,6 +151,10 @@ struct SettingsInner {
     #[cfg(test)]
     add_preset_buttons: Vec<(ProtocolAgentPreset, gtk4::Button)>,
     #[cfg(test)]
+    add_custom_api_btn: gtk4::Button,
+    #[cfg(test)]
+    add_custom_cmd_btn: gtk4::Button,
+    #[cfg(test)]
     add_menu_btn: gtk4::MenuButton,
     discovered_group: adw::PreferencesGroup,
     discovered_rows: RefCell<Vec<adw::ActionRow>>,
@@ -139,16 +164,42 @@ struct SettingsInner {
     profile_name_entry: adw::EntryRow,
     proto_acp_btn: gtk4::ToggleButton,
     proto_codex_btn: gtk4::ToggleButton,
+    proto_api_btn: gtk4::ToggleButton,
     command_entry: adw::EntryRow,
     probe_row: adw::PreferencesRow,
     probe_icon: gtk4::Image,
     probe_detail: gtk4::Label,
     args_entry: adw::EntryRow,
+    api_provider_combo: adw::ComboRow,
+    api_format_row: adw::ActionRow,
+    api_format_openai_btn: gtk4::ToggleButton,
+    api_format_anthropic_btn: gtk4::ToggleButton,
+    api_base_url_entry: adw::EntryRow,
+    api_key_entry: adw::PasswordEntryRow,
+    api_key_status_row: adw::PreferencesRow,
+    api_key_status_label: gtk4::Label,
+    api_key_clear_btn: gtk4::Button,
+    api_model_entry: adw::EntryRow,
+    api_model_suffix: gtk4::Box,
+    api_fetch_models_btn: gtk4::Button,
+    api_models_spinner: gtk4::Spinner,
+    api_models_cancel_btn: gtk4::Button,
+    api_models_popover: gtk4::Popover,
+    api_models_search: gtk4::SearchEntry,
+    api_models_list_box: gtk4::Box,
+    api_model_status_row: adw::PreferencesRow,
+    api_loaded_models_btn: gtk4::Button,
+    api_model_hint_label: gtk4::Label,
     proxy_mode_combo: adw::ComboRow,
     proxy_url_entry: adw::EntryRow,
     env_expander: adw::ExpanderRow,
     env_buffer: gtk4::TextBuffer,
     env_unset_buffer: gtk4::TextBuffer,
+    api_advanced_expander: adw::ExpanderRow,
+    api_effort_combo: adw::ComboRow,
+    api_temp_entry: adw::EntryRow,
+    api_max_tokens_entry: adw::EntryRow,
+    api_max_steps_entry: adw::EntryRow,
     conn_test_btn: gtk4::Button,
     conn_spinner: gtk4::Spinner,
     conn_testing_label: gtk4::Label,
@@ -202,6 +253,31 @@ impl SettingsDialog {
         on_scheme: Rc<dyn Fn(ColorSchemeChoice) -> Option<(String, String)>>,
         current_vault_root: Rc<dyn Fn() -> Option<String>>,
     ) -> Self {
+        Self::new_with_factories(
+            services,
+            login_path,
+            login_proxy_env,
+            runtime_factory,
+            Arc::new(LiveApiRuntimeFactory),
+            initial_scheme,
+            on_toast,
+            on_scheme,
+            current_vault_root,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_factories(
+        services: Arc<AppServices>,
+        login_path: Option<String>,
+        login_proxy_env: BTreeMap<String, String>,
+        runtime_factory: Arc<dyn RuntimeFactory>,
+        api_runtime_factory: Arc<dyn ApiRuntimeFactory>,
+        initial_scheme: ColorSchemeChoice,
+        on_toast: Rc<dyn Fn(String)>,
+        on_scheme: Rc<dyn Fn(ColorSchemeChoice) -> Option<(String, String)>>,
+        current_vault_root: Rc<dyn Fn() -> Option<String>>,
+    ) -> Self {
         let dialog = adw::PreferencesDialog::builder()
             .title(tr(Key::SettingsTitle))
             .content_width(660)
@@ -224,7 +300,8 @@ impl SettingsDialog {
         let copy_mcp_btn = agent_widgets.copy_mcp_btn;
         let add_popover = agent_widgets.add_popover;
         let preset_buttons = agent_widgets.preset_buttons;
-        let add_custom_btn = agent_widgets.add_custom_btn;
+        let add_custom_api_btn = agent_widgets.add_custom_api_btn;
+        let add_custom_cmd_btn = agent_widgets.add_custom_cmd_btn;
         let choose_cmd_btn = agent_widgets.choose_cmd_btn;
         let refresh_discover_btn = agent_widgets.refresh_discover_btn;
 
@@ -246,6 +323,10 @@ impl SettingsDialog {
             #[cfg(test)]
             add_preset_buttons: preset_buttons.clone(),
             #[cfg(test)]
+            add_custom_api_btn: add_custom_api_btn.clone(),
+            #[cfg(test)]
+            add_custom_cmd_btn: add_custom_cmd_btn.clone(),
+            #[cfg(test)]
             add_menu_btn: agent_widgets.add_profile_btn.clone(),
             discovered_group: agent_widgets.discovered_group,
             discovered_rows: RefCell::new(Vec::new()),
@@ -255,16 +336,42 @@ impl SettingsDialog {
             profile_name_entry: agent_widgets.profile_name_entry,
             proto_acp_btn: agent_widgets.proto_acp_btn,
             proto_codex_btn: agent_widgets.proto_codex_btn,
+            proto_api_btn: agent_widgets.proto_api_btn,
             command_entry: agent_widgets.command_entry,
             probe_row: agent_widgets.probe_row,
             probe_icon: agent_widgets.probe_icon,
             probe_detail: agent_widgets.probe_detail,
             args_entry: agent_widgets.args_entry,
+            api_provider_combo: agent_widgets.api_provider_combo,
+            api_format_row: agent_widgets.api_format_row,
+            api_format_openai_btn: agent_widgets.api_format_openai_btn,
+            api_format_anthropic_btn: agent_widgets.api_format_anthropic_btn,
+            api_base_url_entry: agent_widgets.api_base_url_entry,
+            api_key_entry: agent_widgets.api_key_entry,
+            api_key_status_row: agent_widgets.api_key_status_row,
+            api_key_status_label: agent_widgets.api_key_status_label,
+            api_key_clear_btn: agent_widgets.api_key_clear_btn,
+            api_model_entry: agent_widgets.api_model_entry,
+            api_model_suffix: agent_widgets.api_model_suffix,
+            api_fetch_models_btn: agent_widgets.api_fetch_models_btn,
+            api_models_spinner: agent_widgets.api_models_spinner,
+            api_models_cancel_btn: agent_widgets.api_models_cancel_btn,
+            api_models_popover: agent_widgets.api_models_popover,
+            api_models_search: agent_widgets.api_models_search,
+            api_models_list_box: agent_widgets.api_models_list_box,
+            api_model_status_row: agent_widgets.api_model_status_row,
+            api_loaded_models_btn: agent_widgets.api_loaded_models_btn,
+            api_model_hint_label: agent_widgets.api_model_hint_label,
             proxy_mode_combo: agent_widgets.proxy_mode_combo,
             proxy_url_entry: agent_widgets.proxy_url_entry,
             env_expander: agent_widgets.env_expander,
             env_buffer: agent_widgets.env_buffer,
             env_unset_buffer: agent_widgets.env_unset_buffer,
+            api_advanced_expander: agent_widgets.api_advanced_expander,
+            api_effort_combo: agent_widgets.api_effort_combo,
+            api_temp_entry: agent_widgets.api_temp_entry,
+            api_max_tokens_entry: agent_widgets.api_max_tokens_entry,
+            api_max_steps_entry: agent_widgets.api_max_steps_entry,
             conn_test_btn: agent_widgets.conn_test_btn,
             conn_spinner: agent_widgets.conn_spinner,
             conn_testing_label: agent_widgets.conn_testing_label,
@@ -281,11 +388,27 @@ impl SettingsDialog {
                 login_path,
                 login_proxy_env,
                 runtime_factory,
+                api_runtime_factory,
                 conn_timeout_ms: DEFAULT_CONN_TEST_TIMEOUT_MS,
                 conn_test_gen: 0,
                 conn_testing: false,
                 conn_cancel: None,
                 conn_result: None,
+                api_probe_gen: 0,
+                api_probe_testing: false,
+                api_probe_cancel: None,
+                api_probe_result: None,
+                api_models_gen: 0,
+                api_models_loading: false,
+                api_models_cancel: None,
+                api_models_list: BTreeMap::new(),
+                api_models_empty: BTreeMap::new(),
+                api_models_error: BTreeMap::new(),
+                api_models_popover_items: Vec::new(),
+                api_popup_source: None,
+                api_key_drafts: BTreeMap::new(),
+                api_key_removals: BTreeSet::new(),
+                suppress_api_provider: false,
                 digest: String::new(),
                 probe_gen: 0,
                 presented: false,
@@ -314,6 +437,7 @@ impl SettingsDialog {
                 terminal_font_options: vec![FontOption::SystemDefault],
                 discovered: Vec::new(),
                 profiles: Vec::new(),
+                initial_api_profile_ids: BTreeSet::new(),
                 preserved_legacy_profiles: Vec::new(),
                 legacy_default_profile: None,
                 legacy_agent_command: None,
@@ -331,7 +455,8 @@ impl SettingsDialog {
             &copy_mcp_btn,
             &add_popover,
             &preset_buttons,
-            &add_custom_btn,
+            &add_custom_api_btn,
+            &add_custom_cmd_btn,
             &choose_cmd_btn,
         );
         Self::bind_appearance_signals(&inner);
@@ -344,6 +469,7 @@ impl SettingsDialog {
             if let Some(this) = weak.upgrade() {
                 this.state.borrow_mut().presented = false;
                 Self::cancel_connection_test(&this);
+                Self::cancel_all_api_requests(&this, None);
             }
         });
         Self { inner }
@@ -412,6 +538,7 @@ impl SettingsDialog {
     pub fn close(&self) {
         self.dismiss_conflict_dialog();
         Self::cancel_connection_test(&self.inner);
+        Self::cancel_all_api_requests(&self.inner, None);
         if self.inner.state.borrow().presented {
             let _ = self.inner.dialog.close();
         }
@@ -420,6 +547,7 @@ impl SettingsDialog {
     pub fn force_close(&self) {
         self.dismiss_conflict_dialog();
         Self::cancel_connection_test(&self.inner);
+        Self::cancel_all_api_requests(&self.inner, None);
         if self.inner.state.borrow().presented {
             self.inner.dialog.force_close();
         }
@@ -462,5 +590,22 @@ impl SettingsDialog {
         inner.save_status.set_label(msg);
         inner.agent_save_status.set_label(msg);
         inner.agent_save_status_row.set_visible(!msg.is_empty());
+    }
+}
+
+impl Drop for SettingsInner {
+    fn drop(&mut self) {
+        if let Some(src) = self.state.get_mut().api_popup_source.take() {
+            src.remove();
+        }
+        if let Some(cancel) = self.state.get_mut().api_probe_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = self.state.get_mut().api_models_cancel.take() {
+            cancel.cancel();
+        }
+        if self.api_models_popover.parent().is_some() {
+            self.api_models_popover.unparent();
+        }
     }
 }

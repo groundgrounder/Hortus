@@ -6,9 +6,12 @@
 use super::ConnTestFeedback;
 use super::SettingsDialog;
 use crate::core::ColorSchemeChoice;
+#[cfg(not(test))]
+#[cfg(feature = "automation")]
+use crate::settings::agent_profile_form::EditableProfile;
 #[cfg(test)]
 use crate::settings::agent_profile_form::{
-    ProtocolAgentPreset, is_detected_agent_configured, parse_arguments,
+    EditableProfile, ProtocolAgentPreset, is_detected_agent_configured, parse_arguments,
 };
 #[cfg(test)]
 use gtk4::prelude::*;
@@ -287,7 +290,7 @@ impl SettingsDialog {
             .borrow()
             .profiles
             .iter()
-            .map(|p| p.id.clone())
+            .map(|p| p.id().to_string())
             .collect()
     }
 
@@ -299,9 +302,15 @@ impl SettingsDialog {
     #[cfg(test)]
     pub(crate) fn unadded_discovered_ids_for_test(&self) -> Vec<String> {
         let st = self.inner.state.borrow();
+        let cli_profiles: Vec<hortus_config::AgentProfile> = st
+            .profiles
+            .iter()
+            .filter_map(EditableProfile::as_cli)
+            .cloned()
+            .collect();
         st.discovered
             .iter()
-            .filter(|a| !is_detected_agent_configured(a, &st.profiles))
+            .filter(|a| !is_detected_agent_configured(a, &cli_profiles))
             .map(|a| a.id.clone())
             .collect()
     }
@@ -443,6 +452,205 @@ impl SettingsDialog {
     }
 
     #[cfg(test)]
+    pub(crate) fn add_custom_api_profile_for_test(&self) {
+        Self::add_custom_api_profile_impl(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_menu_custom_labels_for_test(&self) -> (String, String) {
+        let text_of = |btn: &gtk4::Button| {
+            btn.child()
+                .and_then(|c| c.downcast::<gtk4::Label>().ok())
+                .map(|l| l.text().to_string())
+                .unwrap_or_default()
+        };
+        (
+            text_of(&self.inner.add_custom_api_btn),
+            text_of(&self.inner.add_custom_cmd_btn),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_protocol_mode_for_test(&self, idx: u32) {
+        Self::set_selected_protocol_index(&self.inner, idx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_api_provider_for_test(&self, idx: u32) {
+        self.inner.api_provider_combo.set_selected(idx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api_provider_selected_for_test(&self) -> u32 {
+        self.inner.api_provider_combo.selected()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_api_format_for_test(&self, anthropic: bool) {
+        if anthropic {
+            self.inner.api_format_anthropic_btn.set_active(true);
+        } else {
+            self.inner.api_format_openai_btn.set_active(true);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_api_base_url_for_test(&self, url: &str) {
+        self.inner.api_base_url_entry.set_text(url);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_api_key_for_test(&self, key: &str) {
+        self.inner.api_key_entry.set_text(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn click_api_key_clear_for_test(&self) {
+        self.inner.api_key_clear_btn.emit_clicked();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api_key_status_for_test(&self) -> (String, bool) {
+        (
+            self.inner.api_key_status_label.text().to_string(),
+            self.inner.api_key_clear_btn.is_visible(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_api_model_for_test(&self, model: &str) {
+        self.inner.api_model_entry.set_text(model);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_api_advanced_for_test(
+        &self,
+        effort_idx: u32,
+        temp: &str,
+        max_tokens: &str,
+        max_steps: &str,
+    ) {
+        self.inner.api_effort_combo.set_selected(effort_idx);
+        self.inner.api_temp_entry.set_text(temp);
+        self.inner.api_max_tokens_entry.set_text(max_tokens);
+        self.inner.api_max_steps_entry.set_text(max_steps);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_api_advanced_expanded_for_test(&self, expanded: bool) {
+        self.inner.api_advanced_expander.set_expanded(expanded);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api_advanced_expanded_for_test(&self) -> bool {
+        self.inner.api_advanced_expander.is_expanded()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api_visibility_for_test(&self) -> (bool, bool, bool, bool, bool) {
+        (
+            self.inner.api_provider_combo.is_visible(),
+            self.inner.api_base_url_entry.is_visible(),
+            self.inner.api_model_entry.is_visible(),
+            self.inner.command_entry.is_visible(),
+            self.inner.env_expander.is_visible(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_api_models_fetch_for_test(&self) {
+        Self::start_api_models_fetch_impl(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_api_models_fetch_for_test(&self) {
+        self.inner.api_models_cancel_btn.emit_clicked();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn click_loaded_models_btn_for_test(&self) {
+        self.inner.api_loaded_models_btn.emit_clicked();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api_models_state_for_test(&self) -> (bool, bool, String, bool, String, bool) {
+        let st = self.inner.state.borrow();
+        (
+            st.api_models_loading,
+            self.inner.api_loaded_models_btn.is_visible(),
+            self.inner
+                .api_loaded_models_btn
+                .label()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            self.inner.api_model_hint_label.is_visible(),
+            self.inner.api_model_hint_label.text().to_string(),
+            self.inner.api_models_popover.is_visible(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api_probe_state_for_test(&self) -> (bool, bool, String, Vec<String>, bool) {
+        let st = self.inner.state.borrow();
+        let mut caps = Vec::new();
+        let mut child = self.inner.conn_caps_box.first_child();
+        while let Some(widget) = child {
+            if let Ok(lbl) = widget.clone().downcast::<gtk4::Label>() {
+                caps.push(lbl.text().to_string());
+            }
+            child = widget.next_sibling();
+        }
+        (
+            st.api_probe_testing,
+            self.inner.conn_result_box.is_visible(),
+            self.inner.conn_result_label.text().to_string(),
+            caps,
+            self.inner.conn_caps_box.is_visible(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api_profile_snapshot_for_test(&self) -> Option<hortus_config::ApiAgentProfile> {
+        Self::selected_api_profile(&self.inner).map(|(_, api)| api)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agent_save_status_text_for_test(&self) -> String {
+        self.inner.agent_save_status.text().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_agent_page_to_bottom_for_test(&self) {
+        fn find_scrolled(widget: &gtk4::Widget) -> Option<gtk4::ScrolledWindow> {
+            if let Ok(sw) = widget.clone().downcast::<gtk4::ScrolledWindow>() {
+                return Some(sw);
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                if let Some(found) = find_scrolled(&c) {
+                    return Some(found);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+        if let Some(sw) = find_scrolled(self.inner.agent_page.upcast_ref()) {
+            let adj = sw.vadjustment();
+            adj.set_value((adj.upper() - adj.page_size()).max(0.0));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_agent_focus_for_test(&self) {
+        if let Some(root) = self.inner.dialog.root() {
+            gtk4::prelude::GtkWindowExt::set_focus(
+                &root.downcast::<gtk4::Window>().unwrap(),
+                gtk4::Widget::NONE,
+            );
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn editor_rows_for_test(
         &self,
     ) -> (adw::ComboRow, adw::EntryRow, adw::EntryRow, adw::ActionRow) {
@@ -482,7 +690,7 @@ impl SettingsDialog {
         };
         {
             let mut st = self.inner.state.borrow_mut();
-            st.profiles = profiles;
+            st.profiles = profiles.into_iter().map(EditableProfile::Cli).collect();
             st.default_profile = default_profile;
             st.selected_profile = sel;
         }
