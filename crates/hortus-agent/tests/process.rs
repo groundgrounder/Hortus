@@ -234,7 +234,7 @@ fn probe_cancellation_and_timeout_reap_the_process_group() {
         let mut config = shell_config(
             r#"trap '' TERM
 IFS= read -r initialize
-/bin/sleep 120 &
+sleep 120 &
 printf '%s %s\n' "$$" "$!" > ready
 wait"#,
         );
