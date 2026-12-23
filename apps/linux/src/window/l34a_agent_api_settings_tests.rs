@@ -297,8 +297,17 @@ fn l34a_validation_save_zero_plaintext_delete_cleanup_and_conflict() {
             }));
             assert!(!dlg2.saved_and_closed_for_test());
 
-            // Deleting API profile cleans up BOTH secret and shared models cache
+            // Retry after write failure: pending draft survives apply_editable_config and stores key
             secrets.set_fail_writes(false);
+            dlg2.save_config_for_test(false);
+            assert!(pump_until(2500, || dlg2.saved_and_closed_for_test()));
+            assert_eq!(
+                secrets.read_key(&api_id).unwrap().as_deref(),
+                Some("sk-new-key-fails-write")
+            );
+
+            // Deleting API profile cleans up BOTH secret and shared models cache
+            cache.set_models(&api_id, vec!["deepseek-flash".into()]);
             dlg2.delete_profile_for_test(&api_id);
             dlg2.save_config_for_test(false);
             assert!(pump_until(2500, || dlg2.saved_and_closed_for_test()));
@@ -444,14 +453,29 @@ fn l34a_explicit_models_and_probe_cancellation_scopes_and_12_errors() {
             );
             secrets.set_fail_reads(false);
 
-            // 7. Cancel in-flight requests cleanly
+            // 7. Cancel in-flight API probe: token triggered, stale response dropped by generation
             api_factory.set_script(make_openai_probe_ok_script("slow", 400));
             dlg.set_api_key_for_test("sk-slow");
             dlg.start_connection_test_for_test();
             assert!(dlg.api_probe_state_for_test().0);
+            assert!(!dlg.api_probe_cancel_triggered_for_test());
             dlg.cancel_connection_test_for_test();
-            pump_ms(100);
-            // Wait: cancel_api_probe via cancel button clears testing state
+            let (testing, visible, label, caps, caps_vis) = dlg.api_probe_state_for_test();
+            assert!(!testing);
+            assert!(!visible);
+            assert!(label.is_empty());
+            assert!(caps.is_empty());
+            assert!(!caps_vis);
+            assert!(dlg.api_probe_cancel_triggered_for_test());
+            // Wait past the slow response delay: old outcome must not pollute the result label
+            pump_ms(600);
+            let (testing, visible, label, _, caps_vis) = dlg.api_probe_state_for_test();
+            assert!(!testing);
+            assert!(!visible);
+            assert!(label.is_empty());
+            assert!(!caps_vis);
+            // Models fetch cancel still clears loading state
+            api_factory.set_script(make_models_ok_script(&["slow-model"], 300));
             dlg.start_api_models_fetch_for_test();
             assert!(dlg.api_models_state_for_test().0);
             dlg.cancel_api_models_fetch_for_test();
@@ -484,6 +508,105 @@ fn l34a_explicit_models_and_probe_cancellation_scopes_and_12_errors() {
             drop(dlg);
             assert!(pump_until(1500, || probe() == 0));
             assert_eq!(probe(), 0);
+        },
+    );
+}
+
+#[test]
+fn l34a_delete_key_retry_and_proxy_change_clear_models_cache() {
+    run_on_gtk_test_thread(
+        "l34a_delete_key_retry_and_proxy_change_clear_models_cache",
+        || {
+            let _log_guard = GtkLogGuard::install();
+            let tmp = tempfile::tempdir().unwrap();
+            let secrets = Arc::new(InMemoryApiSecretStore::new());
+            let cache = ApiModelsCache::in_memory();
+            let services = make_services_with(&tmp, Arc::clone(&secrets), Arc::clone(&cache));
+            let api_factory = ScriptedApiRuntimeFactory::new("[]".into());
+            let dlg = SettingsDialog::new_with_factories(
+                Arc::clone(&services),
+                None,
+                BTreeMap::new(),
+                Arc::new(ProcessRuntimeFactory),
+                api_factory.clone(),
+                ColorSchemeChoice::Light,
+                Rc::new(|_| {}),
+                Rc::new(|_| None),
+                Rc::new(|| None),
+            );
+            assert!(pump_until(2000, || dlg.config_loaded_for_test()));
+
+            // Part A: delete_key failure keeps pending id; retry after storage recovers cleans secret
+            dlg.add_custom_api_profile_for_test();
+            let deleted_api_id = dlg.visible_profile_ids_for_test()[0].clone();
+            dlg.set_api_key_for_test("sk-delete-me");
+            dlg.save_config_for_test(false);
+            assert!(pump_until(2500, || dlg.saved_and_closed_for_test()));
+            assert_eq!(
+                secrets.read_key(&deleted_api_id).unwrap().as_deref(),
+                Some("sk-delete-me")
+            );
+
+            secrets.set_fail_deletes(true);
+            dlg.delete_profile_for_test(&deleted_api_id);
+            dlg.save_config_for_test(false);
+            assert!(pump_until(2500, || {
+                dlg.agent_save_status_text_for_test() == tr(Key::SettingsApiKeySaveFailed)
+            }));
+            assert!(!dlg.saved_and_closed_for_test());
+            assert_eq!(
+                dlg.pending_api_key_deletes_for_test(),
+                vec![deleted_api_id.clone()]
+            );
+            assert_eq!(
+                secrets.read_key(&deleted_api_id).unwrap().as_deref(),
+                Some("sk-delete-me")
+            );
+
+            secrets.set_fail_deletes(false);
+            dlg.save_config_for_test(false);
+            assert!(pump_until(2500, || dlg.saved_and_closed_for_test()));
+            assert!(dlg.pending_api_key_deletes_for_test().is_empty());
+            assert_eq!(secrets.read_key(&deleted_api_id).unwrap(), None);
+            assert!(dlg.agent_save_status_text_for_test().is_empty());
+
+            // Part B: proxy mode / URL changes clear loaded models UI and shared cache
+            dlg.add_custom_api_profile_for_test();
+            let proxy_api_id = dlg.visible_profile_ids_for_test()[0].clone();
+            dlg.set_api_key_for_test("sk-proxy-models");
+            api_factory.set_script(make_models_ok_script(&["model-a", "model-b"], 0));
+            dlg.start_api_models_fetch_for_test();
+            assert!(pump_until(2500, || {
+                let (loading, btn_vis, _, _, _, _) = dlg.api_models_state_for_test();
+                !loading && btn_vis
+            }));
+            assert_eq!(
+                cache.models(&proxy_api_id),
+                Some(vec!["model-a".into(), "model-b".into()])
+            );
+
+            // Switching proxy mode Follow -> Direct clears loaded models and cache immediately
+            dlg.set_proxy_for_test(1, "");
+            pump_ms(50);
+            assert!(!dlg.api_models_state_for_test().1);
+            assert_eq!(cache.models(&proxy_api_id), None);
+
+            // Re-fetch under ForceProxy, then edit only the proxy URL -> clears again
+            dlg.set_proxy_for_test(2, "http://127.0.0.1:7890");
+            api_factory.set_script(make_models_ok_script(&["model-a", "model-b"], 0));
+            dlg.start_api_models_fetch_for_test();
+            assert!(pump_until(2500, || {
+                let (loading, btn_vis, _, _, _, _) = dlg.api_models_state_for_test();
+                !loading && btn_vis
+            }));
+            assert_eq!(
+                cache.models(&proxy_api_id),
+                Some(vec!["model-a".into(), "model-b".into()])
+            );
+            dlg.set_proxy_for_test(2, "http://127.0.0.1:7891");
+            pump_ms(50);
+            assert!(!dlg.api_models_state_for_test().1);
+            assert_eq!(cache.models(&proxy_api_id), None);
         },
     );
 }
