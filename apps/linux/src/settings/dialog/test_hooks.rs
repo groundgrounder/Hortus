@@ -1,0 +1,547 @@
+// Hortus - Linux GTK4 + libadwaita test/automation hooks
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#[cfg(test)]
+use super::ConnTestFeedback;
+use super::SettingsDialog;
+use crate::core::ColorSchemeChoice;
+#[cfg(test)]
+use crate::settings::agent_profile_form::{
+    ProtocolAgentPreset, is_detected_agent_configured, parse_arguments,
+};
+#[cfg(test)]
+use gtk4::prelude::*;
+#[cfg(test)]
+use hortus_agent::ProbeOutcome;
+#[cfg(feature = "automation")]
+use hortus_config::AgentProfile;
+use hortus_ffi::AgentProbeInfo;
+#[cfg(test)]
+use libadwaita as adw;
+use libadwaita::prelude::*;
+#[cfg(test)]
+use std::rc::Rc;
+use std::sync::Arc;
+
+impl SettingsDialog {
+    #[cfg(any(test, feature = "automation"))]
+    pub fn select_color_scheme(&self, choice: ColorSchemeChoice) {
+        let target = match choice {
+            ColorSchemeChoice::System => 0,
+            ColorSchemeChoice::Light => 1,
+            ColorSchemeChoice::Dark => 2,
+        };
+        self.inner.scheme_combo.set_selected(target);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_body_font_spec(&self, font: &str) {
+        let trimmed = font.trim();
+        self.inner.state.borrow_mut().body_font_value = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        Self::rebuild_body_font_combo(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_code_font_spec(&self, font: &str) {
+        let trimmed = font.trim();
+        self.inner.state.borrow_mut().code_font_value = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        Self::rebuild_code_font_combo(&self.inner);
+    }
+
+    #[cfg(any(test, feature = "automation"))]
+    pub fn set_terminal_font_spec(&self, font: &str) {
+        let trimmed = font.trim();
+        self.inner.state.borrow_mut().terminal_font_value = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        Self::rebuild_terminal_font_combo(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fonts_loaded(&self) -> bool {
+        self.inner.state.borrow().fonts_loaded
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_fonts_loaded(&self) -> bool {
+        self.fonts_loaded()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_items(&self) -> Vec<String> {
+        self.inner.body_font_picker.items()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_selected_index(&self) -> u32 {
+        self.inner.body_font_picker.selected_index()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_selected_label(&self) -> Option<String> {
+        self.inner.body_font_picker.selected_label()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_body_font_index(&self, idx: u32) {
+        self.inner.body_font_picker.select_index(idx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_search_enabled(&self) -> bool {
+        self.inner.body_font_picker.is_search_enabled()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_fallback_visible(&self) -> bool {
+        self.inner.body_font_picker.fallback_visible()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_fallback_text(&self) -> String {
+        self.inner.body_font_picker.fallback_text()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_preview_family(&self) -> Option<String> {
+        self.inner.body_font_picker.preview_family()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_items(&self) -> Vec<String> {
+        self.inner.code_font_picker.items()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_selected_index(&self) -> u32 {
+        self.inner.code_font_picker.selected_index()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_selected_label(&self) -> Option<String> {
+        self.inner.code_font_picker.selected_label()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_code_font_index(&self, idx: u32) {
+        self.inner.code_font_picker.select_index(idx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_search_enabled(&self) -> bool {
+        self.inner.code_font_picker.is_search_enabled()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_fallback_visible(&self) -> bool {
+        self.inner.code_font_picker.fallback_visible()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_fallback_text(&self) -> String {
+        self.inner.code_font_picker.fallback_text()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_preview_family(&self) -> Option<String> {
+        self.inner.code_font_picker.preview_family()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_font_items(&self) -> Vec<String> {
+        self.inner.terminal_font_picker.items()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_font_selected_index(&self) -> u32 {
+        self.inner.terminal_font_picker.selected_index()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_font_selected_label(&self) -> Option<String> {
+        self.inner.terminal_font_picker.selected_label()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_terminal_font_index(&self, idx: u32) {
+        self.inner.terminal_font_picker.select_index(idx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_font_fallback_visible(&self) -> bool {
+        self.inner.terminal_font_picker.fallback_visible()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_font_fallback_text(&self) -> String {
+        self.inner.terminal_font_picker.fallback_text()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_font_preview_family(&self) -> Option<String> {
+        self.inner.terminal_font_picker.preview_family()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_config_for_test(&self, force_overwrite: bool) {
+        Self::save_config_impl(&self.inner, force_overwrite);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_loaded_for_test(&self) -> bool {
+        !self.inner.state.borrow().digest.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_preset_profile_for_test(&self, preset: ProtocolAgentPreset) {
+        Self::add_preset_profile_impl(&self.inner, preset);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_custom_profile_for_test(&self) {
+        Self::add_custom_profile_impl(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_detected_agent_for_test(&self, id: &str) -> bool {
+        let found = self
+            .inner
+            .state
+            .borrow()
+            .discovered
+            .iter()
+            .find(|a| a.id == id || a.binary_name == id)
+            .cloned();
+        let Some(agent) = found else {
+            return false;
+        };
+        Self::add_detected_agent_impl(&self.inner, &agent);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_selected_as_default_for_test(&self) {
+        Self::set_selected_as_default(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_profile_for_test(&self, profile_id: &str) {
+        Self::delete_profile_impl(&self.inner, profile_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_profile_for_test(&self, idx: usize) {
+        Self::sync_selected_profile_from_fields(&self.inner, false);
+        Self::load_selected_profile_into_fields(&self.inner, idx);
+        Self::render_profiles(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_profile_fields_for_test(
+        &self,
+        name: Option<&str>,
+        protocol_idx: u32,
+        command: &str,
+        args_raw: &str,
+    ) {
+        if let Some(name) = name {
+            self.inner.profile_name_entry.set_text(name);
+        }
+        Self::set_selected_protocol_index(&self.inner, protocol_idx);
+        self.inner.command_entry.set_text(command);
+        self.inner.args_entry.set_text(args_raw);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_proxy_for_test(&self, mode_idx: u32, url: &str) {
+        self.inner.proxy_mode_combo.set_selected(mode_idx);
+        self.inner.proxy_url_entry.set_text(url);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_env_for_test(&self, overrides: &str, unset: &str) {
+        self.inner.env_buffer.set_text(overrides);
+        self.inner.env_unset_buffer.set_text(unset);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_font_size_for_test(&self, size: f64) {
+        self.inner.font_spin.set_value(size);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_profile_ids_for_test(&self) -> Vec<String> {
+        self.inner
+            .state
+            .borrow()
+            .profiles
+            .iter()
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn discovered_group_visible_for_test(&self) -> bool {
+        self.inner.discovered_group.is_visible()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unadded_discovered_ids_for_test(&self) -> Vec<String> {
+        let st = self.inner.state.borrow();
+        st.discovered
+            .iter()
+            .filter(|a| !is_detected_agent_configured(a, &st.profiles))
+            .map(|a| a.id.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detail_fields_visibility_for_test(&self) -> (bool, bool, bool) {
+        (
+            self.inner.detail_group.is_visible(),
+            self.inner.proxy_url_entry.is_visible(),
+            self.inner.env_expander.is_expanded(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_probe_for_test(&self) -> Option<Arc<AgentProbeInfo>> {
+        self.inner.state.borrow().last_probe.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_conflict_for_test(&self) -> bool {
+        self.inner.state.borrow().last_conflict
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saved_and_closed_for_test(&self) -> bool {
+        self.inner.state.borrow().saved_and_closed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_status_text_for_test(&self) -> String {
+        self.inner.save_status.text().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copy_mcp_config_for_test(&self) -> String {
+        Self::copy_mcp_config_impl(&self.inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn profile_form_snapshot_for_test(
+        &self,
+    ) -> (String, u32, String, Vec<String>, u32, String) {
+        (
+            self.inner.profile_name_entry.text().to_string(),
+            Self::selected_protocol_index(&self.inner),
+            self.inner.command_entry.text().to_string(),
+            parse_arguments(&self.inner.args_entry.text()),
+            self.inner.proxy_mode_combo.selected(),
+            self.inner.proxy_url_entry.text().to_string(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refresh_discovery_for_test(&self) {
+        Self::discover_protocol_agents_async(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_probe_timeout_ms_for_test(&self, timeout_ms: u64) {
+        self.inner.state.borrow_mut().conn_timeout_ms = timeout_ms;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_connection_test_for_test(&self) {
+        Self::start_connection_test_impl(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_connection_test_for_test(&self) {
+        Self::cancel_connection_test(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_probe_outcome_for_test(&self, outcome: ProbeOutcome) {
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.conn_testing = false;
+            st.conn_result = Some(ConnTestFeedback::Success(outcome));
+        }
+        Self::sync_conn_test_ui(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conn_test_state_for_test(&self) -> (bool, bool, bool, String, Vec<String>, bool) {
+        let st = self.inner.state.borrow();
+        let mut caps = Vec::new();
+        let mut child = self.inner.conn_caps_box.first_child();
+        while let Some(widget) = child {
+            if let Ok(lbl) = widget.clone().downcast::<gtk4::Label>() {
+                caps.push(lbl.text().to_string());
+            }
+            child = widget.next_sibling();
+        }
+        (
+            st.conn_testing,
+            self.inner.conn_test_btn.is_sensitive(),
+            self.inner.conn_result_box.is_visible(),
+            self.inner.conn_result_label.text().to_string(),
+            caps,
+            self.inner.conn_caps_box.is_visible(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_preset_labels_for_test(&self) -> Vec<String> {
+        let mut labels = Vec::new();
+        for (_, btn) in &self.inner.add_preset_buttons {
+            if let Some(lbl) = btn.child().and_then(|c| c.downcast::<gtk4::Label>().ok()) {
+                labels.push(lbl.text().to_string());
+            }
+        }
+        labels
+    }
+
+    #[cfg(test)]
+    pub(crate) fn popup_add_presets_menu_for_test(&self) {
+        self.inner.add_menu_btn.popup();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn popdown_add_presets_menu_for_test(&self) {
+        self.inner.add_menu_btn.popdown();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_menu_btn_for_test(&self) -> &gtk4::MenuButton {
+        &self.inner.add_menu_btn
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_popover_for_test(&self) -> Option<gtk4::Popover> {
+        self.inner.add_menu_btn.popover()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn strong_count_probe(&self) -> Box<dyn Fn() -> usize> {
+        let weak = Rc::downgrade(&self.inner);
+        Box::new(move || weak.strong_count())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn editor_rows_for_test(
+        &self,
+    ) -> (adw::ComboRow, adw::EntryRow, adw::EntryRow, adw::ActionRow) {
+        self.inner.editor.test_rows()
+    }
+}
+
+#[cfg(feature = "automation")]
+impl SettingsDialog {
+    pub fn set_font_size(&self, size: f64) {
+        self.inner.font_spin.set_value(size);
+    }
+
+    pub fn set_terminal_font(&self, font: &str) {
+        self.set_terminal_font_spec(font);
+    }
+
+    pub fn set_default_view(&self, editing: bool) {
+        self.inner
+            .default_view_combo
+            .set_selected(if editing { 1 } else { 0 });
+    }
+
+    pub fn set_protocol_profiles(
+        &self,
+        profiles: Vec<AgentProfile>,
+        default_profile: Option<String>,
+    ) {
+        let sel = if profiles.is_empty() {
+            None
+        } else {
+            let def_idx = default_profile
+                .as_deref()
+                .and_then(|id| profiles.iter().position(|p| p.id == id))
+                .unwrap_or(0);
+            Some(def_idx)
+        };
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.profiles = profiles;
+            st.default_profile = default_profile;
+            st.selected_profile = sel;
+        }
+        SettingsDialog::render_profiles(&self.inner);
+        SettingsDialog::render_discovered_agents_current(&self.inner);
+        if let Some(idx) = sel {
+            SettingsDialog::load_selected_profile_into_fields(&self.inner, idx);
+        } else {
+            SettingsDialog::clear_detail_fields(&self.inner);
+        }
+    }
+
+    pub fn copy_mcp_config_now(&self) -> String {
+        SettingsDialog::copy_mcp_config_impl(&self.inner)
+    }
+
+    pub fn add_discovered_agent(&self, id: &str) -> bool {
+        let found = self
+            .inner
+            .state
+            .borrow()
+            .discovered
+            .iter()
+            .find(|a| a.id == id || a.binary_name == id)
+            .cloned();
+        let Some(agent) = found else {
+            return false;
+        };
+        SettingsDialog::add_detected_agent_impl(&self.inner, &agent);
+        true
+    }
+
+    pub fn discovered_ids(&self) -> Vec<String> {
+        self.inner
+            .state
+            .borrow()
+            .discovered
+            .iter()
+            .map(|a| a.id.clone())
+            .collect()
+    }
+
+    pub fn last_probe(&self) -> Option<Arc<AgentProbeInfo>> {
+        self.inner.state.borrow().last_probe.clone()
+    }
+
+    pub fn save_config_now(&self, force_overwrite: bool) {
+        SettingsDialog::save_config_impl(&self.inner, force_overwrite);
+    }
+
+    pub fn last_conflict(&self) -> bool {
+        self.inner.state.borrow().last_conflict
+    }
+
+    pub fn config_path_subtitle(&self) -> String {
+        self.inner
+            .config_path_row
+            .subtitle()
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    }
+}
