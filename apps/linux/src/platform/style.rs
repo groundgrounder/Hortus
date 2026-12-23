@@ -958,9 +958,19 @@ row.hortus-settings-selected-row {
     border-radius: 6px;
 }
 
-.hortus-settings-add-tag {
+.hortus-settings-conn-box {
+    padding: 10px 12px 12px 12px;
+}
+
+.hortus-settings-conn-warn {
+    color: @warning_color;
+}
+
+.hortus-settings-cap-chip {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.08);
     font-size: 0.78em;
-    opacity: 0.62;
 }
 
 .hortus-settings-error-label {

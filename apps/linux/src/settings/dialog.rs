@@ -5,6 +5,10 @@
 //! 原生设置对话框（`adw::PreferencesDialog`）：外观阅读、终端、单页分组 Agent 设置、MCP 配置复制、
 //! 外部修改冲突保护与保存成功自动关闭。
 
+use crate::agent::protocol_bridge::{
+    ProcessRuntimeFactory, RuntimeFactory, build_probe_session_config, current_process_proxy_env,
+    localize_runtime_error,
+};
 use crate::core::ColorSchemeChoice;
 use crate::i18n::{Key, fmt1, tr};
 use crate::platform::body_font::{probe_font_catalog, resolve_body_font};
@@ -20,7 +24,7 @@ use crate::settings::agent_profile_form::{
     format_profile_subtitle, is_detected_agent_configured, make_unique_profile_id,
     normalize_protocol_adapter, parse_arguments, parse_env_overrides, parse_env_unset,
     partition_protocol_and_legacy_profiles, protocol_index_from_adapter, proxy_combo_index,
-    proxy_url_text,
+    proxy_url_text, validate_proxy_url,
 };
 use crate::settings::font_picker::{
     FontOption, FontPickerRows, build_body_font_options, build_monospace_font_options,
@@ -29,9 +33,10 @@ use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
+use hortus_agent::{Adapter, ProbeOutcome, RuntimeError, Timeouts};
 use hortus_config::{
-    AgentProfile, EditableConfig, EditableConfigInput, ExternalEditorConfig, Settings, ViewMode,
-    validate_external_editor_config,
+    AgentProfile, AgentProxyConfig, EditableConfig, EditableConfigInput, ExternalEditorConfig,
+    Settings, ViewMode, validate_external_editor_config,
 };
 use hortus_ffi::{
     AgentProbeInfo, DiscoveredProtocolAgentInfo, EditableConfigInputInfo, ExternalEditorPresetInfo,
@@ -40,8 +45,20 @@ use hortus_ffi::{
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const DEFAULT_CONN_TEST_TIMEOUT_MS: u64 = 8_000;
+
+#[derive(Clone, Debug)]
+enum ConnTestFeedback {
+    Success(ProbeOutcome),
+    RuntimeError(RuntimeError),
+    ValidationError(String),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPage {
@@ -63,6 +80,13 @@ impl SettingsPage {
 struct SettingsState {
     services: Arc<AppServices>,
     login_path: Option<String>,
+    login_proxy_env: BTreeMap<String, String>,
+    runtime_factory: Arc<dyn RuntimeFactory>,
+    conn_timeout_ms: u64,
+    conn_test_gen: u64,
+    conn_testing: bool,
+    conn_cancel: Option<Arc<AtomicBool>>,
+    conn_result: Option<ConnTestFeedback>,
     digest: String,
     probe_gen: u64,
     presented: bool,
@@ -116,6 +140,10 @@ struct SettingsInner {
     terminal_font_picker: FontPickerRows,
     profiles_group: adw::PreferencesGroup,
     profile_rows: RefCell<Vec<adw::ActionRow>>,
+    #[cfg(test)]
+    add_preset_buttons: Vec<(ProtocolAgentPreset, gtk4::Button)>,
+    #[cfg(test)]
+    add_menu_btn: gtk4::MenuButton,
     discovered_group: adw::PreferencesGroup,
     discovered_rows: RefCell<Vec<adw::ActionRow>>,
     detail_group: adw::PreferencesGroup,
@@ -134,6 +162,14 @@ struct SettingsInner {
     env_expander: adw::ExpanderRow,
     env_buffer: gtk4::TextBuffer,
     env_unset_buffer: gtk4::TextBuffer,
+    conn_test_btn: gtk4::Button,
+    conn_spinner: gtk4::Spinner,
+    conn_testing_label: gtk4::Label,
+    conn_cancel_btn: gtk4::Button,
+    conn_result_box: gtk4::Box,
+    conn_result_icon: gtk4::Image,
+    conn_result_label: gtk4::Label,
+    conn_caps_box: gtk4::Box,
     save_status: gtk4::Label,
     agent_save_status_row: adw::PreferencesRow,
     agent_save_status: gtk4::Label,
@@ -146,9 +182,34 @@ pub struct SettingsDialog {
 }
 
 impl SettingsDialog {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         services: Arc<AppServices>,
         login_path: Option<String>,
+        login_proxy_env: BTreeMap<String, String>,
+        initial_scheme: ColorSchemeChoice,
+        on_toast: Rc<dyn Fn(String)>,
+        on_scheme: Rc<dyn Fn(ColorSchemeChoice) -> Option<(String, String)>>,
+        current_vault_root: Rc<dyn Fn() -> Option<String>>,
+    ) -> Self {
+        Self::new_with_runtime_factory(
+            services,
+            login_path,
+            login_proxy_env,
+            Arc::new(ProcessRuntimeFactory),
+            initial_scheme,
+            on_toast,
+            on_scheme,
+            current_vault_root,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_runtime_factory(
+        services: Arc<AppServices>,
+        login_path: Option<String>,
+        login_proxy_env: BTreeMap<String, String>,
+        runtime_factory: Arc<dyn RuntimeFactory>,
         initial_scheme: ColorSchemeChoice,
         on_toast: Rc<dyn Fn(String)>,
         on_scheme: Rc<dyn Fn(ColorSchemeChoice) -> Option<(String, String)>>,
@@ -279,25 +340,25 @@ impl SettingsDialog {
         add_popover.set_autohide(true);
         add_popover.set_has_arrow(true);
         let add_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        let add_agy_btn = Self::build_add_menu_item(
-            tr(Key::SettingsPresetAntigravity),
-            Some(tr(Key::SettingsProfileModeAcp)),
-        );
-        let add_omp_btn = Self::build_add_menu_item(
-            tr(Key::SettingsPresetOmp),
-            Some(tr(Key::SettingsProfileModeAcp)),
-        );
-        let add_codex_btn = Self::build_add_menu_item(
-            tr(Key::SettingsPresetCodex),
-            Some(tr(Key::SettingsProfileModeCodex)),
-        );
+        let add_presets_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let mut preset_buttons = Vec::new();
+        for preset in ProtocolAgentPreset::all() {
+            let btn = Self::build_add_menu_item(preset.display_name());
+            add_presets_box.append(&btn);
+            preset_buttons.push((preset, btn));
+        }
+        let add_presets_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .propagate_natural_height(true)
+            .max_content_height(320)
+            .child(&add_presets_box)
+            .build();
         let add_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
         add_sep.set_margin_top(2);
         add_sep.set_margin_bottom(2);
-        let add_custom_btn = Self::build_add_menu_item(tr(Key::SettingsProfileAddCustom), None);
-        add_pop_box.append(&add_agy_btn);
-        add_pop_box.append(&add_omp_btn);
-        add_pop_box.append(&add_codex_btn);
+        let add_custom_btn = Self::build_add_menu_item(tr(Key::SettingsProfileAddCustom));
+        add_pop_box.append(&add_presets_scroll);
         add_pop_box.append(&add_sep);
         add_pop_box.append(&add_custom_btn);
         add_popover.set_child(Some(&add_pop_box));
@@ -485,6 +546,56 @@ impl SettingsDialog {
         env_row.set_activatable(false);
         env_expander.add_row(&env_row);
         detail_group.add(&env_expander);
+
+        // 3.7 显式按需连接测试（绝不随输入或切换自动启动外部进程）
+        let conn_container = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        conn_container.add_css_class("hortus-settings-conn-box");
+        let conn_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        conn_actions.set_valign(gtk4::Align::Center);
+        let conn_test_btn = gtk4::Button::with_label(tr(Key::SettingsTestConnBtn));
+        conn_test_btn.set_valign(gtk4::Align::Center);
+        conn_test_btn.set_sensitive(false);
+        let conn_spinner = gtk4::Spinner::new();
+        conn_spinner.set_valign(gtk4::Align::Center);
+        conn_spinner.set_visible(false);
+        let conn_testing_label = gtk4::Label::new(Some(tr(Key::SettingsTestConnTesting)));
+        conn_testing_label.add_css_class("caption");
+        conn_testing_label.add_css_class("dim-label");
+        conn_testing_label.set_valign(gtk4::Align::Center);
+        conn_testing_label.set_visible(false);
+        let conn_cancel_btn = gtk4::Button::with_label(tr(Key::Cancel));
+        conn_cancel_btn.add_css_class("flat");
+        conn_cancel_btn.set_valign(gtk4::Align::Center);
+        conn_cancel_btn.set_visible(false);
+        conn_actions.append(&conn_test_btn);
+        conn_actions.append(&conn_spinner);
+        conn_actions.append(&conn_testing_label);
+        conn_actions.append(&conn_cancel_btn);
+
+        let conn_result_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        conn_result_box.set_visible(false);
+        let conn_result_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let conn_result_icon = gtk4::Image::from_icon_name("object-select-symbolic");
+        conn_result_icon.set_pixel_size(14);
+        conn_result_icon.set_valign(gtk4::Align::Center);
+        let conn_result_label = gtk4::Label::new(None);
+        conn_result_label.add_css_class("caption");
+        conn_result_label.set_xalign(0.0);
+        conn_result_label.set_wrap(true);
+        conn_result_label.set_hexpand(true);
+        conn_result_header.append(&conn_result_icon);
+        conn_result_header.append(&conn_result_label);
+        let conn_caps_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        conn_caps_box.set_visible(false);
+        conn_result_box.append(&conn_result_header);
+        conn_result_box.append(&conn_caps_box);
+
+        conn_container.append(&conn_actions);
+        conn_container.append(&conn_result_box);
+        let conn_row = adw::PreferencesRow::new();
+        conn_row.set_child(Some(&conn_container));
+        conn_row.set_activatable(false);
+        detail_group.add(&conn_row);
         agent_page.add(&detail_group);
 
         // 分组 4：MCP 配置一键复制
@@ -541,6 +652,10 @@ impl SettingsDialog {
             terminal_font_picker,
             profiles_group,
             profile_rows: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            add_preset_buttons: preset_buttons.clone(),
+            #[cfg(test)]
+            add_menu_btn: add_profile_btn.clone(),
             discovered_group,
             discovered_rows: RefCell::new(Vec::new()),
             detail_group,
@@ -559,12 +674,27 @@ impl SettingsDialog {
             env_expander,
             env_buffer,
             env_unset_buffer,
+            conn_test_btn,
+            conn_spinner,
+            conn_testing_label,
+            conn_cancel_btn,
+            conn_result_box,
+            conn_result_icon,
+            conn_result_label,
+            conn_caps_box,
             save_status,
             agent_save_status_row,
             agent_save_status,
             state: RefCell::new(SettingsState {
                 services,
                 login_path,
+                login_proxy_env,
+                runtime_factory,
+                conn_timeout_ms: DEFAULT_CONN_TEST_TIMEOUT_MS,
+                conn_test_gen: 0,
+                conn_testing: false,
+                conn_cancel: None,
+                conn_result: None,
                 digest: String::new(),
                 probe_gen: 0,
                 presented: false,
@@ -609,11 +739,7 @@ impl SettingsDialog {
             &[save_row_app.1, save_row_term.1, save_row_agent.1],
             &copy_mcp_btn,
             &add_popover,
-            &[
-                (ProtocolAgentPreset::Antigravity, add_agy_btn),
-                (ProtocolAgentPreset::Omp, add_omp_btn),
-                (ProtocolAgentPreset::Codex, add_codex_btn),
-            ],
+            &preset_buttons,
             &add_custom_btn,
             &choose_cmd_btn,
             &refresh_discover_btn,
@@ -625,24 +751,17 @@ impl SettingsDialog {
         inner.dialog.connect_closed(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.state.borrow_mut().presented = false;
+                Self::cancel_connection_test(&this);
             }
         });
         Self { inner }
     }
 
-    fn build_add_menu_item(title: &str, tag: Option<&str>) -> gtk4::Button {
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+    fn build_add_menu_item(title: &str) -> gtk4::Button {
         let lbl = gtk4::Label::new(Some(title));
         lbl.set_xalign(0.0);
         lbl.set_hexpand(true);
-        row.append(&lbl);
-        if let Some(tag_text) = tag {
-            let tag_lbl = gtk4::Label::new(Some(tag_text));
-            tag_lbl.add_css_class("hortus-settings-add-tag");
-            tag_lbl.add_css_class("monospace");
-            row.append(&tag_lbl);
-        }
-        let btn = gtk4::Button::builder().child(&row).build();
+        let btn = gtk4::Button::builder().child(&lbl).build();
         btn.add_css_class("flat");
         btn
     }
@@ -849,6 +968,9 @@ impl SettingsDialog {
             inner.proxy_mode_combo.connect_selected_notify(move |_| {
                 if let Some(this) = weak.upgrade() {
                     Self::sync_proxy_visibility(&this);
+                    if !this.state.borrow().suppress_profile_sync {
+                        Self::cancel_connection_test(&this);
+                    }
                     Self::sync_selected_profile_from_fields(&this, false);
                 }
             });
@@ -858,6 +980,9 @@ impl SettingsDialog {
             let weak = Rc::downgrade(inner);
             inner.proxy_url_entry.connect_changed(move |_| {
                 if let Some(this) = weak.upgrade() {
+                    if !this.state.borrow().suppress_profile_sync {
+                        Self::cancel_connection_test(&this);
+                    }
                     Self::sync_selected_profile_from_fields(&this, false);
                 }
             });
@@ -867,6 +992,9 @@ impl SettingsDialog {
             let weak = Rc::downgrade(inner);
             inner.env_buffer.connect_changed(move |_| {
                 if let Some(this) = weak.upgrade() {
+                    if !this.state.borrow().suppress_profile_sync {
+                        Self::cancel_connection_test(&this);
+                    }
                     Self::sync_selected_profile_from_fields(&this, false);
                 }
             });
@@ -876,6 +1004,9 @@ impl SettingsDialog {
             let weak = Rc::downgrade(inner);
             inner.env_unset_buffer.connect_changed(move |_| {
                 if let Some(this) = weak.upgrade() {
+                    if !this.state.borrow().suppress_profile_sync {
+                        Self::cancel_connection_test(&this);
+                    }
                     Self::sync_selected_profile_from_fields(&this, false);
                 }
             });
@@ -894,6 +1025,9 @@ impl SettingsDialog {
             let weak = Rc::downgrade(inner);
             inner.command_entry.connect_changed(move |_| {
                 if let Some(this) = weak.upgrade() {
+                    if !this.state.borrow().suppress_profile_sync {
+                        Self::cancel_connection_test(&this);
+                    }
                     Self::sync_selected_profile_from_fields(&this, true);
                     Self::render_discovered_agents_current(&this);
                     Self::probe_agent_async(&this);
@@ -905,8 +1039,29 @@ impl SettingsDialog {
             let weak = Rc::downgrade(inner);
             inner.args_entry.connect_changed(move |_| {
                 if let Some(this) = weak.upgrade() {
+                    if !this.state.borrow().suppress_profile_sync {
+                        Self::cancel_connection_test(&this);
+                    }
                     Self::sync_selected_profile_from_fields(&this, false);
                     Self::probe_agent_async(&this);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.conn_test_btn.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    Self::start_connection_test_impl(&this);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.conn_cancel_btn.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    Self::cancel_connection_test(&this);
                 }
             });
         }
@@ -1039,6 +1194,7 @@ impl SettingsDialog {
         if inner.state.borrow().suppress_profile_sync {
             return;
         }
+        Self::cancel_connection_test(inner);
         Self::sync_selected_profile_from_fields(inner, true);
         Self::render_discovered_agents_current(inner);
         Self::probe_agent_async(inner);
@@ -1046,6 +1202,7 @@ impl SettingsDialog {
 
     /// 追加新协议配置档并选中（绝不覆盖当前正在编辑的配置档）。
     fn append_and_select_profile(inner: &Rc<SettingsInner>, profile: AgentProfile) {
+        Self::cancel_connection_test(inner);
         Self::sync_selected_profile_from_fields(inner, false);
         let idx = {
             let mut st = inner.state.borrow_mut();
@@ -1194,6 +1351,7 @@ impl SettingsDialog {
     }
 
     fn load_selected_profile_into_fields(inner: &Rc<SettingsInner>, idx: usize) {
+        Self::cancel_connection_test(inner);
         let profile = {
             let mut st = inner.state.borrow_mut();
             st.selected_profile = Some(idx);
@@ -1228,10 +1386,12 @@ impl SettingsDialog {
             st.suppress_profile_sync = false;
             st.suppress_probe = false;
         }
+        Self::sync_conn_test_ui(inner);
         Self::probe_agent_async(inner);
     }
 
     fn clear_detail_fields(inner: &Rc<SettingsInner>) {
+        Self::cancel_connection_test(inner);
         {
             let mut st = inner.state.borrow_mut();
             st.suppress_probe = true;
@@ -1255,6 +1415,7 @@ impl SettingsDialog {
             st.suppress_profile_sync = false;
             st.suppress_probe = false;
         }
+        Self::sync_conn_test_ui(inner);
     }
 
     fn render_profiles(inner: &Rc<SettingsInner>) {
@@ -1348,6 +1509,7 @@ impl SettingsDialog {
     }
 
     fn delete_profile_impl(inner: &Rc<SettingsInner>, profile_id: &str) {
+        Self::cancel_connection_test(inner);
         Self::sync_selected_profile_from_fields(inner, false);
         let next_sel = {
             let mut st = inner.state.borrow_mut();
@@ -1751,6 +1913,88 @@ impl SettingsDialog {
     }
 
     #[cfg(test)]
+    pub(crate) fn refresh_discovery_for_test(&self) {
+        Self::discover_protocol_agents_async(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_probe_timeout_ms_for_test(&self, timeout_ms: u64) {
+        self.inner.state.borrow_mut().conn_timeout_ms = timeout_ms;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_connection_test_for_test(&self) {
+        Self::start_connection_test_impl(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_connection_test_for_test(&self) {
+        Self::cancel_connection_test(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_probe_outcome_for_test(&self, outcome: ProbeOutcome) {
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.conn_testing = false;
+            st.conn_result = Some(ConnTestFeedback::Success(outcome));
+        }
+        Self::sync_conn_test_ui(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conn_test_state_for_test(&self) -> (bool, bool, bool, String, Vec<String>, bool) {
+        let st = self.inner.state.borrow();
+        let mut caps = Vec::new();
+        let mut child = self.inner.conn_caps_box.first_child();
+        while let Some(widget) = child {
+            if let Ok(lbl) = widget.clone().downcast::<gtk4::Label>() {
+                caps.push(lbl.text().to_string());
+            }
+            child = widget.next_sibling();
+        }
+        (
+            st.conn_testing,
+            self.inner.conn_test_btn.is_sensitive(),
+            self.inner.conn_result_box.is_visible(),
+            self.inner.conn_result_label.text().to_string(),
+            caps,
+            self.inner.conn_caps_box.is_visible(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_preset_labels_for_test(&self) -> Vec<String> {
+        let mut labels = Vec::new();
+        for (_, btn) in &self.inner.add_preset_buttons {
+            if let Some(lbl) = btn.child().and_then(|c| c.downcast::<gtk4::Label>().ok()) {
+                labels.push(lbl.text().to_string());
+            }
+        }
+        labels
+    }
+
+    #[cfg(test)]
+    pub(crate) fn popup_add_presets_menu_for_test(&self) {
+        self.inner.add_menu_btn.popup();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn popdown_add_presets_menu_for_test(&self) {
+        self.inner.add_menu_btn.popdown();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_menu_btn_for_test(&self) -> &gtk4::MenuButton {
+        &self.inner.add_menu_btn
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_popover_for_test(&self) -> Option<gtk4::Popover> {
+        self.inner.add_menu_btn.popover()
+    }
+
+    #[cfg(test)]
     pub(crate) fn strong_count_probe(&self) -> Box<dyn Fn() -> usize> {
         let weak = Rc::downgrade(&self.inner);
         Box::new(move || weak.strong_count())
@@ -1759,6 +2003,7 @@ impl SettingsDialog {
     #[cfg(feature = "automation")]
     pub fn close(&self) {
         self.dismiss_conflict_dialog();
+        Self::cancel_connection_test(&self.inner);
         if self.inner.state.borrow().presented {
             let _ = self.inner.dialog.close();
         }
@@ -1766,6 +2011,7 @@ impl SettingsDialog {
 
     pub fn force_close(&self) {
         self.dismiss_conflict_dialog();
+        Self::cancel_connection_test(&self.inner);
         if self.inner.state.borrow().presented {
             self.inner.dialog.force_close();
         }
@@ -1951,6 +2197,7 @@ impl SettingsDialog {
     }
 
     fn apply_editable_config(inner: &Rc<SettingsInner>, info: &EditableConfig, run_probe: bool) {
+        Self::cancel_connection_test(inner);
         let selected_idx = {
             let mut st = inner.state.borrow_mut();
             st.digest = info.digest.clone();
@@ -2061,12 +2308,315 @@ impl SettingsDialog {
                 st.suppress_profile_sync = false;
                 st.suppress_probe = false;
             }
+            Self::sync_conn_test_ui(inner);
             if run_probe {
                 Self::probe_agent_async(inner);
             }
         } else {
             Self::clear_detail_fields(inner);
         }
+    }
+
+    fn cancel_connection_test(inner: &Rc<SettingsInner>) {
+        {
+            let mut st = inner.state.borrow_mut();
+            if let Some(flag) = st.conn_cancel.take() {
+                flag.store(true, Ordering::Release);
+            }
+            st.conn_test_gen = st.conn_test_gen.wrapping_add(1);
+            st.conn_testing = false;
+            st.conn_result = None;
+        }
+        Self::sync_conn_test_ui(inner);
+    }
+
+    fn format_probe_server_title(outcome: &ProbeOutcome) -> String {
+        let name = outcome
+            .server
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                outcome
+                    .server
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(match outcome.adapter {
+                Adapter::Acp => "ACP",
+                Adapter::Codex => "Codex",
+            });
+        match outcome
+            .server
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(version) => format!("{name} · {version}"),
+            None => name.to_string(),
+        }
+    }
+
+    fn sync_conn_test_ui(inner: &Rc<SettingsInner>) {
+        let (testing, result, has_selection) = {
+            let st = inner.state.borrow();
+            (
+                st.conn_testing,
+                st.conn_result.clone(),
+                st.selected_profile.is_some(),
+            )
+        };
+        let cmd_non_empty = !inner.command_entry.text().trim().is_empty();
+        inner
+            .conn_test_btn
+            .set_sensitive(has_selection && cmd_non_empty && !testing);
+        inner.conn_spinner.set_visible(testing);
+        inner.conn_spinner.set_spinning(testing);
+        inner.conn_testing_label.set_visible(testing);
+        inner.conn_cancel_btn.set_visible(testing);
+
+        while let Some(child) = inner.conn_caps_box.first_child() {
+            inner.conn_caps_box.remove(&child);
+        }
+        inner.conn_caps_box.set_visible(false);
+
+        for cls in [
+            "hortus-settings-probe-ok",
+            "hortus-settings-conn-warn",
+            "hortus-settings-probe-err",
+        ] {
+            inner.conn_result_icon.remove_css_class(cls);
+            inner.conn_result_label.remove_css_class(cls);
+        }
+
+        let Some(feedback) = result else {
+            inner.conn_result_box.set_visible(false);
+            inner.conn_result_label.set_label("");
+            return;
+        };
+
+        inner.conn_result_box.set_visible(true);
+        match feedback {
+            ConnTestFeedback::Success(outcome) => {
+                inner
+                    .conn_result_icon
+                    .set_icon_name(Some("object-select-symbolic"));
+                inner
+                    .conn_result_icon
+                    .add_css_class("hortus-settings-probe-ok");
+                inner
+                    .conn_result_label
+                    .add_css_class("hortus-settings-probe-ok");
+                inner
+                    .conn_result_label
+                    .set_label(&Self::format_probe_server_title(&outcome));
+
+                let mut chips = Vec::new();
+                if outcome.capabilities.load_session || outcome.capabilities.resume_session {
+                    chips.push(tr(Key::SettingsCapabilityResume));
+                }
+                if outcome.capabilities.mcp_stdio {
+                    chips.push(tr(Key::SettingsCapabilityMcp));
+                }
+                if outcome.capabilities.interactive_approval {
+                    chips.push(tr(Key::SettingsCapabilityApproval));
+                }
+                if outcome.capabilities.read_only {
+                    chips.push(tr(Key::SettingsCapabilityReadOnly));
+                }
+                if !chips.is_empty() {
+                    for text in chips {
+                        let chip = gtk4::Label::new(Some(text));
+                        chip.add_css_class("hortus-settings-cap-chip");
+                        inner.conn_caps_box.append(&chip);
+                    }
+                    inner.conn_caps_box.set_visible(true);
+                }
+            }
+            ConnTestFeedback::RuntimeError(err) => {
+                inner
+                    .conn_result_icon
+                    .set_icon_name(Some("dialog-warning-symbolic"));
+                inner
+                    .conn_result_icon
+                    .add_css_class("hortus-settings-conn-warn");
+                inner
+                    .conn_result_label
+                    .add_css_class("hortus-settings-conn-warn");
+                inner
+                    .conn_result_label
+                    .set_label(&localize_runtime_error(&err));
+            }
+            ConnTestFeedback::ValidationError(msg) => {
+                inner
+                    .conn_result_icon
+                    .set_icon_name(Some("dialog-warning-symbolic"));
+                inner
+                    .conn_result_icon
+                    .add_css_class("hortus-settings-probe-err");
+                inner
+                    .conn_result_label
+                    .add_css_class("hortus-settings-probe-err");
+                inner.conn_result_label.set_label(&msg);
+            }
+        }
+    }
+
+    fn start_connection_test_impl(inner: &Rc<SettingsInner>) {
+        Self::cancel_connection_test(inner);
+        Self::sync_selected_profile_from_fields(inner, false);
+
+        let selected_profile = {
+            let st = inner.state.borrow();
+            st.selected_profile
+                .and_then(|idx| st.profiles.get(idx).cloned())
+        };
+        let Some(mut profile) = selected_profile else {
+            return;
+        };
+
+        let command = inner.command_entry.text().trim().to_string();
+        if command.is_empty() || command.contains('\0') {
+            inner.state.borrow_mut().conn_result = Some(ConnTestFeedback::ValidationError(
+                tr(Key::SettingsValidationProfileCmdMissing).to_string(),
+            ));
+            Self::sync_conn_test_ui(inner);
+            return;
+        }
+        let env = match parse_env_overrides(&Self::buffer_text(&inner.env_buffer)) {
+            Ok(env) => env,
+            Err(line) => {
+                inner.state.borrow_mut().conn_result = Some(ConnTestFeedback::ValidationError(
+                    fmt1(Key::SettingsValidationEnvInvalid, line),
+                ));
+                Self::sync_conn_test_ui(inner);
+                return;
+            }
+        };
+        let env_unset = match parse_env_unset(&Self::buffer_text(&inner.env_unset_buffer)) {
+            Ok(unset) => unset,
+            Err(line) => {
+                inner.state.borrow_mut().conn_result = Some(ConnTestFeedback::ValidationError(
+                    fmt1(Key::SettingsValidationEnvUnsetInvalid, line),
+                ));
+                Self::sync_conn_test_ui(inner);
+                return;
+            }
+        };
+        let proxy_mode_idx = inner.proxy_mode_combo.selected();
+        let proxy_url_raw = inner.proxy_url_entry.text().to_string();
+        let proxy = if proxy_mode_idx == 2 {
+            match validate_proxy_url(&proxy_url_raw) {
+                Ok(valid_url) => {
+                    let existing_profile = profile.proxy.as_ref().and_then(|p| p.profile.clone());
+                    Some(AgentProxyConfig {
+                        mode: "force_proxy".to_string(),
+                        url: Some(valid_url),
+                        profile: existing_profile,
+                    })
+                }
+                Err(()) => {
+                    inner.state.borrow_mut().conn_result = Some(ConnTestFeedback::ValidationError(
+                        tr(Key::SettingsValidationProxyUrlMissing).to_string(),
+                    ));
+                    Self::sync_conn_test_ui(inner);
+                    return;
+                }
+            }
+        } else {
+            build_proxy_for_ui(proxy_mode_idx, &proxy_url_raw, profile.proxy.as_ref())
+        };
+
+        profile.command = command;
+        profile.args = parse_arguments(&inner.args_entry.text());
+        profile.adapter =
+            Some(adapter_from_protocol_index(Self::selected_protocol_index(inner)).to_string());
+        profile.home_mode = Some("native".to_string());
+        profile.env = env;
+        profile.env_unset = env_unset;
+        profile.proxy = proxy;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (core, login_path, login_proxy_env, runtime_factory, timeout_ms, test_gen) = {
+            let mut st = inner.state.borrow_mut();
+            st.conn_test_gen = st.conn_test_gen.wrapping_add(1);
+            st.conn_testing = true;
+            st.conn_cancel = Some(Arc::clone(&cancel));
+            st.conn_result = None;
+            (
+                Arc::clone(&st.services.core),
+                st.login_path.clone(),
+                st.login_proxy_env.clone(),
+                Arc::clone(&st.runtime_factory),
+                st.conn_timeout_ms,
+                st.conn_test_gen,
+            )
+        };
+        Self::sync_conn_test_ui(inner);
+
+        let weak = Rc::downgrade(inner);
+        glib::MainContext::default().spawn_local(async move {
+            let cancel_bg = Arc::clone(&cancel);
+            let outcome = gio::spawn_blocking(move || {
+                if cancel_bg.load(Ordering::Acquire) {
+                    return None;
+                }
+                let effective_path = core.effective_agent_path(login_path.clone());
+                let probed_exec = core
+                    .probe_agent_profile_with_path(
+                        profile.command.clone(),
+                        profile.args.clone(),
+                        profile.adapter.clone(),
+                        login_path,
+                    )
+                    .executable;
+                let process_env = current_process_proxy_env();
+                let config = match build_probe_session_config(
+                    &profile,
+                    probed_exec.as_deref(),
+                    &effective_path,
+                    &login_proxy_env,
+                    &process_env,
+                ) {
+                    Ok(cfg) => cfg,
+                    Err(msg) => return Some(ConnTestFeedback::ValidationError(msg)),
+                };
+                if cancel_bg.load(Ordering::Acquire) {
+                    return None;
+                }
+                let runtime = runtime_factory.build().with_timeouts(Timeouts {
+                    handshake: Duration::from_millis(timeout_ms),
+                    ..Timeouts::default()
+                });
+                match runtime.probe_cancellable(config, Arc::clone(&cancel_bg)) {
+                    Ok(res) => Some(ConnTestFeedback::Success(res)),
+                    Err(err) => Some(ConnTestFeedback::RuntimeError(err)),
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let Some(this) = weak.upgrade() else { return };
+            let is_current = {
+                let st = this.state.borrow();
+                st.conn_test_gen == test_gen && !cancel.load(Ordering::Acquire)
+            };
+            if !is_current {
+                return;
+            }
+            {
+                let mut st = this.state.borrow_mut();
+                st.conn_testing = false;
+                st.conn_cancel = None;
+                st.conn_result = outcome;
+            }
+            Self::sync_conn_test_ui(&this);
+        });
     }
 
     fn discover_protocol_agents_async(inner: &Rc<SettingsInner>) {
@@ -2813,6 +3363,7 @@ mod tests {
                 let dlg = SettingsDialog::new(
                     services,
                     None,
+                    BTreeMap::new(),
                     ColorSchemeChoice::System,
                     Rc::new(|_| {}),
                     Rc::new(|_| None),
@@ -2878,6 +3429,7 @@ mod tests {
                 let dlg = SettingsDialog::new(
                     Arc::clone(&services),
                     None,
+                    BTreeMap::new(),
                     ColorSchemeChoice::System,
                     Rc::new(|_| {}),
                     Rc::new(|_| None),
@@ -2925,6 +3477,7 @@ mod tests {
                 let dlg = SettingsDialog::new(
                     Arc::clone(&services),
                     None,
+                    BTreeMap::new(),
                     ColorSchemeChoice::System,
                     Rc::new(|_| {}),
                     Rc::new(move |choice| {
@@ -3023,6 +3576,7 @@ mod tests {
                 let dlg = SettingsDialog::new(
                     Arc::clone(&services),
                     Some(bin.to_string_lossy().into_owned()),
+                    BTreeMap::new(),
                     ColorSchemeChoice::System,
                     Rc::new(|_| {}),
                     Rc::new(|_| None),
@@ -3068,7 +3622,7 @@ mod tests {
                 assert!(!dlg.discovered_group_visible_for_test());
 
                 // 额外验证预设/自定义追加不覆盖且可删除，以及 MCP 复制输出完整 JSON
-                dlg.add_preset_profile_for_test(ProtocolAgentPreset::Codex);
+                dlg.add_preset_profile_for_test(ProtocolAgentPreset::by_id("codex").unwrap());
                 assert_eq!(dlg.visible_profile_ids_for_test().len(), 4);
                 let added_preset_id = dlg.visible_profile_ids_for_test().pop().unwrap();
                 assert_ne!(added_preset_id, "codex");

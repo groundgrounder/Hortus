@@ -308,9 +308,13 @@ impl WindowInner {
     }
 
     pub fn build_settings_dialog(self: &Rc<Self>) -> Option<SettingsDialog> {
-        let (services, login_path) = {
+        let (services, login_path, login_proxy_env) = {
             let st = self.state.borrow();
-            (st.services.clone(), st.login_path.clone())
+            (
+                st.services.clone(),
+                st.login_path.clone(),
+                st.login_proxy_env.clone(),
+            )
         };
         let Some(services) = services else {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCoreNotReady));
@@ -324,6 +328,7 @@ impl WindowInner {
         Some(SettingsDialog::new(
             services,
             login_path,
+            login_proxy_env,
             scheme,
             Rc::new(move |msg| {
                 if let Some(win) = weak_toast.upgrade() {
