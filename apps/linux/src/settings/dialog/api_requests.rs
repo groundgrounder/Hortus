@@ -56,6 +56,10 @@ impl SettingsDialog {
             let mut st = inner.state.borrow_mut();
             if let Some(cancel) = st.api_probe_cancel.take() {
                 cancel.cancel();
+                #[cfg(test)]
+                {
+                    st.api_probe_cancel_triggered = true;
+                }
             }
             st.api_probe_gen = st.api_probe_gen.wrapping_add(1);
             st.api_probe_testing = false;
@@ -74,6 +78,10 @@ impl SettingsDialog {
             let mut st = inner.state.borrow_mut();
             if let Some(cancel) = st.api_probe_cancel.take() {
                 cancel.cancel();
+                #[cfg(test)]
+                {
+                    st.api_probe_cancel_triggered = true;
+                }
             }
             st.api_probe_gen = st.api_probe_gen.wrapping_add(1);
             st.api_probe_testing = false;
@@ -474,6 +482,10 @@ impl SettingsDialog {
             st.api_probe_testing = true;
             st.api_probe_cancel = Some(Arc::clone(&cancel));
             st.api_probe_result = None;
+            #[cfg(test)]
+            {
+                st.api_probe_cancel_triggered = false;
+            }
             (Arc::clone(&st.api_runtime_factory), st.api_probe_gen)
         };
         Self::sync_conn_test_ui(inner);

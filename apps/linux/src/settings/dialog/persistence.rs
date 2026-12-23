@@ -265,6 +265,10 @@ impl SettingsDialog {
     }
 
     pub(super) fn save_config_impl(inner: &Rc<SettingsInner>, force_overwrite: bool) {
+        #[cfg(test)]
+        {
+            inner.state.borrow_mut().saved_and_closed = false;
+        }
         let (input, cli_profiles, api_profiles, default_profile) = match Self::build_input(inner) {
             Ok(built) => built,
             Err(validation_err) => {
@@ -302,11 +306,14 @@ impl SettingsDialog {
         let kept_api_ids: BTreeSet<String> = api_profiles.iter().map(|p| p.id.clone()).collect();
         let (services, expected_digest, deleted_api_ids, key_drafts, key_removals) = {
             let st = inner.state.borrow();
-            let deleted: Vec<String> = st
+            let mut deleted: BTreeSet<String> = st
                 .initial_api_profile_ids
                 .difference(&kept_api_ids)
                 .cloned()
                 .collect();
+            deleted.extend(st.pending_api_key_deletes.iter().cloned());
+            deleted.retain(|id| !kept_api_ids.contains(id));
+            let deleted: Vec<String> = deleted.into_iter().collect();
             let drafts: BTreeMap<String, String> = st
                 .api_key_drafts
                 .iter()
@@ -331,6 +338,8 @@ impl SettingsDialog {
                 removals,
             )
         };
+        let attempted_draft_ids: Vec<String> = key_drafts.keys().cloned().collect();
+        let attempted_removal_ids: Vec<String> = key_removals.iter().cloned().collect();
         let weak = Rc::downgrade(inner);
         glib::MainContext::default().spawn_local(async move {
             let svc = Arc::clone(&services);
@@ -373,25 +382,38 @@ impl SettingsDialog {
                     Some(editor_config_info(editor)),
                     expected_digest,
                 )?;
-                let mut key_sync_failed = false;
+                let mut failed_deletes = BTreeSet::new();
                 for id in &deleted_api_ids {
                     if svc.api_secrets.delete_key(id).is_err() {
-                        key_sync_failed = true;
+                        failed_deletes.insert(id.clone());
                     }
                 }
+                let mut failed_removals = BTreeSet::new();
                 for id in &key_removals {
                     if svc.api_secrets.delete_key(id).is_err() {
-                        key_sync_failed = true;
+                        failed_removals.insert(id.clone());
                     }
                 }
+                let mut failed_drafts = BTreeSet::new();
                 for (id, key) in &key_drafts {
                     if svc.api_secrets.save_key(id, key).is_err() {
-                        key_sync_failed = true;
+                        failed_drafts.insert(id.clone());
                     }
                 }
+                let key_sync_failed = !failed_deletes.is_empty()
+                    || !failed_removals.is_empty()
+                    || !failed_drafts.is_empty();
                 svc.api_models_cache.retain_profiles(&kept_api_ids);
                 let (saved, saved_api, saved_editor) = load_editable_config(&svc.core)?;
-                Ok::<_, hortus_ffi::CoreError>((saved, saved_api, saved_editor, key_sync_failed))
+                Ok::<_, hortus_ffi::CoreError>((
+                    saved,
+                    saved_api,
+                    saved_editor,
+                    key_sync_failed,
+                    failed_deletes,
+                    failed_removals,
+                    failed_drafts,
+                ))
             })
             .await
             .unwrap_or_else(|_| {
@@ -399,24 +421,44 @@ impl SettingsDialog {
                     kind: "config.thread_error".into(),
                 })
             });
-            if let Ok((saved, saved_api, editor, _)) = &res {
+            if let Ok((saved, saved_api, editor, _, _, _, _)) = &res {
                 services
                     .config
                     .apply_saved_with_editor(saved, saved_api.clone(), editor.clone());
             }
             let Some(this) = weak.upgrade() else { return };
             match res {
-                Ok((saved, saved_api, editor, key_sync_failed)) => {
+                Ok((
+                    saved,
+                    saved_api,
+                    editor,
+                    key_sync_failed,
+                    failed_deletes,
+                    failed_removals,
+                    failed_drafts,
+                )) => {
                     let alert = {
                         let mut st = this.state.borrow_mut();
                         st.last_conflict = false;
+                        st.pending_api_key_deletes = failed_deletes;
                         if !key_sync_failed {
                             st.api_key_drafts.clear();
                             st.api_key_removals.clear();
-                            #[cfg(test)]
-                            {
-                                st.saved_and_closed = true;
+                        } else {
+                            for id in &attempted_removal_ids {
+                                if !failed_removals.contains(id) {
+                                    st.api_key_removals.remove(id);
+                                }
                             }
+                            for id in &attempted_draft_ids {
+                                if !failed_drafts.contains(id) {
+                                    st.api_key_drafts.remove(id);
+                                }
+                            }
+                        }
+                        #[cfg(test)]
+                        {
+                            st.saved_and_closed = !key_sync_failed;
                         }
                         let a = st.conflict_dialog.upgrade();
                         st.conflict_dialog.set(None);

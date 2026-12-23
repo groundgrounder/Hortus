@@ -791,8 +791,8 @@ impl SettingsDialog {
                 if let Some(this) = weak.upgrade() {
                     Self::sync_proxy_visibility(&this);
                     if !this.state.borrow().suppress_profile_sync {
-                        if Self::selected_api_profile(&this).is_some() {
-                            Self::cancel_all_api_requests(&this, None);
+                        if let Some((_, api)) = Self::selected_api_profile(&this) {
+                            Self::cancel_all_api_requests(&this, Some(&api.id));
                         } else {
                             Self::cancel_connection_test(&this);
                         }
@@ -807,8 +807,8 @@ impl SettingsDialog {
             inner.proxy_url_entry.connect_changed(move |_| {
                 if let Some(this) = weak.upgrade() {
                     if !this.state.borrow().suppress_profile_sync {
-                        if Self::selected_api_profile(&this).is_some() {
-                            Self::cancel_all_api_requests(&this, None);
+                        if let Some((_, api)) = Self::selected_api_profile(&this) {
+                            Self::cancel_all_api_requests(&this, Some(&api.id));
                         } else {
                             Self::cancel_connection_test(&this);
                         }
