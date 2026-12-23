@@ -41,6 +41,15 @@ Hortus 是一款离线 Markdown 应用，支持 **macOS 26.0+**、**Linux（GTK4
 
 ## 工作区
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-linux-dark.png">
+    <img alt="Hortus Linux GTK4 原生工作区，展示实时预览编辑、水平双分栏、原生 Mermaid 思维导图以及右侧大纲和反链纵向分组" src="docs/images/workspace-linux-light.png" width="860">
+  </picture>
+  <br>
+  <sub>Linux 原生工作区（GTK4 + libadwaita，实时预览编辑和动态分屏）</sub>
+</p>
+
 - **阅读视图**：默认在居中列宽中渲染标题、Callout、列对齐表格、高亮代码块、本地图片、YAML Frontmatter 属性条和 RaTeX 公式（`$…$`, `$$…$$`）。双击或按 `⌘E` / `Ctrl+E` 可原位进入实时预览，按 `⌘/` / `Ctrl+/` 查看只读源码；外部修改文件时界面自动刷新并保持滚动位置。
 - **动态分屏**：macOS 和 Linux 左右侧栏可按高度纵向拆分为多个工具分组，跨组移动内置终端时保留运行中会话。正文区可按宽度水平拆分为多个独立标签分栏，支持拖拽移动标签页；顶栏保留单一组源码模式和阅读/编辑切换控件，自动跟随当前焦点分栏。
 - **单文件窗口**：支持直接打开单个 Markdown（`.md`, `.markdown`, `.mkd`, `.mdown`, `.mkdn`）、Mermaid（`.mmd`）及 7 种伴随纯文本文件（`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`），无侧栏和标签栏，默认直接进入编辑态。若文件位于已打开文件夹内，应用会自动定位到对应标签页；点击「打开所在文件夹」可切入完整工作区。

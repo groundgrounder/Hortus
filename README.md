@@ -41,6 +41,15 @@ Hortus is an offline Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **A
 
 ## Workspace
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-linux-dark.png">
+    <img alt="Hortus Linux GTK4 workspace with Live Preview editing, side-by-side split panes, a native Mermaid mindmap, and vertically split Outline and Backlinks panels" src="docs/images/workspace-linux-light.png" width="860">
+  </picture>
+  <br>
+  <sub>Linux native workspace (GTK4 + libadwaita, Live Preview editing and dynamic splits)</sub>
+</p>
+
 - **Reading view**: Opens notes in a centered column with headings, callouts, aligned tables, highlighted code blocks, local images, YAML frontmatter strips, and RaTeX math (`$…$`, `$$…$$`). Double-click or press `⌘E` / `Ctrl+E` for in-place Live Preview, press `⌘/` / `Ctrl+/` for read-only Source Mode, and external edits refresh automatically without losing scroll position.
 - **Dynamic splits**: On macOS and Linux, both sidebars split vertically into tool groups that preserve running terminal sessions across moves. The note area splits horizontally into multiple panes with independent tab strips, drag-and-drop tab transfer, and a single window-level Source Mode and Reading/Editing toggle that follows focus.
 - **Standalone windows**: Opens individual Markdown (`.md`, `.markdown`, `.mkd`, `.mdown`, `.mkdn`), Mermaid (`.mmd`), and 7 companion plain-text formats (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`) directly in editing view without a sidebar or tab bar. Files belonging to an open folder route straight to a tab there, and **Open Containing Folder** enters the full workspace.

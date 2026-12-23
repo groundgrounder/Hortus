@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 /// L2 截图场景：由 `--edit-knowledge-scene` 在截图前装配真实界面状态。
 #[cfg(feature = "automation")]
-pub const L2_SCENES: [&str; 29] = [
+pub const L2_SCENES: [&str; 30] = [
     "search-backlinks",
     "tags",
     "quick-open",
@@ -38,6 +38,7 @@ pub const L2_SCENES: [&str; 29] = [
     "l26-standalone-narrow-overflow-light",
     "l26-table-cell-inline-editing",
     "l26-disabled-guard-in-code-block",
+    "readme-workspace",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]

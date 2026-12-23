@@ -725,6 +725,108 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 );
             }
         }
+        "readme-workspace" => {
+            win.left_split.set_show_sidebar(true);
+            win.right_split.set_show_sidebar(true);
+            win.apply_sidebar_widths(240.0, 240.0);
+            win.activate_static_tool(StaticToolKind::Files);
+            win.panels()
+                .vault_tree
+                .select_path("Learning/Study loop.md");
+            win.panels()
+                .vault_tree
+                .select_path("Markdown field guide.md");
+
+            let right_dock = &win.panels().tool_dock;
+            win.activate_static_tool(StaticToolKind::Outline);
+            if right_dock.selected_tabs(PanelRegion::Right).len() < 2 {
+                let _ =
+                    right_dock.split_tab(crate::dock::DockTabId::Static(StaticToolKind::Outline));
+            }
+
+            let left_pane_id = win.center_splits.panes.borrow()[0].id;
+            let guide_page = win
+                .state
+                .borrow()
+                .tabs
+                .get("Markdown field guide.md")
+                .map(|tab| tab.page.clone());
+            let study_page = win
+                .state
+                .borrow()
+                .tabs
+                .get("Learning/Study loop.md")
+                .map(|tab| tab.page.clone());
+
+            if let Some(ref guide) = guide_page {
+                win.select_note_page(guide);
+            }
+            if let Some(ref study) = study_page {
+                let study_editing = win
+                    .state
+                    .borrow()
+                    .tabs
+                    .get("Learning/Study loop.md")
+                    .is_some_and(|tab| tab.editing);
+                if study_editing {
+                    win.select_note_page(study);
+                    win.switch_edit_mode();
+                }
+                win.split_note_page(study, left_pane_id);
+            }
+
+            win.focus_note_pane(left_pane_id);
+            if let Some(ref guide) = guide_page {
+                win.select_note_page(guide);
+            }
+            let guide_editing = win
+                .state
+                .borrow()
+                .tabs
+                .get("Markdown field guide.md")
+                .is_some_and(|tab| tab.editing);
+            if !guide_editing {
+                win.switch_edit_mode();
+            }
+            if let Some((buffer, view, blocks)) = win
+                .state
+                .borrow()
+                .tabs
+                .get("Markdown field guide.md")
+                .map(|tab| {
+                    (
+                        tab.edit_buffer.clone(),
+                        tab.edit_view.clone(),
+                        tab.live_preview_blocks.clone(),
+                    )
+                })
+            {
+                let full = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                let target_char = full
+                    .find("**bold**")
+                    .map(|b| full[..b].chars().count() + 3)
+                    .unwrap_or(0);
+                let iter = buffer.iter_at_offset(target_char as i32);
+                buffer.place_cursor(&iter);
+                view.grab_focus();
+                blocks.reposition_now();
+                let blocks_delayed = blocks.clone();
+                let weak_win = Rc::downgrade(win);
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(260),
+                    move || {
+                        blocks_delayed.reposition_now();
+                        if let Some(w) = weak_win.upgrade() {
+                            w.apply_sidebar_widths(240.0, 240.0);
+                            w.refresh_backlinks(true);
+                        }
+                    },
+                );
+            }
+            win.refresh_backlinks(true);
+        }
         _ => {}
     }
 }

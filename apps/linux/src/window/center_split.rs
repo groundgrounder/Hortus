@@ -318,7 +318,7 @@ impl WindowInner {
         self.persist_window_session();
     }
 
-    pub(super) fn focus_note_pane(self: &Rc<Self>, id: PaneId) {
+    pub(crate) fn focus_note_pane(self: &Rc<Self>, id: PaneId) {
         if self.state.borrow().disposing || self.center_splits.pane(id).is_none() {
             return;
         }
@@ -504,7 +504,7 @@ impl WindowInner {
         self.center_splits.capacity(f64::from(width)) <= self.center_splits.panes.borrow().len()
     }
 
-    pub(super) fn split_note_page(self: &Rc<Self>, page: &adw::TabPage, after: PaneId) {
+    pub(crate) fn split_note_page(self: &Rc<Self>, page: &adw::TabPage, after: PaneId) {
         let Some(source) = self.pane_of_page(page) else {
             return;
         };

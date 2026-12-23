@@ -234,6 +234,7 @@ pub fn run_automation(win: &Rc<WindowInner>) {
         scenes::setup_l2_scene(win, &scene);
         let weak = Rc::downgrade(win);
         let started = std::time::Instant::now();
+        let scene_for_wait = scene.clone();
         let src = glib::timeout_add_local(Duration::from_millis(80), move || {
             let Some(w) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
@@ -241,6 +242,34 @@ pub fn run_automation(win: &Rc<WindowInner>) {
             let elapsed = started.elapsed().as_millis();
             let layout_settled = if elapsed < 1100 {
                 false
+            } else if scene_for_wait == "readme-workspace" {
+                let visible_ids = w.visible_tab_ids();
+                let panes_ready = w.center_splits.panes.borrow().len() >= 2
+                    && visible_ids.len() >= 2
+                    && w.state
+                        .borrow()
+                        .tabs
+                        .values()
+                        .filter(|tab| visible_ids.contains(&tab.tab_id))
+                        .all(|tab| {
+                            if tab.editing {
+                                tab.source_loaded
+                            } else {
+                                tab.reading_loaded
+                                    && tab.reading.as_ref().is_some_and(|surface| {
+                                        surface.table_widgets().iter().all(|tw| tw.height() > 0)
+                                            && surface
+                                                .diagram_widgets()
+                                                .iter()
+                                                .all(|dw| dw.width() > 0 && dw.height() > 0)
+                                    })
+                            }
+                        });
+                let backlinks = w.panels().backlinks_panel.stats();
+                let backlinks_ready = !w.panels().backlinks_panel.is_loading()
+                    && backlinks.path == w.active_tab_path()
+                    && backlinks.rows > 0;
+                panes_ready && backlinks_ready && elapsed >= 1400
             } else if let Some(active) = w.active_tab_path() {
                 w.state.borrow().tabs.get(&active).is_some_and(|tab| {
                     if tab.editing {
@@ -256,7 +285,12 @@ pub fn run_automation(win: &Rc<WindowInner>) {
             } else {
                 true
             };
-            if !layout_settled && elapsed < 3500 {
+            let max_wait = if scene_for_wait == "readme-workspace" {
+                6000
+            } else {
+                3500
+            };
+            if !layout_settled && elapsed < max_wait {
                 return glib::ControlFlow::Continue;
             }
             w.automation_source_done();

@@ -57,15 +57,20 @@ pub fn capture_widget_rgba<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
 ) -> Result<(i32, i32, Vec<u8>), String> {
     let width = widget.width().max(1);
     let height = widget.height().max(1);
+    let scale = widget.scale_factor().max(1);
     let paintable = gtk4::WidgetPaintable::new(Some(widget));
     let snapshot = gtk4::Snapshot::new();
+    if scale > 1 {
+        snapshot.scale(scale as f32, scale as f32);
+    }
     paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
     let node = snapshot
         .to_node()
         .ok_or_else(|| "窗口渲染节点为空".to_string())?;
     let renderer = gtk4::prelude::NativeExt::renderer(widget)
         .ok_or_else(|| "窗口 GskRenderer 不可用".to_string())?;
-    let bounds = gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+    let bounds =
+        gtk4::graphene::Rect::new(0.0, 0.0, (width * scale) as f32, (height * scale) as f32);
     let texture = renderer.render_texture(&node, Some(&bounds));
     if let Some(path) = output_path {
         if let Some(parent) = path.parent() {
