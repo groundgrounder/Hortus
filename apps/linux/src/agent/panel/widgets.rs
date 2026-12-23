@@ -16,6 +16,8 @@ pub(super) struct FramelessMenuTrigger {
     pub(super) search_entry: Option<gtk4::SearchEntry>,
     pub(super) scroll: gtk4::ScrolledWindow,
     pub(super) menu_box: gtk4::Box,
+    pub(super) refresh_sep: Option<gtk4::Separator>,
+    pub(super) refresh_btn: Option<gtk4::Button>,
 }
 
 pub(super) fn build_frameless_menu_trigger(
@@ -43,7 +45,7 @@ pub(super) fn build_frameless_menu_trigger(
         .build();
     scroll.add_css_class("hortus-agent-popover-scroll");
 
-    let search_entry = if searchable {
+    let (search_entry, refresh_sep, refresh_btn) = if searchable {
         let container = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         let entry = gtk4::SearchEntry::builder()
             .placeholder_text(tr(Key::AgentControlModelSearchPlaceholder))
@@ -52,13 +54,27 @@ pub(super) fn build_frameless_menu_trigger(
             .build();
         entry.add_css_class("hortus-agent-popover-search");
         entry.set_search_delay(0);
+        let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+        sep.add_css_class("hortus-agent-popover-sep");
+        sep.set_visible(false);
+        let btn = gtk4::Button::builder()
+            .label(tr(Key::AgentControlRefreshModels))
+            .visible(false)
+            .build();
+        btn.add_css_class("flat");
+        btn.add_css_class("hortus-agent-popover-refresh-btn");
+        if let Some(child) = btn.child().and_then(|w| w.downcast::<gtk4::Label>().ok()) {
+            child.set_xalign(0.0);
+        }
         container.append(&entry);
         container.append(&scroll);
+        container.append(&sep);
+        container.append(&btn);
         popover.set_child(Some(&container));
-        Some(entry)
+        (Some(entry), Some(sep), Some(btn))
     } else {
         popover.set_child(Some(&scroll));
-        None
+        (None, None, None)
     };
 
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
@@ -92,6 +108,8 @@ pub(super) fn build_frameless_menu_trigger(
         search_entry,
         scroll,
         menu_box,
+        refresh_sep,
+        refresh_btn,
     }
 }
 

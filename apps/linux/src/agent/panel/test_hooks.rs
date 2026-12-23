@@ -168,6 +168,32 @@ impl AgentPanel {
         &self.inner.model_scroll
     }
 
+    pub fn model_refresh_button(&self) -> &gtk4::Button {
+        &self.inner.model_refresh_btn
+    }
+
+    pub fn model_refresh_separator(&self) -> &gtk4::Separator {
+        &self.inner.model_refresh_sep
+    }
+
+    pub fn combined_mt_refresh_button(&self) -> &gtk4::Button {
+        &self.inner.combined_mt_refresh_btn
+    }
+
+    #[allow(dead_code)]
+    pub fn combined_mt_refresh_separator(&self) -> &gtk4::Separator {
+        &self.inner.combined_mt_refresh_sep
+    }
+
+    pub fn selected_adapter_for_test(&self) -> Option<String> {
+        self.selected_profile()
+            .and_then(|p| p.adapter_str().map(str::to_string))
+    }
+
+    pub fn api_models_refreshing_for_test(&self) -> bool {
+        self.inner.state.borrow().api_models_refreshing
+    }
+
     pub fn thought_button(&self) -> &gtk4::MenuButton {
         &self.inner.thought_btn
     }

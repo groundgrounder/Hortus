@@ -298,8 +298,9 @@ impl WindowInner {
         }
         self.primary_menu_button
             .set_menu_model(Some(&build_primary_menu()));
-        self.panels().agent_panel.set_profiles(
+        self.panels().agent_panel.set_all_profiles(
             cfg.agent_profiles_full.clone(),
+            cfg.api_profiles.clone(),
             cfg.agent_default_profile.clone(),
         );
         if self.is_static_tool_visible(StaticToolKind::Agent) {

@@ -13,7 +13,7 @@ impl AgentPanel {
             let st = self.inner.state.borrow();
             (
                 st.core.is_some() && st.vault_root.is_some(),
-                !st.structured_profiles.is_empty() || st.active_local_session_id.is_some(),
+                !st.profiles.is_empty() || st.active_local_session_id.is_some(),
             )
         };
         let page = if !has_vault {
@@ -128,8 +128,8 @@ impl AgentPanel {
         self.sync_composer_input_state();
         if !phase.has_active_turn() {
             let deferred = self.inner.state.borrow_mut().deferred_profiles.take();
-            if let Some((profiles, default)) = deferred {
-                self.set_profiles(profiles, default);
+            if let Some((cli, api, default)) = deferred {
+                self.set_all_profiles(cli, api, default);
             }
         }
     }
@@ -197,8 +197,8 @@ impl AgentPanel {
         self.clear_error_banner();
         if self.inner.state.borrow().active_local_session_id.is_some() {
             self.resume_bound(profile, false);
-        } else {
-            self.start_session_actor(profile, SessionStartMode::Preconnect);
+        } else if let crate::agent::api_session_bridge::PanelProfile::Cli(cli) = profile {
+            self.start_session_actor(cli, SessionStartMode::Preconnect);
         }
     }
 

@@ -10,6 +10,11 @@ use super::{
     NARROW_MERGE_CONTROLS_WIDTH, model_option_label, model_provider_prefix,
     raw_thought_level_label,
 };
+use crate::agent::api_session_bridge::{
+    PanelProfile, build_api_connection_config, build_api_session_controls,
+    is_retryable_api_error_code, normalize_effort_level_id, normalized_models,
+    resolve_api_key_for_request,
+};
 use crate::agent::context_chips::{
     add_active_note_chip, add_selection_chip, chip_compact_label, chip_icon_name, chip_tooltip,
 };
@@ -18,12 +23,17 @@ use crate::agent::session_controller::{PanelSessionPhase, SessionStartMode};
 use crate::i18n::{Key, tr};
 use crate::knowledge::widgets::clear_box;
 use crate::services::ui_prefs::AgentChoices;
+use crate::settings::agent_profile_form::localize_api_error_key;
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{PermissionMode, SessionControls};
+use hortus_config::ApiAgentProfile;
+use hortus_ffi::{ApiRequestCancellation, CoreError};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 impl AgentPanel {
     pub fn set_permission_mode(&self, mode: PermissionMode) {
@@ -32,6 +42,28 @@ impl AgentPanel {
             self.sync_permission_ui();
             return;
         };
+        if profile.is_api() {
+            let mut st = self.inner.state.borrow_mut();
+            if mode == st.selected_permission_mode || st.pending_permission {
+                return;
+            }
+            if let Some(client) = st.active_client.as_ref() {
+                if !client.set_permission_mode(mode) {
+                    drop(st);
+                    self.show_error_banner(tr(Key::AgentErrTransportClosed));
+                    return;
+                }
+                st.pending_permission = true;
+                drop(st);
+                self.sync_phase_ui();
+                return;
+            }
+            st.selected_permission_mode = mode;
+            st.session_permission_mode = mode;
+            drop(st);
+            self.sync_permission_ui();
+            return;
+        }
         let can_resume = self.can_resume();
         let mut st = self.inner.state.borrow_mut();
         if mode == st.selected_permission_mode || st.pending_permission {
@@ -52,7 +84,9 @@ impl AgentPanel {
             return;
         }
         if mode == PermissionMode::ReadOnly
-            && parse_profile_adapter(profile.adapter.as_deref()) == Some(hortus_agent::Adapter::Acp)
+            && profile.as_cli().is_some_and(|p| {
+                parse_profile_adapter(p.adapter.as_deref()) == Some(hortus_agent::Adapter::Acp)
+            })
         {
             drop(st);
             self.show_error_banner(tr(Key::AgentErrUnsupportedReadOnly));
@@ -90,9 +124,9 @@ impl AgentPanel {
         } else if bound {
             self.resume_bound(profile, false);
         } else if let Some(local_id) = prepared {
-            self.start_session_actor(profile, SessionStartMode::Start { local_id, title });
-        } else {
-            self.start_session_actor(profile, SessionStartMode::Preconnect);
+            self.start_panel_session_actor(profile, SessionStartMode::Start { local_id, title });
+        } else if let PanelProfile::Cli(cli) = profile {
+            self.start_session_actor(cli, SessionStartMode::Preconnect);
         }
     }
 
@@ -220,6 +254,39 @@ impl AgentPanel {
     }
 
     fn change_control(&self, id: String, model: bool, user: bool) {
+        let selected_profile = self.selected_profile();
+        let no_client = self.inner.state.borrow().active_client.is_none();
+        if user
+            && no_client
+            && let Some(PanelProfile::Api(api)) = selected_profile
+        {
+            let mut st = self.inner.state.borrow_mut();
+            if st.phase.is_busy() {
+                drop(st);
+                self.show_error_banner(tr(Key::AgentErrTurnBusy));
+                return;
+            }
+            let entry = st.api_idle_choices.entry(api.id.clone()).or_default();
+            if model {
+                entry.model = Some(id.clone());
+            } else {
+                entry.thought = Some(normalize_effort_level_id(Some(&id)));
+            }
+            let saved_choices = entry.clone();
+            let cached = st.api_models_cache.as_ref().and_then(|c| c.models(&api.id));
+            st.session_controls = build_api_session_controls(
+                &api,
+                cached.as_deref(),
+                saved_choices.model.as_deref(),
+                saved_choices.thought.as_deref(),
+            );
+            if let (Some(core), Some(h)) = (&st.core, &st.persistence) {
+                h.save_preferences(core.clone(), api.id.clone(), saved_choices);
+            }
+            drop(st);
+            self.sync_controls_ui();
+            return;
+        }
         let mut st = self.inner.state.borrow_mut();
         if st.controls_busy || (user && st.phase != PanelSessionPhase::Ready) {
             drop(st);
@@ -245,6 +312,288 @@ impl AgentPanel {
         st.remember_control = user;
         drop(st);
         self.sync_controls_ui();
+    }
+
+    pub(super) fn refresh_api_models_controls(&self) {
+        let Some(PanelProfile::Api(api)) = self.selected_profile() else {
+            return;
+        };
+        {
+            let mut st = self.inner.state.borrow_mut();
+            let cached = st.api_models_cache.as_ref().and_then(|c| c.models(&api.id));
+            let idle_choice = st.api_idle_choices.get(&api.id).cloned();
+            let cur_model = idle_choice
+                .as_ref()
+                .and_then(|c| c.model.clone())
+                .or_else(|| st.session_controls.current_model_id.clone());
+            let cur_effort = idle_choice
+                .as_ref()
+                .and_then(|c| c.thought.clone())
+                .or_else(|| st.session_controls.current_thought_level_id.clone());
+            st.session_controls = build_api_session_controls(
+                &api,
+                cached.as_deref(),
+                cur_model.as_deref(),
+                cur_effort.as_deref(),
+            );
+        }
+        self.sync_controls_ui();
+    }
+
+    pub(super) fn cancel_api_models_refreshes(&self, clear_cache_for: Option<&str>) {
+        let (refresh_changed, cache_to_clear) = {
+            let mut st = self.inner.state.borrow_mut();
+            if let Some(cancel) = st.api_models_refresh_cancel.take() {
+                cancel.cancel();
+            }
+            st.api_models_refresh_gen = st.api_models_refresh_gen.wrapping_add(1);
+            let was_refreshing = std::mem::replace(&mut st.api_models_refreshing, false);
+
+            if let Some(cancel) = st.silent_api_models_cancel.take() {
+                cancel.cancel();
+            }
+            st.silent_api_models_gen = st.silent_api_models_gen.wrapping_add(1);
+
+            let cache = if let Some(pid) = clear_cache_for {
+                st.api_models_cache.clone().map(|c| (c, pid.to_string()))
+            } else {
+                None
+            };
+            (was_refreshing, cache)
+        };
+        if let Some((cache, pid)) = cache_to_clear {
+            cache.remove_profile(&pid);
+        }
+        if refresh_changed {
+            self.sync_controls_ui();
+        }
+    }
+
+    fn apply_fetched_api_models(&self, profile_id: &str, models: Vec<String>) {
+        let cleaned = normalized_models(&models);
+        if cleaned.is_empty() {
+            return;
+        }
+        let (cache, active_client, still_selected, api_profile) = {
+            let st = self.inner.state.borrow();
+            let still_selected = st.selected_profile_id.as_deref() == Some(profile_id);
+            let api_profile = st.profiles.iter().find_map(|p| match p {
+                PanelProfile::Api(api) if api.id == profile_id => Some(api.clone()),
+                _ => None,
+            });
+            let active_client =
+                if still_selected && st.active_session_profile_id.as_deref() == Some(profile_id) {
+                    st.active_client
+                        .as_ref()
+                        .map(|c| c.update_api_models(cleaned.clone()))
+                } else {
+                    None
+                };
+            (
+                st.api_models_cache.clone(),
+                active_client,
+                still_selected,
+                api_profile,
+            )
+        };
+        let _ = active_client;
+        if let Some(cache) = cache {
+            cache.set_models(profile_id, cleaned.clone());
+        }
+        if still_selected && let Some(api) = api_profile {
+            let mut st = self.inner.state.borrow_mut();
+            let cur_model = st.session_controls.current_model_id.clone().or_else(|| {
+                st.api_idle_choices
+                    .get(profile_id)
+                    .and_then(|c| c.model.clone())
+            });
+            let cur_effort = st
+                .session_controls
+                .current_thought_level_id
+                .clone()
+                .or_else(|| {
+                    st.api_idle_choices
+                        .get(profile_id)
+                        .and_then(|c| c.thought.clone())
+                });
+            st.session_controls = build_api_session_controls(
+                &api,
+                Some(&cleaned),
+                cur_model.as_deref(),
+                cur_effort.as_deref(),
+            );
+            drop(st);
+            self.sync_controls_ui();
+        }
+    }
+
+    /// 显式刷新当前 API 配置档的模型列表（从模型菜单底部按钮触发）。
+    pub fn refresh_api_models(&self) {
+        let Some(PanelProfile::Api(api)) = self.selected_profile() else {
+            return;
+        };
+        self.cancel_api_models_refreshes(None);
+        let (secrets, login_proxy_env, factory) = {
+            let st = self.inner.state.borrow();
+            (
+                st.api_secrets.clone(),
+                st.login_proxy_env.clone(),
+                Arc::clone(&st.api_runtime_factory),
+            )
+        };
+        let Some(secrets) = secrets else {
+            self.show_error_banner(tr(Key::SettingsApiKeyReadFailed));
+            return;
+        };
+        let api_key = match resolve_api_key_for_request(&api, secrets.as_ref()) {
+            Ok(k) => k,
+            Err(key) => {
+                self.show_error_banner(tr(key));
+                return;
+            }
+        };
+        let config = match build_api_connection_config(&api, api_key, &login_proxy_env) {
+            Ok(cfg) => cfg,
+            Err(key) => {
+                self.show_error_banner(tr(key));
+                return;
+            }
+        };
+
+        let cancel = ApiRequestCancellation::new();
+        let (gen_id, profile_id) = {
+            let mut st = self.inner.state.borrow_mut();
+            st.api_models_refresh_gen = st.api_models_refresh_gen.wrapping_add(1);
+            st.api_models_refreshing = true;
+            st.api_models_refresh_cancel = Some(Arc::clone(&cancel));
+            (st.api_models_refresh_gen, api.id.clone())
+        };
+        self.sync_controls_ui();
+
+        let weak = Rc::downgrade(&self.inner);
+        glib::MainContext::default().spawn_local(async move {
+            let cancel_bg = Arc::clone(&cancel);
+            let outcome = gio::spawn_blocking(move || {
+                let runtime = factory.build()?;
+                runtime.list_api_models(config, cancel_bg)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(CoreError::Failure {
+                    kind: "agent.network_error".into(),
+                })
+            });
+
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let this = AgentPanel { inner };
+            let is_current = {
+                let mut st = this.inner.state.borrow_mut();
+                if st.api_models_refresh_gen != gen_id {
+                    false
+                } else {
+                    st.api_models_refreshing = false;
+                    st.api_models_refresh_cancel = None;
+                    true
+                }
+            };
+            if !is_current {
+                return;
+            }
+            match outcome {
+                Ok(res) if !res.models.is_empty() => {
+                    this.apply_fetched_api_models(&profile_id, res.models);
+                }
+                Ok(_) => {
+                    this.sync_controls_ui();
+                }
+                Err(err) => {
+                    let code = err.to_string();
+                    this.show_error_banner_with_retry(
+                        tr(localize_api_error_key(&code)),
+                        is_retryable_api_error_code(&code),
+                    );
+                    this.sync_controls_ui();
+                }
+            }
+        });
+    }
+
+    /// API 会话首轮完成后静默拉取一次模型列表，失败静默忽略，仅非空更新缓存与控件。
+    pub(super) fn maybe_start_silent_api_models_refresh(
+        &self,
+        api: &ApiAgentProfile,
+        session_id: &str,
+    ) {
+        let (secrets, login_proxy_env, factory, cancel, gen_id) = {
+            let mut st = self.inner.state.borrow_mut();
+            if !st.silent_api_models_refresh_enabled
+                || st.api_models_refresh_cancel.is_some()
+                || st.silent_api_models_cancel.is_some()
+                || st.silent_refreshed_session_ids.contains(session_id)
+            {
+                return;
+            }
+            let Some(secrets) = st.api_secrets.clone() else {
+                return;
+            };
+            st.silent_refreshed_session_ids
+                .insert(session_id.to_string());
+            let cancel = ApiRequestCancellation::new();
+            st.silent_api_models_gen = st.silent_api_models_gen.wrapping_add(1);
+            st.silent_api_models_cancel = Some(Arc::clone(&cancel));
+            (
+                secrets,
+                st.login_proxy_env.clone(),
+                Arc::clone(&st.api_runtime_factory),
+                cancel,
+                st.silent_api_models_gen,
+            )
+        };
+        let Ok(api_key) = resolve_api_key_for_request(api, secrets.as_ref()) else {
+            let mut st = self.inner.state.borrow_mut();
+            if st.silent_api_models_gen == gen_id {
+                st.silent_api_models_cancel = None;
+            }
+            return;
+        };
+        let Ok(config) = build_api_connection_config(api, api_key, &login_proxy_env) else {
+            let mut st = self.inner.state.borrow_mut();
+            if st.silent_api_models_gen == gen_id {
+                st.silent_api_models_cancel = None;
+            }
+            return;
+        };
+        let profile_id = api.id.clone();
+        let weak = Rc::downgrade(&self.inner);
+        glib::MainContext::default().spawn_local(async move {
+            let cancel_bg = Arc::clone(&cancel);
+            let outcome = gio::spawn_blocking(move || {
+                let runtime = factory.build()?;
+                runtime.list_api_models(config, cancel_bg)
+            })
+            .await;
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let this = AgentPanel { inner };
+            let is_current = {
+                let mut st = this.inner.state.borrow_mut();
+                if st.silent_api_models_gen != gen_id {
+                    false
+                } else {
+                    st.silent_api_models_cancel = None;
+                    true
+                }
+            };
+            if is_current
+                && let Ok(Ok(res)) = outcome
+                && !res.models.is_empty()
+            {
+                this.apply_fetched_api_models(&profile_id, res.models);
+            }
+        });
     }
 
     pub(super) fn restore_controls(&self) {
@@ -289,7 +638,8 @@ impl AgentPanel {
     }
 
     pub(super) fn sync_controls_ui(&self) {
-        let (phase, controls, session_model, narrow_merge) = {
+        let is_api = self.selected_profile().is_some_and(|p| p.is_api());
+        let (phase, controls, session_model, narrow_merge, refreshing) = {
             let st = self.inner.state.borrow();
             (
                 st.phase,
@@ -299,17 +649,45 @@ impl AgentPanel {
                     .map(|m| m.0.trim().to_string())
                     .filter(|s| !s.is_empty()),
                 st.narrow_merge_controls,
+                st.api_models_refreshing,
             )
         };
         let model_display = resolve_current_model_display(&controls, session_model.as_deref());
-        let enabled = phase == PanelSessionPhase::Ready && !self.inner.state.borrow().controls_busy;
+        let enabled = if is_api {
+            !phase.is_busy() && !self.inner.state.borrow().controls_busy
+        } else {
+            phase == PanelSessionPhase::Ready && !self.inner.state.borrow().controls_busy
+        };
         let has_thoughts = !controls.thought_levels.is_empty();
         self.inner.profile_combo.set_sensitive(
-            !self.inner.state.borrow().structured_profiles.is_empty()
+            !self.inner.state.borrow().profiles.is_empty()
                 && !phase.is_busy()
-                && !matches!(phase, PanelSessionPhase::Failed | PanelSessionPhase::Exited)
+                && (is_api
+                    || !matches!(phase, PanelSessionPhase::Failed | PanelSessionPhase::Exited))
                 && !self.inner.state.borrow().controls_busy,
         );
+        let refresh_label = if refreshing {
+            tr(Key::AgentControlRefreshingModels)
+        } else {
+            tr(Key::AgentControlRefreshModels)
+        };
+        for (sep, btn) in [
+            (&self.inner.model_refresh_sep, &self.inner.model_refresh_btn),
+            (
+                &self.inner.combined_mt_refresh_sep,
+                &self.inner.combined_mt_refresh_btn,
+            ),
+        ] {
+            sep.set_visible(is_api);
+            btn.set_visible(is_api);
+            if is_api {
+                btn.set_label(refresh_label);
+                btn.set_sensitive(!refreshing);
+                if let Some(child) = btn.child().and_then(|w| w.downcast::<gtk4::Label>().ok()) {
+                    child.set_xalign(0.0);
+                }
+            }
+        }
         let thought_display = if has_thoughts {
             resolve_current_thought_display(&controls)
         } else {
@@ -353,7 +731,7 @@ impl AgentPanel {
         }
         self.inner
             .model_btn
-            .set_sensitive(enabled && !controls.models.is_empty());
+            .set_sensitive(enabled && (is_api || !controls.models.is_empty()));
 
         if let Some(ref thought) = thought_display {
             self.inner.thought_label.set_text(thought);
@@ -392,7 +770,7 @@ impl AgentPanel {
         }
         self.inner
             .combined_mt_btn
-            .set_sensitive(enabled && (!controls.models.is_empty() || has_thoughts));
+            .set_sensitive(enabled && (is_api || !controls.models.is_empty() || has_thoughts));
         let combined_tip = if let Some(ref m) = model_display {
             if let Some(ref t) = thought_display {
                 format!("{} · {m} · {t}", tr(Key::AgentControlCombinedTooltip))

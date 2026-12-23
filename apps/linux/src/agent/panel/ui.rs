@@ -328,6 +328,12 @@ impl AgentPanel {
             .expect("model trigger is searchable");
         let model_scroll = model_trigger.scroll;
         let model_menu_box = model_trigger.menu_box;
+        let model_refresh_sep = model_trigger
+            .refresh_sep
+            .expect("model trigger has refresh separator");
+        let model_refresh_btn = model_trigger
+            .refresh_btn
+            .expect("model trigger has refresh button");
 
         let thought_trigger = build_frameless_menu_trigger(
             "",
@@ -358,6 +364,12 @@ impl AgentPanel {
             .expect("combined model trigger is searchable");
         let combined_mt_scroll = combined_trigger.scroll;
         let combined_mt_menu_box = combined_trigger.menu_box;
+        let combined_mt_refresh_sep = combined_trigger
+            .refresh_sep
+            .expect("combined trigger has refresh separator");
+        let combined_mt_refresh_btn = combined_trigger
+            .refresh_btn
+            .expect("combined trigger has refresh button");
         combined_mt_btn.set_visible(false);
 
         leading_controls.append(&model_btn);
@@ -519,6 +531,8 @@ impl AgentPanel {
             model_search_entry,
             model_scroll,
             model_menu_box,
+            model_refresh_sep: model_refresh_sep.clone(),
+            model_refresh_btn: model_refresh_btn.clone(),
             thought_btn,
             thought_label,
             thought_popover,
@@ -530,6 +544,8 @@ impl AgentPanel {
             combined_mt_search_entry,
             combined_mt_scroll,
             combined_mt_menu_box,
+            combined_mt_refresh_sep: combined_mt_refresh_sep.clone(),
+            combined_mt_refresh_btn: combined_mt_refresh_btn.clone(),
             attach_btn,
             attach_popover: attach_popover.clone(),
             add_note_btn,
@@ -613,15 +629,9 @@ impl AgentPanel {
                     inner
                         .state
                         .borrow()
-                        .structured_profiles
+                        .profiles
                         .iter()
-                        .filter_map(|p| {
-                            p.adapter
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_ascii_lowercase)
-                        })
+                        .filter_map(|p| p.adapter_str().map(str::to_string))
                         .collect()
                 })),
                 on_renamed: Some(Rc::new(move |id, title| {
@@ -654,9 +664,9 @@ impl AgentPanel {
                 }
                 if st.phase.has_active_turn() {
                     let idx = st
-                        .structured_profiles
+                        .profiles
                         .iter()
-                        .position(|p| Some(&p.id) == st.selected_profile_id.as_ref());
+                        .position(|p| Some(p.id()) == st.selected_profile_id.as_deref());
                     st.suppress_profile_combo = true;
                     drop(st);
                     if let Some(i) = idx {
@@ -666,9 +676,9 @@ impl AgentPanel {
                     return;
                 }
                 let Some(next) = st
-                    .structured_profiles
+                    .profiles
                     .get(dd.selected() as usize)
-                    .map(|p| p.id.clone())
+                    .map(|p| p.id().to_string())
                 else {
                     return;
                 };
@@ -807,6 +817,12 @@ impl AgentPanel {
                     (AgentPanel { inner }).on_model_popover_show(false);
                 }
             });
+            let weak_refresh = Rc::downgrade(&panel.inner);
+            model_refresh_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak_refresh.upgrade() {
+                    (AgentPanel { inner }).refresh_api_models();
+                }
+            });
         }
 
         {
@@ -833,6 +849,12 @@ impl AgentPanel {
             panel.inner.combined_mt_popover.connect_show(move |_| {
                 if let Some(inner) = weak_show.upgrade() {
                     (AgentPanel { inner }).on_model_popover_show(true);
+                }
+            });
+            let weak_refresh_c = Rc::downgrade(&panel.inner);
+            combined_mt_refresh_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak_refresh_c.upgrade() {
+                    (AgentPanel { inner }).refresh_api_models();
                 }
             });
         }
