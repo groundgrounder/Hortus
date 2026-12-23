@@ -110,7 +110,7 @@ private fun AgentCodeBlock(
     var copied by remember(block.code) { mutableStateOf(false) }
     LaunchedEffect(copied) {
         if (copied) {
-            delay(1_500L)
+            delay(2_200L)
             copied = false
         }
     }

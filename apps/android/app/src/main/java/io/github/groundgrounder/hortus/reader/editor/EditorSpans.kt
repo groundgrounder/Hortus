@@ -249,6 +249,8 @@ internal class QuoteMargin(
     val tint: Int,
     val background: Int,
     private val borderColor: Int? = null,
+    private val drawTopBorder: Boolean = true,
+    private val drawBottomBorder: Boolean = true,
 ) : LeadingMarginSpan, UpdateLayout, EditorSpan {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -273,8 +275,8 @@ internal class QuoteMargin(
             canvas.drawRect(right - stroke, top.toFloat(), right, bottom.toFloat(), paint)
             val isFirstLine = start == 0 || text.getOrNull(start - 1) == '\n'
             val isLastLine = end >= text.length || text.getOrNull(end - 1) == '\n'
-            if (isFirstLine) canvas.drawRect(left, top.toFloat(), right, top.toFloat() + stroke, paint)
-            if (isLastLine) canvas.drawRect(left, bottom.toFloat() - stroke, right, bottom.toFloat(), paint)
+            if (drawTopBorder && isFirstLine) canvas.drawRect(left, top.toFloat(), right, top.toFloat() + stroke, paint)
+            if (drawBottomBorder && isLastLine) canvas.drawRect(left, bottom.toFloat() - stroke, right, bottom.toFloat(), paint)
         } else {
             paint.color = tint
             val line = edge + dir * maxOf(1f, inset / 6.5f)

@@ -119,17 +119,11 @@ class And160HUiPolishTest {
                 assertNull(device.findObject(By.descContains("分屏")))
 
                 // Verify reading-mode code block header & copy action writes clipboard.
-                val copyBtn = device.wait(Until.findObject(By.desc(context.getString(R.string.settings_copy_link))), 5_000)
-                if (copyBtn != null) {
-                    copyBtn.click()
-                    assertNotNull(device.wait(Until.findObject(By.text(context.getString(R.string.agent_code_copied))), 5_000))
-                    val clipped = activity.read {
-                        getSystemService(ClipboardManager::class.java)
-                            ?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
-                    }
-                    assertEquals(expectedCodeBody, clipped)
-                    clearClipboard(activity)
-                }
+                val copyBtn = waitForCodeCopyButton()
+                copyBtn.click()
+                awaitClipboardEquals(activity, expectedCodeBody)
+                clearClipboard(activity)
+                scrollReaderToTop()
 
                 // Trigger a mock Agent turn with a tool call + pending approval card for screenshot verification.
                 val toolRead = mockToolCallFrame("call-read", "read_note", """{"path":"Guide.md"}""")
@@ -202,18 +196,12 @@ class And160HUiPolishTest {
                 val summary = context.getString(R.string.editor_frontmatter_summary, 3)
                 assertNotNull(device.wait(Until.findObject(By.text(summary)), 5_000))
 
-                // Reading code block copy writes clipboard.
-                val copyBtn = device.wait(Until.findObject(By.desc(context.getString(R.string.settings_copy_link))), 5_000)
-                if (copyBtn != null) {
-                    copyBtn.click()
-                    assertNotNull(device.wait(Until.findObject(By.text(context.getString(R.string.agent_code_copied))), 5_000))
-                    val clipped = activity.read {
-                        getSystemService(ClipboardManager::class.java)
-                            ?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
-                    }
-                    assertEquals(expectedCodeBody, clipped)
-                    clearClipboard(activity)
-                }
+                // Reading code block copy writes clipboard (scroll code block into view first).
+                val copyBtn = waitForCodeCopyButton()
+                copyBtn.click()
+                awaitClipboardEquals(activity, expectedCodeBody)
+                clearClipboard(activity)
+                scrollReaderToTop()
 
                 // Switch to live-preview edit mode to capture vector format bar + collapsed frontmatter.
                 clickDesc(R.string.reader_edit)
@@ -235,7 +223,7 @@ class And160HUiPolishTest {
                         .toString(),
                 )
                 waitText(R.string.workspace_agent).click()
-                await(activity) { device.hasObject(By.desc(context.getString(R.string.agent_input))) }
+                waitDesc(R.string.agent_input)
                 activity.onActivity { it.viewModel.agentSession.setDraft("Organize Guide and create Todo.md") }
                 await(activity) { viewModel.agentSession.state.value.draft.isNotEmpty() }
                 clickDesc(R.string.agent_send)
@@ -283,9 +271,7 @@ class And160HUiPolishTest {
             }
             ActivityScenario.launch<MainActivity>(intent).use { scenario ->
                 scenario.join { viewModel.setThemeMode(ThemeMode.LIGHT) }
-                await(scenario) {
-                    device.hasObject(By.text(context.getString(R.string.home_recent_folders)))
-                }
+                waitText(R.string.home_recent_folders)
                 instrumentation.waitForIdleSync()
                 SystemClock.sleep(350)
                 val friendlyPrefix = context.getString(R.string.home_internal_storage)
@@ -346,6 +332,48 @@ class And160HUiPolishTest {
         if (loaded.profiles.any { it.id == profileId }) {
             services.agentProfiles.delete(profileId, checkNotNull(loaded.digest))
         }
+    }
+
+    private fun waitForCodeCopyButton() = run {
+        val desc = context.getString(R.string.settings_copy_link)
+        val cx = device.displayWidth / 2
+        val startY = (device.displayHeight * 0.72f).toInt()
+        val endY = (device.displayHeight * 0.25f).toInt()
+        var found = device.wait(Until.findObject(By.desc(desc)), 2_500)
+        var attempts = 0
+        while (found == null && attempts < 4) {
+            device.swipe(cx, startY, cx, endY, 16)
+            instrumentation.waitForIdleSync()
+            found = device.wait(Until.findObject(By.desc(desc)), 2_000)
+            attempts++
+        }
+        assertNotNull("Expected reading-mode code block copy button on screen", found)
+        checkNotNull(found)
+    }
+
+    private fun scrollReaderToTop() {
+        val cx = device.displayWidth / 2
+        val startY = (device.displayHeight * 0.30f).toInt()
+        val endY = (device.displayHeight * 0.80f).toInt()
+        repeat(2) {
+            device.swipe(cx, startY, cx, endY, 14)
+        }
+        instrumentation.waitForIdleSync()
+        SystemClock.sleep(250)
+    }
+
+    private fun awaitClipboardEquals(activity: ActivityScenario<MainActivity>, expected: String) {
+        val deadline = SystemClock.elapsedRealtime() + 6_000
+        var last: String? = null
+        while (SystemClock.elapsedRealtime() < deadline) {
+            last = activity.read {
+                getSystemService(ClipboardManager::class.java)
+                    ?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+            }
+            if (last == expected) return
+            SystemClock.sleep(80)
+        }
+        assertEquals("Clipboard content mismatch after clicking code block copy button", expected, last)
     }
 
     private fun clearClipboard(activity: ActivityScenario<MainActivity>) {

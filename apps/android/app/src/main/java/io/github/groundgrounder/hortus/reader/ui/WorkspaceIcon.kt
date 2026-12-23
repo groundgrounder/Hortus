@@ -471,7 +471,7 @@ internal fun WorkspaceIcon(glyph: WorkspaceGlyph, modifier: Modifier, tint: Colo
                         lineTo(7f, 19f)
                         close()
                     }
-                    drawPath(b, tint, style = Stroke(2.0f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(b, tint, style = stroke)
                 }
                 WorkspaceGlyph.FMT_ITALIC -> {
                     line(10f, 5f, 18f, 5f)

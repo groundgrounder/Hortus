@@ -864,7 +864,7 @@ private fun ReaderCodeBlockCard(
     var copied by remember(code) { mutableStateOf(false) }
     LaunchedEffect(copied) {
         if (copied) {
-            delay(1_400L)
+            delay(2_200L)
             copied = false
         }
     }

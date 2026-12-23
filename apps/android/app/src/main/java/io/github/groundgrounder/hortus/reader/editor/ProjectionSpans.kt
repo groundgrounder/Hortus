@@ -372,7 +372,17 @@ internal class ProjectionSpans(
             val accentArgb = calloutAccent(callout.kind, palette).toArgbCompat()
             val bgArgb = calloutBackground(callout.kind, palette).toArgbCompat()
             val borderArgb = calloutBorder(callout.kind, palette).toArgbCompat()
-            addParagraphSpan(QuoteMargin(inset, accentArgb, bgArgb, borderColor = borderArgb), full)
+            addParagraphSpan(
+                QuoteMargin(
+                    inset,
+                    accentArgb,
+                    bgArgb,
+                    borderColor = borderArgb,
+                    drawTopBorder = line == callout.lines.first,
+                    drawBottomBorder = line == callout.lines.last,
+                ),
+                full,
+            )
             applyText(runs, excluded)
             if (line == callout.headerLine) {
                 applyOverlay(content, excluded, EditorColorSpan(palette.textArgb, bold = true))

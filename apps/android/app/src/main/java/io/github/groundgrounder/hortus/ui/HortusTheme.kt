@@ -86,7 +86,7 @@ internal object HortusPaletteTokens {
     val darkSurfaceHigh = Color(0xFF262D2A)
     val darkInk = Color(0xFFE6ECE9)
     val darkInkSecondary = Color(0xFFA2B0A9)
-    val darkInkMuted = Color(0xFF84938B)
+    val darkInkMuted = Color(0xFF93A29A)
     val darkPrimary = Color(0xFF84C4AC)
     val darkPrimaryContainer = Color(0xFF1D382F)
 

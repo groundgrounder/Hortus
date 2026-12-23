@@ -217,9 +217,7 @@ class And160HUiPolishTest {
         for ((name, bg) in darkSurfaces) {
             assertContrast("darkInk on $name", HortusPaletteTokens.darkInk, bg, 4.5)
             assertContrast("darkInkSecondary on $name", HortusPaletteTokens.darkInkSecondary, bg, 4.5)
-            if (name != "surfaceHigh") {
-                assertContrast("darkInkMuted on $name", HortusPaletteTokens.darkInkMuted, bg, 4.5)
-            }
+            assertContrast("darkInkMuted on $name", HortusPaletteTokens.darkInkMuted, bg, 4.5)
             assertContrast("darkPrimary on $name", HortusPaletteTokens.darkPrimary, bg, 4.5)
         }
         assertContrast("darkDanger on paper", HortusPaletteTokens.darkDanger, HortusPaletteTokens.darkPaper, 4.5)

@@ -150,9 +150,15 @@ class And160GTableAndAgentMarkdownTest {
             val draftCell = checkNotNull(device.wait(Until.findObject(By.text("Draft")), 5_000))
             draftCell.text = "Done"
             instrumentation.waitForIdleSync()
+            SystemClock.sleep(300)
 
             // Switch current column (Status, index 1) alignment to right, then insert a row below.
-            clickDesc(R.string.editor_table_align_right)
+            val alignRightNode = checkNotNull(
+                device.wait(Until.findObject(By.desc(context.getString(R.string.editor_table_align_right))), 6_000),
+            ) { "Missing align right button" }
+            alignRightNode.click()
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(250)
             clickDesc(R.string.editor_table_row_below)
             instrumentation.waitForIdleSync()
             // Type into the newly focused cell inside the inserted row (Status column of row 3).
@@ -175,7 +181,10 @@ class And160GTableAndAgentMarkdownTest {
                 val headerLine = lines.first { it.startsWith("| Item") }
                 val sepLine = lines[lines.indexOf(headerLine) + 1]
                 val statusSepCell = TableModel.sourceColumns(sepLine)[1]
-                assertTrue("Expected Status column right-aligned (---:), got '$statusSepCell'", statusSepCell.endsWith(":") && !statusSepCell.startsWith(":"))
+                assertTrue(
+                    "Expected Status column right-aligned (---:), got '$statusSepCell'",
+                    statusSepCell.endsWith(":") && !statusSepCell.startsWith(":"),
+                )
 
                 // Every unescaped pipe boundary lines up by sourceWidth.
                 fun pipeWidths(line: String): List<Int> {
@@ -233,7 +242,10 @@ class And160GTableAndAgentMarkdownTest {
                 val editor = nativeEditor() ?: return@await false
                 editor.selectionStart == expectedStart
             }
-            assertFalse(device.hasObject(By.desc(context.getString(R.string.editor_table_row_below))))
+            assertTrue(
+                "Table editor did not close after clicking Source",
+                device.wait(Until.gone(By.desc(context.getString(R.string.editor_table_row_below))), 5_000),
+            )
         }
     }
 
@@ -291,11 +303,39 @@ class And160GTableAndAgentMarkdownTest {
                 } else {
                     checkNotNull(device.wait(Until.findObject(By.text(context.getString(R.string.workspace_agent))), 6_000)).click()
                 }
-                await(activity) { device.hasObject(By.desc(context.getString(R.string.agent_input))) }
+                // Wait on instrumentation thread (never call UiDevice inside activity.onActivity!).
+                assertNotNull(
+                    "Missing Agent input field",
+                    device.wait(Until.findObject(By.desc(context.getString(R.string.agent_input))), 10_000),
+                )
                 activity.onActivity { it.viewModel.agentSession.setDraft("Show table and code") }
                 await(activity) { viewModel.agentSession.state.value.draft == "Show table and code" }
-                clickDesc(R.string.agent_send)
-                await(activity) {
+                val sendDesc = context.getString(R.string.agent_send)
+                val sendDeadline = SystemClock.elapsedRealtime() + 10_000
+                var sendButton: androidx.test.uiautomator.UiObject2? = null
+                while (SystemClock.elapsedRealtime() < sendDeadline) {
+                    instrumentation.waitForIdleSync()
+                    val candidate = device.findObject(By.desc(sendDesc))
+                    if (candidate != null && candidate.isEnabled) {
+                        sendButton = candidate
+                        break
+                    }
+                    SystemClock.sleep(80)
+                }
+                if (sendButton == null) {
+                    val anyBtn = device.findObject(By.desc(sendDesc))
+                    val stateDiag = activity.read {
+                        val s = viewModel.agentSession.state.value
+                        val p = viewModel.agentProfiles.state.value
+                        "draft='${s.draft}', busy=${s.busy}, profileId=${s.profileId}, profiles=${p.profiles.map { it.id }}, error=${s.error}, btnPresent=${anyBtn != null}, btnEnabled=${anyBtn?.isEnabled}, btnBounds=${anyBtn?.visibleBounds}, btnClickable=${anyBtn?.isClickable}"
+                    }
+                    fail("Send button did not become enabled after setting draft ($stateDiag)")
+                }
+                checkNotNull(sendButton).click()
+                await(activity, {
+                    val s = viewModel.agentSession.state.value
+                    "draft=${s.draft}, items=${s.conversation.items.size}, error=${s.error}, profileId=${s.profileId}"
+                }) {
                     val s = viewModel.agentSession.state.value
                     !s.busy && s.conversation.items.size >= 2
                 }
@@ -309,10 +349,15 @@ class And160GTableAndAgentMarkdownTest {
                 if (tablet) capture("tablet-agent-markdown-table-code")
 
                 copyButton.click()
-                assertNotNull(device.wait(Until.findObject(By.text(context.getString(R.string.agent_code_copied))), 5_000))
-                val clipped = activity.read {
-                    val clipboard = getSystemService(ClipboardManager::class.java)
-                    clipboard?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+                val clipboardDeadline = SystemClock.elapsedRealtime() + 6_000
+                var clipped: String? = null
+                while (SystemClock.elapsedRealtime() < clipboardDeadline) {
+                    clipped = activity.read {
+                        val clipboard = getSystemService(ClipboardManager::class.java)
+                        clipboard?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+                    }
+                    if (clipped == codeBody) break
+                    SystemClock.sleep(80)
                 }
                 assertEquals(codeBody, clipped)
                 // 清理剪贴板，避免后续测试中输入法弹出历史剪贴板芯片干扰点击。

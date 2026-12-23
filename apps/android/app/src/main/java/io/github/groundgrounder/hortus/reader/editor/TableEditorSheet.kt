@@ -476,16 +476,16 @@ private fun TableActionBar(
                 .weight(1f)
                 .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(1.dp),
+            horizontalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             TableGlyphButton(TableGlyph.ROW_ABOVE, R.string.editor_table_row_above, canInsertRowAbove, false, palette, onRowAbove)
             TableGlyphButton(TableGlyph.ROW_BELOW, R.string.editor_table_row_below, canInsertRowBelow, false, palette, onRowBelow)
             TableGlyphButton(TableGlyph.ROW_DELETE, R.string.editor_table_row_delete, canDeleteRow, false, palette, onRowDelete)
-            VerticalDivider(Modifier.height(18.dp).padding(horizontal = 2.dp), color = palette.rule)
+            VerticalDivider(Modifier.height(18.dp).padding(horizontal = 1.dp), color = palette.rule)
             TableGlyphButton(TableGlyph.COL_LEFT, R.string.editor_table_col_left, canInsertColLeft, false, palette, onColLeft)
             TableGlyphButton(TableGlyph.COL_RIGHT, R.string.editor_table_col_right, canInsertColRight, false, palette, onColRight)
             TableGlyphButton(TableGlyph.COL_DELETE, R.string.editor_table_col_delete, canDeleteCol, false, palette, onColDelete)
-            VerticalDivider(Modifier.height(18.dp).padding(horizontal = 2.dp), color = palette.rule)
+            VerticalDivider(Modifier.height(18.dp).padding(horizontal = 1.dp), color = palette.rule)
             TableGlyphButton(
                 TableGlyph.ALIGN_LEFT,
                 R.string.editor_table_align_left,
@@ -507,12 +507,12 @@ private fun TableActionBar(
                 currentAlignment == TableColumnAlignment.RIGHT,
                 palette,
             ) { onAlign(TableColumnAlignment.RIGHT) }
-            VerticalDivider(Modifier.height(18.dp).padding(horizontal = 2.dp), color = palette.rule)
+            VerticalDivider(Modifier.height(18.dp).padding(horizontal = 1.dp), color = palette.rule)
             TableSourceButton(enabled = enabled, palette = palette, onClick = onSource)
         }
-        VerticalDivider(Modifier.height(20.dp).padding(horizontal = 4.dp), color = palette.rule)
+        VerticalDivider(Modifier.height(20.dp).padding(horizontal = 2.dp), color = palette.rule)
         TableActionPill(R.string.reader_cancel, enabled = enabled, primary = false, palette = palette, onClick = onCancel)
-        Spacer(Modifier.width(4.dp))
+        Spacer(Modifier.width(2.dp))
         TableActionPill(R.string.editor_done, enabled = enabled, primary = true, palette = palette, onClick = onDone)
     }
 }
@@ -572,7 +572,7 @@ private fun TableActionPill(
             .clip(shape)
             .background(bg)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = if (primary) 13.dp else 9.dp)
+            .padding(horizontal = if (primary) 10.dp else 7.dp)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
@@ -604,7 +604,7 @@ private fun TableGlyphButton(
     val bg = if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
     Box(
         Modifier
-            .size(30.dp)
+            .size(28.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(bg)
             .semantics {

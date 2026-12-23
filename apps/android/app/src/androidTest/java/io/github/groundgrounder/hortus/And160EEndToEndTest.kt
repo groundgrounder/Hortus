@@ -309,9 +309,10 @@ class And160EEndToEndTest {
             click(R.string.agent_history)
             assertNotNull(device.wait(Until.findObject(By.text(context.getString(R.string.agent_history_title))), 5_000))
             sendKey(activity, KeyEvent.KEYCODE_ESCAPE, 0)
-            await(activity) {
-                device.findObject(By.text(context.getString(R.string.agent_history_title))) == null
-            }
+            assertTrue(
+                "Agent history panel did not close on Escape",
+                device.wait(Until.gone(By.text(context.getString(R.string.agent_history_title))), 10_000),
+            )
             assertNotNull(device.wait(Until.findObject(By.desc(context.getString(R.string.agent_input))), 5_000))
         } finally {
             AgentRuntimeSource.clearMock()
@@ -352,8 +353,31 @@ class And160EEndToEndTest {
             }
             Triple((dm.widthPixels + colWidthPx) / 2, dm.density, dm.heightPixels)
         }
+        val navBottomPx = activity.read {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                window.decorView.rootWindowInsets
+                    ?.getInsets(android.view.WindowInsets.Type.navigationBars())?.bottom ?: 0
+            } else {
+                0
+            }
+        }
+        val phoneBottomBarTopPx = if (tablet) {
+            screenHeightPx
+        } else {
+            val agentPill = device.findObject(By.text(context.getString(R.string.workspace_agent)))
+            if (agentPill != null) {
+                agentPill.visibleBounds.top - (10f * density).toInt()
+            } else {
+                screenHeightPx - navBottomPx - (50f * density).toInt()
+            }
+        }
         val topY = (84f * density).toInt().coerceIn(0, screenHeightPx - 10)
-        val bottomY = (screenHeightPx - 48f * density).toInt().coerceIn(topY + 40, screenHeightPx - 1)
+        val rawBottomY = if (tablet) {
+            screenHeightPx - maxOf((48f * density).toInt(), navBottomPx + (24f * density).toInt())
+        } else {
+            minOf(screenHeightPx - navBottomPx - (50f * density).toInt(), phoneBottomBarTopPx)
+        }
+        val bottomY = rawBottomY.coerceIn(topY + 40, screenHeightPx - 1)
         val stripLeft = (columnRightPx - 9f * density).toInt().coerceAtLeast(0)
         val stripRight = (columnRightPx - 1f * density).toInt().coerceAtLeast(stripLeft + 1)
 
