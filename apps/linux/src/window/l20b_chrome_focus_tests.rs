@@ -975,3 +975,155 @@ fn l20b_03_three_column_top_baseline_alignment_and_balanced_strips() {
         },
     );
 }
+
+/// 临时改写 `gtk-decoration-layout` 的 Drop 守卫；正常退出与 panic 展开时都恢复原值。
+struct DecorationLayoutGuard {
+    settings: gtk4::Settings,
+    previous: Option<String>,
+}
+
+impl DecorationLayoutGuard {
+    fn set(layout: &str) -> Self {
+        let settings = gtk4::Settings::default().expect("default GtkSettings");
+        let previous = settings.gtk_decoration_layout().map(|s| s.to_string());
+        settings.set_gtk_decoration_layout(Some(layout));
+        Self { settings, previous }
+    }
+}
+
+impl Drop for DecorationLayoutGuard {
+    fn drop(&mut self) {
+        self.settings
+            .set_gtk_decoration_layout(self.previous.as_deref());
+    }
+}
+
+fn visible_window_control_buttons(controls: &gtk4::WindowControls) -> Vec<gtk4::Widget> {
+    let mut descendants = Vec::new();
+    find_descendants_matching(controls.upcast_ref(), &|_| true, &mut descendants);
+    descendants
+        .into_iter()
+        .filter(|w| {
+            w.is_visible()
+                && (w.is::<gtk4::Button>()
+                    || w.css_classes()
+                        .iter()
+                        .any(|c| c.as_str().contains("window-control")))
+        })
+        .collect()
+}
+
+fn find_right_toggle(inner: &Rc<WindowInner>) -> gtk4::ToggleButton {
+    let right_row = &inner.chrome.sides.as_ref().unwrap()[1].row;
+    let mut toggles = Vec::new();
+    find_descendants_matching(
+        right_row.upcast_ref(),
+        &|w| {
+            w.downcast_ref::<gtk4::ToggleButton>()
+                .is_some_and(|b| b.icon_name().as_deref() == Some("sidebar-show-right-symbolic"))
+        },
+        &mut toggles,
+    );
+    assert_eq!(
+        toggles.len(),
+        1,
+        "right topbar should have one right toggle"
+    );
+    toggles[0].clone().downcast::<gtk4::ToggleButton>().unwrap()
+}
+
+fn assert_right_strip_fits(tag: &str, inner: &Rc<WindowInner>) {
+    assert_default_strips(tag, inner);
+    let (scroll_w, chips) = measure_strip_chips(inner, PanelRegion::Right);
+    let right_toggle = find_right_toggle(inner);
+    let right_add = inner
+        .panels()
+        .tool_dock
+        .add_button_widget(PanelRegion::Right)
+        .expect("right inline strip add button");
+    let toggle_b = right_toggle
+        .compute_bounds(&inner.window)
+        .expect("right_toggle bounds");
+    let add_b = right_add
+        .compute_bounds(&inner.window)
+        .expect("right_add bounds");
+    let gap = add_b.x() - (toggle_b.x() + toggle_b.width());
+    assert!(
+        gap >= 2.0,
+        "{tag}: right_toggle should keep >= 2px from right + button: toggle={toggle_b:?} add={add_b:?} gap={gap:.2}"
+    );
+    let agent = chips
+        .iter()
+        .find(|c| c.text == tr(Key::ToolAgent))
+        .unwrap_or_else(|| panic!("{tag}: missing Agent chip: {chips:?}"));
+    let agent_right = agent.x + agent.width;
+    assert!(
+        agent_right <= scroll_w + 0.5,
+        "{tag}: Agent right edge {agent_right:.2} exceeds scroll_w {scroll_w:.2}"
+    );
+    let coords = chips
+        .iter()
+        .map(|c| format!("{}:[{:.2},{:.2})", c.text, c.x, c.x + c.width))
+        .collect::<Vec<_>>()
+        .join(" ");
+    eprintln!(
+        "L20b three-controls ({tag}): scroll_w={scroll_w:.2} agent_right={agent_right:.2} right_toggle_add_gap={gap:.2} chips={coords}"
+    );
+}
+
+#[test]
+fn l20b_04_right_strip_fits_three_window_controls_decoration_layout() {
+    run_on_gtk_test_thread(
+        "l20b_04_right_strip_fits_three_window_controls_decoration_layout",
+        || {
+            let log_guard = GtkLogGuard::install();
+            run_isolated_window("org.hortus.test.L20bThreeControls", 1320, 840, |win| {
+                let _guard = DecorationLayoutGuard::set(":minimize,maximize,close");
+                pump_ms(140);
+
+                let right_row = &win.inner.chrome.sides.as_ref().unwrap()[1].row;
+                let mut controls = Vec::new();
+                find_descendants_matching(
+                    right_row.upcast_ref(),
+                    &|w| w.is::<gtk4::WindowControls>(),
+                    &mut controls,
+                );
+                let end_controls = controls
+                    .iter()
+                    .find_map(|w| {
+                        let c = w.downcast_ref::<gtk4::WindowControls>()?;
+                        (c.side() == gtk4::PackType::End).then(|| c.clone())
+                    })
+                    .expect("right row should mount End GtkWindowControls");
+                assert!(
+                    !end_controls.is_empty(),
+                    "right GtkWindowControls should be non-empty for :minimize,maximize,close"
+                );
+                let buttons = visible_window_control_buttons(&end_controls);
+                let button_b = end_controls
+                    .compute_bounds(&win.inner.window)
+                    .expect("right window controls bounds");
+                eprintln!(
+                    "L20b three-controls: visible_window_buttons={} controls_bounds={button_b:?}",
+                    buttons.len()
+                );
+                assert_eq!(
+                    buttons.len(),
+                    3,
+                    "right GtkWindowControls should render 3 visible window buttons under :minimize,maximize,close"
+                );
+
+                assert_right_strip_fits("1320x840", &win.inner);
+
+                win.inner.window.set_default_size(1280, 800);
+                pump_ms(140);
+                assert_right_strip_fits("1280x800", &win.inner);
+
+                close_test_window(win);
+            });
+            log_guard.assert_zero_warnings(
+                "l20b_04_right_strip_fits_three_window_controls_decoration_layout",
+            );
+        },
+    );
+}

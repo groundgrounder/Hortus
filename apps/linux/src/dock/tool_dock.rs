@@ -269,7 +269,7 @@ impl ToolDock {
         root.add_css_class("hortus-sidebar-region");
 
         // 纯单图标侧栏工具条 + 固定于末尾的内联 `+` 按钮（图标溢出滚动时 `+` 始终固定可见）
-        let strip_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let strip_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         strip_bar.add_css_class("hortus-tool-strip");
         strip_bar.set_widget_name(&format!("hortus-tool-strip-{}", region.id()));
         strip_bar.set_hexpand(true);

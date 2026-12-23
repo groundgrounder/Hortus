@@ -90,7 +90,7 @@ pub(crate) const BASE_CSS: &str = r#"
 .hortus-header-sep {
     min-width: 1px;
     min-height: 16px;
-    margin: 0px 4px;
+    margin: 0px 2px;
     background-color: alpha(currentColor, 0.16);
 }
 
