@@ -86,11 +86,12 @@ pub(crate) const BASE_CSS: &str = r#"
     color: @accent_color;
 }
 
+.hortus-sidebar-region separator.hortus-header-sep,
 .hortus-header-sep {
     min-width: 1px;
     min-height: 16px;
     margin: 0px 4px;
-    background-color: alpha(currentColor, 0.12);
+    background-color: alpha(currentColor, 0.16);
 }
 
 .hortus-tab-bar {
@@ -117,11 +118,7 @@ pub(crate) const BASE_CSS: &str = r#"
 }
 
 .hortus-note-pane.multi-pane.focused .hortus-col-topbar {
-    background-color: alpha(@accent_bg_color, 0.10);
-}
-
-.hortus-note-pane.multi-pane.focused .hortus-tab-bar tab:selected {
-    box-shadow: inset 0 -2px @accent_color;
+    background-color: alpha(@accent_bg_color, 0.06);
 }
 
 .hortus-note-pane.multi-pane:not(.focused) .hortus-tab-bar tab {
@@ -733,11 +730,12 @@ pub(crate) const BASE_CSS: &str = r#"
     background-color: transparent;
 }
 
+.hortus-sidebar-region separator.hortus-dock-group-sep,
 .hortus-dock-group-sep {
     min-width: 1px;
-    min-height: 18px;
-    margin: 0 2px;
-    background-color: alpha(currentColor, 0.24);
+    min-height: 16px;
+    margin: 0 7px;
+    background-color: alpha(currentColor, 0.36);
 }
 
 .hortus-tool-tab:focus-visible {
@@ -2095,7 +2093,7 @@ pub(crate) const HIGH_CONTRAST_CSS: &str = r#"
     box-shadow: inset 0 -1px alpha(currentColor, 0.72);
 }
 
-.hortus-sidebar-region .hortus-dock-group-sep,
+.hortus-sidebar-region separator.hortus-dock-group-sep,
 .hortus-sidebar-region paned > separator {
     background-color: alpha(currentColor, 0.72);
 }
