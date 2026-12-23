@@ -222,7 +222,7 @@ impl AssistantMessageCard {
         &self.root
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn body_container(&self) -> &gtk4::Box {
         &self.body_container
     }
