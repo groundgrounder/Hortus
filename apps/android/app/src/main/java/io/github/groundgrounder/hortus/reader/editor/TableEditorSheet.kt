@@ -143,8 +143,11 @@ internal fun TableEditorSheet(
         pendingFocus = clamped
     }
 
+    // 工具栏动作始终作用于 `focused` 记录的当前单元格列；该状态只在单元格获得焦点或结构变更时更新，
+    // 点击操作栏按钮（会短暂移走文本焦点）不会丢失当前列，避免对齐/插列落到旧列上。
     fun setAlignment(alignment: TableColumnAlignment) {
-        val (updated, changed) = snapshotModel().settingAlignment(alignment, focused.column)
+        val targetColumn = model.clamped(focused).column
+        val (updated, changed) = snapshotModel().settingAlignment(alignment, targetColumn)
         if (changed) {
             model = updated
         }
@@ -237,6 +240,7 @@ internal fun TableEditorSheet(
         ) {
             Column(Modifier.fillMaxWidth()) {
                 TableActionBar(
+                    tablet = tablet,
                     canInsertRowAbove = !committing && model.canInsertRowAbove(safeFocus.row),
                     canInsertRowBelow = !committing && model.canInsertRowBelow(safeFocus.row),
                     canDeleteRow = !committing && model.canDeleteRow(safeFocus.row),
@@ -444,6 +448,7 @@ private fun computeEditorColumnWidths(
 
 @Composable
 private fun TableActionBar(
+    tablet: Boolean,
     canInsertRowAbove: Boolean,
     canInsertRowBelow: Boolean,
     canDeleteRow: Boolean,
@@ -464,6 +469,15 @@ private fun TableActionBar(
     onCancel: () -> Unit,
     onDone: () -> Unit,
 ) {
+    // 手机端（411 dp 竖屏）收窄图标槽宽与操作胶囊内边距，保证 9 枚行列/对齐图标在水平滚动容器
+    // 内完整可见并留出到右侧分割线的安全余量；Source 仍可滚动触达。平板保持原有宽松尺寸。
+    val glyphSize = if (tablet) 28.dp else 26.dp
+    val glyphDividerPadding = if (tablet) 1.dp else 0.dp
+    val rightDividerPadding = if (tablet) 2.dp else 1.dp
+    val primaryPillPadding = if (tablet) 10.dp else 8.dp
+    val secondaryPillPadding = if (tablet) 7.dp else 5.dp
+    val pillSpacing = if (tablet) 2.dp else 1.dp
+    val sourcePadding = if (tablet) 7.dp else 6.dp
     Row(
         Modifier
             .fillMaxWidth()
@@ -478,48 +492,56 @@ private fun TableActionBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(0.dp),
         ) {
-            TableGlyphButton(TableGlyph.ROW_ABOVE, R.string.editor_table_row_above, canInsertRowAbove, false, palette, onRowAbove)
-            TableGlyphButton(TableGlyph.ROW_BELOW, R.string.editor_table_row_below, canInsertRowBelow, false, palette, onRowBelow)
-            TableGlyphButton(TableGlyph.ROW_DELETE, R.string.editor_table_row_delete, canDeleteRow, false, palette, onRowDelete)
-            VerticalDivider(Modifier.height(18.dp).padding(horizontal = 1.dp), color = palette.rule)
-            TableGlyphButton(TableGlyph.COL_LEFT, R.string.editor_table_col_left, canInsertColLeft, false, palette, onColLeft)
-            TableGlyphButton(TableGlyph.COL_RIGHT, R.string.editor_table_col_right, canInsertColRight, false, palette, onColRight)
-            TableGlyphButton(TableGlyph.COL_DELETE, R.string.editor_table_col_delete, canDeleteCol, false, palette, onColDelete)
-            VerticalDivider(Modifier.height(18.dp).padding(horizontal = 1.dp), color = palette.rule)
+            TableGlyphButton(TableGlyph.ROW_ABOVE, glyphSize, R.string.editor_table_row_above, canInsertRowAbove, false, Role.Button, palette, onRowAbove)
+            TableGlyphButton(TableGlyph.ROW_BELOW, glyphSize, R.string.editor_table_row_below, canInsertRowBelow, false, Role.Button, palette, onRowBelow)
+            TableGlyphButton(TableGlyph.ROW_DELETE, glyphSize, R.string.editor_table_row_delete, canDeleteRow, false, Role.Button, palette, onRowDelete)
+            VerticalDivider(Modifier.height(18.dp).padding(horizontal = glyphDividerPadding), color = palette.rule)
+            TableGlyphButton(TableGlyph.COL_LEFT, glyphSize, R.string.editor_table_col_left, canInsertColLeft, false, Role.Button, palette, onColLeft)
+            TableGlyphButton(TableGlyph.COL_RIGHT, glyphSize, R.string.editor_table_col_right, canInsertColRight, false, Role.Button, palette, onColRight)
+            TableGlyphButton(TableGlyph.COL_DELETE, glyphSize, R.string.editor_table_col_delete, canDeleteCol, false, Role.Button, palette, onColDelete)
+            VerticalDivider(Modifier.height(18.dp).padding(horizontal = glyphDividerPadding), color = palette.rule)
+            // 三枚对齐按钮构成互斥选择组，使用 Role.Tab 让语义 selected 直接映射到无障碍 isSelected（与设置页分段选择一致）。
             TableGlyphButton(
                 TableGlyph.ALIGN_LEFT,
+                glyphSize,
                 R.string.editor_table_align_left,
                 enabled,
                 currentAlignment == TableColumnAlignment.LEFT,
+                Role.Tab,
                 palette,
             ) { onAlign(TableColumnAlignment.LEFT) }
             TableGlyphButton(
                 TableGlyph.ALIGN_CENTER,
+                glyphSize,
                 R.string.editor_table_align_center,
                 enabled,
                 currentAlignment == TableColumnAlignment.CENTER,
+                Role.Tab,
                 palette,
             ) { onAlign(TableColumnAlignment.CENTER) }
             TableGlyphButton(
                 TableGlyph.ALIGN_RIGHT,
+                glyphSize,
                 R.string.editor_table_align_right,
                 enabled,
                 currentAlignment == TableColumnAlignment.RIGHT,
+                Role.Tab,
                 palette,
             ) { onAlign(TableColumnAlignment.RIGHT) }
-            VerticalDivider(Modifier.height(18.dp).padding(horizontal = 1.dp), color = palette.rule)
-            TableSourceButton(enabled = enabled, palette = palette, onClick = onSource)
+            VerticalDivider(Modifier.height(18.dp).padding(horizontal = glyphDividerPadding), color = palette.rule)
+            TableSourceButton(enabled = enabled, padding = sourcePadding, palette = palette, onClick = onSource)
         }
-        VerticalDivider(Modifier.height(20.dp).padding(horizontal = 2.dp), color = palette.rule)
-        TableActionPill(R.string.reader_cancel, enabled = enabled, primary = false, palette = palette, onClick = onCancel)
-        Spacer(Modifier.width(2.dp))
-        TableActionPill(R.string.editor_done, enabled = enabled, primary = true, palette = palette, onClick = onDone)
+        VerticalDivider(Modifier.height(20.dp).padding(horizontal = rightDividerPadding), color = palette.rule)
+        TableActionPill(R.string.reader_cancel, enabled = enabled, primary = false, horizontalPadding = secondaryPillPadding, palette = palette, onClick = onCancel)
+        Spacer(Modifier.width(pillSpacing))
+        TableActionPill(R.string.editor_done, enabled = enabled, primary = true, horizontalPadding = primaryPillPadding, palette = palette, onClick = onDone)
     }
 }
 
 @Composable
 private fun TableSourceButton(
     enabled: Boolean,
+    padding: Dp,
     palette: ReaderPalette,
     onClick: () -> Unit,
 ) {
@@ -530,7 +552,7 @@ private fun TableSourceButton(
             .height(32.dp)
             .clip(RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 7.dp)
+            .padding(horizontal = padding)
             .semantics { contentDescription = label },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -550,6 +572,7 @@ private fun TableActionPill(
     labelRes: Int,
     enabled: Boolean,
     primary: Boolean,
+    horizontalPadding: Dp,
     palette: ReaderPalette,
     onClick: () -> Unit,
 ) {
@@ -572,7 +595,7 @@ private fun TableActionPill(
             .clip(shape)
             .background(bg)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = if (primary) 10.dp else 7.dp)
+            .padding(horizontal = horizontalPadding)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
@@ -589,9 +612,11 @@ private fun TableActionPill(
 @Composable
 private fun TableGlyphButton(
     glyph: TableGlyph,
+    slotSize: Dp,
     labelRes: Int,
     enabled: Boolean,
     active: Boolean,
+    role: Role,
     palette: ReaderPalette,
     onClick: () -> Unit,
 ) {
@@ -604,14 +629,14 @@ private fun TableGlyphButton(
     val bg = if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
     Box(
         Modifier
-            .size(28.dp)
+            .size(slotSize)
             .clip(RoundedCornerShape(8.dp))
             .background(bg)
             .semantics {
                 contentDescription = label
                 if (active) selected = true
             }
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+            .clickable(enabled = enabled, role = role, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.size(16.dp)) {

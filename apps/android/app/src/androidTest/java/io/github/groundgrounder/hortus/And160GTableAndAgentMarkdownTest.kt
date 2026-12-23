@@ -4,6 +4,8 @@ package io.github.groundgrounder.hortus
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.graphics.Point
+import android.graphics.Rect
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -14,6 +16,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
 import io.github.groundgrounder.hortus.agent.AgentKeyChange
 import io.github.groundgrounder.hortus.agent.AgentRuntimeSource
@@ -142,7 +145,9 @@ class And160GTableAndAgentMarkdownTest {
             instrumentation.waitForIdleSync()
 
             // Edit cell "Draft" -> "Done", capture clean focused editor state before adding a row.
-            checkNotNull(device.wait(Until.findObject(By.text("Draft")), 5_000)).click()
+            // Transient system clipboard/overlay windows or IME animation can swallow the first tap; retry
+            // until the Draft cell itself reports focus so toolbar alignment targets Status (column 1).
+            focusCellByText("Draft")
             SystemClock.sleep(450)
             instrumentation.waitForIdleSync()
             capture(if (tablet) "tablet-table-editor" else "phone-table-editor")
@@ -153,12 +158,15 @@ class And160GTableAndAgentMarkdownTest {
             SystemClock.sleep(300)
 
             // Switch current column (Status, index 1) alignment to right, then insert a row below.
-            val alignRightNode = checkNotNull(
-                device.wait(Until.findObject(By.desc(context.getString(R.string.editor_table_align_right))), 6_000),
-            ) { "Missing align right button" }
+            // Wait for the button bounds to settle fully inside the 411 dp phone toolbar (IME/scroll must not race the tap).
+            val alignRightDesc = context.getString(R.string.editor_table_align_right)
+            val alignRightNode = awaitStableDesc(R.string.editor_table_align_right)
             alignRightNode.click()
             instrumentation.waitForIdleSync()
-            SystemClock.sleep(250)
+            val selectedRight = checkNotNull(
+                device.wait(Until.findObject(By.desc(alignRightDesc).selected(true)), 3_000),
+            ) { "Align right button did not become selected; focused column did not stay on Status" }
+            assertTrue("Align right button should expose selected state", selectedRight.isSelected)
             clickDesc(R.string.editor_table_row_below)
             instrumentation.waitForIdleSync()
             // Type into the newly focused cell inside the inserted row (Status column of row 3).
@@ -228,9 +236,10 @@ class And160GTableAndAgentMarkdownTest {
                 device.wait(Until.findObject(By.desc(context.getString(R.string.editor_table_row_below))), 5_000),
             )
             var sourceBtn = device.wait(Until.findObject(By.desc(context.getString(R.string.editor_table_source))), 1_500)
-            if (sourceBtn == null) {
+            if (sourceBtn == null || !isFullyVisible(sourceBtn)) {
                 val barY = rowBelowBtn.visibleBounds.centerY()
                 device.swipe(device.displayWidth * 6 / 10, barY, device.displayWidth / 10, barY, 12)
+                instrumentation.waitForIdleSync()
                 sourceBtn = device.wait(Until.findObject(By.desc(context.getString(R.string.editor_table_source))), 4_000)
             }
             checkNotNull(sourceBtn) { "Missing Source button in table editor action bar" }.click()
@@ -383,6 +392,32 @@ class And160GTableAndAgentMarkdownTest {
         }.click()
     }
 
+    private fun awaitStableDesc(resId: Int, timeoutMs: Long = 6_000): UiObject2 {
+        val desc = context.getString(resId)
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var lastBounds: Rect? = null
+        var stableSamples = 0
+        while (SystemClock.elapsedRealtime() < deadline) {
+            instrumentation.waitForIdleSync()
+            val node = device.findObject(By.desc(desc))
+            if (node != null) {
+                val bounds = node.visibleBounds
+                val fullyVisible = bounds.width() > 0 && bounds.height() > 0 &&
+                    bounds.left >= 0 && bounds.top >= 0 &&
+                    bounds.right <= device.displayWidth && bounds.bottom <= device.displayHeight
+                stableSamples = if (fullyVisible && bounds == lastBounds) stableSamples + 1 else 0
+                lastBounds = bounds
+                if (fullyVisible && stableSamples >= 2) return node
+            } else {
+                lastBounds = null
+                stableSamples = 0
+            }
+            SystemClock.sleep(70)
+        }
+        fail("Control '$desc' did not settle fully inside the visible screen within ${timeoutMs}ms (lastBounds=$lastBounds)")
+        throw AssertionError("unreachable")
+    }
+
     private fun MainActivity.nativeEditor(): NativeEditor? {
         fun find(view: View): NativeEditor? {
             if (view is NativeEditor) return view
@@ -431,6 +466,42 @@ class And160GTableAndAgentMarkdownTest {
         if (!shouldCapture) return
         val folder = File(context.filesDir, "and160g-evidence").apply { mkdirs() }
         assertTrue(device.takeScreenshot(File(folder, "$name.png")))
+    }
+
+    private fun focusCellByText(text: String, timeoutMs: Long = 10_000): UiObject2 {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var lastState = "missing"
+        var attempt = 0
+        while (SystemClock.elapsedRealtime() < deadline) {
+            instrumentation.waitForIdleSync()
+            val node = device.findObject(By.text(text))
+            if (node != null) {
+                if (node.isFocused) return node
+                lastState = "bounds=${node.visibleBounds},focused=${node.isFocused},clickable=${node.isClickable},enabled=${node.isEnabled}"
+                if (isFullyVisible(node)) {
+                    // Cycle tap points inside the cell: a transient system clipboard pill (bottom-left)
+                    // or IME transition can swallow the center tap; the right-side point stays clear.
+                    val bounds = node.visibleBounds
+                    val point = when (attempt % 3) {
+                        0 -> Point(bounds.centerX(), bounds.centerY())
+                        1 -> Point(bounds.left + bounds.width() * 3 / 4, bounds.centerY())
+                        else -> Point(bounds.centerX(), bounds.top + bounds.height() / 3)
+                    }
+                    device.click(point.x, point.y)
+                }
+                attempt += 1
+            }
+            SystemClock.sleep(300)
+        }
+        fail("Cell '$text' did not gain focus within ${timeoutMs}ms ($lastState)")
+        throw AssertionError("unreachable")
+    }
+
+    private fun isFullyVisible(node: UiObject2): Boolean {
+        val bounds = node.visibleBounds
+        return bounds.width() > 0 && bounds.height() > 0 &&
+            bounds.left >= 0 && bounds.top >= 0 &&
+            bounds.right <= device.displayWidth && bounds.bottom <= device.displayHeight
     }
 
     private fun await(
