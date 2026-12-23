@@ -2,6 +2,7 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod api_session_bridge;
 pub mod cards;
 pub mod changes_panel;
 pub mod context_chips;
