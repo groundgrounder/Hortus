@@ -11,8 +11,13 @@ use crate::services::window_registry::WindowRegistry;
 use gtk4::gio;
 use gtk4::gio::prelude::*;
 use gtk4::glib;
-use hortus_config::{AgentProfile, EditableConfig, ExternalEditorConfig, ViewMode};
-use hortus_ffi::{CoreError, ExternalEditorConfigInfo, WorkspaceCore};
+use hortus_config::{
+    AgentProfile, AgentProxyConfig, ApiAgentProfile, EditableConfig, ExternalEditorConfig, ViewMode,
+};
+use hortus_ffi::{
+    AgentProxyMode, ApiAgentProfileInfo, ApiProviderFormat, CoreError, ExternalEditorConfigInfo,
+    WorkspaceCore,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
@@ -44,6 +49,7 @@ pub struct ConfigSnapshot {
     pub agent_args: Vec<String>,
     pub agent_profiles: Vec<AgentProfileSummary>,
     pub agent_profiles_full: Vec<AgentProfile>,
+    pub api_profiles: Vec<ApiAgentProfile>,
     pub agent_default_profile: Option<String>,
     pub external_editor: ExternalEditorConfig,
 }
@@ -62,6 +68,7 @@ impl Default for ConfigSnapshot {
             agent_args: Vec::new(),
             agent_profiles: Vec::new(),
             agent_profiles_full: Vec::new(),
+            api_profiles: Vec::new(),
             agent_default_profile: None,
             external_editor: ExternalEditorConfig::default(),
         }
@@ -118,16 +125,83 @@ impl From<&EditableConfig> for ConfigSnapshot {
                 })
                 .collect(),
             agent_profiles_full: info.agent_profiles.clone(),
+            api_profiles: Vec::new(),
             agent_default_profile: info.agent_default_profile.clone(),
             external_editor: ExternalEditorConfig::default(),
         }
     }
 }
 
+pub(crate) fn api_profile_from_info(info: ApiAgentProfileInfo) -> ApiAgentProfile {
+    let format = match info.format {
+        ApiProviderFormat::OpenAi => "openai",
+        ApiProviderFormat::Anthropic => "anthropic",
+    };
+    let proxy = info.proxy_mode.map(|mode| AgentProxyConfig {
+        mode: match mode {
+            AgentProxyMode::Follow => "follow",
+            AgentProxyMode::ForceDirect => "force_direct",
+            AgentProxyMode::ForceProxy => "force_proxy",
+        }
+        .to_string(),
+        url: info.proxy_url,
+        profile: info.proxy_profile,
+    });
+    ApiAgentProfile {
+        id: info.id,
+        name: info.name,
+        format: format.to_string(),
+        base_url: info.base_url,
+        model: info.model,
+        proxy,
+        reasoning_effort: info.reasoning_effort,
+        temperature: info.temperature,
+        max_tokens: info.max_tokens,
+        max_steps: info.max_steps,
+    }
+}
+
+pub(crate) fn api_profile_to_info(profile: &ApiAgentProfile) -> ApiAgentProfileInfo {
+    let format = match profile.format.as_str() {
+        "anthropic" => ApiProviderFormat::Anthropic,
+        _ => ApiProviderFormat::OpenAi,
+    };
+    let (proxy_mode, proxy_url, proxy_profile) = match profile.proxy.as_ref() {
+        Some(proxy) => {
+            let mode = match proxy.mode.as_str() {
+                "force_direct" => AgentProxyMode::ForceDirect,
+                "force_proxy" => AgentProxyMode::ForceProxy,
+                _ => AgentProxyMode::Follow,
+            };
+            (Some(mode), proxy.url.clone(), proxy.profile.clone())
+        }
+        None => (None, None, None),
+    };
+    ApiAgentProfileInfo {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        format,
+        base_url: profile.base_url.clone(),
+        model: profile.model.clone(),
+        proxy_mode,
+        proxy_url,
+        proxy_profile,
+        reasoning_effort: profile.reasoning_effort.clone(),
+        temperature: profile.temperature,
+        max_tokens: profile.max_tokens,
+        max_steps: profile.max_steps,
+    }
+}
+
 pub(crate) fn load_editable_config(
     core: &WorkspaceCore,
-) -> Result<(EditableConfig, ExternalEditorConfig), CoreError> {
+) -> Result<(EditableConfig, Vec<ApiAgentProfile>, ExternalEditorConfig), CoreError> {
     let info = core.editable_config_full()?;
+    let api_profiles = core
+        .api_agent_profiles()?
+        .into_iter()
+        .map(api_profile_from_info)
+        .collect();
     let editor = core
         .external_editor_config()
         .map(|editor| ExternalEditorConfig {
@@ -136,7 +210,22 @@ pub(crate) fn load_editable_config(
             args: editor.args,
         })
         .unwrap_or_default();
-    Ok((info, editor))
+    Ok((info, api_profiles, editor))
+}
+
+fn build_snapshot(
+    info: &EditableConfig,
+    api_profiles: Vec<ApiAgentProfile>,
+    external_editor: ExternalEditorConfig,
+) -> ConfigSnapshot {
+    let agent_configured =
+        !info.agent_profiles.is_empty() || !api_profiles.is_empty() || info.agent_configured;
+    ConfigSnapshot {
+        agent_configured,
+        api_profiles,
+        external_editor,
+        ..ConfigSnapshot::from(info)
+    }
 }
 
 pub(crate) fn editor_config_info(editor: ExternalEditorConfig) -> ExternalEditorConfigInfo {
@@ -168,9 +257,8 @@ pub struct ConfigService {
 impl ConfigService {
     pub fn new(core: Arc<WorkspaceCore>, windows: Arc<WindowRegistry>) -> Arc<Self> {
         let initial = load_editable_config(&core)
-            .map(|(info, external_editor)| ConfigSnapshot {
-                external_editor,
-                ..ConfigSnapshot::from(&info)
+            .map(|(info, api_profiles, external_editor)| {
+                build_snapshot(&info, api_profiles, external_editor)
             })
             .unwrap_or_default();
         Arc::new(Self {
@@ -302,42 +390,42 @@ impl ConfigService {
                 .await
                 .ok()
                 .and_then(Result::ok);
-            let Some((info, editor)) = loaded else {
+            let Some((info, api_profiles, editor)) = loaded else {
                 return;
             };
             let Some(svc) = svc_weak.upgrade() else {
                 return;
             };
             if svc.reload_generation.load(Ordering::Relaxed) == generation {
-                svc.apply_full_if_changed(&info, editor, false);
+                svc.apply_full_if_changed(&info, api_profiles, editor, false);
             }
         });
     }
 
     #[cfg(test)]
     pub fn apply_saved_full(&self, info: &EditableConfig) {
-        self.apply_full_if_changed(info, self.snapshot().external_editor, true);
+        let current = self.snapshot();
+        self.apply_full_if_changed(info, current.api_profiles, current.external_editor, true);
     }
 
     pub(crate) fn apply_saved_with_editor(
         &self,
         info: &EditableConfig,
+        api_profiles: Vec<ApiAgentProfile>,
         editor: ExternalEditorConfig,
     ) {
         self.reload_generation.fetch_add(1, Ordering::Relaxed);
-        self.apply_full_if_changed(info, editor, true);
+        self.apply_full_if_changed(info, api_profiles, editor, true);
     }
 
     fn apply_full_if_changed(
         &self,
         info: &EditableConfig,
+        api_profiles: Vec<ApiAgentProfile>,
         external_editor: ExternalEditorConfig,
         force_broadcast: bool,
     ) {
-        let next = ConfigSnapshot {
-            external_editor,
-            ..ConfigSnapshot::from(info)
-        };
+        let next = build_snapshot(info, api_profiles, external_editor);
         let changed = {
             let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
             if !force_broadcast && *guard == next {
@@ -365,7 +453,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshots_load_external_editor_fields() {
+    fn snapshots_load_external_editor_and_api_profiles() {
         let temp = tempfile::tempdir().unwrap();
         let core = WorkspaceCore::in_directories(
             temp.path().join("config").to_string_lossy().into_owned(),
@@ -375,12 +463,31 @@ mod tests {
         let core_path = core.editable_config_full().unwrap().config_path;
         std::fs::write(
             &core_path,
-            "[external_editor]\npreset = \"zed\"\ncommand = \"editor\"\nargs = [\"{file}:{line}\"]\n",
+            r#"[external_editor]
+preset = "zed"
+command = "editor"
+args = ["{file}:{line}"]
+
+[agent]
+default_profile = "ds"
+
+[[agent.api_profiles]]
+id = "ds"
+name = "DeepSeek"
+format = "openai"
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-flash"
+"#,
         )
         .unwrap();
         let service = ConfigService::new(core, Arc::new(WindowRegistry::new()));
+        let snap = service.snapshot();
+        assert!(snap.agent_configured);
+        assert_eq!(snap.api_profiles.len(), 1);
+        assert_eq!(snap.api_profiles[0].id, "ds");
+        assert_eq!(snap.api_profiles[0].model, "deepseek-flash");
         assert_eq!(
-            service.snapshot().external_editor,
+            snap.external_editor,
             ExternalEditorConfig {
                 preset: Some("zed".into()),
                 command: Some("editor".into()),
