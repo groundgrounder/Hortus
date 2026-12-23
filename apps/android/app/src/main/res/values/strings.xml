@@ -93,6 +93,16 @@
     <string name="editor_task">Task item</string>
     <string name="editor_quote">Block quote</string>
     <string name="editor_table">Table</string>
+    <string name="editor_table_row_above">Insert row above</string>
+    <string name="editor_table_row_below">Insert row below</string>
+    <string name="editor_table_row_delete">Delete row</string>
+    <string name="editor_table_col_left">Insert column left</string>
+    <string name="editor_table_col_right">Insert column right</string>
+    <string name="editor_table_col_delete">Delete column</string>
+    <string name="editor_table_align_left">Align left</string>
+    <string name="editor_table_align_center">Align center</string>
+    <string name="editor_table_align_right">Align right</string>
+    <string name="editor_table_source">Source</string>
     <string name="editor_math">Inline formula</string>
     <string name="editor_undo">Undo</string>
     <string name="editor_redo">Redo</string>
@@ -403,4 +413,5 @@
     <string name="agent_error_vault">Open a folder before starting a session.</string>
     <string name="agent_error_profile_changed">The API profiles changed. Open the profile again to edit it.</string>
     <string name="agent_error_local">The Agent request could not be completed.</string>
+    <string name="agent_code_copied">Copied</string>
 </resources>

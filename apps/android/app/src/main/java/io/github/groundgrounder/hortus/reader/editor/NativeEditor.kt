@@ -72,6 +72,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     var onValue: (TextFieldValue) -> Unit = {}
     var onHistory: (Boolean, Boolean) -> Unit = { _, _ -> }
     var onViewport: (Int, Int) -> Unit = { _, _ -> }
+    var onOpenTable: (EditorPreview.Table) -> Unit = {}
     private val history = EditorHistory()
 
     init {
@@ -294,6 +295,18 @@ internal class NativeEditor(context: Context) : EditText(context) {
         doOnPreDraw { if (!bringPointIntoView(range.start)) reportViewport() }
     }
 
+    fun currentSelection(): EditorSelection = selection()
+
+    fun openSourceAt(offset: Int) {
+        val clamped = offset.coerceIn(0, length())
+        // 从模态表格编辑器切回源码时清除输入法残留的 composing 标记（不删除任何字符），确保光标稳定落到表首。
+        editableText?.let(BaseInputConnection::removeComposingSpans)
+        requestFocus()
+        setSelection(clamped)
+        publish()
+        doOnPreDraw { bringPointIntoView(clamped) }
+    }
+
     fun format(action: MarkdownFormatAction) {
         if (!markdown || composition() != null) return
         val selection = selection().range()
@@ -497,6 +510,12 @@ internal class NativeEditor(context: Context) : EditText(context) {
                 performClick()
                 return true
             }
+            if (hit is MediaSpan && hit.preview is EditorPreview.Table && !sourceMode && text.getSpanStart(hit) >= 0) {
+                cancelNativeTouch(event)
+                onOpenTable(hit.preview)
+                performClick()
+                return true
+            }
             if ((hit is MediaSpan || hit is FrontmatterSummarySpan) && text.getSpanStart(hit) >= 0) {
                 val start = text.getSpanStart(hit)
                 cancelNativeTouch(event)
@@ -536,7 +555,9 @@ internal class NativeEditor(context: Context) : EditText(context) {
             val spanEnd = text.getSpanEnd(span)
             if (spanStart !in start until end) return@firstOrNull false
             val left = layout.getPrimaryHorizontal(spanStart)
-            val right = if (span is TaskCheckboxSpan || span is FrontmatterSummarySpan) {
+            val right = if (span is TaskCheckboxSpan || span is FrontmatterSummarySpan ||
+                (span is MediaSpan && span.preview.block)
+            ) {
                 left + span.getSize(paint, text, spanStart, spanEnd, null)
             } else if (spanEnd < end) layout.getPrimaryHorizontal(spanEnd) else layout.getLineRight(line)
             localX in minOf(left, right)..maxOf(left, right)

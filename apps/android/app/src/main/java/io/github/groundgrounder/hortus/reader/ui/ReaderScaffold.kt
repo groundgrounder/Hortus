@@ -106,9 +106,11 @@ private fun ReaderScaffold(
     var fileRequest by remember { mutableStateOf<FileRequest?>(null) }
     var phoneAgent by remember { mutableStateOf(false) }
     var editorFindOpen by remember { mutableStateOf(false) }
+    var tableOverlay by remember { mutableStateOf<(@Composable () -> Unit)?>(null) }
 
     LaunchedEffect(editState.active, editState.sessionId) {
         editorFindOpen = false
+        tableOverlay = null
     }
 
     if (DebugProbes.enabled) {
@@ -152,7 +154,8 @@ private fun ReaderScaffold(
         viewModel.toggleEditing()
     }
     val latestShortcutHandler by rememberUpdatedState<(GlobalShortcut) -> Boolean> { shortcut ->
-        val blockedByModal = viewModel.settingsOpen.value || newNoteState.open || editState.issue != null
+        val blockedByModal = viewModel.settingsOpen.value || newNoteState.open || editState.issue != null ||
+            tableOverlay != null
         when (shortcut) {
             GlobalShortcut.ESCAPE -> when (
                 resolveEscapeTarget(
@@ -269,6 +272,7 @@ private fun ReaderScaffold(
                     modifier = modifier.imePadding(),
                     findOpen = editorFindOpen,
                     onFindOpenChange = { editorFindOpen = it },
+                    onTableOverlayChange = { tableOverlay = it },
                 )
             }
         } else if (usesReadOnlySourceView(editing = false, content = content, sourceModeByPath = sourceModeByPath)) {
@@ -302,6 +306,7 @@ private fun ReaderScaffold(
             )
         }
         SnackbarHost(snackbarHost, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+        tableOverlay?.invoke()
     }
     if (knowledge.open) KnowledgeSheet(viewModel, knowledge)
     if (newNoteState.open) NewNoteDialog(viewModel, state, newNoteState)

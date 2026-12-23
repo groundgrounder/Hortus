@@ -59,6 +59,7 @@ private enum class FormatTool(
 @Composable
 internal fun EditorFormatBar(
     markdown: Boolean,
+    sourceMode: Boolean,
     value: TextFieldValue,
     editable: Boolean,
     canUndo: Boolean,
@@ -90,8 +91,9 @@ internal fun EditorFormatBar(
         ) {
             if (markdown) FormatTool.entries.forEach { tool ->
                 val active = context?.let(tool.active) == true
+                val opensExistingTable = tool == FormatTool.TABLE && context?.table == true && !sourceMode
                 val enabled = editable && context?.formattingDisabled != true &&
-                    (!tool.block || context?.blockFormattingDisabled != true)
+                    (!tool.block || context?.blockFormattingDisabled != true || opensExistingTable)
                 ToolButton(tool.title, tool.glyph, enabled, active, tool == FormatTool.ITALIC) { format(tool.action) }
             }
             ToolButton(R.string.editor_undo, "↶", canUndo, onClick = undo)

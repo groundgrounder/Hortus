@@ -151,11 +151,12 @@ class AgentApiTest {
     @Test
     fun rendersStreamingMarkdownWithoutWebContent() {
         val blocks = agentMarkdownBlocks("# Heading\n\nA **bold** and *italic* `inline` example.\n\n- First\n\n```kt\nprintln(1)")
-        assertEquals(1, blocks[0].heading)
-        assertEquals("A bold and italic inline example.", agentInlineMarkdown(blocks[1].text).text)
-        assertEquals(3, agentInlineMarkdown(blocks[1].text).spanStyles.size)
-        assertEquals("• First", blocks[2].text)
-        assertEquals(AgentMarkdownBlock("println(1)", code = true), blocks[3])
+        assertEquals(AgentMarkdownBlock.Heading("Heading", level = 1), blocks[0])
+        val textBlock = blocks[1] as AgentMarkdownBlock.Text
+        assertEquals("A bold and italic inline example.", agentInlineMarkdown(textBlock.text).text)
+        assertEquals(3, agentInlineMarkdown(textBlock.text).spanStyles.size)
+        assertEquals(AgentMarkdownBlock.ListItem("• First"), blocks[2])
+        assertEquals(AgentMarkdownBlock.CodeBlock("println(1)", language = "kt"), blocks[3])
     }
 
     private fun profile(base: String) = ApiAgentProfileInfo(

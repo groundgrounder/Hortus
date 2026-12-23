@@ -93,6 +93,16 @@
     <string name="editor_task">任务项</string>
     <string name="editor_quote">引用</string>
     <string name="editor_table">表格</string>
+    <string name="editor_table_row_above">上方插入行</string>
+    <string name="editor_table_row_below">下方插入行</string>
+    <string name="editor_table_row_delete">删除行</string>
+    <string name="editor_table_col_left">左侧插入列</string>
+    <string name="editor_table_col_right">右侧插入列</string>
+    <string name="editor_table_col_delete">删除列</string>
+    <string name="editor_table_align_left">左对齐</string>
+    <string name="editor_table_align_center">居中对齐</string>
+    <string name="editor_table_align_right">右对齐</string>
+    <string name="editor_table_source">源码</string>
     <string name="editor_math">行内公式</string>
     <string name="editor_undo">撤销</string>
     <string name="editor_redo">重做</string>
@@ -403,4 +413,5 @@
     <string name="agent_error_vault">请先打开文件夹。</string>
     <string name="agent_error_profile_changed">API 配置档已变更，请重新打开后编辑。</string>
     <string name="agent_error_local">无法完成 Agent 请求。</string>
+    <string name="agent_code_copied">已复制</string>
 </resources>

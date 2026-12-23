@@ -114,10 +114,11 @@ private class CellMathSpan(
     }
 }
 
-private data class TableLayout(
+internal data class TableLayout(
     val layouts: List<StaticLayout>,
     val rowHeights: List<Float>,
     val totalHeight: Float,
+    val totalWidth: Float,
 )
 
 @Composable
@@ -168,8 +169,7 @@ internal fun TableBlockView(
             )
         }
     }
-    val columns = remember(media.columns) { media.columns.map { it.toFloat() } }
-    val totalTableWidthPx = remember(columns) { columns.sum() }
+    val totalTableWidthPx = prepared.totalWidth
     val needsHorizontalScroll = totalTableWidthPx > contentWidth.toFloat()
     val tableWidthDp = with(composeDensity) { max(contentWidth.toFloat(), totalTableWidthPx).toDp() }
     val tableHeightDp = with(composeDensity) { prepared.totalHeight.toDp() }
@@ -187,43 +187,15 @@ internal fun TableBlockView(
                     Modifier.fillMaxWidth().height(tableHeightDp)
                 },
             ) {
-                var y = 0f
-                val headerRows = 1
-                var row = 0
-                for (heightPx in prepared.rowHeights) {
-                    if (row < headerRows) {
-                        drawRect(
-                            color = palette.codeBackground.copy(alpha = 0.55f),
-                            topLeft = Offset(0f, y),
-                            size = Size(this.size.width, heightPx),
-                        )
-                    }
-                    var x = 0f
-                    for (column in columns.indices) {
-                        val index = row * columns.size + column
-                        val layout = prepared.layouts.getOrNull(index) ?: continue
-                        drawIntoCanvas { canvas ->
-                            canvas.nativeCanvas.save()
-                            val alignment = media.alignments.getOrNull(column)?.toInt() ?: 0
-                            val available = max(0f, columns[column] - 20f * density)
-                            val offset = when (alignment) {
-                                1 -> (available - layout.width) / 2f
-                                2 -> available - layout.width
-                                else -> 0f
-                            }
-                            canvas.nativeCanvas.translate(x + 10f * density + offset, y + 8f * density)
-                            layout.draw(canvas.nativeCanvas)
-                            canvas.nativeCanvas.restore()
-                        }
-                        x += columns[column]
-                    }
-                    y += heightPx
-                    drawRect(
-                        color = palette.rule,
-                        topLeft = Offset(0f, y - max(0.5f, density / 2)),
-                        size = Size(this.size.width, max(0.5f, density / 2)),
+                drawIntoCanvas { canvas ->
+                    drawTable(
+                        canvas = canvas.nativeCanvas,
+                        media = media,
+                        tableLayout = prepared,
+                        palette = palette,
+                        density = density,
+                        drawWidth = this.size.width,
                     )
-                    row += 1
                 }
             }
         }
@@ -237,9 +209,57 @@ internal fun TableBlockView(
     }
 }
 
-private fun cellMathKey(formula: MathBlock): String = "${formula.displayStart}:${formula.latex}:${formula.style}"
+internal fun cellMathKey(formula: MathBlock): String = "${formula.displayStart}:${formula.latex}:${formula.style}"
 
-private fun buildTable(
+internal fun drawTable(
+    canvas: android.graphics.Canvas,
+    media: MediaBlock,
+    tableLayout: TableLayout,
+    palette: ReaderPalette,
+    density: Float,
+    drawWidth: Float,
+) {
+    val columns = media.columns.map { it.toFloat() }
+    val headerPaint = Paint().apply {
+        color = palette.codeBackground.copy(alpha = 0.55f).toArgbCompat()
+        style = Paint.Style.FILL
+    }
+    val rulePaint = Paint().apply {
+        color = palette.ruleArgb
+        style = Paint.Style.FILL
+    }
+    val ruleThickness = max(0.5f, density / 2f)
+    var y = 0f
+    val headerRows = 1
+    var row = 0
+    for (heightPx in tableLayout.rowHeights) {
+        if (row < headerRows) {
+            canvas.drawRect(0f, y, drawWidth, y + heightPx, headerPaint)
+        }
+        var x = 0f
+        for (column in columns.indices) {
+            val index = row * columns.size + column
+            val layout = tableLayout.layouts.getOrNull(index) ?: continue
+            canvas.save()
+            val alignment = media.alignments.getOrNull(column)?.toInt() ?: 0
+            val available = max(0f, columns[column] - 20f * density)
+            val offset = when (alignment) {
+                1 -> (available - layout.width) / 2f
+                2 -> available - layout.width
+                else -> 0f
+            }
+            canvas.translate(x + 10f * density + offset, y + 8f * density)
+            layout.draw(canvas)
+            canvas.restore()
+            x += columns[column]
+        }
+        y += heightPx
+        canvas.drawRect(0f, y - ruleThickness, drawWidth, y, rulePaint)
+        row += 1
+    }
+}
+
+internal fun buildTable(
     media: MediaBlock,
     size: Float,
     palette: ReaderPalette,
@@ -291,7 +311,7 @@ private fun buildTable(
             rowHeights[row] = max(rowHeights[row], layout.height.toFloat() + 16f * density)
         }
     }
-    return TableLayout(layouts, rowHeights.toList(), rowHeights.sum())
+    return TableLayout(layouts, rowHeights.toList(), rowHeights.sum(), columns.sum())
 }
 
 private fun applyCellRun(

@@ -12,8 +12,10 @@ import io.github.groundgrounder.hortus.core.model.NoteContent
 import io.github.groundgrounder.hortus.core.syntaxLanguageForPath
 import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
 import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
+import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 import io.github.groundgrounder.hortus.reader.render.PreparedMath
 import io.github.groundgrounder.hortus.reader.render.diagramUnitScale
+import io.github.groundgrounder.hortus.reader.ui.cellMathKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -31,6 +33,7 @@ internal data class EditorAnalysis(
     val fencedBlocks: List<FencedCodeBlock> = emptyList(),
     val callouts: List<CalloutBlock> = emptyList(),
     val codeRuns: List<PlainRun> = emptyList(),
+    val tables: List<MediaBlock> = emptyList(),
 ) {
     val mathRanges: List<SourceRange> = math.map { it.sourceRange() }
 }
@@ -105,19 +108,26 @@ internal class EditorAnalyzer(
                 }
             }
         } else emptyList()
+        val mediaBlocks = if (showMedia && width > 0) {
+            session.mediaBlocks(width.toDouble(), bodySize.toDouble())
+        } else {
+            emptyList()
+        }
+        val images = mediaBlocks.filter { it.imagePath.isNotEmpty() }
+        val tables = mediaBlocks.filter { it.columns.isNotEmpty() && it.rows > 0uL }
         return EditorAnalysis(
             text,
             projection,
             if (plain) PlainTextStyles.runs(text, language, extension) else emptyList(),
             if (showMedia) session.mathBlocks() else emptyList(),
-            if (showMedia && width > 0) session.mediaBlocks(width.toDouble(), bodySize.toDouble())
-                .filter { it.imagePath.isNotEmpty() } else emptyList(),
+            images,
             if (showMedia) diagramBlocks(text) else emptyList(),
             styleRevision?.toLong() ?: 0L,
             frontmatter = frontmatter,
             fencedBlocks = fencedBlocks,
             callouts = callouts,
             codeRuns = codeRuns,
+            tables = tables,
         )
     }
 }
@@ -139,6 +149,14 @@ internal sealed interface EditorPreview {
     data class Diagram(override val range: SourceRange, val scene: SceneData) : EditorPreview {
         override val block = true
     }
+
+    data class Table(
+        override val range: SourceRange,
+        val media: MediaBlock,
+        val math: Map<String, MathRenderResult> = emptyMap(),
+    ) : EditorPreview {
+        override val block = true
+    }
 }
 
 private fun MathBlock.sourceRange() = SourceRange(sourceStart.toInt(), (sourceStart + sourceLength).toInt())
@@ -154,6 +172,7 @@ internal suspend fun prepareEditorPreviews(
 ): List<EditorPreview> = withContext(Dispatchers.Default) {
     val formulas = renderBridge.prepareMath(analysis.math, bodySize)
     val byteOffsets = if (analysis.diagrams.isNotEmpty()) utf8Offsets(analysis.text) else emptyMap()
+    val tableFontSize = bodySize * 0.94f
     buildList {
         analysis.math.zip(formulas).forEach { (block, result) ->
             add(EditorPreview.Math(block.sourceRange(), block.block, result.prepared))
@@ -164,6 +183,26 @@ internal suspend fun prepareEditorPreviews(
             if (bitmap != null) {
                 add(EditorPreview.Image(SourceRange(image.sourceStart.toInt(), (image.sourceStart + image.sourceLength).toInt()), bitmap))
             }
+        }
+        for (table in analysis.tables) {
+            coroutineContext.ensureActive()
+            val range = TableModel.previewRange(
+                analysis.text,
+                table.sourceStart.toInt(),
+                table.sourceLength.toInt(),
+            ) ?: continue
+            val tableFormulas = table.cells.flatMap { it.math }
+            val mathMap = if (tableFormulas.isNotEmpty()) {
+                val values = renderBridge.prepareMath(tableFormulas, tableFontSize)
+                buildMap {
+                    tableFormulas.forEachIndexed { idx, formula ->
+                        values.getOrNull(idx)?.let { put(cellMathKey(formula), it) }
+                    }
+                }
+            } else {
+                emptyMap()
+            }
+            add(EditorPreview.Table(range, table, mathMap))
         }
         val unitScale = diagramUnitScale(bodySize, density)
         val layoutWidth = (width / unitScale).toDouble()

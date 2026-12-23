@@ -8,10 +8,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -23,6 +25,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.core.DocumentSession
+import io.github.groundgrounder.hortus.core.MarkdownFormatAction
 import io.github.groundgrounder.hortus.core.model.NoteContent
 import io.github.groundgrounder.hortus.core.settings.ReaderFont
 import io.github.groundgrounder.hortus.reader.model.EditState
@@ -34,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -48,6 +52,7 @@ internal fun EditorPane(
     modifier: Modifier,
     findOpen: Boolean = false,
     onFindOpenChange: (Boolean) -> Unit = {},
+    onTableOverlayChange: ((@Composable () -> Unit)?) -> Unit = {},
 ) {
     val settings by viewModel.appSettings.collectAsStateWithLifecycle()
     val markdown = !content.isMmd && !content.isPlainText
@@ -65,6 +70,9 @@ internal fun EditorPane(
     var replacement by remember { mutableStateOf("") }
     var resultIndex by remember { mutableStateOf(0) }
     var wasFindOpen by remember { mutableStateOf(findOpen) }
+    var activeTable by remember { mutableStateOf<TableEditorSession?>(null) }
+    var committingTable by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val currentText = edit.field.text
     val matches = remember(currentText, query, findOpen) {
         if (findOpen) EditorCommands.matches(currentText, query) else emptyList()
@@ -73,10 +81,117 @@ internal fun EditorPane(
         if (wasFindOpen && !findOpen) editor?.requestFocus()
         wasFindOpen = findOpen
     }
+    LaunchedEffect(edit.sourceMode, edit.sessionId) {
+        if (edit.sourceMode) activeTable = null
+    }
+    LaunchedEffect(editor, activeTable != null) {
+        val view = editor ?: return@LaunchedEffect
+        val open = activeTable != null
+        view.isCursorVisible = !open
+        if (open) view.clearFocus()
+    }
     val index = if (matches.isEmpty()) -1 else resultIndex.coerceIn(matches.indices)
     val density = LocalDensity.current
     val gutter = with(density) { 24.dp.roundToPx() }
     val canChange = edit.field.composition == null && !edit.saving
+
+    fun openTableAtRange(view: NativeEditor, rawRange: SourceRange) {
+        val text = view.text.toString()
+        val parsed = TableModel.locateAndParse(text, rawRange) ?: return
+        val (fullRange, model) = parsed
+        activeTable = TableEditorSession(
+            range = fullRange,
+            model = model,
+            originalSlice = text.substring(fullRange.start, fullRange.end),
+        )
+    }
+
+    fun handleFormatAction(action: MarkdownFormatAction) {
+        val view = editor ?: return
+        if (action == MarkdownFormatAction.TABLE && markdown && !edit.sourceMode) {
+            val text = view.text.toString()
+            val caret = view.currentSelection().start
+            val existing = TableModel.findTableAtOffset(text, caret)
+            if (existing != null) {
+                val (fullRange, model) = existing
+                activeTable = TableEditorSession(
+                    range = fullRange,
+                    model = model,
+                    originalSlice = text.substring(fullRange.start, fullRange.end),
+                )
+                return
+            }
+            view.format(action)
+            val updatedText = view.text.toString()
+            val updatedCaret = view.currentSelection().start
+            val inserted = TableModel.findTableAtOffset(updatedText, updatedCaret)
+            if (inserted != null) {
+                val (fullRange, model) = inserted
+                activeTable = TableEditorSession(
+                    range = fullRange,
+                    model = model,
+                    originalSlice = updatedText.substring(fullRange.start, fullRange.end),
+                )
+            }
+            return
+        }
+        view.format(action)
+    }
+
+    fun commitTable(session: TableEditorSession, updatedModel: TableModel) {
+        if (committingTable) return
+        val view = editor ?: run {
+            activeTable = null
+            return
+        }
+        val originalText = view.text.toString()
+        if (session.range.end > originalText.length ||
+            originalText.substring(session.range.start, session.range.end) != session.originalSlice
+        ) {
+            activeTable = null
+            return
+        }
+        val serialized = updatedModel.serialize()
+        committingTable = true
+        scope.launch {
+            try {
+                val finalReplacement = reconcileTableWithSession(
+                    viewModel = viewModel,
+                    content = content,
+                    originalText = originalText,
+                    tableRange = session.range,
+                    serialized = serialized,
+                )
+                val latestText = view.text.toString()
+                if (finalReplacement != session.originalSlice &&
+                    session.range.end <= latestText.length &&
+                    latestText.substring(session.range.start, session.range.end) == session.originalSlice
+                ) {
+                    val sel = view.currentSelection()
+                    val delta = finalReplacement.length - session.range.length
+                    val newDocLen = latestText.length + delta
+                    val nextSelection = when {
+                        sel.end <= session.range.start -> sel
+                        sel.start >= session.range.end ->
+                            EditorSelection((sel.start + delta).coerceIn(0, newDocLen), (sel.end + delta).coerceIn(0, newDocLen))
+                        else -> {
+                            val after = session.range.start + finalReplacement.length
+                            val target = if (after < newDocLen && latestText.getOrNull(session.range.end) == '\n') {
+                                after + 1
+                            } else {
+                                after
+                            }.coerceIn(0, newDocLen)
+                            EditorSelection(target)
+                        }
+                    }
+                    view.replace(session.range, finalReplacement, nextSelection)
+                }
+            } finally {
+                committingTable = false
+                activeTable = null
+            }
+        }
+    }
 
     fun findAt(target: Int) {
         if (matches.isEmpty()) return
@@ -174,6 +289,7 @@ internal fun EditorPane(
                         onValue = viewModel::updateEditText
                         onHistory = { undo, redo -> canUndo = undo; canRedo = redo }
                         onViewport = { offset, offsetPx -> viewModel.updateEditorAnchor(edit.sessionId, offset, offsetPx) }
+                        onOpenTable = { preview -> openTableAtRange(this, preview.range) }
                         contentDescription = context.getString(R.string.editor_body)
                         install(edit.field, edit.initialOffset, edit.initialOffsetPx)
                         editor = this
@@ -203,14 +319,83 @@ internal fun EditorPane(
         }
         LaunchedEffect(editor, matches, index) { editor?.setSearch(matches, index) }
         EditorFormatBar(
-            markdown = markdown, value = edit.field, editable = canChange,
+            markdown = markdown, sourceMode = edit.sourceMode, value = edit.field, editable = canChange,
             canUndo = canChange && canUndo, canRedo = canChange && canRedo,
             searchOpen = findOpen, saving = edit.saving, dirty = edit.dirty,
-            format = { editor?.format(it) }, undo = { editor?.undo() }, redo = { editor?.redo() },
+            format = ::handleFormatAction, undo = { editor?.undo() }, redo = { editor?.redo() },
             find = {
                 onFindOpenChange(!findOpen)
             },
         )
+    }
+    val latestOnTableOverlay by rememberUpdatedState(onTableOverlayChange)
+    val tableOverlayContent: (@Composable () -> Unit)? = activeTable?.let { session ->
+        {
+            TableEditorSheet(
+                initialModel = session.model,
+                palette = palette,
+                tablet = tablet,
+                committing = committingTable,
+                onCommit = { updated -> commitTable(session, updated) },
+                onSource = {
+                    activeTable = null
+                    editor?.let { view ->
+                        view.isCursorVisible = true
+                        view.post { view.openSourceAt(session.range.start) }
+                    }
+                },
+                onCancel = {
+                    if (!committingTable) activeTable = null
+                },
+            )
+        }
+    }
+    DisposableEffect(activeTable, committingTable, palette, tablet) {
+        latestOnTableOverlay(tableOverlayContent)
+        onDispose {}
+    }
+    DisposableEffect(Unit) {
+        onDispose { latestOnTableOverlay(null) }
+    }
+}
+
+private suspend fun reconcileTableWithSession(
+    viewModel: ReaderViewModel,
+    content: NoteContent,
+    originalText: String,
+    tableRange: SourceRange,
+    serialized: String,
+): String = withContext(Dispatchers.IO) {
+    val candidate = originalText.replaceRange(tableRange.start, tableRange.end, serialized)
+    val tempSession = try {
+        viewModel.openEditorDocument(content)
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
+        null
+    } ?: return@withContext serialized
+    try {
+        val initial = tempSession.initial().text.orEmpty()
+        if (initial != candidate) {
+            val (diffRange, diffValue) = EditorCommands.difference(initial, candidate)
+            tempSession.replace(diffRange.start.toULong(), diffRange.length.toULong(), diffValue)
+        }
+        val patch = tempSession.alignTable(tableRange.start.toULong()) ?: return@withContext serialized
+        val patchStart = patch.start.toInt()
+        val patchEnd = (patch.start + patch.length).toInt()
+        val expectedEnd = tableRange.start + serialized.length
+        if (patchStart == tableRange.start && patchEnd >= expectedEnd && patchEnd <= candidate.length) {
+            val alignedFull = candidate.replaceRange(patchStart, patchEnd, patch.replacement)
+            val sliceEnd = (expectedEnd + (alignedFull.length - candidate.length))
+                .coerceIn(tableRange.start, alignedFull.length)
+            alignedFull.substring(tableRange.start, sliceEnd)
+        } else {
+            serialized
+        }
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
+        serialized
+    } finally {
+        tempSession.close()
     }
 }
 

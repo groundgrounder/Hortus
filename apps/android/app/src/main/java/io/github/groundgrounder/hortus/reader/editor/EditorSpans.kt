@@ -17,6 +17,9 @@ import androidx.compose.ui.graphics.toArgb
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.render.SceneRenderer
 import io.github.groundgrounder.hortus.reader.render.previewDrawZoom
+import io.github.groundgrounder.hortus.reader.ui.TableLayout
+import io.github.groundgrounder.hortus.reader.ui.buildTable
+import io.github.groundgrounder.hortus.reader.ui.drawTable
 import io.github.groundgrounder.hortus.reader.ui.headingScale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -401,16 +404,26 @@ internal class MediaSpan(
     private val foreground: Int,
     private val unitScale: Float = 1f,
     private val blockPaddingPx: Int = 0,
+    private val palette: ReaderPalette? = null,
+    bodySize: Float = 0f,
+    private val density: Float = 1f,
 ) : ReplacementSpan(), EditorSpan {
+    private val tableLayout: TableLayout? = if (preview is EditorPreview.Table && palette != null && bodySize > 0f) {
+        buildTable(preview.media, bodySize * 0.94f, palette, density, preview.math)
+    } else {
+        null
+    }
     private val width: Float = when (preview) {
         is EditorPreview.Math -> preview.prepared?.width ?: 1f
         is EditorPreview.Diagram -> preview.scene.width.toFloat()
         is EditorPreview.Image -> preview.bitmap.width.toFloat()
+        is EditorPreview.Table -> tableLayout?.totalWidth ?: 1f
     }.coerceAtLeast(1f)
     private val height: Float = when (preview) {
         is EditorPreview.Math -> preview.prepared?.height ?: 1f
         is EditorPreview.Diagram -> preview.scene.height.toFloat()
         is EditorPreview.Image -> preview.bitmap.height.toFloat()
+        is EditorPreview.Table -> tableLayout?.totalHeight ?: 1f
     }.coerceAtLeast(1f)
     val drawScale: Float = mediaDrawScale(preview, width, availableWidth, unitScale)
     private val descent = (preview as? EditorPreview.Math)?.prepared?.descent?.times(drawScale) ?: 0f
@@ -436,7 +449,11 @@ internal class MediaSpan(
     }
 
     override fun draw(canvas: Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int, y: Int, bottom: Int, paint: Paint) {
-        val centered = if (preview.block) (availableWidth - width * drawScale) / 2f else 0f
+        val centered = if (preview.block && preview !is EditorPreview.Table) {
+            (availableWidth - width * drawScale) / 2f
+        } else {
+            0f
+        }
         val topY = y + descent - height * drawScale
         when (preview) {
             is EditorPreview.Diagram -> SceneRenderer.draw(
@@ -460,6 +477,16 @@ internal class MediaSpan(
                 canvas.scale(drawScale, drawScale)
                 val bounds = RectF(0f, 0f, width, height)
                 canvas.drawBitmap(preview.bitmap, null, bounds, Paint(Paint.FILTER_BITMAP_FLAG))
+                canvas.restore()
+            }
+            is EditorPreview.Table -> {
+                val layout = tableLayout ?: return
+                val colors = palette ?: return
+                val drawWidth = if (drawScale < 1f) width else maxOf(width, availableWidth.toFloat())
+                canvas.save()
+                canvas.translate(x, topY)
+                canvas.scale(drawScale, drawScale)
+                drawTable(canvas, preview.media, layout, colors, density, drawWidth)
                 canvas.restore()
             }
         }

@@ -290,8 +290,20 @@ internal class ProjectionSpans(
             if (range.length > 0 && replacements.none(range::overlaps)) {
                 val firstLine = projection.lineAt(preview.range.start) == line
                 add(
-                    if (firstLine) MediaSpan(preview, width, palette.textArgb, unitScale, blockMediaPaddingPx)
-                    else ZeroWidthHiddenSpan(),
+                    if (firstLine) {
+                        MediaSpan(
+                            preview = preview,
+                            availableWidth = width,
+                            foreground = palette.textArgb,
+                            unitScale = unitScale,
+                            blockPaddingPx = blockMediaPaddingPx,
+                            palette = palette,
+                            bodySize = bodySize,
+                            density = density,
+                        )
+                    } else {
+                        ZeroWidthHiddenSpan()
+                    },
                     range,
                 )
                 replacements.add(range)
