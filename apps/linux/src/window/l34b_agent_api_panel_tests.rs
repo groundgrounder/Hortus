@@ -8,7 +8,7 @@
 
 use crate::agent::api_session_bridge::{ApiStagingDir, extract_initial_messages};
 use crate::agent::history_popover::{adapter_display_name, is_history_item_recoverable};
-use crate::agent::panel::{AgentPanel, AgentPanelCallbacks};
+use crate::agent::panel::{AgentPanel, AgentPanelCallbacks, background_work_pending};
 use crate::agent::session_controller::{PanelSessionPhase, live_agent_session_threads};
 use crate::agent::transcript::{PersistedTranscript, TRANSCRIPT_VERSION, TranscriptEntry};
 use crate::core::CliOptions;
@@ -23,6 +23,7 @@ use gtk4::gio;
 use gtk4::prelude::*;
 use hortus_config::{AgentProfile, AgentProxyConfig, ApiAgentProfile};
 use hortus_ffi::{ApiAgentRuntimeHandle, ApiHistoryMessageInfo, CoreError, WorkspaceCore};
+use hortus_history::SessionState;
 use libadwaita as adw;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -189,7 +190,7 @@ fn l34b_zero_key_reads_idle_controls_and_live_switching() {
     run_on_gtk_test_thread(
         "l34b_zero_key_reads_idle_controls_and_live_switching",
         || {
-            let _log_guard = GtkLogGuard::install();
+            let log_guard = GtkLogGuard::install();
             let tmp = tempfile::tempdir().unwrap();
             let (core, vault) = make_core_and_vault(&tmp);
             let secrets = Arc::new(InMemoryApiSecretStore::new());
@@ -336,6 +337,7 @@ fn l34b_zero_key_reads_idle_controls_and_live_switching() {
             drop(panel);
             assert!(pump_until(2000, || live_agent_session_threads() == 0));
             assert_eq!(weak.strong_count(), 0);
+            log_guard.assert_zero_warnings("l34b_zero_key_reads_idle_controls_and_live_switching");
         },
     );
 }
@@ -345,7 +347,7 @@ fn l34b_refresh_models_updates_cache_and_cancels_on_connection_change() {
     run_on_gtk_test_thread(
         "l34b_refresh_models_updates_cache_and_cancels_on_connection_change",
         || {
-            let _log_guard = GtkLogGuard::install();
+            let log_guard = GtkLogGuard::install();
             let tmp = tempfile::tempdir().unwrap();
             let (core, vault) = make_core_and_vault(&tmp);
             let secrets = Arc::new(InMemoryApiSecretStore::new());
@@ -413,6 +415,9 @@ fn l34b_refresh_models_updates_cache_and_cancels_on_connection_change() {
             panel.teardown();
             drop(panel);
             assert!(pump_until(1500, || live_agent_session_threads() == 0));
+            log_guard.assert_zero_warnings(
+                "l34b_refresh_models_updates_cache_and_cancels_on_connection_change",
+            );
         },
     );
 }
@@ -422,7 +427,7 @@ fn l34b_missing_key_guard_local_empty_key_and_staging_cleanup() {
     run_on_gtk_test_thread(
         "l34b_missing_key_guard_local_empty_key_and_staging_cleanup",
         || {
-            let _log_guard = GtkLogGuard::install();
+            let log_guard = GtkLogGuard::install();
             let tmp = tempfile::tempdir().unwrap();
             let (core, vault) = make_core_and_vault(&tmp);
             let secrets = Arc::new(InMemoryApiSecretStore::new());
@@ -507,6 +512,8 @@ fn l34b_missing_key_guard_local_empty_key_and_staging_cleanup() {
             panel.teardown();
             drop(panel);
             assert!(pump_until(2000, || live_agent_session_threads() == 0));
+            log_guard
+                .assert_zero_warnings("l34b_missing_key_guard_local_empty_key_and_staging_cleanup");
         },
     );
 }
@@ -516,7 +523,7 @@ fn l34b_full_turn_tool_approval_readonly_hotswitch_cancel_and_history_resume() {
     run_on_gtk_test_thread(
         "l34b_full_turn_tool_approval_readonly_hotswitch_cancel_and_history_resume",
         || {
-            let _log_guard = GtkLogGuard::install();
+            let log_guard = GtkLogGuard::install();
             let tmp = tempfile::tempdir().unwrap();
             let (core, vault) = make_core_and_vault(&tmp);
             let secrets = Arc::new(InMemoryApiSecretStore::new());
@@ -672,6 +679,597 @@ fn l34b_full_turn_tool_approval_readonly_hotswitch_cancel_and_history_resume() {
             drop(panel);
             assert!(pump_until(2000, || live_agent_session_threads() == 0));
             assert_eq!(weak.strong_count(), 0);
+            log_guard.assert_zero_warnings(
+                "l34b_full_turn_tool_approval_readonly_hotswitch_cancel_and_history_resume",
+            );
+        },
+    );
+}
+
+#[test]
+fn l34b_api_approval_deny_blocks_write_and_settles_ready() {
+    run_on_gtk_test_thread(
+        "l34b_api_approval_deny_blocks_write_and_settles_ready",
+        || {
+            let log_guard = GtkLogGuard::install();
+            let tmp = tempfile::tempdir().unwrap();
+            let (core, vault) = make_core_and_vault(&tmp);
+            let welcome = Path::new(&vault).join("Welcome.md");
+            let original = fs::read_to_string(&welcome).unwrap();
+            let secrets = Arc::new(InMemoryApiSecretStore::new());
+            secrets.save_key("ds", "sk-test-deny").unwrap();
+            let cache = ApiModelsCache::in_memory();
+            let script = json!([
+                {
+                    "body": openai_tool_call_sse(
+                        "call_deny_1",
+                        "write_note",
+                        &json!({"path": "Welcome.md", "content": "# Denied\n\nShould not be written.\n"}),
+                        None,
+                        None,
+                    )
+                },
+                {
+                    "body": openai_text_sse("Write denied; nothing changed.", None)
+                }
+            ]);
+            let factory = ScriptedApiRuntimeFactory::new(script.to_string());
+            let dirty = Rc::new(AtomicUsize::new(0));
+            let settled = Rc::new(AtomicUsize::new(0));
+
+            let panel = AgentPanel::new();
+            panel.set_callbacks(noop_callbacks(Rc::clone(&dirty), Rc::clone(&settled)));
+            panel.set_auto_preconnect_enabled(false);
+            panel.set_silent_api_models_refresh_enabled(false);
+            panel.set_api_runtime_factory(factory.clone());
+            panel.set_api_services(secrets.clone(), cache);
+            panel.set_vault_context(
+                core.clone(),
+                Some(vault.clone()),
+                None,
+                None,
+                BTreeMap::new(),
+            );
+            panel.set_all_profiles(
+                vec![],
+                vec![api_profile(
+                    "ds",
+                    "DeepSeek",
+                    "openai",
+                    "https://api.deepseek.com/v1",
+                    "deepseek-chat",
+                )],
+                Some("ds".into()),
+            );
+            panel.set_permission_mode_for_test(hortus_agent::PermissionMode::Interactive);
+
+            assert!(panel.submit_prompt_text("Rewrite Welcome without permission".into()));
+            assert!(pump_until(4000, || {
+                panel.phase() == PanelSessionPhase::AwaitingApproval
+                    && !panel.approval_cards().is_empty()
+            }));
+            let card = panel.approval_cards()[0].clone();
+            assert_eq!(fs::read_to_string(&welcome).unwrap(), original);
+            let labels = card.button_labels();
+            let deny_idx = labels
+                .iter()
+                .position(|label| label == "Deny")
+                .expect("API approval should expose a Deny option");
+            card.trigger_option(deny_idx);
+            assert!(pump_until(4000, || {
+                card.disposition() == Some(hortus_agent::ApprovalDisposition::Denied)
+            }));
+            assert!(pump_until(4000, || {
+                panel.phase() == PanelSessionPhase::Ready
+                    && panel
+                        .assistant_cards_snapshot()
+                        .iter()
+                        .any(|(text, _)| text.contains("Write denied; nothing changed."))
+            }));
+
+            assert!(card.is_resolved());
+            assert!(card.is_resolved_compact());
+            assert!(card.status_visible());
+            assert!(panel.approval_cards().iter().all(|card| card.is_resolved()));
+            assert!(!panel.has_active_turn());
+            assert_eq!(fs::read_to_string(&welcome).unwrap(), original);
+            let entries: Vec<_> = fs::read_dir(&vault)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["Welcome.md"]);
+            let tools = panel.tool_cards();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].tool_kind().as_deref(), Some("write_note"));
+            assert_eq!(tools[0].status(), "failed");
+            assert!(tools[0].output_text().contains("tool.denied"));
+            assert!(settled.load(Ordering::Acquire) > 0);
+            let _ = dirty;
+
+            let weak = panel.downgrade();
+            panel.teardown();
+            drop(panel);
+            assert!(pump_until(3000, || !background_work_pending()));
+            assert_eq!(weak.strong_count(), 0);
+            log_guard.assert_zero_warnings("l34b_api_approval_deny_blocks_write_and_settles_ready");
+        },
+    );
+}
+
+#[test]
+fn l34b_snapshot_failure_blocks_api_runtime_start() {
+    run_on_gtk_test_thread("l34b_snapshot_failure_blocks_api_runtime_start", || {
+        let log_guard = GtkLogGuard::install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _vault) = make_core_and_vault(&tmp);
+        let missing_vault = tmp
+            .path()
+            .join("missing-vault")
+            .to_string_lossy()
+            .into_owned();
+        let secrets = Arc::new(InMemoryApiSecretStore::new());
+        secrets.save_key("ds", "sk-test-snapshot-fail").unwrap();
+        let cache = ApiModelsCache::in_memory();
+        let factory = ScriptedApiRuntimeFactory::new(json!([]).to_string());
+
+        let panel = AgentPanel::new();
+        panel.set_auto_preconnect_enabled(false);
+        panel.set_silent_api_models_refresh_enabled(false);
+        panel.set_api_runtime_factory(factory.clone());
+        panel.set_api_services(secrets.clone(), cache);
+        panel.set_vault_context(
+            core.clone(),
+            Some(missing_vault.clone()),
+            None,
+            None,
+            BTreeMap::new(),
+        );
+        panel.set_all_profiles(
+            vec![],
+            vec![api_profile(
+                "ds",
+                "DeepSeek",
+                "openai",
+                "https://api.deepseek.com/v1",
+                "deepseek-chat",
+            )],
+            Some("ds".into()),
+        );
+        panel.set_permission_mode_for_test(hortus_agent::PermissionMode::Interactive);
+
+        assert!(panel.submit_prompt_text("Should not start without snapshot".into()));
+        assert!(pump_until(3000, || {
+            panel.phase() == PanelSessionPhase::Failed
+        }));
+        assert_eq!(factory.build_count(), 0);
+        assert!(panel.error_banner_visible());
+        let prefix = tr(Key::AgentErrSnapshotFailed)
+            .split("{0}")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            panel
+                .last_error()
+                .as_deref()
+                .is_some_and(|error| error.starts_with(&prefix)),
+            "unexpected snapshot error: {:?}",
+            panel.last_error()
+        );
+        assert!(panel.approval_cards().is_empty());
+        assert!(panel.tool_cards().is_empty());
+        assert!(panel.active_local_session_id_for_test().is_none());
+        let records = core.list_agent_sessions_full(None).unwrap();
+        assert!(
+            records.iter().all(|record| record.vault != missing_vault),
+            "failed snapshot must not publish a session for the unreachable vault: {records:?}"
+        );
+        let buf = panel.input_view().buffer();
+        let (start, end) = buf.bounds();
+        assert!(
+            buf.text(&start, &end, true)
+                .contains("Should not start without snapshot")
+        );
+
+        let weak = panel.downgrade();
+        panel.teardown();
+        drop(panel);
+        assert!(pump_until(3000, || !background_work_pending()));
+        assert_eq!(factory.build_count(), 0);
+        assert_eq!(weak.strong_count(), 0);
+        log_guard.assert_zero_warnings("l34b_snapshot_failure_blocks_api_runtime_start");
+    });
+}
+
+#[test]
+fn l34b_snapshot_cancel_blocks_api_runtime_start() {
+    run_on_gtk_test_thread("l34b_snapshot_cancel_blocks_api_runtime_start", || {
+        let log_guard = GtkLogGuard::install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, vault) = make_core_and_vault(&tmp);
+        let secrets = Arc::new(InMemoryApiSecretStore::new());
+        secrets.save_key("ds", "sk-test-snapshot-cancel").unwrap();
+        let cache = ApiModelsCache::in_memory();
+        let factory = ScriptedApiRuntimeFactory::new(json!([]).to_string());
+
+        let panel = AgentPanel::new();
+        panel.set_auto_preconnect_enabled(false);
+        panel.set_silent_api_models_refresh_enabled(false);
+        panel.set_api_runtime_factory(factory.clone());
+        panel.set_api_services(secrets.clone(), cache);
+        panel.set_vault_context(
+            core.clone(),
+            Some(vault.clone()),
+            None,
+            None,
+            BTreeMap::new(),
+        );
+        panel.set_all_profiles(
+            vec![],
+            vec![api_profile(
+                "ds",
+                "DeepSeek",
+                "openai",
+                "https://api.deepseek.com/v1",
+                "deepseek-chat",
+            )],
+            Some("ds".into()),
+        );
+        panel.set_permission_mode_for_test(hortus_agent::PermissionMode::Interactive);
+
+        assert!(panel.submit_prompt_text("Cancel during snapshot".into()));
+        assert_eq!(panel.phase(), PanelSessionPhase::Snapshotting);
+        panel.stop_or_cancel();
+        assert_eq!(panel.phase(), PanelSessionPhase::Idle);
+        assert!(pump_until(3000, || !background_work_pending()));
+        assert_eq!(factory.build_count(), 0);
+        assert_eq!(panel.phase(), PanelSessionPhase::Idle);
+        assert!(panel.approval_cards().is_empty());
+        assert!(panel.tool_cards().is_empty());
+        assert!(panel.active_local_session_id_for_test().is_none());
+        let sessions = core.list_agent_sessions_full(Some(vault.clone())).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].state, SessionState::Cancelled);
+        let buf = panel.input_view().buffer();
+        let (start, end) = buf.bounds();
+        assert!(
+            buf.text(&start, &end, true)
+                .contains("Cancel during snapshot")
+        );
+
+        let weak = panel.downgrade();
+        panel.teardown();
+        drop(panel);
+        assert!(pump_until(3000, || !background_work_pending()));
+        assert_eq!(factory.build_count(), 0);
+        assert_eq!(weak.strong_count(), 0);
+        log_guard.assert_zero_warnings("l34b_snapshot_cancel_blocks_api_runtime_start");
+    });
+}
+
+#[test]
+fn l34b_read_write_tools_update_timeline_disk_and_changes_refresh() {
+    run_on_gtk_test_thread(
+        "l34b_read_write_tools_update_timeline_disk_and_changes_refresh",
+        || {
+            let log_guard = GtkLogGuard::install();
+            let tmp = tempfile::tempdir().unwrap();
+            let (core, vault) = make_core_and_vault(&tmp);
+            let welcome = Path::new(&vault).join("Welcome.md");
+            let to_delete = Path::new(&vault).join("ToDelete.md");
+            fs::write(&to_delete, "# Delete me\n\nTemporary note.\n").unwrap();
+            let secrets = Arc::new(InMemoryApiSecretStore::new());
+            secrets.save_key("ds", "sk-test-tools").unwrap();
+            let cache = ApiModelsCache::in_memory();
+            let script = json!([
+                {
+                    "body": openai_tool_call_sse("call_list", "list_files", &json!({}), None, None)
+                },
+                {
+                    "body": openai_tool_call_sse(
+                        "call_read",
+                        "read_note",
+                        &json!({"path": "Welcome.md"}),
+                        None,
+                        None,
+                    )
+                },
+                {
+                    "body": openai_tool_call_sse(
+                        "call_edit",
+                        "edit_note",
+                        &json!({
+                            "path": "Welcome.md",
+                            "old_text": "Initial note.",
+                            "new_text": "Edited note."
+                        }),
+                        None,
+                        None,
+                    )
+                },
+                {
+                    "body": openai_tool_call_sse(
+                        "call_write",
+                        "write_note",
+                        &json!({
+                            "path": "Welcome.md",
+                            "content": "# Welcome\n\nRewritten via write_note.\n"
+                        }),
+                        None,
+                        None,
+                    )
+                },
+                {
+                    "body": openai_tool_call_sse(
+                        "call_delete",
+                        "delete_note",
+                        &json!({"path": "ToDelete.md"}),
+                        None,
+                        None,
+                    )
+                },
+                {
+                    "body": openai_text_sse("All tool steps finished.", None)
+                }
+            ]);
+            let factory = ScriptedApiRuntimeFactory::new(script.to_string());
+            let dirty = Rc::new(AtomicUsize::new(0));
+            let settled = Rc::new(AtomicUsize::new(0));
+
+            let panel = AgentPanel::new();
+            panel.set_callbacks(noop_callbacks(Rc::clone(&dirty), Rc::clone(&settled)));
+            panel.set_auto_preconnect_enabled(false);
+            panel.set_silent_api_models_refresh_enabled(false);
+            panel.set_api_runtime_factory(factory.clone());
+            panel.set_api_services(secrets.clone(), cache);
+            panel.set_vault_context(
+                core.clone(),
+                Some(vault.clone()),
+                None,
+                None,
+                BTreeMap::new(),
+            );
+            panel.set_all_profiles(
+                vec![],
+                vec![api_profile(
+                    "ds",
+                    "DeepSeek",
+                    "openai",
+                    "https://api.deepseek.com/v1",
+                    "deepseek-chat",
+                )],
+                Some("ds".into()),
+            );
+            panel.set_permission_mode_for_test(hortus_agent::PermissionMode::Interactive);
+
+            assert!(panel.submit_prompt_text("Exercise every tool".into()));
+            let expected_kinds = [
+                "list_files",
+                "read_note",
+                "edit_note",
+                "write_note",
+                "delete_note",
+            ];
+            for approval_index in 0..3 {
+                assert!(pump_until(5000, || {
+                    panel
+                        .approval_cards()
+                        .iter()
+                        .any(|card| !card.is_resolved())
+                }));
+                let cards = panel.approval_cards();
+                assert_eq!(cards.len(), approval_index + 1);
+                let card = cards
+                    .iter()
+                    .find(|card| !card.is_resolved())
+                    .expect("pending approval")
+                    .clone();
+                assert_eq!(
+                    card.title_text().split_whitespace().next(),
+                    Some(expected_kinds[2 + approval_index])
+                );
+                match approval_index {
+                    0 => assert!(
+                        fs::read_to_string(&welcome)
+                            .unwrap()
+                            .contains("Initial note.")
+                    ),
+                    1 => {
+                        let text = fs::read_to_string(&welcome).unwrap();
+                        assert!(text.contains("Edited note."));
+                        assert!(!text.contains("Rewritten via write_note."));
+                    }
+                    _ => {
+                        assert!(to_delete.exists());
+                        assert!(
+                            fs::read_to_string(&welcome)
+                                .unwrap()
+                                .contains("Rewritten via write_note.")
+                        );
+                    }
+                }
+                let dirty_before = dirty.load(Ordering::Acquire);
+                panel.reset_changes_dirty_debounce_for_test();
+                card.trigger_option(0);
+                assert!(pump_until(3000, || {
+                    card.disposition() == Some(hortus_agent::ApprovalDisposition::Allowed)
+                }));
+                assert!(pump_until(3000, || {
+                    dirty.load(Ordering::Acquire) > dirty_before
+                }));
+            }
+            assert!(pump_until(5000, || {
+                panel.phase() == PanelSessionPhase::Ready
+                    && panel
+                        .assistant_cards_snapshot()
+                        .iter()
+                        .any(|(text, _)| text.contains("All tool steps finished."))
+            }));
+
+            let welcome_text = fs::read_to_string(&welcome).unwrap();
+            assert!(welcome_text.contains("Rewritten via write_note."));
+            assert!(!welcome_text.contains("Initial note."));
+            assert!(!welcome_text.contains("Edited note."));
+            assert!(!to_delete.exists());
+            let entries: Vec<_> = fs::read_dir(&vault)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["Welcome.md"]);
+
+            let tools = panel.tool_cards();
+            let kinds: Vec<_> = tools
+                .iter()
+                .map(|card| card.tool_kind().unwrap_or_default())
+                .collect();
+            assert_eq!(kinds, expected_kinds);
+            assert!(tools.iter().all(|card| card.status() == "completed"));
+            assert!(tools.iter().all(|card| card.root().parent().is_some()));
+            assert!(
+                tools[0].output_text().contains("Welcome.md")
+                    && tools[0].output_text().contains("ToDelete.md")
+            );
+            assert!(tools[1].output_text().contains("Initial note."));
+            assert!(tools[2].output_text().contains("\"edited\""));
+            assert!(tools[3].output_text().contains("\"written\""));
+            assert!(tools[4].output_text().contains("\"deleted\""));
+            let groups = panel.trace_groups();
+            assert!(!groups.is_empty());
+            assert!(groups.iter().all(|group| group.root().parent().is_some()));
+            assert!(groups.iter().any(|group| group.item_count() >= 2));
+            assert_eq!(
+                groups.iter().map(|group| group.item_count()).sum::<usize>(),
+                expected_kinds.len()
+            );
+            assert!(dirty.load(Ordering::Acquire) > 0);
+            assert!(settled.load(Ordering::Acquire) > 0);
+
+            let weak = panel.downgrade();
+            panel.teardown();
+            drop(panel);
+            assert!(pump_until(3000, || !background_work_pending()));
+            assert_eq!(weak.strong_count(), 0);
+            log_guard.assert_zero_warnings(
+                "l34b_read_write_tools_update_timeline_disk_and_changes_refresh",
+            );
+        },
+    );
+}
+
+#[test]
+fn l34b_readonly_mode_blocks_write_tool_without_disk_change() {
+    run_on_gtk_test_thread(
+        "l34b_readonly_mode_blocks_write_tool_without_disk_change",
+        || {
+            let log_guard = GtkLogGuard::install();
+            let tmp = tempfile::tempdir().unwrap();
+            let (core, vault) = make_core_and_vault(&tmp);
+            let welcome = Path::new(&vault).join("Welcome.md");
+            let original = fs::read_to_string(&welcome).unwrap();
+            let secrets = Arc::new(InMemoryApiSecretStore::new());
+            secrets.save_key("ds", "sk-test-readonly").unwrap();
+            let cache = ApiModelsCache::in_memory();
+            let script = json!([
+                {
+                    "body": openai_tool_call_sse(
+                        "call_create_ro",
+                        "create_note",
+                        &json!({"path": "Blocked.md", "content": "# Blocked\n"}),
+                        None,
+                        None,
+                    )
+                },
+                {
+                    "body": openai_tool_call_sse(
+                        "call_edit_ro",
+                        "edit_note",
+                        &json!({
+                            "path": "Welcome.md",
+                            "old_text": "Initial note.",
+                            "new_text": "Edited in readonly."
+                        }),
+                        None,
+                        None,
+                    )
+                },
+                {
+                    "body": openai_text_sse("Read-only writes were blocked.", None)
+                }
+            ]);
+            let factory = ScriptedApiRuntimeFactory::new(script.to_string());
+            let dirty = Rc::new(AtomicUsize::new(0));
+            let settled = Rc::new(AtomicUsize::new(0));
+
+            let panel = AgentPanel::new();
+            panel.set_callbacks(noop_callbacks(Rc::clone(&dirty), Rc::clone(&settled)));
+            panel.set_auto_preconnect_enabled(false);
+            panel.set_silent_api_models_refresh_enabled(false);
+            panel.set_api_runtime_factory(factory.clone());
+            panel.set_api_services(secrets.clone(), cache);
+            panel.set_vault_context(
+                core.clone(),
+                Some(vault.clone()),
+                None,
+                None,
+                BTreeMap::new(),
+            );
+            panel.set_all_profiles(
+                vec![],
+                vec![api_profile(
+                    "ds",
+                    "DeepSeek",
+                    "openai",
+                    "https://api.deepseek.com/v1",
+                    "deepseek-chat",
+                )],
+                Some("ds".into()),
+            );
+            panel.set_permission_mode_for_test(hortus_agent::PermissionMode::ReadOnly);
+            assert_eq!(
+                panel.selected_permission_mode(),
+                hortus_agent::PermissionMode::ReadOnly
+            );
+
+            assert!(panel.submit_prompt_text("Try writes in read only".into()));
+            assert!(pump_until(5000, || {
+                panel.phase() == PanelSessionPhase::Ready
+                    && panel
+                        .assistant_cards_snapshot()
+                        .iter()
+                        .any(|(text, _)| text.contains("Read-only writes were blocked."))
+            }));
+            assert!(panel.approval_cards().is_empty());
+            assert_eq!(fs::read_to_string(&welcome).unwrap(), original);
+            assert!(!Path::new(&vault).join("Blocked.md").exists());
+            let entries: Vec<_> = fs::read_dir(&vault)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["Welcome.md"]);
+            let tools = panel.tool_cards();
+            assert_eq!(tools.len(), 2);
+            assert_eq!(tools[0].tool_kind().as_deref(), Some("create_note"));
+            assert_eq!(tools[1].tool_kind().as_deref(), Some("edit_note"));
+            assert!(tools.iter().all(|card| card.status() == "failed"));
+            assert!(
+                tools
+                    .iter()
+                    .all(|card| card.output_text().contains("tool.read_only"))
+            );
+            assert!(!panel.has_active_turn());
+            assert!(settled.load(Ordering::Acquire) > 0);
+            let _ = dirty;
+
+            let weak = panel.downgrade();
+            panel.teardown();
+            drop(panel);
+            assert!(pump_until(3000, || !background_work_pending()));
+            assert_eq!(weak.strong_count(), 0);
+            log_guard
+                .assert_zero_warnings("l34b_readonly_mode_blocks_write_tool_without_disk_change");
         },
     );
 }
@@ -684,7 +1282,7 @@ fn l34b_window_lifecycle_zero_leaks_and_capture_evidence() {
     run_on_gtk_test_thread(
         "l34b_window_lifecycle_zero_leaks_and_capture_evidence",
         move || {
-            let _log_guard = GtkLogGuard::install();
+            let log_guard = GtkLogGuard::install();
             let app = adw::Application::builder()
                 .application_id("io.github.groundgrounder.Hortus.l34b.evidence")
                 .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -853,6 +1451,7 @@ fn l34b_window_lifecycle_zero_leaks_and_capture_evidence() {
             assert!(pump_until(2500, || live_agent_session_threads() == 0));
             let weak = weak_slot.borrow().as_ref().unwrap().clone();
             assert_eq!(weak.strong_count(), 0, "WindowInner leaked after close");
+            log_guard.assert_zero_warnings("l34b_window_lifecycle_zero_leaks_and_capture_evidence");
         },
     );
 }
