@@ -2117,50 +2117,8 @@ pub fn format_friendly_session_time_at(timestamp_ms: i64, now_ms: i64, lang: Lan
     format_session_time(timestamp_ms)
 }
 
-// list_agent_sessions_detail 在返回前已按协议和外部 ID 合并了记录。
-// 从完整列表取回快照路径和状态，再附上同一本地 ID 的配置档及标题。
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn load_profile_history(
-    core: &WorkspaceCore,
-    vault: String,
-) -> Result<Vec<AgentSessionDetailInfo>, hortus_ffi::CoreError> {
-    let history = hortus_history::HistoryStore::new(core.data_directory());
-    let mut records = Vec::new();
-    for base in core.list_agent_sessions(Some(vault))? {
-        if !base.usable {
-            continue;
-        }
-        let Ok(record) = history.record(&base.id) else {
-            continue;
-        };
-        if record.external_session_id.is_none() {
-            continue;
-        }
-        records.push(AgentSessionDetailInfo {
-            has_transcript: history.has_transcript(&base.id),
-            base,
-            adapter: record.adapter,
-            external_session_id: record.external_session_id,
-            profile_id: record.profile_id,
-            updated_at_ms: record.updated_at_ms,
-            title: record.title,
-        });
-    }
-    let activity = |r: &AgentSessionDetailInfo| {
-        std::cmp::Reverse(
-            r.updated_at_ms
-                .or(r.base.ended_at_ms)
-                .or(r.base.started_at_ms)
-                .unwrap_or(r.base.created_at_ms),
-        )
-    };
-    records.sort_by_key(|r| (!r.has_transcript, activity(r)));
-    let mut filtered = filter_recoverable_detail_sessions(records);
-    filtered.sort_by_key(activity);
-    Ok(filtered)
-}
-
 /// 仅保留具备有效协议适配器（`acp` / `codex`）与非空 `external_session_id` 的历史会话详情。
+#[cfg(test)]
 pub fn filter_recoverable_detail_sessions(
     records: Vec<AgentSessionDetailInfo>,
 ) -> Vec<AgentSessionDetailInfo> {

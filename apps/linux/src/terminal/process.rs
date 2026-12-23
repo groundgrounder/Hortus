@@ -242,12 +242,6 @@ pub(crate) fn resolve_login_shell_env_for(shell: &str) -> LoginShellEnvironment 
     parse_login_shell_env_output(&raw)
 }
 
-/// 探测登录 shell PATH（供桌面菜单启动等缺失终端 PATH 的场景使用；非关键路径，1.5s 超时保护）。
-#[allow(dead_code)]
-pub fn resolve_login_path() -> Option<String> {
-    resolve_login_shell_env().path
-}
-
 fn has_utf8_locale(val: Option<&String>) -> bool {
     val.is_some_and(|v| {
         let upper = v.to_ascii_uppercase();
