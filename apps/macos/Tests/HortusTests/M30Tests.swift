@@ -1150,15 +1150,20 @@ struct M30Tests {
         }
 
         func checkSeamMargins(leftWidth: CGFloat, rightWidth: CGFloat) throws {
+            let metrics = M33aInspection.measure(window, layout: layout)
+            let liveLeftWidth = try #require(metrics["left_width"] as? CGFloat)
+            let liveRightWidth = try #require(metrics["right_width"] as? CGFloat)
+            #expect(abs(liveLeftWidth - leftWidth) <= 1.0, "实测左栏宽 \(liveLeftWidth) 应贴合请求目标 \(leftWidth) ± 1 pt")
+            #expect(abs(liveRightWidth - rightWidth) <= 1.0, "实测右栏宽 \(liveRightWidth) 应贴合请求目标 \(rightWidth) ± 1 pt")
             let visible = Set(window.toolbar?.visibleItems?.map(\.itemIdentifier.rawValue) ?? [])
             let leftPanelControl = try measureControl("left-panel", probeID: "toolbar-left-panel")
             let rightPanelControl = try measureControl("right-panel", probeID: "toolbar-right-panel")
             let leftPanelContainer = try measureContainer("left-panel")
             let rightPanelContainer = try measureContainer("right-panel")
-            let leftMargin = leftWidth - leftPanelControl.maxX
-            let rightMargin = rightPanelControl.minX - (window.frame.width - rightWidth)
-            let leftContainerMargin = leftWidth - leftPanelContainer.maxX
-            let rightContainerMargin = rightPanelContainer.minX - (window.frame.width - rightWidth)
+            let leftMargin = liveLeftWidth - leftPanelControl.maxX
+            let rightMargin = rightPanelControl.minX - (window.frame.width - liveRightWidth)
+            let leftContainerMargin = liveLeftWidth - leftPanelContainer.maxX
+            let rightContainerMargin = rightPanelContainer.minX - (window.frame.width - liveRightWidth)
             #expect(leftMargin >= 8.0, "左栏 \(leftWidth) pt 竖缝余量必须 >= 8 pt，实测 \(leftMargin)")
             #expect(rightMargin >= 8.0, "右栏 \(rightWidth) pt 竖缝余量必须 >= 8 pt，实测 \(rightMargin)")
             #expect(leftContainerMargin >= 4.0, "左栏 \(leftWidth) pt 贴缝容器透明留白必须 >= 4 pt，实测 \(leftContainerMargin)")
@@ -1176,7 +1181,7 @@ struct M30Tests {
                 #expect(rightToolsContainer.maxX <= window.frame.width,
                         "右栏 \(rightWidth) pt right-tools 不得越出窗口右缘：\(rightToolsContainer.maxX) > \(window.frame.width)")
             }
-            print("顶栏实际竖缝 left_width=\(leftWidth) left_margin=\(leftMargin) right_width=\(rightWidth) right_margin=\(rightMargin)")
+            print("顶栏实际竖缝 left_width=\(liveLeftWidth) left_target=\(leftWidth) left_margin=\(leftMargin) right_width=\(liveRightWidth) right_target=\(rightWidth) right_margin=\(rightMargin)")
         }
 
         try checkFullToolbar()
