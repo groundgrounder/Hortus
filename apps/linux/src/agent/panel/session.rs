@@ -1,0 +1,1077 @@
+// Hortus - Linux GTK4 + libadwaita 原生界面
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::{AgentPanel, LIVE_SNAPSHOTS, PendingTurnDraft, SnapshotGuard, derive_session_title};
+use crate::agent::context_chips::compose_prompt_with_context;
+use crate::agent::history_popover::short_session_id;
+use crate::agent::protocol_bridge::{is_structured_profile, parse_profile_adapter};
+use crate::agent::session_controller::{
+    CommandKind, ControllerEvent, PanelSessionPhase, SessionStartMode, SessionStartRequest,
+    spawn_session_actor,
+};
+use crate::agent::transcript::{
+    first_user_title_from_transcript, transcript_from_replayed_entries,
+};
+use crate::i18n::{Key, fmt1, localize_core_error, tr};
+use crate::knowledge::widgets::clear_box;
+use crate::services::ui_prefs::AgentChoices;
+use gtk4::glib;
+use gtk4::prelude::*;
+use hortus_agent::{AgentEvent, PermissionMode, SessionControls};
+use hortus_config::AgentProfile;
+use hortus_ffi::AgentSessionDetailInfo;
+use libadwaita as adw;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+impl AgentPanel {
+    pub fn set_profiles(&self, profiles: Vec<AgentProfile>, default_profile: Option<String>) {
+        if self.has_active_turn() {
+            self.inner.state.borrow_mut().deferred_profiles = Some((profiles, default_profile));
+            return;
+        }
+        let filtered: Vec<AgentProfile> =
+            profiles.into_iter().filter(is_structured_profile).collect();
+        let (selected_idx, should_reset_idle_session) = {
+            let mut st = self.inner.state.borrow_mut();
+            let prev_selected = st
+                .selected_profile_id
+                .as_deref()
+                .and_then(|id| st.structured_profiles.iter().find(|p| p.id == id))
+                .cloned();
+            st.structured_profiles = filtered;
+            let keep = st
+                .selected_profile_id
+                .as_deref()
+                .and_then(|cur| st.structured_profiles.iter().position(|p| p.id == cur));
+            let idx = keep
+                .or_else(|| {
+                    default_profile
+                        .as_deref()
+                        .and_then(|def| st.structured_profiles.iter().position(|p| p.id == def))
+                })
+                .or_else(|| (!st.structured_profiles.is_empty()).then_some(0));
+            let next_selected = idx.and_then(|i| st.structured_profiles.get(i)).cloned();
+            st.selected_profile_id = next_selected.as_ref().map(|p| p.id.clone());
+            st.suppress_profile_combo = true;
+            (idx, prev_selected != next_selected)
+        };
+
+        let (labels, profile_names): (Vec<String>, HashMap<String, String>) = {
+            let st = self.inner.state.borrow();
+            let mut names = HashMap::with_capacity(st.structured_profiles.len());
+            let mut list = Vec::with_capacity(st.structured_profiles.len());
+            for p in &st.structured_profiles {
+                let display = if p.name.trim().is_empty() {
+                    p.id.clone()
+                } else {
+                    p.name.clone()
+                };
+                names.insert(p.id.clone(), display.clone());
+                list.push(display);
+            }
+            (list, names)
+        };
+        self.inner.history_popover.set_profile_names(profile_names);
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let model = gtk4::StringList::new(&refs);
+        self.inner.profile_combo.set_model(Some(&model));
+        if let Some(idx) = selected_idx {
+            self.inner.profile_combo.set_selected(idx as u32);
+        }
+        self.inner.state.borrow_mut().suppress_profile_combo = false;
+        self.sync_controls_ui();
+        self.sync_stack_page();
+        if should_reset_idle_session {
+            self.profile_changed();
+        }
+        if self.inner.root.is_mapped() {
+            self.preconnect_if_needed();
+        }
+    }
+
+    pub(super) fn profile_changed(&self) {
+        self.persist_active_transcript();
+        self.detach_client();
+        self.clear_error_banner();
+        let bound = {
+            let mut st = self.inner.state.borrow_mut();
+            let bound = st.active_local_session_id.is_some();
+            st.phase = if bound {
+                PanelSessionPhase::Exited
+            } else {
+                PanelSessionPhase::Idle
+            };
+            st.session_model = None;
+            st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
+            bound
+        };
+        if bound && !self.can_resume() {
+            let st = self.inner.state.borrow();
+            let missing = !st.structured_profiles.iter().any(|profile| {
+                Some(&profile.id) == st.active_session_profile_id.as_ref()
+                    && parse_profile_adapter(profile.adapter.as_deref()) == st.active_adapter
+            });
+            drop(st);
+            self.show_resume_block(tr(if missing {
+                Key::AgentErrProfileMissing
+            } else {
+                Key::AgentErrResumeUnavailable
+            }));
+        }
+        self.sync_phase_ui();
+    }
+
+    /// 面板可见时按需后台预连接当前选中配置档（0 快照、失败后不自动死循环重试）。
+    pub fn preconnect_if_needed(&self) {
+        if self.inner.stack.visible_child_name().as_deref() != Some("chat") {
+            return;
+        }
+        let profile = {
+            let st = self.inner.state.borrow();
+            if !st.auto_preconnect_enabled {
+                return;
+            }
+            #[cfg(test)]
+            if st.is_process_runtime_factory && !st.allow_process_preconnect_in_test {
+                return;
+            }
+            if st.core.is_none() || st.vault_root.is_none() {
+                return;
+            }
+            if st.active_client.is_some() || st.phase != PanelSessionPhase::Idle {
+                return;
+            }
+            st.selected_profile_id
+                .as_deref()
+                .and_then(|id| st.structured_profiles.iter().find(|p| p.id == id))
+                .or_else(|| st.structured_profiles.first())
+                .cloned()
+        };
+        let Some(profile) = profile else {
+            return;
+        };
+        self.start_session_actor(profile, SessionStartMode::Preconnect);
+    }
+
+    pub fn focus_input(&self) {
+        if self.inner.stack.visible_child_name().as_deref() == Some("chat") {
+            self.inner.input_view.grab_focus();
+        }
+    }
+
+    /// 切换文件夹前主动关闭活跃会话并清空当前对话状态，避免跨库写入或线程泄漏。
+    pub fn reset_for_vault_switch(&self) {
+        self.persist_active_transcript();
+        self.close_active_session_internal();
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.vault_root = None;
+            st.handle = None;
+            if let Some(src) = st.resize_relayout_source.take() {
+                src.remove();
+            }
+            st.phase = PanelSessionPhase::Idle;
+            st.active_local_session_id = None;
+            st.active_session_title = None;
+            st.preconnected_handle_live = false;
+            st.session_model = None;
+            st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
+            st.turn_usage = None;
+            st.pending_first_turn_draft = None;
+            st.last_error = None;
+        }
+        self.clear_conversation_cards();
+        self.clear_context_chips();
+        self.clear_error_banner();
+        self.popdown_all_popovers();
+        self.inner.history_popover.clear_for_vault_switch();
+        self.sync_phase_ui();
+        self.sync_stack_page();
+    }
+
+    /// 窗口关闭/销毁时非阻塞终止后台会话线程并解除全部回调与引用环。
+    pub fn teardown(&self) {
+        self.persist_active_transcript();
+        self.close_active_session_internal();
+        let (handlers, resize_src) = {
+            let mut st = self.inner.state.borrow_mut();
+            (
+                std::mem::take(&mut st.style_handlers),
+                st.resize_relayout_source.take(),
+            )
+        };
+        if let Some(src) = resize_src {
+            src.remove();
+        }
+        if !handlers.is_empty() {
+            let style_mgr = adw::StyleManager::default();
+            for id in handlers {
+                style_mgr.disconnect(id);
+            }
+        }
+        self.clear_conversation_cards();
+        self.clear_context_chips();
+        self.popdown_all_popovers();
+        clear_box(&self.inner.model_menu_box);
+        clear_box(&self.inner.thought_menu_box);
+        clear_box(&self.inner.combined_mt_menu_box);
+        self.inner.history_popover.teardown();
+        let mut st = self.inner.state.borrow_mut();
+        st.callbacks = None;
+        st.core = None;
+        if let Some(handle) = st.persistence.take() {
+            // 最后一个句柄会等待队列排空，移到后台释放。
+            gtk4::gio::spawn_blocking(move || drop(handle));
+        }
+        st.vault_root = None;
+        st.handle = None;
+        st.diagram_engine = None;
+        st.math_service = None;
+        st.parent_window = None;
+        st.active_local_session_id = None;
+        st.active_session_title = None;
+        st.preconnected_handle_live = false;
+        st.session_controls = SessionControls::default();
+        st.last_rendered_controls = None;
+        st.model_menu_entries.clear();
+        st.model_empty_label = None;
+        st.combined_model_menu_entries.clear();
+        st.combined_model_empty_label = None;
+        st.pending_first_turn_draft = None;
+        st.phase = PanelSessionPhase::Idle;
+    }
+
+    pub(super) fn popdown_all_popovers(&self) {
+        self.inner.more_popover.popdown();
+        self.inner.model_popover.popdown();
+        self.inner.thought_popover.popdown();
+        self.inner.combined_mt_popover.popdown();
+        self.inner.attach_popover.popdown();
+        self.inner.perm_popover.popdown();
+    }
+
+    pub fn new_session(&self) {
+        self.persist_active_transcript();
+        self.close_active_session_internal();
+        self.clear_conversation_cards();
+        self.clear_context_chips();
+        self.clear_error_banner();
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.phase = PanelSessionPhase::Idle;
+            st.active_local_session_id = None;
+            st.active_session_title = None;
+            st.preconnected_handle_live = false;
+            st.session_model = None;
+            st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
+            st.turn_usage = None;
+            st.pending_first_turn_draft = None;
+            st.last_error = None;
+        }
+        self.sync_stack_page();
+        self.sync_phase_ui();
+        if self.inner.stack.visible_child_name().as_deref() == Some("chat") {
+            self.preconnect_if_needed();
+        }
+    }
+
+    /// 重命名当前展示的历史会话时同步更新内存中的会话标题。
+    pub fn apply_renamed_current_session_title_if_needed(&self, id: &str, title: Option<&str>) {
+        let mut st = self.inner.state.borrow_mut();
+        if st.active_local_session_id.as_deref() == Some(id) {
+            st.active_session_title = title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+
+    /// 删除的会话若包含当前面板正在展示的已结束会话，则干净复位至空闲态且不留悬空引用。
+    pub fn reset_displayed_session_after_deletion(&self, deleted_ids: &[String]) {
+        let should_reset = {
+            let st = self.inner.state.borrow();
+            !st.phase.is_busy()
+                && st
+                    .active_local_session_id
+                    .as_deref()
+                    .is_some_and(|cur| deleted_ids.iter().any(|id| id == cur))
+        };
+        if !should_reset {
+            return;
+        }
+        self.close_active_session_internal();
+        self.clear_conversation_cards();
+        self.clear_context_chips();
+        self.clear_error_banner();
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.phase = PanelSessionPhase::Idle;
+            st.active_session_title = None;
+            st.session_model = None;
+            st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
+            st.turn_usage = None;
+            st.pending_first_turn_draft = None;
+            st.last_error = None;
+        }
+        self.sync_stack_page();
+        self.sync_phase_ui();
+    }
+
+    pub fn submit_from_composer(&self) {
+        let buf = self.inner.input_view.buffer();
+        let (start, end) = buf.bounds();
+        let text = buf.text(&start, &end, true).to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.submit_prompt_text(text) {
+            buf.set_text("");
+        }
+    }
+
+    pub fn submit_prompt_text(&self, text: String) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        let Some(profile) = self.selected_profile() else {
+            self.show_resume_block(tr(Key::AgentErrNoProfileSelected));
+            return false;
+        };
+        let st = self.inner.state.borrow();
+        if st.core.is_none() || st.vault_root.is_none() {
+            return false;
+        }
+        let phase = st.phase;
+        let bound = st.active_local_session_id.is_some();
+        if phase.is_busy() || st.pending_first_turn_draft.is_some() {
+            drop(st);
+            self.show_error_banner(tr(Key::AgentErrTurnBusy));
+            return false;
+        }
+        let resume = bound && (phase != PanelSessionPhase::Ready || st.needs_resume);
+        drop(st);
+        if resume && !self.can_resume() {
+            self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
+            return false;
+        }
+        self.clear_error_banner();
+        let mut st = self.inner.state.borrow_mut();
+        let chips = std::mem::take(&mut st.context_chips);
+        st.pending_first_turn_draft = Some(PendingTurnDraft {
+            raw_text: text,
+            chips,
+        });
+        drop(st);
+        self.inner.welcome_box.set_visible(false);
+        self.rebuild_context_chips_ui();
+        match phase {
+            PanelSessionPhase::Preconnecting => {
+                self.inner.state.borrow_mut().phase = PanelSessionPhase::Connecting;
+                self.sync_phase_ui();
+            }
+            _ if resume => self.resume_bound(profile, false),
+            PanelSessionPhase::Ready => self.advance_pending(),
+            _ => self.begin_snapshot(),
+        }
+        true
+    }
+
+    // 仅在建链、快照和权限确认后提交。收到 TurnStarted 前不改旧标题或时间线。
+    pub(super) fn advance_pending(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        let Some(draft) = st.pending_first_turn_draft.as_ref() else {
+            return;
+        };
+        if st.pending_permission
+            || st.controls_busy
+            || !st.protocol_ready
+            || st.snapshot_cancel_flag.is_some()
+            || st.phase == PanelSessionPhase::Running
+        {
+            return;
+        }
+        if st.active_local_session_id.is_none() {
+            drop(st);
+            self.begin_snapshot();
+            return;
+        }
+        let prompt = compose_prompt_with_context(&draft.chips, &draft.raw_text);
+        if st.active_client.as_ref().is_some_and(|c| c.submit(prompt)) {
+            st.phase = PanelSessionPhase::Running;
+            drop(st);
+        } else {
+            drop(st);
+            self.connect_failed(tr(Key::AgentErrTransportClosed), true);
+        }
+        self.sync_phase_ui();
+    }
+
+    fn begin_snapshot(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        let (Some(core), Some(vault)) = (st.core.clone(), st.vault_root.clone()) else {
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        st.snapshot_cancel_flag = Some(flag.clone());
+        st.phase = PanelSessionPhase::Snapshotting;
+        drop(st);
+        self.sync_phase_ui();
+        let weak = Rc::downgrade(&self.inner);
+        LIVE_SNAPSHOTS.fetch_add(1, Ordering::Release);
+        let guard = SnapshotGuard;
+        glib::MainContext::default().spawn_local(async move {
+            let _guard = guard;
+            let cancel = flag.clone();
+            let worker = core.clone();
+            let result = gtk4::gio::spawn_blocking(move || {
+                worker.begin_agent_session_cancellable(vault, cancel)
+            })
+            .await
+            .map_err(|_| tr(Key::ErrThread).to_owned())
+            .and_then(|r| r.map_err(|e| localize_core_error(&e.to_string())));
+            let inner = weak.upgrade();
+            let cancelled = flag.load(Ordering::Acquire) || inner.is_none();
+            if let Ok(record) = &result
+                && (cancelled || record.state != hortus_history::SessionState::Ready)
+            {
+                let id = record.id.clone();
+                let _ = gtk4::gio::spawn_blocking(move || {
+                    core.mark_agent_session(id, "cancelled".into(), None)
+                })
+                .await;
+            }
+            if cancelled || flag.load(Ordering::Acquire) {
+                return;
+            }
+            let panel = AgentPanel {
+                inner: inner.unwrap(),
+            };
+            let mut st = panel.inner.state.borrow_mut();
+            st.snapshot_cancel_flag = None;
+            match result {
+                Ok(record) if record.state == hortus_history::SessionState::Ready => {
+                    let local_id = record.id;
+                    let title = st
+                        .pending_first_turn_draft
+                        .as_ref()
+                        .map(|draft| derive_session_title(&draft.raw_text));
+                    st.active_session_title = title.clone();
+                    st.prepared_local_id = Some(local_id.clone());
+                    st.phase = PanelSessionPhase::Connecting;
+                    let sent = st
+                        .active_client
+                        .as_ref()
+                        .map(|c| c.bind_snapshot(local_id.clone(), title.clone()));
+                    drop(st);
+                    match sent {
+                        None => {
+                            if let Some(profile) = panel.selected_profile() {
+                                panel.start_session_actor(
+                                    profile,
+                                    SessionStartMode::Start { local_id, title },
+                                );
+                            }
+                        }
+                        Some(false) => panel.connect_failed(tr(Key::AgentErrTransportClosed), true),
+                        Some(true) => panel.sync_phase_ui(),
+                    }
+                }
+                failure => {
+                    st.phase = if st.preconnected_handle_live {
+                        PanelSessionPhase::Ready
+                    } else {
+                        PanelSessionPhase::Failed
+                    };
+                    drop(st);
+                    panel.restore_pending_first_turn_draft();
+                    let error = failure
+                        .err()
+                        .unwrap_or_else(|| tr(Key::AgentErrResumeUnavailable).into());
+                    panel.show_error_banner(&fmt1(Key::AgentErrSnapshotFailed, error));
+                    panel.sync_phase_ui();
+                }
+            }
+        });
+    }
+
+    pub(super) fn can_resume(&self) -> bool {
+        let st = self.inner.state.borrow();
+        !st.resume_blocked
+            && st.active_external_session_id.is_some()
+            && st.active_session_profile_id == st.selected_profile_id
+            && self
+                .selected_profile()
+                .is_some_and(|p| parse_profile_adapter(p.adapter.as_deref()) == st.active_adapter)
+    }
+
+    pub(super) fn resume_bound(&self, profile: AgentProfile, load_history: bool) {
+        if !self.can_resume() {
+            self.detach_client();
+            self.restore_pending_first_turn_draft();
+            self.inner.state.borrow_mut().phase = PanelSessionPhase::Failed;
+            self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
+            self.sync_phase_ui();
+            return;
+        }
+        let st = self.inner.state.borrow();
+        let mode = SessionStartMode::Resume {
+            local_id: st.active_local_session_id.clone().unwrap(),
+            external_session_id: st.active_external_session_id.clone().unwrap(),
+            load_history: load_history || !st.has_messages,
+        };
+        drop(st);
+        self.start_session_actor(profile, mode);
+    }
+
+    pub fn resume_session(&self, detail: AgentSessionDetailInfo) {
+        if self.has_active_turn() {
+            self.show_error_banner(tr(Key::AgentErrTurnBusy));
+            return;
+        }
+        if !detail.base.usable
+            || self.inner.state.borrow().vault_root.as_deref() != Some(detail.base.vault.as_str())
+        {
+            self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
+            return;
+        }
+        let Some(ext_id) = detail
+            .external_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
+            return;
+        };
+
+        let requested_profile_id = detail
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // 优先严格按 `profile_id` 匹配（同属 `acp` 的不同配置档绝不串引擎）；
+        // 仅当旧记录无 `profile_id` 时才回退按 `adapter` 匹配。
+        let matched = if let Some(ref pid) = requested_profile_id {
+            let st = self.inner.state.borrow();
+            st.structured_profiles
+                .iter()
+                .enumerate()
+                .find(|(_, p)| {
+                    p.id == *pid
+                        && parse_profile_adapter(p.adapter.as_deref())
+                            == parse_profile_adapter(detail.adapter.as_deref())
+                })
+                .map(|(idx, p)| (idx, p.clone()))
+        } else {
+            let Some(target_adapter) = parse_profile_adapter(detail.adapter.as_deref()) else {
+                self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
+                return;
+            };
+            let st = self.inner.state.borrow();
+            let cur_matches = st
+                .selected_profile_id
+                .as_deref()
+                .and_then(|id| {
+                    st.structured_profiles
+                        .iter()
+                        .enumerate()
+                        .find(|(_, p)| p.id == id)
+                })
+                .filter(|(_, p)| {
+                    parse_profile_adapter(p.adapter.as_deref()) == Some(target_adapter)
+                });
+            cur_matches
+                .or_else(|| {
+                    st.structured_profiles.iter().enumerate().find(|(_, p)| {
+                        parse_profile_adapter(p.adapter.as_deref()) == Some(target_adapter)
+                    })
+                })
+                .map(|(idx, p)| (idx, p.clone()))
+        };
+
+        let Some((idx, profile)) = matched else {
+            if requested_profile_id.is_some() {
+                self.show_resume_block(tr(Key::AgentErrProfileMissing));
+            } else {
+                self.show_error_banner(tr(Key::AgentErrNoProfileSelected));
+            }
+            return;
+        };
+
+        self.persist_active_transcript();
+        self.close_active_session_internal();
+
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.selected_profile_id = Some(profile.id.clone());
+            st.suppress_profile_combo = true;
+        }
+        self.inner.profile_combo.set_selected(idx as u32);
+        self.inner.state.borrow_mut().suppress_profile_combo = false;
+
+        self.clear_conversation_cards();
+        self.clear_context_chips();
+        self.clear_error_banner();
+
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.active_local_session_id = Some(detail.base.id);
+            st.active_session_profile_id = Some(profile.id.clone());
+            st.active_adapter = parse_profile_adapter(profile.adapter.as_deref());
+            st.active_external_session_id = Some(ext_id.clone());
+            st.active_session_title = detail.title.filter(|t| !t.trim().is_empty());
+        }
+        self.emit_toast(&fmt1(
+            Key::AgentHistoryResumingToast,
+            short_session_id(&ext_id),
+        ));
+        self.resume_bound(profile, true);
+    }
+
+    pub fn stop_or_cancel(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        match st.phase {
+            PanelSessionPhase::Snapshotting
+            | PanelSessionPhase::Connecting
+            | PanelSessionPhase::Preconnecting => {
+                let keep = st.preconnected_handle_live && st.snapshot_cancel_flag.is_some();
+                let bound = st.active_local_session_id.is_some();
+                drop(st);
+                self.cancel_snapshot();
+                if !keep {
+                    self.persist_active_transcript();
+                    self.detach_client();
+                }
+                self.restore_pending_first_turn_draft();
+                self.inner.state.borrow_mut().phase = if keep {
+                    PanelSessionPhase::Ready
+                } else if bound {
+                    PanelSessionPhase::Exited
+                } else {
+                    PanelSessionPhase::Idle
+                };
+            }
+            PanelSessionPhase::Running | PanelSessionPhase::AwaitingApproval => {
+                if st.active_client.is_none() {
+                    st.phase = PanelSessionPhase::Idle;
+                    drop(st);
+                    self.sync_phase_ui();
+                    return;
+                }
+                if let Some(turn) = st.active_turn {
+                    if !st.active_client.as_ref().is_some_and(|c| c.cancel(turn)) {
+                        drop(st);
+                        self.show_error_banner(tr(Key::AgentErrTransportClosed));
+                        return;
+                    }
+                } else {
+                    st.pending_cancel = true;
+                }
+                st.phase = PanelSessionPhase::Cancelling;
+                drop(st);
+            }
+            _ => return,
+        }
+        self.sync_phase_ui();
+    }
+
+    pub(super) fn start_session_actor(&self, profile: AgentProfile, mode: SessionStartMode) {
+        if let SessionStartMode::Start { local_id, .. } = &mode {
+            // 权限重建可能恰逢旧进程绑定完成，先转交快照，忽略迟到的旧退出状态。
+            let persistence = self.ensure_persistence();
+            let st = self.inner.state.borrow();
+            persistence.claim_session(local_id, st.session_gen.wrapping_add(1));
+        }
+        self.detach_client();
+        let permission_mode = self.selected_permission_mode();
+        let initial_phase = if matches!(mode, SessionStartMode::Preconnect)
+            && self.inner.state.borrow().pending_first_turn_draft.is_none()
+        {
+            PanelSessionPhase::Preconnecting
+        } else {
+            PanelSessionPhase::Connecting
+        };
+        let persistence = self.ensure_persistence();
+        let (
+            gen_id,
+            core,
+            vault_root,
+            login_path,
+            login_proxy_env,
+            runtime_factory,
+            hortus_cli_command,
+        ) = {
+            let mut st = self.inner.state.borrow_mut();
+            let (Some(core), Some(vault_root)) = (st.core.clone(), st.vault_root.clone()) else {
+                return;
+            };
+            st.session_gen = st.session_gen.wrapping_add(1);
+            st.phase = initial_phase;
+            st.restore = AgentChoices::default();
+            st.session_permission_mode = permission_mode;
+            st.active_session_profile_id = Some(profile.id.clone());
+            st.active_adapter = parse_profile_adapter(profile.adapter.as_deref());
+            st.active_text_seg = None;
+            st.active_thought_seg = None;
+            st.active_trace_group = None;
+            st.active_trace_timeline_idx = None;
+            st.last_assistant_by_turn.clear();
+            st.thought_cards.clear();
+            st.thought_order.clear();
+            st.tool_cards.clear();
+            st.tool_order.clear();
+            st.tool_groups.clear();
+            st.approval_cards.clear();
+            st.approval_order.clear();
+            st.hidden_auto_approvals.clear();
+            st.preconnected_handle_live = false;
+            st.active_turn = None;
+            st.session_model = None;
+            st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
+            st.turn_usage = None;
+            st.last_changes_notify = None;
+            #[cfg(test)]
+            let cli_override = st.hortus_cli_command_override.clone().unwrap_or_default();
+            #[cfg(not(test))]
+            let cli_override = String::new();
+            (
+                st.session_gen,
+                core,
+                vault_root,
+                st.login_path.clone(),
+                st.login_proxy_env.clone(),
+                Arc::clone(&st.runtime_factory),
+                cli_override,
+            )
+        };
+        self.sync_phase_ui();
+
+        let (client, queue) = spawn_session_actor(SessionStartRequest {
+            session_lock: self.inner.state.borrow().session_lock.clone(),
+            gen_id,
+            core,
+            persistence,
+            runtime_factory,
+            vault_root,
+            login_path,
+            login_proxy_env,
+            profile,
+            permission_mode,
+            mode,
+            hortus_cli_command,
+        });
+        self.inner.state.borrow_mut().active_client = Some(client);
+
+        let weak = Rc::downgrade(&self.inner);
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(ev) = queue.next().await {
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                (AgentPanel { inner }).handle_controller_event(ev);
+            }
+        });
+    }
+
+    pub(super) fn handle_controller_event(&self, event: ControllerEvent) {
+        let ev_gen = match &event {
+            ControllerEvent::Preferences { gen_id, .. }
+            | ControllerEvent::SnapshotBound { gen_id, .. }
+            | ControllerEvent::History { gen_id, .. }
+            | ControllerEvent::ControlChanged { gen_id, .. }
+            | ControllerEvent::PermissionChanged { gen_id, .. }
+            | ControllerEvent::ConnectFailed { gen_id, .. }
+            | ControllerEvent::ReplayedHistory { gen_id, .. }
+            | ControllerEvent::Agent { gen_id, .. }
+            | ControllerEvent::CommandError { gen_id, .. } => *gen_id,
+        };
+        if self.inner.state.borrow().session_gen != ev_gen {
+            return;
+        }
+
+        match event {
+            ControllerEvent::Preferences { choices, .. } => {
+                self.inner.state.borrow_mut().restore = choices;
+            }
+            ControllerEvent::SnapshotBound {
+                local_session_id,
+                external_session_id,
+                ..
+            } => {
+                let mut st = self.inner.state.borrow_mut();
+                let preconnected = st.preconnected_handle_live;
+                st.active_local_session_id = Some(local_session_id);
+                st.active_external_session_id = Some(external_session_id);
+                st.prepared_local_id = None;
+                st.preconnected_handle_live = false;
+                drop(st);
+                self.emit_changes_dirty();
+                if preconnected {
+                    self.advance_pending();
+                }
+            }
+            ControllerEvent::History { transcript, .. } => {
+                self.render_persisted_transcript(&transcript)
+            }
+            ControllerEvent::ConnectFailed {
+                error, retryable, ..
+            } => self.connect_failed(&error, retryable),
+            ControllerEvent::PermissionChanged { mode, .. } => {
+                let mut st = self.inner.state.borrow_mut();
+                st.session_permission_mode = mode;
+                st.selected_permission_mode = mode;
+                st.pending_permission = false;
+                drop(st);
+                self.sync_permission_ui();
+                if mode != PermissionMode::AutoApprove {
+                    self.reveal_hidden();
+                }
+                self.after_control_change();
+            }
+            ControllerEvent::ControlChanged { controls, .. } => {
+                let mut st = self.inner.state.borrow_mut();
+                st.controls_busy = false;
+                if std::mem::take(&mut st.remember_control)
+                    && let (Some(core), Some(id)) = (&st.core, &st.active_session_profile_id)
+                    && let Some(h) = &st.persistence
+                {
+                    let choices = AgentChoices {
+                        model: controls.current_model_id.clone(),
+                        thought: controls.current_thought_level_id.clone(),
+                    };
+                    h.save_preferences(core.clone(), id.clone(), choices);
+                }
+                drop(st);
+                self.handle_agent_event(AgentEvent::ControlsUpdated(controls));
+                self.after_control_change();
+            }
+            ControllerEvent::ReplayedHistory { entries, .. } => {
+                let transcript = transcript_from_replayed_entries(&entries);
+                if transcript.items.is_empty() {
+                    return;
+                }
+                let should_render = !self.inner.state.borrow().has_messages;
+                if should_render {
+                    self.render_persisted_transcript(&transcript);
+                }
+                // 回写本地持久化 `transcript.json`，并在旧记录尚无标题时补齐首句标题。
+                let derived_title = first_user_title_from_transcript(&transcript);
+                let title_update = {
+                    let mut st = self.inner.state.borrow_mut();
+                    if st.active_session_title.is_none()
+                        && let Some(title) = derived_title
+                    {
+                        st.active_session_title = Some(title.clone());
+                        match (
+                            st.core.clone(),
+                            st.active_local_session_id.clone(),
+                            st.persistence.clone(),
+                        ) {
+                            (Some(core), Some(local_id), Some(persistence)) => {
+                                Some((core, local_id, st.session_gen, persistence, title))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((core, local_id, gen_id, persistence, title)) = title_update {
+                    persistence.update_title(core, local_id, gen_id, title);
+                }
+                self.persist_active_transcript();
+            }
+            ControllerEvent::CommandError {
+                kind,
+                error,
+                retryable,
+                ..
+            } => {
+                match kind {
+                    CommandKind::Control => {
+                        let mut st = self.inner.state.borrow_mut();
+                        st.controls_busy = false;
+                        st.restore = AgentChoices::default();
+                        drop(st);
+                        self.after_control_change();
+                    }
+                    CommandKind::Submit => {
+                        self.restore_pending_first_turn_draft();
+                        let mut st = self.inner.state.borrow_mut();
+                        st.pending_cancel = false;
+                        st.needs_resume = true;
+                        st.phase = PanelSessionPhase::Ready;
+                    }
+                    CommandKind::Cancel => {
+                        let mut st = self.inner.state.borrow_mut();
+                        if st.phase == PanelSessionPhase::Cancelling {
+                            st.phase = if st.active_turn.is_none() {
+                                PanelSessionPhase::Ready
+                            } else if st
+                                .approval_cards
+                                .values()
+                                .any(|c| !c.is_resolved() && c.root().is_visible())
+                            {
+                                PanelSessionPhase::AwaitingApproval
+                            } else {
+                                PanelSessionPhase::Running
+                            };
+                        }
+                    }
+                    CommandKind::Permission => {
+                        let mut st = self.inner.state.borrow_mut();
+                        st.pending_permission = false;
+                        st.selected_permission_mode = st.session_permission_mode;
+                        drop(st);
+                        self.sync_permission_ui();
+                        self.reveal_hidden();
+                        self.restore_pending_first_turn_draft();
+                        let mut st = self.inner.state.borrow_mut();
+                        if st.phase == PanelSessionPhase::Connecting
+                            && st.protocol_ready
+                            && st.prepared_local_id.is_none()
+                        {
+                            st.phase = PanelSessionPhase::Ready;
+                        }
+                    }
+                    CommandKind::Decide(id) if retryable => {
+                        if let Some(card) = self.inner.state.borrow().approval_cards.get(&id) {
+                            card.unlock_decision();
+                        }
+                    }
+                    _ => {}
+                }
+                self.show_error_banner(&error);
+                self.sync_phase_ui();
+            }
+            ControllerEvent::Agent { event, .. } => self.handle_agent_event(event),
+        }
+    }
+
+    fn connect_failed(&self, error: &str, retryable: bool) {
+        self.cancel_snapshot();
+        self.detach_client();
+        self.restore_pending_first_turn_draft();
+        let mut st = self.inner.state.borrow_mut();
+        st.phase = PanelSessionPhase::Failed;
+        let bound = st.active_local_session_id.is_some();
+        if !bound {
+            st.active_session_profile_id = None;
+            st.active_external_session_id = None;
+            st.active_session_title = None;
+        } else if !retryable {
+            st.resume_blocked = true;
+        }
+        drop(st);
+        if bound && !retryable {
+            self.show_resume_block(error);
+        } else {
+            self.show_error_banner_with_retry(error, retryable);
+        }
+        self.sync_phase_ui();
+    }
+
+    pub(super) fn after_control_change(&self) {
+        let st = self.inner.state.borrow();
+        let advance = st.pending_first_turn_draft.is_some()
+            && matches!(
+                st.phase,
+                PanelSessionPhase::Connecting | PanelSessionPhase::Ready
+            )
+            && (st.preconnected_handle_live || st.active_local_session_id.is_some())
+            && st.prepared_local_id.is_none();
+        drop(st);
+        if advance {
+            self.advance_pending();
+        }
+        self.sync_phase_ui();
+    }
+
+    pub(super) fn selected_profile(&self) -> Option<AgentProfile> {
+        let st = self.inner.state.borrow();
+        st.selected_profile_id
+            .as_deref()
+            .and_then(|id| st.structured_profiles.iter().find(|p| p.id == id))
+            .or_else(|| st.structured_profiles.first())
+            .cloned()
+    }
+
+    pub(super) fn cancel_snapshot(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        if let Some(flag) = st.snapshot_cancel_flag.take() {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(id) = st.prepared_local_id.take()
+            && let (Some(core), Some(h)) = (&st.core, &st.persistence)
+        {
+            h.mark_state(core.clone(), id, st.session_gen, "cancelled".into(), None);
+        }
+    }
+
+    pub(super) fn close_active_session_internal(&self) {
+        self.cancel_snapshot();
+        self.detach_client();
+        self.inner.truncated_banner.set_visible(false);
+        let mut st = self.inner.state.borrow_mut();
+        st.truncated = false;
+        st.active_local_session_id = None;
+        st.active_external_session_id = None;
+        st.active_session_profile_id = None;
+        st.active_adapter = None;
+        st.needs_resume = false;
+        st.resume_blocked = false;
+        st.deferred_profiles = None;
+    }
+
+    pub(super) fn detach_client(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        st.session_gen = st.session_gen.wrapping_add(1);
+        st.active_turn = None;
+        st.preconnected_handle_live = false;
+        st.pending_cancel = false;
+        st.pending_permission = false;
+        st.protocol_ready = false;
+        st.controls_busy = false;
+        st.active_client.take();
+    }
+
+    pub(super) fn restore_pending_first_turn_draft(&self) {
+        let draft = self
+            .inner
+            .state
+            .borrow_mut()
+            .pending_first_turn_draft
+            .take();
+        let Some(draft) = draft else {
+            return;
+        };
+        self.inner
+            .welcome_box
+            .set_visible(!self.inner.state.borrow().has_messages);
+        let buf = self.inner.input_view.buffer();
+        let (s, e) = buf.bounds();
+        if buf.text(&s, &e, true).trim().is_empty() && !draft.raw_text.trim().is_empty() {
+            buf.set_text(&draft.raw_text);
+        }
+        if !draft.chips.is_empty() {
+            let mut st = self.inner.state.borrow_mut();
+            if st.context_chips.is_empty() {
+                st.context_chips = draft.chips;
+                drop(st);
+                self.rebuild_context_chips_ui();
+            }
+        }
+    }
+}
