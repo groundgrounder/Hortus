@@ -2,10 +2,11 @@
 
 use crate::core::PanelRegion;
 use crate::dock::ToolDock;
+use crate::window::menu::FolderSlotControls;
 use crate::window::shell::WindowInner;
 use gtk4::prelude::*;
 use libadwaita as adw;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 
 pub struct ColumnBar {
     pub row: gtk4::Box,
@@ -57,6 +58,7 @@ pub struct TopbarChrome {
     pub sides: Option<[ColumnBar; 2]>,
     pub left_chrome_slot: gtk4::Box,
     pub right_chrome_slot: gtk4::Box,
+    folder_controls: OnceCell<FolderSlotControls>,
     pub manual_topbars_revealed: Cell<bool>,
 }
 
@@ -72,6 +74,7 @@ impl TopbarChrome {
             sides: (!standalone).then(|| [ColumnBar::new(), ColumnBar::new()]),
             left_chrome_slot,
             right_chrome_slot,
+            folder_controls: OnceCell::new(),
             manual_topbars_revealed: Cell::new(true),
         }
     }
@@ -89,11 +92,18 @@ impl TopbarChrome {
             bar.row.append(&strip);
             root.prepend(&bar.revealer);
         }
-        crate::window::menu::build_folder_slots(
+        let controls = crate::window::menu::build_folder_slots(
             &self.left_chrome_slot,
             &self.right_chrome_slot,
             menu,
-        )
+        );
+        controls.left_toggle.set_margin_start(3);
+        controls.right_toggle.set_margin_end(3);
+        sides[0].row.append(&controls.left_toggle);
+        sides[1].row.prepend(&controls.right_toggle);
+        let toggles = (controls.left_toggle.clone(), controls.right_toggle.clone());
+        let _ = self.folder_controls.set(controls);
+        toggles
     }
 
     // Only the slots move. The split views, document and terminal trees stay rooted.
@@ -125,6 +135,42 @@ impl TopbarChrome {
     }
 }
 
+fn place_after(widget: &impl IsA<gtk4::Widget>, host: &gtk4::Box, after: Option<&gtk4::Widget>) {
+    let widget_ref: &gtk4::Widget = widget.upcast_ref();
+    if let Some(old) = widget.parent().and_downcast::<gtk4::Box>() {
+        if old == *host {
+            let already_in_place = match after {
+                Some(prev) => prev.next_sibling().as_ref() == Some(widget_ref),
+                None => host.first_child().as_ref() == Some(widget_ref),
+            };
+            if !already_in_place {
+                host.reorder_child_after(widget, after);
+            }
+            return;
+        }
+        old.remove(widget);
+    }
+    match after {
+        Some(prev) => host.insert_child_after(widget, Some(prev)),
+        None => host.prepend(widget),
+    }
+}
+
+fn place_end(widget: &impl IsA<gtk4::Widget>, host: &gtk4::Box) {
+    let widget_ref: &gtk4::Widget = widget.upcast_ref();
+    if let Some(old) = widget.parent().and_downcast::<gtk4::Box>() {
+        if old == *host {
+            if host.last_child().as_ref() != Some(widget_ref) {
+                let last = host.last_child();
+                host.reorder_child_after(widget, last.as_ref());
+            }
+            return;
+        }
+        old.remove(widget);
+    }
+    host.append(widget);
+}
+
 fn place_button(button: &impl IsA<gtk4::Widget>, row: &gtk4::Box, start: bool) {
     if let Some(old) = button.parent().and_downcast::<gtk4::Box>() {
         if old == *row {
@@ -146,6 +192,8 @@ impl WindowInner {
             return;
         };
         let docked = |split: &adw::OverlaySplitView| split.shows_sidebar() && !split.is_collapsed();
+        let left_docked = docked(&self.left_split);
+        let right_docked = docked(&self.right_split);
         let panes = self.center_splits.panes.borrow();
         let empty = self.center_stack.visible_child_name().as_deref() != Some("tabs");
         let first = if empty {
@@ -165,17 +213,41 @@ impl WindowInner {
         place_button(&self.mode_toggle_btn, last, false);
         last.reorder_child_after(&self.mode_toggle_btn, Some(&panes.last().unwrap().tabs));
         chrome.place_slots(
-            if docked(&self.left_split) {
-                &left.row
-            } else {
-                first
-            },
-            if docked(&self.right_split) {
-                &right.row
-            } else {
-                last
-            },
+            if left_docked { &left.row } else { first },
+            if right_docked { &right.row } else { last },
         );
+        if let Some(controls) = chrome.folder_controls.get() {
+            if left_docked {
+                controls.left_toggle.set_margin_start(3);
+                place_end(&controls.left_toggle, &left.row);
+            } else {
+                controls.left_toggle.set_margin_start(0);
+                let left_toggle_w: &gtk4::Widget = controls.left_toggle.upcast_ref();
+                let before_sep = controls.left_sep.prev_sibling().and_then(|w| {
+                    if &w == left_toggle_w {
+                        w.prev_sibling()
+                    } else {
+                        Some(w)
+                    }
+                });
+                place_after(
+                    &controls.left_toggle,
+                    &chrome.left_chrome_slot,
+                    before_sep.as_ref(),
+                );
+            }
+            if right_docked {
+                controls.right_toggle.set_margin_end(3);
+                place_after(&controls.right_toggle, &right.row, None);
+            } else {
+                controls.right_toggle.set_margin_end(0);
+                place_after(
+                    &controls.right_toggle,
+                    &chrome.right_chrome_slot,
+                    Some(controls.header_sep.upcast_ref()),
+                );
+            }
+        }
     }
 
     pub fn topbars_revealed(&self) -> bool {

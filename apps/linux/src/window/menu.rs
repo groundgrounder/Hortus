@@ -316,11 +316,18 @@ pub fn build_standalone_primary_menu() -> gio::Menu {
     menu
 }
 
+pub struct FolderSlotControls {
+    pub left_toggle: gtk4::ToggleButton,
+    pub left_sep: gtk4::Separator,
+    pub right_toggle: gtk4::ToggleButton,
+    pub header_sep: gtk4::Separator,
+}
+
 pub fn build_folder_slots(
     left: &gtk4::Box,
     right: &gtk4::Box,
     menu_button: &gtk4::MenuButton,
-) -> (gtk4::ToggleButton, gtk4::ToggleButton) {
+) -> FolderSlotControls {
     let left_toggle = gtk4::ToggleButton::builder()
         .icon_name("sidebar-show-symbolic")
         .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipToggleLeftSidebar))
@@ -338,7 +345,6 @@ pub fn build_folder_slots(
         .action_name("win.toggle-tab-overview")
         .build();
     overview_btn.add_css_class("flat");
-    left.append(&left_toggle);
     left.append(&open_vault_btn);
     left.append(&overview_btn);
 
@@ -357,7 +363,11 @@ pub fn build_folder_slots(
     left_sep.set_valign(gtk4::Align::Center);
     left.append(&left_sep);
     right.prepend(menu_button);
-    right.prepend(&right_toggle);
     right.prepend(&header_sep);
-    (left_toggle, right_toggle)
+    FolderSlotControls {
+        left_toggle,
+        left_sep,
+        right_toggle,
+        header_sep,
+    }
 }
