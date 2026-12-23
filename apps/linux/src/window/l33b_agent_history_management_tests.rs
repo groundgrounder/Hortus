@@ -193,10 +193,7 @@ fn make_panel(
     (panel, dirty_count)
 }
 
-fn run_with_app(
-    app_id: &str,
-    f: impl FnOnce(&adw::Application) + 'static,
-) {
+fn run_with_app(app_id: &str, f: impl FnOnce(&adw::Application) + 'static) {
     let app = adw::Application::builder()
         .application_id(app_id)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -226,383 +223,437 @@ fn run_with_app(
 
 #[test]
 fn l33b_search_filters_symlink_guard_and_non_recoverable_details() {
-    run_on_gtk_test_thread("l33b_search_filters_symlink_guard_and_non_recoverable_details", || {
-        let _log_guard = GtkLogGuard::install();
-        run_with_app("io.github.groundgrounder.Hortus.l33b.search", |app| {
-            let tmp = tempfile::tempdir().unwrap();
-            let (core, vault, store) = make_workspace(&tmp);
+    run_on_gtk_test_thread(
+        "l33b_search_filters_symlink_guard_and_non_recoverable_details",
+        || {
+            let _log_guard = GtkLogGuard::install();
+            run_with_app("io.github.groundgrounder.Hortus.l33b.search", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let (core, vault, store) = make_workspace(&tmp);
 
-            // 1. ACP ended with Chinese + English transcript (Linux serde format)
-            let id_acp = seed_session(
-                &core,
-                &store,
-                &vault,
-                "acp",
-                "acp-search-1",
-                "claude",
-                "Architecture Review",
-                "exited",
-                Some(json!({
-                    "items": [
-                        {"kind": "user", "text": "Please inspect Mermaid 布局算法 details"},
-                        {"kind": "assistant", "text": "Found Sugiyama layering pass."}
-                    ]
-                })),
-            );
+                // 1. ACP ended with Chinese + English transcript (Linux serde format)
+                let id_acp = seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "acp",
+                    "acp-search-1",
+                    "claude",
+                    "Architecture Review",
+                    "exited",
+                    Some(json!({
+                        "items": [
+                            {"kind": "user", "text": "Please inspect Mermaid 布局算法 details"},
+                            {"kind": "assistant", "text": "Found Sugiyama layering pass."}
+                        ]
+                    })),
+                );
 
-            // 2. Codex failed with Swift Codable format transcript
-            let id_codex = seed_session(
-                &core,
-                &store,
-                &vault,
-                "codex",
-                "codex-fail-2",
-                "codex",
-                "Fix parser bug",
-                "failed",
-                Some(json!({
-                    "items": [
-                        {"user": {"_0": {"text": "Check Unicode CaseFold logic"}}},
-                        {"assistant": {"_0": {"text": "Updated casefold helper."}}}
-                    ]
-                })),
-            );
+                // 2. Codex failed with Swift Codable format transcript
+                let id_codex = seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "codex",
+                    "codex-fail-2",
+                    "codex",
+                    "Fix parser bug",
+                    "failed",
+                    Some(json!({
+                        "items": [
+                            {"user": {"_0": {"text": "Check Unicode CaseFold logic"}}},
+                            {"assistant": {"_0": {"text": "Updated casefold helper."}}}
+                        ]
+                    })),
+                );
 
-            // 3. Running session
-            let id_running = seed_session(
-                &core,
-                &store,
-                &vault,
-                "acp",
-                "acp-run-3",
-                "claude",
-                "Live refactor",
-                "running",
-                None,
-            );
+                // 3. Running session
+                let id_running = seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "acp",
+                    "acp-run-3",
+                    "claude",
+                    "Live refactor",
+                    "running",
+                    None,
+                );
 
-            // 4. Ended session whose snapshot directory is replaced by a symlink -> unusable
-            let id_symlink = seed_session(
-                &core,
-                &store,
-                &vault,
-                "acp",
-                "acp-sym-4",
-                "claude",
-                "Broken snapshot",
-                "exited",
-                None,
-            );
-            let sym_snap = store.session_directory(&id_symlink).unwrap().join("snapshot");
-            let external_target = tmp.path().join("outside-snap");
-            fs::create_dir_all(&external_target).unwrap();
-            let _ = fs::remove_dir_all(&sym_snap);
-            std::os::unix::fs::symlink(&external_target, &sym_snap).unwrap();
+                // 4. Ended session whose snapshot directory is replaced by a symlink -> unusable
+                let id_symlink = seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "acp",
+                    "acp-sym-4",
+                    "claude",
+                    "Broken snapshot",
+                    "exited",
+                    None,
+                );
+                let sym_snap = store
+                    .session_directory(&id_symlink)
+                    .unwrap()
+                    .join("snapshot");
+                let external_target = tmp.path().join("outside-snap");
+                fs::create_dir_all(&external_target).unwrap();
+                let _ = fs::remove_dir_all(&sym_snap);
+                std::os::unix::fs::symlink(&external_target, &sym_snap).unwrap();
 
-            let win = adw::ApplicationWindow::builder()
-                .application(app)
-                .default_width(600)
-                .default_height(500)
-                .build();
-            let (panel, _dirty) = make_panel(&win, core.clone(), &vault);
-            win.set_content(Some(panel.root()));
-            win.present();
-            pump_ms(80);
+                let win = adw::ApplicationWindow::builder()
+                    .application(app)
+                    .default_width(600)
+                    .default_height(500)
+                    .build();
+                let (panel, _dirty) = make_panel(&win, core.clone(), &vault);
+                win.set_content(Some(panel.root()));
+                win.present();
+                pump_ms(80);
 
-            let pop = panel.history_popover().clone();
-            pop.reload();
-            assert!(pump_until(3000, || !pop.is_loading() && pop.items().len() == 4));
+                let pop = panel.history_popover().clone();
+                pop.reload();
+                assert!(pump_until(3000, || !pop.is_loading() && pop.items().len() == 4));
 
-            // Check symlink broken snapshot is NOT marked recoverable
-            let sym_item = pop
-                .items()
-                .into_iter()
-                .find(|it| it.detail.base.id == id_symlink)
-                .expect("symlink item present");
-            assert!(!sym_item.has_usable_snapshot);
-            assert!(!is_history_item_recoverable(&sym_item));
+                // Check symlink broken snapshot is NOT marked recoverable
+                let sym_item = pop
+                    .items()
+                    .into_iter()
+                    .find(|it| it.detail.base.id == id_symlink)
+                    .expect("symlink item present");
+                assert!(!sym_item.has_usable_snapshot);
+                assert!(!is_history_item_recoverable(&sym_item));
 
-            // Clicking non-recoverable item toggles inline details without crashing
-            pop.click_primary_for_test(&id_symlink);
-            assert_eq!(pop.expanded_session_id_for_test().as_deref(), Some(id_symlink.as_str()));
-            let labels = collect_all_labels(pop.list_box().upcast_ref());
-            assert!(labels.iter().any(|l| l.contains(tr(Key::AgentHistoryCannotResume))));
-            assert!(labels.iter().any(|l| l.contains(tr(Key::AgentHistoryNoSnapshot))));
-            pop.click_primary_for_test(&id_symlink);
-            assert_eq!(pop.expanded_session_id_for_test(), None);
+                // Clicking non-recoverable item toggles inline details without crashing
+                pop.click_primary_for_test(&id_symlink);
+                assert_eq!(
+                    pop.expanded_session_id_for_test().as_deref(),
+                    Some(id_symlink.as_str())
+                );
+                let labels = collect_all_labels(pop.list_box().upcast_ref());
+                assert!(
+                    labels
+                        .iter()
+                        .any(|l| l.contains(tr(Key::AgentHistoryCannotResume)))
+                );
+                assert!(
+                    labels
+                        .iter()
+                        .any(|l| l.contains(tr(Key::AgentHistoryNoSnapshot)))
+                );
+                pop.click_primary_for_test(&id_symlink);
+                assert_eq!(pop.expanded_session_id_for_test(), None);
 
-            // Decimal KB/MB formatting check in rendered UI
-            for label in &labels {
-                assert!(!label.contains("KiB") && !label.contains("MiB"), "forbidden binary unit in {label}");
-            }
-            assert_eq!(format_history_bytes(1_500), "1.5 KB");
+                // Decimal KB/MB formatting check in rendered UI
+                for label in &labels {
+                    assert!(
+                        !label.contains("KiB") && !label.contains("MiB"),
+                        "forbidden binary unit in {label}"
+                    );
+                }
+                assert_eq!(format_history_bytes(1_500), "1.5 KB");
 
-            // Keyword search: English case-insensitive matching transcript body
-            pop.set_search_query_for_test("sUgIyAmA", 0);
-            assert!(pump_until(3000, || {
-                !pop.is_loading()
-                    && pop.items().len() == 1
-                    && pop.items()[0].detail.base.id == id_acp
-            }));
-            let matched = &pop.items()[0];
-            assert!(!matched.matched_in_title);
-            assert!(
-                matched
-                    .matched_snippet
-                    .as_deref()
-                    .is_some_and(|s| s.contains("Sugiyama"))
-            );
+                // Keyword search: English case-insensitive matching transcript body
+                pop.set_search_query_for_test("sUgIyAmA", 0);
+                assert!(pump_until(3000, || {
+                    !pop.is_loading()
+                        && pop.items().len() == 1
+                        && pop.items()[0].detail.base.id == id_acp
+                }));
+                let matched = &pop.items()[0];
+                assert!(!matched.matched_in_title);
+                assert!(
+                    matched
+                        .matched_snippet
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Sugiyama"))
+                );
 
-            // Keyword search: Chinese transcript body match
-            pop.set_search_query_for_test("布局算法", 0);
-            assert!(pump_until(3000, || {
-                !pop.is_loading()
-                    && pop.items().len() == 1
-                    && pop.items()[0].detail.base.id == id_acp
-            }));
+                // Keyword search: Chinese transcript body match
+                pop.set_search_query_for_test("布局算法", 0);
+                assert!(pump_until(3000, || {
+                    !pop.is_loading()
+                        && pop.items().len() == 1
+                        && pop.items()[0].detail.base.id == id_acp
+                }));
 
-            // Keyword search: Swift Codable transcript format match
-            pop.set_search_query_for_test("casefold", 0);
-            assert!(pump_until(3000, || {
-                !pop.is_loading()
-                    && pop.items().len() == 1
-                    && pop.items()[0].detail.base.id == id_codex
-            }));
+                // Keyword search: Swift Codable transcript format match
+                pop.set_search_query_for_test("casefold", 0);
+                assert!(pump_until(3000, || {
+                    !pop.is_loading()
+                        && pop.items().len() == 1
+                        && pop.items()[0].detail.base.id == id_codex
+                }));
 
-            // No-match empty state + Clear Filters reset
-            pop.set_search_query_for_test("no-such-needle-xyz", 0);
-            assert!(pump_until(3000, || !pop.is_loading() && pop.items().is_empty()));
-            let empty_labels = collect_all_labels(pop.list_box().upcast_ref());
-            assert!(empty_labels.iter().any(|l| l == tr(Key::AgentHistoryNoMatching)));
-            pop.clear_filters();
-            assert!(pump_until(3000, || !pop.is_loading() && pop.items().len() == 4));
+                // No-match empty state + Clear Filters reset
+                pop.set_search_query_for_test("no-such-needle-xyz", 0);
+                assert!(pump_until(3000, || !pop.is_loading() && pop.items().is_empty()));
+                let empty_labels = collect_all_labels(pop.list_box().upcast_ref());
+                assert!(
+                    empty_labels
+                        .iter()
+                        .any(|l| l == tr(Key::AgentHistoryNoMatching))
+                );
+                pop.clear_filters();
+                assert!(pump_until(3000, || !pop.is_loading() && pop.items().len() == 4));
 
-            // Adapter filter: codex
-            pop.set_adapter_filter_for_test(Some("codex"));
-            assert!(pump_until(3000, || {
-                !pop.is_loading()
-                    && pop.items().len() == 1
-                    && pop.items()[0].detail.base.id == id_codex
-            }));
-            pop.clear_filters();
-            assert!(pump_until(3000, || !pop.is_loading() && pop.items().len() == 4));
+                // Adapter filter: codex
+                pop.set_adapter_filter_for_test(Some("codex"));
+                assert!(pump_until(3000, || {
+                    !pop.is_loading()
+                        && pop.items().len() == 1
+                        && pop.items()[0].detail.base.id == id_codex
+                }));
+                pop.clear_filters();
+                assert!(pump_until(3000, || !pop.is_loading() && pop.items().len() == 4));
 
-            // 5 state filter buckets
-            pop.set_state_filter_for_test(HistoryStateFilter::Running);
-            assert!(pump_until(3000, || {
-                !pop.is_loading()
-                    && pop.items().len() == 1
-                    && pop.items()[0].detail.base.id == id_running
-            }));
-            pop.set_state_filter_for_test(HistoryStateFilter::Failed);
-            assert!(pump_until(3000, || {
-                !pop.is_loading()
-                    && pop.items().len() == 1
-                    && pop.items()[0].detail.base.id == id_codex
-            }));
-            pop.set_state_filter_for_test(HistoryStateFilter::Ended);
-            assert!(pump_until(3000, || !pop.is_loading() && pop.items().len() == 2));
-            pop.set_state_filter_for_test(HistoryStateFilter::Recoverable);
-            assert!(pump_until(3000, || {
-                !pop.is_loading()
-                    && pop.items().iter().all(is_history_item_recoverable)
-                    && !pop.items().iter().any(|it| it.detail.base.id == id_symlink)
-            }));
+                // 5 state filter buckets
+                pop.set_state_filter_for_test(HistoryStateFilter::Running);
+                assert!(pump_until(3000, || {
+                    !pop.is_loading()
+                        && pop.items().len() == 1
+                        && pop.items()[0].detail.base.id == id_running
+                }));
+                pop.set_state_filter_for_test(HistoryStateFilter::Failed);
+                assert!(pump_until(3000, || {
+                    !pop.is_loading()
+                        && pop.items().len() == 1
+                        && pop.items()[0].detail.base.id == id_codex
+                }));
+                pop.set_state_filter_for_test(HistoryStateFilter::Ended);
+                assert!(pump_until(3000, || !pop.is_loading() && pop.items().len() == 2));
+                pop.set_state_filter_for_test(HistoryStateFilter::Recoverable);
+                assert!(pump_until(3000, || {
+                    !pop.is_loading()
+                        && pop.items().iter().all(is_history_item_recoverable)
+                        && !pop.items().iter().any(|it| it.detail.base.id == id_symlink)
+                }));
 
-            panel.teardown();
-            win.close();
-            pump_ms(60);
-        });
-    });
+                panel.teardown();
+                win.close();
+                pump_ms(60);
+            });
+        },
+    );
 }
 
 #[test]
 fn l33b_rename_active_guard_single_delete_cleanup_and_panel_sync() {
-    run_on_gtk_test_thread("l33b_rename_active_guard_single_delete_cleanup_and_panel_sync", || {
-        let _log_guard = GtkLogGuard::install();
-        run_with_app("io.github.groundgrounder.Hortus.l33b.manage", |app| {
-            let tmp = tempfile::tempdir().unwrap();
-            let (core, vault, store) = make_workspace(&tmp);
+    run_on_gtk_test_thread(
+        "l33b_rename_active_guard_single_delete_cleanup_and_panel_sync",
+        || {
+            let _log_guard = GtkLogGuard::install();
+            run_with_app("io.github.groundgrounder.Hortus.l33b.manage", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let (core, vault, store) = make_workspace(&tmp);
 
-            let id_ended_snap = seed_session(
-                &core,
-                &store,
-                &vault,
-                "acp",
-                "acp-end-1",
-                "claude",
-                "Old Title",
-                "exited",
-                None,
-            );
-            let id_ended_plain = seed_session(
-                &core,
-                &store,
-                &vault,
-                "codex",
-                "codex-end-2",
-                "codex",
-                "No Snap Session",
-                "exited",
-                None,
-            );
-            let snap_dir = store.session_directory(&id_ended_snap).unwrap();
-            let plain_dir = store.session_directory(&id_ended_plain).unwrap();
+                let id_ended_snap = seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "acp",
+                    "acp-end-1",
+                    "claude",
+                    "Old Title",
+                    "exited",
+                    None,
+                );
+                let id_ended_plain = seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "codex",
+                    "codex-end-2",
+                    "codex",
+                    "No Snap Session",
+                    "exited",
+                    None,
+                );
+                let snap_dir = store.session_directory(&id_ended_snap).unwrap();
+                let plain_dir = store.session_directory(&id_ended_plain).unwrap();
 
-            // Remove snapshot from id_ended_plain to verify no-snapshot warning copy
-            let _ = fs::remove_dir_all(plain_dir.join("snapshot"));
+                // Remove snapshot from id_ended_plain to verify no-snapshot warning copy
+                let _ = fs::remove_dir_all(plain_dir.join("snapshot"));
 
-            let id_running = seed_session(
-                &core,
-                &store,
-                &vault,
-                "acp",
-                "acp-run-3",
-                "claude",
-                "Active Session",
-                "running",
-                None,
-            );
-            let id_preparing = seed_session(
-                &core,
-                &store,
-                &vault,
-                "acp",
-                "acp-prep-4",
-                "claude",
-                "Prep Session",
-                "preparing",
-                None,
-            );
-            let running_dir = store.session_directory(&id_running).unwrap();
-            let prep_dir = store.session_directory(&id_preparing).unwrap();
+                let id_running = seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "acp",
+                    "acp-run-3",
+                    "claude",
+                    "Active Session",
+                    "running",
+                    None,
+                );
+                let id_preparing = seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "acp",
+                    "acp-prep-4",
+                    "claude",
+                    "Prep Session",
+                    "preparing",
+                    None,
+                );
+                let running_dir = store.session_directory(&id_running).unwrap();
+                let prep_dir = store.session_directory(&id_preparing).unwrap();
 
-            let win = adw::ApplicationWindow::builder()
-                .application(app)
-                .default_width(640)
-                .default_height(520)
-                .build();
-            let (panel, dirty_count) = make_panel(&win, core.clone(), &vault);
-            win.set_content(Some(panel.root()));
-            win.present();
-            pump_ms(80);
+                let win = adw::ApplicationWindow::builder()
+                    .application(app)
+                    .default_width(640)
+                    .default_height(520)
+                    .build();
+                let (panel, dirty_count) = make_panel(&win, core.clone(), &vault);
+                win.set_content(Some(panel.root()));
+                win.present();
+                pump_ms(80);
 
-            let pop: HistoryPopover = panel.history_popover().clone();
-            // Bind ended session as currently displayed in panel
-            panel.bind_session_for_test(&id_ended_snap, Some("Old Title"), PanelSessionPhase::Exited);
+                let pop: HistoryPopover = panel.history_popover().clone();
+                // Bind ended session as currently displayed in panel
+                panel.bind_session_for_test(
+                    &id_ended_snap,
+                    Some("Old Title"),
+                    PanelSessionPhase::Exited,
+                );
 
-            pop.reload();
-            assert!(pump_until(3000, || !pop.is_loading() && pop.items().len() == 4));
+                pop.reload();
+                assert!(pump_until(3000, || !pop.is_loading() && pop.items().len() == 4));
 
-            // 1. Inline rename rejects blank/whitespace with history.invalid_title
-            pop.begin_rename_for_test(&id_ended_snap);
-            pop.set_rename_draft_for_test("   ");
-            pop.commit_rename_for_test(&id_ended_snap);
-            assert_eq!(
-                pop.rename_error_for_test().as_deref(),
-                Some(tr(Key::AgentHistoryTitleRequired))
-            );
+                // 1. Inline rename rejects blank/whitespace with history.invalid_title
+                pop.begin_rename_for_test(&id_ended_snap);
+                pop.set_rename_draft_for_test("   ");
+                pop.commit_rename_for_test(&id_ended_snap);
+                assert_eq!(
+                    pop.rename_error_for_test().as_deref(),
+                    Some(tr(Key::AgentHistoryTitleRequired))
+                );
 
-            // 2. Valid rename persists to disk and updates AgentPanel current title
-            pop.set_rename_draft_for_test("Renamed Plan Session");
-            pop.commit_rename_for_test(&id_ended_snap);
-            assert!(pump_until(3000, || {
-                !pop.is_busy()
-                    && !pop.is_loading()
-                    && panel.active_session_title_for_test().as_deref()
-                        == Some("Renamed Plan Session")
-            }));
-            assert_eq!(
-                store.record(&id_ended_snap).unwrap().title.as_deref(),
-                Some("Renamed Plan Session")
-            );
+                // 2. Valid rename persists to disk and updates AgentPanel current title
+                pop.set_rename_draft_for_test("Renamed Plan Session");
+                pop.commit_rename_for_test(&id_ended_snap);
+                assert!(pump_until(3000, || {
+                    !pop.is_busy()
+                        && !pop.is_loading()
+                        && panel.active_session_title_for_test().as_deref()
+                            == Some("Renamed Plan Session")
+                }));
+                assert_eq!(
+                    store.record(&id_ended_snap).unwrap().title.as_deref(),
+                    Some("Renamed Plan Session")
+                );
 
-            // 3. Active session delete guard (running / preparing / busy panel session)
-            let items = pop.items();
-            let run_item = items.iter().find(|it| it.detail.base.id == id_running).unwrap();
-            let prep_item = items.iter().find(|it| it.detail.base.id == id_preparing).unwrap();
-            assert!(!can_delete_history_item(run_item, None));
-            assert!(!can_delete_history_item(prep_item, None));
-            assert!(!pop.request_delete_item(run_item.clone()));
-            assert_eq!(
-                pop.banner_text().as_deref(),
-                Some(tr(Key::AgentHistoryActive))
-            );
-            assert!(running_dir.exists());
+                // 3. Active session delete guard (running / preparing / busy panel session)
+                let items = pop.items();
+                let run_item = items
+                    .iter()
+                    .find(|it| it.detail.base.id == id_running)
+                    .unwrap();
+                let prep_item = items
+                    .iter()
+                    .find(|it| it.detail.base.id == id_preparing)
+                    .unwrap();
+                assert!(!can_delete_history_item(run_item, None));
+                assert!(!can_delete_history_item(prep_item, None));
+                assert!(!pop.request_delete_item(run_item.clone()));
+                assert_eq!(
+                    pop.banner_text().as_deref(),
+                    Some(tr(Key::AgentHistoryActive))
+                );
+                assert!(running_dir.exists());
 
-            // Panel-busy guard even if disk state is exited
-            let snap_item = items.iter().find(|it| it.detail.base.id == id_ended_snap).unwrap();
-            assert!(!can_delete_history_item(snap_item, Some(&id_ended_snap)));
+                // Panel-busy guard even if disk state is exited
+                let snap_item = items
+                    .iter()
+                    .find(|it| it.detail.base.id == id_ended_snap)
+                    .unwrap();
+                assert!(!can_delete_history_item(snap_item, Some(&id_ended_snap)));
 
-            // 4. Snapshot delete confirmation copy (cancel keeps disk, confirm deletes + resets panel + refreshes Changes)
-            let snap_conf = build_delete_confirmation(snap_item, None, Lang::ZhHans).unwrap();
-            assert!(snap_conf.has_usable_snapshot);
-            assert!(snap_conf.message.contains("快照"));
-            assert!(snap_conf.message.contains("无法再恢复"));
-            assert!(snap_conf.message.contains(&format_history_bytes(snap_item.snapshot_bytes)));
-            assert!(snap_conf.message.contains(&format_history_bytes(snap_item.disk_bytes)));
+                // 4. Snapshot delete confirmation copy (cancel keeps disk, confirm deletes + resets panel + refreshes Changes)
+                let snap_conf = build_delete_confirmation(snap_item, None, Lang::ZhHans).unwrap();
+                assert!(snap_conf.has_usable_snapshot);
+                assert!(snap_conf.message.contains("快照"));
+                assert!(snap_conf.message.contains("无法再恢复"));
+                assert!(
+                    snap_conf
+                        .message
+                        .contains(&format_history_bytes(snap_item.snapshot_bytes))
+                );
+                assert!(
+                    snap_conf
+                        .message
+                        .contains(&format_history_bytes(snap_item.disk_bytes))
+                );
 
-            let plain_item = items.iter().find(|it| it.detail.base.id == id_ended_plain).unwrap();
-            let plain_conf = build_delete_confirmation(plain_item, None, Lang::ZhHans).unwrap();
-            assert!(!plain_conf.has_usable_snapshot);
-            assert!(plain_conf.message.contains("不会修改你的文件夹内容"));
+                let plain_item = items
+                    .iter()
+                    .find(|it| it.detail.base.id == id_ended_plain)
+                    .unwrap();
+                let plain_conf = build_delete_confirmation(plain_item, None, Lang::ZhHans).unwrap();
+                assert!(!plain_conf.has_usable_snapshot);
+                assert!(plain_conf.message.contains("不会修改你的文件夹内容"));
 
-            // Present real AlertDialog and cancel -> session remains
-            assert!(pop.request_delete_item(snap_item.clone()));
-            assert!(pop.has_active_dialog_for_test());
-            pump_ms(120);
-            if let Some(dlg) = win.visible_dialog().and_then(|d| d.downcast::<adw::AlertDialog>().ok()) {
-                dlg.force_close();
-            }
-            pump_ms(80);
-            assert!(snap_dir.exists());
+                // Present real AlertDialog and cancel -> session remains
+                assert!(pop.request_delete_item(snap_item.clone()));
+                assert!(pop.has_active_dialog_for_test());
+                pump_ms(120);
+                if let Some(dlg) = win
+                    .visible_dialog()
+                    .and_then(|d| d.downcast::<adw::AlertDialog>().ok())
+                {
+                    dlg.force_close();
+                }
+                pump_ms(80);
+                assert!(snap_dir.exists());
 
-            // Confirm single delete -> disk gone, panel reset to Idle, Changes notified
-            let dirty_before = dirty_count.get();
-            pop.confirm_delete_for_test(snap_conf);
-            assert!(pump_until(3000, || {
-                !pop.is_busy() && !snap_dir.exists()
-            }));
-            assert_eq!(panel.phase(), PanelSessionPhase::Idle);
-            assert_eq!(panel.active_local_session_id_for_test(), None);
-            assert_eq!(panel.active_session_title_for_test(), None);
-            assert!(dirty_count.get() > dirty_before);
+                // Confirm single delete -> disk gone, panel reset to Idle, Changes notified
+                let dirty_before = dirty_count.get();
+                pop.confirm_delete_for_test(snap_conf);
+                assert!(pump_until(3000, || {
+                    !pop.is_busy() && !snap_dir.exists()
+                }));
+                assert_eq!(panel.phase(), PanelSessionPhase::Idle);
+                assert_eq!(panel.active_local_session_id_for_test(), None);
+                assert_eq!(panel.active_session_title_for_test(), None);
+                assert!(dirty_count.get() > dirty_before);
 
-            // 5. Batch cleanup preview & confirm (keeps running/preparing, deletes ended)
-            let preview = core
-                .preview_cleanup_ended_agent_sessions(Some(vault.clone()), vec![])
-                .unwrap();
-            assert_eq!(preview.session_count, 1);
-            assert_eq!(preview.session_ids, vec![id_ended_plain.clone()]);
-            assert!(preview.skipped_active_count >= 2);
-            let cleanup_conf = build_cleanup_confirmation(preview, current_lang()).unwrap();
-            let dirty_before_cleanup = dirty_count.get();
-            pop.execute_cleanup_for_test(cleanup_conf);
-            assert!(pump_until(3000, || {
-                !pop.is_busy() && !plain_dir.exists()
-            }));
-            assert!(running_dir.exists());
-            assert!(prep_dir.exists());
-            assert!(dirty_count.get() > dirty_before_cleanup);
+                // 5. Batch cleanup preview & confirm (keeps running/preparing, deletes ended)
+                let preview = core
+                    .preview_cleanup_ended_agent_sessions(Some(vault.clone()), vec![])
+                    .unwrap();
+                assert_eq!(preview.session_count, 1);
+                assert_eq!(preview.session_ids, vec![id_ended_plain.clone()]);
+                assert!(preview.skipped_active_count >= 2);
+                let cleanup_conf = build_cleanup_confirmation(preview, current_lang()).unwrap();
+                let dirty_before_cleanup = dirty_count.get();
+                pop.execute_cleanup_for_test(cleanup_conf);
+                assert!(pump_until(3000, || {
+                    !pop.is_busy() && !plain_dir.exists()
+                }));
+                assert!(running_dir.exists());
+                assert!(prep_dir.exists());
+                assert!(dirty_count.get() > dirty_before_cleanup);
 
-            // Empty cleanup preview shows notice without dialog
-            pop.request_cleanup_ended();
-            assert!(pump_until(3000, || {
-                !pop.is_busy()
-                    && pop.banner_text().as_deref() == Some(tr(Key::AgentHistoryNoCleanup))
-            }));
-            assert!(!pop.has_active_dialog_for_test());
+                // Empty cleanup preview shows notice without dialog
+                pop.request_cleanup_ended();
+                assert!(pump_until(3000, || {
+                    !pop.is_busy()
+                        && pop.banner_text().as_deref() == Some(tr(Key::AgentHistoryNoCleanup))
+                }));
+                assert!(!pop.has_active_dialog_for_test());
 
-            // Zero Rc leak on teardown
-            let weak_panel = panel.downgrade();
-            panel.teardown();
-            win.close();
-            drop(pop);
-            drop(panel);
-            pump_ms(120);
-            assert_eq!(weak_panel.strong_count(), 0);
-        });
-    });
+                // Zero Rc leak on teardown
+                let weak_panel = panel.downgrade();
+                panel.teardown();
+                win.close();
+                drop(pop);
+                drop(panel);
+                pump_ms(120);
+                assert_eq!(weak_panel.strong_count(), 0);
+            });
+        },
+    );
 }
 
 #[test]
@@ -613,135 +664,142 @@ fn l33b_capture_visual_evidence_when_env_set() {
     let out_dir = std::path::PathBuf::from(out_dir_raw);
     run_on_gtk_test_thread("l33b_capture_visual_evidence_when_env_set", move || {
         let _log_guard = GtkLogGuard::install();
-        run_with_app("io.github.groundgrounder.Hortus.l33b.evidence", move |app| {
-            let tmp = tempfile::tempdir().unwrap();
-            let (core, vault, store) = make_workspace(&tmp);
+        run_with_app(
+            "io.github.groundgrounder.Hortus.l33b.evidence",
+            move |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let (core, vault, store) = make_workspace(&tmp);
 
-            let id_hit = seed_session(
-                &core,
-                &store,
-                &vault,
-                "acp",
-                "acp-visual-1",
-                "claude",
-                "Mermaid layout polish",
-                "exited",
-                Some(json!({
-                    "items": [
-                        {"kind": "user", "text": "Refine Mermaid Sugiyama spacing and edge routing"},
-                        {"kind": "assistant", "text": "Adjusted Sugiyama rank gap and orthogonal label padding."}
-                    ]
-                })),
-            );
-            seed_session(
-                &core,
-                &store,
-                &vault,
-                "codex",
-                "codex-visual-2",
-                "codex",
-                "History search indexing",
-                "exited",
-                Some(json!({
-                    "items": [
-                        {"kind": "user", "text": "Optimize Sugiyama search snippet extraction"},
-                        {"kind": "assistant", "text": "Added Unicode casefold snippet truncation."}
-                    ]
-                })),
-            );
-            seed_session(
-                &core,
-                &store,
-                &vault,
-                "acp",
-                "acp-visual-3",
-                "claude",
-                "Active drafting session",
-                "running",
-                Some(json!({
-                    "items": [
-                        {"kind": "user", "text": "Draft release notes for Sugiyama update"}
-                    ]
-                })),
-            );
+                let id_hit = seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "acp",
+                    "acp-visual-1",
+                    "claude",
+                    "Mermaid layout polish",
+                    "exited",
+                    Some(json!({
+                        "items": [
+                            {"kind": "user", "text": "Refine Mermaid Sugiyama spacing and edge routing"},
+                            {"kind": "assistant", "text": "Adjusted Sugiyama rank gap and orthogonal label padding."}
+                        ]
+                    })),
+                );
+                seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "codex",
+                    "codex-visual-2",
+                    "codex",
+                    "History search indexing",
+                    "exited",
+                    Some(json!({
+                        "items": [
+                            {"kind": "user", "text": "Optimize Sugiyama search snippet extraction"},
+                            {"kind": "assistant", "text": "Added Unicode casefold snippet truncation."}
+                        ]
+                    })),
+                );
+                seed_session(
+                    &core,
+                    &store,
+                    &vault,
+                    "acp",
+                    "acp-visual-3",
+                    "claude",
+                    "Active drafting session",
+                    "running",
+                    Some(json!({
+                        "items": [
+                            {"kind": "user", "text": "Draft release notes for Sugiyama update"}
+                        ]
+                    })),
+                );
 
-            let style_mgr = adw::StyleManager::default();
-            style_mgr.set_color_scheme(adw::ColorScheme::ForceLight);
+                let style_mgr = adw::StyleManager::default();
+                style_mgr.set_color_scheme(adw::ColorScheme::ForceLight);
 
-            let win = adw::ApplicationWindow::builder()
-                .application(app)
-                .default_width(520)
-                .default_height(560)
-                .title("Hortus")
-                .build();
-            let (panel, _dirty) = make_panel(&win, core.clone(), &vault);
-            panel.bind_session_for_test(&id_hit, Some("Mermaid layout polish"), PanelSessionPhase::Exited);
-            win.set_content(Some(panel.root()));
-            win.present();
-            pump_ms(220);
+                let win = adw::ApplicationWindow::builder()
+                    .application(app)
+                    .default_width(520)
+                    .default_height(560)
+                    .title("Hortus")
+                    .build();
+                let (panel, _dirty) = make_panel(&win, core.clone(), &vault);
+                panel.bind_session_for_test(
+                    &id_hit,
+                    Some("Mermaid layout polish"),
+                    PanelSessionPhase::Exited,
+                );
+                win.set_content(Some(panel.root()));
+                win.present();
+                pump_ms(220);
 
-            let pop = panel.history_popover().clone();
-            pop.reload();
-            assert!(
-                pump_until(3000, || !pop.is_loading() && pop.items().len() == 3),
-                "expected 3 seeded history items, got {} (loading={}, banner={:?})",
-                pop.items().len(),
-                pop.is_loading(),
-                pop.banner_text()
-            );
-            panel.history_button().popup();
-            assert!(
-                pump_until(3000, || !pop.is_loading() && pop.items().len() == 3),
-                "expected 3 items after popup, got {}",
-                pop.items().len()
-            );
-            pop.set_search_query_for_test("Sugiyama", 0);
-            assert!(
-                pump_until(3000, || !pop.is_loading() && pop.items().len() == 3),
-                "expected 3 Sugiyama hits, got {}",
-                pop.items().len()
-            );
-            pump_ms(320);
+                let pop = panel.history_popover().clone();
+                pop.reload();
+                assert!(
+                    pump_until(3000, || !pop.is_loading() && pop.items().len() == 3),
+                    "expected 3 seeded history items, got {} (loading={}, banner={:?})",
+                    pop.items().len(),
+                    pop.is_loading(),
+                    pop.banner_text()
+                );
+                panel.history_button().popup();
+                assert!(
+                    pump_until(3000, || !pop.is_loading() && pop.items().len() == 3),
+                    "expected 3 items after popup, got {}",
+                    pop.items().len()
+                );
+                pop.set_search_query_for_test("Sugiyama", 0);
+                assert!(
+                    pump_until(3000, || !pop.is_loading() && pop.items().len() == 3),
+                    "expected 3 Sugiyama hits, got {}",
+                    pop.items().len()
+                );
+                pump_ms(320);
 
-            let overlay = Some((panel.history_button(), pop.popover()));
-            capture_window_png(
-                &win,
-                overlay,
-                &out_dir.join("agent-history-search-light.png"),
-            )
-            .expect("capture light search");
+                let overlay = Some((panel.history_button(), pop.popover()));
+                capture_window_png(
+                    &win,
+                    overlay,
+                    &out_dir.join("agent-history-search-light.png"),
+                )
+                .expect("capture light search");
 
-            // Dark mode
-            style_mgr.set_color_scheme(adw::ColorScheme::ForceDark);
-            pump_ms(320);
-            capture_window_png(
-                &win,
-                overlay,
-                &out_dir.join("agent-history-search-dark.png"),
-            )
-            .expect("capture dark search");
+                // Dark mode
+                style_mgr.set_color_scheme(adw::ColorScheme::ForceDark);
+                pump_ms(320);
+                capture_window_png(
+                    &win,
+                    overlay,
+                    &out_dir.join("agent-history-search-dark.png"),
+                )
+                .expect("capture dark search");
 
-            // Light mode: snapshot delete confirmation AlertDialog
-            style_mgr.set_color_scheme(adw::ColorScheme::ForceLight);
-            let target = pop
-                .items()
-                .into_iter()
-                .find(|it| it.detail.base.id == id_hit)
-                .expect("target session");
-            assert!(pop.request_delete_item(target));
-            pump_ms(320);
-            capture_window_png(
-                &win,
-                None,
-                &out_dir.join("agent-history-delete-confirm-light.png"),
-            )
-            .expect("capture delete confirm dialog");
+                // Light mode: snapshot delete confirmation AlertDialog
+                style_mgr.set_color_scheme(adw::ColorScheme::ForceLight);
+                let target = pop
+                    .items()
+                    .into_iter()
+                    .find(|it| it.detail.base.id == id_hit)
+                    .expect("target session");
+                assert!(pop.request_delete_item(target));
+                pump_ms(320);
+                capture_window_png(
+                    &win,
+                    None,
+                    &out_dir.join("agent-history-delete-confirm-light.png"),
+                )
+                .expect("capture delete confirm dialog");
 
-            let _ = tr_for(Lang::En, Key::AgentHistoryDeleteHeading);
-            panel.teardown();
-            win.close();
-            pump_ms(120);
-        });
+                let _ = tr_for(Lang::En, Key::AgentHistoryDeleteHeading);
+                panel.teardown();
+                win.close();
+                pump_ms(120);
+            },
+        );
     });
 }
 

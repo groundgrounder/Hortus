@@ -90,8 +90,14 @@ fn check_slots(win: &HortusWindow) {
         );
         if i == 0 {
             if docked {
-                assert_eq!(left_toggle.parent().as_ref(), Some(sides[0].row.upcast_ref()));
-                assert_eq!(sides[0].row.last_child().as_ref(), Some(left_toggle.upcast_ref()));
+                assert_eq!(
+                    left_toggle.parent().as_ref(),
+                    Some(sides[0].row.upcast_ref())
+                );
+                assert_eq!(
+                    sides[0].row.last_child().as_ref(),
+                    Some(left_toggle.upcast_ref())
+                );
                 assert!(
                     slot.last_child()
                         .is_some_and(|child| child.has_css_class("hortus-header-sep"))
@@ -314,8 +320,12 @@ fn l31a_split_capacity_roundtrip_and_weights() {
         let first_sep = &sep_widgets[0];
         let prev_chip = first_sep.prev_sibling().expect("chip before sep");
         let next_chip = first_sep.next_sibling().expect("chip after sep");
-        let prev_b = prev_chip.compute_bounds(&w.window).expect("prev chip bounds");
-        let next_b = next_chip.compute_bounds(&w.window).expect("next chip bounds");
+        let prev_b = prev_chip
+            .compute_bounds(&w.window)
+            .expect("prev chip bounds");
+        let next_b = next_chip
+            .compute_bounds(&w.window)
+            .expect("next chip bounds");
         let split_gap = next_b.x() - (prev_b.x() + prev_b.width());
         assert!(
             split_gap >= 12.0,

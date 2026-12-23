@@ -380,17 +380,20 @@ impl HistoryPopover {
         });
 
         let weak = Rc::downgrade(&panel.inner);
-        panel.inner.search_entry.connect_search_changed(move |entry| {
-            let Some(inner) = weak.upgrade() else { return };
-            let this = HistoryPopover { inner };
-            if this.inner.state.borrow().suppress_filter_signals {
-                return;
-            }
-            let text = entry.text().to_string();
-            let empty = text.trim().is_empty();
-            this.inner.state.borrow_mut().query = text;
-            this.schedule_search(if empty { 0 } else { HISTORY_SEARCH_DEBOUNCE_MS });
-        });
+        panel
+            .inner
+            .search_entry
+            .connect_search_changed(move |entry| {
+                let Some(inner) = weak.upgrade() else { return };
+                let this = HistoryPopover { inner };
+                if this.inner.state.borrow().suppress_filter_signals {
+                    return;
+                }
+                let text = entry.text().to_string();
+                let empty = text.trim().is_empty();
+                this.inner.state.borrow_mut().query = text;
+                this.schedule_search(if empty { 0 } else { HISTORY_SEARCH_DEBOUNCE_MS });
+            });
 
         let weak = Rc::downgrade(&panel.inner);
         panel.inner.search_entry.connect_activate(move |_| {
@@ -952,7 +955,12 @@ impl HistoryPopover {
             }
 
             if is_renaming {
-                card.append(&self.build_rename_editor(&id, &rename_draft, rename_error.as_deref(), busy));
+                card.append(&self.build_rename_editor(
+                    &id,
+                    &rename_draft,
+                    rename_error.as_deref(),
+                    busy,
+                ));
                 self.inner.list_box.append(&card);
                 continue;
             }
@@ -999,7 +1007,10 @@ impl HistoryPopover {
             meta_row.add_css_class("hortus-agent-history-meta");
             meta_row.set_hexpand(true);
 
-            let ts_ms = item.detail.updated_at_ms.unwrap_or(item.detail.base.created_at_ms);
+            let ts_ms = item
+                .detail
+                .updated_at_ms
+                .unwrap_or(item.detail.base.created_at_ms);
             let time_lbl = gtk4::Label::new(Some(&format_friendly_session_time(ts_ms)));
             time_lbl.set_single_line_mode(true);
             meta_row.append(&time_lbl);
@@ -1182,8 +1193,7 @@ impl HistoryPopover {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let err_lbl =
-                gtk4::Label::new(Some(&localize_core_error_for(current_lang(), raw_err)));
+            let err_lbl = gtk4::Label::new(Some(&localize_core_error_for(current_lang(), raw_err)));
             err_lbl.add_css_class("hortus-agent-history-details-err");
             err_lbl.set_xalign(0.0);
             err_lbl.set_wrap(true);
@@ -1379,12 +1389,18 @@ impl HistoryPopover {
         ctx_pop.set_parent(card);
         ctx_pop.set_has_arrow(false);
         ctx_pop.set_halign(gtk4::Align::Start);
-        self.inner.state.borrow_mut().row_popovers.push(ctx_pop.clone());
+        self.inner
+            .state
+            .borrow_mut()
+            .row_popovers
+            .push(ctx_pop.clone());
 
         let click = gtk4::GestureClick::builder().button(3).build();
         let pop_weak = ctx_pop.downgrade();
         click.connect_pressed(move |gesture, _, x, y| {
-            let Some(pop) = pop_weak.upgrade() else { return };
+            let Some(pop) = pop_weak.upgrade() else {
+                return;
+            };
             gesture.set_state(gtk4::EventSequenceState::Claimed);
             pop.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
             pop.popup();
@@ -1451,8 +1467,10 @@ impl HistoryPopover {
             (st.core.clone(), st.rename_draft.trim().to_string())
         };
         if trimmed.is_empty() {
-            self.inner.state.borrow_mut().rename_error =
-                Some(localize_core_error_for(current_lang(), "history.invalid_title"));
+            self.inner.state.borrow_mut().rename_error = Some(localize_core_error_for(
+                current_lang(),
+                "history.invalid_title",
+            ));
             self.render_items();
             return;
         }
@@ -1671,8 +1689,7 @@ impl HistoryPopover {
             this.sync_status_ui();
             match res {
                 Ok(preview) => {
-                    let Some(confirmation) =
-                        build_cleanup_confirmation(preview, current_lang())
+                    let Some(confirmation) = build_cleanup_confirmation(preview, current_lang())
                     else {
                         this.set_banner(
                             BannerKind::Notice,
@@ -1739,12 +1756,8 @@ impl HistoryPopover {
         let weak = Rc::downgrade(&self.inner);
         glib::MainContext::default().spawn_local(async move {
             let res = gio::spawn_blocking(move || {
-                core.cleanup_ended_agent_sessions(
-                    Some(vault_root),
-                    Some(session_ids),
-                    exclude_ids,
-                )
-                .map_err(|e| e.to_string())
+                core.cleanup_ended_agent_sessions(Some(vault_root), Some(session_ids), exclude_ids)
+                    .map_err(|e| e.to_string())
             })
             .await
             .unwrap_or_else(|_| Err("history.session_missing".to_string()));
@@ -2377,9 +2390,18 @@ mod tests {
         );
 
         let now = 1_700_000_000_000i64;
-        assert_eq!(format_friendly_session_time_at(now - 30_000, now, Lang::En), "Just now");
-        assert_eq!(format_friendly_session_time_at(now - 30_000, now, Lang::ZhHans), "刚刚");
-        assert_ne!(format_friendly_session_time_at(now - 120_000, now, Lang::En), "Just now");
+        assert_eq!(
+            format_friendly_session_time_at(now - 30_000, now, Lang::En),
+            "Just now"
+        );
+        assert_eq!(
+            format_friendly_session_time_at(now - 30_000, now, Lang::ZhHans),
+            "刚刚"
+        );
+        assert_ne!(
+            format_friendly_session_time_at(now - 120_000, now, Lang::En),
+            "Just now"
+        );
     }
 
     #[test]
