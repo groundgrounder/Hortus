@@ -31,10 +31,10 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-reading-dark.png">
-    <img alt="Hortus 1.5.2 macOS native workspace showing file tree, rich Markdown reading view with callouts, tables, code, and LaTeX math, and document outline" src="docs/images/workspace-reading-light.png" width="860">
+    <img alt="Hortus macOS native workspace showing file tree, rich Markdown reading view with callouts, tables, code, and LaTeX math, and document outline" src="docs/images/workspace-reading-light.png" width="860">
   </picture>
   <br>
-  <sub>Hortus 1.5.2 macOS workspace (AppKit + SwiftUI Liquid Glass)</sub>
+  <sub>macOS native workspace (AppKit + SwiftUI Liquid Glass)</sub>
 </p>
 
 Hortus is an offline Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **Android**. All three clients share one Rust core for reading, editing, and 22 native Mermaid diagram types without a WebView. Desktop workspaces combine folder editing, single-file windows, readable large diagrams, and a native Agent panel backed by full-folder snapshots.
@@ -49,7 +49,7 @@ Hortus is an offline Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **A
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-standalone-dark.png">
-    <img alt="Hortus 1.5.2 macOS standalone single-file editing window showing Live Preview, a table, and a smooth-spline Mermaid flowchart" src="docs/images/workspace-standalone-light.png" width="820">
+    <img alt="Hortus macOS standalone single-file editing window showing Live Preview, a table, and a smooth-spline Mermaid flowchart" src="docs/images/workspace-standalone-light.png" width="820">
   </picture>
   <br>
   <sub>macOS standalone single-file window with Live Preview and a native Mermaid flowchart</sub>
@@ -75,10 +75,10 @@ See [Mermaid diagrams](docs/mermaid.md) for the full 22-type list, layout rules,
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/agent-panel-dark.png">
-    <img alt="Hortus 1.5.2 macOS native Agent panel displaying streamed Markdown replies, tool trace, and model controls beside a note" src="docs/images/agent-panel-light.png" width="860">
+    <img alt="Hortus macOS native Agent panel displaying streamed Markdown replies, tool trace, and model controls beside a note" src="docs/images/agent-panel-light.png" width="860">
   </picture>
   <br>
-  <sub>Hortus 1.5.2 native Agent panel (synthetic demo session)</sub>
+  <sub>macOS native Agent panel (demo session)</sub>
 </p>
 
 - **Agent panel**: Press `⌘⇧A` / `Ctrl+Shift+A` to run a locally installed CLI over ACP or Codex inside the right sidebar. Replies stream as native Markdown, highlighted code, LaTeX math, and Mermaid diagrams with approval prompts, model controls, context chips, and `0600` local transcripts.

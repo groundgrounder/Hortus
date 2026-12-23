@@ -9,10 +9,10 @@ Hortus 通过共享 Rust 引擎（`crates/hortus-diagram`）排版 Mermaid 图�
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="images/flowchart-dark.png">
-    <img alt="Hortus 1.5.2 原生渲染的 Mermaid 流程图，展示嵌套子图、平滑样条曲线和无边框光晕标签" src="images/flowchart-light.png" width="760">
+    <img alt="Hortus 原生渲染的 Mermaid 流程图，展示嵌套子图、平滑样条曲线和无边框光晕标签" src="images/flowchart-light.png" width="760">
   </picture>
   <br>
-  <sub>Hortus 1.5.2 原生 Rust 布局：嵌套子图、平滑样条和无边框光晕标签</sub>
+  <sub>原生 Rust 布局：嵌套子图、平滑样条和无边框光晕标签</sub>
 </p>
 
 ## 图型清单

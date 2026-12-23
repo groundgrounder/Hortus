@@ -196,6 +196,9 @@ enum AgentInspection {
         if mode == "m30-demo-snapshots" {
             return try await runM30DemoSnapshots(workspace: workspace, layout: layout, arguments: arguments)
         }
+        if mode == "readme-agent-snapshots" {
+            return try await runReadmeAgentSnapshots(workspace: workspace, layout: layout, arguments: arguments)
+        }
         let controller = workspace.terminals
         workspace.showTerminal()
         var result: [String: Any] = ["mode": mode, "root": workspace.root ?? ""]
@@ -1905,6 +1908,231 @@ enum AgentInspection {
             "mode": "m30-demo-snapshots",
             "shots": shots,
             "measurements": measurements,
+        ]
+    }
+
+    /// 仅用于公开演示库的 README Agent 面板浅/深激活态截图（零内部研发术语、零强滚动贴边）。
+    private static func runReadmeAgentSnapshots(
+        workspace: Workspace,
+        layout: Layout,
+        arguments: [String]
+    ) async throws -> [String: Any] {
+        guard let outputDir = argument("agent-demo-output", in: arguments),
+              let application = workspace.application,
+              let mainWindow = application.records.first(where: { $0.workspace === workspace })?.window
+                ?? NSApp.windows.first(where: \.isVisible) else {
+            throw CocoaError(.coderValueNotFound)
+        }
+
+        try FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+
+        let profiles: [StructuredAgentProfileInfo] = [
+            StructuredAgentProfileInfo(
+                id: "demo-codex",
+                name: "Codex",
+                command: "/usr/local/bin/hortus-demo-codex",
+                args: ["app-server", "--stdio"],
+                adapter: "codex",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+            StructuredAgentProfileInfo(
+                id: "demo-omp",
+                name: "OMP",
+                command: "/usr/local/bin/hortus-demo-omp",
+                args: ["--mode=acp"],
+                adapter: "acp",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+        ]
+        workspace.agentPanel.autoPreConnectEnabled = false
+        workspace.agentPanel.errorMessage = nil
+        application.applyAgentProfiles(profiles, defaultProfile: "demo-codex")
+        application.applyShowToolbarLabels(false)
+
+        let targetHeight = min(840, (mainWindow.screen?.visibleFrame.height ?? 840) - 40)
+        mainWindow.setContentSize(NSSize(width: 1340, height: max(760, targetHeight)))
+        mainWindow.center()
+        layout.visible[.left] = true
+        layout.size[.left] = 250
+        layout.visible[.right] = true
+        layout.size[.right] = 356
+
+        let initialNotes = [
+            "Start here.md",
+            "Learning/Study loop.md",
+            "Project/Project workflow.md",
+        ]
+        for note in initialNotes {
+            workspace.openNote(note)
+        }
+        workspace.selected = "Project/Project workflow.md"
+        try await wait(seconds: 15, until: "README Agent 演示笔记加载完成") {
+            workspace.tabs.count == initialNotes.count
+                && !workspace.tabs.contains(where: \.loading)
+                && workspace.current?.document?.mountedTextView != nil
+                && !(workspace.current?.document?.mountedTextView?.diagramPending ?? true)
+        }
+        if let doc = workspace.current?.document {
+            doc.reading = true
+            doc.sourceMode = false
+        }
+
+        workspace.showAgentPanel(selectingProfileID: "demo-codex")
+        let panel = workspace.agentPanel
+        panel.errorMessage = nil
+        panel.phase = .ready
+        panel.applySessionControls(AgentSessionControlsInfo(
+            models: [
+                AgentModelOptionInfo(
+                    id: "gpt-5.4",
+                    name: "GPT-5.4",
+                    description: nil,
+                    thoughtLevels: [
+                        AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+                    ],
+                    defaultThoughtLevelId: "high"
+                ),
+                AgentModelOptionInfo(
+                    id: "gpt-5.4-mini",
+                    name: "GPT-5.4 Mini",
+                    description: nil,
+                    thoughtLevels: [
+                        AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                    ],
+                    defaultThoughtLevelId: "medium"
+                ),
+            ],
+            thoughtLevels: [
+                AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                AgentThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+            ],
+            currentModelId: "gpt-5.4",
+            currentThoughtLevelId: "high",
+            modelConfigId: nil,
+            thoughtLevelConfigId: nil
+        ))
+        panel.timeline = [
+            .user(AgentUserMessage(
+                id: UUID(),
+                text: "Summarize the experiment steps in this note and check which review items still need to be filled in.",
+                contextBadges: [AgentContextChip.activeNote(relpath: "Project/Project workflow.md").badge]
+            )),
+            .traceGroup(AgentTraceGroup(
+                id: UUID(),
+                steps: [
+                    .tool(AgentToolStep(
+                        id: UUID(),
+                        turnId: 1,
+                        itemId: 1,
+                        kind: "read",
+                        title: "Read Project workflow.md",
+                        rawStatus: "completed",
+                        statusTone: .done,
+                        output: "Question, experiment, and decision flow."
+                    )),
+                    .tool(AgentToolStep(
+                        id: UUID(),
+                        turnId: 1,
+                        itemId: 2,
+                        kind: "search",
+                        title: "Check links",
+                        rawStatus: "completed",
+                        statusTone: .done,
+                        output: "Found [[Weekly review]] and [[Reading plan]]."
+                    )),
+                ],
+                latestTitle: "Check links",
+                finalized: true,
+                userToggled: false,
+                isExpanded: false
+            )),
+            .assistant(AgentAssistantSegment(
+                id: UUID(),
+                turnId: 1,
+                itemId: 3,
+                text: """
+                Here is the experiment flow in **Project workflow**:
+
+                1. **Choose a question** and plan a small experiment.
+                2. **Run the experiment** and check whether the evidence is useful.
+                3. If not yet clear, adjust one variable and plan another trial; otherwise write what changed and share a short note.
+
+                Open checklist items in this note:
+
+                - Keep the experiment small enough for one session.
+                - Link the result back to the question.
+
+                In [[Weekly review]], all three next actions are still open: try explaining aloud versus writing on one short topic, compare the gaps, and update [[Reading plan]].
+                """,
+                meta: "GPT-5.4 · 96 in · 118 out",
+                isStreaming: false
+            )),
+        ]
+        panel.clearContextChips()
+        panel.composerText = ""
+
+        func findFileTreeScroll(in root: NSView) -> FileTreeScrollView? {
+            if let s = root as? FileTreeScrollView { return s }
+            for sub in root.subviews {
+                if let found = findFileTreeScroll(in: sub) { return found }
+            }
+            return nil
+        }
+
+        func expandAllFileTreeFolders() {
+            guard let content = mainWindow.contentView,
+                  let scroll = findFileTreeScroll(in: content),
+                  let outline = scroll.documentView as? NSOutlineView else { return }
+            outline.expandItem(nil, expandChildren: true)
+            outline.layoutSubtreeIfNeeded()
+        }
+
+        func settle(_ appearanceName: NSAppearance.Name) async throws {
+            let appearance = NSAppearance(named: appearanceName)
+            NSApp.appearance = appearance
+            mainWindow.appearance = appearance
+            mainWindow.makeFirstResponder(nil)
+            InspectionWindowPolicy.present(mainWindow)
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+            try await wait(seconds: 10, until: "README Agent 图表重绘完成") {
+                !(workspace.current?.document?.mountedTextView?.diagramPending ?? false)
+            }
+            expandAllFileTreeFolders()
+            try await Task.sleep(for: .milliseconds(650))
+            mainWindow.makeFirstResponder(nil)
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(150))
+        }
+
+        try await settle(.aqua)
+        let lightShot = URL(fileURLWithPath: outputDir).appendingPathComponent("agent-panel-light.png").path
+        try await AppDelegate.snapshot(to: lightShot, window: mainWindow)
+
+        try await settle(.darkAqua)
+        let darkShot = URL(fileURLWithPath: outputDir).appendingPathComponent("agent-panel-dark.png").path
+        try await AppDelegate.snapshot(to: darkShot, window: mainWindow)
+
+        return [
+            "mode": "readme-agent-snapshots",
+            "shots": [lightShot, darkShot],
+            "selected": workspace.selected ?? "",
+            "tabs": workspace.tabs.map(\.path),
         ]
     }
 }

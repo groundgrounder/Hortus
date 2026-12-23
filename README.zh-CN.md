@@ -31,10 +31,10 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-reading-dark.png">
-    <img alt="Hortus 1.5.2 macOS 原生工作区，展示左侧文件树、含 Callout、表格、代码块和 LaTeX 公式的正文阅读视图以及右侧大纲" src="docs/images/workspace-reading-light.png" width="860">
+    <img alt="Hortus macOS 原生工作区，展示左侧文件树、含 Callout、表格、代码块和 LaTeX 公式的正文阅读视图以及右侧大纲" src="docs/images/workspace-reading-light.png" width="860">
   </picture>
   <br>
-  <sub>Hortus 1.5.2 macOS 原生工作区（AppKit + SwiftUI 液态玻璃）</sub>
+  <sub>macOS 原生工作区（AppKit + SwiftUI 液态玻璃）</sub>
 </p>
 
 Hortus 是一款离线 Markdown 应用，支持 **macOS 26.0+**、**Linux（GTK4）** 和 **Android**。三端共用一套 Rust 内核，无需 WebView 即可完成读写和 22 类 Mermaid 图表排版。桌面工作区整合文件夹编辑、单文件轻量窗、可读大图排版以及带全库快照的原生 Agent 对话面板。
@@ -49,7 +49,7 @@ Hortus 是一款离线 Markdown 应用，支持 **macOS 26.0+**、**Linux（GTK4
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-standalone-dark.png">
-    <img alt="Hortus 1.5.2 macOS 独立单文件编辑窗口，展示实时预览、表格和平滑样条 Mermaid 流程图" src="docs/images/workspace-standalone-light.png" width="820">
+    <img alt="Hortus macOS 独立单文件编辑窗口，展示实时预览、表格和平滑样条 Mermaid 流程图" src="docs/images/workspace-standalone-light.png" width="820">
   </picture>
   <br>
   <sub>macOS 独立单文件编辑窗口（实时预览和原生 Mermaid 流程图）</sub>
@@ -75,10 +75,10 @@ Hortus 由 Rust 引擎统一排版 22 类 Mermaid 图型，三端应用和命令
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/agent-panel-dark.png">
-    <img alt="Hortus 1.5.2 macOS 原生 Agent 对话面板，展示流式 Markdown 回复、工具调用轨迹和模型控制" src="docs/images/agent-panel-light.png" width="860">
+    <img alt="Hortus macOS 原生 Agent 对话面板，展示流式 Markdown 回复、工具调用轨迹和模型控制" src="docs/images/agent-panel-light.png" width="860">
   </picture>
   <br>
-  <sub>Hortus 1.5.2 原生 Agent 对话面板（合成演示会话）</sub>
+  <sub>macOS 原生 Agent 对话面板（演示会话）</sub>
 </p>
 
 - **对话面板**：按 `⌘⇧A` / `Ctrl+Shift+A` 在右侧栏启动本机已安装的 ACP 或 Codex 客户端。回复流式渲染为原生 Markdown、高亮代码、LaTeX 公式和 Mermaid 图表，支持审批控制、模型切换、上下文附件以及 `0600` 本地会话记录。

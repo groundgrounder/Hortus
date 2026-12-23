@@ -9,10 +9,10 @@ Hortus renders Mermaid diagrams with a shared Rust engine (`crates/hortus-diagra
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="images/flowchart-dark.png">
-    <img alt="Hortus 1.5.2 native Mermaid flowchart showing the Native Agent Workflow with nested subgraphs, smooth spline edges, and borderless halo labels" src="images/flowchart-light.png" width="760">
+    <img alt="Hortus native Mermaid flowchart showing the Native Agent Workflow with nested subgraphs, smooth spline edges, and borderless halo labels" src="images/flowchart-light.png" width="760">
   </picture>
   <br>
-  <sub>Hortus 1.5.2 native Rust layout: nested subgraphs, smooth splines, and borderless halo labels</sub>
+  <sub>Native Rust layout: nested subgraphs, smooth splines, and borderless halo labels</sub>
 </p>
 
 ## Diagram types
