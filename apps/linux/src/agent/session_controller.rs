@@ -5,6 +5,12 @@
 //! 原生 Agent 面板会话控制器：独立后台会话线程串联快照硬闸门、协议建链/恢复、
 //! 35 ms 增量合流与命令异步派发，确保 GTK 主线程零阻塞且退出零线程/子进程残留。
 
+use crate::agent::api_session_bridge::{
+    ApiStagingDir, MappedApiEvent, api_adapter_str, api_thought_levels,
+    build_api_connection_config, build_api_model_options, effort_param_from_level_id,
+    extract_initial_messages, is_retryable_api_error_code, map_api_event,
+    normalize_effort_level_id, normalized_models, to_ffi_permission_mode,
+};
 use crate::agent::protocol_bridge::{
     RuntimeFactory, adapter_name, build_session_config_with_proxy_fallback,
     current_process_proxy_env, is_retryable_runtime_error, localize_runtime_error,
@@ -13,12 +19,16 @@ use crate::agent::transcript::{AgentPersistenceHandle, PersistedTranscript, pars
 use crate::core::NotifyQueue;
 use crate::i18n::{Key, localize_core_error, tr};
 use crate::services::ui_prefs::{self, AgentChoices};
+use crate::settings::agent_profile_form::localize_api_error_key;
+use crate::settings::dialog::ApiRuntimeFactory;
 use hortus_agent::{
     AgentEvent, ApprovalDecision, ApprovalId, EngineSessionId, ExitOutcome, ItemId, PermissionMode,
-    ReplayedEntry, TurnId, TurnInput,
+    ReplayedEntry, SessionControls, TurnId, TurnInput,
 };
-use hortus_config::AgentProfile;
-use hortus_ffi::WorkspaceCore;
+use hortus_config::{AgentProfile, ApiAgentProfile};
+use hortus_ffi::{
+    AgentApprovalDecisionInput, ApiAgentEventInfo, ApiSessionStartConfig, WorkspaceCore,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -148,6 +158,11 @@ pub enum ControllerEvent {
         error: String,
         retryable: bool,
     },
+    TurnError {
+        gen_id: u64,
+        error: String,
+        retryable: bool,
+    },
 }
 
 enum ActorCmd {
@@ -155,10 +170,28 @@ enum ActorCmd {
     BindSnapshot(String, Option<String>),
     SetModel(String),
     SetThoughtLevel(String),
+    UpdateApiModels(Vec<String>),
     SetPermissionMode(PermissionMode),
     Cancel(TurnId),
     Decide(ApprovalId, ApprovalDecision),
     Close,
+}
+
+pub struct ApiSessionStartRequest {
+    pub session_lock: Arc<Mutex<()>>,
+    pub gen_id: u64,
+    pub core: Arc<WorkspaceCore>,
+    pub persistence: AgentPersistenceHandle,
+    pub runtime_factory: Arc<dyn ApiRuntimeFactory>,
+    pub vault_root: String,
+    pub login_proxy_env: BTreeMap<String, String>,
+    pub profile: ApiAgentProfile,
+    pub api_key: String,
+    pub initial_model: String,
+    pub initial_effort: Option<String>,
+    pub available_models: Vec<String>,
+    pub permission_mode: PermissionMode,
+    pub mode: SessionStartMode,
 }
 
 pub struct SessionStartRequest {
@@ -209,6 +242,10 @@ impl ActiveSessionClient {
         self.cmd_tx
             .send(ActorCmd::SetThoughtLevel(level_id))
             .is_ok()
+    }
+
+    pub fn update_api_models(&self, models: Vec<String>) -> bool {
+        self.cmd_tx.send(ActorCmd::UpdateApiModels(models)).is_ok()
     }
 
     pub fn cancel(&self, turn: TurnId) -> bool {
@@ -382,6 +419,428 @@ pub fn spawn_session_actor(
         queue: Arc::clone(&queue),
     };
     (client, queue)
+}
+
+/// 在独立后台线程启动内置 API Agent 会话循环，复用 `ActiveSessionClient` 与 35 ms 增量合流。
+pub fn spawn_api_session_actor(
+    req: ApiSessionStartRequest,
+) -> (ActiveSessionClient, Arc<NotifyQueue<ControllerEvent>>) {
+    let queue = NotifyQueue::new();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let queue_bg = Arc::clone(&queue);
+    let stop_bg = Arc::clone(&stop_flag);
+    let gen_id = req.gen_id;
+
+    LIVE_AGENT_SESSION_THREADS.fetch_add(1, Ordering::Release);
+    let spawned = thread::Builder::new()
+        .name("hortus-api-agent-session".to_string())
+        .spawn(move || {
+            let _guard = SessionThreadGuard;
+            let _lease = req.session_lock.lock().unwrap_or_else(|e| e.into_inner());
+            run_api_session_actor(&req, cmd_rx, &stop_bg, &queue_bg);
+            queue_bg.close();
+        });
+    if spawned.is_err() {
+        LIVE_AGENT_SESSION_THREADS.fetch_sub(1, Ordering::Release);
+        queue.push(ControllerEvent::ConnectFailed {
+            gen_id,
+            error: tr(Key::ErrThread).to_string(),
+            retryable: true,
+        });
+        queue.close();
+    }
+
+    let client = ActiveSessionClient {
+        cmd_tx,
+        stop_flag,
+        queue: Arc::clone(&queue),
+    };
+    (client, queue)
+}
+
+fn run_api_session_actor(
+    req: &ApiSessionStartRequest,
+    cmd_rx: mpsc::Receiver<ActorCmd>,
+    stop_flag: &Arc<AtomicBool>,
+    queue: &NotifyQueue<ControllerEvent>,
+) {
+    let gen_id = req.gen_id;
+    let is_stopped = || stop_flag.load(Ordering::Acquire);
+    let fail = |error: String, retryable: bool| {
+        queue.push(ControllerEvent::ConnectFailed {
+            gen_id,
+            error,
+            retryable,
+        });
+    };
+    if is_stopped() {
+        return;
+    }
+    req.persistence.flush_sync();
+    if is_stopped() {
+        return;
+    }
+
+    let (local_id, initial_messages) = match &req.mode {
+        SessionStartMode::Preconnect => {
+            return;
+        }
+        SessionStartMode::Start { local_id, .. } => (local_id.clone(), Vec::new()),
+        SessionStartMode::Resume {
+            local_id,
+            load_history,
+            ..
+        } => {
+            let mut history_messages = Vec::new();
+            match req.core.load_agent_transcript(local_id.clone()) {
+                Ok(Some(raw)) => {
+                    if let Some(transcript) = parse_transcript(&raw) {
+                        history_messages = extract_initial_messages(&transcript);
+                        if *load_history {
+                            queue.push(ControllerEvent::History { gen_id, transcript });
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) if err.to_string().contains("history.invalid_transcript") => {}
+                Err(err) => {
+                    fail(localize_core_error(&err.to_string()), false);
+                    return;
+                }
+            }
+            if let Err(err) = req.core.resume_local_agent_session(local_id.clone()) {
+                fail(localize_core_error(&err.to_string()), false);
+                return;
+            }
+            (local_id.clone(), history_messages)
+        }
+    };
+
+    let mark = |id: &str, state: &str, code| {
+        req.persistence
+            .mark_state(req.core.clone(), id.to_owned(), gen_id, state.into(), code);
+    };
+    let cancelled = || {
+        if !is_stopped() {
+            return false;
+        }
+        if matches!(req.mode, SessionStartMode::Resume { .. }) {
+            mark(&local_id, "exited", None);
+        }
+        true
+    };
+    let fail_open = |error: String, retryable: bool| {
+        if !cancelled() {
+            mark(
+                &local_id,
+                if matches!(req.mode, SessionStartMode::Resume { .. }) {
+                    "interrupted"
+                } else {
+                    "failed"
+                },
+                None,
+            );
+            fail(error, retryable);
+        }
+    };
+
+    let connection = match build_api_connection_config(
+        &req.profile,
+        req.api_key.clone(),
+        &req.login_proxy_env,
+    ) {
+        Ok(cfg) => cfg,
+        Err(key) => {
+            fail_open(tr(key).to_string(), false);
+            return;
+        }
+    };
+    if cancelled() {
+        return;
+    }
+
+    let data_dir = std::path::PathBuf::from(req.core.data_directory());
+    let staging = match ApiStagingDir::new(
+        std::path::Path::new(&req.vault_root),
+        Some(data_dir.as_path()),
+    ) {
+        Ok(dir) => dir,
+        Err(_) => {
+            fail_open(tr(Key::AgentApiErrInvalidConfig).to_string(), false);
+            return;
+        }
+    };
+    let runtime = match req.runtime_factory.build() {
+        Ok(rt) => rt,
+        Err(err) => {
+            let code = err.to_string();
+            fail_open(
+                tr(localize_api_error_key(&code)).to_string(),
+                is_retryable_api_error_code(&code),
+            );
+            return;
+        }
+    };
+    let resolved_model = {
+        let trimmed = req.initial_model.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            req.profile.model.trim().to_string()
+        }
+    };
+    let start_effort = req
+        .initial_effort
+        .as_deref()
+        .and_then(effort_param_from_level_id);
+    let session = match runtime.start(ApiSessionStartConfig {
+        connection,
+        vault_root: req.vault_root.clone(),
+        temporary: Some(staging.path().to_string_lossy().into_owned()),
+        model: resolved_model.clone(),
+        reasoning_effort: start_effort.clone(),
+        temperature: req.profile.temperature,
+        max_tokens: req.profile.max_tokens,
+        max_steps: req.profile.max_steps,
+        permission_mode: to_ffi_permission_mode(req.permission_mode),
+        initial_messages,
+    }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            let code = err.to_string();
+            fail_open(
+                tr(localize_api_error_key(&code)).to_string(),
+                is_retryable_api_error_code(&code),
+            );
+            return;
+        }
+    };
+
+    if is_stopped() {
+        let _ = session.close();
+        cancelled();
+        return;
+    }
+
+    let real_adapter = api_adapter_str(&req.profile.format);
+    let title = match &req.mode {
+        SessionStartMode::Start { title, .. } => title.clone(),
+        _ => None,
+    };
+    if let Err(err) = req.persistence.bind_meta(
+        req.core.clone(),
+        local_id.clone(),
+        gen_id,
+        real_adapter.to_string(),
+        local_id.clone(),
+        Some(req.profile.id.clone()),
+        title,
+    ) {
+        fail_open(localize_core_error(&err), false);
+        let _ = session.close();
+        return;
+    }
+    queue.push(ControllerEvent::SnapshotBound {
+        gen_id,
+        local_session_id: local_id.clone(),
+        external_session_id: local_id.clone(),
+    });
+
+    let thought_levels = api_thought_levels();
+    let shared_models = Arc::new(Mutex::new(normalized_models(&req.available_models)));
+    let current_model = Arc::new(Mutex::new(resolved_model.clone()));
+    let current_effort = Arc::new(Mutex::new(normalize_effort_level_id(
+        start_effort.as_deref(),
+    )));
+    let snapshot_controls =
+        |models: &Mutex<Vec<String>>, cur_model: &Mutex<String>, cur_effort: &Mutex<String>| {
+            let list = models.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let cur_m = cur_model.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let cur_e = cur_effort.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            SessionControls {
+                models: build_api_model_options(&list, &cur_m, &thought_levels),
+                thought_levels: thought_levels.clone(),
+                current_model_id: (!cur_m.is_empty()).then_some(cur_m),
+                current_thought_level_id: Some(cur_e),
+                model_config_id: None,
+                thought_level_config_id: None,
+            }
+        };
+
+    let emit = |event: AgentEvent| queue.push(ControllerEvent::Agent { gen_id, event });
+    emit(AgentEvent::ControlsUpdated(snapshot_controls(
+        &shared_models,
+        &current_model,
+        &current_effort,
+    )));
+
+    let finished = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let reader_session = Arc::clone(&session);
+        let reader_model = Arc::clone(&current_model);
+        let reader_local_id = local_id.clone();
+        let finished_ref = &finished;
+        let reader = scope.spawn(move || {
+            let mut coalescer = DeltaCoalescer::default();
+            loop {
+                if is_stopped() {
+                    return;
+                }
+                let now = Instant::now();
+                coalescer.flush_if_due(now, &mut |ev| emit(ev));
+                let wait_ms = coalescer.poll_timeout(now).as_millis().clamp(1, 50) as u32;
+                let Some(raw) = reader_session.poll_event(wait_ms) else {
+                    continue;
+                };
+                if matches!(raw, ApiAgentEventInfo::Exited) {
+                    coalescer.flush_all(&mut |ev| emit(ev));
+                    finished_ref.store(true, Ordering::Release);
+                    return;
+                }
+                let cur_m = reader_model
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match map_api_event(raw, &reader_local_id, Some(cur_m.as_str())) {
+                    MappedApiEvent::Agent(AgentEvent::TextDelta { turn, item, text }) => {
+                        coalescer.push_text(turn, item, text, now, emit);
+                    }
+                    MappedApiEvent::Agent(AgentEvent::ThoughtDelta { turn, item, text }) => {
+                        coalescer.push_thought(turn, item, text, now, emit);
+                    }
+                    MappedApiEvent::Agent(ev) => {
+                        coalescer.flush_all(&mut |e| emit(e));
+                        emit(ev);
+                    }
+                    MappedApiEvent::Error { code } => {
+                        coalescer.flush_all(&mut |e| emit(e));
+                        queue.push(ControllerEvent::TurnError {
+                            gen_id,
+                            error: tr(localize_api_error_key(&code)).to_string(),
+                            retryable: is_retryable_api_error_code(&code),
+                        });
+                    }
+                }
+            }
+        });
+
+        while !is_stopped() && !finished.load(Ordering::Acquire) {
+            let cmd = match cmd_rx.recv_timeout(COMMAND_POLL_SLICE) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let (kind, result): (CommandKind, Result<(), String>) = match cmd {
+                ActorCmd::BindSnapshot(_, _) => continue,
+                ActorCmd::UpdateApiModels(models) => {
+                    let cleaned = normalized_models(&models);
+                    if !cleaned.is_empty() {
+                        *shared_models.lock().unwrap_or_else(|e| e.into_inner()) = cleaned;
+                    }
+                    continue;
+                }
+                ActorCmd::Submit(input) => {
+                    if let Err(err) =
+                        req.core
+                            .mark_agent_session(local_id.clone(), "running".into(), None)
+                    {
+                        fail(localize_core_error(&err.to_string()), false);
+                        break;
+                    }
+                    if is_stopped() {
+                        break;
+                    }
+                    (
+                        CommandKind::Submit,
+                        session
+                            .send_turn(input.text)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
+                    )
+                }
+                ActorCmd::SetModel(id) => {
+                    let res = session.set_model(id.clone()).map_err(|e| e.to_string());
+                    if res.is_ok() {
+                        *current_model.lock().unwrap_or_else(|e| e.into_inner()) = id;
+                    }
+                    (CommandKind::Control, res)
+                }
+                ActorCmd::SetThoughtLevel(id) => {
+                    let norm = normalize_effort_level_id(Some(&id));
+                    let res = session
+                        .set_reasoning_effort(effort_param_from_level_id(&norm))
+                        .map_err(|e| e.to_string());
+                    if res.is_ok() {
+                        *current_effort.lock().unwrap_or_else(|e| e.into_inner()) = norm;
+                    }
+                    (CommandKind::Control, res)
+                }
+                ActorCmd::SetPermissionMode(mode) => {
+                    let res = session
+                        .set_permission_mode(to_ffi_permission_mode(mode))
+                        .map_err(|e| e.to_string());
+                    if res.is_ok() {
+                        queue.push(ControllerEvent::PermissionChanged { gen_id, mode });
+                    }
+                    (CommandKind::Permission, res)
+                }
+                ActorCmd::Cancel(turn) => (
+                    CommandKind::Cancel,
+                    session.cancel_turn(turn.0).map_err(|e| e.to_string()),
+                ),
+                ActorCmd::Decide(id, decision) => {
+                    let ffi_decision = match decision {
+                        ApprovalDecision::AllowOnce => AgentApprovalDecisionInput::AllowOnce,
+                        ApprovalDecision::AllowAlways => AgentApprovalDecisionInput::AllowAlways,
+                        ApprovalDecision::Deny => AgentApprovalDecisionInput::Deny,
+                        ApprovalDecision::Select(index) => AgentApprovalDecisionInput::Select {
+                            index: u32::try_from(index).unwrap_or(u32::MAX),
+                        },
+                    };
+                    (
+                        CommandKind::Decide(id),
+                        session
+                            .resolve_approval(id.0, ffi_decision)
+                            .map_err(|e| e.to_string()),
+                    )
+                }
+                ActorCmd::Close => break,
+            };
+            match result {
+                Err(code) => queue.push(ControllerEvent::CommandError {
+                    gen_id,
+                    kind,
+                    error: tr(localize_api_error_key(&code)).to_string(),
+                    retryable: is_retryable_api_error_code(&code),
+                }),
+                Ok(()) if matches!(kind, CommandKind::Control) => {
+                    queue.push(ControllerEvent::ControlChanged {
+                        gen_id,
+                        controls: snapshot_controls(
+                            &shared_models,
+                            &current_model,
+                            &current_effort,
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let _ = session.close();
+        let _ = reader.join();
+        mark(&local_id, "exited", None);
+        if !is_stopped() {
+            emit(AgentEvent::Exited(ExitOutcome {
+                code: None,
+                signal: None,
+                requested: false,
+                group_reaped: true,
+            }));
+        }
+    });
+    // `staging` drops here after `session.close()` finishes.
+    drop(staging);
 }
 
 fn resolve_session_hortus_cli_command(
@@ -655,6 +1114,7 @@ fn run_session_actor(
                 ActorCmd::Decide(id, decision) => {
                     (CommandKind::Decide(id), control.decide(id, decision))
                 }
+                ActorCmd::UpdateApiModels(_) => continue,
                 ActorCmd::Close => break,
             };
             match result {

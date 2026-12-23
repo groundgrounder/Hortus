@@ -8,7 +8,7 @@
 //! - 原位行内重命名、右键菜单、不可恢复条目原地展开详情；
 //! - 运行中会话禁删双重护栏、带可用快照单删与批量清理 `adw::AlertDialog` 二次确认。
 
-use crate::agent::protocol_bridge::parse_profile_adapter;
+use crate::agent::api_session_bridge::normalize_panel_adapter;
 use crate::i18n::{
     Key, Lang, current_lang, fmt1_for, fmt2_for, fmt3_for, localize_core_error_for, tr, tr_for,
 };
@@ -16,7 +16,6 @@ use adw::prelude::*;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use hortus_agent::Adapter;
 use hortus_ffi::{
     AgentHistoryCleanupPreviewInfo, AgentHistoryItemInfo, AgentHistorySearchQueryInfo,
     AgentSessionDetailInfo, ReviewCancellation, WorkspaceCore,
@@ -2004,6 +2003,8 @@ pub fn adapter_display_name(adapter: &str) -> String {
     match trimmed.to_ascii_lowercase().as_str() {
         "codex" => "Codex".to_string(),
         "acp" => "ACP".to_string(),
+        "openai" => "OpenAI".to_string(),
+        "anthropic" => "Anthropic".to_string(),
         _ => trimmed.to_string(),
     }
 }
@@ -2011,7 +2012,7 @@ pub fn adapter_display_name(adapter: &str) -> String {
 /// 判断历史项是否可原地恢复（可用完整快照 + 已支持协议适配器 + 非空外部会话 ID）。
 pub fn is_history_item_recoverable(item: &AgentHistoryItemInfo) -> bool {
     item.has_usable_snapshot
-        && parse_profile_adapter(item.detail.adapter.as_deref()).is_some()
+        && normalize_panel_adapter(item.detail.adapter.as_deref()).is_some()
         && item
             .detail
             .external_session_id
@@ -2126,7 +2127,7 @@ pub fn filter_recoverable_detail_sessions(
     records
         .into_iter()
         .filter(|rec| {
-            parse_profile_adapter(rec.adapter.as_deref()).is_some()
+            normalize_panel_adapter(rec.adapter.as_deref()).is_some()
                 && rec
                     .external_session_id
                     .as_deref()
@@ -2169,10 +2170,12 @@ pub fn history_badge_label(
     {
         return name.trim().to_string();
     }
-    match parse_profile_adapter(rec.adapter.as_deref()) {
-        Some(Adapter::Acp) => "ACP".to_string(),
-        Some(Adapter::Codex) => "Codex".to_string(),
-        None => String::new(),
+    match normalize_panel_adapter(rec.adapter.as_deref()) {
+        Some("acp") => "ACP".to_string(),
+        Some("codex") => "Codex".to_string(),
+        Some("openai") => "OpenAI".to_string(),
+        Some("anthropic") => "Anthropic".to_string(),
+        _ => String::new(),
     }
 }
 
@@ -2277,6 +2280,36 @@ mod tests {
             matched_in_title: false,
             matched_snippet: None,
         }
+    }
+
+    #[test]
+    fn api_adapters_display_names_badges_and_recoverable_filtering() {
+        assert_eq!(adapter_display_name("openai"), "OpenAI");
+        assert_eq!(adapter_display_name("anthropic"), "Anthropic");
+        assert_eq!(adapter_display_name("Anthropic"), "Anthropic");
+
+        let mk =
+            |id: &str, adapter: &str, ext: Option<&str>, usable_snap: bool| AgentHistoryItemInfo {
+                detail: sample_detail(id, Some(adapter), ext, Some("p-api"), Some("API chat")),
+                has_usable_snapshot: usable_snap,
+                snapshot_bytes: 128,
+                disk_bytes: 256,
+                matched_in_title: false,
+                matched_snippet: None,
+            };
+        let oa = mk("s1", "openai", Some("s1"), true);
+        let ant = mk("s2", "anthropic", Some("s2"), true);
+        let ant_broken = mk("s3", "anthropic", Some("s3"), false);
+        assert!(is_history_item_recoverable(&oa));
+        assert!(is_history_item_recoverable(&ant));
+        assert!(!is_history_item_recoverable(&ant_broken));
+        assert_eq!(history_badge_label(&oa.detail, &HashMap::new()), "OpenAI");
+        assert_eq!(
+            history_badge_label(&ant.detail, &HashMap::new()),
+            "Anthropic"
+        );
+        let filtered = filter_recoverable_detail_sessions(vec![oa.detail, ant.detail]);
+        assert_eq!(filtered.len(), 2);
     }
 
     #[test]

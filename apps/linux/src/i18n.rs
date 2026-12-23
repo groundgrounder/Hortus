@@ -753,6 +753,8 @@ pub enum Key {
     AgentControlSwitchThoughtTooltip,
     AgentControlCombinedTooltip,
     AgentControlModelSearchPlaceholder,
+    AgentControlRefreshModels,
+    AgentControlRefreshingModels,
     AgentControlNoMatchingModels,
     AgentContextAttachTooltip,
     AgentTraceRunningStep,
@@ -910,6 +912,7 @@ pub enum Key {
     AgentApiErrStepLimit,
     AgentApiErrCancelled,
     AgentApiErrClosed,
+    AgentApiErrKeyMissing,
 }
 
 fn pair(key: Key) -> (&'static str, &'static str) {
@@ -1820,6 +1823,8 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::AgentControlSwitchThoughtTooltip => ("Switch Thought Level", "切换思考强度"),
         Key::AgentControlCombinedTooltip => ("Model Options", "模型选项"),
         Key::AgentControlModelSearchPlaceholder => ("Filter models…", "搜索模型…"),
+        Key::AgentControlRefreshModels => ("Refresh Models", "刷新模型列表"),
+        Key::AgentControlRefreshingModels => ("Refreshing Models…", "正在刷新模型列表…"),
         Key::AgentControlNoMatchingModels => ("No matching models", "没有匹配的模型"),
         Key::AgentContextAttachTooltip => ("Attach Context", "附加上下文"),
         Key::AgentTraceRunningStep => ("Running: {0}", "正在执行：{0}"),
@@ -2119,6 +2124,10 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         ),
         Key::AgentApiErrCancelled => ("Request cancelled.", "请求已取消。"),
         Key::AgentApiErrClosed => ("The API session has closed.", "API 会话已关闭。"),
+        Key::AgentApiErrKeyMissing => (
+            "Add an API key for this profile in Agent settings before sending.",
+            "发送前请先在 Agent 设置中为此配置档填写 API Key。",
+        ),
     }
 }
 
@@ -2755,6 +2764,8 @@ mod tests {
         Key::AgentControlSwitchThoughtTooltip,
         Key::AgentControlCombinedTooltip,
         Key::AgentControlModelSearchPlaceholder,
+        Key::AgentControlRefreshModels,
+        Key::AgentControlRefreshingModels,
         Key::AgentControlNoMatchingModels,
         Key::AgentContextAttachTooltip,
         Key::AgentTraceRunningStep,
@@ -2912,6 +2923,7 @@ mod tests {
         Key::AgentApiErrStepLimit,
         Key::AgentApiErrCancelled,
         Key::AgentApiErrClosed,
+        Key::AgentApiErrKeyMissing,
     ];
 
     #[test]
