@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod gtk_thread;
+mod gtk_thread_tests;
+
+pub use gtk_thread::{ensure_virtual_screen_for_gtk_tests, run_on_gtk_test_thread};
+
 use crate::editor::l19a_xtest_helper::GtkLogGuard;
-use crate::platform::style::run_on_gtk_test_thread;
 use crate::window::HortusWindow;
 use crate::window::l20b_chrome_focus_tests::run_isolated_window;
 use crate::window::shell::WindowInner;
@@ -26,7 +30,7 @@ pub fn pump_until(timeout: Duration, ready: impl Fn() -> bool) -> bool {
 }
 
 pub fn with_note_window(id: &'static str, body: impl FnOnce(HortusWindow) + Send + 'static) {
-    run_on_gtk_test_thread(id, move || {
+    gtk_thread::run_on_gtk_test_thread(id, move || {
         let warnings = GtkLogGuard::install();
         run_isolated_window(&format!("org.hortus.test.{id}"), 1440, 840, body);
         warnings.assert_zero_warnings(id);
