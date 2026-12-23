@@ -57,13 +57,10 @@ pub fn resolve_proxy_policy(proxy: Option<&AgentProxyConfig>) -> Result<ProxyPol
         "" | "follow" => Ok(ProxyPolicy::Follow),
         "force_direct" | "direct" => Ok(ProxyPolicy::ForceDirect),
         "force_proxy" | "proxy" => {
-            let url = proxy
-                .url
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty() && !v.contains(['\0', '\r', '\n']))
-                .ok_or_else(|| tr(Key::AgentErrProxyUrlMissing).to_string())?;
-            Ok(ProxyPolicy::ForceProxy(ProxyEndpoint::new(url)))
+            let raw = proxy.url.as_deref().unwrap_or_default();
+            let valid = crate::settings::agent_profile_form::validate_proxy_url(raw)
+                .map_err(|()| tr(Key::AgentErrProxyUrlMissing).to_string())?;
+            Ok(ProxyPolicy::ForceProxy(ProxyEndpoint::new(valid)))
         }
         _ => Err(fmt1(Key::AgentErrInvalidConfig, "proxy_mode")),
     }
@@ -282,6 +279,27 @@ pub fn build_session_config_with_proxy_fallback(
     })
 }
 
+/// 组装设置页显式「测试连接」探针配置：强制使用中立临时工作目录且不挂载 `hortus mcp`。
+pub fn build_probe_session_config(
+    profile: &AgentProfile,
+    resolved_executable: Option<&str>,
+    effective_path: &str,
+    login_proxy_env: &BTreeMap<String, String>,
+    process_env: &BTreeMap<String, String>,
+) -> Result<SessionConfig, String> {
+    let neutral_cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    build_session_config_with_proxy_fallback(
+        profile,
+        resolved_executable,
+        &neutral_cwd,
+        effective_path,
+        login_proxy_env,
+        process_env,
+        "",
+        PermissionMode::Interactive,
+    )
+}
+
 /// 将 `hortus-agent` 错误模型映射为克制的本地化界面提示；绝不输出敏感环境变量或代理凭据。
 pub fn localize_runtime_error(err: &RuntimeError) -> String {
     match err.code {
@@ -297,6 +315,9 @@ pub fn localize_runtime_error(err: &RuntimeError) -> String {
         ErrorCode::ApprovalExpired => tr(Key::AgentErrApprovalExpired).to_string(),
         ErrorCode::InvalidInput => tr(Key::AgentInvalidInput).to_string(),
         ErrorCode::InvalidConfig => fmt1(Key::AgentErrInvalidConfig, err.stage),
+        ErrorCode::ProtocolError if err.stage == "auth_required" => {
+            tr(Key::AgentErrAuthRequired).to_string()
+        }
         ErrorCode::ProtocolError if err.stage == "codex_network" => {
             tr(Key::AgentErrCodexNetwork).to_string()
         }
@@ -494,5 +515,73 @@ mod tests {
         .expect("direct config");
         assert!(!direct_cfg.env.contains_key(&OsString::from("HTTPS_PROXY")));
         assert!(!direct_cfg.env.contains_key(&OsString::from("NO_PROXY")));
+    }
+
+    #[test]
+    fn auth_required_maps_to_login_guidance_and_is_not_retryable() {
+        let auth_err =
+            RuntimeError::protocol(ErrorCode::ProtocolError, "auth_required", Some(-32000));
+        let msg = localize_runtime_error(&auth_err);
+        assert_eq!(msg, tr(Key::AgentErrAuthRequired));
+        assert!(!is_retryable_runtime_error(&auth_err));
+        assert_eq!(
+            crate::i18n::localize_core_error_for(crate::i18n::Lang::En, "agent.auth_required"),
+            "Authentication required. Sign in with this CLI tool first."
+        );
+        assert_eq!(
+            crate::i18n::localize_core_error_for(crate::i18n::Lang::ZhHans, "agent.auth_required"),
+            "需要登录认证，请先在该命令行工具中完成登录。"
+        );
+    }
+
+    #[test]
+    fn build_probe_session_config_uses_neutral_cwd_no_mcp_and_validates_proxy() {
+        let mut profile = AgentProfile {
+            id: "acp-probe".into(),
+            name: "Probe".into(),
+            command: "agy".into(),
+            args: vec!["acp".into(), "--stdio".into()],
+            adapter: Some("acp".into()),
+            home_mode: Some("native".into()),
+            proxy: Some(AgentProxyConfig {
+                mode: "follow".into(),
+                url: None,
+                profile: None,
+            }),
+            ..Default::default()
+        };
+        let login_proxy = BTreeMap::from([("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into())]);
+        let cfg = build_probe_session_config(
+            &profile,
+            Some("/usr/local/bin/agy"),
+            "/usr/local/bin:/usr/bin",
+            &login_proxy,
+            &BTreeMap::new(),
+        )
+        .expect("probe config");
+        assert_eq!(cfg.cwd, std::env::temp_dir());
+        assert_eq!(cfg.permission_mode, PermissionMode::Interactive);
+        assert!(cfg.mcp.is_empty());
+        assert_eq!(
+            cfg.env.get(&OsString::from("HTTPS_PROXY")),
+            Some(&Some(OsString::from("http://127.0.0.1:7890")))
+        );
+
+        // Missing scheme / host must be rejected.
+        profile.proxy = Some(AgentProxyConfig {
+            mode: "force_proxy".into(),
+            url: Some("127.0.0.1:7890".into()),
+            profile: None,
+        });
+        assert!(
+            build_probe_session_config(
+                &profile,
+                None,
+                "/usr/bin",
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
     }
 }

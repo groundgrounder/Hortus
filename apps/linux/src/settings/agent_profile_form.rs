@@ -6,56 +6,49 @@
 //! 1.4.0 旧配置无损分离与回写、代理/环境变量解析与保存前校验。
 
 use crate::i18n::{Key, fmt1, tr};
-use hortus_config::{AgentProfile, AgentProxyConfig};
+use hortus_config::{AgentProfile, AgentProtocolPreset, AgentProxyConfig};
 use hortus_ffi::DiscoveredProtocolAgentInfo;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv6Addr;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProtocolAgentPreset {
-    Antigravity,
-    Omp,
-    Codex,
-}
+pub struct ProtocolAgentPreset(&'static AgentProtocolPreset);
 
 impl ProtocolAgentPreset {
+    pub fn all() -> Vec<Self> {
+        hortus_config::protocol_agent_presets()
+            .iter()
+            .map(Self)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn by_id(id: &str) -> Option<Self> {
+        hortus_config::protocol_agent_presets()
+            .iter()
+            .find(|preset| preset.id == id)
+            .map(Self)
+    }
+
     pub fn id_base(self) -> &'static str {
-        match self {
-            Self::Antigravity => "agy",
-            Self::Omp => "omp",
-            Self::Codex => "codex",
-        }
+        self.0.id
     }
 
     pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Antigravity => tr(Key::SettingsPresetAntigravity),
-            Self::Omp => tr(Key::SettingsPresetOmp),
-            Self::Codex => tr(Key::SettingsPresetCodex),
-        }
+        self.0.display_name
     }
 
     pub fn adapter(self) -> &'static str {
-        match self {
-            Self::Antigravity | Self::Omp => "acp",
-            Self::Codex => "codex",
-        }
+        self.0.adapter
     }
 
     pub fn command(self) -> &'static str {
-        match self {
-            Self::Antigravity => "agy",
-            Self::Omp => "omp",
-            Self::Codex => "codex",
-        }
+        self.0.binary_name
     }
 
     pub fn args(self) -> &'static [&'static str] {
-        match self {
-            Self::Antigravity => &["acp", "--stdio"],
-            Self::Omp => &["--mode=acp"],
-            Self::Codex => &["app-server", "--stdio"],
-        }
+        self.0.suggested_args
     }
 }
 
@@ -302,12 +295,66 @@ pub fn build_proxy_for_ui(
 }
 
 pub fn validate_proxy_url(raw: &str) -> Result<String, ()> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(['\0', '\r', '\n'])
-        || trimmed.chars().any(char::is_whitespace)
-    {
+    if raw.contains(['\0', '\r', '\n']) {
         return Err(());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(());
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if !matches!(
+        scheme_lower.as_str(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return Err(());
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(());
+    }
+    let hostport = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if hostport.is_empty() {
+        return Err(());
+    }
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err(());
+        };
+        if ipv6.parse::<Ipv6Addr>().is_err() {
+            return Err(());
+        }
+        if !tail.is_empty() {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return Err(());
+            };
+            if !port_str.is_empty() && port_str.parse::<u16>().ok().is_none_or(|p| p == 0) {
+                return Err(());
+            }
+        }
+    } else {
+        let (host, port_opt) = match hostport.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        };
+        if host.is_empty() || host.contains(['[', ']']) {
+            return Err(());
+        }
+        if let Some(port_str) = port_opt {
+            if port_str.contains(':') {
+                return Err(());
+            }
+            if !port_str.is_empty() && port_str.parse::<u16>().ok().is_none_or(|p| p == 0) {
+                return Err(());
+            }
+        }
     }
     Ok(trimmed.to_string())
 }
@@ -596,5 +643,77 @@ mod tests {
             ..Default::default()
         };
         assert!(is_detected_agent_configured(&detected, &[abs_cmd]));
+    }
+
+    #[test]
+    fn protocol_agent_presets_match_single_source_core_list() {
+        let core_presets = hortus_config::protocol_agent_presets();
+        let ui_presets = ProtocolAgentPreset::all();
+        assert_eq!(core_presets.len(), 13);
+        assert_eq!(ui_presets.len(), core_presets.len());
+        for (ui, core) in ui_presets.iter().zip(core_presets.iter()) {
+            assert_eq!(ui.id_base(), core.id);
+            assert_eq!(ui.display_name(), core.display_name);
+            assert_eq!(ui.command(), core.binary_name);
+            assert_eq!(ui.adapter(), core.adapter);
+            assert_eq!(ui.args(), core.suggested_args);
+            assert_eq!(ProtocolAgentPreset::by_id(core.id), Some(*ui));
+        }
+        assert_eq!(ProtocolAgentPreset::by_id("unknown-cli"), None);
+        for id in [
+            "agy",
+            "omp",
+            "codex",
+            "claude-code",
+            "opencode",
+            "hermes",
+            "pi",
+            "gemini",
+            "copilot",
+            "kimi",
+            "qwen",
+            "goose",
+            "kiro",
+        ] {
+            assert!(ProtocolAgentPreset::by_id(id).is_some(), "missing {id}");
+        }
+    }
+
+    #[test]
+    fn validate_proxy_url_requires_supported_scheme_and_non_empty_host() {
+        for valid in [
+            "http://127.0.0.1:7890",
+            "HTTPS://proxy.example.com:8443/path",
+            "socks4://127.0.0.1:1080",
+            "socks4a://127.0.0.1:1080",
+            "socks5://user:pass@127.0.0.1:1080",
+            "SOCKS5H://[::1]:1080",
+            "http://proxy.internal",
+            "  http://127.0.0.1:7890  ",
+        ] {
+            assert!(validate_proxy_url(valid).is_ok(), "should accept {valid}");
+        }
+        for invalid in [
+            "",
+            "   ",
+            "127.0.0.1:7890",
+            "ftp://127.0.0.1:21",
+            "http://",
+            "http://:7890",
+            "http://user:pass@",
+            "http://[::1",
+            "http://[]",
+            "http://not-ipv6]/path",
+            "http://127.0.0.1:7890 extra",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:0",
+            "http://bad:port:123",
+            "http://127.0.0.1:7890\n",
+        ] {
+            assert!(
+                validate_proxy_url(invalid).is_err(),
+                "should reject {invalid}"
+            );
+        }
     }
 }
