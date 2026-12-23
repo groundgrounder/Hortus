@@ -106,6 +106,86 @@ pub fn capture_widget_png<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
     Ok(())
 }
 
+/// 离屏抓拍并应用与原生合成窗口一致的圆角透明裁剪与 1 逻辑 px 闭合细边。
+///
+/// 在无合成器的 Xvfb X11 环境下，GTK4 会挂载 `.solid-csd` 并绘制不透明直角装饰框
+/// （1 px 外边 + 3 px 空白内边距 + 1 px 直角内边 = 5 逻辑 px）。本函数仅用于
+/// `readme-workspace` 文档配图抓拍，保持原有 `capture_widget_rgba` / `capture_widget_png` 不变。
+pub fn capture_rounded_window_png<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
+    widget: &W,
+    output_path: &Path,
+) -> Result<(), String> {
+    let width = widget.width().max(1);
+    let height = widget.height().max(1);
+    let scale = widget.scale_factor().max(1);
+    let inset = if widget.has_css_class("solid-csd") && width > 20 && height > 20 {
+        5
+    } else {
+        0
+    };
+    let out_w = width - inset * 2;
+    let out_h = height - inset * 2;
+    // 取 13.0 逻辑圆角（与 macOS 2× 截图约 13 pt 圆角齐平，且 2× 首行抗锯齿首像素稳落在 [18, 28]；
+    // 12.0 在 2× 下 y=1.0 交点为 17.14，抗锯齿首像素会落在 x=17）。
+    let radius = 13.0_f32;
+    let rect = gtk4::graphene::Rect::new(0.0, 0.0, out_w as f32, out_h as f32);
+    let rrect = gtk4::gsk::RoundedRect::from_rect(rect, radius);
+
+    let paintable = gtk4::WidgetPaintable::new(Some(widget));
+    let snapshot = gtk4::Snapshot::new();
+    if scale > 1 {
+        snapshot.scale(scale as f32, scale as f32);
+    }
+    snapshot.push_rounded_clip(&rrect);
+    if inset > 0 {
+        snapshot.save();
+        snapshot.translate(&gtk4::graphene::Point::new(
+            -(inset as f32),
+            -(inset as f32),
+        ));
+        paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
+        snapshot.restore();
+    } else {
+        paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
+    }
+    snapshot.pop();
+
+    // 使用与 .solid-csd 一致的不透明 1 逻辑 px 细边覆盖外缘并在四角圆弧无缝闭合，
+    // 避免半透明边框叠加在直边上造成直边与圆弧色差。
+    let border_rgba = if libadwaita::StyleManager::default().is_dark() {
+        gtk4::gdk::RGBA::new(
+            f32::from(0x4Du8) / 255.0,
+            f32::from(0x4Du8) / 255.0,
+            f32::from(0x51u8) / 255.0,
+            1.0,
+        )
+    } else {
+        gtk4::gdk::RGBA::new(
+            f32::from(0xE1u8) / 255.0,
+            f32::from(0xE1u8) / 255.0,
+            f32::from(0xE1u8) / 255.0,
+            1.0,
+        )
+    };
+    snapshot.append_border(&rrect, &[1.0; 4], &[border_rgba; 4]);
+
+    let node = snapshot
+        .to_node()
+        .ok_or_else(|| "窗口渲染节点为空".to_string())?;
+    let renderer = gtk4::prelude::NativeExt::renderer(widget)
+        .ok_or_else(|| "窗口 GskRenderer 不可用".to_string())?;
+    let bounds =
+        gtk4::graphene::Rect::new(0.0, 0.0, (out_w * scale) as f32, (out_h * scale) as f32);
+    let texture = renderer.render_texture(&node, Some(&bounds));
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    texture
+        .save_to_png(output_path)
+        .map_err(|e| format!("保存 PNG 失败：{e}"))?;
+    Ok(())
+}
+
 pub fn collect_temp_leftovers(root: &Path) -> Vec<String> {
     let mut leftovers = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -154,6 +234,10 @@ impl WindowInner {
 
     pub fn capture_window_png(&self, output_path: &Path) -> Result<(), String> {
         capture_widget_png(&self.window, output_path)
+    }
+
+    pub fn capture_rounded_window_png(&self, output_path: &Path) -> Result<(), String> {
+        capture_rounded_window_png(&self.window, output_path)
     }
 
     pub fn capture_window_rgba(

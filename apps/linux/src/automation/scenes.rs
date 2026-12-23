@@ -864,7 +864,11 @@ pub fn capture_scene_pngs(win: &WindowInner, output_path: &Path) -> Result<Vec<P
             }
         }
     }
-    win.capture_window_png(output_path)?;
+    if win.options.edit_knowledge_scene.as_deref() == Some("readme-workspace") {
+        win.capture_rounded_window_png(output_path)?;
+    } else {
+        win.capture_window_png(output_path)?;
+    }
     let mut saved = vec![output_path.to_path_buf()];
     let own: gtk4::Window = win.window.clone().upcast();
     let stem = output_path
