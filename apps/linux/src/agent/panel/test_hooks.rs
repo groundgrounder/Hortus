@@ -68,6 +68,10 @@ impl AgentPanel {
         self.inner.state.borrow().trace_groups.clone()
     }
 
+    pub fn reset_changes_dirty_debounce_for_test(&self) {
+        self.inner.state.borrow_mut().last_changes_notify = None;
+    }
+
     pub fn messages_box(&self) -> &gtk4::Box {
         &self.inner.messages_box
     }
