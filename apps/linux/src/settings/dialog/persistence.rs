@@ -8,23 +8,23 @@ use super::external_editor::{ExternalEditorRows, external_editor_error_key};
 use super::{SettingsDialog, SettingsInner};
 use crate::i18n::{Key, fmt1, tr};
 use crate::services::config_service::{
-    FONT_SIZE_MAX, FONT_SIZE_MIN, editor_config_info, load_editable_config,
+    FONT_SIZE_MAX, FONT_SIZE_MIN, api_profile_to_info, editor_config_info, load_editable_config,
 };
 use crate::settings::agent_profile_form::{
-    finalize_profiles_for_save, format_arguments, format_env_overrides, format_env_unset,
-    partition_protocol_and_legacy_profiles, protocol_index_from_adapter, proxy_combo_index,
-    proxy_url_text,
+    ApiAdvancedText, EditableProfile, finalize_all_profiles_for_save,
+    partition_protocol_and_legacy_profiles,
 };
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_config::{
-    AgentProfile, EditableConfig, EditableConfigInput, Settings, ViewMode,
+    AgentProfile, ApiAgentProfile, EditableConfig, EditableConfigInput, Settings, ViewMode,
     validate_external_editor_config,
 };
 use hortus_ffi::{EditableConfigInputInfo, StructuredAgentProfileInfo};
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -42,9 +42,9 @@ impl SettingsDialog {
                 });
             let Some(this) = weak.upgrade() else { return };
             match res {
-                Ok((info, editor)) => {
+                Ok((info, api_profiles, editor)) => {
                     this.editor.load(&editor);
-                    Self::apply_editable_config(&this, &info, true);
+                    Self::apply_editable_config(&this, &info, &api_profiles, true);
                     ExternalEditorRows::probe(&this);
                 }
                 Err(err) => this
@@ -54,17 +54,25 @@ impl SettingsDialog {
         });
     }
 
-    fn apply_editable_config(inner: &Rc<SettingsInner>, info: &EditableConfig, run_probe: bool) {
+    fn apply_editable_config(
+        inner: &Rc<SettingsInner>,
+        info: &EditableConfig,
+        api_profiles: &[ApiAgentProfile],
+        run_probe: bool,
+    ) {
         Self::cancel_connection_test(inner);
+        Self::cancel_all_api_requests(inner, None);
         let selected_idx = {
             let mut st = inner.state.borrow_mut();
             st.digest = info.digest.clone();
             st.suppress_probe = true;
             st.suppress_profile_sync = true;
+            st.suppress_api_provider = true;
             let (protocol_profiles, legacy_profiles) =
                 partition_protocol_and_legacy_profiles(&info.agent_profiles);
-            // 仅当原配置不含 [[agent.profiles]] 时保留旧单 [agent] 命令，防止删除全部协议档时触发旧 {guide} 校验。
+            // 仅当原配置不含任何 [[agent.profiles]] 或 [[agent.api_profiles]] 时保留旧单 [agent] 命令。
             if info.agent_profiles.is_empty()
+                && api_profiles.is_empty()
                 && (info.agent_command.is_some() || !info.agent_args.is_empty())
             {
                 st.legacy_agent_command = info.agent_command.clone();
@@ -80,20 +88,26 @@ impl SettingsDialog {
                 .map(str::to_string)
                 .or_else(|| legacy_profiles.first().map(|p| p.id.clone()));
             st.preserved_legacy_profiles = legacy_profiles;
-            st.profiles = protocol_profiles;
+            st.initial_api_profile_ids = api_profiles.iter().map(|p| p.id.clone()).collect();
+            let mut unified: Vec<EditableProfile> = protocol_profiles
+                .into_iter()
+                .map(EditableProfile::Cli)
+                .collect();
+            unified.extend(api_profiles.iter().cloned().map(EditableProfile::Api));
+            st.profiles = unified;
             st.default_profile = info
                 .agent_default_profile
                 .as_deref()
-                .filter(|id| st.profiles.iter().any(|p| p.id == *id))
+                .filter(|id| st.profiles.iter().any(|p| p.id() == *id))
                 .map(str::to_string)
-                .or_else(|| st.profiles.first().map(|p| p.id.clone()));
+                .or_else(|| st.profiles.first().map(|p| p.id().to_string()));
             let sel = if st.profiles.is_empty() {
                 None
             } else {
                 let def_idx = st
                     .default_profile
                     .as_deref()
-                    .and_then(|id| st.profiles.iter().position(|p| p.id == id))
+                    .and_then(|id| st.profiles.iter().position(|p| p.id() == id))
                     .unwrap_or(0);
                 Some(def_idx)
             };
@@ -140,44 +154,27 @@ impl SettingsDialog {
         Self::render_profiles(inner);
         Self::render_discovered_agents_current(inner);
         if let Some(idx) = selected_idx {
-            let p = inner.state.borrow().profiles[idx].clone();
-            inner.profile_name_entry.set_text(&p.name);
-            Self::set_selected_protocol_index(
-                inner,
-                protocol_index_from_adapter(p.adapter.as_deref()),
-            );
-            inner.command_entry.set_text(&p.command);
-            inner.args_entry.set_text(&format_arguments(&p.args));
-            inner
-                .proxy_mode_combo
-                .set_selected(proxy_combo_index(p.proxy.as_ref()));
-            inner
-                .proxy_url_entry
-                .set_text(&proxy_url_text(p.proxy.as_ref()));
-            inner.env_buffer.set_text(&format_env_overrides(&p.env));
-            inner
-                .env_unset_buffer
-                .set_text(&format_env_unset(&p.env_unset));
-            inner.env_expander.set_expanded(false);
-            Self::sync_proxy_visibility(inner);
-            Self::sync_detail_header(inner);
-            {
-                let mut st = inner.state.borrow_mut();
-                st.suppress_profile_sync = false;
-                st.suppress_probe = false;
-            }
-            Self::sync_conn_test_ui(inner);
-            if run_probe {
-                Self::probe_agent_async(inner);
+            Self::load_selected_profile_into_fields(inner, idx);
+            if !run_probe {
+                Self::cancel_connection_test(inner);
             }
         } else {
             Self::clear_detail_fields(inner);
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn build_input(
         inner: &Rc<SettingsInner>,
-    ) -> Result<(EditableConfigInput, Vec<AgentProfile>, Option<String>), String> {
+    ) -> Result<
+        (
+            EditableConfigInput,
+            Vec<AgentProfile>,
+            Vec<ApiAgentProfile>,
+            Option<String>,
+        ),
+        crate::settings::agent_profile_form::ProfileValidationError,
+    > {
         Self::sync_selected_profile_from_fields(inner, false);
         let font_size =
             ((inner.font_spin.value() * 2.0).round() / 2.0).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
@@ -218,7 +215,10 @@ impl SettingsDialog {
                 st.selected_profile,
             )
         };
-        let profiles = finalize_profiles_for_save(
+        let temp_text = inner.api_temp_entry.text().to_string();
+        let max_tokens_text = inner.api_max_tokens_entry.text().to_string();
+        let max_steps_text = inner.api_max_steps_entry.text().to_string();
+        let (cli_profiles, api_profiles) = finalize_all_profiles_for_save(
             &raw_profiles,
             &preserved_legacy,
             selected_profile,
@@ -226,17 +226,22 @@ impl SettingsDialog {
             &Self::buffer_text(&inner.env_unset_buffer),
             inner.proxy_mode_combo.selected(),
             &inner.proxy_url_entry.text(),
+            ApiAdvancedText {
+                temperature: &temp_text,
+                max_tokens: &max_tokens_text,
+                max_steps: &max_steps_text,
+            },
         )?;
         let default_profile_to_save = if !raw_profiles.is_empty() {
             default_profile
-                .filter(|id| raw_profiles.iter().any(|p| p.id == *id))
-                .or_else(|| raw_profiles.first().map(|p| p.id.clone()))
+                .filter(|id| raw_profiles.iter().any(|p| p.id() == id.as_str()))
+                .or_else(|| raw_profiles.first().map(|p| p.id().to_string()))
         } else if !preserved_legacy.is_empty() {
             legacy_default_profile.or_else(|| preserved_legacy.first().map(|p| p.id.clone()))
         } else {
             None
         };
-        let (agent_command, agent_args) = if profiles.is_empty() {
+        let (agent_command, agent_args) = if cli_profiles.is_empty() && api_profiles.is_empty() {
             (legacy_agent_command, legacy_agent_args)
         } else {
             (None, Vec::new())
@@ -253,18 +258,31 @@ impl SettingsDialog {
                 agent_command,
                 agent_args,
             },
-            profiles,
+            cli_profiles,
+            api_profiles,
             default_profile_to_save,
         ))
     }
 
     pub(super) fn save_config_impl(inner: &Rc<SettingsInner>, force_overwrite: bool) {
-        let (input, profiles, default_profile) = match Self::build_input(inner) {
+        let (input, cli_profiles, api_profiles, default_profile) = match Self::build_input(inner) {
             Ok(built) => built,
             Err(validation_err) => {
-                let status = fmt1(Key::SettingsSaveFailedStatus, &validation_err);
+                if let Some(target_idx) = validation_err.profile_idx
+                    && inner.state.borrow().selected_profile != Some(target_idx)
+                {
+                    Self::load_selected_profile_into_fields(inner, target_idx);
+                    Self::render_profiles(inner);
+                }
+                if validation_err.is_advanced {
+                    inner.api_advanced_expander.set_expanded(true);
+                }
+                let status = fmt1(Key::SettingsSaveFailedStatus, &validation_err.message);
                 Self::show_inline_save_error(inner, &status);
-                (inner.state.borrow().on_toast)(fmt1(Key::SettingsSaveFailedToast, validation_err));
+                (inner.state.borrow().on_toast)(fmt1(
+                    Key::SettingsSaveFailedToast,
+                    validation_err.message,
+                ));
                 return;
             }
         };
@@ -281,8 +299,26 @@ impl SettingsDialog {
             }
         };
         Self::clear_inline_save_error(inner);
-        let (services, expected_digest) = {
+        let kept_api_ids: BTreeSet<String> = api_profiles.iter().map(|p| p.id.clone()).collect();
+        let (services, expected_digest, deleted_api_ids, key_drafts, key_removals) = {
             let st = inner.state.borrow();
+            let deleted: Vec<String> = st
+                .initial_api_profile_ids
+                .difference(&kept_api_ids)
+                .cloned()
+                .collect();
+            let drafts: BTreeMap<String, String> = st
+                .api_key_drafts
+                .iter()
+                .filter(|(id, val)| kept_api_ids.contains(*id) && !val.trim().is_empty())
+                .map(|(id, val)| (id.clone(), val.trim().to_string()))
+                .collect();
+            let removals: BTreeSet<String> = st
+                .api_key_removals
+                .iter()
+                .filter(|id| kept_api_ids.contains(*id))
+                .cloned()
+                .collect();
             (
                 Arc::clone(&st.services),
                 if force_overwrite {
@@ -290,6 +326,9 @@ impl SettingsDialog {
                 } else {
                     Some(st.digest.clone())
                 },
+                deleted,
+                drafts,
+                removals,
             )
         };
         let weak = Rc::downgrade(inner);
@@ -309,7 +348,7 @@ impl SettingsDialog {
                     agent_command: input.agent_command,
                     agent_args: input.agent_args,
                 };
-                let profiles = profiles
+                let profiles = cli_profiles
                     .into_iter()
                     .map(|profile| StructuredAgentProfileInfo {
                         id: profile.id,
@@ -325,14 +364,34 @@ impl SettingsDialog {
                         proxy_profile: profile.proxy.and_then(|proxy| proxy.profile),
                     })
                     .collect();
-                svc.core.save_editable_config_with_editor(
+                let api_infos = api_profiles.iter().map(api_profile_to_info).collect();
+                svc.core.save_editable_config_with_all_profiles(
                     input,
                     profiles,
+                    api_infos,
                     default_profile,
-                    editor_config_info(editor),
+                    Some(editor_config_info(editor)),
                     expected_digest,
                 )?;
-                load_editable_config(&svc.core)
+                let mut key_sync_failed = false;
+                for id in &deleted_api_ids {
+                    if svc.api_secrets.delete_key(id).is_err() {
+                        key_sync_failed = true;
+                    }
+                }
+                for id in &key_removals {
+                    if svc.api_secrets.delete_key(id).is_err() {
+                        key_sync_failed = true;
+                    }
+                }
+                for (id, key) in &key_drafts {
+                    if svc.api_secrets.save_key(id, key).is_err() {
+                        key_sync_failed = true;
+                    }
+                }
+                svc.api_models_cache.retain_profiles(&kept_api_ids);
+                let (saved, saved_api, saved_editor) = load_editable_config(&svc.core)?;
+                Ok::<_, hortus_ffi::CoreError>((saved, saved_api, saved_editor, key_sync_failed))
             })
             .await
             .unwrap_or_else(|_| {
@@ -340,20 +399,24 @@ impl SettingsDialog {
                     kind: "config.thread_error".into(),
                 })
             });
-            if let Ok((saved, editor)) = &res {
+            if let Ok((saved, saved_api, editor, _)) = &res {
                 services
                     .config
-                    .apply_saved_with_editor(saved, editor.clone());
+                    .apply_saved_with_editor(saved, saved_api.clone(), editor.clone());
             }
             let Some(this) = weak.upgrade() else { return };
             match res {
-                Ok((saved, editor)) => {
+                Ok((saved, saved_api, editor, key_sync_failed)) => {
                     let alert = {
                         let mut st = this.state.borrow_mut();
                         st.last_conflict = false;
-                        #[cfg(test)]
-                        {
-                            st.saved_and_closed = true;
+                        if !key_sync_failed {
+                            st.api_key_drafts.clear();
+                            st.api_key_removals.clear();
+                            #[cfg(test)]
+                            {
+                                st.saved_and_closed = true;
+                            }
                         }
                         let a = st.conflict_dialog.upgrade();
                         st.conflict_dialog.set(None);
@@ -362,13 +425,19 @@ impl SettingsDialog {
                     if let Some(alert) = alert {
                         alert.force_close();
                     }
-                    Self::clear_inline_save_error(&this);
                     this.editor.load(&editor);
-                    Self::apply_editable_config(&this, &saved, false);
-                    this.save_status.set_label(tr(Key::SettingsSavedStatus));
-                    (this.state.borrow().on_toast)(tr(Key::SettingsSavedToast).into());
-                    if this.state.borrow().presented {
-                        let _ = this.dialog.close();
+                    Self::apply_editable_config(&this, &saved, &saved_api, false);
+                    if key_sync_failed {
+                        let msg = tr(Key::SettingsApiKeySaveFailed);
+                        Self::show_inline_save_error(&this, msg);
+                        (this.state.borrow().on_toast)(msg.into());
+                    } else {
+                        Self::clear_inline_save_error(&this);
+                        this.save_status.set_label(tr(Key::SettingsSavedStatus));
+                        (this.state.borrow().on_toast)(tr(Key::SettingsSavedToast).into());
+                        if this.state.borrow().presented {
+                            let _ = this.dialog.close();
+                        }
                     }
                 }
                 Err(err) if err.to_string() == "config.externally_modified" => {

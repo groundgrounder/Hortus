@@ -50,6 +50,8 @@ fn make_test_services(tmp: &tempfile::TempDir) -> Arc<AppServices> {
         vaults: Arc::new(VaultRegistry::new()),
         windows,
         config,
+        api_secrets: Arc::new(crate::services::InMemoryApiSecretStore::new()),
+        api_models_cache: crate::services::ApiModelsCache::in_memory(),
     })
 }
 

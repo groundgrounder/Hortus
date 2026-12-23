@@ -106,3 +106,31 @@ row.hortus-settings-selected-row {
 .hortus-settings-error-label {
     color: @error_color;
 }
+
+.hortus-settings-api-hint-row {
+    min-height: 0px;
+}
+
+.hortus-settings-api-hint-box {
+    padding: 4px 12px 8px 12px;
+}
+
+.hortus-settings-api-models-popover {
+    padding: 6px;
+}
+
+.hortus-settings-api-models-popover button {
+    padding: 5px 8px;
+    border-radius: 6px;
+}
+
+.hortus-settings-api-link-btn {
+    padding: 0px 4px;
+    min-height: 0px;
+    font-size: 0.85em;
+    color: @accent_color;
+}
+
+.hortus-settings-api-note-label {
+    color: alpha(@window_fg_color, 0.62);
+}

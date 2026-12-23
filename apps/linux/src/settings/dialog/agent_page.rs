@@ -8,10 +8,13 @@ use super::{SettingsDialog, SettingsInner, SettingsPage};
 use crate::i18n::{Key, tr};
 use crate::services::mcp_helper::mcp_config_json_for_vault;
 use crate::settings::agent_profile_form::{
-    ProtocolAgentPreset, adapter_from_protocol_index, build_proxy_for_ui, format_arguments,
-    format_env_overrides, format_env_unset, format_profile_subtitle, make_unique_profile_id,
-    normalize_protocol_adapter, parse_arguments, parse_env_overrides, parse_env_unset,
-    protocol_index_from_adapter, proxy_combo_index, proxy_url_text,
+    DEFAULT_API_MAX_STEPS, EditableProfile, ProtocolAgentPreset, api_provider_combo_index_for_url,
+    api_provider_id_for_url, api_provider_presets, build_proxy_for_ui, default_api_profile,
+    format_arguments, format_editable_profile_subtitle, format_env_overrides, format_env_unset,
+    is_default_or_preset_api_name, make_unique_editable_profile_id, normalize_protocol_adapter,
+    parse_arguments, parse_env_overrides, parse_env_unset, parse_optional_max_steps,
+    parse_optional_max_tokens, parse_optional_temperature, proxy_combo_index, proxy_url_text,
+    reasoning_effort_from_index, reasoning_effort_to_index,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -28,7 +31,8 @@ pub(super) struct AgentPageWidgets {
     pub(super) profiles_group: adw::PreferencesGroup,
     pub(super) add_popover: gtk4::Popover,
     pub(super) preset_buttons: Vec<(ProtocolAgentPreset, gtk4::Button)>,
-    pub(super) add_custom_btn: gtk4::Button,
+    pub(super) add_custom_api_btn: gtk4::Button,
+    pub(super) add_custom_cmd_btn: gtk4::Button,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) add_profile_btn: gtk4::MenuButton,
     pub(super) discovered_group: adw::PreferencesGroup,
@@ -39,17 +43,43 @@ pub(super) struct AgentPageWidgets {
     pub(super) profile_name_entry: adw::EntryRow,
     pub(super) proto_acp_btn: gtk4::ToggleButton,
     pub(super) proto_codex_btn: gtk4::ToggleButton,
+    pub(super) proto_api_btn: gtk4::ToggleButton,
     pub(super) command_entry: adw::EntryRow,
     pub(super) choose_cmd_btn: gtk4::Button,
     pub(super) probe_row: adw::PreferencesRow,
     pub(super) probe_icon: gtk4::Image,
     pub(super) probe_detail: gtk4::Label,
     pub(super) args_entry: adw::EntryRow,
+    pub(super) api_provider_combo: adw::ComboRow,
+    pub(super) api_format_row: adw::ActionRow,
+    pub(super) api_format_openai_btn: gtk4::ToggleButton,
+    pub(super) api_format_anthropic_btn: gtk4::ToggleButton,
+    pub(super) api_base_url_entry: adw::EntryRow,
+    pub(super) api_key_entry: adw::PasswordEntryRow,
+    pub(super) api_key_status_row: adw::PreferencesRow,
+    pub(super) api_key_status_label: gtk4::Label,
+    pub(super) api_key_clear_btn: gtk4::Button,
+    pub(super) api_model_entry: adw::EntryRow,
+    pub(super) api_model_suffix: gtk4::Box,
+    pub(super) api_fetch_models_btn: gtk4::Button,
+    pub(super) api_models_spinner: gtk4::Spinner,
+    pub(super) api_models_cancel_btn: gtk4::Button,
+    pub(super) api_models_popover: gtk4::Popover,
+    pub(super) api_models_search: gtk4::SearchEntry,
+    pub(super) api_models_list_box: gtk4::Box,
+    pub(super) api_model_status_row: adw::PreferencesRow,
+    pub(super) api_loaded_models_btn: gtk4::Button,
+    pub(super) api_model_hint_label: gtk4::Label,
     pub(super) proxy_mode_combo: adw::ComboRow,
     pub(super) proxy_url_entry: adw::EntryRow,
     pub(super) env_expander: adw::ExpanderRow,
     pub(super) env_buffer: gtk4::TextBuffer,
     pub(super) env_unset_buffer: gtk4::TextBuffer,
+    pub(super) api_advanced_expander: adw::ExpanderRow,
+    pub(super) api_effort_combo: adw::ComboRow,
+    pub(super) api_temp_entry: adw::EntryRow,
+    pub(super) api_max_tokens_entry: adw::EntryRow,
+    pub(super) api_max_steps_entry: adw::EntryRow,
     pub(super) conn_test_btn: gtk4::Button,
     pub(super) conn_spinner: gtk4::Spinner,
     pub(super) conn_testing_label: gtk4::Label,
@@ -104,13 +134,19 @@ pub(super) fn build_agent_page() -> AgentPageWidgets {
         .max_content_height(320)
         .child(&add_presets_box)
         .build();
-    let add_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-    add_sep.set_margin_top(2);
-    add_sep.set_margin_bottom(2);
-    let add_custom_btn = build_add_menu_item(tr(Key::SettingsProfileAddCustom));
+    let add_sep_1 = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    add_sep_1.set_margin_top(2);
+    add_sep_1.set_margin_bottom(2);
+    let add_custom_api_btn = build_add_menu_item(tr(Key::SettingsProfileAddCustomApi));
+    let add_sep_2 = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    add_sep_2.set_margin_top(2);
+    add_sep_2.set_margin_bottom(2);
+    let add_custom_cmd_btn = build_add_menu_item(tr(Key::SettingsProfileAddCustomCmd));
     add_pop_box.append(&add_presets_scroll);
-    add_pop_box.append(&add_sep);
-    add_pop_box.append(&add_custom_btn);
+    add_pop_box.append(&add_sep_1);
+    add_pop_box.append(&add_custom_api_btn);
+    add_pop_box.append(&add_sep_2);
+    add_pop_box.append(&add_custom_cmd_btn);
     add_popover.set_child(Some(&add_pop_box));
 
     let add_btn_content = adw::ButtonContent::builder()
@@ -161,7 +197,7 @@ pub(super) fn build_agent_page() -> AgentPageWidgets {
         .build();
     detail_group.add(&profile_name_entry);
 
-    // 3.2 协议（ACP / Codex 双态切换条）
+    // 3.2 协议（ACP / Codex / API 三态切换条）
     let proto_row = adw::ActionRow::builder()
         .title(tr(Key::SettingsProfileModeTitle))
         .build();
@@ -173,8 +209,11 @@ pub(super) fn build_agent_page() -> AgentPageWidgets {
     proto_acp_btn.set_active(true);
     let proto_codex_btn = gtk4::ToggleButton::with_label(tr(Key::SettingsProfileModeCodex));
     proto_codex_btn.set_group(Some(&proto_acp_btn));
+    let proto_api_btn = gtk4::ToggleButton::with_label(tr(Key::SettingsProfileModeApi));
+    proto_api_btn.set_group(Some(&proto_acp_btn));
     proto_toggle_box.append(&proto_acp_btn);
     proto_toggle_box.append(&proto_codex_btn);
+    proto_toggle_box.append(&proto_api_btn);
     proto_row.add_suffix(&proto_toggle_box);
     detail_group.add(&proto_row);
 
@@ -214,6 +253,140 @@ pub(super) fn build_agent_page() -> AgentPageWidgets {
         .build();
     args_entry.add_css_class("monospace");
     detail_group.add(&args_entry);
+
+    // 3.4b API 专属配置行（服务商 / 接口 / 地址 / API Key / 模型 + 显式拉取）
+    let mut provider_names: Vec<&str> = api_provider_presets()
+        .iter()
+        .map(|preset| preset.display_name)
+        .collect();
+    provider_names.push(tr(Key::SettingsApiProviderCustom));
+    let provider_items = gtk4::StringList::new(&provider_names);
+    let api_provider_combo = adw::ComboRow::builder()
+        .title(tr(Key::SettingsApiProviderTitle))
+        .model(&provider_items)
+        .selected(0)
+        .visible(false)
+        .build();
+    detail_group.add(&api_provider_combo);
+
+    let api_format_row = adw::ActionRow::builder()
+        .title(tr(Key::SettingsApiFormatTitle))
+        .visible(false)
+        .build();
+    let api_format_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    api_format_box.add_css_class("linked");
+    api_format_box.add_css_class("hortus-settings-proto-toggle");
+    api_format_box.set_valign(gtk4::Align::Center);
+    let api_format_openai_btn = gtk4::ToggleButton::with_label(tr(Key::SettingsApiFormatOpenAi));
+    api_format_openai_btn.set_active(true);
+    let api_format_anthropic_btn =
+        gtk4::ToggleButton::with_label(tr(Key::SettingsApiFormatAnthropic));
+    api_format_anthropic_btn.set_group(Some(&api_format_openai_btn));
+    api_format_box.append(&api_format_openai_btn);
+    api_format_box.append(&api_format_anthropic_btn);
+    api_format_row.add_suffix(&api_format_box);
+    detail_group.add(&api_format_row);
+
+    let api_base_url_entry = adw::EntryRow::builder()
+        .title(tr(Key::SettingsApiBaseUrlTitle))
+        .visible(false)
+        .build();
+    api_base_url_entry.add_css_class("monospace");
+    detail_group.add(&api_base_url_entry);
+
+    let api_key_entry = adw::PasswordEntryRow::builder()
+        .title(tr(Key::SettingsApiKeyTitle))
+        .visible(false)
+        .build();
+    detail_group.add(&api_key_entry);
+
+    let api_key_status_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    api_key_status_box.add_css_class("hortus-settings-api-hint-box");
+    let api_key_status_label = gtk4::Label::new(Some(tr(Key::SettingsApiKeyPendingSave)));
+    api_key_status_label.add_css_class("caption");
+    api_key_status_label.add_css_class("dim-label");
+    api_key_status_label.set_xalign(0.0);
+    api_key_status_label.set_wrap(true);
+    api_key_status_label.set_hexpand(true);
+    let api_key_clear_btn = gtk4::Button::with_label(tr(Key::SettingsApiKeyClearBtn));
+    api_key_clear_btn.add_css_class("flat");
+    api_key_clear_btn.add_css_class("hortus-settings-api-link-btn");
+    api_key_clear_btn.set_valign(gtk4::Align::Center);
+    api_key_clear_btn.set_visible(false);
+    api_key_status_box.append(&api_key_status_label);
+    api_key_status_box.append(&api_key_clear_btn);
+    let api_key_status_row = adw::PreferencesRow::new();
+    api_key_status_row.add_css_class("hortus-settings-api-hint-row");
+    api_key_status_row.set_child(Some(&api_key_status_box));
+    api_key_status_row.set_activatable(false);
+    api_key_status_row.set_visible(false);
+    detail_group.add(&api_key_status_row);
+
+    let api_model_entry = adw::EntryRow::builder()
+        .title(tr(Key::SettingsApiModelTitle))
+        .visible(false)
+        .build();
+    api_model_entry.add_css_class("monospace");
+    let api_model_suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    api_model_suffix.set_valign(gtk4::Align::Center);
+    let api_models_spinner = gtk4::Spinner::new();
+    api_models_spinner.set_valign(gtk4::Align::Center);
+    api_models_spinner.set_visible(false);
+    let api_models_cancel_btn = gtk4::Button::with_label(tr(Key::Cancel));
+    api_models_cancel_btn.add_css_class("flat");
+    api_models_cancel_btn.set_valign(gtk4::Align::Center);
+    api_models_cancel_btn.set_visible(false);
+    let api_fetch_models_btn = gtk4::Button::with_label(tr(Key::SettingsApiFetchModelsBtn));
+    api_fetch_models_btn.set_valign(gtk4::Align::Center);
+    api_model_suffix.append(&api_models_spinner);
+    api_model_suffix.append(&api_models_cancel_btn);
+    api_model_suffix.append(&api_fetch_models_btn);
+    api_model_entry.add_suffix(&api_model_suffix);
+
+    let api_models_popover = gtk4::Popover::new();
+    api_models_popover.add_css_class("hortus-settings-api-models-popover");
+    api_models_popover.set_autohide(true);
+    api_models_popover.set_has_arrow(true);
+    api_models_popover.set_size_request(280, -1);
+    let api_models_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let api_models_search = gtk4::SearchEntry::builder()
+        .placeholder_text(tr(Key::SettingsApiModelsSearchPlaceholder))
+        .build();
+    let api_models_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    let api_models_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .max_content_height(260)
+        .child(&api_models_list_box)
+        .build();
+    api_models_pop_box.append(&api_models_search);
+    api_models_pop_box.append(&api_models_scroll);
+    api_models_popover.set_child(Some(&api_models_pop_box));
+    api_models_popover.set_parent(&api_model_suffix);
+    detail_group.add(&api_model_entry);
+
+    let api_model_status_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    api_model_status_box.add_css_class("hortus-settings-api-hint-box");
+    let api_loaded_models_btn = gtk4::Button::new();
+    api_loaded_models_btn.add_css_class("flat");
+    api_loaded_models_btn.add_css_class("hortus-settings-api-link-btn");
+    api_loaded_models_btn.set_halign(gtk4::Align::Start);
+    api_loaded_models_btn.set_visible(false);
+    let api_model_hint_label = gtk4::Label::new(None);
+    api_model_hint_label.add_css_class("caption");
+    api_model_hint_label.set_xalign(0.0);
+    api_model_hint_label.set_wrap(true);
+    api_model_hint_label.set_hexpand(true);
+    api_model_hint_label.set_visible(false);
+    api_model_status_box.append(&api_loaded_models_btn);
+    api_model_status_box.append(&api_model_hint_label);
+    let api_model_status_row = adw::PreferencesRow::new();
+    api_model_status_row.add_css_class("hortus-settings-api-hint-row");
+    api_model_status_row.set_child(Some(&api_model_status_box));
+    api_model_status_row.set_activatable(false);
+    api_model_status_row.set_visible(false);
+    detail_group.add(&api_model_status_row);
 
     // 3.5 代理 + 条件显示代理地址
     let proxy_items = gtk4::StringList::new(&[
@@ -294,6 +467,56 @@ pub(super) fn build_agent_page() -> AgentPageWidgets {
     env_row.set_activatable(false);
     env_expander.add_row(&env_row);
     detail_group.add(&env_expander);
+
+    // 3.6b API 高级参数（默认收起，含 AGENTS.md 只读说明）
+    let api_advanced_expander = adw::ExpanderRow::builder()
+        .title(tr(Key::SettingsApiAdvancedTitle))
+        .expanded(false)
+        .visible(false)
+        .build();
+    let effort_items = gtk4::StringList::new(&[
+        tr(Key::SettingsApiEffortDefault),
+        tr(Key::SettingsApiEffortLow),
+        tr(Key::SettingsApiEffortMedium),
+        tr(Key::SettingsApiEffortHigh),
+    ]);
+    let api_effort_combo = adw::ComboRow::builder()
+        .title(tr(Key::SettingsApiEffortTitle))
+        .model(&effort_items)
+        .selected(0)
+        .build();
+    let api_temp_entry = adw::EntryRow::builder()
+        .title(tr(Key::SettingsApiTemperatureTitle))
+        .build();
+    api_temp_entry.add_css_class("monospace");
+    let api_max_tokens_entry = adw::EntryRow::builder()
+        .title(tr(Key::SettingsApiMaxTokensTitle))
+        .build();
+    api_max_tokens_entry.add_css_class("monospace");
+    let api_max_steps_entry = adw::EntryRow::builder()
+        .title(tr(Key::SettingsApiMaxStepsTitle))
+        .text(DEFAULT_API_MAX_STEPS.to_string())
+        .build();
+    api_max_steps_entry.add_css_class("monospace");
+    let api_agents_note_label = gtk4::Label::new(Some(tr(Key::SettingsApiAgentsMdNote)));
+    api_agents_note_label.add_css_class("caption");
+    api_agents_note_label.add_css_class("hortus-settings-api-note-label");
+    api_agents_note_label.set_xalign(0.0);
+    api_agents_note_label.set_wrap(true);
+    api_agents_note_label.set_margin_top(8);
+    api_agents_note_label.set_margin_bottom(10);
+    api_agents_note_label.set_margin_start(12);
+    api_agents_note_label.set_margin_end(12);
+    let api_agents_note_row = adw::PreferencesRow::new();
+    api_agents_note_row.set_child(Some(&api_agents_note_label));
+    api_agents_note_row.set_activatable(false);
+
+    api_advanced_expander.add_row(&api_effort_combo);
+    api_advanced_expander.add_row(&api_temp_entry);
+    api_advanced_expander.add_row(&api_max_tokens_entry);
+    api_advanced_expander.add_row(&api_max_steps_entry);
+    api_advanced_expander.add_row(&api_agents_note_row);
+    detail_group.add(&api_advanced_expander);
 
     // 3.7 显式按需连接测试（绝不随输入或切换自动启动外部进程）
     let conn_container = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
@@ -386,7 +609,8 @@ pub(super) fn build_agent_page() -> AgentPageWidgets {
         profiles_group,
         add_popover,
         preset_buttons,
-        add_custom_btn,
+        add_custom_api_btn,
+        add_custom_cmd_btn,
         add_profile_btn,
         discovered_group,
         refresh_discover_btn,
@@ -396,17 +620,43 @@ pub(super) fn build_agent_page() -> AgentPageWidgets {
         profile_name_entry,
         proto_acp_btn,
         proto_codex_btn,
+        proto_api_btn,
         command_entry,
         choose_cmd_btn,
         probe_row,
         probe_icon,
         probe_detail,
         args_entry,
+        api_provider_combo,
+        api_format_row,
+        api_format_openai_btn,
+        api_format_anthropic_btn,
+        api_base_url_entry,
+        api_key_entry,
+        api_key_status_row,
+        api_key_status_label,
+        api_key_clear_btn,
+        api_model_entry,
+        api_model_suffix,
+        api_fetch_models_btn,
+        api_models_spinner,
+        api_models_cancel_btn,
+        api_models_popover,
+        api_models_search,
+        api_models_list_box,
+        api_model_status_row,
+        api_loaded_models_btn,
+        api_model_hint_label,
         proxy_mode_combo,
         proxy_url_entry,
         env_expander,
         env_buffer,
         env_unset_buffer,
+        api_advanced_expander,
+        api_effort_combo,
+        api_temp_entry,
+        api_max_tokens_entry,
+        api_max_steps_entry,
         conn_test_btn,
         conn_spinner,
         conn_testing_label,
@@ -428,7 +678,8 @@ impl SettingsDialog {
         copy_mcp_btn: &gtk4::Button,
         add_popover: &gtk4::Popover,
         preset_buttons: &[(ProtocolAgentPreset, gtk4::Button)],
-        add_custom_btn: &gtk4::Button,
+        add_custom_api_btn: &gtk4::Button,
+        add_custom_cmd_btn: &gtk4::Button,
         choose_cmd_btn: &gtk4::Button,
     ) {
         {
@@ -457,7 +708,20 @@ impl SettingsDialog {
         {
             let weak = Rc::downgrade(inner);
             let pop_weak = add_popover.downgrade();
-            add_custom_btn.connect_clicked(move |_| {
+            add_custom_api_btn.connect_clicked(move |_| {
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(this) = weak.upgrade() {
+                    Self::add_custom_api_profile_impl(&this);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            let pop_weak = add_popover.downgrade();
+            add_custom_cmd_btn.connect_clicked(move |_| {
                 if let Some(pop) = pop_weak.upgrade() {
                     pop.popdown();
                 }
@@ -510,6 +774,16 @@ impl SettingsDialog {
                 }
             });
         }
+        {
+            let weak = Rc::downgrade(inner);
+            inner.proto_api_btn.connect_toggled(move |btn| {
+                if btn.is_active()
+                    && let Some(this) = weak.upgrade()
+                {
+                    Self::handle_protocol_changed(&this);
+                }
+            });
+        }
 
         {
             let weak = Rc::downgrade(inner);
@@ -517,7 +791,11 @@ impl SettingsDialog {
                 if let Some(this) = weak.upgrade() {
                     Self::sync_proxy_visibility(&this);
                     if !this.state.borrow().suppress_profile_sync {
-                        Self::cancel_connection_test(&this);
+                        if Self::selected_api_profile(&this).is_some() {
+                            Self::cancel_all_api_requests(&this, None);
+                        } else {
+                            Self::cancel_connection_test(&this);
+                        }
                     }
                     Self::sync_selected_profile_from_fields(&this, false);
                 }
@@ -529,7 +807,11 @@ impl SettingsDialog {
             inner.proxy_url_entry.connect_changed(move |_| {
                 if let Some(this) = weak.upgrade() {
                     if !this.state.borrow().suppress_profile_sync {
-                        Self::cancel_connection_test(&this);
+                        if Self::selected_api_profile(&this).is_some() {
+                            Self::cancel_all_api_requests(&this, None);
+                        } else {
+                            Self::cancel_connection_test(&this);
+                        }
                     }
                     Self::sync_selected_profile_from_fields(&this, false);
                 }
@@ -564,6 +846,7 @@ impl SettingsDialog {
             let weak = Rc::downgrade(inner);
             inner.profile_name_entry.connect_changed(move |_| {
                 if let Some(this) = weak.upgrade() {
+                    // Only editing name never cancels any in-flight CLI or API request.
                     Self::sync_selected_profile_from_fields(&this, true);
                 }
             });
@@ -596,6 +879,172 @@ impl SettingsDialog {
             });
         }
 
+        // API 表单信号（含无变更守卫、空草稿守卫、精细作用域取消）
+        {
+            let weak = Rc::downgrade(inner);
+            inner
+                .api_provider_combo
+                .connect_selected_notify(move |combo| {
+                    if let Some(this) = weak.upgrade() {
+                        Self::handle_api_provider_selected(&this, combo.selected());
+                    }
+                });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.api_format_openai_btn.connect_toggled(move |btn| {
+                if btn.is_active()
+                    && let Some(this) = weak.upgrade()
+                {
+                    Self::handle_api_format_changed(&this, "openai");
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(inner);
+            inner.api_format_anthropic_btn.connect_toggled(move |btn| {
+                if btn.is_active()
+                    && let Some(this) = weak.upgrade()
+                {
+                    Self::handle_api_format_changed(&this, "anthropic");
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.api_base_url_entry.connect_changed(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    Self::handle_api_base_url_changed(&this);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.api_key_entry.connect_changed(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    Self::handle_api_key_draft_changed(&this);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.api_key_clear_btn.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    Self::handle_api_key_clear_clicked(&this);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.api_model_entry.connect_changed(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    if this.state.borrow().suppress_profile_sync {
+                        return;
+                    }
+                    let model = this.api_model_entry.text().to_string();
+                    let changed = {
+                        let st = this.state.borrow();
+                        st.selected_profile
+                            .and_then(|idx| st.profiles.get(idx))
+                            .and_then(EditableProfile::as_api)
+                            .is_some_and(|api| api.model != model)
+                    };
+                    if !changed {
+                        return;
+                    }
+                    Self::cancel_api_probe(&this);
+                    Self::sync_selected_profile_from_fields(&this, true);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.api_fetch_models_btn.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    Self::start_api_models_fetch_impl(&this);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.api_models_cancel_btn.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    Self::cancel_api_models_popup(&this);
+                    {
+                        let mut st = this.state.borrow_mut();
+                        if let Some(cancel) = st.api_models_cancel.take() {
+                            cancel.cancel();
+                        }
+                        st.api_models_gen = st.api_models_gen.wrapping_add(1);
+                        st.api_models_loading = false;
+                    }
+                    Self::sync_api_models_ui(&this);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.api_loaded_models_btn.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade()
+                    && Self::selected_api_profile(&this).is_some()
+                    && !this.state.borrow().api_models_popover_items.is_empty()
+                    && this.api_model_suffix.is_mapped()
+                {
+                    this.api_models_search.set_text("");
+                    this.api_models_popover.popup();
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner
+                .api_models_search
+                .connect_search_changed(move |entry| {
+                    if let Some(this) = weak.upgrade() {
+                        Self::filter_api_models_popover(&this, &entry.text());
+                    }
+                });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner.api_effort_combo.connect_selected_notify(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    if this.state.borrow().suppress_profile_sync {
+                        return;
+                    }
+                    Self::cancel_api_probe(&this);
+                    Self::sync_selected_profile_from_fields(&this, false);
+                }
+            });
+        }
+
+        for entry in [
+            &inner.api_temp_entry,
+            &inner.api_max_tokens_entry,
+            &inner.api_max_steps_entry,
+        ] {
+            let weak = Rc::downgrade(inner);
+            entry.connect_changed(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    if this.state.borrow().suppress_profile_sync {
+                        return;
+                    }
+                    Self::cancel_api_probe(&this);
+                    Self::sync_selected_profile_from_fields(&this, false);
+                }
+            });
+        }
+
         {
             let weak = Rc::downgrade(inner);
             inner.conn_test_btn.connect_clicked(move |_| {
@@ -609,7 +1058,11 @@ impl SettingsDialog {
             let weak = Rc::downgrade(inner);
             inner.conn_cancel_btn.connect_clicked(move |_| {
                 if let Some(this) = weak.upgrade() {
-                    Self::cancel_connection_test(&this);
+                    if Self::selected_api_profile(&this).is_some() {
+                        Self::cancel_api_probe(&this);
+                    } else {
+                        Self::cancel_connection_test(&this);
+                    }
                 }
             });
         }
@@ -625,7 +1078,9 @@ impl SettingsDialog {
     }
 
     pub(super) fn selected_protocol_index(inner: &SettingsInner) -> u32 {
-        if inner.proto_codex_btn.is_active() {
+        if inner.proto_api_btn.is_active() {
+            2
+        } else if inner.proto_codex_btn.is_active() {
             1
         } else {
             0
@@ -633,10 +1088,29 @@ impl SettingsDialog {
     }
 
     pub(super) fn set_selected_protocol_index(inner: &SettingsInner, idx: u32) {
-        if idx == 1 {
-            inner.proto_codex_btn.set_active(true);
-        } else {
-            inner.proto_acp_btn.set_active(true);
+        match idx {
+            2 => inner.proto_api_btn.set_active(true),
+            1 => inner.proto_codex_btn.set_active(true),
+            _ => inner.proto_acp_btn.set_active(true),
+        }
+    }
+
+    pub(super) fn sync_detail_mode_visibility(inner: &SettingsInner, is_api: bool) {
+        inner.command_entry.set_visible(!is_api);
+        inner.args_entry.set_visible(!is_api);
+        inner.env_expander.set_visible(!is_api);
+        if is_api {
+            inner.probe_row.set_visible(false);
+        }
+        inner.api_provider_combo.set_visible(is_api);
+        inner.api_format_row.set_visible(is_api);
+        inner.api_base_url_entry.set_visible(is_api);
+        inner.api_key_entry.set_visible(is_api);
+        inner.api_key_status_row.set_visible(is_api);
+        inner.api_model_entry.set_visible(is_api);
+        inner.api_advanced_expander.set_visible(is_api);
+        if !is_api {
+            inner.api_model_status_row.set_visible(false);
         }
     }
 
@@ -687,15 +1161,15 @@ impl SettingsDialog {
             return;
         };
         inner.detail_group.set_visible(true);
-        let display_title = if profile.name.trim().is_empty() {
+        let display_title = if profile.name().trim().is_empty() {
             tr(Key::SettingsProfileUntitled)
         } else {
-            profile.name.as_str()
+            profile.name()
         };
         inner
             .detail_group
             .set_title(&glib::markup_escape_text(display_title));
-        let is_default = st.default_profile.as_deref() == Some(profile.id.as_str());
+        let is_default = st.default_profile.as_deref() == Some(profile.id());
         inner.detail_default_badge.set_visible(is_default);
         inner.detail_set_default_btn.set_visible(!is_default);
     }
@@ -706,7 +1180,7 @@ impl SettingsDialog {
             if let Some(idx) = st.selected_profile
                 && let Some(profile) = st.profiles.get(idx)
             {
-                let id = profile.id.clone();
+                let id = profile.id().to_string();
                 if st.default_profile.as_deref() != Some(id.as_str()) {
                     st.default_profile = Some(id);
                     true
@@ -727,19 +1201,239 @@ impl SettingsDialog {
         if inner.state.borrow().suppress_profile_sync {
             return;
         }
+        let target_mode = Self::selected_protocol_index(inner);
+        let prev_idx = {
+            let st = inner.state.borrow();
+            st.selected_profile
+                .and_then(|idx| st.profiles.get(idx))
+                .map(EditableProfile::mode_index)
+        };
+        if prev_idx == Some(target_mode) {
+            return;
+        }
         Self::cancel_connection_test(inner);
-        Self::sync_selected_profile_from_fields(inner, true);
+        Self::cancel_all_api_requests(inner, None);
+        let selected_idx = {
+            let mut st = inner.state.borrow_mut();
+            let Some(idx) = st.selected_profile else {
+                return;
+            };
+            if let Some(profile) = st.profiles.get_mut(idx) {
+                profile.convert_to_mode(target_mode);
+            }
+            idx
+        };
+        Self::load_selected_profile_into_fields(inner, selected_idx);
+        Self::render_profiles(inner);
         Self::render_discovered_agents_current(inner);
-        Self::probe_agent_async(inner);
     }
 
-    /// 追加新协议配置档并选中（绝不覆盖当前正在编辑的配置档）。
-    fn append_and_select_profile(inner: &Rc<SettingsInner>, profile: AgentProfile) {
+    pub(super) fn handle_api_provider_selected(inner: &Rc<SettingsInner>, selected: u32) {
+        let presets = api_provider_presets();
+        let target_id = presets
+            .get(selected as usize)
+            .map(|p| p.id)
+            .unwrap_or("custom");
+        let (should_apply, profile_id) = {
+            let st = inner.state.borrow();
+            if st.suppress_profile_sync || st.suppress_api_provider {
+                return;
+            }
+            let Some(idx) = st.selected_profile else {
+                return;
+            };
+            let Some(EditableProfile::Api(api)) = st.profiles.get(idx) else {
+                return;
+            };
+            // No-op guard: if base_url already matches the same provider (including "custom"), do nothing.
+            if api_provider_id_for_url(&api.base_url) == target_id {
+                return;
+            }
+            (true, api.id.clone())
+        };
+        if !should_apply {
+            return;
+        }
+        let Some(preset) = presets.get(selected as usize) else {
+            return;
+        };
+        Self::cancel_all_api_requests(inner, Some(&profile_id));
+        let (new_name, new_format, new_url, new_model) = {
+            let mut st = inner.state.borrow_mut();
+            st.suppress_profile_sync = true;
+            st.suppress_api_provider = true;
+            let Some(idx) = st.selected_profile else {
+                st.suppress_profile_sync = false;
+                st.suppress_api_provider = false;
+                return;
+            };
+            let Some(EditableProfile::Api(api)) = st.profiles.get_mut(idx) else {
+                st.suppress_profile_sync = false;
+                st.suppress_api_provider = false;
+                return;
+            };
+            api.format = preset.format.to_string();
+            api.base_url = preset.base_url.to_string();
+            api.model = preset
+                .models
+                .first()
+                .copied()
+                .unwrap_or_default()
+                .to_string();
+            if is_default_or_preset_api_name(&api.name) {
+                api.name = preset.display_name.to_string();
+            }
+            (
+                api.name.clone(),
+                api.format.clone(),
+                api.base_url.clone(),
+                api.model.clone(),
+            )
+        };
+        inner.profile_name_entry.set_text(&new_name);
+        if new_format == "anthropic" {
+            inner.api_format_anthropic_btn.set_active(true);
+        } else {
+            inner.api_format_openai_btn.set_active(true);
+        }
+        inner.api_base_url_entry.set_text(&new_url);
+        inner.api_model_entry.set_text(&new_model);
+        {
+            let mut st = inner.state.borrow_mut();
+            st.suppress_api_provider = false;
+            st.suppress_profile_sync = false;
+        }
+        Self::update_profile_row_labels(inner);
+        Self::sync_detail_header(inner);
+        Self::refresh_api_key_status_for_selected(inner);
+        Self::sync_api_models_ui(inner);
+        Self::sync_conn_test_ui(inner);
+    }
+
+    fn handle_api_format_changed(inner: &Rc<SettingsInner>, format: &str) {
+        let profile_id = {
+            let st = inner.state.borrow();
+            if st.suppress_profile_sync {
+                return;
+            }
+            let Some(idx) = st.selected_profile else {
+                return;
+            };
+            let Some(EditableProfile::Api(api)) = st.profiles.get(idx) else {
+                return;
+            };
+            if api.format == format {
+                return;
+            }
+            api.id.clone()
+        };
+        Self::cancel_all_api_requests(inner, Some(&profile_id));
+        let mut st = inner.state.borrow_mut();
+        if let Some(idx) = st.selected_profile
+            && let Some(EditableProfile::Api(api)) = st.profiles.get_mut(idx)
+        {
+            api.format = format.to_string();
+        }
+        drop(st);
+        Self::update_profile_row_labels(inner);
+    }
+
+    fn handle_api_base_url_changed(inner: &Rc<SettingsInner>) {
+        let new_url = inner.api_base_url_entry.text().to_string();
+        let profile_id = {
+            let st = inner.state.borrow();
+            if st.suppress_profile_sync {
+                return;
+            }
+            let Some(idx) = st.selected_profile else {
+                return;
+            };
+            let Some(EditableProfile::Api(api)) = st.profiles.get(idx) else {
+                return;
+            };
+            if api.base_url == new_url {
+                return;
+            }
+            api.id.clone()
+        };
+        Self::cancel_all_api_requests(inner, Some(&profile_id));
+        {
+            let mut st = inner.state.borrow_mut();
+            if let Some(idx) = st.selected_profile
+                && let Some(EditableProfile::Api(api)) = st.profiles.get_mut(idx)
+            {
+                api.base_url = new_url.clone();
+            }
+            st.suppress_api_provider = true;
+        }
+        let target_combo = api_provider_combo_index_for_url(&new_url);
+        if inner.api_provider_combo.selected() != target_combo {
+            inner.api_provider_combo.set_selected(target_combo);
+        }
+        inner.state.borrow_mut().suppress_api_provider = false;
+        Self::update_profile_row_labels(inner);
+        Self::refresh_api_key_status_for_selected(inner);
+        Self::sync_api_models_ui(inner);
+        Self::sync_conn_test_ui(inner);
+    }
+
+    pub(super) fn handle_api_key_draft_changed(inner: &Rc<SettingsInner>) {
+        let key_text = inner.api_key_entry.text().to_string();
+        let (profile_id, changed) = {
+            let mut st = inner.state.borrow_mut();
+            if st.suppress_profile_sync {
+                return;
+            }
+            let Some(idx) = st.selected_profile else {
+                return;
+            };
+            let Some(EditableProfile::Api(api)) = st.profiles.get(idx) else {
+                return;
+            };
+            let id = api.id.clone();
+            let current = st.api_key_drafts.get(&id).cloned();
+            // Empty draft guard: unedited empty input must not shadow saved key or cancel requests.
+            if (current.is_none() && key_text.is_empty()) || current.as_deref() == Some(&key_text) {
+                return;
+            }
+            if key_text.is_empty() {
+                st.api_key_drafts.remove(&id);
+            } else {
+                st.api_key_removals.remove(&id);
+                st.api_key_drafts.insert(id.clone(), key_text);
+            }
+            (id, true)
+        };
+        if changed {
+            Self::cancel_all_api_requests(inner, Some(&profile_id));
+            Self::refresh_api_key_status_for_selected(inner);
+        }
+    }
+
+    fn handle_api_key_clear_clicked(inner: &Rc<SettingsInner>) {
+        let Some((_, api)) = Self::selected_api_profile(inner) else {
+            return;
+        };
+        {
+            let mut st = inner.state.borrow_mut();
+            st.suppress_profile_sync = true;
+            st.api_key_drafts.remove(&api.id);
+            st.api_key_removals.insert(api.id.clone());
+        }
+        inner.api_key_entry.set_text("");
+        inner.state.borrow_mut().suppress_profile_sync = false;
+        Self::cancel_all_api_requests(inner, Some(&api.id));
+        Self::refresh_api_key_status_for_selected(inner);
+    }
+
+    /// 追加新配置档并选中（绝不覆盖当前正在编辑的配置档）。
+    fn append_and_select_profile(inner: &Rc<SettingsInner>, profile: EditableProfile) {
         Self::cancel_connection_test(inner);
+        Self::cancel_all_api_requests(inner, None);
         Self::sync_selected_profile_from_fields(inner, false);
         let idx = {
             let mut st = inner.state.borrow_mut();
-            let id = profile.id.clone();
+            let id = profile.id().to_string();
             st.profiles.push(profile);
             if st.default_profile.is_none() {
                 st.default_profile = Some(id);
@@ -762,12 +1456,12 @@ impl SettingsDialog {
                     && normalize_protocol_adapter(Some(d.adapter.as_str()))
                         == Some(preset.adapter())
             });
-            let id = make_unique_profile_id(
+            let id = make_unique_editable_profile_id(
                 preset.id_base(),
                 &st.profiles,
                 &st.preserved_legacy_profiles,
             );
-            AgentProfile {
+            EditableProfile::Cli(AgentProfile {
                 id,
                 name: preset.display_name().to_string(),
                 command: detected
@@ -779,7 +1473,18 @@ impl SettingsDialog {
                 adapter: Some(preset.adapter().to_string()),
                 home_mode: Some("native".to_string()),
                 ..AgentProfile::default()
-            }
+            })
+        };
+        Self::append_and_select_profile(inner, profile);
+    }
+
+    pub(super) fn add_custom_api_profile_impl(inner: &Rc<SettingsInner>) {
+        let profile = {
+            let st = inner.state.borrow();
+            let base = api_provider_presets()[0].id;
+            let id =
+                make_unique_editable_profile_id(base, &st.profiles, &st.preserved_legacy_profiles);
+            EditableProfile::Api(default_api_profile(id))
         };
         Self::append_and_select_profile(inner, profile);
     }
@@ -787,8 +1492,12 @@ impl SettingsDialog {
     pub(super) fn add_custom_profile_impl(inner: &Rc<SettingsInner>) {
         let profile = {
             let st = inner.state.borrow();
-            let id = make_unique_profile_id("custom", &st.profiles, &st.preserved_legacy_profiles);
-            AgentProfile {
+            let id = make_unique_editable_profile_id(
+                "custom",
+                &st.profiles,
+                &st.preserved_legacy_profiles,
+            );
+            EditableProfile::Cli(AgentProfile {
                 id,
                 name: tr(Key::SettingsProfileCustomName).to_string(),
                 command: String::new(),
@@ -796,7 +1505,7 @@ impl SettingsDialog {
                 adapter: Some("acp".to_string()),
                 home_mode: Some("native".to_string()),
                 ..AgentProfile::default()
-            }
+            })
         };
         Self::append_and_select_profile(inner, profile);
     }
@@ -807,9 +1516,13 @@ impl SettingsDialog {
     ) {
         let profile = {
             let st = inner.state.borrow();
-            let id = make_unique_profile_id(&agent.id, &st.profiles, &st.preserved_legacy_profiles);
+            let id = make_unique_editable_profile_id(
+                &agent.id,
+                &st.profiles,
+                &st.preserved_legacy_profiles,
+            );
             let adapter = normalize_protocol_adapter(Some(agent.adapter.as_str())).unwrap_or("acp");
-            AgentProfile {
+            EditableProfile::Cli(AgentProfile {
                 id,
                 name: agent.display_name.clone(),
                 command: agent.executable.clone(),
@@ -817,7 +1530,7 @@ impl SettingsDialog {
                 adapter: Some(adapter.to_string()),
                 home_mode: Some("native".to_string()),
                 ..AgentProfile::default()
-            }
+            })
         };
         Self::append_and_select_profile(inner, profile);
     }
@@ -835,34 +1548,62 @@ impl SettingsDialog {
                 return;
             };
             let new_name = inner.profile_name_entry.text().to_string();
-            let new_cmd = inner.command_entry.text().to_string();
-            let new_args = parse_arguments(&inner.args_entry.text());
-            let new_adapter =
-                Some(adapter_from_protocol_index(Self::selected_protocol_index(inner)).to_string());
-            let meta_changed = profile.name != new_name
-                || profile.command != new_cmd
-                || profile.adapter != new_adapter;
-            profile.name = new_name;
-            profile.command = new_cmd;
-            profile.args = new_args;
-            profile.adapter = new_adapter;
-            if profile
-                .home_mode
-                .as_deref()
-                .is_none_or(|m| m.trim().is_empty())
-            {
-                profile.home_mode = Some("native".to_string());
-            }
             let proxy_idx = inner.proxy_mode_combo.selected();
             let proxy_url = inner.proxy_url_entry.text().to_string();
-            profile.proxy = build_proxy_for_ui(proxy_idx, &proxy_url, profile.proxy.as_ref());
-            if let Ok(env) = parse_env_overrides(&Self::buffer_text(&inner.env_buffer)) {
-                profile.env = env;
+            let next_proxy = build_proxy_for_ui(proxy_idx, &proxy_url, profile.proxy());
+            match profile {
+                EditableProfile::Cli(cli) => {
+                    let new_cmd = inner.command_entry.text().to_string();
+                    let new_args = parse_arguments(&inner.args_entry.text());
+                    let changed = cli.name != new_name || cli.command != new_cmd;
+                    cli.name = new_name;
+                    cli.command = new_cmd;
+                    cli.args = new_args;
+                    if cli.home_mode.as_deref().is_none_or(|m| m.trim().is_empty()) {
+                        cli.home_mode = Some("native".to_string());
+                    }
+                    cli.proxy = next_proxy;
+                    if let Ok(env) = parse_env_overrides(&Self::buffer_text(&inner.env_buffer)) {
+                        cli.env = env;
+                    }
+                    if let Ok(unset) = parse_env_unset(&Self::buffer_text(&inner.env_unset_buffer))
+                    {
+                        cli.env_unset = unset;
+                    }
+                    changed
+                }
+                EditableProfile::Api(api) => {
+                    let new_url = inner.api_base_url_entry.text().to_string();
+                    let new_model = inner.api_model_entry.text().to_string();
+                    let new_format = if inner.api_format_anthropic_btn.is_active() {
+                        "anthropic"
+                    } else {
+                        "openai"
+                    };
+                    let changed = api.name != new_name
+                        || api.model != new_model
+                        || api.base_url != new_url
+                        || api.format != new_format;
+                    api.name = new_name;
+                    api.format = new_format.to_string();
+                    api.base_url = new_url;
+                    api.model = new_model;
+                    api.proxy = next_proxy;
+                    api.reasoning_effort =
+                        reasoning_effort_from_index(inner.api_effort_combo.selected());
+                    if let Ok(temp) = parse_optional_temperature(&inner.api_temp_entry.text()) {
+                        api.temperature = temp;
+                    }
+                    if let Ok(max_t) = parse_optional_max_tokens(&inner.api_max_tokens_entry.text())
+                    {
+                        api.max_tokens = max_t;
+                    }
+                    if let Ok(max_s) = parse_optional_max_steps(&inner.api_max_steps_entry.text()) {
+                        api.max_steps = max_s;
+                    }
+                    changed
+                }
             }
-            if let Ok(unset) = parse_env_unset(&Self::buffer_text(&inner.env_unset_buffer)) {
-                profile.env_unset = unset;
-            }
-            meta_changed
         };
         if refresh_rows && updated {
             Self::update_profile_row_labels(inner);
@@ -875,79 +1616,137 @@ impl SettingsDialog {
         let st = inner.state.borrow();
         for (idx, profile) in st.profiles.iter().enumerate() {
             if let Some(row) = rows.get(idx) {
-                let title = if profile.name.trim().is_empty() {
+                let title = if profile.name().trim().is_empty() {
                     tr(Key::SettingsProfileUntitled)
                 } else {
-                    profile.name.as_str()
+                    profile.name()
                 };
                 row.set_title(&glib::markup_escape_text(title));
-                row.set_subtitle(&glib::markup_escape_text(&format_profile_subtitle(profile)));
+                row.set_subtitle(&glib::markup_escape_text(
+                    &format_editable_profile_subtitle(profile),
+                ));
             }
         }
     }
 
     pub(super) fn load_selected_profile_into_fields(inner: &Rc<SettingsInner>, idx: usize) {
         Self::cancel_connection_test(inner);
-        let profile = {
+        Self::cancel_all_api_requests(inner, None);
+        let (profile, key_draft) = {
             let mut st = inner.state.borrow_mut();
             st.selected_profile = Some(idx);
             st.suppress_probe = true;
             st.suppress_profile_sync = true;
-            st.profiles.get(idx).cloned()
+            st.suppress_api_provider = true;
+            let p = st.profiles.get(idx).cloned();
+            let draft = p
+                .as_ref()
+                .and_then(|item| st.api_key_drafts.get(item.id()).cloned());
+            (p, draft)
         };
+        let mut is_api = false;
         if let Some(p) = profile {
-            inner.profile_name_entry.set_text(&p.name);
-            Self::set_selected_protocol_index(
-                inner,
-                protocol_index_from_adapter(p.adapter.as_deref()),
-            );
-            inner.command_entry.set_text(&p.command);
-            inner.args_entry.set_text(&format_arguments(&p.args));
+            inner.profile_name_entry.set_text(p.name());
+            Self::set_selected_protocol_index(inner, p.mode_index());
             inner
                 .proxy_mode_combo
-                .set_selected(proxy_combo_index(p.proxy.as_ref()));
-            inner
-                .proxy_url_entry
-                .set_text(&proxy_url_text(p.proxy.as_ref()));
-            inner.env_buffer.set_text(&format_env_overrides(&p.env));
-            inner
-                .env_unset_buffer
-                .set_text(&format_env_unset(&p.env_unset));
-            inner.env_expander.set_expanded(false);
+                .set_selected(proxy_combo_index(p.proxy()));
+            inner.proxy_url_entry.set_text(&proxy_url_text(p.proxy()));
+            match p {
+                EditableProfile::Cli(cli) => {
+                    inner.command_entry.set_text(&cli.command);
+                    inner.args_entry.set_text(&format_arguments(&cli.args));
+                    inner.env_buffer.set_text(&format_env_overrides(&cli.env));
+                    inner
+                        .env_unset_buffer
+                        .set_text(&format_env_unset(&cli.env_unset));
+                    inner.env_expander.set_expanded(false);
+                }
+                EditableProfile::Api(api) => {
+                    is_api = true;
+                    inner
+                        .api_provider_combo
+                        .set_selected(api_provider_combo_index_for_url(&api.base_url));
+                    if api.format == "anthropic" {
+                        inner.api_format_anthropic_btn.set_active(true);
+                    } else {
+                        inner.api_format_openai_btn.set_active(true);
+                    }
+                    inner.api_base_url_entry.set_text(&api.base_url);
+                    inner
+                        .api_key_entry
+                        .set_text(key_draft.as_deref().unwrap_or(""));
+                    inner.api_model_entry.set_text(&api.model);
+                    inner
+                        .api_effort_combo
+                        .set_selected(reasoning_effort_to_index(api.reasoning_effort.as_deref()));
+                    inner
+                        .api_temp_entry
+                        .set_text(&api.temperature.map(|v| v.to_string()).unwrap_or_default());
+                    inner
+                        .api_max_tokens_entry
+                        .set_text(&api.max_tokens.map(|v| v.to_string()).unwrap_or_default());
+                    inner
+                        .api_max_steps_entry
+                        .set_text(&api.max_steps.unwrap_or(DEFAULT_API_MAX_STEPS).to_string());
+                    inner.api_advanced_expander.set_expanded(false);
+                }
+            }
         }
+        Self::sync_detail_mode_visibility(inner, is_api);
         Self::sync_proxy_visibility(inner);
         Self::sync_detail_header(inner);
         {
             let mut st = inner.state.borrow_mut();
+            st.suppress_api_provider = false;
             st.suppress_profile_sync = false;
             st.suppress_probe = false;
         }
-        Self::sync_conn_test_ui(inner);
-        Self::probe_agent_async(inner);
+        if is_api {
+            Self::refresh_api_key_status_for_selected(inner);
+            Self::sync_api_models_ui(inner);
+            Self::sync_conn_test_ui(inner);
+        } else {
+            Self::sync_conn_test_ui(inner);
+            Self::probe_agent_async(inner);
+        }
     }
 
     pub(super) fn clear_detail_fields(inner: &Rc<SettingsInner>) {
         Self::cancel_connection_test(inner);
+        Self::cancel_all_api_requests(inner, None);
         {
             let mut st = inner.state.borrow_mut();
             st.suppress_probe = true;
             st.suppress_profile_sync = true;
+            st.suppress_api_provider = true;
             st.last_probe = None;
         }
         inner.profile_name_entry.set_text("");
         Self::set_selected_protocol_index(inner, 0);
         inner.command_entry.set_text("");
         inner.args_entry.set_text("");
+        inner.api_base_url_entry.set_text("");
+        inner.api_key_entry.set_text("");
+        inner.api_model_entry.set_text("");
+        inner.api_temp_entry.set_text("");
+        inner.api_max_tokens_entry.set_text("");
+        inner
+            .api_max_steps_entry
+            .set_text(&DEFAULT_API_MAX_STEPS.to_string());
+        inner.api_advanced_expander.set_expanded(false);
         inner.proxy_mode_combo.set_selected(0);
         inner.proxy_url_entry.set_text("");
         inner.env_buffer.set_text("");
         inner.env_unset_buffer.set_text("");
         inner.env_expander.set_expanded(false);
         inner.probe_row.set_visible(false);
+        Self::sync_detail_mode_visibility(inner, false);
         Self::sync_proxy_visibility(inner);
         Self::sync_detail_header(inner);
         {
             let mut st = inner.state.borrow_mut();
+            st.suppress_api_provider = false;
             st.suppress_profile_sync = false;
             st.suppress_probe = false;
         }
@@ -980,16 +1779,18 @@ impl SettingsDialog {
             return;
         }
         for (idx, profile) in profiles.iter().enumerate() {
-            let is_default = default_id.as_deref() == Some(profile.id.as_str());
+            let is_default = default_id.as_deref() == Some(profile.id());
             let is_selected = selected_idx == Some(idx);
-            let title = if profile.name.trim().is_empty() {
+            let title = if profile.name().trim().is_empty() {
                 tr(Key::SettingsProfileUntitled)
             } else {
-                profile.name.as_str()
+                profile.name()
             };
             let row = adw::ActionRow::builder()
                 .title(glib::markup_escape_text(title))
-                .subtitle(glib::markup_escape_text(&format_profile_subtitle(profile)))
+                .subtitle(glib::markup_escape_text(&format_editable_profile_subtitle(
+                    profile,
+                )))
                 .activatable(true)
                 .build();
             if is_selected {
@@ -1030,7 +1831,7 @@ impl SettingsDialog {
             del_btn.add_css_class("flat");
             {
                 let weak = Rc::downgrade(inner);
-                let pid = profile.id.clone();
+                let pid = profile.id().to_string();
                 del_btn.connect_clicked(move |_| {
                     if let Some(this) = weak.upgrade() {
                         Self::delete_profile_impl(&this, &pid);
@@ -1046,13 +1847,16 @@ impl SettingsDialog {
 
     pub(super) fn delete_profile_impl(inner: &Rc<SettingsInner>, profile_id: &str) {
         Self::cancel_connection_test(inner);
+        Self::cancel_all_api_requests(inner, Some(profile_id));
         Self::sync_selected_profile_from_fields(inner, false);
         let next_sel = {
             let mut st = inner.state.borrow_mut();
-            let removed_idx = st.profiles.iter().position(|p| p.id == profile_id);
-            st.profiles.retain(|p| p.id != profile_id);
+            st.api_key_drafts.remove(profile_id);
+            st.api_key_removals.remove(profile_id);
+            let removed_idx = st.profiles.iter().position(|p| p.id() == profile_id);
+            st.profiles.retain(|p| p.id() != profile_id);
             if st.default_profile.as_deref() == Some(profile_id) {
-                st.default_profile = st.profiles.first().map(|p| p.id.clone());
+                st.default_profile = st.profiles.first().map(|p| p.id().to_string());
             }
             if st.profiles.is_empty() {
                 st.selected_profile = None;
