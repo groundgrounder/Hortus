@@ -17,6 +17,7 @@ use crate::dock::{
 use crate::editor::l19a_xtest_helper::{GtkLogGuard, XTestClient, map_keyval_to_keycode};
 use crate::i18n::{Key, tr};
 use crate::platform::style::run_on_gtk_test_thread;
+use crate::test_support::widget_tree::walk_widgets as walk;
 use gtk4::{gdk, prelude::*};
 use libadwaita as adw;
 use vte4::prelude::TerminalExt;
@@ -35,15 +36,6 @@ fn capture(win: &HortusWindow, name: &str) {
         let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
         let (w, h, _) = capture_window_rgba(&win.inner.window, &path).unwrap();
         eprintln!("L31a {name} {w} x {h}");
-    }
-}
-
-fn walk(root: &gtk4::Widget, visitor: &mut impl FnMut(&gtk4::Widget)) {
-    visitor(root);
-    let mut child = root.first_child();
-    while let Some(c) = child {
-        child = c.next_sibling();
-        walk(&c, visitor);
     }
 }
 

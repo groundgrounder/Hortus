@@ -10,28 +10,32 @@
 use crate::agent::protocol_bridge::RuntimeFactory;
 use crate::agent::session_controller::{PanelSessionPhase, live_agent_session_threads};
 use crate::agent::transcript::{live_agent_persistence_threads, parse_transcript};
-use crate::core::{CliOptions, StaticToolKind};
+use crate::core::StaticToolKind;
 use crate::editor::l19a_xtest_helper::GtkLogGuard;
 use crate::i18n::{Key, tr};
 use crate::platform::style::run_on_gtk_test_thread;
-use crate::services::AppServices;
+pub(super) use crate::test_support::agent_fixtures::codex_profile;
+use crate::test_support::agent_fixtures::{
+    AgentWindowConfig, acp_profile_with, open_agent_test_window,
+};
+pub(super) use crate::test_support::run_test_app as run_app;
+use crate::test_support::widget_tree::{
+    collect_label_texts as collect_labels_recursive, walk_widgets,
+};
 use crate::window::HortusWindow;
 use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
 use gtk4::gdk;
-use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{
     AgentRuntime, ExitOutcome, PermissionMode, ProxyPolicy, RuntimeError, RuntimeResult,
     SessionConfig, Timeouts, Transport, TransportEvent,
 };
-use hortus_config::{AgentProfile, AgentProxyConfig, EditableConfigInput};
-use hortus_ffi::{AgentSessionDetailInfo, AgentSessionInfo, WorkspaceCore};
-use libadwaita as adw;
+use hortus_config::AgentProfile;
+use hortus_ffi::{AgentSessionDetailInfo, AgentSessionInfo};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -40,6 +44,8 @@ use std::time::{Duration, Instant};
 use crate::core::{ColorSchemeChoice, PanelRegion};
 #[cfg(feature = "automation")]
 use crate::window::actions::apply_color_scheme;
+#[cfg(feature = "automation")]
+use std::path::Path;
 
 // ── 离线确定性双向 Mock 传输（支持 ACP configOptions/replay 与 Codex model/list/network error） ──
 
@@ -531,65 +537,8 @@ impl RuntimeFactory for ScriptedRuntimeFactory {
 
 // ── 通用测试夹具辅助函数 ──
 
-pub(super) fn run_app(id: &str, f: impl FnOnce(&adw::Application) + 'static) {
-    let app = adw::Application::builder()
-        .application_id(id)
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    let slot = std::cell::RefCell::new(Some(f));
-    let panic_slot: std::rc::Rc<std::cell::RefCell<Option<Box<dyn std::any::Any + Send>>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
-    let panic_cb = std::rc::Rc::clone(&panic_slot);
-    app.connect_activate(move |app| {
-        if let Some(body) = slot.borrow_mut().take()
-            && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                body(app);
-            }))
-        {
-            *panic_cb.borrow_mut() = Some(payload);
-        }
-        app.quit();
-    });
-    app.run_with_args(&Vec::<String>::new());
-    if let Some(payload) = panic_slot.borrow_mut().take() {
-        std::panic::resume_unwind(payload);
-    }
-}
-
 pub(super) fn acp_profile(id: &str, name: &str, cmd: &str) -> AgentProfile {
-    AgentProfile {
-        id: id.into(),
-        name: name.into(),
-        command: cmd.into(),
-        args: vec!["acp".into()],
-        adapter: Some("acp".into()),
-        home_mode: Some("native".into()),
-        env: BTreeMap::new(),
-        env_unset: Vec::new(),
-        proxy: Some(AgentProxyConfig {
-            mode: "follow".into(),
-            url: None,
-            profile: None,
-        }),
-    }
-}
-
-pub(super) fn codex_profile(id: &str, name: &str) -> AgentProfile {
-    AgentProfile {
-        id: id.into(),
-        name: name.into(),
-        command: "codex".into(),
-        args: vec!["app-server".into(), "--stdio".into()],
-        adapter: Some("codex".into()),
-        home_mode: Some("native".into()),
-        env: BTreeMap::new(),
-        env_unset: Vec::new(),
-        proxy: Some(AgentProxyConfig {
-            mode: "follow".into(),
-            url: None,
-            profile: None,
-        }),
-    }
+    acp_profile_with(id, name, cmd, &["acp"])
 }
 
 pub(super) fn sample_codex_models_payload() -> Value {
@@ -640,84 +589,6 @@ pub(super) fn sample_acp_config_options() -> Value {
     ])
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn open_window_with_vault(
-    app: &adw::Application,
-    cfg_dir: &Path,
-    data_dir: &Path,
-    vault_dir: &Path,
-    profiles: Vec<AgentProfile>,
-    default_profile: &str,
-    auto_preconnect: bool,
-    factory: Option<Arc<dyn RuntimeFactory>>,
-    login_proxy_env: BTreeMap<String, String>,
-) -> (Arc<WorkspaceCore>, HortusWindow) {
-    let cache_dir = data_dir.join("cache");
-    std::fs::create_dir_all(cfg_dir).unwrap();
-    std::fs::create_dir_all(&cache_dir).unwrap();
-    let core = WorkspaceCore::in_directories_with_data(
-        cfg_dir.to_string_lossy().into_owned(),
-        cache_dir.to_string_lossy().into_owned(),
-        data_dir.to_string_lossy().into_owned(),
-    )
-    .expect("core");
-    let full = core.editable_config_full().expect("editable_config_full");
-    let input = EditableConfigInput {
-        settings: full.settings,
-        agent_command: full.agent_command,
-        agent_args: full.agent_args,
-    };
-    core.save_editable_config_full(
-        input,
-        profiles,
-        Some(default_profile.to_string()),
-        Some(full.digest),
-    )
-    .expect("save profiles");
-
-    let services = AppServices::init_for_test(Arc::clone(&core));
-    let win = HortusWindow::new_with_services(
-        app,
-        CliOptions {
-            width: Some(1360),
-            height: Some(920),
-            ..CliOptions::default()
-        },
-        Some(services),
-    );
-    win.inner
-        .panels()
-        .agent_panel
-        .set_auto_preconnect_enabled(auto_preconnect);
-    if let Some(factory) = factory {
-        win.inner.panels().agent_panel.set_runtime_factory(factory);
-    }
-    win.present();
-    win.inner.open_vault_path(vault_dir.to_path_buf());
-    assert!(
-        pump_until(4000, || {
-            win.inner.state.borrow().scan_complete
-                && win.inner.panels().agent_panel.visible_stack_page() == "chat"
-        }),
-        "vault should finish opening"
-    );
-    if !login_proxy_env.is_empty() {
-        let (vault_root, vault_handle, login_path) = {
-            let mut st = win.inner.state.borrow_mut();
-            st.login_proxy_env = login_proxy_env.clone();
-            (st.vault_root(), st.vault_handle(), st.login_path.clone())
-        };
-        win.inner.panels().agent_panel.set_vault_context(
-            Arc::clone(&core),
-            vault_root,
-            vault_handle,
-            login_path,
-            login_proxy_env,
-        );
-    }
-    (core, win)
-}
-
 fn collect_button_labels(container: &gtk4::Box) -> Vec<String> {
     let mut out = Vec::new();
     let mut child = container.first_child();
@@ -730,20 +601,6 @@ fn collect_button_labels(container: &gtk4::Box) -> Vec<String> {
         child = widget.next_sibling();
     }
     out
-}
-
-fn collect_labels_recursive(widget: &gtk4::Widget, out: &mut Vec<String>) {
-    if let Some(lbl) = widget.downcast_ref::<gtk4::Label>() {
-        let text = lbl.text().to_string();
-        if !text.trim().is_empty() {
-            out.push(text);
-        }
-    }
-    let mut child = widget.first_child();
-    while let Some(c) = child {
-        collect_labels_recursive(&c, out);
-        child = c.next_sibling();
-    }
 }
 
 fn find_button_with_label(container: &gtk4::Box, target: &str) -> Option<gtk4::Button> {
@@ -821,19 +678,23 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                 proxy_env.insert("https_proxy".into(), "http://127.0.0.1:17891".into());
                 proxy_env.insert("all_proxy".into(), "socks5://127.0.0.1:17892".into());
 
-                let (core, win) = open_window_with_vault(
+                let (core, win) = open_agent_test_window(
                     app,
-                    &cfg_dir,
-                    &data_dir,
-                    &vault_dir,
-                    vec![
-                        codex_profile("codex-main", "Codex"),
-                        acp_profile("acp-main", "ACP Assistant", "demo-acp"),
-                    ],
-                    "codex-main",
-                    true,
-                    Some(factory.clone()),
-                    proxy_env.clone(),
+                    AgentWindowConfig {
+                        auto_preconnect: true,
+                        factory: Some(factory.clone()),
+                        login_proxy_env: proxy_env.clone(),
+                        ..AgentWindowConfig::new(
+                            &cfg_dir,
+                            &data_dir,
+                            &vault_dir,
+                            vec![
+                                codex_profile("codex-main", "Codex"),
+                                acp_profile("acp-main", "ACP Assistant", "demo-acp"),
+                            ],
+                            "codex-main",
+                        )
+                    },
                 );
 
                 // 1. 显示 Agent 面板自动触发后台预连接，拉取模型与思考档位，且 0 快照。
@@ -1076,19 +937,22 @@ fn l29b_a2_frameless_model_thought_controls_attach_menu_and_narrow_breakpoints()
                 let (ask, _ask_peer) = reconnect();
                 let factory = ScriptedRuntimeFactory::new([codex_t, ro, ask, acp_t]);
 
-                let (_core, win) = open_window_with_vault(
+                let (_core, win) = open_agent_test_window(
                     app,
-                    &cfg_dir,
-                    &data_dir,
-                    &vault_dir,
-                    vec![
-                        codex_profile("codex-a2", "Codex"),
-                        acp_profile("acp-a2", "ACP Assistant", "demo-acp"),
-                    ],
-                    "codex-a2",
-                    true,
-                    Some(factory),
-                    BTreeMap::new(),
+                    AgentWindowConfig {
+                        auto_preconnect: true,
+                        factory: Some(factory),
+                        ..AgentWindowConfig::new(
+                            &cfg_dir,
+                            &data_dir,
+                            &vault_dir,
+                            vec![
+                                codex_profile("codex-a2", "Codex"),
+                                acp_profile("acp-a2", "ACP Assistant", "demo-acp"),
+                            ],
+                            "codex-a2",
+                        )
+                    },
                 );
                 win.inner.apply_sidebar_widths(220.0, 380.0);
                 win.inner.open_note_at("Guide.md", None);
@@ -1296,16 +1160,19 @@ fn l29b_a3_codex_network_error_localization_and_inline_retry() {
                 });
                 let factory = ScriptedRuntimeFactory::new([bad_t, good_t1, good_t2]);
 
-                let (_core, win) = open_window_with_vault(
+                let (_core, win) = open_agent_test_window(
                     app,
-                    &cfg_dir,
-                    &data_dir,
-                    &vault_dir,
-                    vec![codex_profile("codex-net", "Codex")],
-                    "codex-net",
-                    true,
-                    Some(factory.clone()),
-                    BTreeMap::new(),
+                    AgentWindowConfig {
+                        auto_preconnect: true,
+                        factory: Some(factory.clone()),
+                        ..AgentWindowConfig::new(
+                            &cfg_dir,
+                            &data_dir,
+                            &vault_dir,
+                            vec![codex_profile("codex-net", "Codex")],
+                            "codex-net",
+                        )
+                    },
                 );
                 let panel = &win.inner.panels().agent_panel;
                 win.inner.activate_static_tool(StaticToolKind::Agent);
@@ -1401,20 +1268,22 @@ fn l29b_a4_in_place_history_resume_dual_replay_serial_persistence_and_autoscroll
                 });
                 let factory = ScriptedRuntimeFactory::new([omp_t1]);
 
-                let (core, win) = open_window_with_vault(
+                let (core, win) = open_agent_test_window(
                     app,
-                    &cfg_dir,
-                    &data_dir,
-                    &vault_dir,
-                    vec![
-                        acp_profile("agy", "Antigravity CLI", "agy-bin"),
-                        acp_profile("omp", "OMP", "omp-bin"),
-                        codex_profile("codex-1", "Codex"),
-                    ],
-                    "omp",
-                    false,
-                    Some(factory.clone()),
-                    BTreeMap::new(),
+                    AgentWindowConfig {
+                        factory: Some(factory.clone()),
+                        ..AgentWindowConfig::new(
+                            &cfg_dir,
+                            &data_dir,
+                            &vault_dir,
+                            vec![
+                                acp_profile("agy", "Antigravity CLI", "agy-bin"),
+                                acp_profile("omp", "OMP", "omp-bin"),
+                                codex_profile("codex-1", "Codex"),
+                            ],
+                            "omp",
+                        )
+                    },
                 );
                 win.inner.apply_sidebar_widths(220.0, 380.0);
                 win.inner.activate_static_tool(StaticToolKind::Agent);
@@ -1728,16 +1597,18 @@ fn l29b_a5_l29a_guard_and_escape_compatibility() {
             });
             let factory = ScriptedRuntimeFactory::new([t1]);
 
-            let (_core, win) = open_window_with_vault(
+            let (_core, win) = open_agent_test_window(
                 app,
-                &cfg_dir,
-                &data_dir,
-                &vault_dir,
-                vec![acp_profile("acp-a5", "ACP", "acp-bin")],
-                "acp-a5",
-                false,
-                Some(factory),
-                BTreeMap::new(),
+                AgentWindowConfig {
+                    factory: Some(factory),
+                    ..AgentWindowConfig::new(
+                        &cfg_dir,
+                        &data_dir,
+                        &vault_dir,
+                        vec![acp_profile("acp-a5", "ACP", "acp-bin")],
+                        "acp-a5",
+                    )
+                },
             );
             win.inner.activate_static_tool(StaticToolKind::Agent);
             let panel = &win.inner.panels().agent_panel;
@@ -1860,19 +1731,22 @@ fn l29b_a6_capture_public_demo_visual_evidence() {
             });
             let factory = ScriptedRuntimeFactory::new([codex_t1, codex_t2]);
 
-            let (_core, win) = open_window_with_vault(
+            let (_core, win) = open_agent_test_window(
                 app,
-                &tmp.path().join("cfg"),
-                &tmp.path().join("data"),
-                &demo_vault,
-                vec![
-                    codex_profile("codex-demo", "Codex"),
-                    acp_profile("acp-demo", "ACP Assistant", "demo-acp"),
-                ],
-                "codex-demo",
-                true,
-                Some(factory),
-                BTreeMap::new(),
+                AgentWindowConfig {
+                    auto_preconnect: true,
+                    factory: Some(factory),
+                    ..AgentWindowConfig::new(
+                        &tmp.path().join("cfg"),
+                        &tmp.path().join("data"),
+                        &demo_vault,
+                        vec![
+                            codex_profile("codex-demo", "Codex"),
+                            acp_profile("acp-demo", "ACP Assistant", "demo-acp"),
+                        ],
+                        "codex-demo",
+                    )
+                },
             );
             win.inner.window.set_default_size(1400, 960);
             win.inner.apply_sidebar_widths(220.0, 380.0);
@@ -2203,22 +2077,16 @@ fn visible_direct_buttons(container: &gtk4::Box) -> Vec<gtk4::Button> {
 }
 
 fn find_provider_tag_text(btn: &gtk4::Button) -> Option<String> {
-    fn walk(widget: &gtk4::Widget) -> Option<String> {
-        if let Some(lbl) = widget.downcast_ref::<gtk4::Label>()
+    let mut found = None;
+    walk_widgets(btn.upcast_ref(), &mut |widget| {
+        if found.is_none()
+            && let Some(lbl) = widget.downcast_ref::<gtk4::Label>()
             && lbl.has_css_class("hortus-agent-popover-tag")
         {
-            return Some(lbl.text().to_string());
+            found = Some(lbl.text().to_string());
         }
-        let mut child = widget.first_child();
-        while let Some(c) = child {
-            if let Some(found) = walk(&c) {
-                return Some(found);
-            }
-            child = c.next_sibling();
-        }
-        None
-    }
-    walk(btn.upcast_ref())
+    });
+    found
 }
 
 fn has_visible_empty_hint(container: &gtk4::Box) -> bool {
@@ -2263,19 +2131,22 @@ fn l29b_v2_large_model_list_popover_bounded_scrollable_searchable_and_disambigua
                 });
                 let factory = ScriptedRuntimeFactory::new([omp_t, short_t]);
 
-                let (_core, win) = open_window_with_vault(
+                let (_core, win) = open_agent_test_window(
                     app,
-                    &cfg_dir,
-                    &data_dir,
-                    &vault_dir,
-                    vec![
-                        acp_profile("omp", "OMP", "omp-bin"),
-                        acp_profile("short-acp", "Short ACP", "short-bin"),
-                    ],
-                    "omp",
-                    true,
-                    Some(factory),
-                    BTreeMap::new(),
+                    AgentWindowConfig {
+                        auto_preconnect: true,
+                        factory: Some(factory),
+                        ..AgentWindowConfig::new(
+                            &cfg_dir,
+                            &data_dir,
+                            &vault_dir,
+                            vec![
+                                acp_profile("omp", "OMP", "omp-bin"),
+                                acp_profile("short-acp", "Short ACP", "short-bin"),
+                            ],
+                            "omp",
+                        )
+                    },
                 );
                 win.inner.apply_sidebar_widths(220.0, 380.0);
                 win.inner.activate_static_tool(StaticToolKind::Agent);

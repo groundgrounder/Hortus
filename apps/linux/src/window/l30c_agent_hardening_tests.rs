@@ -694,7 +694,22 @@ fn l30c_a1_profile_dedup_and_a5_system_proxy_links_selection() {
         )
         .unwrap();
     }
-    let all = crate::agent::history_popover::load_profile_history(&core, vault).unwrap();
+    let hits = core
+        .search_agent_history(
+            hortus_ffi::AgentHistorySearchQueryInfo {
+                vault: Some(vault),
+                query: String::new(),
+                adapter: None,
+                states: Vec::new(),
+                only_recoverable: true,
+                limit: None,
+            },
+            hortus_ffi::ReviewCancellation::new(),
+        )
+        .unwrap();
+    let all = crate::agent::history_popover::filter_recoverable_detail_sessions(
+        hits.into_iter().map(|h| h.detail).collect(),
+    );
     assert_eq!(all.len(), 2);
     assert_ne!(all[0].profile_id, all[1].profile_id);
     let empty = BTreeMap::new();
@@ -741,16 +756,15 @@ fn l30c_a5_window_modal_freezes_paths_rechecks_editor_and_cancels_scan() {
             std::fs::create_dir_all(&vault).unwrap();
             let file = vault.join("Review.md");
             std::fs::write(&file, "before\n").unwrap();
-            let (core, win) = open_window_with_vault(
+            let (core, win) = crate::test_support::agent_fixtures::open_agent_test_window(
                 app,
-                &tmp.path().join("cfg"),
-                &tmp.path().join("data"),
-                &vault,
-                vec![acp_profile("one", "Demo", "mock")],
-                "one",
-                false,
-                None,
-                BTreeMap::new(),
+                crate::test_support::agent_fixtures::AgentWindowConfig::new(
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![acp_profile("one", "Demo", "mock")],
+                    "one",
+                ),
             );
             let record = core
                 .begin_agent_session(vault.to_string_lossy().into_owned())

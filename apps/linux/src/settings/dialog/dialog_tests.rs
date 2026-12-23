@@ -6,6 +6,7 @@ use super::*;
 use crate::services::config_service::ConfigService;
 use crate::services::vault_registry::VaultRegistry;
 use crate::services::window_registry::WindowRegistry;
+use crate::test_support::pump_until_ms as pump_until;
 use hortus_ffi::WorkspaceCore;
 
 #[test]
@@ -50,20 +51,6 @@ fn make_test_services(tmp: &tempfile::TempDir) -> Arc<AppServices> {
         windows,
         config,
     })
-}
-
-fn pump_until(timeout_ms: u64, cond: impl Fn() -> bool) -> bool {
-    let ctx = glib::MainContext::default();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    while std::time::Instant::now() < deadline {
-        while ctx.iteration(false) {}
-        if cond() {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    while ctx.iteration(false) {}
-    cond()
 }
 
 #[test]

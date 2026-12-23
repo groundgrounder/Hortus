@@ -8,6 +8,7 @@ use crate::core::CliOptions;
 use crate::editor::live_preview::tests::run_on_gtk_test_thread;
 use crate::editor::live_preview_blocks::EditBlockKind;
 use crate::services::AppServices;
+pub(super) use crate::test_support::{pump_ms, pump_until_ms as pump_until};
 use crate::window::HortusWindow;
 use gtk4::gio;
 use gtk4::glib;
@@ -16,29 +17,6 @@ use hortus_ffi::WorkspaceCore;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::path::Path;
-use std::time::{Duration, Instant};
-
-pub(super) fn pump_until(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let ctx = glib::MainContext::default();
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    while Instant::now() < deadline {
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        if cond() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    while ctx.pending() {
-        ctx.iteration(false);
-    }
-    cond()
-}
-
-pub(super) fn pump_ms(ms: u64) {
-    let _ = pump_until(ms, || false);
-}
 
 pub(super) struct TestWindowHarness {
     _tmp: tempfile::TempDir,

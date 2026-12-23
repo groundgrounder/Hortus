@@ -17,6 +17,7 @@ use crate::editor::live_preview::tests::run_on_gtk_test_thread;
 use crate::i18n::{Key, fmt1, tr};
 use crate::services::AppServices;
 use crate::services::ui_prefs::{linux_prefs_path_with_core, load_show_format_toolbar_with_core};
+use crate::test_support::widget_tree::find_descendants_matching;
 use crate::window::HortusWindow;
 use crate::window::actions::{apply_color_scheme, build_primary_menu};
 use crate::window::audit_l17b_lifecycle_tests::{TestWindowHarness, pump_ms, pump_until};
@@ -62,21 +63,6 @@ fn collect_menu_entries(menu: &gio::MenuModel) -> Vec<(String, Option<String>)> 
         }
     }
     out
-}
-
-fn find_descendants_matching(
-    root: &gtk4::Widget,
-    pred: &impl Fn(&gtk4::Widget) -> bool,
-    out: &mut Vec<gtk4::Widget>,
-) {
-    if pred(root) {
-        out.push(root.clone());
-    }
-    let mut child = root.first_child();
-    while let Some(c) = child {
-        find_descendants_matching(&c, pred, out);
-        child = c.next_sibling();
-    }
 }
 
 fn close_window_and_verify_zero_leaks(win: HortusWindow) {
