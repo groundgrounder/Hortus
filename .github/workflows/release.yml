@@ -189,24 +189,80 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "$tmp_dir"' EXIT
-          metrics_path="$tmp_dir/demo-metrics.json"
-          HORTUS_CONFIG_DIR="$tmp_dir/config" \
-            HORTUS_CACHE_DIR="$tmp_dir/cache" \
-            build/Hortus.app/Contents/MacOS/Hortus \
-            --vault="$PWD/fixtures/demo-vault" \
-            --note="Learning/Learning map.md" \
-            --metrics="$metrics_path"
-          cat "$metrics_path"
-          python3 -B - "$metrics_path" <<'PY'
-          import json, sys
-          data = json.loads(open(sys.argv[1], encoding="utf-8").read())
-          assert data["selected"] == "Learning/Learning map.md", data
-          assert data["notes"] >= 7, data
-          assert data["current_characters"] > 0, data
-          assert data["peak_rss_bytes"] > 0, data
-          print("PASS: Hortus.app launched and rendered demo-vault")
+          python3 -B - <<'PY'
+          import os
+          import re
+          import shutil
+          import signal
+          import subprocess
+          import tempfile
+          import time
+          from pathlib import Path
+
+          executable = Path("build/Hortus.app/Contents/MacOS/Hortus").resolve(strict=True)
+          source_vault = Path("fixtures/demo-vault").resolve(strict=True)
+          reports = Path.home() / "Library/Logs/DiagnosticReports"
+          failure = re.compile(r"NSException|uncaught exception|layoutSubtreeIfNeeded|Update Constraints|"
+                               r"unable to simultaneously satisfy constraints|NSDisplayCycle|300 (?:passes|iterations)",
+                               re.IGNORECASE)
+
+
+          def smoke(mode):
+              with tempfile.TemporaryDirectory(prefix="hortus-cold-") as temporary:
+                  root = Path(temporary)
+                  vault = root / "vault"
+                  if mode == "empty":
+                      arguments = ["--empty"]
+                  else:
+                      shutil.copytree(source_vault, vault)
+                      note = vault / "Learning/Learning map.md"
+                      arguments = ([f"--vault={vault}", "--note=Learning/Learning map.md"]
+                                   if mode == "vault" else [str(note)])
+                  env = dict(os.environ, HORTUS_TEST_BACKGROUND="1", HORTUS_INSPECT_FOREGROUND="0",
+                             HORTUS_CONFIG_DIR=str(root / "config"), HORTUS_CACHE_DIR=str(root / "cache"),
+                             HORTUS_DATA_DIR=str(root / "data"))
+                  before = set(reports.glob("Hortus[-_]*.ips"))
+                  log = root / "stderr"
+                  cpu = []
+                  start = time.monotonic()
+                  with log.open("wb") as stream:
+                      process = subprocess.Popen([executable, *arguments], env=env, stderr=stream)
+                      try:
+                          while time.monotonic() - start < 10:
+                              try:
+                                  process.wait(timeout=0.5)
+                              except subprocess.TimeoutExpired:
+                                  sample = subprocess.run(["ps", "-p", str(process.pid), "-o", "%cpu="],
+                                                          capture_output=True, text=True, check=False)
+                                  if sample.returncode == 0 and sample.stdout.strip():
+                                      cpu.append(float(sample.stdout.strip()))
+                                  if failure.search(log.read_text(errors="replace")):
+                                      break
+                              else:
+                                  break
+                      finally:
+                          alive = process.poll() is None
+                          elapsed = time.monotonic() - start
+                          if alive:
+                              process.terminate()
+                          try:
+                              process.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              process.kill()
+                              process.wait()
+                              raise SystemExit(f"{mode}: SIGTERM timed out")
+                  stderr = log.read_text(errors="replace")
+                  crashes = set(reports.glob("Hortus[-_]*.ips")) - before
+                  print(f"Cold launch {mode}: pid={process.pid} {elapsed:.2f}s exit={process.returncode} "
+                        f"last CPU %={cpu[-6:]} new ips={len(crashes)}", flush=True)
+                  if (not alive or elapsed < 10 or process.returncode not in (-signal.SIGTERM, 0)
+                          or crashes or failure.search(stderr) or len(cpu) < 3 or min(cpu[-6:]) >= 95):
+                      raise SystemExit(f"{mode}: cold launch failed {crashes}\n{stderr[-4096:]}")
+
+
+          for scenario in ("empty", "vault", "standalone"):
+              smoke(scenario)
+          print("PASS: Hortus.app cold-launched cleanly in empty/vault/standalone modes on macOS 26")
           PY
 
   linux-deb-and-tarball:
