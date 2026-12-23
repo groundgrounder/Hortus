@@ -12,6 +12,11 @@ use crate::agent::transcript::live_agent_persistence_threads;
 use crate::core::{CliOptions, PanelRegion, StaticToolKind};
 use crate::platform::style::run_on_gtk_test_thread;
 use crate::services::AppServices;
+use crate::test_support::agent_fixtures::{
+    AgentWindowConfig, acp_profile_with, codex_profile, open_agent_test_window,
+};
+use crate::test_support::run_test_app as run_app_test;
+use crate::test_support::widget_tree::collect_label_texts;
 use crate::window::HortusWindow;
 use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
 use crate::window::shell::WindowInner;
@@ -22,7 +27,7 @@ use hortus_agent::{
     Adapter, AgentRuntime, ApprovalDisposition, ExitOutcome, McpServer, PermissionMode,
     ProxyPolicy, RuntimeResult, SessionConfig, Timeouts, Transport, TransportEvent,
 };
-use hortus_config::{AgentProfile, AgentProxyConfig, EditableConfigInput};
+use hortus_config::AgentProfile;
 use hortus_ffi::WorkspaceCore;
 use hortus_history::SessionState as HistorySessionState;
 use hortus_vault::note::resolve_standalone_path;
@@ -374,97 +379,13 @@ impl RuntimeFactory for ScriptedRuntimeFactory {
 }
 
 fn acp_profile(id: &str, name: &str) -> AgentProfile {
-    AgentProfile {
-        id: id.into(),
-        name: name.into(),
-        command: "agy".into(),
-        args: vec!["acp".into(), "--stdio".into()],
-        adapter: Some("acp".into()),
-        home_mode: Some("native".into()),
-        env: BTreeMap::from([("CUSTOM_FLAG".into(), "yes".into())]),
-        env_unset: vec!["UNSET_ME".into()],
-        proxy: Some(AgentProxyConfig {
-            mode: "force_direct".into(),
-            url: None,
-            profile: None,
-        }),
+    let mut profile = acp_profile_with(id, name, "agy", &["acp", "--stdio"]);
+    profile.env = BTreeMap::from([("CUSTOM_FLAG".into(), "yes".into())]);
+    profile.env_unset = vec!["UNSET_ME".into()];
+    if let Some(proxy) = profile.proxy.as_mut() {
+        proxy.mode = "force_direct".into();
     }
-}
-
-fn codex_profile(id: &str, name: &str) -> AgentProfile {
-    AgentProfile {
-        id: id.into(),
-        name: name.into(),
-        command: "codex".into(),
-        args: vec!["app-server".into(), "--stdio".into()],
-        adapter: Some("codex".into()),
-        home_mode: Some("native".into()),
-        env: BTreeMap::new(),
-        env_unset: Vec::new(),
-        proxy: Some(AgentProxyConfig {
-            mode: "follow".into(),
-            url: None,
-            profile: None,
-        }),
-    }
-}
-
-fn configure_profiles(core: &Arc<WorkspaceCore>, profiles: Vec<AgentProfile>, default_id: &str) {
-    let full = core.editable_config_full().expect("editable_config_full");
-    let input = EditableConfigInput {
-        settings: full.settings,
-        agent_command: full.agent_command,
-        agent_args: full.agent_args,
-    };
-    core.save_editable_config_full(input, profiles, Some(default_id.into()), Some(full.digest))
-        .expect("save_editable_config_full");
-}
-
-fn collect_label_texts(widget: &gtk4::Widget, out: &mut Vec<String>) {
-    if let Some(lbl) = widget.downcast_ref::<gtk4::Label>() {
-        let t = lbl.text().to_string();
-        if !t.is_empty() {
-            out.push(t);
-        }
-    }
-    let mut child = widget.first_child();
-    while let Some(c) = child {
-        collect_label_texts(&c, out);
-        child = c.next_sibling();
-    }
-}
-
-fn run_app_test(app_id: &str, body: impl FnOnce(&adw::Application) + 'static) {
-    let app = adw::Application::builder()
-        .application_id(app_id)
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    let body_slot = std::cell::RefCell::new(Some(body));
-    let panic_slot: std::rc::Rc<std::cell::RefCell<Option<Box<dyn std::any::Any + Send>>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
-    let panic_cb = std::rc::Rc::clone(&panic_slot);
-    app.connect_activate(move |app| {
-        let Some(f) = body_slot.borrow_mut().take() else {
-            return;
-        };
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            f(app);
-        }));
-        if let Err(payload) = res {
-            for win in app.windows() {
-                win.close();
-            }
-            let _ = pump_until(3000, || {
-                live_agent_session_threads() == 0 && live_agent_persistence_threads() == 0
-            });
-            *panic_cb.borrow_mut() = Some(payload);
-        }
-        app.quit();
-    });
-    let _ = app.run_with_args(&Vec::<String>::new());
-    if let Some(payload) = panic_slot.borrow_mut().take() {
-        std::panic::resume_unwind(payload);
-    }
+    profile
 }
 
 fn open_window_with_vault(
@@ -475,37 +396,10 @@ fn open_window_with_vault(
     profiles: Vec<AgentProfile>,
     default_id: &str,
 ) -> (Arc<WorkspaceCore>, HortusWindow) {
-    let core = WorkspaceCore::in_directories_with_data(
-        cfg_dir.to_string_lossy().into_owned(),
-        data_dir.join("cache").to_string_lossy().into_owned(),
-        data_dir.to_string_lossy().into_owned(),
-    )
-    .expect("workspace core");
-    configure_profiles(&core, profiles, default_id);
-    let services = AppServices::init_for_test(Arc::clone(&core));
-    let win = HortusWindow::new_with_services(
-        app,
-        CliOptions {
-            width: Some(1120),
-            height: Some(740),
-            ..CliOptions::default()
-        },
-        Some(services),
-    );
-    win.present();
-    win.inner
-        .panels()
-        .agent_panel
-        .set_auto_preconnect_enabled(false);
-    win.inner.open_vault_path(vault_dir.to_path_buf());
-    assert!(
-        pump_until(4000, || {
-            win.inner.state.borrow().scan_complete
-                && win.inner.panels().agent_panel.visible_stack_page() == "chat"
-        }),
-        "vault scan and agent panel initialization should converge"
-    );
-    (core, win)
+    let mut cfg = AgentWindowConfig::new(cfg_dir, data_dir, vault_dir, profiles, default_id);
+    cfg.width = 1120;
+    cfg.height = 740;
+    open_agent_test_window(app, cfg)
 }
 
 #[test]

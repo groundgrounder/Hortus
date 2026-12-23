@@ -11,10 +11,14 @@ use crate::agent::cards::{AssistantMessageCard, ThoughtCard, ToolCard};
 use crate::agent::context_chips::ContextChip;
 use crate::agent::protocol_bridge::RuntimeFactory;
 use crate::agent::session_controller::{PanelSessionPhase, live_agent_session_threads};
-use crate::core::{CliOptions, ColorSchemeChoice, PanelRegion, StaticToolKind};
+use crate::core::{ColorSchemeChoice, PanelRegion, StaticToolKind};
 use crate::editor::l19a_xtest_helper::GtkLogGuard;
 use crate::platform::style::run_on_gtk_test_thread;
-use crate::services::AppServices;
+use crate::test_support::agent_fixtures::{
+    AgentWindowConfig, acp_profile_with, codex_profile as demo_codex_profile,
+    open_agent_test_window, open_and_wait_note,
+};
+use crate::test_support::run_test_app as run_app;
 use crate::window::HortusWindow;
 use crate::window::actions::apply_color_scheme;
 use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
@@ -26,11 +30,15 @@ use hortus_agent::{
     AgentRuntime, ApprovalDisposition, ExitOutcome, ItemId, PermissionMode, RuntimeResult,
     SessionConfig, Timeouts, ToolUpdate, Transport, TransportEvent, TurnId,
 };
-use hortus_config::{AgentProfile, AgentProxyConfig, EditableConfigInput};
+use hortus_config::AgentProfile;
+#[cfg(feature = "automation")]
+use hortus_config::AgentProxyConfig;
 use hortus_ffi::WorkspaceCore;
 use libadwaita as adw;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+#[cfg(feature = "automation")]
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
@@ -297,39 +305,7 @@ impl RuntimeFactory for MockRuntimeFactory {
 }
 
 fn demo_acp_profile(id: &str, name: &str) -> AgentProfile {
-    AgentProfile {
-        id: id.into(),
-        name: name.into(),
-        command: "demo-agent".into(),
-        args: vec!["acp".into(), "--stdio".into()],
-        adapter: Some("acp".into()),
-        home_mode: Some("native".into()),
-        env: BTreeMap::new(),
-        env_unset: Vec::new(),
-        proxy: Some(AgentProxyConfig {
-            mode: "follow".into(),
-            url: None,
-            profile: None,
-        }),
-    }
-}
-
-fn demo_codex_profile(id: &str, name: &str) -> AgentProfile {
-    AgentProfile {
-        id: id.into(),
-        name: name.into(),
-        command: "codex".into(),
-        args: vec!["app-server".into(), "--stdio".into()],
-        adapter: Some("codex".into()),
-        home_mode: Some("native".into()),
-        env: BTreeMap::new(),
-        env_unset: Vec::new(),
-        proxy: Some(AgentProxyConfig {
-            mode: "follow".into(),
-            url: None,
-            profile: None,
-        }),
-    }
+    acp_profile_with(id, name, "demo-agent", &["acp", "--stdio"])
 }
 
 fn visible_direct_children(container: &gtk4::Box) -> Vec<gtk4::Widget> {
@@ -369,45 +345,6 @@ fn find_button_by_action_and_target(
     None
 }
 
-fn configure_profiles(core: &Arc<WorkspaceCore>, profiles: Vec<AgentProfile>, default_id: &str) {
-    let full = core.editable_config_full().expect("editable_config_full");
-    let input = EditableConfigInput {
-        settings: full.settings,
-        agent_command: full.agent_command,
-        agent_args: full.agent_args,
-    };
-    core.save_editable_config_full(input, profiles, Some(default_id.into()), Some(full.digest))
-        .expect("save_editable_config_full");
-}
-
-fn run_app(app_id: &str, body: impl FnOnce(&adw::Application) + 'static) {
-    let app = adw::Application::builder()
-        .application_id(app_id)
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    let body_slot = std::cell::RefCell::new(Some(body));
-    let panic_slot: std::rc::Rc<std::cell::RefCell<Option<Box<dyn std::any::Any + Send>>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
-    let panic_cb = std::rc::Rc::clone(&panic_slot);
-    app.connect_activate(move |app| {
-        crate::platform::style::install_css();
-        let Some(f) = body_slot.borrow_mut().take() else {
-            return;
-        };
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            f(app);
-        }));
-        if let Err(payload) = res {
-            *panic_cb.borrow_mut() = Some(payload);
-        }
-        app.quit();
-    });
-    let _ = app.run_with_args(&Vec::<String>::new());
-    if let Some(payload) = panic_slot.borrow_mut().take() {
-        std::panic::resume_unwind(payload);
-    }
-}
-
 fn open_window_with_vault(
     app: &adw::Application,
     cfg_dir: &Path,
@@ -418,54 +355,11 @@ fn open_window_with_vault(
     size: (i32, i32),
 ) -> (Arc<WorkspaceCore>, HortusWindow) {
     let (width, height) = size;
-    let core = WorkspaceCore::in_directories_with_data(
-        cfg_dir.to_string_lossy().into_owned(),
-        data_dir.join("cache").to_string_lossy().into_owned(),
-        data_dir.to_string_lossy().into_owned(),
-    )
-    .expect("workspace core");
-    configure_profiles(&core, profiles, default_id);
-    let services = AppServices::init_for_test(Arc::clone(&core));
-    let win = HortusWindow::new_with_services(
-        app,
-        CliOptions {
-            width: Some(width),
-            height: Some(height),
-            ..CliOptions::default()
-        },
-        Some(services),
-    );
-    win.present();
-    win.inner
-        .panels()
-        .agent_panel
-        .set_auto_preconnect_enabled(false);
-    win.inner.open_vault_path(vault_dir.to_path_buf());
-    assert!(
-        pump_until(5000, || {
-            win.inner.state.borrow().scan_complete
-                && win.inner.panels().agent_panel.visible_stack_page() == "chat"
-        }),
-        "vault scan and agent panel initialization should converge"
-    );
-    win.inner.activate_static_tool(StaticToolKind::Agent);
-    pump_ms(80);
-    (core, win)
-}
-
-fn open_and_wait_note(win: &HortusWindow, relpath: &str) {
-    win.inner.open_note_at(relpath, None);
-    assert!(
-        pump_until(5000, || {
-            win.inner
-                .state
-                .borrow()
-                .tabs
-                .get(relpath)
-                .is_some_and(|t| t.source_loaded && t.reading_loaded)
-        }),
-        "note {relpath} should load"
-    );
+    let mut cfg = AgentWindowConfig::new(cfg_dir, data_dir, vault_dir, profiles, default_id);
+    cfg.width = width;
+    cfg.height = height;
+    cfg.activate_agent_tool = true;
+    open_agent_test_window(app, cfg)
 }
 
 fn close_window_and_verify_zero_leaks(win: HortusWindow) {
