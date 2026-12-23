@@ -81,5 +81,7 @@ mod l31a_topbar_splits_tests;
 mod l31b_note_splits_tests;
 #[cfg(test)]
 mod l32_source_nav_tests;
+#[cfg(test)]
+mod l33a_agent_cli_presets_probe_tests;
 
 pub use shell::HortusWindow;
