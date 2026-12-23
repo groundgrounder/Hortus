@@ -380,7 +380,27 @@ impl SettingsDialog {
 
     #[cfg(test)]
     pub(crate) fn cancel_connection_test_for_test(&self) {
-        Self::cancel_connection_test(&self.inner);
+        if Self::selected_api_profile(&self.inner).is_some() {
+            Self::cancel_api_probe(&self.inner);
+        } else {
+            Self::cancel_connection_test(&self.inner);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api_probe_cancel_triggered_for_test(&self) -> bool {
+        self.inner.state.borrow().api_probe_cancel_triggered
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_api_key_deletes_for_test(&self) -> Vec<String> {
+        self.inner
+            .state
+            .borrow()
+            .pending_api_key_deletes
+            .iter()
+            .cloned()
+            .collect()
     }
 
     #[cfg(test)]

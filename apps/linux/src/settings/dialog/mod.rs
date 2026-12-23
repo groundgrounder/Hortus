@@ -93,6 +93,7 @@ struct SettingsState {
     api_popup_source: Option<glib::SourceId>,
     api_key_drafts: BTreeMap<String, String>,
     api_key_removals: BTreeSet<String>,
+    pending_api_key_deletes: BTreeSet<String>,
     suppress_api_provider: bool,
     digest: String,
     probe_gen: u64,
@@ -100,6 +101,8 @@ struct SettingsState {
     last_conflict: bool,
     #[cfg(test)]
     saved_and_closed: bool,
+    #[cfg(test)]
+    api_probe_cancel_triggered: bool,
     on_toast: Rc<dyn Fn(String)>,
     on_scheme: Rc<dyn Fn(ColorSchemeChoice) -> Option<(String, String)>>,
     current_vault_root: Rc<dyn Fn() -> Option<String>>,
@@ -408,6 +411,7 @@ impl SettingsDialog {
                 api_popup_source: None,
                 api_key_drafts: BTreeMap::new(),
                 api_key_removals: BTreeSet::new(),
+                pending_api_key_deletes: BTreeSet::new(),
                 suppress_api_provider: false,
                 digest: String::new(),
                 probe_gen: 0,
@@ -415,6 +419,8 @@ impl SettingsDialog {
                 last_conflict: false,
                 #[cfg(test)]
                 saved_and_closed: false,
+                #[cfg(test)]
+                api_probe_cancel_triggered: false,
                 on_toast,
                 on_scheme,
                 current_vault_root,
