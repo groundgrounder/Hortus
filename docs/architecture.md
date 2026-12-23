@@ -71,13 +71,6 @@ flowchart TD
 - **Linux** (`apps/linux/`): GTK4, libadwaita, VTE4, and Cairo/Pango with a single-row three-column title bar, Portal dialogs, and `fcitx5` support.
 - **Android** (`apps/android/`): Jetpack Compose, Canvas, and UniFFI bindings with no `INTERNET` permission.
 
-## Benchmark methodology
-
-Figures in the README use the original [CC0 demo folder](../fixtures/demo-vault/README.md), reporting 5-run medians in decimal `MB` (`1 MB = 1,000,000 bytes`):
-
-- **macOS `1.0.0` baseline** (Apple M3 MacBook Air, macOS 27.2.1): Measured externally by `tools/compare-obsidian.py`, isolating temporary config/cache directories and recording `du` installed size (including bundled `hortus` CLI), warm launch to note title (888 ms), memory with the 81-node demo diagram open (~144 MB), and process count (1).
-- **Linux `1.2.0` baseline** (`x86_64` NixOS production binaries): Measured by `tools/check-linux-release.py` inside a private `Xvfb` + `dbus-daemon` session, recording ELF binary footprint (`hortus-gtk` 19.1 MB + `hortus` CLI 6.1 MB), 5-run cold launch median (204.6 ms), RSS (300.6 MB), 15 s idle CPU delta (0.0%), process count (1), and open network sockets (0).
-
 ## CI checks
 
 `.github/workflows/ci.yml` runs four jobs on pull requests, pushes to `main`, and manual dispatches:

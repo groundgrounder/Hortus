@@ -13,7 +13,7 @@
   &nbsp;·&nbsp;
   <a href="https://github.com/groundgrounder/Hortus/releases">GitHub Releases</a>
   &nbsp;·&nbsp;
-  <a href="#performance">Performance</a>
+  <a href="#documentation">Documentation</a>
   &nbsp;·&nbsp;
   AGPL-3.0-only
 </p>
@@ -87,18 +87,6 @@ See [Mermaid diagrams](docs/mermaid.md) for the full 22-type list, layout rules,
 
 See [Agent workflows](docs/agent.md) for CLI subcommands, MCP configuration, and all 9 read-only tools.
 
-## Performance
-
-Measured on the [CC0 demo folder](fixtures/demo-vault/README.md) (5-run medians, decimal `MB`). Method details live in [Architecture](docs/architecture.md).
-
-| Metric | macOS (`1.0.0` baseline) | Linux `x86_64` (`1.2.0` baseline) |
-| --- | --- | --- |
-| Footprint | 23.2 MB (`du`, with CLI) | 25.2 MB (ELF, with CLI) |
-| Launch time | ~0.9 s warm (888 ms) | 204.6 ms cold |
-| Memory (demo open) | ~144 MB | 300.6 MB RSS |
-| Processes | 1 native | 1 native |
-| Network sockets | — | 0 |
-
 ## Install
 
 Download `v1.5.2` packages and native SHA-256 digests from [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
@@ -146,7 +134,7 @@ Install the signed APK and grant folder access to open a local synced folder.
 
 - [Mermaid diagrams](docs/mermaid.md) — 22 diagram types, spline routing, Focus Mode, and export formats.
 - [Agent workflows](docs/agent.md) — Native Agent panel, snapshot restore, `hortus` CLI, and MCP tools.
-- [Architecture](docs/architecture.md) — Shared Rust core, native clients, benchmark methodology, and CI overview.
+- [Architecture](docs/architecture.md) — Shared Rust core, native clients, and CI overview.
 
 ## License
 

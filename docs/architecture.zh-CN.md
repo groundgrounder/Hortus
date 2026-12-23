@@ -71,13 +71,6 @@ flowchart TD
 - **Linux**（`apps/linux/`）：基于 GTK4, libadwaita, VTE4 和 Cairo/Pango，采用 44 px 单行三栏贯通顶栏、Portal 对话框并支持 `fcitx5` 输入法。
 - **Android**（`apps/android/`）：基于 Jetpack Compose, Canvas 和 UniFFI 绑定，不申请 `INTERNET` 权限。
 
-## 实测口径
-
-首页实测数据基于原创 [CC0 演示文件夹](../fixtures/demo-vault/README.md)，每项取 5 次运行中位数，体积和内存统一使用十进制 `MB`（`1 MB = 1,000,000 字节`）：
-
-- **macOS `1.0.0` 基线**（Apple M3 MacBook Air，macOS 27.2.1）：通过 `tools/compare-obsidian.py` 在隔离的临时配置和缓存目录中从外部测量，记录 `du` 安装占用（含内置 `hortus` CLI）、热启动到显示笔记（888 ms）、打开 81 节点演示大图内存（约 144 MB）和进程数（1 个）。
-- **Linux `1.2.0` 基线**（`x86_64` NixOS 生产二进制）：通过 `tools/check-linux-release.py` 在私有 `Xvfb` 和 `dbus-daemon` 会话中测量，记录 ELF 二进制体积（`hortus-gtk` 19.1 MB + `hortus` CLI 6.1 MB）、5 次冷启动中位数（204.6 ms）、RSS（300.6 MB）、15 s 静息 CPU 增量（0.0%）、进程数（1 个）和网络套接字（0 个）。
-
 ## CI 检查
 
 `.github/workflows/ci.yml` 在拉取请求、推送 `main` 和手动触发时运行 4 项任务：

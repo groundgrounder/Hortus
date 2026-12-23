@@ -13,7 +13,7 @@
   &nbsp;·&nbsp;
   <a href="https://github.com/groundgrounder/Hortus/releases">GitHub Releases</a>
   &nbsp;·&nbsp;
-  <a href="#实测数据">实测数据</a>
+  <a href="#参考文档">参考文档</a>
   &nbsp;·&nbsp;
   AGPL-3.0-only
 </p>
@@ -87,18 +87,6 @@ Hortus 由 Rust 引擎统一排版 22 类 Mermaid 图型，三端应用和命令
 
 完整的 CLI 子命令、MCP 配置和 9 个只读工具清单见 [Agent 协作](docs/agent.zh-CN.md)。
 
-## 实测数据
-
-以下数据基于原创 [CC0 演示文件夹](fixtures/demo-vault/README.md) 测得（5 次运行中位数，十进制 `MB`）。详细测法见 [架构](docs/architecture.zh-CN.md)。
-
-| 指标 | macOS（`1.0.0` 基线） | Linux `x86_64`（`1.2.0` 基线） |
-| --- | --- | --- |
-| 体积占用 | 23.2 MB（`du`，含 CLI） | 25.2 MB（ELF，含 CLI） |
-| 启动时间 | 约 0.9 s 热启动（888 ms） | 204.6 ms 冷启动 |
-| 内存占用（演示已开） | 约 144 MB | 300.6 MB RSS |
-| 进程数 | 1 个原生进程 | 1 个原生进程 |
-| 网络套接字 | — | 0 个 |
-
 ## 安装
 
 最新版本 `v1.5.2` 全部安装包和原生 SHA-256 摘要发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
@@ -146,7 +134,7 @@ nix profile add github:groundgrounder/Hortus
 
 - [Mermaid 图表](docs/mermaid.zh-CN.md) — 22 类图型、样条布线、专注模式和导出格式。
 - [Agent 协作](docs/agent.zh-CN.md) — 原生对话面板、快照恢复、命令行和 MCP 工具。
-- [架构](docs/architecture.zh-CN.md) — 共享 Rust 内核、三端原生实现、实测口径和 CI 概览。
+- [架构](docs/architecture.zh-CN.md) — 共享 Rust 内核、三端原生实现和 CI 概览。
 
 ## 许可证
 
