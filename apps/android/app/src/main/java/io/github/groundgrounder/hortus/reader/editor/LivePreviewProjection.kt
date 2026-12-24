@@ -97,15 +97,73 @@ internal class LivePreviewProjection(private val text: String, private val runs:
         }
     }
 
-    private fun marked(range: SourceRange, lineRuns: List<StyleRun>, flags: Int = 0): Boolean =
-        lineRuns.filter { it.range.overlaps(range) }.let { touched ->
-            touched.sumOf { it.range.intersect(range).length } == range.length &&
-                touched.all { it.mask and SourceMask.MARKER != 0 &&
-                    it.mask and SourceMask.PROTECTED == 0 && (flags == 0 || it.mask and flags != 0) }
+    private fun firstRunTouching(lineRuns: List<StyleRun>, offset: Int): Int {
+        var low = 0
+        var high = lineRuns.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (lineRuns[mid].range.end <= offset) low = mid + 1 else high = mid
         }
+        return low
+    }
+
+    private fun runStartingAt(lineRuns: List<StyleRun>, offset: Int): StyleRun? {
+        val index = firstRunTouching(lineRuns, offset)
+        return lineRuns.getOrNull(index)?.takeIf { it.range.start == offset }
+    }
+
+    private fun runEndingAt(lineRuns: List<StyleRun>, offset: Int): StyleRun? {
+        if (offset <= 0) return null
+        val index = firstRunTouching(lineRuns, offset - 1)
+        return lineRuns.getOrNull(index)?.takeIf { it.range.end == offset }
+    }
+
+    private fun hasOverlapWithMask(lineRuns: List<StyleRun>, range: SourceRange, blockedMask: Int): Boolean {
+        var index = firstRunTouching(lineRuns, range.start)
+        while (index < lineRuns.size) {
+            val run = lineRuns[index++]
+            if (run.range.start >= range.end) break
+            if (run.mask and blockedMask != 0) return true
+        }
+        return false
+    }
+
+    private fun allCoveredWithMask(lineRuns: List<StyleRun>, range: SourceRange, requiredMask: Int, blockedMask: Int): Boolean {
+        if (range.length <= 0) return false
+        var covered = 0
+        var index = firstRunTouching(lineRuns, range.start)
+        while (index < lineRuns.size) {
+            val run = lineRuns[index++]
+            if (run.range.start >= range.end) break
+            val overlap = run.range.intersect(range)
+            if (overlap.length <= 0) continue
+            if (run.mask and requiredMask == 0 || run.mask and blockedMask != 0) return false
+            covered += overlap.length
+        }
+        return covered == range.length
+    }
+
+    private fun marked(range: SourceRange, lineRuns: List<StyleRun>, flags: Int = 0): Boolean {
+        if (range.length <= 0) return false
+        var covered = 0
+        var index = firstRunTouching(lineRuns, range.start)
+        while (index < lineRuns.size) {
+            val run = lineRuns[index++]
+            if (run.range.start >= range.end) break
+            val overlap = run.range.intersect(range)
+            if (overlap.length <= 0) continue
+            if (run.mask and SourceMask.MARKER == 0 ||
+                run.mask and SourceMask.PROTECTED != 0 ||
+                (flags != 0 && run.mask and flags == 0)
+            ) return false
+            covered += overlap.length
+        }
+        return covered == range.length
+    }
 
     fun taskMarker(line: Int, lineRuns: List<StyleRun>): SourceRange? {
         val range = lineContent(line)
+        if (EditorHeavyDocPolicy.isLongLine(range.length)) return null
         val match = task.find(text.substring(range.start, range.end)) ?: return null
         val start = range.start + match.groups[1]!!.range.first
         val end = range.start + match.range.last + 1
@@ -123,60 +181,80 @@ internal class LivePreviewProjection(private val text: String, private val runs:
     ): List<SourceRange> {
         if (line in active) return emptyList()
         val range = lineContent(line)
+        if (EditorHeavyDocPolicy.isLongLine(range.length)) return emptyList()
         if (lineRuns.any { it.mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE or SourceMask.FRONTMATTER) != 0 }) {
             return emptyList()
         }
         val source = text.substring(range.start, range.end)
-        return buildList {
-            structural.find(source)?.let { match ->
-                val group = match.groups[1]!!
-                val marker = SourceRange(range.start + group.range.first, range.start + group.range.last + 1)
-                val quote = group.value.startsWith('>')
-                val structuralStyle = if (quote) lineRuns.any { it.mask and SourceMask.QUOTE != 0 }
-                    else lineRuns.any { SourceMask.heading(it.mask) > 0 }
-                if (structuralStyle && marked(marker, lineRuns) && reserved.none(marker::overlaps)
-                ) add(marker)
+        val sortedReserved = if (reserved.size <= 1) reserved else reserved.sortedBy { it.start }
+        fun overlapsReserved(target: SourceRange): Boolean {
+            for (item in sortedReserved) {
+                if (item.start >= target.end) return false
+                if (item.overlaps(target)) return true
             }
-            if (lineRuns.any { it.mask and SourceMask.CALLOUT != 0 }) {
-                calloutTagRange(line, lineRuns)?.let { tagRange ->
-                    val afterTag = tagRange.end
-                    if (afterTag < range.end && text.substring(afterTag, range.end).isNotBlank()) {
-                        if (reserved.none(tagRange::overlaps)) add(tagRange)
-                    }
-                }
-            }
-            for (linkMarker in inlineLinkHiddenMarkers(line, lineRuns, reserved)) {
-                if (none { it.overlaps(linkMarker) }) add(linkMarker)
-            }
-            for (match in inline.findAll(source)) {
-                val marker = SourceRange(range.start + match.range.first, range.start + match.range.last + 1)
-                val token = match.value
-                val flags = when (token.first()) {
-                    '*', '_' -> SourceMask.STRONG or SourceMask.EMPHASIS
-                    '~' -> SourceMask.STRIKE
-                    '=' -> SourceMask.HIGHLIGHT
-                    '`' -> SourceMask.INLINE_CODE
-                    else -> SourceMask.WIKI
-                }
-                // Inline delimiters can carry just MARKER. Require the matching
-                // semantic run on the corresponding inside edge in that case.
-                val inside = when (token) {
-                    "[[" -> lineRuns.firstOrNull { it.range.start == marker.end }
-                    "]]" -> lineRuns.lastOrNull { it.range.end == marker.start }
-                    else -> lineRuns.firstOrNull { it.range.start == marker.end && it.mask and flags != 0 }
-                        ?: lineRuns.lastOrNull { it.range.end == marker.start }
-                }
-                val blocked = SourceMask.IMAGE or SourceMask.FOOTNOTE or
-                    (if (flags == SourceMask.INLINE_CODE) 0 else SourceMask.INLINE_CODE)
-                if (reserved.any(marker::overlaps) || any { it.overlaps(marker) } ||
-                    lineRuns.any { it.range.overlaps(marker) && it.mask and blocked != 0 } ||
-                    !marked(marker, lineRuns)
-                ) continue
-                if (marked(marker, lineRuns, flags) ||
-                    inside?.mask?.let { it and flags != 0 && it and SourceMask.IMAGE == 0 } == true
-                ) add(marker)
+            return false
+        }
+        val collected = ArrayList<SourceRange>()
+        structural.find(source)?.let { match ->
+            val group = match.groups[1]!!
+            val marker = SourceRange(range.start + group.range.first, range.start + group.range.last + 1)
+            val quote = group.value.startsWith('>')
+            val structuralStyle = if (quote) lineRuns.any { it.mask and SourceMask.QUOTE != 0 }
+                else lineRuns.any { SourceMask.heading(it.mask) > 0 }
+            if (structuralStyle && marked(marker, lineRuns) && !overlapsReserved(marker)) {
+                collected.add(marker)
             }
         }
+        if (lineRuns.any { it.mask and SourceMask.CALLOUT != 0 }) {
+            calloutTagRange(line, lineRuns)?.let { tagRange ->
+                val afterTag = tagRange.end
+                if (afterTag < range.end && text.substring(afterTag, range.end).isNotBlank()) {
+                    if (!overlapsReserved(tagRange)) collected.add(tagRange)
+                }
+            }
+        }
+        for (linkMarker in inlineLinkHiddenMarkers(line, lineRuns, sortedReserved)) {
+            if (collected.none { it.overlaps(linkMarker) }) collected.add(linkMarker)
+        }
+        val existingSorted = if (collected.size <= 1) collected else collected.sortedBy { it.start }
+        var existingIdx = 0
+        var reservedIdx = 0
+        var lastAddedEnd = -1
+        val inlineHits = ArrayList<SourceRange>()
+        for (match in inline.findAll(source)) {
+            val marker = SourceRange(range.start + match.range.first, range.start + match.range.last + 1)
+            if (marker.start < lastAddedEnd) continue
+            while (reservedIdx < sortedReserved.size && sortedReserved[reservedIdx].end <= marker.start) reservedIdx++
+            if (reservedIdx < sortedReserved.size && sortedReserved[reservedIdx].start < marker.end) continue
+            while (existingIdx < existingSorted.size && existingSorted[existingIdx].end <= marker.start) existingIdx++
+            if (existingIdx < existingSorted.size && existingSorted[existingIdx].start < marker.end) continue
+
+            val token = match.value
+            val flags = when (token.first()) {
+                '*', '_' -> SourceMask.STRONG or SourceMask.EMPHASIS
+                '~' -> SourceMask.STRIKE
+                '=' -> SourceMask.HIGHLIGHT
+                '`' -> SourceMask.INLINE_CODE
+                else -> SourceMask.WIKI
+            }
+            val blocked = SourceMask.IMAGE or SourceMask.FOOTNOTE or
+                (if (flags == SourceMask.INLINE_CODE) 0 else SourceMask.INLINE_CODE)
+            if (hasOverlapWithMask(lineRuns, marker, blocked) || !marked(marker, lineRuns)) continue
+            val inside = when (token) {
+                "[[" -> runStartingAt(lineRuns, marker.end)
+                "]]" -> runEndingAt(lineRuns, marker.start)
+                else -> runStartingAt(lineRuns, marker.end)?.takeIf { it.mask and flags != 0 }
+                    ?: runEndingAt(lineRuns, marker.start)
+            }
+            if (marked(marker, lineRuns, flags) ||
+                inside?.mask?.let { it and flags != 0 && it and SourceMask.IMAGE == 0 } == true
+            ) {
+                inlineHits.add(marker)
+                lastAddedEnd = marker.end
+            }
+        }
+        if (inlineHits.isNotEmpty()) collected.addAll(inlineHits)
+        return collected
     }
 
     /**
@@ -189,11 +267,21 @@ internal class LivePreviewProjection(private val text: String, private val runs:
         reserved: List<SourceRange> = emptyList(),
     ): List<SourceRange> {
         val range = lineContent(line)
+        if (EditorHeavyDocPolicy.isLongLine(range.length)) return emptyList()
         if (lineRuns.any { it.mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE or SourceMask.FRONTMATTER) != 0 }) {
             return emptyList()
         }
         val source = text.substring(range.start, range.end)
         val blocked = SourceMask.IMAGE or SourceMask.FOOTNOTE or SourceMask.INLINE_CODE or SourceMask.PROTECTED
+        val sortedReserved = if (reserved.size <= 1) reserved else reserved.sortedBy { it.start }
+        var reservedIdx = 0
+        fun overlapsReserved(target: SourceRange): Boolean {
+            var idx = reservedIdx
+            while (idx < sortedReserved.size && sortedReserved[idx].end <= target.start) idx++
+            return idx < sortedReserved.size && sortedReserved[idx].start < target.end
+        }
+        var unmatchedOpenBracketAfter = Int.MAX_VALUE
+        var unmatchedOpenParenAfter = Int.MAX_VALUE
         return buildList {
             var i = 0
             while (i < source.length) {
@@ -209,29 +297,36 @@ internal class LivePreviewProjection(private val text: String, private val runs:
                     i = if (close >= 0) close + tickCount else i + tickCount
                     continue
                 }
-                if (ch == '[' && (i == 0 || source[i - 1] != '!') && source.getOrNull(i + 1) != '[') {
+                if (ch == '[' && (i == 0 || source[i - 1] != '!') && source.getOrNull(i + 1) != '[' &&
+                    i < unmatchedOpenBracketAfter
+                ) {
                     val closeBracket = findClosingBracket(source, i)
-                    if (closeBracket > i && source.getOrNull(closeBracket + 1) == '(') {
+                    if (closeBracket < 0) {
+                        unmatchedOpenBracketAfter = i
+                    } else if (closeBracket > i && source.getOrNull(closeBracket + 1) == '(' &&
+                        closeBracket + 1 < unmatchedOpenParenAfter
+                    ) {
                         val closeParen = findClosingParen(source, closeBracket + 1)
-                        if (closeParen > closeBracket + 1) {
+                        if (closeParen < 0) {
+                            unmatchedOpenParenAfter = closeBracket + 1
+                        } else if (closeParen > closeBracket + 1) {
                             val openRange = SourceRange(range.start + i, range.start + i + 1)
                             val labelRange = SourceRange(range.start + i + 1, range.start + closeBracket)
                             val tailRange = SourceRange(range.start + closeBracket, range.start + closeParen + 1)
-                            val labelOk = labelRange.length == 0 || lineRuns.filter { it.range.overlaps(labelRange) }.let { touched ->
-                                touched.isNotEmpty() &&
-                                    touched.sumOf { it.range.intersect(labelRange).length } == labelRange.length &&
-                                    touched.all {
-                                        it.mask and SourceMask.LINK != 0 &&
-                                            it.mask and (SourceMask.IMAGE or SourceMask.WIKI) == 0
-                                    }
-                            }
+                            val labelOk = labelRange.length == 0 || allCoveredWithMask(
+                                lineRuns,
+                                labelRange,
+                                SourceMask.LINK,
+                                SourceMask.IMAGE or SourceMask.WIKI,
+                            )
                             val markersOk = marked(openRange, lineRuns) && marked(tailRange, lineRuns) &&
-                                lineRuns.none {
-                                    (it.range.overlaps(openRange) || it.range.overlaps(tailRange)) &&
-                                        it.mask and blocked != 0
-                                }
+                                !hasOverlapWithMask(lineRuns, openRange, blocked) &&
+                                !hasOverlapWithMask(lineRuns, tailRange, blocked)
+                            while (reservedIdx < sortedReserved.size && sortedReserved[reservedIdx].end <= openRange.start) {
+                                reservedIdx++
+                            }
                             if (labelOk && markersOk &&
-                                reserved.none { it.overlaps(openRange) || it.overlaps(tailRange) }
+                                !overlapsReserved(openRange) && !overlapsReserved(tailRange)
                             ) {
                                 add(openRange)
                                 add(tailRange)
@@ -251,6 +346,7 @@ internal class LivePreviewProjection(private val text: String, private val runs:
      */
     fun unorderedListBullet(line: Int, lineRuns: List<StyleRun>): SourceRange? {
         val range = lineContent(line)
+        if (EditorHeavyDocPolicy.isLongLine(range.length)) return null
         if (lineRuns.any { it.mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE or SourceMask.FRONTMATTER or SourceMask.RULE) != 0 }) {
             return null
         }
@@ -260,15 +356,12 @@ internal class LivePreviewProjection(private val text: String, private val runs:
         val group = match.groups[1] ?: return null
         val bulletRange = SourceRange(range.start + group.range.first, range.start + group.range.last + 1)
         val nonBulletFlags = SourceMask.STRONG or SourceMask.EMPHASIS or SourceMask.QUOTE or SourceMask.PROTECTED
-        val touched = lineRuns.filter { it.range.overlaps(bulletRange) }
-        val isBulletMarker = touched.isNotEmpty() &&
-            touched.sumOf { it.range.intersect(bulletRange).length } == bulletRange.length &&
-            touched.all { it.mask and SourceMask.MARKER != 0 && it.mask and nonBulletFlags == 0 }
-        return bulletRange.takeIf { isBulletMarker }
+        return bulletRange.takeIf { allCoveredWithMask(lineRuns, it, SourceMask.MARKER, nonBulletFlags) }
     }
 
     fun calloutTagRange(line: Int, lineRuns: List<StyleRun>): SourceRange? {
         val range = lineContent(line)
+        if (EditorHeavyDocPolicy.isLongLine(range.length)) return null
         val source = text.substring(range.start, range.end)
         val match = callout.find(source) ?: return null
         val group = match.groups[1] ?: return null

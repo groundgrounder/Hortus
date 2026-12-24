@@ -83,6 +83,13 @@
     <string name="editor_save">保存</string>
     <string name="editor_done">完成</string>
     <string name="editor_body">正文编辑器</string>
+    <string name="editor_heavy_mode_banner">文档较大，已启用精简编辑模式以保持流畅。</string>
+    <string name="editor_table_summary">%1$d × %2$d 表格 · 点击编辑</string>
+    <string name="editor_recovery_title">发现未保存的草稿</string>
+    <string name="editor_recovery_body">检测到此前未保存的草稿，请选择恢复或舍弃。</string>
+    <string name="editor_recovery_restore">恢复草稿</string>
+    <string name="editor_recovery_discard">舍弃草稿</string>
+    <string name="diagram_export_failed">无法导出图表。</string>
     <string name="editor_frontmatter_summary">属性 · %1$d 项</string>
     <string name="editor_heading">二级标题</string>
     <string name="editor_bold">粗体</string>

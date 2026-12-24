@@ -23,6 +23,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal data class AgentSessionNotice(
@@ -66,6 +68,10 @@ internal class AgentSessionController(
     private var profile: ApiAgentProfileInfo? = null
     private var disposed = false
     private var previousClose: Job? = null
+    private val lifecycleMutex = Mutex()
+    private var sessionGeneration: Long = 0L
+    @Volatile
+    private var resuming = false
 
     val history = AgentHistoryController(
         scope = scope,
@@ -135,7 +141,7 @@ internal class AgentSessionController(
 
     fun send(root: String?, note: String?) {
         val current = _state.value
-        if (disposed || current.busy || current.draft.isBlank()) return
+        if (disposed || current.busy || resuming || current.draft.isBlank()) return
         val selected = profile ?: return
         if (root == null) {
             _state.value = current.copy(error = "agent.no_vault")
@@ -143,16 +149,20 @@ internal class AgentSessionController(
         }
         val text = current.draft.trim()
         val attachment = note?.takeUnless { it == current.detachedNote }
+        if (active != null && active?.root != root) {
+            closeActive()
+        }
         val session = active ?: Session(root, selected).also { active = it }
+        val expectedGen = sessionGeneration
         _state.value = current.copy(busy = true, error = null, modelsEmpty = false)
         session.stopRequested = false
         session.work = scope.launch {
             var terminalFailure = false
             try {
                 previousClose?.join()
-                if (session.ending || session.stopRequested) return@launch
+                if (session.ending || session.stopRequested || sessionGeneration != expectedGen) return@launch
                 if (session.handle == null) start(session)
-                if (session.ending || session.stopRequested) return@launch
+                if (session.ending || session.stopRequested || sessionGeneration != expectedGen) return@launch
                 val handle = checkNotNull(session.handle)
                 do {
                     val controls = pendingControl
@@ -164,11 +174,18 @@ internal class AgentSessionController(
                         handle.setPermissionMode(options.mode)
                     }
                 } while (!session.ending && !session.stopRequested && controls !== pendingControl)
-                if (session.ending || session.stopRequested) return@launch
-                // sendTurn enqueues the request locally. Set its ID before another UI action can stop it.
-                session.turn = handle.sendTurn(
-                    if (attachment == null) text else "Current note (relative path): ${attachment}\n\n$text",
-                )
+                if (session.ending || session.stopRequested || sessionGeneration != expectedGen) return@launch
+                // Enqueue the request on IO so FFI never blocks the main thread; cancel immediately if stop raced.
+                val turnId = withContext(Dispatchers.IO) {
+                    handle.sendTurn(
+                        if (attachment == null) text else "Current note (relative path): ${attachment}\n\n$text",
+                    )
+                }
+                session.turn = turnId
+                if (session.stopRequested || session.ending || sessionGeneration != expectedGen) {
+                    withContext(Dispatchers.IO) { runCatching { handle.cancelTurn(turnId) } }
+                    return@launch
+                }
                 val safeText = session.redact(text)
                 val shouldSetTitle = session.conversation.items.isEmpty() && !session.hasExistingTitle
                 session.conversation = session.conversation.send(safeText)
@@ -218,7 +235,7 @@ internal class AgentSessionController(
             onResumed()
             return@launch
         }
-        if (_state.value.busy) {
+        if (_state.value.busy || resuming) {
             _state.value = _state.value.copy(error = "agent.turn_busy")
             return@launch
         }
@@ -226,10 +243,20 @@ internal class AgentSessionController(
             _state.value = _state.value.copy(error = "history.incomplete_session")
             return@launch
         }
+        if (!lifecycleMutex.tryLock()) {
+            _state.value = _state.value.copy(error = "agent.turn_busy")
+            return@launch
+        }
+        resuming = true
+        val expectedVault = currentVault()
+        val generation = ++sessionGeneration
+        fun isStale(): Boolean =
+            disposed || sessionGeneration != generation || currentVault() != expectedVault
         try {
             if (services.agentProfiles.state.value.profiles.isEmpty()) {
                 services.agentProfiles.reload()
             }
+            if (isStale()) return@launch
             val profiles = services.agentProfiles.state.value
             val matchedProfile = item.detail.profileId?.let { id ->
                 profiles.profiles.firstOrNull { it.id == id }
@@ -242,12 +269,19 @@ internal class AgentSessionController(
             val usedFallback = item.detail.profileId != null && matchedProfile == null
 
             if (!services.agentRecovery.await()) throw AgentFailure("agent.history_failed")
-            closeActive()
+            if (isStale()) return@launch
+            closeActive(bumpGeneration = false)
             previousClose?.join()
+            if (isStale()) return@launch
 
             val rawTranscript = services.withWorkspace { it.loadAgentTranscript(sessionId) }
+            if (isStale()) return@launch
             val decoded = withContext(Dispatchers.Default) { decodeAgentTranscript(rawTranscript) }
+            if (isStale()) return@launch
             val record = services.withWorkspace { it.resumeLocalAgentSession(sessionId) }
+            if (isStale() || (expectedVault != null && record.base.vault != expectedVault)) {
+                return@launch
+            }
 
             val resumed = Session(record.base.vault, chosen).apply {
                 id = record.base.id
@@ -277,7 +311,10 @@ internal class AgentSessionController(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            report(failure)
+            if (!isStale()) report(failure)
+        } finally {
+            resuming = false
+            lifecycleMutex.unlock()
         }
     }
 
@@ -291,8 +328,9 @@ internal class AgentSessionController(
     }
 
     fun newSession() {
+        sessionGeneration += 1L
         cancelModels()
-        closeActive()
+        closeActive(bumpGeneration = false)
         _state.value = _state.value.copy(
             activeSessionId = null,
             conversation = AgentConversation(), draft = "", detachedNote = null,
@@ -467,7 +505,8 @@ internal class AgentSessionController(
         }
     }
 
-    private fun closeActive(finalState: String? = null) {
+    private fun closeActive(finalState: String? = null, bumpGeneration: Boolean = true) {
+        if (bumpGeneration) sessionGeneration += 1L
         val session = active ?: return
         val earlierClose = previousClose
         val controls = pendingControl

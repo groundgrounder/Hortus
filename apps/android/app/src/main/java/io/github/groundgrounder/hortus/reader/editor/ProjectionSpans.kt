@@ -58,75 +58,166 @@ internal class ProjectionSpans(
     private val blockMediaPaddingPx: Int = 0,
     private val density: Float = 1.0f,
     private val frontmatterSummaryLabel: (Int) -> String = { "Properties · $it" },
+    private val tableSummaryLabel: (Int, Int) -> String = { rows, cols -> "$rows × $cols" },
 ) {
     private val projection = analysis.projection
     private val maxSpacingRefHeightPx = ceil(bodySize * 2.1f).toInt().coerceAtLeast(1)
     private val frontmatter = analysis.frontmatter
-    private val media = buildMap<Int, List<EditorPreview>> {
+    private val media = HashMap<Int, MutableList<EditorPreview>>()
+    private val diagramLines = HashSet<Int>()
+    private val plain = HashMap<Int, MutableList<PlainRun>>()
+    private val codeRunsByLine = HashMap<Int, MutableList<PlainRun>>()
+    private val math = HashMap<Int, MutableList<SourceRange>>()
+    private val fencedByLine = HashMap<Int, FencedCodeBlock>()
+    private val calloutByLine = HashMap<Int, CalloutBlock>()
+
+    init {
         for (preview in previews) {
-            for (line in projection.coveredLines(preview.range)) put(line, get(line).orEmpty() + preview)
+            val isDiagram = preview is EditorPreview.Diagram
+            for (line in projection.coveredLines(preview.range)) {
+                media.getOrPut(line) { ArrayList(2) }.add(preview)
+                if (isDiagram) diagramLines.add(line)
+            }
         }
-    }
-    private val plain = buildMap<Int, List<PlainRun>> {
         for (run in analysis.plainRuns) {
-            for (line in projection.coveredLines(run.range)) put(line, get(line).orEmpty() + run)
+            for (line in projection.coveredLines(run.range)) {
+                plain.getOrPut(line) { ArrayList(4) }.add(run)
+            }
         }
-    }
-    private val codeRunsByLine = buildMap<Int, List<PlainRun>> {
         for (run in analysis.codeRuns) {
-            for (line in projection.coveredLines(run.range)) put(line, get(line).orEmpty() + run)
+            for (line in projection.coveredLines(run.range)) {
+                codeRunsByLine.getOrPut(line) { ArrayList(4) }.add(run)
+            }
         }
-    }
-    private val math = buildMap<Int, List<SourceRange>> {
         for (range in analysis.mathRanges) {
-            for (line in projection.coveredLines(range)) put(line, get(line).orEmpty() + range)
+            for (line in projection.coveredLines(range)) {
+                math.getOrPut(line) { ArrayList(2) }.add(range)
+            }
         }
-    }
-    private val fencedByLine = buildMap<Int, FencedCodeBlock> {
         for (block in analysis.fencedBlocks) {
             if (block.isMermaid) continue
-            val coveredByDiagram = block.lines.any { line ->
-                media[line].orEmpty().any { it is EditorPreview.Diagram }
+            var coveredByDiagram = false
+            for (line in block.lines) {
+                if (line in diagramLines) {
+                    coveredByDiagram = true
+                    break
+                }
             }
             if (coveredByDiagram) continue
-            for (line in block.lines) put(line, block)
+            for (line in block.lines) fencedByLine[line] = block
         }
-    }
-    private val calloutByLine = buildMap<Int, CalloutBlock> {
         for (block in analysis.callouts) {
-            for (line in block.lines) put(line, block)
+            for (line in block.lines) calloutByLine[line] = block
         }
     }
+
     private var active = emptySet<Int>()
     private var composing: SourceRange? = null
     private var rendered = false
+    private val appliedLines = HashSet<Int>()
+    private var activeFrontmatter = false
+    private val activeFenced = HashSet<FencedCodeBlock>()
 
-    fun update(selection: SourceRange?, composition: SourceRange?) {
-        if (editable.length != analysis.text.length) return
-        val next = if (sourceMode) emptySet() else projection.activeLines(selection, composition)
-        val dirty = LivePreviewProjection.symmetricDifference(active, next).toMutableSet()
-        if (composing != composition) {
-            composing?.let { dirty.addAll(projection.coveredLines(it)) }
-            composition?.let { dirty.addAll(projection.coveredLines(it)) }
+    private fun recomputeActiveBlocks() {
+        activeFrontmatter = sourceMode || (frontmatter != null && frontmatter.lines.any(active::contains))
+        activeFenced.clear()
+        if (!sourceMode) {
+            for (line in active) {
+                fencedByLine[line]?.let(activeFenced::add)
+            }
         }
-        active = next
-        composing = composition
-        if (!rendered) {
-            removeIn(SourceRange(0, editable.length))
-            for (line in 0 until projection.lineCount) applyLine(line)
-            rendered = true
-            return
+    }
+
+    private fun expandWindow(raw: IntRange): IntRange {
+        if (raw.isEmpty() || projection.lineCount <= 0) return IntRange.EMPTY
+        var first = raw.first.coerceIn(0, projection.lineCount - 1)
+        var last = raw.last.coerceIn(first, projection.lineCount - 1)
+        fun widenFor(range: IntRange) {
+            if (range.first < first) first = range.first.coerceAtLeast(0)
+            if (range.last > last) last = range.last.coerceAtMost(projection.lineCount - 1)
         }
-        if (dirty.isEmpty()) return
-        val widened = dirty.toMutableSet()
+        frontmatter?.let { if (it.lines.last >= first && it.lines.first <= last) widenFor(it.lines) }
+        for (boundary in listOf(first, last)) {
+            media[boundary]?.forEach { widenFor(projection.coveredLines(it.range)) }
+            fencedByLine[boundary]?.let { widenFor(it.lines) }
+            calloutByLine[boundary]?.let { widenFor(it.lines) }
+        }
+        return first..last
+    }
+
+    private fun widenDirty(dirty: Set<Int>): Set<Int> {
+        val widened = HashSet<Int>(dirty.size * 2)
+        widened.addAll(dirty)
         for (line in dirty) {
-            for (preview in media[line].orEmpty()) widened.addAll(projection.coveredLines(preview.range))
+            media[line]?.forEach { preview -> widened.addAll(projection.coveredLines(preview.range)) }
             fencedByLine[line]?.let { block -> for (l in block.lines) widened.add(l) }
             calloutByLine[line]?.let { block -> for (l in block.lines) widened.add(l) }
             frontmatter?.takeIf { line in it.lines }?.let { block -> for (l in block.lines) widened.add(l) }
         }
-        widened.forEach { removeIn(projection.lineRange(it)) }
-        widened.forEach(::applyLine)
+        return widened
+    }
+
+    fun update(selection: SourceRange?, composition: SourceRange?, visibleWindow: IntRange? = null) {
+        if (analysis.isHeavy || editable.length != analysis.text.length) return
+        val next = if (sourceMode) emptySet() else projection.activeLines(selection, composition)
+        val rawWindow = if (visibleWindow == null || visibleWindow.isEmpty()) {
+            0 until projection.lineCount
+        } else {
+            visibleWindow
+        }
+        val window = expandWindow(rawWindow)
+        val activeDirty = LivePreviewProjection.symmetricDifference(active, next).toMutableSet()
+        if (composing != composition) {
+            composing?.let { activeDirty.addAll(projection.coveredLines(it)) }
+            composition?.let { activeDirty.addAll(projection.coveredLines(it)) }
+        }
+        active = next
+        composing = composition
+        recomputeActiveBlocks()
+        if (!rendered) {
+            removeIn(SourceRange(0, editable.length))
+            appliedLines.clear()
+            for (line in window) {
+                applyLine(line)
+                appliedLines.add(line)
+            }
+            rendered = true
+            return
+        }
+        val toRemove = ArrayList<Int>()
+        for (line in appliedLines) {
+            if (line !in window) toRemove.add(line)
+        }
+        if (toRemove.isNotEmpty()) {
+            for (line in toRemove) {
+                removeIn(projection.lineRange(line))
+                appliedLines.remove(line)
+            }
+        }
+        val incoming = ArrayList<Int>()
+        for (line in window) {
+            if (line !in appliedLines) incoming.add(line)
+        }
+        val widenedDirty = if (activeDirty.isNotEmpty()) widenDirty(activeDirty) else emptySet()
+        val toReapply = HashSet<Int>(incoming.size + widenedDirty.size)
+        toReapply.addAll(incoming)
+        for (line in widenedDirty) {
+            if (line in window) toReapply.add(line)
+        }
+        if (toReapply.isEmpty()) return
+        for (line in toReapply) {
+            if (line in appliedLines) removeIn(projection.lineRange(line))
+        }
+        for (line in toReapply) {
+            applyLine(line)
+            appliedLines.add(line)
+        }
+    }
+
+    fun clearAll() {
+        removeIn(SourceRange(0, editable.length))
+        appliedLines.clear()
+        rendered = false
     }
 
     private fun removeIn(range: SourceRange) {
@@ -184,12 +275,13 @@ internal class ProjectionSpans(
         val full = projection.lineRange(line)
         val content = projection.lineContent(line)
         if (full.length == 0 || composing?.overlaps(full) == true) return
+        if (EditorHeavyDocPolicy.isLongLine(content.length)) return
         val runs = projection.lineRuns(line)
         applyPlainRuns(content, plain[line].orEmpty())
 
         val front = frontmatter?.takeIf { line in it.lines }
         if (front != null) {
-            val frontActive = sourceMode || front.lines.any(active::contains)
+            val frontActive = activeFrontmatter
             if (!frontActive) {
                 if (line == front.openingLine) {
                     val label = frontmatterSummaryLabel(front.propertyCount)
@@ -218,7 +310,7 @@ internal class ProjectionSpans(
 
         val codeBlock = fencedByLine[line]
         if (codeBlock != null) {
-            val blockActive = sourceMode || codeBlock.lines.any(active::contains)
+            val blockActive = sourceMode || codeBlock in activeFenced
             if (!blockActive) {
                 val insetPx = (10f * density).roundToInt().coerceAtLeast(1)
                 val cornerPx = 8f * density
@@ -299,8 +391,8 @@ internal class ProjectionSpans(
                             unitScale = unitScale,
                             blockPaddingPx = blockMediaPaddingPx,
                             palette = palette,
-                            bodySize = bodySize,
                             density = density,
+                            tableSummaryLabel = tableSummaryLabel,
                         )
                     } else {
                         ZeroWidthHiddenSpan()
@@ -397,10 +489,15 @@ internal class ProjectionSpans(
     }
 
     private fun applyOverlay(range: SourceRange, excluded: List<SourceRange>, span: EditorSpan) {
-        val ordered = excluded.sortedBy { it.start }
+        if (excluded.isEmpty()) {
+            add(span, range)
+            return
+        }
+        val ordered = if (excluded.size <= 1) excluded else excluded.sortedBy { it.start }
         var start = range.start
         for (skip in ordered) {
-            if (!skip.overlaps(range)) continue
+            if (skip.end <= start) continue
+            if (skip.start >= range.end) break
             if (skip.start > start) add(span, SourceRange(start, skip.start))
             start = maxOf(start, skip.end)
         }
@@ -408,16 +505,33 @@ internal class ProjectionSpans(
     }
 
     private fun applyText(runs: List<StyleRun>, excluded: List<SourceRange>) {
-        val ordered = excluded.sortedBy { it.start }
+        if (runs.isEmpty()) return
+        if (excluded.isEmpty()) {
+            for (run in runs) {
+                if (run.mask != 0) add(EditorTextSpan(run.mask, palette, sourceMode), run.range)
+            }
+            return
+        }
+        val ordered = if (excluded.size <= 1) excluded else excluded.sortedBy { it.start }
+        var skipIndex = 0
         for (run in runs) {
             if (run.mask == 0) continue
             var start = run.range.start
-            for (range in ordered) {
-                if (!range.overlaps(run.range)) continue
-                add(EditorTextSpan(run.mask, palette, sourceMode), SourceRange(start, range.start))
+            while (skipIndex < ordered.size && ordered[skipIndex].end <= start) skipIndex++
+            var idx = skipIndex
+            while (idx < ordered.size) {
+                val range = ordered[idx]
+                if (range.start >= run.range.end) break
+                if (range.start > start) {
+                    add(EditorTextSpan(run.mask, palette, sourceMode), SourceRange(start, range.start))
+                }
                 start = maxOf(start, range.end)
+                if (start >= run.range.end) break
+                idx++
             }
-            add(EditorTextSpan(run.mask, palette, sourceMode), SourceRange(start, run.range.end))
+            if (start < run.range.end) {
+                add(EditorTextSpan(run.mask, palette, sourceMode), SourceRange(start, run.range.end))
+            }
         }
     }
 }

@@ -157,14 +157,14 @@ private fun ReaderContent(
     var highlight by remember(content.path) { mutableStateOf<IntRange?>(null) }
     var sourceAnchor by remember(content.path) { mutableStateOf(initialTarget?.sourceAnchor) }
     var measuredOffset by remember(content.path, openSequence) { mutableStateOf<Pair<Int, Int>?>(null) }
-    LaunchedEffect(scrollTarget, content.items.size, openSequence) {
+    LaunchedEffect(scrollTarget?.requestId, scrollTarget, content.items.size, openSequence) {
         val target = scrollTarget ?: return@LaunchedEffect
         if (content.items.isEmpty()) return@LaunchedEffect
         val index = target.itemIndex.coerceIn(content.items.indices)
         highlight = target.highlightSource
         sourceAnchor = target.sourceAnchor
         listState.scrollToItem(index, target.offsetPx)
-        if (focused) viewModel.consumeScrollTarget()
+        if (focused) viewModel.consumeScrollTarget(target.requestId)
     }
     LaunchedEffect(measuredOffset) {
         measuredOffset?.let { (index, offset) ->

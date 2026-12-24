@@ -37,6 +37,7 @@ import io.github.groundgrounder.hortus.core.markdownFormatContext
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceGlyph
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceIcon
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 private enum class FormatTool(
@@ -70,17 +71,29 @@ internal fun EditorFormatBar(
     searchOpen: Boolean,
     saving: Boolean,
     dirty: Boolean,
+    heavyMode: Boolean = false,
     format: (MarkdownFormatAction) -> Unit,
     undo: () -> Unit,
     redo: () -> Unit,
     find: () -> Unit,
 ) {
     var context by remember { mutableStateOf<MarkdownFormatContext?>(null) }
-    LaunchedEffect(markdown, value.text, value.selection, value.composition) {
-        if (markdown && value.composition == null) {
-            context = withContext(Dispatchers.Default) {
-                markdownFormatContext(value.text, value.selection.min.toULong(), value.selection.max.toULong())
-            }
+    LaunchedEffect(markdown, heavyMode, value.text, value.selection, value.composition) {
+        if (!markdown || value.composition != null) {
+            if (!markdown) context = null
+            return@LaunchedEffect
+        }
+        if (heavyMode) {
+            context = null
+            delay(150)
+        }
+        context = withContext(Dispatchers.Default) {
+            val window = EditorHeavyDocPolicy.sliceFormatContextWindow(
+                text = value.text,
+                selectionStart = value.selection.min,
+                selectionEnd = value.selection.max,
+            ) ?: return@withContext null
+            markdownFormatContext(window.text, window.selStart.toULong(), window.selEnd.toULong())
         }
     }
     val scheme = MaterialTheme.colorScheme

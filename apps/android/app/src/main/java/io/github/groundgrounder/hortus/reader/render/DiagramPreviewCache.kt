@@ -121,8 +121,8 @@ internal class DiagramBitmapCacheStore<T>(
     companion object {
         const val MAX_ENTRIES = 12
         const val MAX_DIMENSION_PX = 4096
-        const val MAX_ENTRY_PIXELS = 8L * 1024L * 1024L
-        const val MAX_TOTAL_PIXELS = 24L * 1024L * 1024L
+        const val MAX_ENTRY_PIXELS = 6L * 1024L * 1024L
+        const val MAX_TOTAL_PIXELS = 12L * 1024L * 1024L
     }
 }
 

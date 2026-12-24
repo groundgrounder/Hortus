@@ -9,9 +9,11 @@ import io.github.groundgrounder.hortus.core.mathTypographyScale
 import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 import io.github.groundgrounder.hortus.reader.render.MathSceneRenderer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 /**
  * 进程共享公式后台排版与缓存服务，拥有独立互斥锁，不与文档/图表仓储争抢。
@@ -39,6 +41,7 @@ internal class MathRenderService(context: Context) : AutoCloseable {
             val active = ensureRenderer()
             val em = (bodySize * mathTypographyScale()).toFloat()
             formulas.map { formula ->
+                coroutineContext.ensureActive()
                 val result = if (formula.latex.isBlank()) {
                     MathRenderResult(null, null, 0)
                 } else {

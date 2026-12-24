@@ -83,6 +83,13 @@
     <string name="editor_save">Save</string>
     <string name="editor_done">Done</string>
     <string name="editor_body">Document editor</string>
+    <string name="editor_heavy_mode_banner">Large note: simplified editing is active to keep typing responsive.</string>
+    <string name="editor_table_summary">%1$d × %2$d table · Tap to edit</string>
+    <string name="editor_recovery_title">Unsaved draft found</string>
+    <string name="editor_recovery_body">A draft from an earlier session is available. Restore it or discard it.</string>
+    <string name="editor_recovery_restore">Restore draft</string>
+    <string name="editor_recovery_discard">Discard draft</string>
+    <string name="diagram_export_failed">Could not export diagram.</string>
     <string name="editor_frontmatter_summary">Properties · %1$d</string>
     <string name="editor_heading">Heading 2</string>
     <string name="editor_bold">Bold</string>

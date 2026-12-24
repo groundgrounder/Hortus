@@ -17,6 +17,10 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 
 enum class DiagramExportFormat(val extension: String, val mime: String) {
     Svg("svg", "image/svg+xml"),
@@ -24,7 +28,39 @@ enum class DiagramExportFormat(val extension: String, val mime: String) {
     Pdf("pdf", "application/pdf"),
 }
 
+internal data class ExportBitmapPlan(
+    val widthPx: Int,
+    val heightPx: Int,
+    val scale: Float,
+)
+
 object DiagramExporter {
+    internal const val MAX_EXPORT_DIMENSION_PX = 4096
+    internal const val MAX_EXPORT_PIXELS = 16L * 1024L * 1024L
+
+    internal fun computeExportBitmapPlan(
+        sceneWidth: Double,
+        sceneHeight: Double,
+        requestedScale: Float = 2f,
+        maxDimension: Int = MAX_EXPORT_DIMENSION_PX,
+        maxPixels: Long = MAX_EXPORT_PIXELS,
+    ): ExportBitmapPlan {
+        require(sceneWidth.isFinite() && sceneHeight.isFinite() && sceneWidth > 0.0 && sceneHeight > 0.0) {
+            "diagram.export_invalid_size"
+        }
+        var scale = requestedScale.toDouble().coerceAtLeast(0.1)
+        if (sceneWidth * scale > maxDimension) scale = min(scale, maxDimension.toDouble() / sceneWidth)
+        if (sceneHeight * scale > maxDimension) scale = min(scale, maxDimension.toDouble() / sceneHeight)
+        val rawPixels = (sceneWidth * scale) * (sceneHeight * scale)
+        if (rawPixels > maxPixels.toDouble()) {
+            scale *= sqrt(maxPixels.toDouble() / rawPixels)
+        }
+        val width = max(1, floor(sceneWidth * scale).toInt()).coerceAtMost(maxDimension)
+        val height = max(1, floor(sceneHeight * scale).toInt()).coerceAtMost(maxDimension)
+        check(width.toLong() * height.toLong() <= maxPixels) { "diagram.export_too_large" }
+        return ExportBitmapPlan(width, height, scale.toFloat())
+    }
+
     fun defaultName(notePath: String, ordinal: Int, format: DiagramExportFormat): String {
         val base = notePath.substringAfterLast('/').substringBeforeLast('.').trim()
         val name = base.ifEmpty { "Diagram" }
@@ -32,21 +68,23 @@ object DiagramExporter {
     }
 
     fun encodePng(scene: SceneData, dark: Boolean): ByteArray {
-        val width = ceil(scene.width * 2).toInt().coerceAtLeast(1)
-        val height = ceil(scene.height * 2).toInt().coerceAtLeast(1)
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.drawColor(Color.TRANSPARENT)
-        SceneRenderer.draw(
-            canvas,
-            scene,
-            if (dark) Color.WHITE else Color.BLACK,
-            zoom = 2f,
-        )
-        val output = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
-        bitmap.recycle()
-        return output.toByteArray()
+        val plan = computeExportBitmapPlan(scene.width, scene.height, requestedScale = 2f)
+        val bitmap = Bitmap.createBitmap(plan.widthPx, plan.heightPx, Bitmap.Config.ARGB_8888)
+        return try {
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.TRANSPARENT)
+            SceneRenderer.draw(
+                canvas,
+                scene,
+                if (dark) Color.WHITE else Color.BLACK,
+                zoom = plan.scale,
+            )
+            val output = ByteArrayOutputStream()
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) { "diagram.export_failed" }
+            output.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     fun encodePdf(scene: SceneData, dark: Boolean): ByteArray {

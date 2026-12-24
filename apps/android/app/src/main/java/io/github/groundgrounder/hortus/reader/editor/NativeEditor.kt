@@ -52,6 +52,13 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private var searchDirty = false
     private var markdown = true
     private var sourceMode = false
+    private var heavyMode = false
+    private var hasLongLines = false
+    private var textRevision: Long = 0L
+    private var cachedText: String = ""
+    private var cachedTextRevision: Long = -1L
+    private var lastScrollWindow: IntRange = IntRange.EMPTY
+    private var pendingJump: Pair<Int, () -> Unit>? = null
     private var lineSpacing = 1.0f
     private var displayDensity = context.resources.displayMetrics.density
     private var scrollbarAppliedColor: Int? = null
@@ -70,8 +77,10 @@ internal class NativeEditor(context: Context) : EditText(context) {
         }
     }
     var onValue: (TextFieldValue) -> Unit = {}
+    var onValueRevision: (Long) -> Unit = {}
     var onHistory: (Boolean, Boolean) -> Unit = { _, _ -> }
     var onViewport: (Int, Int) -> Unit = { _, _ -> }
+    var onVisibleLinesChanged: (IntRange) -> Unit = {}
     var onOpenTable: (EditorPreview.Table) -> Unit = {}
     private val history = EditorHistory()
 
@@ -104,19 +113,22 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
             override fun afterTextChanged(s: Editable) {
                 if (mutating || !ready) return
-                projection = null
+                textRevision += 1L
                 val composing = composition()
                 val start = pendingChangeStart
                 if (start >= 0) {
-                    val inserted = s.subSequence(start, start + pendingChangeCount).toString()
-                    clearChangedLines(s, SourceRange(start, start + pendingChangeCount), composing)
-                    if (markdown && composing == null && inserted == "\n" &&
+                    val end = (start + pendingChangeCount).coerceAtMost(s.length)
+                    val safeStart = start.coerceIn(0, end)
+                    val inserted = s.subSequence(safeStart, end).toString()
+                    clearChangedLines(s, SourceRange(safeStart, end), composing)
+                    if (markdown && !heavyMode && composing == null && inserted == "\n" &&
                         previousSelection.start == previousSelection.end && inputNesting <= 1
                     ) {
-                        EditorCommands.listContinuation(s, start)?.let { (range, replacement) ->
+                        EditorCommands.listContinuation(s, safeStart)?.let { (range, replacement) ->
                             mutate {
                                 s.replace(range.start, range.end, replacement)
-                                setSelection(range.start + replacement.length)
+                                textRevision += 1L
+                                setSelection(EditorHeavyDocPolicy.clampUtf16Offset(s, range.start + replacement.length))
                             }
                         }
                     }
@@ -154,15 +166,26 @@ internal class NativeEditor(context: Context) : EditText(context) {
         markdown: Boolean,
         sourceMode: Boolean,
         density: Float = resources.displayMetrics.density,
+        heavyMode: Boolean = false,
+        hasLongLines: Boolean = false,
     ) {
         val colorsChanged = this.palette != palette
         val modeChanged = this.sourceMode != sourceMode
+        val heavyChanged = this.heavyMode != heavyMode
         val spacingChanged = this.lineSpacing != spacing || this.displayDensity != density
         this.palette = palette
         this.markdown = markdown
         this.sourceMode = sourceMode
+        this.heavyMode = heavyMode
+        this.hasLongLines = hasLongLines
         this.lineSpacing = spacing
         this.displayDensity = density
+        val desiredBreakStrategy = if (heavyMode || hasLongLines) {
+            android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE
+        } else {
+            android.graphics.text.LineBreaker.BREAK_STRATEGY_HIGH_QUALITY
+        }
+        if (breakStrategy != desiredBreakStrategy) breakStrategy = desiredBreakStrategy
         if (colorsChanged) {
             setTextColor(palette.textArgb)
             highlightColor = palette.accent.copy(alpha = 0.26f).toArgb()
@@ -175,20 +198,34 @@ internal class NativeEditor(context: Context) : EditText(context) {
         }
         val sizeChanged = bodySize != textSize
         if (sizeChanged) setTextSize(TypedValue.COMPLEX_UNIT_PX, bodySize)
-        val face = if (!markdown || sourceMode) Typeface.MONOSPACE else font
+        val face = if (!markdown || sourceMode || heavyMode) Typeface.MONOSPACE else font
         if (typeface != face) typeface = face
         if (lineSpacingMultiplier != 1.0f || lineSpacingExtra != 0f) setLineSpacing(0f, 1.0f)
         if (paddingLeft != gutter) setPadding(gutter, gutter, gutter, gutter / 2)
-        if (colorsChanged || modeChanged || spacingChanged || sizeChanged) {
+        if (heavyChanged && heavyMode) {
+            projection?.clearAll()
+            projection = null
+            analysis = null
+            previews = emptyList()
+            clearProjection(editableText, SourceRange(0, editableText.length), composition())
+        } else if (colorsChanged || modeChanged || spacingChanged || sizeChanged || heavyChanged) {
             searchDirty = true
             rebuildProjection(keepAnchor = modeChanged || spacingChanged || sizeChanged)
         }
     }
 
     fun syncExternal(value: TextFieldValue) {
-        if (published.text != value.text && composition() == null && text.toString() == published.text) {
+        if (published.text != value.text && composition() == null && currentTextCached() == published.text) {
             installText(value)
         }
+    }
+
+    private fun currentTextCached(): String {
+        if (cachedTextRevision != textRevision) {
+            cachedText = editableText.toString()
+            cachedTextRevision = textRevision
+        }
+        return cachedText
     }
 
     private fun installText(value: TextFieldValue) {
@@ -196,28 +233,63 @@ internal class NativeEditor(context: Context) : EditText(context) {
             setText(value.text, BufferType.EDITABLE)
             val buffer = editableText
             buffer.setSpan(compositionObserver, 0, buffer.length, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
-            setSelection(value.selection.start, value.selection.end)
+            val sStart = EditorHeavyDocPolicy.clampUtf16Offset(buffer, value.selection.start)
+            val sEnd = EditorHeavyDocPolicy.clampUtf16Offset(buffer, value.selection.end)
+            setSelection(sStart, sEnd)
         }
+        textRevision += 1L
+        cachedText = value.text
+        cachedTextRevision = textRevision
         published = value
         composingEdit = null
         analysis = null
         projection = null
         previews = emptyList()
+        lastScrollWindow = IntRange.EMPTY
+        pendingJump = null
         history.clear()
+        onValueRevision(textRevision)
         reportHistory()
     }
 
+    fun currentTextRevision(): Long = textRevision
+
+    fun visibleLineRange(): IntRange? {
+        val layout = layout ?: return null
+        val lineCount = layout.lineCount
+        if (lineCount <= 0) return null
+        val topY = (scrollY - totalPaddingTop).coerceAtLeast(0)
+        val bottomY = (topY + (height - totalPaddingTop - totalPaddingBottom).coerceAtLeast(1)).coerceAtLeast(topY)
+        val first = layout.getLineForVertical(topY).coerceIn(0, lineCount - 1)
+        val last = layout.getLineForVertical(bottomY).coerceIn(first, lineCount - 1)
+        return first..last
+    }
+
     fun setAnalysis(result: EditorAnalysis, media: List<EditorPreview>) {
-        if (result.text != text.toString()) return
+        if (heavyMode || result.isHeavy) {
+            projection?.clearAll()
+            projection = null
+            analysis = null
+            previews = emptyList()
+            clearProjection(editableText, SourceRange(0, editableText.length), composition())
+            return
+        }
+        if (result.textRevision != textRevision || result.text.length != editableText.length) return
         analysis = result
         previews = media
-        rebuildProjection(keepAnchor = initialAnchor == null)
+        rebuildProjection(keepAnchor = initialAnchor == null && pendingJump == null)
     }
 
     private fun rebuildProjection(keepAnchor: Boolean) {
+        if (heavyMode) {
+            projection?.clearAll()
+            projection = null
+            clearProjection(editableText, SourceRange(0, editableText.length), composition())
+            return
+        }
         val colors = palette ?: return
         val buffer = editableText
-        val parsed = analysis?.takeIf { it.text == buffer.toString() }
+        val parsed = analysis?.takeIf { it.textRevision == textRevision && it.text.length == buffer.length }
         val anchor = if (keepAnchor) viewport() else null
         val columns = (width - paddingLeft - paddingRight).coerceAtLeast(1)
         if (parsed != null) {
@@ -238,7 +310,11 @@ internal class NativeEditor(context: Context) : EditText(context) {
                 frontmatterSummaryLabel = { count ->
                     context.getString(io.github.groundgrounder.hortus.R.string.editor_frontmatter_summary, count)
                 },
+                tableSummaryLabel = { rows, cols ->
+                    context.getString(io.github.groundgrounder.hortus.R.string.editor_table_summary, rows, cols)
+                },
             )
+            lastScrollWindow = IntRange.EMPTY
             updateProjection()
         } else if (sourceMode) {
             clearProjection(buffer, SourceRange(0, buffer.length), composition())
@@ -247,8 +323,27 @@ internal class NativeEditor(context: Context) : EditText(context) {
         else doOnPreDraw { reportViewport() }
     }
 
+    private fun computeSpanWindow(): IntRange? {
+        val parsed = analysis ?: return null
+        val layout = layout ?: return null
+        val lineCount = parsed.projection.lineCount
+        if (lineCount <= 0) return null
+        val visible = visibleLineRange() ?: return null
+        val sel = selection().range()
+        val firstVisChar = layout.getLineStart(visible.first.coerceIn(0, layout.lineCount - 1))
+        val lastVisChar = layout.getLineEnd(visible.last.coerceIn(0, layout.lineCount - 1))
+        val firstLogical = parsed.projection.lineAt(firstVisChar)
+        val lastLogical = parsed.projection.lineAt(lastVisChar.coerceAtMost(parsed.text.length))
+        val winFirst = minOf(firstLogical, parsed.projection.lineAt(sel.start))
+        val winLast = maxOf(lastLogical, parsed.projection.lineAt(sel.end))
+        return EditorHeavyDocPolicy.visibleLineWindow(winFirst, winLast, lineCount)
+    }
+
     private fun updateProjection() {
-        projection?.update(selection().range(), composition())
+        if (heavyMode) return
+        val window = computeSpanWindow()
+        if (window != null) lastScrollWindow = window
+        projection?.update(selection().range(), composition(), visibleWindow = window)
         applySearch()
     }
 
@@ -290,15 +385,46 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
     fun find(range: SourceRange) {
         if (composition() != null) return
-        setSelection(range.start, range.end)
+        val buffer = editableText
+        val start = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.start)
+        val end = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.end).coerceAtLeast(start)
+        setSelection(start, end)
         updateProjection()
-        doOnPreDraw { if (!bringPointIntoView(range.start)) reportViewport() }
+        doOnPreDraw { if (!bringPointIntoView(start)) reportViewport() }
+    }
+
+    fun jumpToOffset(offset: Int, onConsumed: () -> Unit) {
+        if (composition() != null) {
+            pendingJump = offset to onConsumed
+            return
+        }
+        pendingJump = null
+        initialAnchor = null
+        val buffer = editableText
+        val clamped = EditorHeavyDocPolicy.clampUtf16Offset(buffer, offset)
+        requestFocus()
+        setSelection(clamped)
+        publish()
+        updateProjection()
+        doOnPreDraw {
+            val activeLayout = layout
+            if (activeLayout != null && activeLayout.lineCount > 0) {
+                val line = activeLayout.getLineForOffset(clamped.coerceIn(0, length()))
+                val maximum = (activeLayout.height - height + totalPaddingTop + totalPaddingBottom).coerceAtLeast(0)
+                val targetY = (activeLayout.getLineTop(line) - (height * 0.08f).toInt()).coerceIn(0, maximum)
+                scrollTo(0, targetY)
+            } else {
+                bringPointIntoView(clamped)
+            }
+            reportViewport()
+            onConsumed()
+        }
     }
 
     fun currentSelection(): EditorSelection = selection()
 
     fun openSourceAt(offset: Int) {
-        val clamped = offset.coerceIn(0, length())
+        val clamped = EditorHeavyDocPolicy.clampUtf16Offset(editableText, offset)
         // 从模态表格编辑器切回源码时清除输入法残留的 composing 标记（不删除任何字符），确保光标稳定落到表首。
         editableText?.let(BaseInputConnection::removeComposingSpans)
         requestFocus()
@@ -310,7 +436,8 @@ internal class NativeEditor(context: Context) : EditText(context) {
     fun format(action: MarkdownFormatAction) {
         if (!markdown || composition() != null) return
         val selection = selection().range()
-        val result = applyMarkdownFormat(text.toString(), selection.start.toULong(), selection.end.toULong(), action)
+        val fullText = currentTextCached()
+        val result = applyMarkdownFormat(fullText, selection.start.toULong(), selection.end.toULong(), action)
         if (!result.changed) return
         replace(
             SourceRange(result.replaceStart.toInt(), (result.replaceStart + result.replaceLength).toInt()),
@@ -329,11 +456,16 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private fun replaceRaw(range: SourceRange, replacement: String, selection: EditorSelection) {
         mutate {
             val buffer = editableText
-            buffer.replace(range.start, range.end, replacement)
-            clearChangedLines(buffer, SourceRange(range.start, range.start + replacement.length), null)
-            setSelection(selection.start, selection.end)
+            val start = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.start)
+            val end = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.end).coerceAtLeast(start)
+            buffer.replace(start, end, replacement)
+            textRevision += 1L
+            clearChangedLines(buffer, SourceRange(start, start + replacement.length), null)
+            val selStart = EditorHeavyDocPolicy.clampUtf16Offset(buffer, selection.start)
+            val selEnd = EditorHeavyDocPolicy.clampUtf16Offset(buffer, selection.end)
+            setSelection(selStart, selEnd)
         }
-        projection = null
+        cachedTextRevision = -1L
         searchDirty = true
     }
 
@@ -396,14 +528,31 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
-        if (ready) reportViewport()
+        if (!ready) return
+        reportViewport()
+        if (!heavyMode) {
+            val window = computeSpanWindow()
+            if (window != null && !window.isEmpty()) {
+                val movedFar = lastScrollWindow.isEmpty() ||
+                    window.first < lastScrollWindow.first - 15 ||
+                    window.last > lastScrollWindow.last + 15 ||
+                    (window.first - lastScrollWindow.first) > 30 ||
+                    (lastScrollWindow.last - window.last) > 30
+                if (movedFar) {
+                    lastScrollWindow = window
+                    projection?.update(selection().range(), composition(), visibleWindow = window)
+                    onVisibleLinesChanged(window)
+                }
+            }
+        }
     }
 
     fun publish(typing: Boolean = true, record: Boolean = true) {
         if (!ready || mutating) return
         val snapshot = snapshot()
         val old = published
-        if (snapshot.text != old.text && searchDirty) searchRanges = emptyList()
+        val textChanged = cachedTextRevision != -1L && snapshot.text !== old.text && snapshot.text != old.text
+        if (textChanged && searchDirty) searchRanges = emptyList()
         published = snapshot
         val composition = snapshot.composition
         if (composition != null) {
@@ -411,7 +560,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
         } else {
             val before = composingEdit ?: old
             composingEdit = null
-            if (record && before.text != snapshot.text) {
+            if (record && before.text !== snapshot.text && before.text != snapshot.text) {
                 val (range, replacement) = EditorCommands.difference(before.text, snapshot.text)
                 val edit = EditorChange(
                     range.start, before.text.substring(range.start, range.end), replacement,
@@ -423,9 +572,18 @@ internal class NativeEditor(context: Context) : EditText(context) {
             } else if (before.selection != snapshot.selection) {
                 history.stopMerging()
             }
+            val pending = pendingJump
+            if (pending != null) {
+                pendingJump = null
+                jumpToOffset(pending.first, pending.second)
+                return
+            }
         }
         updateProjection()
-        if (snapshot != old) onValue(snapshot)
+        if (snapshot != old) {
+            onValueRevision(textRevision)
+            onValue(snapshot)
+        }
         reportHistory()
     }
 
@@ -446,7 +604,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private fun snapshot(): TextFieldValue {
         val selection = selection()
         return TextFieldValue(
-            text.toString(), TextRange(selection.start, selection.end),
+            currentTextCached(), TextRange(selection.start, selection.end),
             composition()?.let { TextRange(it.start, it.end) },
         )
     }

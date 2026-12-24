@@ -20,6 +20,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -37,7 +38,60 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * 引用计数托管原生 VaultHandle：只有标记 retire 且所有并发原生调用（含 scan 与 search）
+ * 全部退出后，才会精确调用一次 handle.close()，根除 use-after-close 竞态。
+ */
+internal class ManagedVaultHandle<H>(
+    val handle: H,
+    private val stopWatching: (H) -> Unit,
+    private val closeNative: (H) -> Unit,
+) {
+    private val activeCalls = AtomicInteger(0)
+    private val retired = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+
+    fun tryAcquire(): Boolean {
+        while (true) {
+            if (retired.get()) return false
+            val current = activeCalls.get()
+            if (activeCalls.compareAndSet(current, current + 1)) {
+                if (!retired.get()) return true
+                release()
+                return false
+            }
+        }
+    }
+
+    fun release() {
+        val remaining = activeCalls.decrementAndGet()
+        if (remaining == 0 && retired.get()) {
+            closeOnce()
+        }
+    }
+
+    fun retire() {
+        if (retired.compareAndSet(false, true)) {
+            runCatching { stopWatching(handle) }
+        }
+        if (activeCalls.get() == 0) {
+            closeOnce()
+        }
+    }
+
+    private fun closeOnce() {
+        if (closed.compareAndSet(false, true)) {
+            runCatching { closeNative(handle) }
+        }
+    }
+
+    val isClosed: Boolean get() = closed.get()
+    val isRetired: Boolean get() = retired.get()
+}
 
 /**
  * 统一串行持有 VaultHandle，负责目录扫描、全文检索与反链标签索引。
@@ -51,14 +105,18 @@ internal class VaultRepository(
     private val onVaultMutated: () -> Unit,
 ) : AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
     private val queryMutex = Mutex()
 
     @Volatile
-    private var vault: VaultHandle? = null
+    private var managed: ManagedVaultHandle<VaultHandle>? = null
 
     @Volatile
     private var vaultPath: String? = null
+
+    @Volatile
+    private var closed = false
 
     private var scanJob: Job? = null
     private var scanReady = CompletableDeferred<Unit>()
@@ -73,48 +131,87 @@ internal class VaultRepository(
 
     val vaultRoot: String? get() = vaultPath
 
+    private inline fun <T> withAcquiredHandle(
+        target: ManagedVaultHandle<VaultHandle>? = managed,
+        block: (VaultHandle) -> T,
+    ): T? {
+        val holder = target ?: return null
+        if (!holder.tryAcquire()) return null
+        return try {
+            block(holder.handle)
+        } finally {
+            holder.release()
+        }
+    }
+
     suspend fun openVault(path: String, rescan: Boolean = false) = withContext(Dispatchers.IO) {
         lifecycleMutex.withLock {
-            if (vaultPath == path && vault != null && !rescan) return@withLock
+            if (closed) return@withLock
+            if (vaultPath == path && managed != null && managed?.isRetired == false && !rescan) return@withLock
+            val handle = openVaultHandle(path)
+            if (closed) {
+                runCatching {
+                    handle.stopWatching()
+                    handle.close()
+                }
+                return@withLock
+            }
+            val previousManaged = managed
+            val previousScan = scanJob
+            scanJob = null
+            vaultPath?.let(unregisterActiveVault)
+            vaultGeneration.incrementAndGet()
+            previousManaged?.retire()
+            previousScan?.cancel()
+            withTimeoutOrNull(3_000L) { previousScan?.join() }
             queryMutex.withLock {
-                val handle = openVaultHandle(path)
-                vaultPath?.let(unregisterActiveVault)
-                vaultGeneration.incrementAndGet()
-                stopScan()
-                vault?.stopWatching()
-                vault?.close()
-                vault = null
+                managed = null
                 vaultPath = null
                 entries.clear()
                 _tree.value = emptyList()
                 onVaultReset()
                 val generation = vaultGeneration.incrementAndGet()
-                vault = handle
+                val nextManaged = ManagedVaultHandle(
+                    handle = handle,
+                    stopWatching = { it.stopWatching() },
+                    closeNative = { it.close() },
+                )
+                managed = nextManaged
                 vaultPath = path
                 registerActiveVault(path) { source, target -> resolveLink(source, target) }
                 scanReady = CompletableDeferred()
-                scanJob = scope.launch { scan(handle, generation) }
+                scanJob = scope.launch { scan(nextManaged, generation) }
             }
         }
     }
 
-    private fun scan(handle: VaultHandle, generation: Long) {
+    private suspend fun scan(holder: ManagedVaultHandle<VaultHandle>, generation: Long) {
         try {
-            while (vaultGeneration.get() == generation && vault === handle) {
-                val batches: List<TreeBatch> = DebugProbes.traceMainThread("vaultScan") {
-                    handle.waitForBatches()
-                }
+            while (!closed && vaultGeneration.get() == generation && managed === holder && !holder.isRetired) {
+                val batches: List<TreeBatch> = withAcquiredHandle(holder) { handle ->
+                    DebugProbes.traceMainThread("vaultScan") {
+                        handle.waitForBatches()
+                    }
+                } ?: break
                 if (batches.isEmpty()) break
-                if (vaultGeneration.get() != generation || vault !== handle) break
+                if (closed || vaultGeneration.get() != generation || managed !== holder || holder.isRetired) break
                 var changed = false
                 for (batch in batches) {
-                    if (vaultGeneration.get() != generation || vault !== handle) break
+                    if (closed || vaultGeneration.get() != generation || managed !== holder || holder.isRetired) break
                     if (batch.upserted.isNotEmpty() || batch.removed.isNotEmpty()) {
-                        handle.updateSearchIndex(
-                            batch.upserted.map { it.path },
-                            batch.removed,
-                        )
-                        onVaultMutated()
+                        queryMutex.withLock {
+                            if (!closed && vaultGeneration.get() == generation && managed === holder) {
+                                withAcquiredHandle(holder) { handle ->
+                                    handle.updateSearchIndex(
+                                        batch.upserted.map { it.path },
+                                        batch.removed,
+                                    )
+                                }
+                            }
+                        }
+                        if (!closed && vaultGeneration.get() == generation && managed === holder) {
+                            onVaultMutated()
+                        }
                     }
                     for (entry in batch.upserted) {
                         entries[entry.path] = entry
@@ -128,7 +225,7 @@ internal class VaultRepository(
                     }
                     if (batch.scanComplete) scanReady.complete(Unit)
                 }
-                if (changed && vaultGeneration.get() == generation && vault === handle) {
+                if (changed && !closed && vaultGeneration.get() == generation && managed === holder) {
                     _tree.value = entries.values.sortedWith(
                         compareBy<TreeEntry> { !it.directory }
                             .thenBy { it.path.lowercase() },
@@ -144,22 +241,20 @@ internal class VaultRepository(
         withTimeoutOrNull(15_000) { scanReady.await() }
     }
 
-    private fun stopScan() {
-        scanJob?.cancel()
-        scanJob = null
-    }
-
     suspend fun knowledgeMarkup(path: String, text: String): KnowledgeMarkupInfo =
         withContext(Dispatchers.IO) {
             queryMutex.withLock {
-                vault?.knowledgeMarkup(path, text)
-                    ?: KnowledgeMarkupInfo(emptyList(), emptyList())
+                withAcquiredHandle { handle ->
+                    handle.knowledgeMarkup(path, text)
+                } ?: KnowledgeMarkupInfo(emptyList(), emptyList())
             }
         }
 
     suspend fun upsertNoteContent(path: String, text: String) = withContext(Dispatchers.IO) {
         queryMutex.withLock {
-            vault?.upsertNoteContent(path, text)
+            withAcquiredHandle { handle ->
+                handle.upsertNoteContent(path, text)
+            }
         }
     }
 
@@ -167,7 +262,9 @@ internal class VaultRepository(
         withContext(Dispatchers.IO) {
             queryMutex.withLock {
                 try {
-                    vault?.resolveLink(sourcePath, rawTarget)?.resolvedPath
+                    withAcquiredHandle { handle ->
+                        handle.resolveLink(sourcePath, rawTarget).resolvedPath
+                    }
                 } catch (_: Exception) {
                     null
                 }
@@ -177,7 +274,9 @@ internal class VaultRepository(
     suspend fun readNote(path: String): String? = withContext(Dispatchers.IO) {
         queryMutex.withLock {
             try {
-                vault?.readNote(path)
+                withAcquiredHandle { handle ->
+                    handle.readNote(path)
+                }
             } catch (_: Exception) {
                 null
             }
@@ -187,78 +286,90 @@ internal class VaultRepository(
     suspend fun quickOpen(query: String, limit: Int = 50): List<QuickRow> =
         withContext(Dispatchers.IO) {
             queryMutex.withLock {
-                vault?.quickOpen(query, limit.toUInt())?.map { hit ->
-                    QuickRow(
-                        path = hit.path,
-                        title = hit.title,
-                        titleMatches = hit.titleMatches.mapNotNull { range ->
-                            range.length.toInt().takeIf { it > 0 }?.let {
-                                range.start.toInt() until range.start.toInt() + it
-                            }
-                        },
-                        pathMatches = hit.pathMatches.mapNotNull { range ->
-                            range.length.toInt().takeIf { it > 0 }?.let {
-                                range.start.toInt() until range.start.toInt() + it
-                            }
-                        },
-                    )
+                withAcquiredHandle { handle ->
+                    handle.quickOpen(query, limit.toUInt()).map { hit ->
+                        QuickRow(
+                            path = hit.path,
+                            title = hit.title,
+                            titleMatches = hit.titleMatches.mapNotNull { range ->
+                                range.length.toInt().takeIf { it > 0 }?.let {
+                                    range.start.toInt() until range.start.toInt() + it
+                                }
+                            },
+                            pathMatches = hit.pathMatches.mapNotNull { range ->
+                                range.length.toInt().takeIf { it > 0 }?.let {
+                                    range.start.toInt() until range.start.toInt() + it
+                                }
+                            },
+                        )
+                    }
                 } ?: emptyList()
             }
         }
 
     suspend fun search(query: String, cancellation: SearchCancellation): List<SearchRow> =
         withContext(Dispatchers.IO) {
-            val handle = vault ?: return@withContext emptyList()
-            handle.search(query, 8u, cancellation).map { result ->
-                SearchRow(
-                    path = result.path,
-                    title = result.title,
-                    count = result.count.toInt(),
-                    matches = result.matches.map { matched ->
-                        SearchSnippet(
-                            start = matched.start.toInt(),
-                            length = matched.length.toInt(),
-                            snippet = matched.snippet,
-                            snippetStart = matched.snippetStart.toInt(),
-                        )
-                    },
-                )
-            }
+            if (closed) return@withContext emptyList()
+            val holder = managed ?: return@withContext emptyList()
+            // Rust search acquires a read lock; acquire/release guards against concurrent close().
+            withAcquiredHandle(holder) { handle ->
+                handle.search(query, 8u, cancellation).map { result ->
+                    SearchRow(
+                        path = result.path,
+                        title = result.title,
+                        count = result.count.toInt(),
+                        matches = result.matches.map { matched ->
+                            SearchSnippet(
+                                start = matched.start.toInt(),
+                                length = matched.length.toInt(),
+                                snippet = matched.snippet,
+                                snippetStart = matched.snippetStart.toInt(),
+                            )
+                        },
+                    )
+                }
+            } ?: emptyList()
         }
 
     suspend fun backlinks(path: String): List<BacklinkRow> = withContext(Dispatchers.IO) {
         queryMutex.withLock {
-            vault?.backlinks(path)?.map { link ->
-                BacklinkRow(
-                    source = link.source,
-                    title = titleFor(link.source),
-                    line = link.line.toInt(),
-                    context = link.context,
-                    inDiagram = link.inDiagram,
-                    embed = link.embed,
-                    startUtf16 = link.startUtf16.toInt(),
-                    lengthUtf16 = link.lengthUtf16.toInt(),
-                )
+            withAcquiredHandle { handle ->
+                handle.backlinks(path).map { link ->
+                    BacklinkRow(
+                        source = link.source,
+                        title = titleFor(link.source),
+                        line = link.line.toInt(),
+                        context = link.context,
+                        inDiagram = link.inDiagram,
+                        embed = link.embed,
+                        startUtf16 = link.startUtf16.toInt(),
+                        lengthUtf16 = link.lengthUtf16.toInt(),
+                    )
+                }
             } ?: emptyList()
         }
     }
 
     suspend fun tags(): List<TagRow> = withContext(Dispatchers.IO) {
         queryMutex.withLock {
-            vault?.tags()?.map { summary ->
-                TagRow(
-                    tag = summary.tag,
-                    raw = summary.raw,
-                    count = summary.count.toInt(),
-                    notes = summary.notes,
-                )
+            withAcquiredHandle { handle ->
+                handle.tags().map { summary ->
+                    TagRow(
+                        tag = summary.tag,
+                        raw = summary.raw,
+                        count = summary.count.toInt(),
+                        notes = summary.notes,
+                    )
+                }
             } ?: emptyList()
         }
     }
 
     suspend fun notesWithTag(tag: String): List<TagNoteRow> = withContext(Dispatchers.IO) {
         queryMutex.withLock {
-            vault?.notesWithTag(tag)?.map { path -> TagNoteRow(path, titleFor(path)) } ?: emptyList()
+            withAcquiredHandle { handle ->
+                handle.notesWithTag(tag).map { path -> TagNoteRow(path, titleFor(path)) }
+            } ?: emptyList()
         }
     }
 
@@ -272,16 +383,18 @@ internal class VaultRepository(
         size: Double,
     ): EmbedContentInfo? = withContext(Dispatchers.IO) {
         queryMutex.withLock {
-            vault?.resolveEmbed(
-                sourcePath = sourcePath,
-                rawTarget = target,
-                heading = heading,
-                alias = alias,
-                ancestors = ancestors,
-                maxDepth = 8u,
-                width = width,
-                size = size,
-            )
+            withAcquiredHandle { handle ->
+                handle.resolveEmbed(
+                    sourcePath = sourcePath,
+                    rawTarget = target,
+                    heading = heading,
+                    alias = alias,
+                    ancestors = ancestors,
+                    maxDepth = 8u,
+                    width = width,
+                    size = size,
+                )
+            }
         }
     }
 
@@ -290,7 +403,11 @@ internal class VaultRepository(
         target: String,
         heading: String?,
     ): SourceLinkResolutionInfo? = withContext(Dispatchers.IO) {
-        queryMutex.withLock { vault?.resolveWikiSourceLink(source, target, heading, false) }
+        queryMutex.withLock {
+            withAcquiredHandle { handle ->
+                handle.resolveWikiSourceLink(source, target, heading, false)
+            }
+        }
     }
 
     suspend fun createNote(parent: String, name: String): TreeEntry? = mutate { handle ->
@@ -355,7 +472,9 @@ internal class VaultRepository(
     }
 
     suspend fun resolveDeleteTarget(entry: TreeEntry): String? = withContext(Dispatchers.IO) {
-        queryMutex.withLock { vault?.resolveTrashTarget(entry.path) }
+        queryMutex.withLock {
+            withAcquiredHandle { handle -> handle.resolveTrashTarget(entry.path) }
+        }
     }
 
     suspend fun deleteEntry(entry: TreeEntry, confirmedPath: String): Boolean = mutate { handle ->
@@ -377,13 +496,16 @@ internal class VaultRepository(
 
     private suspend fun <T> mutate(change: (VaultHandle) -> T): T? = withContext(Dispatchers.IO) {
         lifecycleMutex.withLock {
+            if (closed) return@withLock null
             queryMutex.withLock query@{
-                val handle = vault ?: return@query null
-                change(handle).also {
-                    _tree.value = entries.values.sortedWith(
-                        compareBy<TreeEntry> { !it.directory }.thenBy { it.path.lowercase() },
-                    )
-                    onVaultMutated()
+                val holder = managed ?: return@query null
+                withAcquiredHandle(holder) { handle ->
+                    change(handle).also {
+                        _tree.value = entries.values.sortedWith(
+                            compareBy<TreeEntry> { !it.directory }.thenBy { it.path.lowercase() },
+                        )
+                        onVaultMutated()
+                    }
                 }
             }
         }
@@ -394,19 +516,27 @@ internal class VaultRepository(
             ?: path.substringAfterLast('/').substringBeforeLast('.')
 
     override fun close() {
+        if (closed) return
+        closed = true
         vaultPath?.let(unregisterActiveVault)
         vaultGeneration.incrementAndGet()
-        stopScan()
-        try {
-            vault?.stopWatching()
-            vault?.close()
-        } catch (_: Exception) {
-            Unit
-        }
-        vault = null
+        val holder = managed
+        val activeScan = scanJob
+        scanJob = null
+        managed = null
         vaultPath = null
         entries.clear()
-        scope.cancel()
+        holder?.retire()
+        activeScan?.cancel()
+        closeScope.launch(NonCancellable) {
+            withTimeoutOrNull(3_000L) { activeScan?.join() }
+            lifecycleMutex.withLock {
+                queryMutex.withLock {
+                    holder?.retire()
+                }
+            }
+            scope.cancel()
+        }
     }
 }
 

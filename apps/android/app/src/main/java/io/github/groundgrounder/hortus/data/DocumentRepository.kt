@@ -16,13 +16,16 @@ import io.github.groundgrounder.hortus.core.model.NoteContent
 import io.github.groundgrounder.hortus.core.model.OutlineRow
 import io.github.groundgrounder.hortus.core.model.ReadingModelDecoder
 import io.github.groundgrounder.hortus.core.model.buildReaderItems
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 统一串行持有 DocumentSession，负责开关文档、按宽度重排、增量更新、落盘与只读预览。
@@ -36,18 +39,28 @@ internal class DocumentRepository(
 ) : AutoCloseable {
     private val appContext = context.applicationContext
     private val sessionMutex = Mutex()
+    private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val tabs = mutableMapOf<String, DocumentSession>()
+    private val initialIssues = ConcurrentHashMap<String, DocumentIssue>()
     private var preview: DocumentSession? = null
     private var document: DocumentSession? = null
+    @Volatile
     private var notePath: String? = null
+    @Volatile
+    private var closed: Boolean = false
 
     val currentPath: String? get() = notePath
+
+    fun initialIssue(path: String): DocumentIssue = initialIssues[path] ?: DocumentIssue.NONE
 
     // The preview session analyzes drafts without changing the save session's
     // disk baseline or publishing uncommitted text to readers and the index.
     suspend fun openEditorDocument(vaultRoot: String, path: String): DocumentSession =
-        sessionMutex.withLock { openDocumentSession(vaultRoot, path) }
+        sessionMutex.withLock {
+            check(!closed) { "document.repository_closed" }
+            openDocumentSession(vaultRoot, path)
+        }
 
     suspend fun openNote(
         vaultRoot: String,
@@ -57,6 +70,7 @@ internal class DocumentRepository(
         activate: Boolean = true,
     ): NoteContent = withContext(Dispatchers.IO) {
         sessionMutex.withLock {
+            check(!closed) { "document.repository_closed" }
             val existing = tabs[path]
             val session = existing ?: openDocumentSession(vaultRoot, path)
             val content = try {
@@ -88,6 +102,7 @@ internal class DocumentRepository(
         bodySize: Float,
     ): NoteContent {
         val initial = session.initial()
+        initialIssues[path] = initial.issue
         val wire: ReadingModel = DebugProbes.traceMainThread("readingModel") {
             session.readingModel()
         }
@@ -267,10 +282,39 @@ internal class DocumentRepository(
         }
     }
 
-    suspend fun acceptExternal(revision: Long) = withContext(Dispatchers.IO) {
+    suspend fun acceptExternal(revision: Long): Boolean = withContext(Dispatchers.IO) {
         sessionMutex.withLock {
-            document?.acceptExternal(revision.toULong())
-            Unit
+            val session = document ?: return@withLock false
+            val update = session.acceptExternal(revision.toULong())
+            update.issue == DocumentIssue.NONE
+        }
+    }
+
+    suspend fun recoverDraft(restore: Boolean): DocumentUpdate? = withContext(Dispatchers.IO) {
+        sessionMutex.withLock {
+            if (closed) return@withLock null
+            val session = document ?: return@withLock null
+            val update = session.recover(restore)
+            notePath?.let { initialIssues[it] = update.issue }
+            update
+        }
+    }
+
+    suspend fun prepareClose(
+        text: String?,
+        temporary: String,
+        writeNote: Boolean,
+    ): DocumentUpdate? = withContext(Dispatchers.IO) {
+        sessionMutex.withLock {
+            if (closed) return@withLock null
+            val session = document ?: return@withLock null
+            if (text != null) {
+                val current = session.snapshot().text
+                if (current != text) {
+                    session.replace(0uL, current.length.toULong(), text)
+                }
+            }
+            session.prepareClose(temporary, writeNote)
         }
     }
 
@@ -300,6 +344,7 @@ internal class DocumentRepository(
         activeVaultPath: String?,
     ): NoteContent = withContext(Dispatchers.IO) {
         sessionMutex.withLock {
+            check(!closed) { "document.repository_closed" }
             preview?.close()
             preview = null
             val directory = File(appContext.cacheDir, "external-preview").apply {
@@ -330,6 +375,7 @@ internal class DocumentRepository(
     suspend fun closeTab(path: String) = withContext(Dispatchers.IO) {
         sessionMutex.withLock {
             tabs.remove(path)?.close()
+            initialIssues.remove(path)
             if (notePath == path) {
                 notePath = null
                 document = null
@@ -340,6 +386,7 @@ internal class DocumentRepository(
     private fun closeDocumentLocked() {
         tabs.values.forEach { runCatching { it.close() } }
         tabs.clear()
+        initialIssues.clear()
         runCatching { preview?.close() }
         preview = null
         document = null
@@ -347,13 +394,13 @@ internal class DocumentRepository(
     }
 
     override fun close() {
-        runBlocking {
-            withTimeoutOrNull(3_000L) {
-                sessionMutex.withLock {
-                    closeDocumentLocked()
-                }
-            } ?: closeDocumentLocked()
+        if (closed) return
+        closed = true
+        closeScope.launch(NonCancellable) {
+            sessionMutex.withLock {
+                closeDocumentLocked()
+            }
+            cleanupExternalPreview()
         }
-        cleanupExternalPreview()
     }
 }

@@ -75,6 +75,7 @@ import io.github.groundgrounder.hortus.core.settings.ReaderFont
 import io.github.groundgrounder.hortus.core.model.TextItem
 import io.github.groundgrounder.hortus.core.model.TextLink
 import io.github.groundgrounder.hortus.core.model.TextTag
+import io.github.groundgrounder.hortus.reader.editor.EditorHeavyDocPolicy
 import io.github.groundgrounder.hortus.reader.editor.PlainTextStyles
 import io.github.groundgrounder.hortus.reader.editor.PlainToken
 import io.github.groundgrounder.hortus.reader.editor.syntaxTokenColor
@@ -254,6 +255,12 @@ internal class ReaderTextView(context: Context) : TextView(context) {
             if (item.quote) palette.mutedArgb else palette.textArgb,
         )
         setLineSpacing(0f, if (item.code) 1.18f else typography.spacing)
+        val desiredBreakStrategy = if (EditorHeavyDocPolicy.isLongLine(item.text.length)) {
+            android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE
+        } else {
+            android.graphics.text.LineBreaker.BREAK_STRATEGY_HIGH_QUALITY
+        }
+        if (breakStrategy != desiredBreakStrategy) breakStrategy = desiredBreakStrategy
         if (appliedSpannable !== spannable) {
             appliedSpannable = spannable
             setText(spannable, BufferType.SPANNABLE)

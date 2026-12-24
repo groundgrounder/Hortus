@@ -164,6 +164,11 @@ internal object SceneTextMetrics {
         }
     }
 
+    internal fun clear() {
+        synchronized(scalesLock) { scales.clear() }
+        synchronized(paintsLock) { paints.clear() }
+    }
+
     internal fun cacheSizes(): Pair<Int, Int> {
         val s = synchronized(scalesLock) { scales.size }
         val p = synchronized(paintsLock) { paints.size }

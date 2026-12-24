@@ -16,10 +16,12 @@ import android.text.style.ReplacementSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
+import android.text.style.UnderlineSpan
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,9 +48,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.groundgrounder.hortus.DebugProbes
@@ -63,12 +69,16 @@ import io.github.groundgrounder.hortus.core.model.MASK_LINK
 import io.github.groundgrounder.hortus.core.model.MASK_QUOTE
 import io.github.groundgrounder.hortus.core.model.MASK_STRIKE
 import io.github.groundgrounder.hortus.core.model.MASK_STRONG
+import io.github.groundgrounder.hortus.core.model.TextLink
+import io.github.groundgrounder.hortus.reader.editor.EditorHeavyDocPolicy
 import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.toArgbCompat
 import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 import io.github.groundgrounder.hortus.reader.render.PreparedMath
 import io.github.groundgrounder.hortus.reader.render.mathInlinePadding
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -131,6 +141,7 @@ internal fun TableBlockView(
     palette: ReaderPalette,
     renderBridge: ItemRenderBridge,
     notePath: String,
+    onLink: (TextLink) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -139,6 +150,9 @@ internal fun TableBlockView(
     val tableFontSize = bodySizePx * 0.94f
     val mathResults = remember(media.blockId, media.displayStart, tableFontSize) {
         mutableStateMapOf<String, MathRenderResult>()
+    }
+    var cellLinks by remember(media.blockId, media.displayStart, media.cells) {
+        mutableStateOf<List<List<TextLink>>>(emptyList())
     }
     LaunchedEffect(media.blockId, media.columns, media.cells, tableFontSize) {
         val formulas = media.cells.flatMap { it.math }
@@ -149,9 +163,17 @@ internal fun TableBlockView(
                 values.getOrNull(index)?.let { mathResults[cellMathKey(formula)] = it }
             }
         }
+        val hasLinkRuns = media.cells.any { cell -> cell.runs.any { it.mask.toInt() and MASK_LINK != 0 } }
+        cellLinks = if (hasLinkRuns) {
+            withContext(Dispatchers.Default) {
+                TableCellLinks.extractAll(media)
+            }
+        } else {
+            emptyList()
+        }
     }
-    val prepared = remember(media, contentWidth, palette, tableFontSize, mathResults.size, density) {
-        buildTable(media, tableFontSize, palette, density, mathResults)
+    val prepared = remember(media, contentWidth, palette, tableFontSize, mathResults.size, cellLinks, density) {
+        buildTable(media, tableFontSize, palette, density, mathResults, cellLinks)
     }
     val failures = media.cells.flatMap { cell ->
         cell.math.mapNotNull { formula ->
@@ -175,11 +197,34 @@ internal fun TableBlockView(
     val needsHorizontalScroll = totalTableWidthPx > contentWidth.toFloat()
     val tableWidthDp = with(composeDensity) { max(contentWidth.toFloat(), totalTableWidthPx).toDp() }
     val tableHeightDp = with(composeDensity) { prepared.totalHeight.toDp() }
+    val accessibilityLinks = remember(media.cells, cellLinks) {
+        buildList {
+            cellLinks.forEachIndexed { cellIndex, links ->
+                val text = media.cells.getOrNull(cellIndex)?.text.orEmpty()
+                for (link in links) {
+                    val label = text.substring(
+                        link.start.coerceIn(0, text.length),
+                        link.end.coerceIn(0, text.length),
+                    ).ifBlank { link.alias ?: link.target }
+                    if (label.isNotBlank()) {
+                        add(
+                            CustomAccessibilityAction(label) {
+                                onLink(link)
+                                true
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
     val scrollContainerModifier = if (needsHorizontalScroll) {
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
     } else {
         Modifier.fillMaxWidth()
     }
+    val columnsFloat = remember(media.columns) { media.columns.map { it.toFloat() } }
+    val alignmentsInt = remember(media.alignments) { media.alignments.map { it.toInt() } }
     val tableShape = RoundedCornerShape(11.dp)
     Column(modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Box(
@@ -189,11 +234,48 @@ internal fun TableBlockView(
                 .clip(tableShape),
         ) {
             Canvas(
-                if (needsHorizontalScroll) {
+                (if (needsHorizontalScroll) {
                     Modifier.requiredWidth(tableWidthDp).height(tableHeightDp)
                 } else {
                     Modifier.fillMaxWidth().height(tableHeightDp)
-                },
+                })
+                    .semantics {
+                        if (accessibilityLinks.isNotEmpty()) {
+                            customActions = accessibilityLinks
+                        }
+                    }
+                    .pointerInput(prepared, media, cellLinks, density) {
+                        if (cellLinks.isEmpty()) return@pointerInput
+                        detectTapGestures { pos ->
+                            val colCount = columnsFloat.size
+                            if (colCount <= 0) return@detectTapGestures
+                            val cellHit = TableCellLinks.hitTestCell(
+                                x = pos.x,
+                                y = pos.y,
+                                columns = columnsFloat,
+                                rowHeights = prepared.rowHeights,
+                                alignments = alignmentsInt,
+                                layoutWidthAt = { row, col ->
+                                    prepared.layouts.getOrNull(row * colCount + col)?.width?.toFloat()
+                                },
+                                paddingX = 10f * density,
+                                paddingY = 8f * density,
+                            ) ?: return@detectTapGestures
+                            val cellIndex = cellHit.row * colCount + cellHit.column
+                            val links = cellLinks.getOrNull(cellIndex)?.takeIf { it.isNotEmpty() }
+                                ?: return@detectTapGestures
+                            val layout = prepared.layouts.getOrNull(cellIndex) ?: return@detectTapGestures
+                            val line = layout.getLineForVertical(cellHit.localY.toInt().coerceIn(0, (layout.height - 1).coerceAtLeast(0)))
+                            if (cellHit.localX < layout.getLineLeft(line) - 2f ||
+                                cellHit.localX > layout.getLineRight(line) + 2f
+                            ) {
+                                return@detectTapGestures
+                            }
+                            val offset = layout.getOffsetForHorizontal(line, cellHit.localX)
+                            val hitLink = links.firstOrNull { offset >= it.start && offset < it.end } ?: return@detectTapGestures
+                            onLink(hitLink)
+                        }
+                    },
             ) {
                 drawIntoCanvas { canvas ->
                     drawTable(
@@ -273,6 +355,7 @@ internal fun buildTable(
     palette: ReaderPalette,
     density: Float,
     math: Map<String, MathRenderResult>,
+    cellLinks: List<List<TextLink>> = emptyList(),
 ): TableLayout {
     val columns = media.columns.map { it.toFloat() }
     val rows = max(1, media.rows.toInt())
@@ -280,7 +363,8 @@ internal fun buildTable(
     val rowHeights = FloatArray(rows)
     for (row in 0 until rows) {
         for (column in columns.indices) {
-            val cell = media.cells.getOrNull(row * columns.size + column)
+            val cellIndex = row * columns.size + column
+            val cell = media.cells.getOrNull(cellIndex)
             val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 textSize = size
                 color = palette.textArgb
@@ -293,6 +377,13 @@ internal fun buildTable(
             }
             for (run in cell?.runs.orEmpty()) {
                 applyCellRun(spannable, run, text.length, palette)
+            }
+            for (link in cellLinks.getOrNull(cellIndex).orEmpty()) {
+                val start = link.start.coerceIn(0, text.length)
+                val end = link.end.coerceIn(start, text.length)
+                if (end > start) {
+                    spannable.setSpan(UnderlineSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
             }
             for (formula in cell?.math.orEmpty()) {
                 val local = formula.displayStart.toInt()
@@ -311,7 +402,13 @@ internal fun buildTable(
                 .obtain(spannable, 0, spannable.length, paint, width)
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL)
                 .setIncludePad(true)
-                .setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_HIGH_QUALITY)
+                .setBreakStrategy(
+                    if (EditorHeavyDocPolicy.isLongLine(text.length)) {
+                        android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE
+                    } else {
+                        android.graphics.text.LineBreaker.BREAK_STRATEGY_HIGH_QUALITY
+                    },
+                )
                 .setTextDirection(TextDirectionHeuristics.FIRSTSTRONG_LTR)
                 .setLineSpacing(0f, 1.22f)
                 .build()

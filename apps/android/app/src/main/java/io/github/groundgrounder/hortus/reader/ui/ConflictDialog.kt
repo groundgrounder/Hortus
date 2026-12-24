@@ -18,6 +18,24 @@ internal fun ConflictDialog(
 ) {
     if (!edit.active) return
     val issue = edit.issue
+    if (issue == "recovery") {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text(stringResource(R.string.editor_recovery_title)) },
+            text = { Text(stringResource(R.string.editor_recovery_body)) },
+            confirmButton = {
+                TextButton(onClick = { viewModel.recoverDraft(true) }, enabled = !edit.saving) {
+                    Text(stringResource(R.string.editor_recovery_restore))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.recoverDraft(false) }, enabled = !edit.saving) {
+                    Text(stringResource(R.string.editor_recovery_discard))
+                }
+            },
+        )
+        return
+    }
     if (issue != "conflict" && issue != "missing") return
     val missing = issue == "missing"
     AlertDialog(

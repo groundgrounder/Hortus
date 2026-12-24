@@ -82,6 +82,7 @@ internal fun ReaderItemView(
             palette = palette,
             renderBridge = renderBridge,
             notePath = notePath,
+            onLink = { callbacks.onLink(it, notePath, engineText) },
             modifier = modifier,
         )
         is ImageItem -> ImageBlockView(

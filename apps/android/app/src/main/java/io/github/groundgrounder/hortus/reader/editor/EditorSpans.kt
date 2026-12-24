@@ -18,7 +18,6 @@ import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.render.SceneRenderer
 import io.github.groundgrounder.hortus.reader.render.previewDrawZoom
 import io.github.groundgrounder.hortus.reader.ui.TableLayout
-import io.github.groundgrounder.hortus.reader.ui.buildTable
 import io.github.groundgrounder.hortus.reader.ui.drawTable
 import io.github.groundgrounder.hortus.reader.ui.headingScale
 import kotlin.math.ceil
@@ -446,27 +445,39 @@ internal class MediaSpan(
     private val unitScale: Float = 1f,
     private val blockPaddingPx: Int = 0,
     private val palette: ReaderPalette? = null,
-    bodySize: Float = 0f,
     private val density: Float = 1f,
+    private val tableSummaryLabel: ((Int, Int) -> String)? = null,
 ) : ReplacementSpan(), EditorSpan {
-    private val tableLayout: TableLayout? = if (preview is EditorPreview.Table && palette != null && bodySize > 0f) {
-        buildTable(preview.media, bodySize * 0.94f, palette, density, preview.math)
+    private val tableLayout: TableLayout? = (preview as? EditorPreview.Table)?.tableLayout
+    private val summaryText: String? = if (preview is EditorPreview.Table && preview.isSummary) {
+        val rows = preview.media.rows.toInt()
+        val cols = preview.media.columns.size
+        tableSummaryLabel?.invoke(rows, cols) ?: "$rows × $cols"
     } else {
         null
+    }
+    private val summaryHeightPx: Float = if (summaryText != null) {
+        (40f * density).coerceAtLeast(32f)
+    } else {
+        0f
     }
     private val width: Float = when (preview) {
         is EditorPreview.Math -> preview.prepared?.width ?: 1f
         is EditorPreview.Diagram -> preview.scene.width.toFloat()
         is EditorPreview.Image -> preview.bitmap.width.toFloat()
-        is EditorPreview.Table -> tableLayout?.totalWidth ?: 1f
+        is EditorPreview.Table -> if (preview.isSummary) availableWidth.toFloat() else tableLayout?.totalWidth ?: 1f
     }.coerceAtLeast(1f)
     private val height: Float = when (preview) {
         is EditorPreview.Math -> preview.prepared?.height ?: 1f
         is EditorPreview.Diagram -> preview.scene.height.toFloat()
         is EditorPreview.Image -> preview.bitmap.height.toFloat()
-        is EditorPreview.Table -> tableLayout?.totalHeight ?: 1f
+        is EditorPreview.Table -> if (preview.isSummary) summaryHeightPx else tableLayout?.totalHeight ?: 1f
     }.coerceAtLeast(1f)
-    val drawScale: Float = mediaDrawScale(preview, width, availableWidth, unitScale)
+    val drawScale: Float = if (preview is EditorPreview.Table && preview.isSummary) {
+        1f
+    } else {
+        mediaDrawScale(preview, width, availableWidth, unitScale)
+    }
     private val descent = (preview as? EditorPreview.Math)?.prepared?.descent?.times(drawScale) ?: 0f
 
     override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
@@ -521,8 +532,33 @@ internal class MediaSpan(
                 canvas.restore()
             }
             is EditorPreview.Table -> {
-                val layout = tableLayout ?: return
                 val colors = palette ?: return
+                if (preview.isSummary) {
+                    val label = summaryText ?: return
+                    val rect = RectF(x, topY, x + availableWidth, topY + summaryHeightPx)
+                    val corner = 10f * density
+                    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = colors.codeBackgroundArgb
+                        style = Paint.Style.FILL
+                    }
+                    val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = colors.ruleArgb
+                        style = Paint.Style.STROKE
+                        strokeWidth = maxOf(1f, density)
+                    }
+                    val labelPaint = Paint(paint).apply {
+                        isAntiAlias = true
+                        color = colors.mutedArgb
+                        textSize = paint.textSize * 0.88f
+                    }
+                    canvas.drawRoundRect(rect, corner, corner, fillPaint)
+                    canvas.drawRoundRect(rect, corner, corner, borderPaint)
+                    val fm = labelPaint.fontMetrics
+                    val baseline = rect.centerY() - (fm.ascent + fm.descent) * 0.5f
+                    canvas.drawText(label, rect.left + 14f * density, baseline, labelPaint)
+                    return
+                }
+                val layout = tableLayout ?: return
                 val drawWidth = if (drawScale < 1f) width else maxOf(width, availableWidth.toFloat())
                 canvas.save()
                 canvas.translate(x, topY)

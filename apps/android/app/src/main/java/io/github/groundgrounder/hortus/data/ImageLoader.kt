@@ -13,14 +13,107 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+internal data class BitmapDecodePlan(
+    val sampleSize: Int,
+    val outputWidth: Int,
+    val outputHeight: Int,
+)
 
 internal object ImageLoader {
-    private val cache = object : LruCache<String, LoadedImage>(64 * 1024 * 1024) {
+    internal const val MAX_IMAGE_DIMENSION_PX = 4096
+    internal const val MAX_IMAGE_PIXELS = 8L * 1024L * 1024L
+    private const val MIN_CACHE_BYTES = 16L * 1024L * 1024L
+    private const val MAX_CACHE_BYTES = 48L * 1024L * 1024L
+    private const val DEFAULT_CACHE_BYTES = 32 * 1024 * 1024
+
+    private val cache = object : LruCache<String, LoadedImage>(DEFAULT_CACHE_BYTES) {
         override fun sizeOf(key: String, value: LoadedImage): Int =
             value.bitmap?.allocationByteCount ?: 1
+    }
+
+    internal fun computeCacheBudgetBytes(memoryClassMb: Int): Int {
+        val raw = memoryClassMb.coerceAtLeast(32).toLong() * 1024L * 1024L / 8L
+        return raw.coerceIn(MIN_CACHE_BYTES, MAX_CACHE_BYTES).toInt()
+    }
+
+    fun configureMemoryClass(memoryClassMb: Int) {
+        cache.resize(computeCacheBudgetBytes(memoryClassMb))
+    }
+
+    internal fun isPixelCountAllowed(
+        width: Int,
+        height: Int,
+        maxDimension: Int = MAX_IMAGE_DIMENSION_PX,
+        maxPixels: Long = MAX_IMAGE_PIXELS,
+    ): Boolean {
+        if (width <= 0 || height <= 0) return false
+        if (width > maxDimension || height > maxDimension) return false
+        return width.toLong() * height.toLong() <= maxPixels
+    }
+
+    internal fun computeSvgOutputSize(
+        docWidth: Float,
+        docHeight: Float,
+        targetWidthPx: Int,
+        maxDimension: Int = MAX_IMAGE_DIMENSION_PX,
+        maxPixels: Long = MAX_IMAGE_PIXELS,
+    ): Pair<Int, Int>? {
+        if (!docWidth.isFinite() || !docHeight.isFinite() || docWidth <= 0f || docHeight <= 0f) {
+            return null
+        }
+        var scale = targetWidthPx.coerceAtLeast(1).toDouble() / docWidth.toDouble()
+        if (docWidth * scale > maxDimension) scale = maxDimension.toDouble() / docWidth.toDouble()
+        if (docHeight * scale > maxDimension) scale = min(scale, maxDimension.toDouble() / docHeight.toDouble())
+        val rawPixels = (docWidth * scale) * (docHeight * scale)
+        if (rawPixels > maxPixels.toDouble()) {
+            scale *= sqrt(maxPixels.toDouble() / rawPixels)
+        }
+        val outWidth = max(1, floor(docWidth * scale).toInt())
+        val outHeight = max(1, floor(docHeight * scale).toInt())
+        if (!isPixelCountAllowed(outWidth, outHeight, maxDimension, maxPixels)) return null
+        return outWidth to outHeight
+    }
+
+    internal fun computeBitmapDecodePlan(
+        srcWidth: Int,
+        srcHeight: Int,
+        targetWidthPx: Int,
+        maxDimension: Int = MAX_IMAGE_DIMENSION_PX,
+        maxPixels: Long = MAX_IMAGE_PIXELS,
+    ): BitmapDecodePlan? {
+        if (srcWidth <= 0 || srcHeight <= 0) return null
+        val target = targetWidthPx.coerceAtLeast(1)
+        var sample = 1
+        while (srcWidth / (sample * 2) >= target && srcHeight / (sample * 2) >= 1) {
+            sample *= 2
+        }
+        // Keep the decoded buffer within both side and total-pixel budgets before allocation.
+        while (sample < (1 shl 20)) {
+            val sampledW = max(1, (srcWidth + sample - 1) / sample)
+            val sampledH = max(1, (srcHeight + sample - 1) / sample)
+            if (isPixelCountAllowed(sampledW, sampledH, maxDimension, maxPixels)) break
+            sample *= 2
+        }
+        val sampledW = max(1, (srcWidth + sample - 1) / sample)
+        val sampledH = max(1, (srcHeight + sample - 1) / sample)
+        if (!isPixelCountAllowed(sampledW, sampledH, maxDimension, maxPixels)) return null
+        var scale = min(1.0, target.toDouble() / sampledW.toDouble())
+        if (sampledW * scale > maxDimension) scale = min(scale, maxDimension.toDouble() / sampledW.toDouble())
+        if (sampledH * scale > maxDimension) scale = min(scale, maxDimension.toDouble() / sampledH.toDouble())
+        val outPixels = (sampledW * scale) * (sampledH * scale)
+        if (outPixels > maxPixels.toDouble()) {
+            scale *= sqrt(maxPixels.toDouble() / outPixels)
+        }
+        val outW = max(1, floor(sampledW * scale).toInt())
+        val outH = max(1, floor(sampledH * scale).toInt())
+        if (!isPixelCountAllowed(outW, outH, maxDimension, maxPixels)) return null
+        return BitmapDecodePlan(sample, outW, outH)
     }
 
     @Suppress("DEPRECATION")
@@ -74,12 +167,8 @@ internal object ImageLoader {
             if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) {
                 return LoadedImage(null, 0, 0, 0, 0, "image.decode_failed")
             }
-            val scale = target / width
-            val outWidth = max(1, (width * scale).roundToInt())
-            val outHeight = max(1, (height * scale).roundToInt())
-            if (outWidth > 8192 || outHeight > 8192) {
-                return LoadedImage(null, 0, 0, 0, 0, "image.too_large")
-            }
+            val (outWidth, outHeight) = computeSvgOutputSize(width, height, target)
+                ?: return LoadedImage(null, 0, 0, width.roundToInt(), height.roundToInt(), "image.too_large")
             val bitmap = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
             canvas.scale(outWidth / width, outHeight / height)
@@ -92,6 +181,8 @@ internal object ImageLoader {
                 height.roundToInt(),
                 "",
             )
+        } catch (_: OutOfMemoryError) {
+            LoadedImage(null, 0, 0, 0, 0, "image.too_large")
         } catch (_: Exception) {
             LoadedImage(null, 0, 0, 0, 0, "image.svg_unsupported")
         }
@@ -104,19 +195,16 @@ internal object ImageLoader {
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
                 return LoadedImage(null, 0, 0, 0, 0, "image.decode_failed")
             }
-            var sample = 1
-            while (bounds.outWidth / (sample * 2) >= target && bounds.outHeight / (sample * 2) >= 1) {
-                sample *= 2
-            }
+            val plan = computeBitmapDecodePlan(bounds.outWidth, bounds.outHeight, target)
+                ?: return LoadedImage(null, 0, 0, bounds.outWidth, bounds.outHeight, "image.too_large")
             val options = BitmapFactory.Options().apply {
-                inSampleSize = sample
+                inSampleSize = plan.sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             val decoded = BitmapFactory.decodeFile(path, options)
                 ?: return LoadedImage(null, 0, 0, 0, 0, "image.decode_failed")
-            val scale = min(1f, target.toFloat() / decoded.width)
-            val outWidth = max(1, (decoded.width * scale).roundToInt())
-            val outHeight = max(1, (decoded.height * scale).roundToInt())
+            val outWidth = min(plan.outputWidth, decoded.width).coerceAtLeast(1)
+            val outHeight = min(plan.outputHeight, decoded.height).coerceAtLeast(1)
             val bitmap = if (outWidth == decoded.width && outHeight == decoded.height) {
                 decoded
             } else {
@@ -132,6 +220,8 @@ internal object ImageLoader {
                 bounds.outHeight,
                 "",
             )
+        } catch (_: OutOfMemoryError) {
+            LoadedImage(null, 0, 0, 0, 0, "image.too_large")
         } catch (_: Exception) {
             LoadedImage(null, 0, 0, 0, 0, "image.decode_failed")
         }

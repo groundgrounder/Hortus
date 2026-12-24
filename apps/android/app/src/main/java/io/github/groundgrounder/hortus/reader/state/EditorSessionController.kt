@@ -26,6 +26,32 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal enum class ExternalRefreshDecision { APPLY, KEEP_CONFLICT, IGNORE }
+
+internal fun mapDocumentIssueToEditorIssue(issue: DocumentIssue): String? = when (issue) {
+    DocumentIssue.CONFLICT -> "conflict"
+    DocumentIssue.MISSING -> "missing"
+    DocumentIssue.RECOVERY -> "recovery"
+    DocumentIssue.SAVE_FAILED -> "save_failed"
+    DocumentIssue.NONE -> null
+}
+
+internal fun decideExternalRefresh(
+    stillActive: Boolean,
+    sameSession: Boolean,
+    expectedGeneration: Long,
+    currentGeneration: Long,
+    accepted: Boolean,
+    dirty: Boolean,
+    composing: Boolean,
+): ExternalRefreshDecision {
+    if (!stillActive || !sameSession) return ExternalRefreshDecision.IGNORE
+    if (!accepted || currentGeneration != expectedGeneration || dirty || composing) {
+        return ExternalRefreshDecision.KEEP_CONFLICT
+    }
+    return ExternalRefreshDecision.APPLY
+}
+
 /**
  * 独立管理纯文本轻编辑状态机、单飞 saveMutex 保存队列、自动保存与冲突处理。
  */
@@ -43,15 +69,19 @@ internal class EditorSessionController(
     private var activeSaveJob: Job? = null
     @Volatile
     private var pendingAutoSaveAfterComposition = false
+    @Volatile
+    private var draftGenerationCounter: Long = 0L
 
     private val _editState = MutableStateFlow(EditState())
     val editState: StateFlow<EditState> = _editState.asStateFlow()
 
     val isActive: Boolean get() = _editState.value.active
     val isDirty: Boolean get() = _editState.value.dirty
+    val draftGeneration: Long get() = draftGenerationCounter
 
     fun reset() {
         pendingAutoSaveAfterComposition = false
+        draftGenerationCounter += 1L
         _editState.value = EditState()
     }
 
@@ -61,6 +91,7 @@ internal class EditorSessionController(
         sourceMode: Boolean = false,
         offset: Int = 0,
         offsetPx: Int = 0,
+        initialIssue: String? = null,
     ) {
         if (isActive) return
         if (!canEdit) {
@@ -72,7 +103,11 @@ internal class EditorSessionController(
             )
             return
         }
+        val effectiveIssue = initialIssue
+            ?: mapDocumentIssueToEditorIssue(documentRepository.initialIssue(content.path))
+                ?.takeIf { it == "recovery" }
         pendingAutoSaveAfterComposition = false
+        draftGenerationCounter += 1L
         _editState.value = EditState(
             active = true,
             path = content.path,
@@ -81,6 +116,7 @@ internal class EditorSessionController(
             initialOffsetPx = offsetPx,
             field = TextFieldValue(content.sourceText, TextRange(offset)),
             savedText = content.sourceText,
+            issue = effectiveIssue,
             sessionId = SystemClock.uptimeMillis(),
             readOnlyReason = content.readOnlyReason,
         )
@@ -97,6 +133,8 @@ internal class EditorSessionController(
     fun updateEditText(value: TextFieldValue) {
         val current = _editState.value
         if (!current.active) return
+        val textChanged = value.text != current.field.text
+        if (textChanged) draftGenerationCounter += 1L
         val dirty = value.text != current.savedText
         _editState.value = current.copy(
             field = value,
@@ -104,7 +142,7 @@ internal class EditorSessionController(
         )
         if (pendingAutoSaveAfterComposition && value.composition == null) {
             pendingAutoSaveAfterComposition = false
-            if (dirty) autoSaveEdit()
+            if (dirty && _editState.value.issue == null) autoSaveEdit()
         }
     }
 
@@ -196,11 +234,91 @@ internal class EditorSessionController(
         return job
     }
 
+    fun recoverDraft(restore: Boolean): Job? {
+        val current = _editState.value
+        if (!current.active || current.issue != "recovery") return null
+        val job = scope.launch {
+            saveMutex.withLock {
+                val active = _editState.value
+                if (!active.active || active.issue != "recovery") return@withLock
+                val sessionId = active.sessionId
+                _editState.value = active.copy(saving = true)
+                val update = try {
+                    loadMutex.withLock {
+                        withContext(Dispatchers.IO) { documentRepository.recoverDraft(restore) }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                val latest = _editState.value
+                if (!latest.active || latest.sessionId != sessionId) return@withLock
+                if (update == null) {
+                    reportSaveFailed("recovery.failed")
+                    _editState.value = latest.copy(saving = false, lastSaveOk = false)
+                    return@withLock
+                }
+                if (restore) {
+                    val recoveredText = update.text
+                    if (recoveredText != null) {
+                        draftGenerationCounter += 1L
+                        _editState.value = latest.copy(
+                            field = TextFieldValue(recoveredText, latest.field.selection.coerceIn(0, recoveredText.length)),
+                            externalTextVersion = latest.externalTextVersion + 1,
+                            dirty = true,
+                            saving = false,
+                            issue = null,
+                        )
+                    } else {
+                        _editState.value = latest.copy(saving = false, issue = null, dirty = update.dirty)
+                    }
+                } else {
+                    _editState.value = latest.copy(
+                        saving = false,
+                        issue = null,
+                        dirty = latest.field.text != latest.savedText,
+                    )
+                }
+            }
+        }
+        activeSaveJob = job
+        return job
+    }
+
+    fun prepareCloseOnBackground(): Job? {
+        val current = _editState.value
+        if (!current.active || (!current.dirty && current.field.composition == null)) return null
+        val text = current.field.text
+        val temporary = (appContext.externalCacheDir ?: appContext.cacheDir).path
+        return scope.launch {
+            saveMutex.withLock {
+                val latest = _editState.value
+                if (!latest.active || latest.sessionId != current.sessionId) return@withLock
+                val update = try {
+                    loadMutex.withLock {
+                        withContext(Dispatchers.IO) {
+                            documentRepository.prepareClose(text = text, temporary = temporary, writeNote = false)
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                if (update == null || update.issue == DocumentIssue.SAVE_FAILED) {
+                    reportSaveFailed("checkpoint.failed")
+                }
+            }
+        }
+    }
+
     fun autoSaveEdit(): Job? {
         val current = _editState.value
-        if (!current.active || !current.dirty || current.saving) return null
+        if (!current.active || !current.dirty || current.saving || current.issue == "recovery") return null
         if (current.field.composition != null) {
             pendingAutoSaveAfterComposition = true
+            prepareCloseOnBackground()
             return null
         }
         val job = scope.launch { saveEditSuspending(SaveChoice.NORMAL, skipIfComposing = true) }
@@ -327,7 +445,11 @@ internal class EditorSessionController(
                 _editState.value = _editState.value.copy(saving = false, issue = "missing", lastSaveOk = false)
                 false
             }
-            DocumentIssue.SAVE_FAILED, DocumentIssue.RECOVERY -> {
+            DocumentIssue.RECOVERY -> {
+                _editState.value = _editState.value.copy(saving = false, issue = "recovery", lastSaveOk = false)
+                false
+            }
+            DocumentIssue.SAVE_FAILED -> {
                 reportSaveFailed(update.issue.name)
                 _editState.value = _editState.value.copy(saving = false, issue = "save_failed", lastSaveOk = false)
                 false
@@ -355,12 +477,16 @@ internal class EditorSessionController(
     }
 
     suspend fun handleExternalRefreshWhileEditing(): Boolean {
-        val update = try {
-            withContext(Dispatchers.IO) { documentRepository.refreshSession() }
-        } catch (_: Exception) {
-            null
-        } ?: return false
-        if (_editState.value.dirty) {
+        val before = _editState.value
+        if (!before.active || before.issue == "recovery") return false
+        val sessionId = before.sessionId
+        val observedGeneration = draftGenerationCounter
+        if (before.dirty || before.field.composition != null) {
+            val update = try {
+                withContext(Dispatchers.IO) { documentRepository.refreshSession() }
+            } catch (_: Exception) {
+                null
+            } ?: return false
             when (update.issue) {
                 DocumentIssue.CONFLICT -> _editState.value = _editState.value.copy(issue = "conflict")
                 DocumentIssue.MISSING -> _editState.value = _editState.value.copy(issue = "missing")
@@ -368,18 +494,57 @@ internal class EditorSessionController(
             }
             return false
         }
-        val text = update.text
-        if (text != null) {
-            withContext(Dispatchers.IO) { documentRepository.acceptExternal(update.revision.toLong()) }
-            _editState.value = _editState.value.copy(
-                field = TextFieldValue(text, _editState.value.field.selection.coerceIn(0, text.length)),
-                externalTextVersion = _editState.value.externalTextVersion + 1,
-                savedText = text,
-                dirty = false,
-                issue = null,
-            )
+        val update = try {
+            withContext(Dispatchers.IO) { documentRepository.refreshSession() }
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        val mid = _editState.value
+        if (!mid.active || mid.sessionId != sessionId) return false
+        if (draftGenerationCounter != observedGeneration || mid.dirty || mid.field.composition != null) {
+            when (update.issue) {
+                DocumentIssue.CONFLICT -> _editState.value = mid.copy(issue = "conflict")
+                DocumentIssue.MISSING -> _editState.value = mid.copy(issue = "missing")
+                else -> Unit
+            }
+            return false
         }
-        return true
+        val text = update.text ?: return true
+        val accepted = try {
+            withContext(Dispatchers.IO) { documentRepository.acceptExternal(update.revision.toLong()) }
+        } catch (_: Exception) {
+            false
+        }
+        val after = _editState.value
+        when (
+            decideExternalRefresh(
+                stillActive = after.active,
+                sameSession = after.sessionId == sessionId,
+                expectedGeneration = observedGeneration,
+                currentGeneration = draftGenerationCounter,
+                accepted = accepted,
+                dirty = after.dirty,
+                composing = after.field.composition != null,
+            )
+        ) {
+            ExternalRefreshDecision.IGNORE -> return false
+            ExternalRefreshDecision.KEEP_CONFLICT -> {
+                // Preserve edits typed while acceptExternal was suspended instead of resetting dirty = false.
+                _editState.value = after.copy(issue = "conflict")
+                return false
+            }
+            ExternalRefreshDecision.APPLY -> {
+                draftGenerationCounter += 1L
+                _editState.value = after.copy(
+                    field = TextFieldValue(text, after.field.selection.coerceIn(0, text.length)),
+                    externalTextVersion = after.externalTextVersion + 1,
+                    savedText = text,
+                    dirty = false,
+                    issue = null,
+                )
+                return true
+            }
+        }
     }
 
     suspend fun awaitSaveIdle() {

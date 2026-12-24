@@ -43,6 +43,7 @@ internal class ChangesController(
     private val preferredSessionId: () -> String?,
     private val stagingDirectory: (String) -> String?,
     private val hasUnsavedEdits: (Set<String>) -> Boolean,
+    private val draftGeneration: () -> Long = { 0L },
     private val onAfterRollback: suspend (root: String, affectedPaths: Set<String>) -> Unit,
 ) {
     private val appContext = context.applicationContext
@@ -58,6 +59,8 @@ internal class ChangesController(
     private var detailCancellation: ReviewCancellation? = null
     private var statsCancellation: ReviewCancellation? = null
     private var loadedVault: String? = null
+    @Volatile
+    private var restoreInFlight: Boolean = false
 
     fun reset() {
         cancelScans()
@@ -190,25 +193,37 @@ internal class ChangesController(
     fun confirmRestore(action: PendingRestoreAction): Job = scope.launch {
         val vault = currentVault() ?: return@launch
         val current = _state.value
-        if (current.restoring) return@launch
+        if (restoreInFlight || current.restoring) return@launch
         val sessionState = current.sessions.firstOrNull { it.session.id == action.sessionId }?.session?.state
         if (sessionState == "running" || sessionState == "preparing") {
             _state.value = current.copy(pendingRestore = null, errorCode = "history.session_active")
             return@launch
         }
+        val expectedDraftGen = draftGeneration()
         if (hasUnsavedEdits(action.affectedPaths)) {
             _state.value = current.copy(pendingRestore = null, errorCode = "changes.unsaved_edits")
             return@launch
         }
-        val temporary = withContext(Dispatchers.IO) { stagingDirectory(vault) }
-        if (temporary == null) {
-            _state.value = current.copy(pendingRestore = null, errorCode = "agent.staging_failed")
-            return@launch
-        }
-
+        // Claim the restore slot before suspending to resolve the staging directory.
+        restoreInFlight = true
         _state.value = current.copy(pendingRestore = null, restoring = true, errorCode = null, feedback = null)
-        val cancellation = ReviewCancellation()
+        var cancellation: ReviewCancellation? = null
         try {
+            val temporary = withContext(Dispatchers.IO) { stagingDirectory(vault) }
+            if (temporary == null) {
+                _state.value = _state.value.copy(restoring = false, errorCode = "agent.staging_failed")
+                return@launch
+            }
+            if (currentVault() != vault || _state.value.selectedSessionId != action.sessionId) {
+                _state.value = _state.value.copy(restoring = false)
+                return@launch
+            }
+            if (hasUnsavedEdits(action.affectedPaths) || draftGeneration() != expectedDraftGen) {
+                _state.value = _state.value.copy(restoring = false, errorCode = "changes.unsaved_edits")
+                return@launch
+            }
+            val activeCancellation = ReviewCancellation()
+            cancellation = activeCancellation
             when (action) {
                 is PendingRestoreAction.Hunk -> {
                     withContext(Dispatchers.IO) {
@@ -221,7 +236,7 @@ internal class ChangesController(
                                 action.hunkIndex.toUInt(),
                                 action.hunk,
                                 temporary,
-                                cancellation,
+                                activeCancellation,
                             )
                         }
                     }
@@ -235,7 +250,7 @@ internal class ChangesController(
                 is PendingRestoreAction.Entry -> {
                     withContext(Dispatchers.IO) {
                         services.withWorkspace {
-                            it.rollbackAgentSessionEntry(action.sessionId, action.expectation, temporary, cancellation)
+                            it.rollbackAgentSessionEntry(action.sessionId, action.expectation, temporary, activeCancellation)
                         }
                     }
                     onAfterRollback(vault, action.affectedPaths)
@@ -250,7 +265,7 @@ internal class ChangesController(
                 is PendingRestoreAction.Session -> {
                     val report = withContext(Dispatchers.IO) {
                         services.withWorkspace {
-                            it.rollbackAgentSession(action.sessionId, action.expectations, temporary, cancellation)
+                            it.rollbackAgentSession(action.sessionId, action.expectations, temporary, activeCancellation)
                         }
                     }
                     val summary = summarizeSessionRollback(report)
@@ -287,6 +302,7 @@ internal class ChangesController(
                 }
             }
         } catch (cancelled: CancellationException) {
+            _state.value = _state.value.copy(restoring = false)
             throw cancelled
         } catch (failure: Exception) {
             val code = failure.agentCode()
@@ -298,7 +314,8 @@ internal class ChangesController(
                 refreshSessionsAndSummary(action.sessionId, clearError = false).join()
             }
         } finally {
-            cancellation.close()
+            restoreInFlight = false
+            cancellation?.close()
         }
     }
 
@@ -309,15 +326,17 @@ internal class ChangesController(
                 loadingSessions = true,
                 errorCode = if (clearError) null else _state.value.errorCode,
             )
-            val cancellation = ReviewCancellation()
+            var cancellation: ReviewCancellation? = null
             try {
+                val activeCancellation = ReviewCancellation()
+                cancellation = activeCancellation
                 val (records, metadata) = withContext(Dispatchers.IO) {
                     services.withWorkspace { core ->
                         val sessions = core.listAgentSessions(vault)
                         val history = runCatching {
                             core.searchAgentHistory(
                                 AgentHistorySearchQueryInfo(vault, "", null, emptyList(), false, 200u),
-                                cancellation,
+                                activeCancellation,
                             )
                         }.getOrDefault(emptyList())
                         sessions to history.associateBy { it.detail.base.id }
@@ -361,7 +380,7 @@ internal class ChangesController(
                 if (isHistoryCancellation(code)) return@launch
                 _state.value = _state.value.copy(loadingSessions = false, errorCode = code)
             } finally {
-                cancellation.close()
+                cancellation?.close()
             }
         }
     }
@@ -387,16 +406,18 @@ internal class ChangesController(
             )
             return scope.launch { }
         }
-        val cancellation = ReviewCancellation()
-        summaryCancellation = cancellation
         _state.value = _state.value.copy(
             loadingSummary = true,
             errorCode = if (clearError) null else _state.value.errorCode,
         )
         val job = scope.launch {
+            var cancellation: ReviewCancellation? = null
             try {
+                val activeCancellation = ReviewCancellation()
+                cancellation = activeCancellation
+                summaryCancellation = activeCancellation
                 val summary = withContext(Dispatchers.IO) {
-                    services.withWorkspace { it.reviewAgentSession(session.id, cancellation) }
+                    services.withWorkspace { it.reviewAgentSession(session.id, activeCancellation) }
                 }
                 if (summaryGeneration.get() != token || currentVault() != vault) return@launch
                 val existingSelection = _state.value.selectedEntryId
@@ -425,8 +446,8 @@ internal class ChangesController(
                     errorCode = code,
                 )
             } finally {
-                if (summaryCancellation === cancellation) summaryCancellation = null
-                cancellation.close()
+                if (cancellation != null && summaryCancellation === cancellation) summaryCancellation = null
+                cancellation?.close()
             }
         }
         summaryJob = job
@@ -444,16 +465,18 @@ internal class ChangesController(
             _state.value = _state.value.copy(loadingDetail = false, detail = null)
             return scope.launch { }
         }
-        val cancellation = ReviewCancellation()
-        detailCancellation = cancellation
         _state.value = _state.value.copy(loadingDetail = true)
         val path = entry.newPath ?: entry.id
         val oldPath = entry.oldPath
         val job = scope.launch {
+            var cancellation: ReviewCancellation? = null
             try {
+                val activeCancellation = ReviewCancellation()
+                cancellation = activeCancellation
+                detailCancellation = activeCancellation
                 val detail = withContext(Dispatchers.IO) {
                     services.withWorkspace {
-                        it.reviewAgentSessionEntry(sessionId, path, oldPath, cancellation)
+                        it.reviewAgentSessionEntry(sessionId, path, oldPath, activeCancellation)
                     }
                 }
                 if (detailGeneration.get() != token || currentVault() != vault ||
@@ -475,8 +498,8 @@ internal class ChangesController(
                 if (isHistoryCancellation(code)) return@launch
                 _state.value = _state.value.copy(loadingDetail = false, detail = null, errorCode = code)
             } finally {
-                if (detailCancellation === cancellation) detailCancellation = null
-                cancellation.close()
+                if (cancellation != null && detailCancellation === cancellation) detailCancellation = null
+                cancellation?.close()
             }
         }
         detailJob = job
@@ -498,17 +521,19 @@ internal class ChangesController(
                 (it.after?.size ?: it.before?.size ?: 0uL) <= MAX_AUTO_STATS_BYTES
         }.take(MAX_AUTO_STATS_ENTRIES)
         if (textEntries.isEmpty()) return
-        val cancellation = ReviewCancellation()
-        statsCancellation = cancellation
         statsJob = scope.launch {
+            var cancellation: ReviewCancellation? = null
             try {
+                val activeCancellation = ReviewCancellation()
+                cancellation = activeCancellation
+                statsCancellation = activeCancellation
                 for (entry in textEntries) {
                     if (summaryGeneration.get() != token || currentVault() != vault) return@launch
                     val key = entryLineStatsKey(sessionId, entry)
                     if (key in _state.value.lineStats) continue
                     val detail = withContext(Dispatchers.IO) {
                         services.withWorkspace {
-                            it.reviewAgentSessionEntry(sessionId, entry.newPath ?: entry.id, entry.oldPath, cancellation)
+                            it.reviewAgentSessionEntry(sessionId, entry.newPath ?: entry.id, entry.oldPath, activeCancellation)
                         }
                     }
                     if (summaryGeneration.get() != token || currentVault() != vault) return@launch
@@ -522,8 +547,8 @@ internal class ChangesController(
             } catch (_: Exception) {
                 // Non-critical line count preview; full detail surfaces real errors when selected.
             } finally {
-                if (statsCancellation === cancellation) statsCancellation = null
-                cancellation.close()
+                if (cancellation != null && statsCancellation === cancellation) statsCancellation = null
+                cancellation?.close()
             }
         }
     }

@@ -139,6 +139,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             editorController.isActive && editorController.isDirty &&
                 _readerState.value.content?.path in paths
         },
+        draftGeneration = { editorController.draftGeneration },
         onAfterRollback = { root, _ -> refreshVaultAfterMutation(root, closeCleanEditorOnDelete = true) },
     )
 
@@ -197,11 +198,25 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     val editState: StateFlow<EditState> = editorController.editState
 
+    @Volatile
+    private var liveOutlineRows: List<io.github.groundgrounder.hortus.core.model.OutlineRow>? = null
+    @Volatile
+    private var liveOutlineKey: Pair<String, Long>? = null
+
     private val searchKnowledgeController = SearchKnowledgeController(
         scope = viewModelScope,
         vaultRepository = vaultRepository,
         documentRepository = documentRepository,
         currentContent = { _readerState.value.content },
+        liveOutline = {
+            val edit = editorController.editState.value
+            val key = liveOutlineKey
+            if (edit.active && key != null && key.first == edit.path && key.second == edit.sessionId) {
+                liveOutlineRows
+            } else {
+                null
+            }
+        },
     )
     val searchState: StateFlow<SearchState> = searchKnowledgeController.searchState
     val knowledgeState: StateFlow<KnowledgeState> = searchKnowledgeController.knowledgeState
@@ -400,6 +415,18 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     fun selectKnowledgeTab(tab: KnowledgeTab) = searchKnowledgeController.selectKnowledgeTab(tab)
     fun selectTag(tag: String) = searchKnowledgeController.selectTag(tag)
 
+    fun updateLiveOutline(
+        path: String,
+        sessionId: Long,
+        rows: List<io.github.groundgrounder.hortus.core.model.OutlineRow>,
+    ) {
+        val edit = editorController.editState.value
+        if (!edit.active || edit.path != path || edit.sessionId != sessionId) return
+        liveOutlineKey = path to sessionId
+        liveOutlineRows = rows
+        searchKnowledgeController.updateLiveOutline(rows)
+    }
+
     fun openOutline(start: Int) {
         closeKnowledge()
         val content = _readerState.value.content ?: return
@@ -429,7 +456,17 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     }
 
     private fun scrollToSourceOffset(content: NoteContent, offset: Int) {
-        val target = navigation.sourceOffsetTarget(content, offset) ?: return
+        val edit = editorController.editState.value
+        val target = if (edit.active && edit.path == content.path) {
+            ScrollTarget(
+                itemIndex = 0,
+                offsetPx = 0,
+                sourceAnchor = offset.coerceIn(0, edit.field.text.length),
+                requestId = navigation.nextRequestId(),
+            )
+        } else {
+            navigation.sourceOffsetTarget(content, offset) ?: return
+        }
         DebugProbes.recordOpenTarget(target)
         _readerState.value = _readerState.value.copy(scrollTarget = target)
         DebugProbes.recordAction("scroll_source:$offset")
@@ -545,6 +582,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     fun keepMine(): Job? = editorController.keepMine()
     fun useDiskVersion(): Job? = editorController.useDiskVersion()
     fun saveConflictCopy(): Job? = editorController.saveConflictCopy()
+    fun recoverDraft(restore: Boolean): Job? = editorController.recoverDraft(restore)
     fun autoSaveEdit(): Job? = editorController.autoSaveEdit()
 
     fun openNewNoteDialog(parent: String? = null) = newNoteShortcuts.openNewNoteDialog(parent)
@@ -810,8 +848,8 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         val root = _readerState.value.content?.vaultPath ?: return null
         val token = openRequestSeq.incrementAndGet()
         return viewModelScope.launch {
-            val resolution = if (link.resolution == "markdown") {
-                withContext(Dispatchers.IO) {
+            val resolution = when (link.resolution) {
+                "markdown" -> withContext(Dispatchers.IO) {
                     val offset = link.sourceOffset ?: return@withContext null
                     val hit = extractMarkdownLinkAtUtf16(sourceText, offset.toULong())
                         ?: return@withContext null
@@ -819,8 +857,13 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
                         hit.destination, File(root, sourcePath).absolutePath, root, false,
                     )
                 }
-            } else {
-                vaultRepository.resolveWikiSourceLink(sourcePath, link.target, link.heading)
+                "markdown_direct" -> withContext(Dispatchers.IO) {
+                    if (link.target.isBlank()) return@withContext null
+                    resolveSourceLink(
+                        link.target, File(root, sourcePath).absolutePath, root, false,
+                    )
+                }
+                else -> vaultRepository.resolveWikiSourceLink(sourcePath, link.target, link.heading)
             }
             if (openRequestSeq.get() != token) return@launch
             val path = when (resolution?.kind) {
@@ -885,9 +928,15 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             }
             DebugProbes.clearAllHits()
             newNoteShortcuts.rememberShortcut(content)
+            liveOutlineKey = null
+            liveOutlineRows = null
             if (newNoteShortcuts.pendingEditPath == content.path) {
                 newNoteShortcuts.pendingEditPath = null
                 startEditing()
+            } else if (!content.externalPreview && content.readOnlyReason == null &&
+                documentRepository.initialIssue(content.path) == io.github.groundgrounder.hortus.core.DocumentIssue.RECOVERY
+            ) {
+                editorController.startEditing(content, canEdit = true, initialIssue = "recovery")
             }
         } catch (error: Exception) {
             clearPendingNavigation()
@@ -898,8 +947,9 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
     }
 
-    fun consumeScrollTarget() {
-        if (_readerState.value.scrollTarget != null) {
+    fun consumeScrollTarget(requestId: Long? = null) {
+        val current = _readerState.value.scrollTarget ?: return
+        if (requestId == null || current.requestId == requestId) {
             _readerState.value = _readerState.value.copy(scrollTarget = null)
         }
     }

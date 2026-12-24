@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus.app
 
+import android.app.ActivityManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import io.github.groundgrounder.hortus.HortusApplication
 import io.github.groundgrounder.hortus.agent.AgentApiProfiles
@@ -25,6 +27,7 @@ import io.github.groundgrounder.hortus.reader.render.DiagramExporter
 import io.github.groundgrounder.hortus.reader.render.DiagramPreviewCache
 import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
 import io.github.groundgrounder.hortus.reader.render.MathRenderResult
+import io.github.groundgrounder.hortus.reader.render.SceneTextMetrics
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -81,6 +84,13 @@ internal class HortusServices(context: Context) : AutoCloseable {
         withWorkspace = { block -> withWorkspace(block) },
         asyncScope = scope,
     )
+
+    init {
+        val activityManager = appContext.getSystemService(ActivityManager::class.java)
+        if (activityManager != null) {
+            ImageLoader.configureMemoryClass(activityManager.memoryClass)
+        }
+    }
 
     private fun ensureWorkspace(): WorkspaceCore =
         workspace ?: CoreEnvironment.createWorkspaceCore(appContext).also { workspace = it }
@@ -236,9 +246,17 @@ internal class HortusServices(context: Context) : AutoCloseable {
         }
     }
 
+    @Suppress("DEPRECATION")
     fun trimMemory(level: Int) {
         ImageLoader.trimMemory(level)
         DiagramPreviewCache.trimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        ) {
+            diagramService.clearCache()
+            mathService.clearCache()
+            SceneTextMetrics.clear()
+        }
     }
 
     /** M2b 清理缓存挂点：仅清理渲染缓存与临时导出/预览目录，不触碰配置与数据目录。 */

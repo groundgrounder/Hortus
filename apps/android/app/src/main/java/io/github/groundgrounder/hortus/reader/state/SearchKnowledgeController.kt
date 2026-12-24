@@ -31,6 +31,7 @@ internal class SearchKnowledgeController(
     private val vaultRepository: VaultRepository,
     private val documentRepository: DocumentRepository,
     private val currentContent: () -> NoteContent?,
+    private val liveOutline: () -> List<io.github.groundgrounder.hortus.core.model.OutlineRow>? = { null },
 ) {
     private val _searchState = MutableStateFlow(SearchState())
     val searchState: StateFlow<SearchState> = _searchState.asStateFlow()
@@ -155,9 +156,13 @@ internal class SearchKnowledgeController(
     }
 
     fun openKnowledge(tab: KnowledgeTab, tag: String? = null, sheet: Boolean = true, isEditing: Boolean = false) {
-        if (isEditing) return
+        if (isEditing && tab != KnowledgeTab.OUTLINE) return
         _knowledgeState.value = _knowledgeState.value.copy(open = sheet, tab = tab, selectedTag = tag)
         loadKnowledge(tab, tag)
+    }
+
+    fun updateLiveOutline(rows: List<io.github.groundgrounder.hortus.core.model.OutlineRow>) {
+        _knowledgeState.value = _knowledgeState.value.copy(outline = rows)
     }
 
     fun closeKnowledge() {
@@ -187,8 +192,9 @@ internal class SearchKnowledgeController(
         _knowledgeState.value = _knowledgeState.value.copy(loading = true, tab = tab, selectedTag = tag)
         knowledgeJob = scope.launch {
             try {
+                val draftOutline = liveOutline()
                 val loaded = withContext(Dispatchers.IO) {
-                    val outline = DebugProbes.traceMainThread("outline") {
+                    val outline = draftOutline ?: DebugProbes.traceMainThread("outline") {
                         documentRepository.outlineRows()
                     }
                     val backlinks = DebugProbes.traceMainThread("backlinks") {
@@ -198,8 +204,9 @@ internal class SearchKnowledgeController(
                     Triple(outline, backlinks, tags)
                 }
                 if (currentContent()?.path != content?.path) return@launch
+                val latestOutline = liveOutline() ?: loaded.first
                 _knowledgeState.value = _knowledgeState.value.copy(
-                    outline = loaded.first,
+                    outline = latestOutline,
                     backlinks = loaded.second,
                     tags = loaded.third,
                     loading = false,

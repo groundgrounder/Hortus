@@ -29,10 +29,11 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -111,12 +112,14 @@ internal fun TableEditorSheet(
     onCancel: () -> Unit,
 ) {
     var model by remember(initialModel) { mutableStateOf(initialModel) }
-    var cellValues by remember(initialModel) {
-        mutableStateOf(
-            initialModel.rows.map { row ->
-                row.map { text -> TextFieldValue(text, TextRange(text.length)) }
-            },
-        )
+    val cellValues = remember(initialModel) {
+        mutableStateMapOf<TableCellCoord, TextFieldValue>().apply {
+            initialModel.rows.forEachIndexed { r, row ->
+                row.forEachIndexed { c, text ->
+                    put(TableCellCoord(r, c), TextFieldValue(text, TextRange(text.length)))
+                }
+            }
+        }
     }
     var focused by remember(initialModel) { mutableStateOf(TableCellCoord(0, 0)) }
     // 手机端打开时先完整展示表格与操作栏，点击单元格后再唤起软键盘；平板端直接聚焦便于硬件键盘输入。
@@ -124,10 +127,21 @@ internal fun TableEditorSheet(
         mutableStateOf<TableCellCoord?>(if (tablet) TableCellCoord(0, 0) else null)
     }
     val focusRequesters = remember(initialModel) { mutableStateMapOf<TableCellCoord, FocusRequester>() }
+    val listState = rememberLazyListState()
+
+    fun cellField(coord: TableCellCoord): TextFieldValue {
+        cellValues[coord]?.let { return it }
+        val text = model.rows.getOrNull(coord.row)?.getOrNull(coord.column).orEmpty()
+        return TextFieldValue(text, TextRange(text.length))
+    }
 
     fun snapshotModel(): TableModel {
-        val escapedRows = cellValues.map { row ->
-            row.map { field -> TableModel.escapeCell(field.text) }
+        val escapedRows = List(model.rowCount) { r ->
+            List(model.columnCount) { c ->
+                val coord = TableCellCoord(r, c)
+                val raw = cellValues[coord]?.text ?: model.rows.getOrNull(r)?.getOrNull(c).orEmpty()
+                TableModel.escapeCell(raw)
+            }
         }
         return model.copy(rows = escapedRows)
     }
@@ -135,9 +149,13 @@ internal fun TableEditorSheet(
     fun applyStructural(result: Pair<TableModel, TableCellCoord>?) {
         val (nextModel, nextFocus) = result ?: return
         model = nextModel
-        cellValues = nextModel.rows.map { row ->
-            row.map { text -> TextFieldValue(text, TextRange(text.length)) }
+        cellValues.clear()
+        nextModel.rows.forEachIndexed { r, row ->
+            row.forEachIndexed { c, text ->
+                cellValues[TableCellCoord(r, c)] = TextFieldValue(text, TextRange(text.length))
+            }
         }
+        focusRequesters.keys.retainAll { it.row in 0 until nextModel.rowCount && it.column in 0 until nextModel.columnCount }
         val clamped = nextModel.clamped(nextFocus)
         focused = clamped
         pendingFocus = clamped
@@ -182,6 +200,10 @@ internal fun TableEditorSheet(
 
     LaunchedEffect(pendingFocus, model.rowCount, model.columnCount) {
         val target = pendingFocus ?: return@LaunchedEffect
+        val clampedRow = target.row.coerceIn(0, (model.rowCount - 1).coerceAtLeast(0))
+        if (listState.layoutInfo.visibleItemsInfo.none { it.index == clampedRow }) {
+            listState.scrollToItem(clampedRow)
+        }
         val requester = focusRequesters[target] ?: return@LaunchedEffect
         runCatching { requester.requestFocus() }
         pendingFocus = null
@@ -189,7 +211,6 @@ internal fun TableEditorSheet(
 
     val safeFocus = model.clamped(focused)
     val currentAlign = model.alignments.getOrNull(safeFocus.column) ?: TableColumnAlignment.LEFT
-    val vScroll = rememberScrollState()
     val hScroll = rememberScrollState()
     val shape = RoundedCornerShape(12.dp)
 
@@ -222,7 +243,7 @@ internal fun TableEditorSheet(
                         !event.isMetaPressed &&
                         !event.isAltPressed
                     ) {
-                        val activeField = cellValues.getOrNull(safeFocus.row)?.getOrNull(safeFocus.column)
+                        val activeField = cellValues[safeFocus]
                         if (activeField?.composition == null && !committing) {
                             onCommit(snapshotModel())
                             true
@@ -266,7 +287,7 @@ internal fun TableEditorSheet(
                     Modifier
                         .weight(1f, fill = false)
                         .fillMaxWidth()
-                        .verticalScrollbar(vScroll)
+                        .verticalScrollbar(listState)
                         .padding(horizontal = 10.dp, vertical = 10.dp),
                 ) {
                     val columnWidths = remember(model.rows, model.columnCount, maxWidth, tablet) {
@@ -278,15 +299,18 @@ internal fun TableEditorSheet(
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .verticalScroll(vScroll)
                             .horizontalScroll(hScroll),
                     ) {
-                        Column(
-                            Modifier
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
                                 .width(totalGridWidth)
                                 .border(1.dp, palette.rule),
                         ) {
-                            for (row in 0 until model.rowCount) {
+                            items(
+                                count = model.rowCount,
+                                key = { row -> row },
+                            ) { row ->
                                 val isHeader = row == 0
                                 if (row > 0) {
                                     HorizontalDivider(color = palette.rule, thickness = 1.dp)
@@ -311,8 +335,7 @@ internal fun TableEditorSheet(
                                         }
                                         val coord = TableCellCoord(row, col)
                                         val requester = focusRequesters.getOrPut(coord) { FocusRequester() }
-                                        val field = cellValues.getOrNull(row)?.getOrNull(col)
-                                            ?: TextFieldValue("")
+                                        val field = cellField(coord)
                                         val alignment = model.alignments.getOrNull(col)
                                             ?: TableColumnAlignment.LEFT
                                         val textAlign = when (alignment) {
@@ -342,15 +365,7 @@ internal fun TableEditorSheet(
                                             BasicTextField(
                                                 value = field,
                                                 onValueChange = { next ->
-                                                    cellValues = cellValues.mapIndexed { r, rowList ->
-                                                        if (r == row) {
-                                                            rowList.mapIndexed { c, value ->
-                                                                if (c == col) next else value
-                                                            }
-                                                        } else {
-                                                            rowList
-                                                        }
-                                                    }
+                                                    cellValues[coord] = next
                                                 },
                                                 enabled = !committing,
                                                 textStyle = MaterialTheme.typography.bodyMedium.copy(
@@ -369,7 +384,7 @@ internal fun TableEditorSheet(
                                                     }
                                                     .onPreviewKeyEvent { event ->
                                                         if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                                        val latest = cellValues.getOrNull(row)?.getOrNull(col) ?: field
+                                                        val latest = cellValues[coord] ?: field
                                                         if (latest.composition != null) return@onPreviewKeyEvent false
                                                         val noMods = !event.isShiftPressed && !event.isCtrlPressed &&
                                                             !event.isMetaPressed && !event.isAltPressed
@@ -388,16 +403,7 @@ internal fun TableEditorSheet(
                                                                 val start = latest.selection.min.coerceIn(0, latest.text.length)
                                                                 val end = latest.selection.max.coerceIn(start, latest.text.length)
                                                                 val updated = latest.text.replaceRange(start, end, "\n")
-                                                                val nextValue = TextFieldValue(updated, TextRange(start + 1))
-                                                                cellValues = cellValues.mapIndexed { r, rowList ->
-                                                                    if (r == row) {
-                                                                        rowList.mapIndexed { c, value ->
-                                                                            if (c == col) nextValue else value
-                                                                        }
-                                                                    } else {
-                                                                        rowList
-                                                                    }
-                                                                }
+                                                                cellValues[coord] = TextFieldValue(updated, TextRange(start + 1))
                                                                 true
                                                             }
                                                             (event.key == Key.Enter || event.key == Key.NumPadEnter) && noMods -> {

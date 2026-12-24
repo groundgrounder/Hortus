@@ -226,21 +226,86 @@ internal object PlainTextStyles {
 
     private fun configuration(text: String, language: String): List<PlainRun> = buildList {
         val delimiter = if (language == "toml") '=' else ':'
-        val bare = "[^\\s,:=\\[\\]{}#\"']+"
-        val token = Regex("""(?:"(?:\\.|[^"\\])*"?|'(?:''|[^'])*'?|#[^\r\n]*|$bare)""")
-        for (match in token.findAll(text)) {
-            val raw = match.value
-            val start = match.range.first
-            val end = match.range.last + 1
+        val n = text.length
+        var i = 0
+        while (i < n) {
+            val ch = text[i]
+            val start = i
+            val end: Int
+            when {
+                ch == '"' -> {
+                    i++
+                    while (i < n) {
+                        val c = text[i]
+                        if (c == '\\' && i + 1 < n) {
+                            val escaped = text[i + 1]
+                            if (escaped == '\n' || escaped == '\r') {
+                                i++
+                            } else {
+                                i += 2
+                            }
+                            continue
+                        }
+                        if (c == '"') {
+                            i++
+                            break
+                        }
+                        i++
+                    }
+                    end = i
+                }
+                ch == '\'' -> {
+                    i++
+                    while (i < n) {
+                        if (text[i] == '\'') {
+                            if (i + 1 < n && text[i + 1] == '\'') {
+                                i += 2
+                                continue
+                            }
+                            i++
+                            break
+                        }
+                        i++
+                    }
+                    end = i
+                }
+                ch == '#' -> {
+                    i++
+                    while (i < n && text[i] != '\n' && text[i] != '\r') i++
+                    end = i
+                }
+                ch.isWhitespace() || ch == ',' || ch == ':' || ch == '=' ||
+                    ch == '[' || ch == ']' || ch == '{' || ch == '}' -> {
+                    i++
+                    continue
+                }
+                else -> {
+                    i++
+                    while (i < n) {
+                        val c = text[i]
+                        if (c.isWhitespace() || c == ',' || c == ':' || c == '=' ||
+                            c == '[' || c == ']' || c == '{' || c == '}' ||
+                            c == '#' || c == '"' || c == '\''
+                        ) break
+                        i++
+                    }
+                    end = i
+                }
+            }
             var next = end
-            while (text.getOrNull(next) == ' ' || text.getOrNull(next) == '\t') next++
+            while (next < n && (text[next] == ' ' || text[next] == '\t')) next++
             val kind = when {
-                raw.startsWith('#') && language != "json" -> PlainToken.COMMENT
-                text.getOrNull(next) == delimiter && !raw.startsWith('#') -> PlainToken.KEY
-                raw.startsWith('"') || raw.startsWith('\'') -> PlainToken.STRING
-                raw.lowercase() in configLiterals -> PlainToken.LITERAL
-                number.matches(raw) -> PlainToken.NUMBER
-                else -> continue
+                ch == '#' && language != "json" -> PlainToken.COMMENT
+                next < n && text[next] == delimiter && ch != '#' -> PlainToken.KEY
+                ch == '"' || ch == '\'' -> PlainToken.STRING
+                else -> {
+                    val raw = text.substring(start, end)
+                    when {
+                        raw.lowercase() in configLiterals -> PlainToken.LITERAL
+                        number.matches(raw) -> PlainToken.NUMBER
+                        else -> continue
+                    }
+                }
             }
             add(PlainRun(SourceRange(start, end), kind))
         }

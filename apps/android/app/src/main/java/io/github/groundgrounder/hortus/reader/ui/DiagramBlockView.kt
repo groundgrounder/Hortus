@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus.reader.ui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -40,6 +41,8 @@ import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
 import io.github.groundgrounder.hortus.reader.render.SceneRenderer
 import io.github.groundgrounder.hortus.reader.render.diagramUnitScale
 import io.github.groundgrounder.hortus.reader.render.previewDrawZoom
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.ceil
 import kotlin.math.max
 
@@ -133,16 +136,23 @@ internal fun DiagramBlock(
                 append('/').append(collapsed.orEmpty().joinToString(","))
                 append('/').append(revision).append(':').append(engineText.hashCode())
             }
-            val previewBitmap = remember(scene, key, contentWidth, canvasHeight, drawZoom, palette.textArgb) {
-                DiagramPreviewCache.bitmap(
-                    key,
-                    scene,
-                    contentWidth,
-                    canvasHeight,
-                    drawZoom,
-                    palette.textArgb,
-                )
+            var cachedPreview by remember(key) { mutableStateOf<Pair<String, Bitmap>?>(null) }
+            LaunchedEffect(scene, key, contentWidth, canvasHeight, drawZoom, palette.textArgb) {
+                val rendered = withContext(Dispatchers.Default) {
+                    DiagramPreviewCache.bitmap(
+                        key,
+                        scene,
+                        contentWidth,
+                        canvasHeight,
+                        drawZoom,
+                        palette.textArgb,
+                    )
+                }
+                if (rendered != null) {
+                    cachedPreview = key to rendered
+                }
             }
+            val previewBitmap = cachedPreview?.takeIf { it.first == key }?.second
             if (DebugProbes.enabled) {
                 LaunchedEffect(scene, key) {
                     DebugProbes.recordInlinePreview(

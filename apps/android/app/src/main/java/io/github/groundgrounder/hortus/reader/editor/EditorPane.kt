@@ -2,15 +2,20 @@
 package io.github.groundgrounder.hortus.reader.editor
 
 import android.graphics.Typeface
+import android.os.SystemClock
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -20,6 +25,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -30,6 +36,7 @@ import io.github.groundgrounder.hortus.core.model.NoteContent
 import io.github.groundgrounder.hortus.core.settings.ReaderFont
 import io.github.groundgrounder.hortus.reader.model.EditState
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.model.ScrollTarget
 import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 import kotlinx.coroutines.CancellationException
@@ -50,6 +57,7 @@ internal fun EditorPane(
     dark: Boolean,
     tablet: Boolean,
     modifier: Modifier,
+    scrollTarget: ScrollTarget? = null,
     findOpen: Boolean = false,
     onFindOpenChange: (Boolean) -> Unit = {},
     onTableOverlayChange: ((@Composable () -> Unit)?) -> Unit = {},
@@ -62,8 +70,29 @@ internal fun EditorPane(
         ReaderFont.MONO -> Typeface.MONOSPACE
     }
     var editor by remember { mutableStateOf<NativeEditor?>(null) }
-    var analysis by remember { mutableStateOf<EditorAnalysis?>(null) }
-    var previews by remember { mutableStateOf<List<EditorPreview>>(emptyList()) }
+    var editorTextRevision by remember(edit.sessionId) { mutableLongStateOf(0L) }
+    var visibleLines by remember(edit.sessionId) { mutableStateOf<IntRange?>(null) }
+    var docMetrics by remember(edit.sessionId) {
+        mutableStateOf(
+            DocumentMetrics(
+                length = edit.field.text.length,
+                lineCount = if (edit.field.text.length > HEAVY_DOC_MAX_CHARS) HEAVY_DOC_MAX_LINES + 1 else 1,
+                maxLineLength = 0,
+            ),
+        )
+    }
+    LaunchedEffect(edit.sessionId, edit.field.text.length) {
+        val computed = withContext(Dispatchers.Default) {
+            EditorHeavyDocPolicy.measureDocument(edit.field.text)
+        }
+        docMetrics = computed
+    }
+    val heavyMode = docMetrics.isHeavy
+    val hasLongLines = docMetrics.hasLongLines
+    var pairedBatch by remember(edit.sessionId) { mutableStateOf<PreviewBatch?>(null) }
+    val effectiveHasLongLines = hasLongLines || pairedBatch?.analysis?.hasLongLines == true
+    val latestPalette by rememberUpdatedState(palette)
+    var lastOutlinePushMs by remember(edit.sessionId) { mutableLongStateOf(0L) }
     var canUndo by remember { mutableStateOf(false) }
     var canRedo by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
@@ -210,6 +239,17 @@ internal fun EditorPane(
     }
 
     Column(modifier) {
+        if (heavyMode) {
+            Text(
+                stringResource(R.string.editor_heavy_mode_banner),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .padding(horizontal = 20.dp, vertical = 7.dp),
+            )
+        }
         if (findOpen) {
             EditorFindBar(
                 query = query, replacement = replacement, index = index, count = matches.size,
@@ -239,59 +279,118 @@ internal fun EditorPane(
             val columnWidth = if (tablet) maxWidth.coerceAtMost(740.dp) else maxWidth
             val width = with(density) { columnWidth.roundToPx() - 2 * gutter }.coerceAtLeast(1)
             val latestRequest by rememberUpdatedState(
-                AnalysisRequest(currentText, width, bodySize, markdown && !edit.sourceMode),
+                AnalysisRequest(
+                    text = currentText,
+                    textRevision = editorTextRevision,
+                    width = width,
+                    bodySize = bodySize,
+                    preview = markdown && !edit.sourceMode && !heavyMode,
+                    heavy = heavyMode,
+                    dark = dark,
+                    paletteArgb = palette.textArgb,
+                    visibleLines = visibleLines,
+                    diagramVersion = DiagramStateBus.version,
+                ),
             )
             LaunchedEffect(edit.sessionId, content.path, content.vaultPath) {
                 var analyzer: EditorAnalyzer? = null
                 var session: DocumentSession? = null
+                var lastAnalyzedRevision = -1L
+                var lastOutlineRevision = -1L
                 try {
                     snapshotFlow { latestRequest }.collectLatest { request ->
-                        if (analyzer == null) {
-                            withContext(NonCancellable + Dispatchers.IO) {
-                                val document = viewModel.openEditorDocument(content)
-                                session = document
-                                analyzer = EditorAnalyzer(document, content)
+                        if (request.textRevision <= 0L) return@collectLatest
+                        try {
+                            val firstRun = analyzer == null
+                            if (firstRun) {
+                                withContext(NonCancellable + Dispatchers.IO) {
+                                    val document = viewModel.openEditorDocument(content)
+                                    session = document
+                                    analyzer = EditorAnalyzer(document, content)
+                                }
+                            } else if (lastAnalyzedRevision != request.textRevision) {
+                                delay(if (request.heavy) 180 else 45)
                             }
-                        } else if (analysis?.text != request.text) {
-                            delay(45)
+                            val activeAnalyzer = checkNotNull(analyzer)
+                            val parsed = withContext(Dispatchers.IO) {
+                                activeAnalyzer.analyze(
+                                    next = request.text,
+                                    textRevision = request.textRevision,
+                                    width = request.width,
+                                    bodySize = request.bodySize,
+                                    preview = request.preview,
+                                    heavyOverride = request.heavy,
+                                )
+                            }
+                            lastAnalyzedRevision = request.textRevision
+                            val preparedPreviews = if (!request.preview || parsed.isHeavy) {
+                                emptyList()
+                            } else {
+                                try {
+                                    prepareEditorPreviews(
+                                        analysis = parsed,
+                                        content = content,
+                                        renderBridge = viewModel.renderBridge,
+                                        width = request.width,
+                                        bodySize = request.bodySize,
+                                        density = density.density,
+                                        palette = latestPalette,
+                                        dark = request.dark,
+                                        visibleLines = request.visibleLines,
+                                    )
+                                } catch (failure: CancellationException) {
+                                    throw failure
+                                } catch (_: Exception) {
+                                    pairedBatch
+                                        ?.takeIf { it.analysis.textRevision == parsed.textRevision && it.analysis.revision == parsed.revision }
+                                        ?.previews
+                                        .orEmpty()
+                                }
+                            }
+                            pairedBatch = PreviewBatch(
+                                analysis = parsed,
+                                previews = preparedPreviews,
+                                previewKey = PreviewKey(request.width, request.bodySize, request.dark, request.diagramVersion),
+                            )
+                            val outlineChanged = firstRun || lastOutlineRevision != request.textRevision
+                            if (outlineChanged) {
+                                val waitMs = if (firstRun) {
+                                    0L
+                                } else {
+                                    (350L - (SystemClock.uptimeMillis() - lastOutlinePushMs)).coerceAtLeast(0L)
+                                }
+                                if (waitMs > 0L) delay(waitMs)
+                                val outlineRows = withContext(Dispatchers.IO) {
+                                    runCatching { activeAnalyzer.outlineRows() }.getOrNull()
+                                }
+                                if (outlineRows != null) {
+                                    lastOutlinePushMs = SystemClock.uptimeMillis()
+                                    lastOutlineRevision = request.textRevision
+                                    viewModel.updateLiveOutline(content.path, edit.sessionId, outlineRows)
+                                }
+                            }
+                        } catch (failure: CancellationException) {
+                            throw failure
+                        } catch (_: Exception) {
+                            // Keep the analysis collector alive; the native editor stays usable after a single error.
                         }
-                        val parsed = withContext(Dispatchers.IO) {
-                            checkNotNull(analyzer).analyze(request.text, request.width, request.bodySize, request.preview)
-                        }
-                        analysis = parsed
                     }
-                } catch (failure: Exception) {
-                    if (failure is CancellationException) throw failure
-                    // The native source editor remains usable if the analysis session is unavailable.
                 } finally {
                     withContext(NonCancellable + Dispatchers.IO) { session?.close() }
-                }
-            }
-            LaunchedEffect(analysis, width, bodySize, dark, edit.sourceMode, DiagramStateBus.version) {
-                if (!markdown || edit.sourceMode) {
-                    previews = emptyList()
-                } else {
-                    val parsed = analysis ?: return@LaunchedEffect
-                    try {
-                        previews = prepareEditorPreviews(
-                            parsed, content, viewModel.renderBridge, width, bodySize, density.density, dark,
-                        )
-                    } catch (failure: CancellationException) {
-                        throw failure
-                    } catch (_: Exception) {
-                        // Keep the existing previews until a new analysis can replace them.
-                    }
                 }
             }
             AndroidView(
                 factory = { context ->
                     NativeEditor(context).apply {
                         onValue = viewModel::updateEditText
+                        onValueRevision = { editorTextRevision = it }
+                        onVisibleLinesChanged = { visibleLines = it }
                         onHistory = { undo, redo -> canUndo = undo; canRedo = redo }
                         onViewport = { offset, offsetPx -> viewModel.updateEditorAnchor(edit.sessionId, offset, offsetPx) }
                         onOpenTable = { preview -> openTableAtRange(this, preview.range) }
                         contentDescription = context.getString(R.string.editor_body)
                         install(edit.field, edit.initialOffset, edit.initialOffsetPx)
+                        editorTextRevision = currentTextRevision()
                         editor = this
                     }
                 },
@@ -306,15 +405,28 @@ internal fun EditorPane(
                         markdown = markdown,
                         sourceMode = edit.sourceMode,
                         density = density.density,
+                        heavyMode = heavyMode,
+                        hasLongLines = effectiveHasLongLines,
                     )
                 },
             )
             LaunchedEffect(editor, edit.externalTextVersion) {
                 if (edit.externalTextVersion > 0) editor?.syncExternal(edit.field)
             }
-            LaunchedEffect(editor, analysis, previews) {
-                val parsed = analysis ?: return@LaunchedEffect
-                editor?.setAnalysis(parsed, previews)
+            LaunchedEffect(editor, pairedBatch) {
+                val batch = pairedBatch ?: return@LaunchedEffect
+                editor?.setAnalysis(batch.analysis, batch.previews)
+            }
+            LaunchedEffect(editor, scrollTarget, activeTable != null) {
+                val target = scrollTarget ?: return@LaunchedEffect
+                val view = editor ?: return@LaunchedEffect
+                if (activeTable != null) return@LaunchedEffect
+                val offset = target.sourceAnchor
+                    ?: content.items.getOrNull(target.itemIndex)?.sourceStart
+                    ?: 0
+                view.jumpToOffset(offset) {
+                    viewModel.consumeScrollTarget(target.requestId)
+                }
             }
         }
         LaunchedEffect(editor, matches, index) { editor?.setSearch(matches, index) }
@@ -322,6 +434,7 @@ internal fun EditorPane(
             markdown = markdown, sourceMode = edit.sourceMode, value = edit.field, editable = canChange,
             canUndo = canChange && canUndo, canRedo = canChange && canRedo,
             searchOpen = findOpen, saving = edit.saving, dirty = edit.dirty,
+            heavyMode = heavyMode,
             format = ::handleFormatAction, undo = { editor?.undo() }, redo = { editor?.redo() },
             find = {
                 onFindOpenChange(!findOpen)
@@ -399,4 +512,28 @@ private suspend fun reconcileTableWithSession(
     }
 }
 
-private data class AnalysisRequest(val text: String, val width: Int, val bodySize: Float, val preview: Boolean)
+private data class AnalysisRequest(
+    val text: String,
+    val textRevision: Long,
+    val width: Int,
+    val bodySize: Float,
+    val preview: Boolean,
+    val heavy: Boolean,
+    val dark: Boolean,
+    val paletteArgb: Int,
+    val visibleLines: IntRange?,
+    val diagramVersion: Int,
+)
+
+private data class PreviewKey(
+    val width: Int,
+    val bodySize: Float,
+    val dark: Boolean,
+    val diagramVersion: Int,
+)
+
+private data class PreviewBatch(
+    val analysis: EditorAnalysis,
+    val previews: List<EditorPreview>,
+    val previewKey: PreviewKey,
+)

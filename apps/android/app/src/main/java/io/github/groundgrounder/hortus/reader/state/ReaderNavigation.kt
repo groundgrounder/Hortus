@@ -4,6 +4,7 @@ package io.github.groundgrounder.hortus.reader.state
 import io.github.groundgrounder.hortus.core.model.NoteContent
 import io.github.groundgrounder.hortus.reader.model.ReaderAnchor
 import io.github.groundgrounder.hortus.reader.model.ScrollTarget
+import java.util.concurrent.atomic.AtomicLong
 
 internal data class NavigationDestination(val path: String, val heading: String?)
 
@@ -13,6 +14,7 @@ internal data class NavigationDestination(val path: String, val heading: String?
 internal class ReaderNavigation {
     private val stack = ArrayList<NavigationDestination>()
     private val anchors = HashMap<String, ReaderAnchor>()
+    private val requestSequence = AtomicLong(1L)
 
     var pendingScroll: Pair<String, Int>? = null
     var lastVisibleBlockId: Long? = null
@@ -21,6 +23,8 @@ internal class ReaderNavigation {
         private set
     var lastVisiblePath: String? = null
         private set
+
+    fun nextRequestId(): Long = requestSequence.incrementAndGet()
 
     fun clearPending() {
         pendingScroll = null
@@ -63,7 +67,8 @@ internal class ReaderNavigation {
     fun restoreTarget(content: NoteContent): ScrollTarget? {
         val anchor = anchors[content.path] ?: return null
         val index = itemIndexForBlock(content, anchor.blockId) ?: return null
-        return ScrollTarget(index, anchor.offsetPx)
+        val sourceOffset = content.items.getOrNull(index)?.sourceStart
+        return ScrollTarget(index, anchor.offsetPx, sourceAnchor = sourceOffset, requestId = nextRequestId())
     }
 
     fun resolveOpenTarget(content: NoteContent, heading: String?, restoreAnchor: Boolean): ScrollTarget? {
@@ -77,13 +82,17 @@ internal class ReaderNavigation {
     }
 
     fun scrollTargetFor(content: NoteContent, heading: String?, restoreAnchor: Boolean): ScrollTarget? {
+        // Explicit heading navigation always takes precedence over any historical scroll anchor.
+        if (heading != null) {
+            headingTarget(content, heading)?.let { return it }
+        }
         val anchor = if (restoreAnchor) anchors[content.path] else null
         if (anchor != null) {
             val index = itemIndexForBlock(content, anchor.blockId)
-            if (index != null) return ScrollTarget(index, anchor.offsetPx)
-        }
-        if (heading != null) {
-            return headingTarget(content, heading)
+            if (index != null) {
+                val sourceOffset = content.items.getOrNull(index)?.sourceStart
+                return ScrollTarget(index, anchor.offsetPx, sourceAnchor = sourceOffset, requestId = nextRequestId())
+            }
         }
         return null
     }
@@ -95,20 +104,28 @@ internal class ReaderNavigation {
             it.title.trim().equals(normalized, ignoreCase = true) ||
                 slug(it.title) == slug(normalized)
         } ?: return null
-        val start = match.start.toInt()
+        val start = match.start.toInt().coerceIn(0, content.sourceText.length)
         val block = content.model.blocks.firstOrNull {
             start in it.sourceStart until (it.sourceStart + it.sourceLength)
-        } ?: return null
+        } ?: content.model.blocks.firstOrNull { it.sourceStart >= start }
+            ?: return null
         val index = itemIndexForBlock(content, block.id) ?: return null
-        return ScrollTarget(index, 0)
+        return ScrollTarget(index, 0, sourceAnchor = start, requestId = nextRequestId())
     }
 
     fun sourceLineTarget(content: NoteContent, lines: SourceLines): ScrollTarget? {
         val offsets = lines.offsets(content.sourceText)
+        val clampedStart = offsets.first.coerceIn(0, content.sourceText.length)
         val index = content.items.indexOfFirst { item ->
-            item.sourceStart + item.sourceLength > offsets.first
-        }.takeIf { it >= 0 } ?: content.items.lastIndex.takeIf { it >= 0 } ?: return null
-        return ScrollTarget(index, 0, offsets)
+            item.sourceStart + item.sourceLength > clampedStart
+        }.takeIf { it >= 0 } ?: content.items.lastIndex.takeIf { it >= 0 } ?: 0
+        return ScrollTarget(
+            itemIndex = index,
+            offsetPx = 0,
+            highlightSource = offsets,
+            sourceAnchor = clampedStart,
+            requestId = nextRequestId(),
+        )
     }
 
     fun removePaths(paths: Set<String>) {
@@ -126,13 +143,13 @@ internal class ReaderNavigation {
     }
 
     fun sourceOffsetTarget(content: NoteContent, offset: Int): ScrollTarget? {
-        content.items.firstOrNull {
-            offset >= it.sourceStart && offset < it.sourceStart + it.sourceLength
-        }?.let { item ->
-            val index = content.items.indexOf(item)
-            if (index >= 0) return ScrollTarget(index, 0)
+        val clampedOffset = offset.coerceIn(0, content.sourceText.length)
+        content.items.forEachIndexed { index, item ->
+            if (clampedOffset >= item.sourceStart && clampedOffset < item.sourceStart + item.sourceLength) {
+                return ScrollTarget(index, 0, sourceAnchor = clampedOffset, requestId = nextRequestId())
+            }
         }
-        val heading = content.outline.headings.lastOrNull { it.start.toInt() <= offset }
+        val heading = content.outline.headings.lastOrNull { it.start.toInt() <= clampedOffset }
         if (heading != null) {
             val block = content.model.blocks.firstOrNull {
                 heading.start.toInt() >= it.sourceStart &&
@@ -140,10 +157,15 @@ internal class ReaderNavigation {
             }
             if (block != null) {
                 val index = itemIndexForBlock(content, block.id)
-                if (index != null) return ScrollTarget(index, 0)
+                if (index != null) {
+                    return ScrollTarget(index, 0, sourceAnchor = clampedOffset, requestId = nextRequestId())
+                }
             }
         }
-        return null
+        val fallbackIndex = if (content.items.isEmpty()) 0 else {
+            content.items.indexOfLast { it.sourceStart <= clampedOffset }.coerceAtLeast(0)
+        }
+        return ScrollTarget(fallbackIndex, 0, sourceAnchor = clampedOffset, requestId = nextRequestId())
     }
 
     private fun itemIndexForBlock(content: NoteContent, blockId: Long): Int? {

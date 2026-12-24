@@ -278,6 +278,7 @@ private fun ReaderScaffold(
                     dark = dark,
                     tablet = tablet,
                     modifier = modifier.imePadding(),
+                    scrollTarget = initial.scrollTarget,
                     findOpen = editorFindOpen,
                     onFindOpenChange = { editorFindOpen = it },
                     onTableOverlayChange = { tableOverlay = it },
@@ -292,6 +293,7 @@ private fun ReaderScaffold(
                     palette = palette,
                     tablet = tablet,
                     modifier = modifier,
+                    scrollTarget = initial.scrollTarget.takeIf { focused },
                 )
             }
         } else {
@@ -399,6 +401,11 @@ private fun PhoneWorkspace(
                     maxLines = 1,
                     modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
                 )
+                if (edit.active) {
+                    WorkspaceButton(WorkspaceGlyph.OUTLINE, R.string.knowledge_outline) {
+                        viewModel.openKnowledge(KnowledgeTab.OUTLINE)
+                    }
+                }
                 WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = true)
                 WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = false)
                 WorkspaceMore(viewModel, state, onPickFolder)

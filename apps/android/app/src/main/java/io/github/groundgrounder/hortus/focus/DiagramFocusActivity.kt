@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
@@ -35,6 +36,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -181,6 +184,8 @@ private fun FocusScreen(
     var offsetY by remember { mutableFloatStateOf(0f) }
     var menuOpen by remember { mutableStateOf(false) }
     var pendingSave by remember { mutableStateOf<SaveRequest?>(null) }
+    val snackbarHost = remember { SnackbarHostState() }
+    val exportFailedMessage = stringResource(R.string.diagram_export_failed)
 
     LaunchedEffect(payload) {
         viewModel.initialize(payload, dark)
@@ -206,7 +211,7 @@ private fun FocusScreen(
                         uri.toString(),
                     )
                 } catch (_: Exception) {
-                    Unit
+                    snackbarHost.showSnackbar(exportFailedMessage)
                 }
             }
         }
@@ -327,7 +332,9 @@ private fun FocusScreen(
                 val intent = DiagramExporter.shareIntent(context, file, format, payload.title)
                 context.startActivity(Intent.createChooser(intent, context.getString(R.string.share_sheet_title)))
             } catch (_: Exception) {
-                Unit
+                snackbarHost.showSnackbar(exportFailedMessage)
+            } catch (_: OutOfMemoryError) {
+                snackbarHost.showSnackbar(exportFailedMessage)
             }
         }
     }
@@ -346,7 +353,11 @@ private fun FocusScreen(
                 }
                 documentLauncher.launch(intent)
             } catch (_: Exception) {
-                Unit
+                pendingSave = null
+                snackbarHost.showSnackbar(exportFailedMessage)
+            } catch (_: OutOfMemoryError) {
+                pendingSave = null
+                snackbarHost.showSnackbar(exportFailedMessage)
             }
         }
     }
@@ -564,5 +575,6 @@ private fun FocusScreen(
                 }
             }
         }
+        SnackbarHost(snackbarHost, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
     }
 }
