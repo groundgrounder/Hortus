@@ -311,6 +311,7 @@ pub(crate) struct State {
     pub(crate) relative: String,
     path: PathBuf,
     standalone: Option<StandaloneDocument>,
+    memory: bool,
     baseline: Option<DiskVersion>,
     format: Format,
     permissions: Option<fs::Permissions>,
@@ -481,6 +482,9 @@ impl State {
         DocumentPersistence::Unsaved
     }
     fn checkpoint(&mut self) -> Result<(), CoreError> {
+        if self.memory {
+            return Ok(());
+        }
         // 待恢复的草稿已经写在恢复文件里；活动文档只是磁盘正文，不能再覆盖它。
         if self.pending_recovery.is_some() {
             return Ok(());
@@ -535,6 +539,9 @@ impl State {
     /// 修订号保持不变；新路径内容与基线一致时刷新指纹并退出 Missing，
     /// 避免随后的 `refresh`/`save` 误报 Missing 或 Conflict。
     fn relocate(&mut self, new_relative: &str) -> Result<(), CoreError> {
+        if self.memory {
+            return Err(CoreError::failure("document.memory_unsupported"));
+        }
         if self.is_standalone() {
             return Err(CoreError::failure("document.standalone_unsupported"));
         }
@@ -769,9 +776,74 @@ impl WorkspaceCore {
             Some(standalone),
         )
     }
+
+    pub fn open_memory_document(
+        &self,
+        vault: Option<String>,
+        path: String,
+        text: String,
+    ) -> Result<Arc<DocumentSession>, CoreError> {
+        let (root, cache) = {
+            let store = self.store.lock().unwrap();
+            let root = vault
+                .filter(|value| !value.is_empty())
+                .and_then(|value| fs::canonicalize(value).ok())
+                .filter(|canonical| store.validate_vault(canonical).is_ok())
+                .unwrap_or_default();
+            (root, store.directories.cache.clone())
+        };
+        let recovery = Recovery::new(&cache, &root, &path);
+        let display_path = if root.as_os_str().is_empty() {
+            PathBuf::from(&path)
+        } else {
+            root.join(&path)
+        };
+        Ok(DocumentSession::open_memory(
+            root,
+            path,
+            display_path,
+            recovery,
+            text,
+        ))
+    }
 }
 
 impl DocumentSession {
+    fn open_memory(
+        root: PathBuf,
+        relative: String,
+        path: PathBuf,
+        recovery: Recovery,
+        text: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                document: Document::new(&text),
+                root,
+                relative,
+                path,
+                standalone: None,
+                memory: true,
+                baseline: None,
+                format: Format::default(),
+                permissions: None,
+                recovery,
+                pending_recovery: None,
+                recovery_revision: None,
+                pending_external: None,
+                reading_snapshot: None,
+                image_resolver: Default::default(),
+                read_only: None,
+                dirty: false,
+                issue: DocumentIssue::None,
+                message: String::new(),
+            }),
+            io_lock: Mutex::new(()),
+            #[cfg(test)]
+            save_io_hook: Mutex::new(None),
+        })
+    }
+
     fn open(
         root: PathBuf,
         relative: String,
@@ -808,6 +880,7 @@ impl DocumentSession {
                 permissions: fs::metadata(&path).ok().map(|m| m.permissions()),
                 path,
                 standalone,
+                memory: false,
                 baseline,
                 format,
                 recovery,
@@ -858,7 +931,7 @@ impl DocumentSession {
     }
 
     fn snapshot_checkpoint(state: &State) -> Result<Option<CheckpointSnapshot>, CoreError> {
-        if state.pending_recovery.is_some() {
+        if state.memory || state.pending_recovery.is_some() {
             return Ok(None);
         }
         if state.dirty
@@ -901,6 +974,11 @@ impl DocumentSession {
         let started = Instant::now();
         let prep_result: Result<SavePrep, CoreError> = (|| {
             let state = self.lock_state();
+            if state.memory {
+                let mut update = state.update(None);
+                update.read_only_reason = Some("readonly.memory".into());
+                return Ok(SavePrep::Early(update));
+            }
             if state.read_only.is_some() || state.pending_recovery.is_some() {
                 return Ok(SavePrep::Early(state.update(None)));
             }
@@ -1288,6 +1366,11 @@ impl DocumentSession {
     pub fn refresh(&self) -> Result<DocumentUpdate, CoreError> {
         let _io = self.is_standalone().then(|| self.lock_io());
         let mut state = self.lock_state();
+        if state.memory {
+            let mut update = state.update(None);
+            update.read_only_reason = Some("readonly.memory".into());
+            return Ok(update);
+        }
         let disk = state.read_current_disk()?;
         // 权限独立于正文版本，即使字节未变也要重新派生。
         state.read_only = State::read_only_reason(&state.path, disk.as_ref());
@@ -1335,6 +1418,11 @@ impl DocumentSession {
     pub fn use_disk(&self) -> Result<DocumentUpdate, CoreError> {
         let _io = self.is_standalone().then(|| self.lock_io());
         let mut state = self.lock_state();
+        if state.memory {
+            let mut update = state.update(None);
+            update.read_only_reason = Some("readonly.memory".into());
+            return Ok(update);
+        }
         let disk = state.read_current_disk()?;
         if state.is_standalone() {
             state.read_only = State::read_only_reason(&state.path, disk.as_ref());
@@ -1347,6 +1435,11 @@ impl DocumentSession {
     pub fn accept_external(&self, revision: u64) -> Result<DocumentUpdate, CoreError> {
         let _io = self.is_standalone().then(|| self.lock_io());
         let mut state = self.lock_state();
+        if state.memory {
+            let mut update = state.update(None);
+            update.read_only_reason = Some("readonly.memory".into());
+            return Ok(update);
+        }
         if state.document.revision() != revision {
             return state.conflict(false);
         }
@@ -1358,6 +1451,11 @@ impl DocumentSession {
     pub fn recover(&self, restore: bool) -> Result<DocumentUpdate, CoreError> {
         let _io = self.is_standalone().then(|| self.lock_io());
         let mut state = self.lock_state();
+        if state.memory {
+            let mut update = state.update(None);
+            update.read_only_reason = Some("readonly.memory".into());
+            return Ok(update);
+        }
         if restore {
             if state.read_only.is_some() {
                 return Err(CoreError::failure("document.recovery_read_only"));
@@ -2202,5 +2300,93 @@ mod tests {
             fs::read_to_string(f.root.join("concurrent.md")).unwrap(),
             "second first base\n"
         );
+    }
+
+    #[test]
+    fn memory_document_supports_full_analysis_and_table_align_without_disk_writes() {
+        let f = Fixture::new();
+        let image_path = f.root.join("diagram.png");
+        fs::write(&image_path, [137u8, 80, 78, 71]).unwrap();
+        let cache_dir = f._directory.path().join("cache");
+        let source = concat!(
+            "# Memory Title\n\n",
+            "Inline $x^2$ and ![pic](diagram.png)\n\n",
+            "| A | B |\n|---|---|\n| 1 | 22 |\n\n",
+            "```mermaid\nflowchart LR\n    A --> B\n```\n",
+        );
+        let session = f
+            .core
+            .open_memory_document(
+                Some(f.root.to_string_lossy().into_owned()),
+                "virtual/window.md".into(),
+                source.into(),
+            )
+            .unwrap();
+        assert_eq!(session.initial().unwrap().text.as_deref(), Some(source));
+        assert!(
+            !session
+                .source_styles(u64::MAX, true)
+                .unwrap()
+                .packed_runs
+                .is_empty()
+        );
+        let outline = session.outline().unwrap();
+        assert_eq!(outline.headings.len(), 1);
+        assert_eq!(outline.headings[0].title, "Memory Title");
+
+        let media = session.media_blocks(700.0, 15.0).unwrap();
+        assert!(media.iter().any(|b| b.image_path.ends_with("diagram.png")));
+        assert!(media.iter().any(|b| !b.columns.is_empty() && b.rows > 0));
+
+        let math = session.math_blocks().unwrap();
+        assert_eq!(math.len(), 1);
+        assert_eq!(math[0].latex, "x^2");
+
+        let diagrams = crate::diagram_blocks(source.into());
+        assert_eq!(diagrams.len(), 1);
+
+        let table_offset = source.find("| A |").unwrap() as u64;
+        let patch = session.align_table(table_offset).unwrap();
+        assert!(patch.is_some());
+
+        // 增量编辑在内存中可用，且所有落盘入口均安全无副作用。
+        let updated_rev = session.replace(0, 0, "<!-- top -->\n".into()).unwrap();
+        assert!(updated_rev > 0);
+        assert!(
+            session
+                .snapshot()
+                .unwrap()
+                .text
+                .starts_with("<!-- top -->\n")
+        );
+        session.checkpoint().unwrap();
+        let save_update = f.save(&session, SaveChoice::Normal);
+        assert_eq!(save_update.issue, DocumentIssue::None);
+        assert_eq!(
+            save_update.read_only_reason.as_deref(),
+            Some("readonly.memory")
+        );
+        let close_update = session.prepare_close(f.temporary.to_string_lossy().into(), true);
+        assert_eq!(close_update.issue, DocumentIssue::None);
+        assert_eq!(
+            close_update.read_only_reason.as_deref(),
+            Some("readonly.memory")
+        );
+        assert!(session.refresh().unwrap().text.is_none());
+        assert!(session.use_disk().unwrap().text.is_none());
+        assert!(session.relocate("other.md".into()).is_err());
+
+        // 无 vault（None）同样可纯内存分析。
+        let detached = f
+            .core
+            .open_memory_document(None, "snippet.md".into(), "# Detached\n".into())
+            .unwrap();
+        assert_eq!(detached.outline().unwrap().headings[0].title, "Detached");
+        assert!(detached.media_blocks(700.0, 15.0).unwrap().is_empty());
+
+        // 磁盘库、临时目录与恢复缓存目录均零写入。
+        assert_eq!(fs::read_dir(&f.root).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&f.temporary).unwrap().count(), 0);
+        assert!(!cache_dir.join("recovery").exists());
     }
 }
