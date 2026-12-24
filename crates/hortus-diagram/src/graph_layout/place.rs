@@ -16,7 +16,16 @@ pub(super) fn place_nodes(
 ) -> (f64, Vec<usize>) {
     let mut groups = vec![0; boxes.len()];
     if container_members && graph.direction == Direction::LeftToRight {
-        return place_lr_container_nodes(graph, order, ranks, accepted, boxes, available, outer);
+        return place_lr_container_nodes(
+            graph,
+            order,
+            ranks,
+            accepted,
+            boxes,
+            available,
+            outer,
+            label_widths,
+        );
     }
     if matches!(
         graph.direction,
@@ -521,6 +530,7 @@ fn align_band_centers(
 }
 
 /// 顶层 LR 容器的成员按宽度选择最少连续 band；所有 band 共用同一列起点。
+#[allow(clippy::too_many_arguments)]
 fn place_lr_container_nodes(
     graph: &Graph,
     order: &[Vec<usize>],
@@ -529,6 +539,7 @@ fn place_lr_container_nodes(
     boxes: &mut [BoxedNode],
     available: f64,
     outer: f64,
+    label_widths: &[Option<f64>],
 ) -> (f64, Vec<usize>) {
     let mut groups = vec![0; boxes.len()];
     if order.is_empty() {
@@ -576,8 +587,15 @@ fn place_lr_container_nodes(
     };
     let widest = ranges.iter().map(&band_width).fold(0.0, f64::max);
     let origin = outer + (available - widest).max(0.0) / 2.0;
+    let band_count = ranges.len();
+    let mut band_of_rank = vec![0usize; order.len()];
+    for (band, range) in ranges.iter().enumerate() {
+        for rank in range.clone() {
+            band_of_rank[rank] = band;
+        }
+    }
     let mut top = outer;
-    for (band, range) in ranges.into_iter().enumerate() {
+    for (band, range) in ranges.iter().enumerate() {
         let mut x = origin;
         for rank in range.clone() {
             let mut node_y = top;
@@ -620,15 +638,95 @@ fn place_lr_container_nodes(
                 next_y = boxes[*node].rect.y + boxes[*node].rect.height + NODE_GAP;
             }
         }
-        top = boxes
+        // 反向垂直居中：无同带前驱且仅连向下一列唯一单卡节点的源卡对齐子节点中心，
+        // 消除不等高主干首列产生的无谓斜坠折线。
+        for rank in range.clone().rev() {
+            let column = &order[rank];
+            for (position, &node) in column.iter().enumerate() {
+                let has_parent = graph.edges.iter().enumerate().any(|(index, edge)| {
+                    accepted[index]
+                        && edge.to == node
+                        && edge.from != node
+                        && ranks[edge.from] < rank
+                        && groups[edge.from] == band
+                });
+                if has_parent {
+                    continue;
+                }
+                let mut children: Vec<usize> = graph
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, edge)| {
+                        accepted[*index]
+                            && edge.from == node
+                            && edge.to != node
+                            && ranks[edge.to] > rank
+                            && groups[edge.to] == band
+                    })
+                    .map(|(_, edge)| edge.to)
+                    .collect();
+                children.sort_unstable();
+                children.dedup();
+                if children.len() != 1 {
+                    continue;
+                }
+                let child = children[0];
+                let child_rank = ranks[child];
+                if child_rank != rank + 1 || order[child_rank].len() != 1 {
+                    continue;
+                }
+                let height = boxes[node].rect.height;
+                let lower = if position == 0 {
+                    top
+                } else {
+                    let above = boxes[column[position - 1]].rect;
+                    above.y + above.height + NODE_GAP
+                };
+                let upper = column.get(position + 1).map_or(f64::INFINITY, |below| {
+                    boxes[*below].rect.y - NODE_GAP - height
+                });
+                if upper < lower {
+                    continue;
+                }
+                let child_rect = boxes[child].rect;
+                let desired = child_rect.y + child_rect.height / 2.0 - height / 2.0;
+                boxes[node].rect.y = desired.clamp(lower, upper);
+            }
+        }
+        let bottom = boxes
             .iter()
             .zip(&groups)
             .filter(|(_, group)| **group == band)
             .map(|(node, _)| node.rect.y + node.rect.height)
-            .fold(top, f64::max)
-            + LR_BAND_GAP;
+            .fold(top, f64::max);
+        let crossing: Vec<usize> = graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| {
+                let a = band_of_rank[ranks[edge.from]];
+                let b = band_of_rank[ranks[edge.to]];
+                a.min(b) <= band && a.max(b) > band
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let labelled = crossing.iter().any(|index| label_widths[*index].is_some());
+        let gap = LR_BAND_GAP.max(
+            16.0 + 12.0 * crossing.len() as f64
+                + if labelled {
+                    EDGE_LABEL_HEIGHT + 8.0
+                } else {
+                    0.0
+                },
+        );
+        top = if band + 1 < band_count {
+            bottom + gap
+        } else {
+            bottom
+        };
     }
-    (top - LR_BAND_GAP + outer, groups)
+    (top + outer, groups)
 }
 
 pub(super) fn place_branches(

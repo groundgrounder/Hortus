@@ -1868,10 +1868,9 @@ fn route_once(
             let dv_pt = dot(sub(dp, origin), flow);
             dummy_uvs.push((du, dv_pt));
         }
-        // 仅对跨至少 2 个中间层（总跨度 ≥ 3 层）的外侧长边或单侧跨层长回边
-        // 启用单段连续三次贝塞尔大弧，彻底消除多层同 x 竖直直干与方折肩；
-        // 严格经由零穿卡、零新增交叉与标签避让校验，无法安全外拱时自动回退有界通道样条。
-        if dummies.len() < 2 {
+        // 对跨至少 1 个中间层（含明确外侧跨层长边与单侧跨层回边）启用单段连续三次贝塞尔大弧，
+        // 消除中间层同 x 竖直直干与尾部 S 弯；仍严格经由零穿卡、轮廓切向、零新增交叉与标签避让校验。
+        if dummies.is_empty() {
             continue;
         }
         let u0 = dot(sub(p_start, origin), cross);

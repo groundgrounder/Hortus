@@ -71,7 +71,8 @@ fn simplify_polyline(points: &[Point]) -> Vec<Point> {
             }
             let cross = (abx * bcy - aby * bcx).abs();
             let dot = abx * bcx + aby * bcy;
-            if cross <= 1e-3 * lab * lbc && dot >= 0.0 {
+            // 共线同向，或网格吸附产生的 <= 0.6px 反向微刺（严格保留首尾端点）。
+            if cross <= 1e-3 * lab * lbc && (dot >= 0.0 || lab.min(lbc) <= 0.6) {
                 out.pop();
             } else {
                 break;
@@ -139,6 +140,213 @@ fn paths_collinear_overlap(a: &[Point], b: &[Point]) -> bool {
     false
 }
 
+/// 正交线段方向：水平返回 `Some(true)`，竖直返回 `Some(false)`，斜段或极短段返回 `None`。
+fn ortho_orientation(a: Point, b: Point) -> Option<bool> {
+    let dx = (b.x - a.x).abs();
+    let dy = (b.y - a.y).abs();
+    if dy < 0.05 && dx >= 0.05 {
+        Some(true)
+    } else if dx < 0.05 && dy >= 0.05 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn manhattan_len(path: &[Point]) -> f64 {
+    path.windows(2)
+        .map(|pair| (pair[1].x - pair[0].x).abs() + (pair[1].y - pair[0].y).abs())
+        .sum()
+}
+
+fn unit_dir(a: Point, b: Point) -> Option<(f64, f64, f64)> {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = dx.hypot(dy);
+    (len > 1e-6).then_some((dx / len, dy / len, len))
+}
+
+/// 平行相邻段最小间距校验：避免阶梯消解或直通样条将两条平行边拉近至 `< min_sep`。
+fn parallel_spacing_ok(new_path: &[Point], avoid_paths: &[Vec<Point>], min_sep: f64) -> bool {
+    for sa in new_path.windows(2) {
+        let dax = sa[1].x - sa[0].x;
+        let day = sa[1].y - sa[0].y;
+        let la = dax.hypot(day);
+        if la < 0.5 {
+            continue;
+        }
+        let ux = dax / la;
+        let uy = day / la;
+        for other in avoid_paths {
+            for sb in other.windows(2) {
+                let dbx = sb[1].x - sb[0].x;
+                let dby = sb[1].y - sb[0].y;
+                let lb = dbx.hypot(dby);
+                if lb < 0.5 {
+                    continue;
+                }
+                let cross = (dax * dby - day * dbx).abs();
+                if cross > 1e-3 * la * lb {
+                    continue;
+                }
+                let perp = ((sb[0].x - sa[0].x) * (-uy) + (sb[0].y - sa[0].y) * ux).abs();
+                if perp >= min_sep {
+                    continue;
+                }
+                let p0 = (sb[0].x - sa[0].x) * ux + (sb[0].y - sa[0].y) * uy;
+                let p1 = (sb[1].x - sa[0].x) * ux + (sb[1].y - sa[0].y) * uy;
+                if overlap_1d(0.0, la, p0, p1) > 0.5 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// 采样点到既有路径的最小间距校验（用于单跨直通 S 样条避免与平行边贴靠或塌缩合并）。
+fn spline_separation_ok(cand: &[Point], avoid_paths: &[Vec<Point>], min_sep: f64) -> bool {
+    if avoid_paths.is_empty() || cand.len() < 2 {
+        return true;
+    }
+    let check_point = |p: Point| -> bool {
+        avoid_paths.iter().all(|other| {
+            other
+                .windows(2)
+                .all(|seg| point_to_segment(p, seg[0], seg[1]).1 >= min_sep)
+        })
+    };
+    if cand.len() == 2 {
+        return (1..=9).all(|k| check_point(lerp(cand[0], cand[1], k as f64 / 10.0)));
+    }
+    cand[1..cand.len() - 1].iter().all(|&p| check_point(p))
+}
+
+/// 正交冗余阶梯/双折拐角消解器：迭代将 `H-V-H-V` 或 `V-H-V-H` 四段序列的 3 个内拐点
+/// 合并为单个正交拐点（L1 或 L2），严守端口法向、最小正向出射长度、总长不劣化、零碰撞与平行分离。
+fn collapse_orthogonal_jogs(
+    initial: Vec<Point>,
+    eff_obstacles: &[Rect],
+    eff_labels: &[Rect],
+    canvas: (f64, f64),
+    y_lo: f64,
+    avoid_paths: &[Vec<Point>],
+    base_crossings: usize,
+) -> Vec<Point> {
+    let mut pts = simplify_polyline(&initial);
+    if pts.len() < 5 {
+        return pts;
+    }
+    let (Some((sx, sy, slen)), Some((ex, ey, elen))) = (
+        unit_dir(pts[0], pts[1]),
+        unit_dir(pts[pts.len() - 2], pts[pts.len() - 1]),
+    ) else {
+        return pts;
+    };
+    let min_start_len = slen.min(6.0);
+    let min_end_len = elen.min(6.0);
+    let orig_len = manhattan_len(&pts);
+    let (canvas_w, canvas_h) = canvas;
+
+    for _ in 0..32 {
+        let m = pts.len();
+        if m < 5 {
+            break;
+        }
+        let mut best: Option<(f64, Vec<Point>)> = None;
+        for i in 0..=(m - 5) {
+            let (p0, p1, p2, p3, p4) = (pts[i], pts[i + 1], pts[i + 2], pts[i + 3], pts[i + 4]);
+            let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
+                ortho_orientation(p0, p1),
+                ortho_orientation(p1, p2),
+                ortho_orientation(p2, p3),
+                ortho_orientation(p3, p4),
+            ) else {
+                continue;
+            };
+            if d0 == d1 || d1 == d2 || d2 == d3 {
+                continue;
+            }
+            let (l1, l2) = if d0 {
+                (Point { x: p4.x, y: p0.y }, Point { x: p0.x, y: p4.y })
+            } else {
+                (Point { x: p0.x, y: p4.y }, Point { x: p4.x, y: p0.y })
+            };
+            for corner in [l1, l2] {
+                let patch = [p0, corner, p4];
+                if patch.iter().any(|p| {
+                    !p.x.is_finite()
+                        || !p.y.is_finite()
+                        || p.x < -0.01
+                        || p.x > canvas_w + 0.01
+                        || p.y < y_lo - 0.01
+                        || p.y > canvas_h + 0.01
+                }) {
+                    continue;
+                }
+                if eff_obstacles.iter().any(|&r| path_hits_rect(&patch, r))
+                    || eff_labels.iter().any(|&r| path_hits_rect(&patch, r))
+                {
+                    continue;
+                }
+                if avoid_paths
+                    .iter()
+                    .any(|other| paths_collinear_overlap(&patch, other))
+                {
+                    continue;
+                }
+                if !parallel_spacing_ok(&patch, avoid_paths, 3.5) {
+                    continue;
+                }
+                let mut cand = Vec::with_capacity(m - 2);
+                cand.extend_from_slice(&pts[..=i]);
+                cand.push(corner);
+                cand.extend_from_slice(&pts[i + 4..]);
+                let cand = simplify_polyline(&cand);
+                if cand.len() < 2 || cand.len() >= m {
+                    continue;
+                }
+                let (Some((csx, csy, cslen)), Some((cex, cey, celen))) = (
+                    unit_dir(cand[0], cand[1]),
+                    unit_dir(cand[cand.len() - 2], cand[cand.len() - 1]),
+                ) else {
+                    continue;
+                };
+                if csx * sx + csy * sy <= 0.999
+                    || cex * ex + cey * ey <= 0.999
+                    || cslen + 1e-4 < min_start_len
+                    || celen + 1e-4 < min_end_len
+                {
+                    continue;
+                }
+                let cand_len = manhattan_len(&cand);
+                if cand_len > orig_len + 1.0 {
+                    continue;
+                }
+                let crossings: usize = avoid_paths
+                    .iter()
+                    .map(|other| count_pair_crossings(&cand, other))
+                    .sum();
+                if crossings > base_crossings {
+                    continue;
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|(old_len, _)| cand_len < *old_len - 1e-6)
+                {
+                    best = Some((cand_len, cand));
+                }
+            }
+        }
+        if let Some((_, next)) = best {
+            pts = next;
+        } else {
+            break;
+        }
+    }
+    pts
+}
+
 /// 将任意折线路径转化为光滑 $C^1$ 连续三次贝塞尔采样曲线（2 点直连保持利落直线）。
 ///
 /// 曲线始终落在原折线凸包之内，不越画布、不翻越 `min_y`；若某个拐角的宽大平滑弧擦碰障碍
@@ -147,9 +355,9 @@ pub(crate) fn smooth_corridor_spline(
     polyline: &[Point],
     opts: &CorridorSmoothOptions<'_>,
 ) -> Vec<Point> {
-    let pts = simplify_polyline(polyline);
-    if pts.len() <= 2 {
-        return pts;
+    let raw_pts = simplify_polyline(polyline);
+    if raw_pts.len() <= 2 {
+        return raw_pts;
     }
 
     let (canvas_w, canvas_h) = opts.canvas;
@@ -160,18 +368,18 @@ pub(crate) fn smooth_corridor_spline(
         .iter()
         .filter_map(|&obs| {
             let full = inflate(obs, opts.clearance);
-            if !path_hits_rect(&pts, full) {
+            if !path_hits_rect(&raw_pts, full) {
                 return Some(full);
             }
             let mid = inflate(obs, 1.0);
-            if !path_hits_rect(&pts, mid) {
+            if !path_hits_rect(&raw_pts, mid) {
                 return Some(mid);
             }
-            if !path_hits_rect(&pts, obs) {
+            if !path_hits_rect(&raw_pts, obs) {
                 return Some(obs);
             }
             let shrunk = shrink_rect(obs, 0.8);
-            if shrunk.width > 0.0 && shrunk.height > 0.0 && !path_hits_rect(&pts, shrunk) {
+            if shrunk.width > 0.0 && shrunk.height > 0.0 && !path_hits_rect(&raw_pts, shrunk) {
                 return Some(shrunk);
             }
             None
@@ -182,9 +390,9 @@ pub(crate) fn smooth_corridor_spline(
         .iter()
         .filter_map(|&lbl| {
             let full = inflate(lbl, 1.0);
-            if !path_hits_rect(&pts, full) {
+            if !path_hits_rect(&raw_pts, full) {
                 Some(full)
-            } else if !path_hits_rect(&pts, lbl) {
+            } else if !path_hits_rect(&raw_pts, lbl) {
                 Some(lbl)
             } else {
                 None
@@ -195,13 +403,26 @@ pub(crate) fn smooth_corridor_spline(
     let base_crossings: usize = opts
         .avoid_paths
         .iter()
-        .map(|other| count_pair_crossings(&pts, other))
+        .map(|other| count_pair_crossings(&raw_pts, other))
         .sum();
     let base_overlaps: usize = opts
         .avoid_paths
         .iter()
-        .filter(|other| paths_collinear_overlap(&pts, other))
+        .filter(|other| paths_collinear_overlap(&raw_pts, other))
         .count();
+
+    let pts = collapse_orthogonal_jogs(
+        raw_pts,
+        &eff_obstacles,
+        &eff_labels,
+        opts.canvas,
+        y_lo,
+        opts.avoid_paths,
+        base_crossings,
+    );
+    if pts.len() <= 2 {
+        return pts;
+    }
 
     let in_bounds = |cand: &[Point]| -> bool {
         cand.iter().all(|p| {
@@ -287,6 +508,59 @@ pub(crate) fn smooth_corridor_spline(
                 let c2 = lerp(p3, p2, k);
                 let cand = sample_cubic(p0, c1, c2, p3, 20);
                 if max_turn_angle_deg(&cand) < 28.0 && is_valid(&cand) {
+                    return cand;
+                }
+            }
+        }
+    }
+
+    // 快路径 B2：点数 > 4 的同向相邻列/层短跨 -> 若直通对称 S 样条（或近直线）
+    // 零穿障、零压标签、零交叉且与平行边保持 >= 3.5px 分离，直接输出单段丝滑曲线。
+    if pts.len() > 4
+        && let (Some((usx, usy, ls)), Some((uex, uey, le))) = (
+            unit_dir(pts[0], pts[1]),
+            unit_dir(pts[pts.len() - 2], pts[pts.len() - 1]),
+        )
+        && ls > 1.0
+        && le > 1.0
+        && usx * uex + usy * uey > 0.7
+    {
+        let p0 = pts[0];
+        let p3 = pts[pts.len() - 1];
+        let dv = (p3.x - p0.x) * usx + (p3.y - p0.y) * usy;
+        let du = (p3.x - p0.x) * (-usy) + (p3.y - p0.y) * usx;
+        if dv > 4.0 && dv <= 96.0 && du.abs() <= dv.max(28.0) * 3.2 + 24.0 {
+            let cand = if du.abs() <= 1.5 {
+                vec![p0, p3]
+            } else {
+                let c1 = Point {
+                    x: p0.x + usx * (dv * 0.48),
+                    y: p0.y + usy * (dv * 0.48),
+                };
+                let c2 = Point {
+                    x: p3.x - usx * (dv * 0.48),
+                    y: p3.y - usy * (dv * 0.48),
+                };
+                let steps = ((du.abs() / 6.0).ceil() as usize).clamp(20, 32);
+                sample_cubic(p0, c1, c2, p3, steps)
+            };
+            let smooth_ok = cand.len() == 2 || max_turn_angle_deg(&cand) < 35.0;
+            if smooth_ok && in_bounds(&cand) && !hits_obstacles_or_labels(&cand) {
+                let crossings: usize = opts
+                    .avoid_paths
+                    .iter()
+                    .map(|other| count_pair_crossings(&cand, other))
+                    .sum();
+                let overlaps: usize = opts
+                    .avoid_paths
+                    .iter()
+                    .filter(|other| paths_collinear_overlap(&cand, other))
+                    .count();
+                if crossings == 0
+                    && crossings <= base_crossings
+                    && overlaps == 0
+                    && spline_separation_ok(&cand, opts.avoid_paths, 3.5)
+                {
                     return cand;
                 }
             }
