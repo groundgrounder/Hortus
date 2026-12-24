@@ -566,3 +566,185 @@ fn corridor_spline_smooths_bends_while_respecting_obstacles_and_min_y() {
         "corridor spline penetrated tight obstacle"
     );
 }
+
+/// ⑪ 正交冗余阶梯/双折拐角消解与单跨直通 S 样条：
+/// 1) `H-V-H-V` 走廊半途阶梯折收敛为单一干净弯折；
+/// 2) `V-H-V-H` 顶角双折小疣消解；
+/// 3) 平行双通道保持 `>= 3.5 px` 不塌缩；
+/// 4) 点数 `> 4` 的同向短跨直通为单段对称 S 样条。
+#[test]
+fn corridor_collapses_orthogonal_jogs_and_keeps_parallel_channels() {
+    use super::corridor::{CorridorSmoothOptions, smooth_corridor_spline};
+
+    let canvas = (640.0, 480.0);
+    // 1) H-V-H-V 走廊半途 Z-jog -> 合并为单拐后直接平滑为柔和 L 弧（曲率符号零翻转）。
+    let hvhv = vec![
+        Point { x: 60.0, y: 120.0 },
+        Point { x: 180.0, y: 120.0 },
+        Point { x: 180.0, y: 144.0 },
+        Point { x: 320.0, y: 144.0 },
+        Point { x: 320.0, y: 240.0 },
+    ];
+    let out_hvhv = smooth_corridor_spline(
+        &hvhv,
+        &CorridorSmoothOptions {
+            obstacles: &[],
+            canvas,
+            min_y: None,
+            avoid_paths: &[],
+            avoid_labels: &[],
+            clearance: 2.0,
+        },
+    );
+    let sign_flips = |path: &[Point]| -> usize {
+        let mut signs = Vec::new();
+        for t in path.windows(3) {
+            let ax = t[1].x - t[0].x;
+            let ay = t[1].y - t[0].y;
+            let bx = t[2].x - t[1].x;
+            let by = t[2].y - t[1].y;
+            let cross = ax * by - ay * bx;
+            if cross.abs() > 1e-2 {
+                signs.push(cross.is_sign_positive());
+            }
+        }
+        signs.windows(2).filter(|w| w[0] != w[1]).count()
+    };
+    assert_eq!(out_hvhv[0], hvhv[0]);
+    assert_eq!(*out_hvhv.last().unwrap(), *hvhv.last().unwrap());
+    assert_eq!(
+        sign_flips(&out_hvhv),
+        0,
+        "H-V-H-V jog should collapse to a single monotonic bend"
+    );
+    assert!(max_turn_angle_deg(&out_hvhv) < 35.0);
+
+    // 2) V-H-V-H 顶角双折小疣 -> 合并为单一干净转角。
+    let vhvh = vec![
+        Point { x: 120.0, y: 260.0 },
+        Point { x: 120.0, y: 140.0 },
+        Point { x: 138.0, y: 140.0 },
+        Point { x: 138.0, y: 118.0 },
+        Point { x: 300.0, y: 118.0 },
+    ];
+    let out_vhvh = smooth_corridor_spline(
+        &vhvh,
+        &CorridorSmoothOptions {
+            obstacles: &[],
+            canvas,
+            min_y: Some(100.0),
+            avoid_paths: &[],
+            avoid_labels: &[],
+            clearance: 2.0,
+        },
+    );
+    assert_eq!(out_vhvh[0], vhvh[0]);
+    assert_eq!(*out_vhvh.last().unwrap(), *vhvh.last().unwrap());
+    assert_eq!(
+        sign_flips(&out_vhvh),
+        0,
+        "V-H-V-H corner wart should collapse to a single bend"
+    );
+    assert!(out_vhvh.iter().all(|p| p.y >= 99.5));
+
+    // 3) 平行通道守卫：相邻水平段仅距 5px 时不允许阶梯消解塌缩到另一条通道上 (< 3.5px)。
+    let parallel_neighbor = vec![Point { x: 60.0, y: 144.0 }, Point { x: 360.0, y: 144.0 }];
+    let jog_near_parallel = vec![
+        Point { x: 60.0, y: 139.0 },
+        Point { x: 180.0, y: 139.0 },
+        Point { x: 180.0, y: 149.0 },
+        Point { x: 320.0, y: 149.0 },
+        Point { x: 320.0, y: 240.0 },
+    ];
+    let out_sep = smooth_corridor_spline(
+        &jog_near_parallel,
+        &CorridorSmoothOptions {
+            obstacles: &[],
+            canvas,
+            min_y: None,
+            avoid_paths: std::slice::from_ref(&parallel_neighbor),
+            avoid_labels: &[],
+            clearance: 2.0,
+        },
+    );
+    assert_eq!(
+        count_path_crossings(&[out_sep.clone(), parallel_neighbor.clone()]),
+        1,
+        "collapse must not merge or introduce extra crossings against parallel neighbor"
+    );
+    // 同向水平段之间保持至少 3.5px 净空。
+    for seg in out_sep.windows(2) {
+        let dx = (seg[1].x - seg[0].x).abs();
+        let dy = (seg[1].y - seg[0].y).abs();
+        if dx > 20.0 && dy < 0.2 {
+            let x_ov = seg[0].x.max(seg[1].x).min(360.0) - seg[0].x.min(seg[1].x).max(60.0);
+            if x_ov > 2.0 {
+                assert!(
+                    (seg[0].y - 144.0).abs() >= 3.5,
+                    "parallel spacing collapsed below 3.5px: y={}",
+                    seg[0].y
+                );
+            }
+        }
+    }
+
+    // 4) 点数 > 4 的同向相邻列短跨 -> 直通为单段对称 S 样条（曲率符号仅翻转 1 次）。
+    let multi_seg_same_dir = vec![
+        Point { x: 100.0, y: 120.0 },
+        Point { x: 112.0, y: 120.0 },
+        Point { x: 112.0, y: 140.0 },
+        Point { x: 122.0, y: 140.0 },
+        Point { x: 122.0, y: 196.0 },
+        Point { x: 136.0, y: 196.0 },
+    ];
+    let out_s = smooth_corridor_spline(
+        &multi_seg_same_dir,
+        &CorridorSmoothOptions {
+            obstacles: &[],
+            canvas,
+            min_y: None,
+            avoid_paths: &[],
+            avoid_labels: &[],
+            clearance: 2.0,
+        },
+    );
+    assert!(out_s.len() >= 18);
+    assert_eq!(out_s[0], multi_seg_same_dir[0]);
+    assert_eq!(*out_s.last().unwrap(), *multi_seg_same_dir.last().unwrap());
+    assert_eq!(sign_flips(&out_s), 1);
+    assert!(max_turn_angle_deg(&out_s) < 35.0);
+}
+
+/// ⑫ 单中间层（`dummies.len() == 1`）外侧跨层长边也拟合为连续外拱大弧，无竖直直干段。
+#[test]
+fn single_dummy_outer_long_edge_forms_continuous_arch() {
+    let nodes = vec![node(100.0, 42.0); 3];
+    let edges = vec![edge(0, 1, None), edge(1, 2, None), edge(0, 2, None)];
+    let layout = layout(&nodes, &edges, &options(Direction::TopToBottom, 640.0)).unwrap();
+    let long = &layout.paths[2];
+    assert!(long.len() >= 16, "single-dummy long edge should be smooth");
+    assert!(max_turn_angle_deg(long) < 25.0);
+    let min_y = long.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let max_y = long.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    let mut best_v = 0.0_f64;
+    let mut cur_v = 0.0_f64;
+    for pair in long.windows(2) {
+        if (pair[1].x - pair[0].x).abs() < 0.5 && (pair[1].y - pair[0].y).abs() > 0.5 {
+            cur_v += (pair[1].y - pair[0].y).abs();
+            best_v = best_v.max(cur_v);
+        } else {
+            cur_v = 0.0;
+        }
+    }
+    assert!(
+        best_v / (max_y - min_y).max(1.0) < 0.25,
+        "single-dummy outer long edge kept vertical trunk ({best_v:.1} / {:.1})",
+        max_y - min_y
+    );
+    assert!(
+        long.windows(2)
+            .all(|pair| !segment_intersects(pair[0], pair[1], layout.rects[1])),
+        "single-dummy outer long edge penetrated middle card"
+    );
+    assert_eq!(spline_crossings(&layout.paths), 0);
+}
