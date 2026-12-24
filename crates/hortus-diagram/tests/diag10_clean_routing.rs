@@ -485,33 +485,57 @@ fn issue1_pipeline_keeps_zero_crossings_and_label_clearance() {
 
 #[test]
 fn roadmap_layouts_are_byte_deterministic_and_fast() {
-    for (name, src, width) in [
-        ("multi-row-roadmap", MULTI_ROW_ROADMAP, 820.0),
-        ("td-lr-roadmap", TD_LR_ROADMAP, 700.0),
-    ] {
-        let graph = parse_flowchart(src);
-        let opts = LayoutOptions {
-            width,
-            theme: Theme::Light,
-            ..LayoutOptions::default()
-        };
-        let mut fonts = DeterministicMetrics;
-        let mut svgs = Vec::new();
-        for _ in 0..3 {
-            let scene = layout_graph(&graph, &opts, &mut fonts).unwrap().scene;
-            svgs.push(scene.to_svg());
-        }
-        assert_eq!(svgs[0], svgs[1], "{name} render 1 != 2");
-        assert_eq!(svgs[1], svgs[2], "{name} render 2 != 3");
+    for (font_name, mut fonts) in font_backends() {
+        for (name, src, width) in [
+            ("multi-row-roadmap", MULTI_ROW_ROADMAP, 700.0),
+            ("multi-row-roadmap", MULTI_ROW_ROADMAP, 820.0),
+            ("multi-row-roadmap", MULTI_ROW_ROADMAP, 960.0),
+            ("td-lr-roadmap", TD_LR_ROADMAP, 700.0),
+        ] {
+            let graph = parse_flowchart(src);
+            let opts = LayoutOptions {
+                width,
+                theme: Theme::Light,
+                ..LayoutOptions::default()
+            };
+            let mut svgs = Vec::new();
+            for _ in 0..3 {
+                let scene = layout_graph(&graph, &opts, fonts.as_mut()).unwrap().scene;
+                svgs.push(scene.to_svg());
+            }
+            assert_eq!(svgs[0], svgs[1], "{font_name}/{name}/{width} render 1 != 2");
+            assert_eq!(svgs[1], svgs[2], "{font_name}/{name}/{width} render 2 != 3");
 
-        let mut times_ms = Vec::new();
-        for _ in 0..5 {
-            let t0 = Instant::now();
-            let _ = layout_graph(&graph, &opts, &mut fonts).unwrap();
-            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let mut times_ms = Vec::new();
+            let mut reported_ms = Vec::new();
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let res = layout_graph(&graph, &opts, fonts.as_mut()).unwrap();
+                let wall = t0.elapsed().as_secs_f64() * 1000.0;
+                times_ms.push(wall);
+                reported_ms.push(res.scene.metrics.layout_ms);
+            }
+            times_ms.sort_by(f64::total_cmp);
+            reported_ms.sort_by(f64::total_cmp);
+            let median = times_ms[2];
+            let reported = reported_ms[2];
+            let mode = if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            };
+            println!(
+                "{name} ({width}px, {font_name}) {mode} median={median:.2}ms reported={reported:.2}ms"
+            );
+            assert!(
+                reported >= median * 0.5,
+                "{name} ({width}px, {font_name}): container Metrics::layout_ms ({reported:.3}ms) under-reported wall clock ({median:.3}ms)"
+            );
+            #[cfg(not(debug_assertions))]
+            assert!(
+                median < 15.0,
+                "{name} ({width}px, {font_name}): release layout_graph median {median:.2}ms >= 15.0ms"
+            );
         }
-        times_ms.sort_by(f64::total_cmp);
-        let median = times_ms[2];
-        println!("{name} ({width}px) debug median={median:.2}ms");
     }
 }
