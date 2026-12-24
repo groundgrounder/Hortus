@@ -5,11 +5,11 @@ import android.text.Editable
 import android.text.Spanned
 import androidx.compose.ui.graphics.toArgb
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.model.calloutAccent
 import io.github.groundgrounder.hortus.reader.model.calloutBackground
 import io.github.groundgrounder.hortus.reader.model.calloutBorder
 import io.github.groundgrounder.hortus.reader.model.toArgbCompat
-import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 internal fun isValidParagraphBoundary(text: CharSequence, start: Int, end: Int): Boolean {
@@ -57,11 +57,12 @@ internal class ProjectionSpans(
     private val unitScale: Float = 1.0f,
     private val blockMediaPaddingPx: Int = 0,
     private val density: Float = 1.0f,
+    private val metrics: ReaderTypographyMetrics = ReaderTypographyMetrics.compute(bodySize, density, lineSpacing),
     private val frontmatterSummaryLabel: (Int) -> String = { "Properties · $it" },
     private val tableSummaryLabel: (Int, Int) -> String = { rows, cols -> "$rows × $cols" },
 ) {
     private val projection = analysis.projection
-    private val maxSpacingRefHeightPx = ceil(bodySize * 2.1f).toInt().coerceAtLeast(1)
+    private val maxSpacingRefHeightPx = metrics.maxSpacingRefHeightPx
     private val frontmatter = analysis.frontmatter
     private val media = HashMap<Int, MutableList<EditorPreview>>()
     private val previewEntries = HashMap<PreviewCacheKey, EditorPreview>()
@@ -458,7 +459,7 @@ internal class ProjectionSpans(
         if (codeBlock != null) {
             val blockActive = sourceMode || codeBlock in activeFenced
             if (!blockActive) {
-                val insetPx = (10f * density).roundToInt().coerceAtLeast(1)
+                val insetPx = metrics.codeBlockInnerHorizontalPaddingPx
                 val cornerPx = 8f * density
                 val hasLanguage = !codeBlock.language.isNullOrBlank() && codeBlock.languageRange != null
                 val firstVisibleLine = if (hasLanguage) codeBlock.openingLine else codeBlock.openingLine + 1
@@ -484,9 +485,14 @@ internal class ProjectionSpans(
                     ),
                     full,
                 )
-                val topPad = if (isFirstVisible) (6f * density).roundToInt() else 0
-                val bottomPad = if (isLastVisible) (6f * density).roundToInt() else 0
-                addTextLineSpacing(full, multiplier = 1.18f, topExtraPx = topPad, bottomExtraPx = bottomPad)
+                val topPad = if (isFirstVisible) metrics.codeBlockInnerVerticalPaddingPx else 0
+                val bottomPad = if (isLastVisible) metrics.codeBlockInnerVerticalPaddingPx else 0
+                addTextLineSpacing(
+                    full,
+                    multiplier = metrics.codeBlockLineSpacing,
+                    topExtraPx = topPad,
+                    bottomExtraPx = bottomPad,
+                )
                 if (line == codeBlock.openingLine && hasLanguage) {
                     add(ZeroWidthHiddenSpan(), codeBlock.fenceMarkerRange)
                     codeBlock.trailingInfoRange?.let { add(ZeroWidthHiddenSpan(), it) }
@@ -502,14 +508,18 @@ internal class ProjectionSpans(
                 }
                 return
             }
-            addTextLineSpacing(full, multiplier = 1.18f)
+            addTextLineSpacing(full, multiplier = metrics.codeBlockLineSpacing)
             applyText(runs, emptyList())
             applyPlainRuns(content, codeRunsByLine[line].orEmpty())
             return
         }
 
+        val headingLevel = runs.maxOfOrNull { SourceMask.heading(it.mask) } ?: 0
         if (sourceMode || line in active) {
             addTextLineSpacing(full)
+            if (!sourceMode && headingLevel == 1) {
+                addParagraphSpan(HeadingBottomRuleSpan(palette.ruleArgb, metrics.h1RuleThicknessPx), full)
+            }
             applyText(runs, emptyList())
             return
         }
@@ -550,23 +560,33 @@ internal class ProjectionSpans(
         }
 
         val callout = calloutByLine[line]
-        val headingLevel = runs.maxOfOrNull { SourceMask.heading(it.mask) } ?: 0
         when (classifyBlockLineMode(line, content, visibleBlockPreviews, projection)) {
             BlockLineMode.COLLAPSED_LINE -> addParagraphSpan(CollapsedPreviewLine(), full)
             BlockLineMode.TEXT_LINE -> {
                 if (content.length == 0 && callout == null) {
-                    addParagraphSpan(CompactBlankLineSpan(0.45f), full)
+                    addParagraphSpan(
+                        CompactBlankLineSpan(
+                            lineSpacing = metrics.lineSpacing,
+                            maxReferenceHeightPx = metrics.maxSpacingRefHeightPx,
+                            targetParagraphGapPx = metrics.paragraphGapPx,
+                            minHeightPx = metrics.minBlankLineHeightPx,
+                        ),
+                        full,
+                    )
                 } else {
                     val (topExtra, bottomExtra) = when {
-                        headingLevel > 0 -> (6f * density).roundToInt() to (2f * density).roundToInt()
+                        headingLevel > 0 -> metrics.editorHeadingExtraPx(headingLevel)
                         callout != null -> {
-                            val top = if (line == callout.headerLine) (6f * density).roundToInt() else 0
-                            val bot = if (line == callout.lines.last) (6f * density).roundToInt() else 0
+                            val top = if (line == callout.headerLine) metrics.calloutOuterVerticalPaddingPx else 0
+                            val bot = if (line == callout.lines.last) metrics.calloutOuterVerticalPaddingPx else 0
                             top to bot
                         }
                         else -> 0 to 0
                     }
                     addTextLineSpacing(full, topExtraPx = topExtra, bottomExtraPx = bottomExtra)
+                    if (headingLevel == 1) {
+                        addParagraphSpan(HeadingBottomRuleSpan(palette.ruleArgb, metrics.h1RuleThicknessPx), full)
+                    }
                 }
             }
             BlockLineMode.BLOCK_MEDIA_LINE -> Unit
@@ -574,10 +594,14 @@ internal class ProjectionSpans(
 
         val reserved = replacements + math[line].orEmpty()
         val checked = projection.taskMarker(line, runs)
-        if (checked != null && reserved.none(checked::overlaps)) {
+        val taskChecked = if (checked != null && reserved.none(checked::overlaps)) {
             val mark = analysis.text.indexOf('[', checked.start) + 1
-            add(TaskCheckboxSpan(analysis.text[mark].equals('x', ignoreCase = true), palette.accentArgb), checked)
+            val isDone = mark in analysis.text.indices && analysis.text[mark].equals('x', ignoreCase = true)
+            add(TaskCheckboxSpan(isDone, palette.accentArgb), checked)
             replacements.add(checked)
+            isDone
+        } else {
+            false
         }
         val rule = projection.rule(line, runs)
         if (rule != null && reserved.none(rule::overlaps)) {
@@ -606,15 +630,15 @@ internal class ProjectionSpans(
         for (range in hidden) add(ZeroWidthHiddenSpan(), range)
         val excluded = replacements + hidden
         if (callout != null) {
-            val inset = (bodySize * 0.8f).roundToInt().coerceAtLeast(1)
+            val inset = metrics.quoteIndentPx
             val accentArgb = calloutAccent(callout.kind, palette).toArgbCompat()
             val bgArgb = calloutBackground(callout.kind, palette).toArgbCompat()
             val borderArgb = calloutBorder(callout.kind, palette).toArgbCompat()
             addParagraphSpan(
                 QuoteMargin(
-                    inset,
-                    accentArgb,
-                    bgArgb,
+                    inset = inset,
+                    tint = accentArgb,
+                    background = bgArgb,
                     borderColor = borderArgb,
                     drawTopBorder = line == callout.lines.first,
                     drawBottomBorder = line == callout.lines.last,
@@ -623,20 +647,36 @@ internal class ProjectionSpans(
             )
             applyText(runs, excluded)
             if (line == callout.headerLine) {
-                applyOverlay(content, excluded, EditorColorSpan(palette.textArgb, bold = true))
+                applyOverlay(content, excluded) { EditorColorSpan(palette.textArgb, bold = true) }
             }
         } else {
             if (runs.any { it.mask and SourceMask.QUOTE != 0 }) {
-                val inset = (bodySize * 0.8f).roundToInt().coerceAtLeast(1)
-                addParagraphSpan(QuoteMargin(inset, palette.accentArgb, palette.quoteBackground.toArgb()), full)
+                addParagraphSpan(
+                    QuoteMargin(
+                        inset = metrics.quoteIndentPx,
+                        tint = palette.ruleArgb,
+                        background = palette.quoteBackground.toArgb(),
+                        ruleWidthPx = metrics.quoteRuleWidthPx,
+                    ),
+                    full,
+                )
             }
             applyText(runs, excluded)
         }
+        if (taskChecked && checked != null) {
+            var textStart = checked.end
+            while (textStart < content.end && analysis.text[textStart] == ' ') textStart++
+            if (textStart < content.end) {
+                val taskRange = SourceRange(textStart, content.end)
+                applyOverlay(taskRange, excluded) { EditorColorSpan(palette.mutedArgb) }
+                applyOverlay(taskRange, excluded) { EditorStrikethroughSpan() }
+            }
+        }
     }
 
-    private fun applyOverlay(range: SourceRange, excluded: List<SourceRange>, span: EditorSpan) {
+    private fun applyOverlay(range: SourceRange, excluded: List<SourceRange>, spanFactory: () -> EditorSpan) {
         if (excluded.isEmpty()) {
-            add(span, range)
+            add(spanFactory(), range)
             return
         }
         val ordered = if (excluded.size <= 1) excluded else excluded.sortedBy { it.start }
@@ -644,24 +684,67 @@ internal class ProjectionSpans(
         for (skip in ordered) {
             if (skip.end <= start) continue
             if (skip.start >= range.end) break
-            if (skip.start > start) add(span, SourceRange(start, skip.start))
+            if (skip.start > start) add(spanFactory(), SourceRange(start, skip.start))
             start = maxOf(start, skip.end)
         }
-        if (start < range.end) add(span, SourceRange(start, range.end))
+        if (start < range.end) add(spanFactory(), SourceRange(start, range.end))
     }
 
     private fun applyText(runs: List<StyleRun>, excluded: List<SourceRange>) {
         if (runs.isEmpty()) return
-        if (excluded.isEmpty()) {
-            for (run in runs) {
-                if (run.mask != 0) add(EditorTextSpan(run.mask, palette, sourceMode), run.range)
-            }
-            return
-        }
         val ordered = if (excluded.size <= 1) excluded else excluded.sortedBy { it.start }
         var skipIndex = 0
+        var pendingBgStart = -1
+        var pendingBgEnd = -1
+        var pendingBgColor = 0
+        fun flushBg() {
+            if (pendingBgEnd > pendingBgStart) {
+                add(
+                    EditorInlineBackgroundSpan(
+                        color = pendingBgColor,
+                        cornerRadiusPx = metrics.inlineBackgroundCornerRadiusPx,
+                        verticalPaddingPx = metrics.inlineBackgroundVerticalPaddingPx,
+                        horizontalPaddingPx = metrics.inlineBackgroundHorizontalPaddingPx,
+                    ),
+                    SourceRange(pendingBgStart, pendingBgEnd),
+                )
+            }
+            pendingBgStart = -1
+            pendingBgEnd = -1
+            pendingBgColor = 0
+        }
+        fun emitSegment(mask: Int, start: Int, end: Int) {
+            add(EditorTextSpan(mask, palette, sourceMode), SourceRange(start, end))
+            val isBlockCode = mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE) != 0
+            val bgColor = when {
+                mask and SourceMask.INLINE_CODE != 0 && !isBlockCode ->
+                    palette.codeBackground.copy(alpha = 0.9f).toArgb()
+                mask and SourceMask.HIGHLIGHT != 0 -> palette.highlight.toArgb()
+                mask and SourceMask.TAG != 0 -> palette.tagBackground.toArgb()
+                else -> null
+            }
+            if (bgColor != null) {
+                if (pendingBgEnd == start && pendingBgColor == bgColor) {
+                    pendingBgEnd = end
+                } else {
+                    flushBg()
+                    pendingBgStart = start
+                    pendingBgEnd = end
+                    pendingBgColor = bgColor
+                }
+            } else {
+                flushBg()
+            }
+        }
         for (run in runs) {
-            if (run.mask == 0) continue
+            if (run.mask == 0) {
+                flushBg()
+                continue
+            }
+            if (ordered.isEmpty()) {
+                emitSegment(run.mask, run.range.start, run.range.end)
+                continue
+            }
             var start = run.range.start
             while (skipIndex < ordered.size && ordered[skipIndex].end <= start) skipIndex++
             var idx = skipIndex
@@ -669,15 +752,17 @@ internal class ProjectionSpans(
                 val range = ordered[idx]
                 if (range.start >= run.range.end) break
                 if (range.start > start) {
-                    add(EditorTextSpan(run.mask, palette, sourceMode), SourceRange(start, range.start))
+                    emitSegment(run.mask, start, range.start)
                 }
+                flushBg()
                 start = maxOf(start, range.end)
                 if (start >= run.range.end) break
                 idx++
             }
             if (start < run.range.end) {
-                add(EditorTextSpan(run.mask, palette, sourceMode), SourceRange(start, run.range.end))
+                emitSegment(run.mask, start, run.range.end)
             }
         }
+        flushBg()
     }
 }

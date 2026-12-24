@@ -45,6 +45,7 @@ import io.github.groundgrounder.hortus.core.model.TextItem
 import io.github.groundgrounder.hortus.core.settings.ReaderFont
 import io.github.groundgrounder.hortus.reader.model.ReaderCallbacks
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.model.ScrollTarget
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
@@ -147,6 +148,14 @@ private fun ReaderContent(
     LaunchedEffect(contentWidthPx, focused) {
         if (focused) viewModel.setContentWidth(contentWidthPx)
     }
+    val typography = LocalReaderTypography.current
+    val density = LocalDensity.current
+    val metrics = remember(bodySizePx, density.density, typography.spacing) {
+        ReaderTypographyMetrics.compute(bodySizePx, density.density, typography.spacing)
+    }
+    val topPaddingDp = with(density) { metrics.containerTopPaddingPx.toDp() }
+    val itemVerticalPaddingDp = with(density) { metrics.itemVerticalPaddingPx.toDp() }
+    val visibleTextViews = remember(content.path) { mutableMapOf<String, ReaderTextView>() }
     val initialTarget = remember(content.path) { scrollTarget ?: viewModel.restoreTarget(content) }
     val listState = remember(content.path) {
         LazyListState(
@@ -156,6 +165,7 @@ private fun ReaderContent(
     }
     var highlight by remember(content.path) { mutableStateOf<IntRange?>(null) }
     var sourceAnchor by remember(content.path) { mutableStateOf(initialTarget?.sourceAnchor) }
+    var anchorOffsetPx by remember(content.path) { mutableStateOf(initialTarget?.offsetPx ?: 0) }
     var measuredOffset by remember(content.path, openSequence) { mutableStateOf<Pair<Int, Int>?>(null) }
     LaunchedEffect(scrollTarget?.requestId, scrollTarget, content.items.size, openSequence) {
         val target = scrollTarget ?: return@LaunchedEffect
@@ -163,12 +173,14 @@ private fun ReaderContent(
         val index = target.itemIndex.coerceIn(content.items.indices)
         highlight = target.highlightSource
         sourceAnchor = target.sourceAnchor
+        anchorOffsetPx = target.offsetPx.coerceAtLeast(0)
         listState.scrollToItem(index, target.offsetPx)
         if (focused) viewModel.consumeScrollTarget(target.requestId)
     }
     LaunchedEffect(measuredOffset) {
         measuredOffset?.let { (index, offset) ->
             sourceAnchor = null
+            anchorOffsetPx = 0
             listState.scrollToItem(index, offset)
         }
     }
@@ -185,7 +197,31 @@ private fun ReaderContent(
         }.collect { value ->
             if (value != null) {
                 content.items.getOrNull(value.first)?.let { item ->
-                    viewModel.updateAnchor(content.path, item.blockId, value.second, focused)
+                    val scrollOffset = value.second.coerceAtLeast(0)
+                    val tv = (item as? TextItem)?.let { visibleTextViews[it.key] }
+                    val layout = tv?.layout
+                    val (sourceOffset, lineOffsetPx) = if (item is TextItem && tv != null && layout != null && layout.lineCount > 0) {
+                        if (scrollOffset < tv.totalPaddingTop) {
+                            item.sourceStart to scrollOffset
+                        } else {
+                            val localY = (scrollOffset - tv.totalPaddingTop).coerceAtLeast(0)
+                            val line = layout.getLineForVertical(localY).coerceIn(0, layout.lineCount - 1)
+                            val displayOffset = layout.getLineStart(line)
+                            val mappedSource = displayOffsetToSourceOffset(item, displayOffset, content.sourceText.length)
+                            val lineTopInItem = tv.totalPaddingTop + layout.getLineTop(line)
+                            mappedSource to (scrollOffset - lineTopInItem).coerceAtLeast(0)
+                        }
+                    } else {
+                        item.sourceStart to scrollOffset
+                    }
+                    viewModel.updateAnchor(
+                        path = content.path,
+                        blockId = item.blockId,
+                        offsetPx = scrollOffset,
+                        focused = focused,
+                        sourceOffset = sourceOffset,
+                        lineOffsetPx = lineOffsetPx,
+                    )
                 }
             }
         }
@@ -217,64 +253,66 @@ private fun ReaderContent(
         }
     }
     val ancestors = remember(content.path) { listOf(content.path) }
-    Box(Modifier.fillMaxSize()) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScrollbar(listState, ignoreAfterPadding = true)
-                .padding(horizontal = gutter),
-            contentPadding = PaddingValues(bottom = bottomPadding),
-        ) {
-            itemsIndexed(
-                content.items,
-                key = { _, item -> item.key },
-            ) { index, item ->
-                val range = highlight?.takeIf {
-                    it.first < item.sourceStart + item.sourceLength && it.last >= item.sourceStart
+    CompositionLocalProvider(LocalVisibleTextViewRegistry provides visibleTextViews) {
+        Box(Modifier.fillMaxSize()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScrollbar(listState, ignoreAfterPadding = true)
+                    .padding(horizontal = gutter),
+                contentPadding = PaddingValues(top = topPaddingDp, bottom = bottomPadding),
+            ) {
+                itemsIndexed(
+                    content.items,
+                    key = { _, item -> item.key },
+                ) { index, item ->
+                    val range = highlight?.takeIf {
+                        it.first < item.sourceStart + item.sourceLength && it.last >= item.sourceStart
+                    }
+                    val measureSource = sourceAnchor?.takeIf {
+                        it in item.sourceStart until item.sourceStart + item.sourceLength
+                    }
+                    val lineMeasure: ((Int) -> Unit)? = when {
+                        measureSource != null -> { offset -> measuredOffset = index to (offset + anchorOffsetPx) }
+                        range != null && range.first in item.sourceStart until item.sourceStart + item.sourceLength ->
+                            { offset -> if (offset > 0) measuredOffset = index to offset }
+                        else -> null
+                    }
+                    ReaderItemView(
+                        item = item,
+                        engineText = content.sourceText,
+                        contentWidth = contentWidthPx,
+                        bodySizePx = bodySizePx,
+                        dark = dark,
+                        palette = palette,
+                        renderBridge = viewModel.renderBridge,
+                        vaultPath = content.vaultPath,
+                        notePath = content.path,
+                        revision = content.revision,
+                        embedVersion = embedVersion,
+                        ancestors = ancestors,
+                        callbacks = if (focused && !content.externalPreview && content.readOnlyReason == null) {
+                            callbacks
+                        } else {
+                            callbacks.copy(onDoubleTapEdit = null)
+                        },
+                        modifier = Modifier
+                            .then(
+                                if (range != null && item !is TextItem) Modifier.background(palette.tagBackground)
+                                else Modifier,
+                            )
+                            .padding(vertical = itemVerticalPaddingDp)
+                            .debugItemBounds(item.key, item.blockId),
+                        sourceHighlight = range,
+                        measureSource = measureSource,
+                        onSourceLineMeasured = lineMeasure,
+                    )
                 }
-                val measureSource = sourceAnchor?.takeIf {
-                    it in item.sourceStart until item.sourceStart + item.sourceLength
-                }
-                val lineMeasure: ((Int) -> Unit)? = when {
-                    measureSource != null -> { offset -> measuredOffset = index to (offset + (initialTarget?.offsetPx ?: 0)) }
-                    range != null && range.first in item.sourceStart until item.sourceStart + item.sourceLength ->
-                        { offset -> if (offset > 0) measuredOffset = index to offset }
-                    else -> null
-                }
-                ReaderItemView(
-                    item = item,
-                    engineText = content.sourceText,
-                    contentWidth = contentWidthPx,
-                    bodySizePx = bodySizePx,
-                    dark = dark,
-                    palette = palette,
-                    renderBridge = viewModel.renderBridge,
-                    vaultPath = content.vaultPath,
-                    notePath = content.path,
-                    revision = content.revision,
-                    embedVersion = embedVersion,
-                    ancestors = ancestors,
-                    callbacks = if (focused && !content.externalPreview && content.readOnlyReason == null) {
-                        callbacks
-                    } else {
-                        callbacks.copy(onDoubleTapEdit = null)
-                    },
-                    modifier = Modifier
-                        .then(
-                            if (range != null && item !is TextItem) Modifier.background(palette.tagBackground)
-                            else Modifier,
-                        )
-                        .padding(vertical = 1.dp)
-                        .debugItemBounds(item.key, item.blockId),
-                    sourceHighlight = range,
-                    measureSource = measureSource,
-                    onSourceLineMeasured = lineMeasure,
-                )
             }
-        }
-        if (loading) {
-            CircularProgressIndicator(Modifier.align(Alignment.TopCenter).padding(8.dp).size(20.dp))
+            if (loading) {
+                CircularProgressIndicator(Modifier.align(Alignment.TopCenter).padding(8.dp).size(20.dp))
+            }
         }
     }
 }

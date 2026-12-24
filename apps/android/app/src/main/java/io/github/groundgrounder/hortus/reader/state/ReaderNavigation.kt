@@ -21,6 +21,10 @@ internal class ReaderNavigation {
         private set
     var lastVisibleOffsetPx: Int = 0
         private set
+    var lastVisibleSourceOffset: Int? = null
+        private set
+    var lastVisibleLineOffsetPx: Int? = null
+        private set
     var lastVisiblePath: String? = null
         private set
 
@@ -49,26 +53,47 @@ internal class ReaderNavigation {
     fun popPrevious(currentContent: NoteContent?): NavigationDestination? {
         if (stack.size <= 1) return null
         if (currentContent != null) {
-            lastVisibleBlockId?.let { anchors[currentContent.path] = ReaderAnchor(it, lastVisibleOffsetPx) }
+            lastVisibleBlockId?.let {
+                anchors[currentContent.path] = ReaderAnchor(
+                    blockId = it,
+                    offsetPx = lastVisibleOffsetPx,
+                    sourceOffset = lastVisibleSourceOffset,
+                    lineOffsetPx = lastVisibleLineOffsetPx,
+                )
+            }
         }
         stack.removeAt(stack.lastIndex)
         return stack.last()
     }
 
-    fun updateAnchor(path: String?, blockId: Long, offsetPx: Int, focused: Boolean = true) {
+    fun updateAnchor(
+        path: String?,
+        blockId: Long,
+        offsetPx: Int,
+        focused: Boolean = true,
+        sourceOffset: Int? = null,
+        lineOffsetPx: Int? = null,
+    ) {
         if (focused) {
             lastVisibleBlockId = blockId
             lastVisibleOffsetPx = offsetPx
+            lastVisibleSourceOffset = sourceOffset
+            lastVisibleLineOffsetPx = lineOffsetPx
             lastVisiblePath = path
         }
-        if (path != null) anchors[path] = ReaderAnchor(blockId, offsetPx)
+        if (path != null) {
+            anchors[path] = ReaderAnchor(
+                blockId = blockId,
+                offsetPx = offsetPx,
+                sourceOffset = sourceOffset,
+                lineOffsetPx = lineOffsetPx,
+            )
+        }
     }
 
     fun restoreTarget(content: NoteContent): ScrollTarget? {
         val anchor = anchors[content.path] ?: return null
-        val index = itemIndexForBlock(content, anchor.blockId) ?: return null
-        val sourceOffset = content.items.getOrNull(index)?.sourceStart
-        return ScrollTarget(index, anchor.offsetPx, sourceAnchor = sourceOffset, requestId = nextRequestId())
+        return resolveAnchorTarget(content, anchor)
     }
 
     fun resolveOpenTarget(content: NoteContent, heading: String?, restoreAnchor: Boolean): ScrollTarget? {
@@ -88,13 +113,34 @@ internal class ReaderNavigation {
         }
         val anchor = if (restoreAnchor) anchors[content.path] else null
         if (anchor != null) {
-            val index = itemIndexForBlock(content, anchor.blockId)
-            if (index != null) {
-                val sourceOffset = content.items.getOrNull(index)?.sourceStart
-                return ScrollTarget(index, anchor.offsetPx, sourceAnchor = sourceOffset, requestId = nextRequestId())
-            }
+            resolveAnchorTarget(content, anchor)?.let { return it }
         }
         return null
+    }
+
+    private fun resolveAnchorTarget(content: NoteContent, anchor: ReaderAnchor): ScrollTarget? {
+        val sourceOffset = anchor.sourceOffset?.coerceIn(0, content.sourceText.length)
+        if (sourceOffset != null) {
+            val matchedIndex = content.items.indexOfFirst { item ->
+                sourceOffset >= item.sourceStart && sourceOffset < item.sourceStart + item.sourceLength
+            }
+            if (matchedIndex >= 0) {
+                return ScrollTarget(
+                    itemIndex = matchedIndex,
+                    offsetPx = (anchor.lineOffsetPx ?: anchor.offsetPx).coerceAtLeast(0),
+                    sourceAnchor = sourceOffset,
+                    requestId = nextRequestId(),
+                )
+            }
+        }
+        val index = itemIndexForBlock(content, anchor.blockId) ?: return null
+        val fallbackOffset = sourceOffset ?: content.items.getOrNull(index)?.sourceStart
+        return ScrollTarget(
+            itemIndex = index,
+            offsetPx = anchor.offsetPx.coerceAtLeast(0),
+            sourceAnchor = fallbackOffset,
+            requestId = nextRequestId(),
+        )
     }
 
     fun headingTarget(content: NoteContent, heading: String): ScrollTarget? {

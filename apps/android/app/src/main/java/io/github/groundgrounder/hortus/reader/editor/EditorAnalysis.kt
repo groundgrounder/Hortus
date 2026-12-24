@@ -13,6 +13,7 @@ import io.github.groundgrounder.hortus.core.model.OutlineRow
 import io.github.groundgrounder.hortus.core.syntaxLanguageForPath
 import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
 import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 import io.github.groundgrounder.hortus.reader.render.PreparedMath
@@ -362,7 +363,8 @@ internal suspend fun prepareEditorPreviews(
                 continue
             }
             coroutineContext.ensureActive()
-            val bitmap = renderBridge.loadImage(image.imagePath, width, image.imageWidth?.toInt()).bitmap
+            val requestedWidthPx = ReaderTypographyMetrics.imageRequestedWidthPx(image.imageWidth, density)
+            val bitmap = renderBridge.loadImage(image.imagePath, width, requestedWidthPx).bitmap
             if (bitmap != null) {
                 add(EditorPreview.Image(range, bitmap))
             }

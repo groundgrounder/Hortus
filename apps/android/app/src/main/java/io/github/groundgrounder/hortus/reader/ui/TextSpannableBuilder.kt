@@ -9,7 +9,6 @@ import android.graphics.Typeface
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.AbsoluteSizeSpan
-import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.ReplacementSpan
@@ -34,6 +33,8 @@ import io.github.groundgrounder.hortus.core.model.MASK_TAG
 import io.github.groundgrounder.hortus.core.model.ReadingRun
 import io.github.groundgrounder.hortus.core.model.TextItem
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
+import io.github.groundgrounder.hortus.reader.model.RoundedInlineBackgroundSpan
 import io.github.groundgrounder.hortus.reader.model.calloutAccent
 import io.github.groundgrounder.hortus.reader.model.toArgbCompat
 import io.github.groundgrounder.hortus.reader.render.PreparedMath
@@ -150,12 +151,7 @@ private class ImageReplacementSpan(
     }
 }
 
-internal fun headingScale(level: Int): Float = when (level) {
-    1 -> 1.6f
-    2 -> 1.35f
-    3 -> 1.15f
-    else -> 1f
-}
+internal fun headingScale(level: Int): Float = ReaderTypographyMetrics.headingScale(level)
 
 private fun maskAt(run: ReadingRun): Int = run.mask
 
@@ -180,7 +176,7 @@ internal class RoundedTaskCheckboxSpan(
         start: Int,
         end: Int,
         fm: Paint.FontMetricsInt?,
-    ): Int = ceil(paint.textSize * 1.15f).toInt().coerceAtLeast(1)
+    ): Int = ceil(paint.textSize * ReaderTypographyMetrics.TASK_CHECKBOX_WIDTH_SCALE).toInt().coerceAtLeast(1)
 
     override fun draw(
         canvas: AndroidCanvas,
@@ -222,28 +218,21 @@ internal class RoundedTaskCheckboxSpan(
 }
 
 internal fun textBlockVerticalPadding(item: TextItem, density: Float): Pair<Float, Float> {
-    val top = when {
-        item.headingLevel == 1 -> 12f * density
-        item.headingLevel > 0 -> 16f * density
-        item.code -> 10f * density
-        item.callout != null -> 4f * density
-        item.quote -> 6f * density
-        else -> 2f * density
+    val metrics = ReaderTypographyMetrics.compute(bodySizePx = 1f, density = density, lineSpacing = 1f)
+    val (top, bottom) = when {
+        item.headingLevel > 0 -> metrics.readerHeadingPaddingPx(item.headingLevel)
+        item.code -> metrics.codeBlockInnerVerticalPaddingPx to metrics.codeBlockInnerVerticalPaddingPx
+        item.callout != null -> metrics.calloutTextVerticalPaddingPx to metrics.calloutTextVerticalPaddingPx
+        item.quote -> metrics.quoteVerticalPaddingPx to metrics.quoteVerticalPaddingPx
+        else -> metrics.paragraphTopPx to metrics.paragraphBottomPx
     }
-    val bottom = when {
-        item.headingLevel == 1 -> 12f * density
-        item.headingLevel > 0 -> 6f * density
-        item.code -> 10f * density
-        item.callout != null -> 4f * density
-        item.quote -> 6f * density
-        else -> 8f * density
-    }
-    return top to bottom
+    return top.toFloat() to bottom.toFloat()
 }
 
 internal fun textBlockWidths(item: TextItem, contentWidth: Int, density: Float): Triple<Float, Int, Int> {
-    val codePadding = if (item.code) 12f * density else 0f
-    val quotePadding = if (item.quote && item.callout == null) 14f * density else 0f
+    val metrics = ReaderTypographyMetrics.compute(bodySizePx = 1f, density = density, lineSpacing = 1f)
+    val codePadding = if (item.code) metrics.codeBlockInnerHorizontalPaddingPx.toFloat() else 0f
+    val quotePadding = if (item.quote && item.callout == null) metrics.quoteIndentPx.toFloat() else 0f
     val textWidth = max(1, (contentWidth - codePadding * 2 - quotePadding).toInt())
     return Triple(codePadding + quotePadding, codePadding.toInt(), textWidth)
 }
@@ -260,6 +249,11 @@ internal fun buildTextSpannable(
     math: Map<String, PreparedMath?>,
     images: Map<String, LoadedImage?>,
     context: Context? = null,
+    metrics: ReaderTypographyMetrics = ReaderTypographyMetrics.compute(
+        bodySizePx = if (item.headingLevel > 0) blockSize / headingScale(item.headingLevel) else blockSize,
+        density = context?.resources?.displayMetrics?.density ?: 1f,
+        lineSpacing = 1f,
+    ),
 ): SpannableString {
     val bodyBaseSize = if (item.headingLevel > 0) blockSize / headingScale(item.headingLevel) else blockSize
     val spannable = SpannableString(item.text.replace('\uE000', '\u200B'))
@@ -297,12 +291,33 @@ internal fun buildTextSpannable(
         if (start < item.text.length) {
             spannable.setSpan(TypefaceSpan("monospace"), start, item.text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             spannable.setSpan(
-                RelativeSizeSpan(0.94f),
+                RelativeSizeSpan(ReaderTypographyMetrics.CODE_BLOCK_SCALE),
                 start,
                 item.text.length,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
         }
+    }
+    var pendingBgStart = -1
+    var pendingBgEnd = -1
+    var pendingBgColor = 0
+    fun flushPendingBg() {
+        if (pendingBgEnd > pendingBgStart) {
+            spannable.setSpan(
+                RoundedInlineBackgroundSpan(
+                    color = pendingBgColor,
+                    cornerRadiusPx = metrics.inlineBackgroundCornerRadiusPx,
+                    verticalPaddingPx = metrics.inlineBackgroundVerticalPaddingPx,
+                    horizontalPaddingPx = metrics.inlineBackgroundHorizontalPaddingPx,
+                ),
+                pendingBgStart,
+                pendingBgEnd,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        pendingBgStart = -1
+        pendingBgEnd = -1
+        pendingBgColor = 0
     }
     for (run in item.runs) {
         val start = max(run.displayStart, item.displayStart) - item.displayStart
@@ -321,13 +336,7 @@ internal fun buildTextSpannable(
         if (mask and MASK_INLINE_CODE != 0) {
             spannable.setSpan(TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             spannable.setSpan(
-                RelativeSizeSpan(0.93f),
-                start,
-                end,
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
-            spannable.setSpan(
-                BackgroundColorSpan(palette.codeBackground.copy(alpha = 0.9f).toArgbCompat()),
+                RelativeSizeSpan(ReaderTypographyMetrics.INLINE_CODE_SCALE),
                 start,
                 end,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
@@ -341,14 +350,6 @@ internal fun buildTextSpannable(
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
         }
-        if (mask and MASK_HIGHLIGHT != 0) {
-            spannable.setSpan(
-                BackgroundColorSpan(palette.highlight.toArgbCompat()),
-                start,
-                end,
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
-        }
         if (mask and MASK_TAG != 0) {
             spannable.setSpan(
                 ForegroundColorSpan(palette.accentArgb),
@@ -356,12 +357,24 @@ internal fun buildTextSpannable(
                 end,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
-            spannable.setSpan(
-                BackgroundColorSpan(palette.tagBackground.toArgbCompat()),
-                start,
-                end,
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
+        }
+        val bgColor = when {
+            mask and MASK_INLINE_CODE != 0 -> palette.codeBackground.copy(alpha = 0.9f).toArgbCompat()
+            mask and MASK_HIGHLIGHT != 0 -> palette.highlight.toArgbCompat()
+            mask and MASK_TAG != 0 -> palette.tagBackground.toArgbCompat()
+            else -> null
+        }
+        if (bgColor != null) {
+            if (pendingBgEnd == start && pendingBgColor == bgColor) {
+                pendingBgEnd = end
+            } else {
+                flushPendingBg()
+                pendingBgStart = start
+                pendingBgEnd = end
+                pendingBgColor = bgColor
+            }
+        } else {
+            flushPendingBg()
         }
         if (mask and MASK_FOOTNOTE != 0) {
             spannable.setSpan(
@@ -396,6 +409,7 @@ internal fun buildTextSpannable(
             )
         }
     }
+    flushPendingBg()
     for (link in item.links) {
         val navigable = link.resolution == "note" || link.resolution == "attachment" ||
             link.resolution == "markdown"

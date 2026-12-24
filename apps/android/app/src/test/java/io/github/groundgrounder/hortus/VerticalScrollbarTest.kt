@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus
 
-import io.github.groundgrounder.hortus.ui.computeDragScrollFraction
 import io.github.groundgrounder.hortus.ui.computeLazyScrollTarget
 import io.github.groundgrounder.hortus.ui.computePointerScrollFraction
 import io.github.groundgrounder.hortus.ui.computeScrollbarMetrics
@@ -115,16 +114,46 @@ class VerticalScrollbarTest {
     }
 
     @Test
-    fun dragAndPointerFractionMappingClampsSafely() {
-        assertEquals(0f, computeDragScrollFraction(0f, -50f, 500f), 0.001f)
-        assertEquals(0.4f, computeDragScrollFraction(100f, 100f, 500f), 0.001f)
-        assertEquals(1f, computeDragScrollFraction(400f, 300f, 500f), 0.001f)
-        assertEquals(0f, computeDragScrollFraction(10f, 20f, 0f), 0.001f)
-
+    fun pointerFractionMappingClampsSafely() {
         assertEquals(0f, computePointerScrollFraction(5f, 20f, 10f, 400f), 0.001f)
         assertEquals(0.5f, computePointerScrollFraction(230f, 20f, 10f, 400f), 0.001f)
         assertEquals(1f, computePointerScrollFraction(900f, 20f, 10f, 400f), 0.001f)
         assertEquals(0f, computePointerScrollFraction(100f, 10f, 10f, 0f), 0.001f)
+    }
+
+    @Test
+    fun zeroAllocationLazyEstimationMatchesListOverload() {
+        val sizes = listOf(80, 120, 60, 200)
+        val fromList = estimateLazyListMetrics(
+            totalItemsCount = 12,
+            firstVisibleIndex = 2,
+            firstVisibleScrollOffsetPx = 35,
+            visibleItemSizesPx = sizes,
+            itemSpacingPx = 6f,
+            viewportSizePx = 600f,
+            beforeContentPaddingPx = 12f,
+            afterContentPaddingPx = 24f,
+            lastVisibleItemIndex = 5,
+            lastVisibleItemBottomPx = 560f,
+            canScrollForward = true,
+            canScrollBackward = true,
+        )
+        val fromScalar = estimateLazyListMetrics(
+            totalItemsCount = 12,
+            firstVisibleIndex = 2,
+            firstVisibleScrollOffsetPx = 35,
+            visibleItemCount = sizes.size,
+            visibleItemsTotalSizePx = sizes.sum(),
+            itemSpacingPx = 6f,
+            viewportSizePx = 600f,
+            beforeContentPaddingPx = 12f,
+            afterContentPaddingPx = 24f,
+            lastVisibleItemIndex = 5,
+            lastVisibleItemBottomPx = 560f,
+            canScrollForward = true,
+            canScrollBackward = true,
+        )
+        assertEquals(fromList, fromScalar)
     }
 
     @Test

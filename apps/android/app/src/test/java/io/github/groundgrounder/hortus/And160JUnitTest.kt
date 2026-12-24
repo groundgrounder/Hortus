@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package io.github.groundgrounder.hortus
+
+import io.github.groundgrounder.hortus.core.DocumentHeading
+import io.github.groundgrounder.hortus.core.DocumentOutline
+import io.github.groundgrounder.hortus.core.KnowledgeMarkupInfo
+import io.github.groundgrounder.hortus.core.model.DecodedReadingModel
+import io.github.groundgrounder.hortus.core.model.NoteContent
+import io.github.groundgrounder.hortus.core.model.ReadingBlock
+import io.github.groundgrounder.hortus.core.model.TextItem
+import io.github.groundgrounder.hortus.reader.editor.EditorFastScrollPolicy
+import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
+import io.github.groundgrounder.hortus.reader.state.ReaderNavigation
+import io.github.groundgrounder.hortus.ui.ScrollbarMetrics
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+
+class And160JUnitTest {
+    @Test
+    fun blankLineCompensationMatchesParagraphGapAcrossSpacingsAndSizes() {
+        val density = 3f
+        val sizesSp = listOf(12f, 17f, 28f)
+        val spacings = listOf(1.52f, 1.72f, 1.95f)
+        for (sp in sizesSp) {
+            val bodyPx = sp * density
+            val naturalHeight = ceil(bodyPx * 1.18f).toInt()
+            for (spacing in spacings) {
+                val metrics = ReaderTypographyMetrics.compute(bodyPx, density, spacing)
+                assertEquals((12f * density).roundToInt(), metrics.containerTopPaddingPx)
+                assertEquals((12f * density).roundToInt(), metrics.paragraphGapPx)
+                assertEquals(metrics.paragraphBottomPx + metrics.itemVerticalPaddingPx * 2 + metrics.paragraphTopPx, metrics.paragraphGapPx)
+                assertEquals(bodyPx * 0.88f, metrics.codeBlockSizePx, 0.001f)
+                assertEquals(1.32f, metrics.codeBlockLineSpacing, 0.001f)
+                assertEquals(0.93f, ReaderTypographyMetrics.INLINE_CODE_SCALE, 0.001f)
+                assertEquals(1.20f, metrics.taskCheckboxWidthScale, 0.001f)
+
+                val extra = metrics.computeLineSpacingExtraPx(naturalHeight)
+                val nextTop = extra / 2
+                val prevBottom = extra - nextTop
+                val blankHeight = metrics.computeBlankLineHeightPx(naturalHeight)
+                assertTrue("Blank line must stay strictly positive", blankHeight >= metrics.minBlankLineHeightPx)
+                if (metrics.paragraphGapPx - extra >= metrics.minBlankLineHeightPx) {
+                    assertEquals(metrics.paragraphGapPx, prevBottom + blankHeight + nextTop)
+                } else {
+                    assertEquals(metrics.minBlankLineHeightPx, blankHeight)
+                }
+            }
+        }
+        // Specific regression check for 17sp / 1.72x at 3x: reading gap is 12dp (36px),
+        // edit extra (43px) already exceeds 36px so blank line clamps to 1.5dp (5px) rather than ~8.5dp.
+        val defaultMetrics = ReaderTypographyMetrics.compute(17f * density, density, 1.72f)
+        val defaultBlank = defaultMetrics.computeBlankLineHeightPx(60)
+        assertEquals(defaultMetrics.minBlankLineHeightPx, defaultBlank)
+        assertTrue("Expected compact clamped blank line <= 6px, got $defaultBlank", defaultBlank <= 6)
+    }
+
+    @Test
+    fun imageWidthUnitsHeadingProportionsAndInlinePillBoundsAreConsistent() {
+        assertNull(ReaderTypographyMetrics.imageRequestedWidthPx(null, 3f))
+        assertNull(ReaderTypographyMetrics.imageRequestedWidthPx(0u, 3f))
+        assertEquals(360, ReaderTypographyMetrics.imageRequestedWidthPx(120u, 3f))
+        assertEquals(240, ReaderTypographyMetrics.imageRequestedWidthPx(120u, 2f))
+        assertEquals(120, ReaderTypographyMetrics.imageRequestedWidthPx(120u, 1f))
+
+        val metrics = ReaderTypographyMetrics.compute(17f * 3f, 3f, 1.72f)
+        val (h1ReadTop, h1ReadBot) = metrics.readerHeadingPaddingPx(1)
+        val (h2ReadTop, h2ReadBot) = metrics.readerHeadingPaddingPx(2)
+        assertEquals(h1ReadTop, h1ReadBot)
+        assertTrue(h2ReadTop > h2ReadBot)
+        val (h1EditTop, h1EditBot) = metrics.editorHeadingExtraPx(1)
+        val (h2EditTop, h2EditBot) = metrics.editorHeadingExtraPx(2)
+        assertTrue(h1EditTop >= h1EditBot && h1EditBot > h2EditBot)
+        assertTrue(h2EditTop > h2EditBot)
+        assertEquals(metrics.blockMediaPaddingPx + metrics.itemVerticalPaddingPx, metrics.editorBlockMediaPaddingPx)
+        assertEquals(ceil(50f * 1.20f).toInt(), metrics.taskCheckboxWidthPx(50f))
+
+        // Inline pill height depends only on glyph ascent/descent + fixed micro-padding, never line spacing.
+        val compact = ReaderTypographyMetrics.compute(51f, 3f, 1.52f)
+        val relaxed = ReaderTypographyMetrics.compute(51f, 3f, 1.95f)
+        val pillCompact = ReaderTypographyMetrics.computeInlinePillBounds(
+            leftPx = 10f,
+            rightPx = 110f,
+            baselinePx = 80f,
+            glyphAscentPx = -42f,
+            glyphDescentPx = 12f,
+            verticalPaddingPx = compact.inlineBackgroundVerticalPaddingPx,
+            horizontalPaddingPx = compact.inlineBackgroundHorizontalPaddingPx,
+        )
+        val pillRelaxed = ReaderTypographyMetrics.computeInlinePillBounds(
+            leftPx = 10f,
+            rightPx = 110f,
+            baselinePx = 120f, // shifted by extra line spacing / heading topExtraPx
+            glyphAscentPx = -42f,
+            glyphDescentPx = 12f,
+            verticalPaddingPx = relaxed.inlineBackgroundVerticalPaddingPx,
+            horizontalPaddingPx = relaxed.inlineBackgroundHorizontalPaddingPx,
+        )
+        assertEquals(pillCompact.height, pillRelaxed.height, 0.001f)
+        assertEquals(54f + 2f * compact.inlineBackgroundVerticalPaddingPx, pillCompact.height, 0.001f)
+    }
+
+    @Test
+    fun fastScrollHotZoneDragMappingAndFlingBoundariesWork() {
+        assertFalse(EditorFastScrollPolicy.isInRightEdgeHotZone(1000f, 1080, 3f, maxScrollY = 0))
+        assertFalse(EditorFastScrollPolicy.isInRightEdgeHotZone(1000f, 0, 3f, maxScrollY = 500))
+        assertFalse(EditorFastScrollPolicy.isInRightEdgeHotZone(1019f, 1080, 3f, maxScrollY = 500))
+        assertTrue(EditorFastScrollPolicy.isInRightEdgeHotZone(1020f, 1080, 3f, maxScrollY = 500))
+        assertTrue(EditorFastScrollPolicy.isInRightEdgeHotZone(1079f, 1080, 3f, maxScrollY = 500))
+
+        val metrics = ScrollbarMetrics(
+            visible = true,
+            thumbHeightPx = 100f,
+            thumbOffsetPx = 200f,
+            maxThumbOffsetPx = 700f,
+            scrollFraction = 200f / 700f,
+        )
+        // Grabbing on thumb preserves grabOffset and avoids jumping on ACTION_DOWN.
+        val grabThumb = checkNotNull(
+            EditorFastScrollPolicy.beginScrollbarDrag(
+                pointerYPx = 260f,
+                metrics = metrics,
+                verticalPaddingPx = 12f,
+                thumbHitSlopPx = 24f,
+                currentScrollY = 1234,
+                maxScrollY = 4000,
+            ),
+        )
+        assertTrue(grabThumb.onThumb)
+        assertEquals(260f - 212f, grabThumb.grabOffsetPx, 0.001f)
+        assertEquals(1234, grabThumb.initialScrollY)
+
+        // Pressing track outside thumb jumps proportionally.
+        val pressTrack = checkNotNull(
+            EditorFastScrollPolicy.beginScrollbarDrag(
+                pointerYPx = 762f,
+                metrics = metrics,
+                verticalPaddingPx = 12f,
+                thumbHitSlopPx = 24f,
+                currentScrollY = 0,
+                maxScrollY = 4000,
+            ),
+        )
+        assertFalse(pressTrack.onThumb)
+        assertEquals(50f, pressTrack.grabOffsetPx, 0.001f)
+        assertEquals(4000, pressTrack.initialScrollY)
+
+        assertEquals(
+            0,
+            EditorFastScrollPolicy.mapScrollbarDragScrollY(-100f, 50f, 12f, 700f, 4000),
+        )
+        assertEquals(
+            2000,
+            EditorFastScrollPolicy.mapScrollbarDragScrollY(412f, 50f, 12f, 700f, 4000),
+        )
+        assertEquals(
+            4000,
+            EditorFastScrollPolicy.mapScrollbarDragScrollY(2000f, 50f, 12f, 700f, 4000),
+        )
+        assertEquals(
+            0,
+            EditorFastScrollPolicy.mapScrollbarDragScrollY(400f, 50f, 12f, 0f, 4000),
+        )
+
+        // Fling velocity boundaries.
+        assertNull(EditorFastScrollPolicy.computeFlingVelocityY(-2000, 150, 8000, false, false, false, 1000))
+        assertNull(EditorFastScrollPolicy.computeFlingVelocityY(-2000, 150, 8000, true, true, false, 1000))
+        assertNull(EditorFastScrollPolicy.computeFlingVelocityY(-2000, 150, 8000, true, false, true, 1000))
+        assertNull(EditorFastScrollPolicy.computeFlingVelocityY(-2000, 150, 8000, true, false, false, 0))
+        assertNull(EditorFastScrollPolicy.computeFlingVelocityY(-120, 150, 8000, true, false, false, 1000))
+        assertEquals(2000, EditorFastScrollPolicy.computeFlingVelocityY(-2000, 150, 8000, true, false, false, 1000))
+        assertEquals(-8000, EditorFastScrollPolicy.computeFlingVelocityY(12000, 150, 8000, true, false, false, 1000))
+    }
+
+    @Test
+    fun navigationAnchorPrefersSourceOffsetOverSharedBlockId() {
+        val nav = ReaderNavigation()
+        val source = "0123456789abcdefghijklmno"
+        val first = TextItem(
+            key = "shared-a",
+            blockId = 7L,
+            sourceStart = 0,
+            sourceLength = 10,
+            text = "0123456789",
+            displayStart = 0,
+            runs = emptyList(),
+            headingLevel = 0,
+            quote = false,
+            code = false,
+            fenced = false,
+            rule = false,
+            callout = null,
+            links = emptyList(),
+            tags = emptyList(),
+            inlineMath = emptyList(),
+            inlineImages = emptyList(),
+            taskLine = false,
+        )
+        val second = first.copy(
+            key = "shared-b",
+            sourceStart = 10,
+            sourceLength = 15,
+            text = "abcdefghijklmno",
+            displayStart = 10,
+        )
+        val block = ReadingBlock(7L, 0, source.length, 0, source.length, emptyList(), false)
+        val content = NoteContent(
+            vaultPath = "/v",
+            path = "Shared.md",
+            revision = 1L,
+            model = DecodedReadingModel(1L, 1L, source, listOf(block), 1),
+            items = listOf(first, second),
+            media = emptyList(),
+            math = emptyList(),
+            knowledge = KnowledgeMarkupInfo(emptyList(), emptyList()),
+            sourceText = source,
+            outline = DocumentOutline(1uL, emptyList<DocumentHeading>()),
+            readOnlyReason = null,
+            diagramBlocks = emptyList(),
+            width = 700,
+            bodySize = 17f,
+            isMmd = false,
+        )
+        nav.updateAnchor(
+            path = "Shared.md",
+            blockId = 7L,
+            offsetPx = 999,
+            focused = true,
+            sourceOffset = 14,
+            lineOffsetPx = 18,
+        )
+        val target = nav.restoreTarget(content)
+        assertNotNull(target)
+        assertEquals(1, target!!.itemIndex)
+        assertEquals(14, target.sourceAnchor)
+        assertEquals(18, target.offsetPx)
+    }
+}

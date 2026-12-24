@@ -12,14 +12,15 @@ import android.text.style.LineBackgroundSpan
 import android.text.style.LineHeightSpan
 import android.text.style.MetricAffectingSpan
 import android.text.style.ReplacementSpan
+import android.text.style.StrikethroughSpan
 import android.text.style.UpdateLayout
-import androidx.compose.ui.graphics.toArgb
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
+import io.github.groundgrounder.hortus.reader.model.RoundedInlineBackgroundSpan
 import io.github.groundgrounder.hortus.reader.render.SceneRenderer
 import io.github.groundgrounder.hortus.reader.render.previewDrawZoom
 import io.github.groundgrounder.hortus.reader.ui.TableLayout
 import io.github.groundgrounder.hortus.reader.ui.drawTable
-import io.github.groundgrounder.hortus.reader.ui.headingScale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -38,12 +39,15 @@ internal class EditorTextSpan(
 ) : MetricAffectingSpan(), EditorSpan {
     override fun updateMeasureState(paint: TextPaint) {
         val heading = SourceMask.heading(mask)
-        if (!sourceMode && heading > 0) paint.textSize *= headingScale(heading)
+        if (!sourceMode && heading > 0) paint.textSize *= ReaderTypographyMetrics.headingScale(heading)
         val inlineCode = mask and SourceMask.INLINE_CODE != 0
         val blockCode = mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE) != 0
         val mono = inlineCode || blockCode
-        if (!sourceMode && (inlineCode || blockCode)) {
-            paint.textSize *= CODE_SIZE_SCALE
+        if (!sourceMode) {
+            when {
+                blockCode -> paint.textSize *= ReaderTypographyMetrics.CODE_BLOCK_SCALE
+                inlineCode -> paint.textSize *= ReaderTypographyMetrics.INLINE_CODE_SCALE
+            }
         }
         val bold = mask and SourceMask.STRONG != 0 || !sourceMode && heading > 0
         val italic = mask and SourceMask.EMPHASIS != 0
@@ -56,25 +60,55 @@ internal class EditorTextSpan(
 
     override fun updateDrawState(paint: TextPaint) {
         updateMeasureState(paint)
-        val isBlockCode = mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE) != 0
         when {
             mask and (SourceMask.MARKER or SourceMask.COMMENT or SourceMask.FRONTMATTER) != 0 ->
                 paint.color = palette.mutedArgb
             mask and (SourceMask.LINK or SourceMask.TAG or SourceMask.CALLOUT) != 0 ->
                 paint.color = palette.accentArgb
         }
-        paint.isUnderlineText = mask and SourceMask.LINK != 0 && mask and SourceMask.MARKER == 0
-        paint.isStrikeThruText = mask and SourceMask.STRIKE != 0
-        when {
-            mask and SourceMask.INLINE_CODE != 0 && !isBlockCode ->
-                paint.bgColor = palette.codeBackground.copy(alpha = 0.9f).toArgb()
-            mask and SourceMask.HIGHLIGHT != 0 -> paint.bgColor = palette.highlight.toArgb()
-            mask and SourceMask.TAG != 0 -> paint.bgColor = palette.tagBackground.toArgb()
+        if (mask and SourceMask.LINK != 0 && mask and SourceMask.MARKER == 0) {
+            paint.isUnderlineText = true
+        }
+        if (mask and SourceMask.STRIKE != 0) {
+            paint.isStrikeThruText = true
         }
     }
+}
 
-    companion object {
-        const val CODE_SIZE_SCALE = 0.94f
+internal class EditorInlineBackgroundSpan(
+    color: Int,
+    cornerRadiusPx: Float,
+    verticalPaddingPx: Float,
+    horizontalPaddingPx: Float,
+) : RoundedInlineBackgroundSpan(color, cornerRadiusPx, verticalPaddingPx, horizontalPaddingPx), EditorSpan
+
+internal class EditorStrikethroughSpan : StrikethroughSpan(), EditorSpan
+
+internal class HeadingBottomRuleSpan(
+    private val color: Int,
+    private val thicknessPx: Float,
+) : LineBackgroundSpan, EditorSpan {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun drawBackground(
+        canvas: Canvas,
+        p: Paint,
+        left: Int,
+        right: Int,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        lineNumber: Int,
+    ) {
+        if (bottom <= top) return
+        val isLastLineOfParagraph = end >= text.length || text.getOrNull(end - 1) == '\n'
+        if (!isLastLineOfParagraph) return
+        paint.color = color
+        val stroke = maxOf(1f, thicknessPx)
+        canvas.drawRect(left.toFloat(), bottom.toFloat() - stroke, right.toFloat(), bottom.toFloat(), paint)
     }
 }
 
@@ -247,6 +281,7 @@ internal class QuoteMargin(
     private val inset: Int,
     val tint: Int,
     val background: Int,
+    private val ruleWidthPx: Float = 0f,
     private val borderColor: Int? = null,
     private val drawTopBorder: Boolean = true,
     private val drawBottomBorder: Boolean = true,
@@ -278,7 +313,8 @@ internal class QuoteMargin(
             if (drawBottomBorder && isLastLine) canvas.drawRect(left, bottom.toFloat() - stroke, right, bottom.toFloat(), paint)
         } else {
             paint.color = tint
-            val line = edge + dir * maxOf(1f, inset / 6.5f)
+            val thickness = if (ruleWidthPx > 0f) ruleWidthPx else maxOf(1f, inset / 6.5f)
+            val line = edge + dir * thickness
             canvas.drawRect(minOf(edge, line), top.toFloat(), maxOf(edge, line), bottom.toFloat(), paint)
         }
     }
@@ -286,7 +322,7 @@ internal class QuoteMargin(
 
 internal class TaskCheckboxSpan(val checked: Boolean, private val color: Int) : ReplacementSpan(), EditorSpan {
     override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?) =
-        ceil(paint.textSize * 1.38f).toInt()
+        ceil(paint.textSize * ReaderTypographyMetrics.TASK_CHECKBOX_WIDTH_SCALE).toInt().coerceAtLeast(1)
 
     override fun draw(canvas: Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int, y: Int, bottom: Int, paint: Paint) {
         val boxSize = paint.textSize * 0.88f
@@ -339,11 +375,7 @@ internal fun computeLineSpacingExtraPx(
     naturalHeight: Int,
     multiplier: Float,
     maxReferenceHeight: Int = naturalHeight,
-): Int {
-    if (naturalHeight <= 0 || !multiplier.isFinite() || multiplier <= 1.0f) return 0
-    val reference = minOf(naturalHeight, maxReferenceHeight.coerceAtLeast(1))
-    return (reference * (multiplier - 1.0f)).roundToInt().coerceAtLeast(0)
-}
+): Int = ReaderTypographyMetrics.computeLineSpacingExtraPx(naturalHeight, multiplier, maxReferenceHeight)
 
 internal fun mediaDrawScale(
     preview: EditorPreview,
@@ -418,12 +450,27 @@ internal class CalloutLabelSpan(
     }
 }
 
-internal class CompactBlankLineSpan(private val scale: Float = 0.50f) : LineHeightSpan, UpdateLayout, EditorSpan {
+internal class CompactBlankLineSpan(
+    private val lineSpacing: Float,
+    private val maxReferenceHeightPx: Int,
+    private val targetParagraphGapPx: Int,
+    private val minHeightPx: Int,
+) : LineHeightSpan, UpdateLayout, EditorSpan {
     override fun chooseHeight(text: CharSequence, start: Int, end: Int, spanstartv: Int, v: Int, fm: Paint.FontMetricsInt) {
-        fm.ascent = (fm.ascent * scale).roundToInt()
-        fm.descent = (fm.descent * scale).roundToInt()
-        fm.top = fm.ascent
-        fm.bottom = fm.descent
+        val natural = (fm.descent - fm.ascent).coerceAtLeast(1)
+        val target = ReaderTypographyMetrics.computeBlankLineHeightPx(
+            naturalLineHeightPx = natural,
+            lineSpacing = lineSpacing,
+            targetParagraphGapPx = targetParagraphGapPx,
+            maxReferenceHeightPx = maxReferenceHeightPx,
+            minBlankLineHeightPx = minHeightPx,
+        )
+        val newDescent = (target.toLong() * fm.descent / natural).toInt().coerceIn(0, target)
+        val newAscent = -(target - newDescent)
+        fm.ascent = newAscent
+        fm.descent = newDescent
+        fm.top = newAscent
+        fm.bottom = newDescent
         fm.leading = 0
     }
 }

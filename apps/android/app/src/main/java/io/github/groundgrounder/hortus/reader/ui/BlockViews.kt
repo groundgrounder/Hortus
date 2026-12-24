@@ -73,6 +73,7 @@ import io.github.groundgrounder.hortus.core.model.TextLink
 import io.github.groundgrounder.hortus.reader.editor.EditorHeavyDocPolicy
 import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.model.toArgbCompat
 import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 import io.github.groundgrounder.hortus.reader.render.PreparedMath
@@ -226,7 +227,10 @@ internal fun TableBlockView(
     val columnsFloat = remember(media.columns) { media.columns.map { it.toFloat() } }
     val alignmentsInt = remember(media.alignments) { media.alignments.map { it.toInt() } }
     val tableShape = RoundedCornerShape(11.dp)
-    Column(modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+    val verticalPaddingDp = with(composeDensity) {
+        ReaderTypographyMetrics.compute(bodySizePx, density, 1f).blockMediaPaddingPx.toDp()
+    }
+    Column(modifier.fillMaxWidth().padding(vertical = verticalPaddingDp)) {
         Box(
             scrollContainerModifier
                 .background(palette.surface, tableShape)
@@ -440,7 +444,12 @@ private fun applyCellRun(
     }
     if (mask and MASK_INLINE_CODE != 0) {
         spannable.setSpan(TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        spannable.setSpan(RelativeSizeSpan(0.92f), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        spannable.setSpan(
+            RelativeSizeSpan(ReaderTypographyMetrics.INLINE_CODE_SCALE),
+            start,
+            end,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
         spannable.setSpan(
             BackgroundColorSpan(palette.codeBackground.toArgbCompat()),
             start,
@@ -484,9 +493,11 @@ internal fun ImageBlockView(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
-    val requestedWidthPx = media.imageWidth?.takeIf { it > 0u }?.let { points ->
-        with(density) { points.toFloat().dp.roundToPx() }.coerceAtLeast(1)
+    val metrics = remember(density.density) {
+        ReaderTypographyMetrics.compute(bodySizePx = 1f, density = density.density, lineSpacing = 1f)
     }
+    val requestedWidthPx = metrics.imageRequestedWidthPx(media.imageWidth)
+    val verticalPaddingDp = with(density) { metrics.blockMediaPaddingPx.toDp() }
     var image by remember(media.blockId, media.imagePath, contentWidth, requestedWidthPx) {
         mutableStateOf<LoadedImage?>(null)
     }
@@ -509,13 +520,14 @@ internal fun ImageBlockView(
             modifier = modifier
                 .width(with(density) { width.toDp() })
                 .height(with(density) { height.toDp() })
-                .padding(vertical = 4.dp),
+                .padding(vertical = verticalPaddingDp),
         )
     } else {
         val reason = if (loaded == null) "" else loaded.reason.ifBlank { media.imageReason }
         Column(
             modifier
                 .fillMaxWidth()
+                .padding(vertical = verticalPaddingDp)
                 .background(palette.codeBackground, RoundedCornerShape(8.dp))
                 .padding(12.dp),
         ) {
@@ -551,7 +563,9 @@ internal fun MathBlockView(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
-    val verticalPadding = bodySizePx * 0.5f
+    val verticalPadding = remember(bodySizePx, density.density) {
+        ReaderTypographyMetrics.compute(bodySizePx, density.density, 1f).blockMediaPaddingPx.toFloat()
+    }
     val results = remember(formulas, bodySizePx) { mutableStateMapOf<MathBlock, MathRenderResult>() }
     LaunchedEffect(formulas, bodySizePx, results.size, notePath, itemKey) {
         if (results.size < formulas.size) {

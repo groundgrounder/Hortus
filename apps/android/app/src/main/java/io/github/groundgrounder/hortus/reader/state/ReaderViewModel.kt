@@ -512,6 +512,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
         val target = if (savedSourceAnchor == null) restoreTarget(content) else null
         val offset = savedSourceAnchor?.first
+            ?: target?.sourceAnchor
             ?: content.items.getOrNull(target?.itemIndex ?: 0)?.sourceStart
             ?: 0
         val offsetPx = savedSourceAnchor?.second ?: target?.offsetPx ?: 0
@@ -971,22 +972,44 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     fun updateAnchor(blockId: Long, offsetPx: Int) =
         navigation.updateAnchor(_readerState.value.content?.path, blockId, offsetPx)
 
-    fun updateAnchor(path: String, blockId: Long, offsetPx: Int, focused: Boolean) {
+    fun updateAnchor(
+        path: String,
+        blockId: Long,
+        offsetPx: Int,
+        focused: Boolean,
+        sourceOffset: Int? = null,
+        lineOffsetPx: Int? = null,
+    ) {
         if (focused && !editState.value.active && editState.value.path == path) editorAnchor = null
-        navigation.updateAnchor(path, blockId, offsetPx, focused)
+        navigation.updateAnchor(path, blockId, offsetPx, focused, sourceOffset, lineOffsetPx)
     }
 
     fun restoreTarget(content: NoteContent): ScrollTarget? {
         val edit = editState.value
         val anchor = editorAnchor
         if (!edit.active && edit.path == content.path && anchor?.sessionId == edit.sessionId) {
-            val index = content.items.indexOfFirst { it.sourceStart + it.sourceLength > anchor.offset }
+            val clampedOffset = anchor.offset.coerceIn(0, content.sourceText.length)
+            val index = content.items.indexOfFirst {
+                clampedOffset >= it.sourceStart && clampedOffset < it.sourceStart + it.sourceLength
+            }.takeIf { it >= 0 }
+                ?: content.items.indexOfFirst { it.sourceStart + it.sourceLength > clampedOffset }
             val item = content.items.getOrNull(index) ?: content.items.lastOrNull()
             if (item != null) {
-                val offsetPx = if (index >= 0) anchor.offsetPx else 0
-                navigation.updateAnchor(content.path, item.blockId, offsetPx)
+                val offsetPx = if (index >= 0) anchor.offsetPx.coerceAtLeast(0) else 0
+                navigation.updateAnchor(
+                    path = content.path,
+                    blockId = item.blockId,
+                    offsetPx = offsetPx,
+                    sourceOffset = clampedOffset,
+                    lineOffsetPx = offsetPx,
+                )
                 val targetIndex = if (index >= 0) index else content.items.lastIndex
-                return ScrollTarget(targetIndex, offsetPx, sourceAnchor = anchor.offset)
+                return ScrollTarget(
+                    itemIndex = targetIndex,
+                    offsetPx = offsetPx,
+                    sourceAnchor = clampedOffset,
+                    requestId = navigation.nextRequestId(),
+                )
             }
         }
         return navigation.restoreTarget(content)

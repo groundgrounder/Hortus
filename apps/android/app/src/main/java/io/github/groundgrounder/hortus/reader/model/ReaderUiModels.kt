@@ -28,7 +28,12 @@ internal data class ScrollTarget(
     val sourceAnchor: Int? = null,
     val requestId: Long = 0L,
 )
-internal data class ReaderAnchor(val blockId: Long, val offsetPx: Int)
+internal data class ReaderAnchor(
+    val blockId: Long,
+    val offsetPx: Int,
+    val sourceOffset: Int? = null,
+    val lineOffsetPx: Int? = null,
+)
 
 internal data class ReaderUiState(
     val loading: Boolean = false,

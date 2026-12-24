@@ -36,6 +36,7 @@ import io.github.groundgrounder.hortus.core.model.DiagramItem
 import io.github.groundgrounder.hortus.core.model.DiagramRenderResult
 import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.render.DiagramPreviewCache
 import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
 import io.github.groundgrounder.hortus.reader.render.SceneRenderer
@@ -125,7 +126,13 @@ internal fun DiagramBlock(
     } else {
         (120 * density).toInt()
     }
-    Box(modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+    val composeDensity = LocalDensity.current
+    val verticalPaddingDp = remember(bodySizePx, composeDensity.density) {
+        with(composeDensity) {
+            ReaderTypographyMetrics.compute(bodySizePx, composeDensity.density, 1f).blockMediaPaddingPx.toDp()
+        }
+    }
+    Box(modifier.fillMaxWidth().padding(vertical = verticalPaddingDp)) {
         if (scene != null) {
             val key = buildString {
                 append(vaultPath).append('|')

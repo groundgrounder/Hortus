@@ -6,12 +6,15 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.Layout
 import android.text.Selection
 import android.text.Spannable
 import android.text.SpannableString
 import android.text.Spanned
+import android.text.TextPaint
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
@@ -81,9 +84,12 @@ import io.github.groundgrounder.hortus.reader.editor.PlainToken
 import io.github.groundgrounder.hortus.reader.editor.syntaxTokenColor
 import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
+import io.github.groundgrounder.hortus.reader.model.RoundedInlineBackgroundSpan
 import io.github.groundgrounder.hortus.reader.model.calloutAccent
 import io.github.groundgrounder.hortus.reader.model.calloutBackground
 import io.github.groundgrounder.hortus.reader.model.calloutBorder
+import io.github.groundgrounder.hortus.reader.model.drawInlineBackgrounds
 import io.github.groundgrounder.hortus.reader.model.toArgbCompat
 import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 import io.github.groundgrounder.hortus.reader.render.PreparedMath
@@ -120,6 +126,7 @@ internal fun displayOffsetToSourceOffset(item: TextItem, displayOffset: Int, sou
 
 internal data class ReaderTypography(val font: ReaderFont, val spacing: Float, val tablet: Boolean = false)
 internal val LocalReaderTypography = staticCompositionLocalOf { ReaderTypography(ReaderFont.SANS, 1.72f, false) }
+internal val LocalVisibleTextViewRegistry = staticCompositionLocalOf<MutableMap<String, ReaderTextView>?> { null }
 
 /**
  * 原生 TextView 承载阅读文本：系统负责选择手柄、复制工具栏和文本绘制。
@@ -145,7 +152,12 @@ internal class ReaderTextView(context: Context) : TextView(context) {
     internal var tags: List<TextTag> = emptyList()
         private set
     private var appliedSpannable: SpannableString? = null
+    private var hasInlineBackgrounds = false
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val scratchPaint = TextPaint()
+    private val scratchPath = Path()
+    private val scratchRect = RectF()
+    private var metrics: ReaderTypographyMetrics? = null
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var downX = 0f
     private var downY = 0f
@@ -205,6 +217,8 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         mathByOffset = emptyMap()
         mathLatex = emptyMap()
         appliedSpannable = null
+        hasInlineBackgrounds = false
+        metrics = null
         moved = false
         previousDownInteractive = false
         currentDownInteractive = false
@@ -226,12 +240,14 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         onTag: (String) -> Unit,
         onDoubleTapOffset: ((Int) -> Unit)? = null,
         typography: ReaderTypography = ReaderTypography(ReaderFont.SANS, 1.72f),
+        metrics: ReaderTypographyMetrics = ReaderTypographyMetrics.compute(blockSize, density, typography.spacing),
     ) {
         this.item = item
         this.itemKey = item.key
         this.blockId = item.blockId
         this.notePath = notePath
         this.palette = palette
+        this.metrics = metrics
         this.mathByOffset = math
         this.mathLatex = latex
         this.links = item.links
@@ -254,7 +270,7 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         setTextColor(
             if (item.quote) palette.mutedArgb else palette.textArgb,
         )
-        setLineSpacing(0f, if (item.code) 1.18f else typography.spacing)
+        setLineSpacing(0f, if (item.code) metrics.codeBlockLineSpacing else typography.spacing)
         val desiredBreakStrategy = if (EditorHeavyDocPolicy.isLongLine(item.text.length)) {
             android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE
         } else {
@@ -263,6 +279,9 @@ internal class ReaderTextView(context: Context) : TextView(context) {
         if (breakStrategy != desiredBreakStrategy) breakStrategy = desiredBreakStrategy
         if (appliedSpannable !== spannable) {
             appliedSpannable = spannable
+            hasInlineBackgrounds = spannable
+                .getSpans(0, spannable.length, RoundedInlineBackgroundSpan::class.java)
+                .isNotEmpty()
             setText(spannable, BufferType.SPANNABLE)
         }
         if (DebugProbes.enabled) {
@@ -273,17 +292,22 @@ internal class ReaderTextView(context: Context) : TextView(context) {
     override fun onDraw(canvas: AndroidCanvas) {
         val item = item
         val palette = palette
+        val activeMetrics = metrics
         if (item != null && palette != null) {
             val density = resources.displayMetrics.density
             val fullWidth = width.toFloat()
+            if (item.quote && item.callout == null) {
+                bgPaint.color = palette.quoteBackground.toArgbCompat()
+                canvas.drawRect(0f, 0f, fullWidth, height.toFloat(), bgPaint)
+                bgPaint.color = palette.ruleArgb
+                val ruleWidth = activeMetrics?.quoteRuleWidthPx ?: (2.5f * density)
+                canvas.drawRect(0f, 0f, ruleWidth, height.toFloat(), bgPaint)
+            }
             if (item.headingLevel == 1) {
                 bgPaint.color = palette.ruleArgb
-                val y = height.toFloat() - max(1f, density * 0.8f)
+                val thickness = activeMetrics?.h1RuleThicknessPx ?: max(1f, density * 0.8f)
+                val y = height.toFloat() - thickness
                 canvas.drawRect(0f, y, fullWidth, height.toFloat(), bgPaint)
-            }
-            if (item.quote && item.callout == null) {
-                bgPaint.color = palette.ruleArgb
-                canvas.drawRect(0f, 0f, 2.5f * density, height.toFloat(), bgPaint)
             }
             if (item.rule) {
                 bgPaint.color = palette.ruleArgb
@@ -295,6 +319,22 @@ internal class ReaderTextView(context: Context) : TextView(context) {
                     bgPaint,
                 )
             }
+        }
+        val activeLayout = layout
+        if (hasInlineBackgrounds && activeLayout != null) {
+            drawInlineBackgrounds(
+                canvas = canvas,
+                layout = activeLayout,
+                text = text,
+                totalPaddingLeft = totalPaddingLeft,
+                totalPaddingTop = totalPaddingTop,
+                clipTopY = 0,
+                clipBottomY = activeLayout.height,
+                scratchPaint = scratchPaint,
+                scratchPath = scratchPath,
+                scratchRect = scratchRect,
+                bgPaint = bgPaint,
+            )
         }
         super.onDraw(canvas)
     }
@@ -439,7 +479,13 @@ internal fun TextBlockView(
     engineText: String = "",
 ) {
     val typography = LocalReaderTypography.current
+    val visibleRegistry = LocalVisibleTextViewRegistry.current
     val context = LocalContext.current
+    val composeDensity = LocalDensity.current
+    val density = composeDensity.density
+    val bodyMetrics = remember(bodySizePx, density, typography.spacing) {
+        ReaderTypographyMetrics.compute(bodySizePx, density, typography.spacing)
+    }
     if (item.isFrontmatterBlock()) {
         val raw = if (engineText.isNotEmpty() && item.sourceStart in 0..engineText.length) {
             val end = (item.sourceStart + item.sourceLength).coerceIn(item.sourceStart, engineText.length)
@@ -469,12 +515,11 @@ internal fun TextBlockView(
             language = language,
             code = rawCode.trimEnd('\n'),
             palette = palette,
+            metrics = bodyMetrics,
             modifier = modifier,
         )
         return
     }
-    val composeDensity = LocalDensity.current
-    val density = composeDensity.density
     val blockScale = headingScale(item.headingLevel)
     val blockSize = bodySizePx * blockScale
     val mathResults = remember(item.key, blockSize) { mutableStateMapOf<String, MathRenderResult>() }
@@ -493,9 +538,7 @@ internal fun TextBlockView(
             for (media in item.inlineImages) {
                 val key = mediaKey(media)
                 if (key in images) continue
-                val requestedWidthPx = media.imageWidth?.takeIf { it > 0u }?.let { points ->
-                    with(composeDensity) { points.toFloat().dp.roundToPx() }.coerceAtLeast(1)
-                }
+                val requestedWidthPx = bodyMetrics.imageRequestedWidthPx(media.imageWidth)
                 images[key] = renderBridge.loadImage(
                     media.imagePath,
                     imageTarget,
@@ -556,6 +599,7 @@ internal fun TextBlockView(
             math = preparedMath,
             images = images,
             context = context,
+            metrics = bodyMetrics,
         )
     }
     var textView by remember(item.key) { mutableStateOf<ReaderTextView?>(null) }
@@ -639,6 +683,7 @@ internal fun TextBlockView(
                     },
                     update = { view ->
                         textView = view
+                        visibleRegistry?.put(item.key, view)
                         view.configure(
                             item = item,
                             notePath = notePath,
@@ -657,10 +702,12 @@ internal fun TextBlockView(
                                 }
                             },
                             typography = typography,
+                            metrics = bodyMetrics,
                         )
                         if (DebugProbes.enabled) DebugProbes.refreshTextLayout(view)
                     },
                     onReset = { view ->
+                        if (visibleRegistry?.get(item.key) === view) visibleRegistry.remove(item.key)
                         textView = null
                         view.resetForReuse()
                     },
@@ -696,6 +743,7 @@ internal fun TextBlockView(
             },
             update = { view ->
                 textView = view
+                visibleRegistry?.put(item.key, view)
                 view.configure(
                     item = item,
                     notePath = notePath,
@@ -714,6 +762,7 @@ internal fun TextBlockView(
                         }
                     },
                     typography = typography,
+                    metrics = bodyMetrics,
                 )
                 val measure = onSourceLineMeasured
                 val offset = if (measureSource == null) displayHighlight.firstOrNull()?.first else {
@@ -726,7 +775,9 @@ internal fun TextBlockView(
                 }
                 if (measure != null && offset != null) view.post {
                     if (view.itemKey == item.key && view.layout != null) {
-                        measure(view.layout.getLineTop(view.layout.getLineForOffset(offset)))
+                        val line = view.layout.getLineForOffset(offset)
+                        val lineTop = view.layout.getLineTop(line)
+                        measure(if (line > 0) view.totalPaddingTop + lineTop else lineTop)
                     }
                 }
                 if (DebugProbes.enabled) {
@@ -734,6 +785,7 @@ internal fun TextBlockView(
                 }
             },
             onReset = { view ->
+                if (visibleRegistry?.get(item.key) === view) visibleRegistry.remove(item.key)
                 textView = null
                 view.resetForReuse()
             },
@@ -752,9 +804,10 @@ internal fun TextBlockView(
             )
         }
     }
-    if (DebugProbes.enabled) {
-        DisposableEffect(item.key) {
-            onDispose { DebugProbes.clearTextHits("text:${item.key}") }
+    DisposableEffect(item.key, visibleRegistry) {
+        onDispose {
+            visibleRegistry?.remove(item.key)
+            if (DebugProbes.enabled) DebugProbes.clearTextHits("text:${item.key}")
         }
     }
 }
@@ -865,9 +918,11 @@ private fun ReaderCodeBlockCard(
     language: String?,
     code: String,
     palette: ReaderPalette,
+    metrics: ReaderTypographyMetrics,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     var copied by remember(code) { mutableStateOf(false) }
     LaunchedEffect(copied) {
         if (copied) {
@@ -897,10 +952,13 @@ private fun ReaderCodeBlockCard(
     }
     val shape = RoundedCornerShape(12.dp)
     val copyLabel = stringResource(if (copied) R.string.agent_code_copied else R.string.settings_copy_link)
+    val outerVerticalPad = with(density) { metrics.codeBlockOuterVerticalPaddingPx.toDp() }
+    val innerHorizontalPad = with(density) { metrics.codeBlockInnerHorizontalPaddingPx.toDp() }
+    val innerVerticalPad = with(density) { metrics.codeBlockInnerVerticalPaddingPx.toDp() }
     Column(
         modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp)
+            .padding(vertical = outerVerticalPad)
             .clip(shape)
             .background(palette.codeBackground, shape)
             .border(1.dp, palette.rule, shape),
@@ -955,19 +1013,24 @@ private fun ReaderCodeBlockCard(
             Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = innerHorizontalPad, vertical = innerVerticalPad),
         ) {
             AndroidView(
                 factory = { ctx ->
                     TextView(ctx).apply {
                         typeface = Typeface.MONOSPACE
+                        includeFontPadding = false
                         setTextIsSelectable(true)
-                        setLineSpacing(0f, 1.48f)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        setLineSpacing(0f, metrics.codeBlockLineSpacing)
+                        setTextSize(TypedValue.COMPLEX_UNIT_PX, metrics.codeBlockSizePx)
                         setBackgroundColor(android.graphics.Color.TRANSPARENT)
                     }
                 },
                 update = { view ->
+                    view.setLineSpacing(0f, metrics.codeBlockLineSpacing)
+                    if (view.textSize != metrics.codeBlockSizePx) {
+                        view.setTextSize(TypedValue.COMPLEX_UNIT_PX, metrics.codeBlockSizePx)
+                    }
                     view.setTextColor(palette.textArgb)
                     view.setText(highlighted, TextView.BufferType.SPANNABLE)
                 },
