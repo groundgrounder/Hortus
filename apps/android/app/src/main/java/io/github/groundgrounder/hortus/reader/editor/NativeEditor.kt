@@ -142,6 +142,23 @@ internal object EditorFastScrollPolicy {
         if (abs(clamped) < minFlingVelocity.coerceAtLeast(0)) return null
         return -clamped
     }
+
+    fun viewportLocalY(scrollY: Int, totalPaddingTopPx: Int): Int =
+        (scrollY - totalPaddingTopPx).coerceAtLeast(0)
+
+    fun viewportInlinePx(localY: Int, lineTopPx: Int): Int =
+        (localY - lineTopPx).coerceAtLeast(0)
+
+    fun restoreScrollY(
+        anchorStart: Int,
+        anchorInlinePx: Int,
+        lineTopPx: Int,
+        totalPaddingTopPx: Int,
+        maxScrollY: Int,
+    ): Int {
+        if (anchorStart == 0 && anchorInlinePx == 0) return 0
+        return (totalPaddingTopPx + lineTopPx + anchorInlinePx).coerceIn(0, maxScrollY)
+    }
 }
 
 internal class NativeEditor(context: Context) : EditText(context) {
@@ -190,6 +207,9 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private val overScroller = OverScroller(context)
     private var velocityTracker: VelocityTracker? = null
     private var flingAnchorOffsetPx = 0
+    private var flingStartScrollY = 0
+    private var flingCount = 0L
+    private var advancingFling = false
     private var scrollbarDragging = false
     private var scrollbarGrabOffsetPx = 0f
     private var scrollbarMaxThumbOffsetPx = 0f
@@ -404,7 +424,22 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
     fun isComposing(): Boolean = composition() != null
 
+    internal fun isFlingRunning(): Boolean = !overScroller.isFinished
+
+    internal fun isAnalysisCurrent(): Boolean =
+        analysis?.let { it.textRevision == textRevision && it.text.length == editableText.length } ?: true
+
+    internal fun lastFlingStartScrollY(): Int = flingStartScrollY
+
+    internal fun flingCount(): Long = flingCount
+
+    private fun abortFling() {
+        overScroller.abortAnimation()
+        flingAnchorOffsetPx = 0
+    }
+
     fun syncExternal(value: TextFieldValue, forceReload: Boolean = false, focusOffset: Int? = null): Boolean {
+        abortFling()
         if (composition() != null) return false
         if (!forceReload && (published.text == value.text || currentTextCached() != published.text)) {
             return false
@@ -444,6 +479,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     private fun installText(value: TextFieldValue) {
+        abortFling()
         mutate {
             setText(value.text, BufferType.EDITABLE)
             val buffer = editableText
@@ -663,6 +699,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     fun find(range: SourceRange) {
+        abortFling()
         if (composition() != null) return
         val buffer = editableText
         val start = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.start)
@@ -673,6 +710,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     fun jumpToOffset(offset: Int, onConsumed: () -> Unit) {
+        abortFling()
         if (composition() != null) {
             pendingJump = offset to onConsumed
             return
@@ -705,6 +743,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     fun currentSelection(): EditorSelection = selection()
 
     fun openSourceAt(offset: Int) {
+        abortFling()
         val clamped = EditorHeavyDocPolicy.clampUtf16Offset(editableText, offset)
         // 从模态表格编辑器切回源码时清除输入法残留的 composing 标记（不删除任何字符），确保光标稳定落到表首。
         editableText?.let(BaseInputConnection::removeComposingSpans)
@@ -1002,18 +1041,29 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private fun viewport(): Pair<Int, Int>? {
         val activeLayout = layout ?: return null
         if (activeLayout.lineCount <= 0) return null
-        val localY = (scrollY - totalPaddingTop).coerceAtLeast(0)
+        val localY = EditorFastScrollPolicy.viewportLocalY(scrollY, totalPaddingTop)
         val line = activeLayout.getLineForVertical(localY).coerceIn(0, activeLayout.lineCount - 1)
-        return activeLayout.getLineStart(line) to (localY - activeLayout.getLineTop(line)).coerceAtLeast(0)
+        return activeLayout.getLineStart(line) to
+            EditorFastScrollPolicy.viewportInlinePx(localY, activeLayout.getLineTop(line))
     }
 
     private fun restoreViewport(anchor: Pair<Int, Int>) {
+        abortFling()
         val activeLayout = layout ?: return
         if (activeLayout.lineCount <= 0) return
         val line = activeLayout.getLineForOffset(anchor.first.coerceIn(0, length()))
             .coerceIn(0, activeLayout.lineCount - 1)
         val maximum = rawMaxScroll(activeLayout)
-        scrollTo(0, (activeLayout.getLineTop(line) + anchor.second).coerceIn(0, maximum))
+        scrollTo(
+            0,
+            EditorFastScrollPolicy.restoreScrollY(
+                anchorStart = anchor.first,
+                anchorInlinePx = anchor.second,
+                lineTopPx = activeLayout.getLineTop(line),
+                totalPaddingTopPx = totalPaddingTop,
+                maxScrollY = maximum,
+            ),
+        )
         reportViewport()
     }
 
@@ -1043,6 +1093,11 @@ internal class NativeEditor(context: Context) : EditText(context) {
         super.onDraw(canvas)
     }
 
+    override fun scrollTo(x: Int, y: Int) {
+        if (!advancingFling && !compensatingScroll) abortFling()
+        super.scrollTo(x, y)
+    }
+
     override fun computeScroll() {
         if (overScroller.computeScrollOffset()) {
             val activeLayout = layout
@@ -1050,7 +1105,12 @@ internal class NativeEditor(context: Context) : EditText(context) {
             val desiredY = overScroller.currY + flingAnchorOffsetPx
             val nextY = desiredY.coerceIn(0, maxScroll)
             if (nextY != scrollY) {
-                scrollTo(scrollX, nextY)
+                advancingFling = true
+                try {
+                    scrollTo(scrollX, nextY)
+                } finally {
+                    advancingFling = false
+                }
             }
             if (nextY != desiredY || overScroller.isFinished) {
                 if (nextY != desiredY) overScroller.abortAnimation()
@@ -1065,8 +1125,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     override fun onDetachedFromWindow() {
-        overScroller.abortAnimation()
-        flingAnchorOffsetPx = 0
+        abortFling()
         velocityTracker?.recycle()
         velocityTracker = null
         setScrollbarActive(false)
@@ -1104,10 +1163,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
         val maxScroll = if (activeLayout != null) rawMaxScroll(activeLayout) else 0
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (!overScroller.isFinished) {
-                    overScroller.abortAnimation()
-                    flingAnchorOffsetPx = 0
-                }
+                if (isFlingRunning()) abortFling()
                 touchActive = true
                 revealCaretOnNextPreDraw = false
                 parent?.requestDisallowInterceptTouchEvent(true)
@@ -1246,6 +1302,8 @@ internal class NativeEditor(context: Context) : EditText(context) {
                 tracker.recycle()
                 if (startVelocityY != null) {
                     flingAnchorOffsetPx = 0
+                    flingStartScrollY = scrollY
+                    flingCount += 1L
                     overScroller.fling(0, scrollY, 0, startVelocityY, 0, 0, 0, maxScroll)
                     postInvalidateOnAnimation()
                 }

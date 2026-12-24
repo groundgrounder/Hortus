@@ -178,6 +178,35 @@ class And160JUnitTest {
     }
 
     @Test
+    fun viewportRestoreTopPaddingSymmetryAndBoundaries() {
+        val topPaddingPx = 36
+        val maxScrollY = 5000
+        // 顶部哨兵 (0,0) 始终回到 0，不随顶部留白偏移。
+        assertEquals(0, EditorFastScrollPolicy.restoreScrollY(0, 0, 0, topPaddingPx, maxScrollY))
+        // 其余行往返：viewport() 扣除 totalPaddingTop，restoreViewport() 对称加回。
+        val lineTopPx = 1200
+        val originalScrollY = topPaddingPx + lineTopPx + 18
+        val localY = EditorFastScrollPolicy.viewportLocalY(originalScrollY, topPaddingPx)
+        assertEquals(lineTopPx + 18, localY)
+        val inlinePx = EditorFastScrollPolicy.viewportInlinePx(localY, lineTopPx)
+        assertEquals(18, inlinePx)
+        assertEquals(
+            originalScrollY,
+            EditorFastScrollPolicy.restoreScrollY(7, inlinePx, lineTopPx, topPaddingPx, maxScrollY),
+        )
+        // 顶部留白加回后不得越过最大滚动量。
+        assertEquals(
+            maxScrollY,
+            EditorFastScrollPolicy.restoreScrollY(7, 10, maxScrollY, topPaddingPx, maxScrollY),
+        )
+        // 负滚动与负行内偏移均收敛到 0。
+        assertEquals(0, EditorFastScrollPolicy.viewportLocalY(-24, topPaddingPx))
+        assertEquals(0, EditorFastScrollPolicy.restoreScrollY(7, -500, 0, topPaddingPx, maxScrollY))
+        // 无顶部留白时行为与旧公式一致。
+        assertEquals(lineTopPx + 18, EditorFastScrollPolicy.restoreScrollY(7, 18, lineTopPx, 0, maxScrollY))
+    }
+
+    @Test
     fun navigationAnchorPrefersSourceOffsetOverSharedBlockId() {
         val nav = ReaderNavigation()
         val source = "0123456789abcdefghijklmno"

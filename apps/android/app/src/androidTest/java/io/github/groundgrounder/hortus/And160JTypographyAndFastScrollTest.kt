@@ -270,8 +270,19 @@ class And160JTypographyAndFastScrollTest {
                 device.pressBack()
                 await(activity) { imeBottomPx() == 0 }
             }
-            instrumentation.waitForIdleSync()
-            SystemClock.sleep(200)
+            await(activity) {
+                val editor = nativeEditor() ?: return@await false
+                val layout = editor.layout ?: return@await false
+                if (editor.isFlingRunning() || editor.scrollY != 0) return@await false
+                val buf = editor.text
+                val task = buf.getSpans(0, buf.length, TaskCheckboxSpan::class.java).singleOrNull()
+                    ?: return@await false
+                val media = buf.getSpans(0, buf.length, MediaSpan::class.java).firstOrNull()
+                    ?: return@await false
+                val visible = editor.visibleLineRange() ?: return@await false
+                layout.getLineForOffset(buf.getSpanStart(task)) in visible &&
+                    layout.getLineForOffset(buf.getSpanStart(media)) in visible
+            }
 
             val editorGeom = activity.read {
                 val editor = checkNotNull(nativeEditor())
@@ -293,8 +304,10 @@ class And160JTypographyAndFastScrollTest {
             val dragTopY = top + (20f * density).toInt()
             val dragBottomY = top + height - (20f * density).toInt()
             assertTrue(device.swipe(dragX, dragTopY, dragX, dragBottomY, 18))
-            SystemClock.sleep(200)
-            instrumentation.waitForIdleSync()
+            await(activity) {
+                val editor = nativeEditor() ?: return@await false
+                !editor.isFlingRunning() && editor.scrollY >= (maxScroll * 0.85f).toInt()
+            }
             activity.onActivity { host ->
                 val editor = checkNotNull(host.nativeEditor())
                 val layout = checkNotNull(editor.layout)
@@ -311,8 +324,10 @@ class And160JTypographyAndFastScrollTest {
             val afterDragDown = activity.read { checkNotNull(nativeEditor()).scrollY }
             // Drag back to top.
             assertTrue(device.swipe(dragX, dragBottomY, dragX, dragTopY, 18))
-            SystemClock.sleep(200)
-            instrumentation.waitForIdleSync()
+            await(activity) {
+                val editor = nativeEditor() ?: return@await false
+                !editor.isFlingRunning() && editor.scrollY <= (height * 0.20f).toInt()
+            }
             val (afterDragTop, curMaxAfterTop) = activity.read {
                 val e = checkNotNull(nativeEditor())
                 val l = checkNotNull(e.layout)
@@ -328,39 +343,66 @@ class And160JTypographyAndFastScrollTest {
             val bodyX = left + (width * 0.45f).toInt()
             val swipeLowY = top + (height * 0.78f).toInt()
             val swipeHighY = top + (height * 0.20f).toInt()
+            val upFlingCount = activity.read { checkNotNull(nativeEditor()).flingCount() }
             assertTrue(device.swipe(bodyX, swipeLowY, bodyX, swipeHighY, 4))
-            val atReleaseUp = activity.read { checkNotNull(nativeEditor()).scrollY }
-            SystemClock.sleep(350)
-            instrumentation.waitForIdleSync()
-            val afterFlingUp = activity.read { checkNotNull(nativeEditor()).scrollY }
+            await(activity) {
+                val editor = nativeEditor() ?: return@await false
+                editor.flingCount() > upFlingCount && !editor.isFlingRunning()
+            }
+            val (atReleaseUp, afterFlingUp) = activity.read {
+                val editor = checkNotNull(nativeEditor())
+                editor.lastFlingStartScrollY() to editor.scrollY
+            }
             assertTrue(
-                "Expected upward inertia fling to continue advancing: atRelease=$atReleaseUp, after350ms=$afterFlingUp",
+                "Expected upward inertia fling to continue advancing: atRelease=$atReleaseUp, settled=$afterFlingUp",
                 afterFlingUp > atReleaseUp,
             )
 
             // Fast downward fling from mid-document continues scrolling back toward top after release.
-            activity.onActivity { host ->
-                val editor = checkNotNull(host.nativeEditor())
+            val midScroll = activity.read {
+                val editor = checkNotNull(nativeEditor())
                 val layout = checkNotNull(editor.layout)
                 val currentMax = (layout.height + editor.totalPaddingTop + editor.totalPaddingBottom - editor.height).coerceAtLeast(0)
-                editor.scrollTo(0, currentMax / 2)
+                currentMax / 2
             }
-            instrumentation.waitForIdleSync()
-            SystemClock.sleep(150)
+            activity.onActivity { it.nativeEditor()?.scrollTo(0, midScroll) }
+            await(activity) {
+                val editor = nativeEditor() ?: return@await false
+                val layout = editor.layout ?: return@await false
+                if (editor.isFlingRunning()) return@await false
+                val currentMax = (layout.height + editor.totalPaddingTop + editor.totalPaddingBottom - editor.height).coerceAtLeast(0)
+                editor.scrollY > editor.height && editor.scrollY < currentMax - editor.height
+            }
+            val downFlingCount = activity.read { checkNotNull(nativeEditor()).flingCount() }
             assertTrue(device.swipe(bodyX, swipeHighY, bodyX, swipeLowY, 4))
-            val atReleaseDown = activity.read { checkNotNull(nativeEditor()).scrollY }
-            SystemClock.sleep(350)
-            instrumentation.waitForIdleSync()
-            val afterFlingDown = activity.read { checkNotNull(nativeEditor()).scrollY }
+            await(activity) {
+                val editor = nativeEditor() ?: return@await false
+                editor.flingCount() > downFlingCount && !editor.isFlingRunning()
+            }
+            val (atReleaseDown, afterFlingDown) = activity.read {
+                val editor = checkNotNull(nativeEditor())
+                editor.lastFlingStartScrollY() to editor.scrollY
+            }
             assertTrue(
-                "Expected downward inertia fling to continue scrolling up: atRelease=$atReleaseDown, after350ms=$afterFlingDown",
+                "Expected downward inertia fling to continue scrolling up: atRelease=$atReleaseDown, settled=$afterFlingDown",
                 atReleaseDown > 0 && afterFlingDown < atReleaseDown,
             )
 
             // Return to top for body interaction checks.
             activity.onActivity { it.nativeEditor()?.scrollTo(0, 0) }
-            instrumentation.waitForIdleSync()
-            SystemClock.sleep(150)
+            await(activity) {
+                val editor = nativeEditor() ?: return@await false
+                val layout = editor.layout ?: return@await false
+                if (editor.isFlingRunning() || editor.scrollY != 0) return@await false
+                val buf = editor.text
+                val task = buf.getSpans(0, buf.length, TaskCheckboxSpan::class.java).singleOrNull()
+                    ?: return@await false
+                val media = buf.getSpans(0, buf.length, MediaSpan::class.java).firstOrNull()
+                    ?: return@await false
+                val visible = editor.visibleLineRange() ?: return@await false
+                layout.getLineForOffset(buf.getSpanStart(task)) in visible &&
+                    layout.getLineForOffset(buf.getSpanStart(media)) in visible
+            }
 
             // 3. Task checkbox toggle still works.
             val taskPoint = activity.read {
@@ -379,11 +421,20 @@ class And160JTypographyAndFastScrollTest {
             await(activity) {
                 val editor = nativeEditor() ?: return@await false
                 val buf = editor.text
-                buf.contains("- [x] Toggle me task") &&
+                !editor.isFlingRunning() && editor.isAnalysisCurrent() &&
+                    buf.contains("- [x] Toggle me task") &&
                     buf.getSpans(0, buf.length, MediaSpan::class.java).isNotEmpty()
             }
-            SystemClock.sleep(250)
-            instrumentation.waitForIdleSync()
+            await(activity) {
+                val editor = nativeEditor() ?: return@await false
+                val layout = editor.layout ?: return@await false
+                if (editor.isFlingRunning() || !editor.isAnalysisCurrent()) return@await false
+                val media = editor.text.getSpans(0, editor.length(), MediaSpan::class.java).firstOrNull()
+                    ?: return@await false
+                val line = layout.getLineForOffset(editor.text.getSpanStart(media))
+                val visible = editor.visibleLineRange() ?: return@await false
+                line in visible
+            }
 
             // 4. Table card tap opens table editor sheet.
             val tablePoint = activity.read {
@@ -414,8 +465,10 @@ class And160JTypographyAndFastScrollTest {
             checkNotNull(
                 device.findObject(By.text(cancelLabel)) ?: device.findObject(By.desc(cancelLabel)),
             ) { "Missing table editor cancel button" }.click()
-            await(activity) { nativeEditor() != null }
-            SystemClock.sleep(200)
+            await(activity) {
+                val editor = nativeEditor() ?: return@await false
+                !editor.isFlingRunning() && editor.visibleLineRange()?.first == 0
+            }
 
             // 5. Normal body tap + typing inserts text without regression.
             val bodyTapPoint = activity.read {
@@ -568,7 +621,9 @@ class And160JTypographyAndFastScrollTest {
             SystemClock.sleep(50)
         }
         val state = activity.read {
-            "active=${viewModel.editState.value.active}, scrollY=${nativeEditor()?.scrollY}, note=${viewModel.readerState.value.content?.path}"
+            val editor = nativeEditor()
+            "active=${viewModel.editState.value.active}, scrollY=${editor?.scrollY}, " +
+                "fling=${editor?.isFlingRunning()}, note=${viewModel.readerState.value.content?.path}"
         }
         fail("Timed out waiting for expected state ($state)")
     }
