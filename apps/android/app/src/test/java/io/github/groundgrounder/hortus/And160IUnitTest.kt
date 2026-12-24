@@ -171,6 +171,75 @@ class And160IUnitTest {
         assertTrue(unmatchedProjection.inlineLinkHiddenMarkers(0, emptyList()).isEmpty())
     }
 
+    @Test
+    fun livePreviewInlineLinksHideAfterUnclosedMarkersAndStayLinear() {
+        fun linkRuns(text: String, vararg links: Triple<Int, Int, Int>): List<StyleRun> =
+            links.flatMap { (open, closeBracket, closeParen) ->
+                listOf(
+                    StyleRun(SourceRange(open, open + 1), SourceMask.MARKER),
+                    StyleRun(SourceRange(open + 1, closeBracket), SourceMask.LINK),
+                    StyleRun(SourceRange(closeBracket, closeParen + 1), SourceMask.MARKER),
+                )
+            }.sortedBy { it.range.start }
+
+        fun hiddenLinks(text: String, vararg links: Triple<Int, Int, Int>): List<SourceRange> {
+            val runs = linkRuns(text, *links)
+            val projection = LivePreviewProjection(text, runs)
+            return projection.inlineLinkHiddenMarkers(0, projection.lineRuns(0))
+        }
+
+        val leadingBracket = "see [ abc [x](y)"
+        assertEquals(
+            listOf(SourceRange(10, 11), SourceRange(12, 16)),
+            hiddenLinks(leadingBracket, Triple(10, 12, 15)),
+        )
+
+        val unclosedParen = "see [a](unclosed [c](d)"
+        assertEquals(
+            listOf(SourceRange(17, 18), SourceRange(19, 23)),
+            hiddenLinks(unclosedParen, Triple(4, 6, 6), Triple(17, 19, 22)),
+        )
+
+        val innerParen = "see [a](unclosed (inner) [c](d)"
+        assertEquals(
+            listOf(SourceRange(25, 26), SourceRange(27, 31)),
+            hiddenLinks(innerParen, Triple(4, 6, 23), Triple(25, 27, 30)),
+        )
+
+        val doubleLink = "see [a](b) and [c](d)"
+        assertEquals(
+            listOf(
+                SourceRange(4, 5), SourceRange(6, 10),
+                SourceRange(15, 16), SourceRange(17, 21),
+            ),
+            hiddenLinks(doubleLink, Triple(4, 6, 9), Triple(15, 17, 20)),
+        )
+
+        val quotedDestination = "[x](\"a)b\")"
+        assertEquals(
+            listOf(SourceRange(0, 1), SourceRange(2, 10)),
+            hiddenLinks(quotedDestination, Triple(0, 2, 9)),
+        )
+        val unclosedQuote = "[x](\"a)b)"
+        assertTrue(hiddenLinks(unclosedQuote, Triple(0, 2, 8)).isEmpty())
+        val quotedLine = "\"see [x](y)\""
+        assertEquals(
+            listOf(SourceRange(5, 6), SourceRange(7, 11)),
+            hiddenLinks(quotedLine, Triple(5, 7, 10)),
+        )
+
+        val stress = "[a](".repeat(2_000)
+        assertEquals(8_000, stress.length)
+        val stressProjection = LivePreviewProjection(stress, emptyList())
+        assertTrue(stressProjection.inlineLinkHiddenMarkers(0, emptyList()).isEmpty())
+        val started = System.nanoTime()
+        repeat(400) {
+            assertTrue(stressProjection.inlineLinkHiddenMarkers(0, emptyList()).isEmpty())
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("linear scan took ${elapsedMs}ms", elapsedMs < 3_000)
+    }
+
     // --- M2: D2 ScrollTarget requestId, sourceAnchor, heading precedence ---
 
     @Test

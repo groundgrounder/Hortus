@@ -280,8 +280,9 @@ internal class LivePreviewProjection(private val text: String, private val runs:
             while (idx < sortedReserved.size && sortedReserved[idx].end <= target.start) idx++
             return idx < sortedReserved.size && sortedReserved[idx].start < target.end
         }
-        var unmatchedOpenBracketAfter = Int.MAX_VALUE
-        var unmatchedOpenParenAfter = Int.MAX_VALUE
+        val escaped = escapedFlags(source)
+        val bracketMatch = matchingBrackets(source, escaped)
+        val parenMatch = matchingParens(source, escaped)
         return buildList {
             var i = 0
             while (i < source.length) {
@@ -298,42 +299,34 @@ internal class LivePreviewProjection(private val text: String, private val runs:
                     continue
                 }
                 if (ch == '[' && (i == 0 || source[i - 1] != '!') && source.getOrNull(i + 1) != '[' &&
-                    i < unmatchedOpenBracketAfter
+                    bracketMatch[i] > i && source.getOrNull(bracketMatch[i] + 1) == '('
                 ) {
-                    val closeBracket = findClosingBracket(source, i)
-                    if (closeBracket < 0) {
-                        unmatchedOpenBracketAfter = i
-                    } else if (closeBracket > i && source.getOrNull(closeBracket + 1) == '(' &&
-                        closeBracket + 1 < unmatchedOpenParenAfter
-                    ) {
-                        val closeParen = findClosingParen(source, closeBracket + 1)
-                        if (closeParen < 0) {
-                            unmatchedOpenParenAfter = closeBracket + 1
-                        } else if (closeParen > closeBracket + 1) {
-                            val openRange = SourceRange(range.start + i, range.start + i + 1)
-                            val labelRange = SourceRange(range.start + i + 1, range.start + closeBracket)
-                            val tailRange = SourceRange(range.start + closeBracket, range.start + closeParen + 1)
-                            val labelOk = labelRange.length == 0 || allCoveredWithMask(
-                                lineRuns,
-                                labelRange,
-                                SourceMask.LINK,
-                                SourceMask.IMAGE or SourceMask.WIKI,
-                            )
-                            val markersOk = marked(openRange, lineRuns) && marked(tailRange, lineRuns) &&
-                                !hasOverlapWithMask(lineRuns, openRange, blocked) &&
-                                !hasOverlapWithMask(lineRuns, tailRange, blocked)
-                            while (reservedIdx < sortedReserved.size && sortedReserved[reservedIdx].end <= openRange.start) {
-                                reservedIdx++
-                            }
-                            if (labelOk && markersOk &&
-                                !overlapsReserved(openRange) && !overlapsReserved(tailRange)
-                            ) {
-                                add(openRange)
-                                add(tailRange)
-                            }
-                            i = closeParen + 1
-                            continue
+                    val closeBracket = bracketMatch[i]
+                    val closeParen = parenMatch[closeBracket + 1]
+                    if (closeParen > closeBracket + 1) {
+                        val openRange = SourceRange(range.start + i, range.start + i + 1)
+                        val labelRange = SourceRange(range.start + i + 1, range.start + closeBracket)
+                        val tailRange = SourceRange(range.start + closeBracket, range.start + closeParen + 1)
+                        val labelOk = labelRange.length == 0 || allCoveredWithMask(
+                            lineRuns,
+                            labelRange,
+                            SourceMask.LINK,
+                            SourceMask.IMAGE or SourceMask.WIKI,
+                        )
+                        val markersOk = marked(openRange, lineRuns) && marked(tailRange, lineRuns) &&
+                            !hasOverlapWithMask(lineRuns, openRange, blocked) &&
+                            !hasOverlapWithMask(lineRuns, tailRange, blocked)
+                        while (reservedIdx < sortedReserved.size && sortedReserved[reservedIdx].end <= openRange.start) {
+                            reservedIdx++
                         }
+                        if (labelOk && markersOk &&
+                            !overlapsReserved(openRange) && !overlapsReserved(tailRange)
+                        ) {
+                            add(openRange)
+                            add(tailRange)
+                        }
+                        i = closeParen + 1
+                        continue
                     }
                 }
                 i++
@@ -381,53 +374,90 @@ internal class LivePreviewProjection(private val text: String, private val runs:
         private val task = Regex("^[ \\t]*([-+*][ \\t]+\\[[ xX]\\])(?:[ \\t]+|$)")
         private val unorderedBullet = Regex("^[ \\t]*([-+*])[ \\t]+")
 
-        private fun findClosingBracket(source: String, openIndex: Int): Int {
-            var depth = 0
-            var i = openIndex
+        private fun escapedFlags(source: String): BooleanArray {
+            val escaped = BooleanArray(source.length)
+            var i = 0
             while (i < source.length) {
-                val ch = source[i]
-                if (ch == '\\') {
+                if (source[i] == '\\') {
+                    if (i + 1 < source.length) escaped[i + 1] = true
                     i += 2
-                    continue
+                } else {
+                    i++
                 }
-                if (ch == '[') depth++
-                else if (ch == ']') {
-                    depth--
-                    if (depth == 0) return i
-                }
-                i++
             }
-            return -1
+            return escaped
         }
 
-        private fun findClosingParen(source: String, openIndex: Int): Int {
-            var depth = 0
-            var inQuote: Char? = null
-            var i = openIndex
-            while (i < source.length) {
-                val ch = source[i]
-                if (ch == '\\') {
-                    i += 2
-                    continue
+        private fun matchingBrackets(source: String, escaped: BooleanArray): IntArray {
+            val match = IntArray(source.length) { -1 }
+            val stack = IntArray(source.length)
+            var top = 0
+            for (i in source.indices) {
+                if (escaped[i]) continue
+                when (source[i]) {
+                    '[' -> stack[top++] = i
+                    ']' -> if (top > 0) match[stack[--top]] = i
                 }
-                if (inQuote != null) {
-                    if (ch == inQuote) inQuote = null
-                    i++
-                    continue
-                }
-                if (ch == '"' || ch == '\'') {
-                    inQuote = ch
-                    i++
-                    continue
-                }
-                if (ch == '(') depth++
-                else if (ch == ')') {
-                    depth--
-                    if (depth == 0) return i
-                }
-                i++
             }
-            return -1
+            return match
+        }
+
+        /**
+         * 与 findClosingParen 语义一致的线性预计算：返回每个 `(` 的配对 `)` 下标，未闭合为 -1。
+         * `nextParen` 链跳过转义与成对引号区间，`close` 以右向左 DP 计算嵌套括号的闭合位置。
+         */
+        private fun matchingParens(source: String, escaped: BooleanArray): IntArray {
+            val length = source.length
+            val quotePartner = IntArray(length) { -1 }
+            var nextDouble = -1
+            var nextSingle = -1
+            for (i in length - 1 downTo 0) {
+                if (escaped[i]) continue
+                when (source[i]) {
+                    '"' -> {
+                        quotePartner[i] = nextDouble
+                        nextDouble = i
+                    }
+                    '\'' -> {
+                        quotePartner[i] = nextSingle
+                        nextSingle = i
+                    }
+                }
+            }
+            val noParen = -1
+            val unreachable = -2
+            val nextParen = IntArray(length + 1) { noParen }
+            for (i in length - 1 downTo 0) {
+                if (escaped[i]) {
+                    nextParen[i] = nextParen[i + 1]
+                    continue
+                }
+                nextParen[i] = when (source[i]) {
+                    '(', ')' -> i
+                    '"', '\'' -> {
+                        val partner = quotePartner[i]
+                        if (partner < 0) unreachable else nextParen[partner + 1]
+                    }
+                    else -> nextParen[i + 1]
+                }
+            }
+            val close = IntArray(length + 1) { noParen }
+            for (i in length - 1 downTo 0) {
+                val q = nextParen[i]
+                close[i] = when {
+                    q < 0 -> noParen
+                    source[q] == ')' -> q
+                    else -> {
+                        val innerClose = close[q + 1]
+                        if (innerClose < 0) noParen else close[innerClose + 1]
+                    }
+                }
+            }
+            val match = IntArray(length) { -1 }
+            for (i in 0 until length) {
+                if (!escaped[i] && source[i] == '(') match[i] = close[i + 1]
+            }
+            return match
         }
 
         fun symmetricDifference(old: Set<Int>, new: Set<Int>): Set<Int> = (old - new) + (new - old)
