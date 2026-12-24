@@ -17,6 +17,7 @@ import io.github.groundgrounder.hortus.core.model.TextItem
 import io.github.groundgrounder.hortus.data.ImageLoader
 import io.github.groundgrounder.hortus.data.ManagedVaultHandle
 import io.github.groundgrounder.hortus.reader.editor.EditorHeavyDocPolicy
+import io.github.groundgrounder.hortus.reader.editor.FORMAT_CONTEXT_WINDOW_MAX_CHARS
 import io.github.groundgrounder.hortus.reader.editor.HEAVY_DOC_MAX_CHARS
 import io.github.groundgrounder.hortus.reader.editor.HEAVY_DOC_MAX_LINES
 import io.github.groundgrounder.hortus.reader.editor.LONG_LINE_MAX_CHARS
@@ -27,6 +28,9 @@ import io.github.groundgrounder.hortus.reader.editor.READ_ONLY_MAX_CACHED_CHUNKS
 import io.github.groundgrounder.hortus.reader.editor.SourceMask
 import io.github.groundgrounder.hortus.reader.editor.SourceRange
 import io.github.groundgrounder.hortus.reader.editor.StyleRun
+import io.github.groundgrounder.hortus.reader.editor.WINDOW_LONG_LINE_CHARS
+import io.github.groundgrounder.hortus.reader.editor.WINDOW_MAX_CHARS
+import io.github.groundgrounder.hortus.reader.editor.WindowedTextBuffer
 import io.github.groundgrounder.hortus.reader.editor.resolvePreviewWindow
 import io.github.groundgrounder.hortus.reader.editor.selectWindowedRanges
 import io.github.groundgrounder.hortus.reader.render.DiagramExporter
@@ -767,5 +771,222 @@ class And160IUnitTest {
         for (far in 0..5) {
             assertFalse("Far chunk $far must be evicted", far in cache)
         }
+    }
+
+    // --- v4: WindowedTextBuffer, grapheme/ZWJ/CRLF safety, outline scan, format 16 KB cap ---
+
+    @Test
+    fun formatContextWindowEnforcesHard16KbCapOnSingleLongLine() {
+        val ultraLongSingleLine = "x".repeat(FORMAT_CONTEXT_WINDOW_MAX_CHARS + 4_000)
+        val win = EditorHeavyDocPolicy.sliceFormatContextWindow(ultraLongSingleLine, 100, 104)
+        assertNull("Single line exceeding 16 KB must fall back to async format", win)
+
+        val exactBoundary = "a".repeat(FORMAT_CONTEXT_WINDOW_MAX_CHARS)
+        val boundaryWin = EditorHeavyDocPolicy.sliceFormatContextWindow(exactBoundary, 10, 14)
+        assertNotNull(boundaryWin)
+        assertEquals(FORMAT_CONTEXT_WINDOW_MAX_CHARS, boundaryWin!!.text.length)
+
+        val longLineMetrics = EditorHeavyDocPolicy.measureDocument("a".repeat(LONG_LINE_MAX_CHARS + 1))
+        assertTrue(longLineMetrics.requiresWindowedEditor)
+    }
+
+    @Test
+    fun windowedBufferNeverSplitsCrlfSurrogatesOrZwjEmojiClusters() {
+        val zwj = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66" // 👨‍👩‍👧‍👦
+        val extB = "\uD840\uDC00\uD840\uDC01" // 𠀀𠀁
+        val flag = "\uD83C\uDDE8\uD83C\uDDF3" // 🇨🇳
+        val crlf = "A\r\nB"
+
+        // Every interior split inside ZWJ family emoji must be flagged unsafe.
+        for (i in 1 until zwj.length) {
+            assertTrue("ZWJ cut at $i must be unsafe", WindowedTextBuffer.isUnsafeSplit(zwj, i))
+        }
+        assertFalse(WindowedTextBuffer.isUnsafeSplit(zwj, 0))
+        assertFalse(WindowedTextBuffer.isUnsafeSplit(zwj, zwj.length))
+        assertEquals(0, WindowedTextBuffer.snapBackward(zwj, 5))
+        assertEquals(zwj.length, WindowedTextBuffer.snapForward(zwj, 5))
+
+        // Ext-B surrogate pairs must never split mid-pair.
+        assertTrue(WindowedTextBuffer.isUnsafeSplit(extB, 1))
+        assertFalse(WindowedTextBuffer.isUnsafeSplit(extB, 2))
+        assertTrue(WindowedTextBuffer.isUnsafeSplit(extB, 3))
+
+        // Regional indicator flag pair must never split.
+        assertTrue(WindowedTextBuffer.isUnsafeSplit(flag, 2))
+        assertEquals(0, WindowedTextBuffer.snapBackward(flag, 2))
+        assertEquals(flag.length, WindowedTextBuffer.snapForward(flag, 2))
+
+        // CRLF must never split between \r and \n.
+        assertTrue(WindowedTextBuffer.isUnsafeSplit(crlf, 2))
+        assertEquals(1, WindowedTextBuffer.snapBackward(crlf, 2))
+        assertEquals(3, WindowedTextBuffer.snapForward(crlf, 2))
+
+        // Single 24,500-char line packed with ZWJ + Ext-B + flag emojis slices safely <= 16 KB.
+        val unit = "中$zwj$extB$flag"
+        val longSingleLine = unit.repeat((24_500 / unit.length) + 1)
+        assertTrue(longSingleLine.length > 24_500)
+        val buf = WindowedTextBuffer.fromText(longSingleLine, anchorOffset = 10_000)
+        val win = buf.snapshot()
+        assertTrue("Long-line window must stay <= 16 KB, got ${win.windowEnd - win.windowStart}", win.windowEnd - win.windowStart <= WINDOW_LONG_LINE_CHARS)
+        assertFalse(WindowedTextBuffer.isUnsafeSplit(longSingleLine, win.windowStart))
+        assertFalse(WindowedTextBuffer.isUnsafeSplit(longSingleLine, win.windowEnd))
+        assertEquals(longSingleLine, buf.fullText())
+
+        // Page forward across the entire long line and verify every slice boundary stays safe.
+        var steps = 0
+        while (buf.moveNext() != null) {
+            val s = buf.snapshot()
+            assertFalse(WindowedTextBuffer.isUnsafeSplit(longSingleLine, s.windowStart))
+            assertFalse(WindowedTextBuffer.isUnsafeSplit(longSingleLine, s.windowEnd))
+            assertTrue(s.windowEnd - s.windowStart <= WINDOW_MAX_CHARS)
+            steps++
+            assertTrue("Pagination did not terminate", steps < 20)
+        }
+        assertTrue(steps >= 1)
+        assertEquals(longSingleLine, buf.fullText())
+    }
+
+    @Test
+    fun windowedBufferSplicesEditsRelocatesAndPreservesUntouchedFullText() {
+        val zwj = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val extB = "\uD840\uDC00\uD840\uDC01"
+        val lines = (1..4_600).map { i ->
+            if (i % 100 == 0) {
+                "## Section $i · 标题 $zwj $extB"
+            } else {
+                "Line $i: 中文内容测试段落 $zwj $extB with mixed ASCII filler words to grow document past 200k."
+            }
+        }
+        val original = lines.joinToString("\r\n") + "\r\n"
+        assertTrue(original.length > 350_000)
+
+        val buf = WindowedTextBuffer.fromText(original, anchorOffset = 0)
+        val initialWin = buf.snapshot()
+        assertEquals(0, initialWin.windowStart)
+        assertEquals(1, initialWin.startLine)
+        assertEquals(4_600, initialWin.totalLines)
+        assertTrue(initialWin.windowEnd <= WINDOW_MAX_CHARS)
+        assertFalse(initialWin.canMovePrev)
+        assertTrue(initialWin.canMoveNext)
+        assertFalse(buf.isDirty)
+        assertNotEquals("Window slice must never pretend to be full doc", original.length, buf.currentWindowText.length)
+
+        // Edit head window and verify dirty flips true immediately without full equality scan.
+        val headMarker = "HEAD_EDIT_"
+        assertTrue(buf.spliceActiveWindow(headMarker + buf.currentWindowText))
+        assertTrue(buf.isDirty)
+        var expected = headMarker + original
+        assertEquals(expected, buf.fullText())
+
+        // Undo inside same window restores clean state (dirty == false).
+        assertTrue(buf.spliceActiveWindow(buf.currentWindowText.removePrefix(headMarker)))
+        assertFalse(buf.isDirty)
+        expected = original
+
+        // Re-apply head edit, then moveNext -> movePrev -> relocate to middle and end.
+        assertTrue(buf.spliceActiveWindow(headMarker + buf.currentWindowText))
+        expected = headMarker + original
+        assertTrue(buf.isDirty)
+
+        val win2 = checkNotNull(buf.moveNext())
+        assertTrue(win2.windowStart > initialWin.windowStart)
+        assertTrue(win2.windowEnd > initialWin.windowEnd)
+        assertTrue(win2.canMovePrev)
+        assertTrue(buf.isDirty) // dirty outside window must remain sticky
+
+        val winBack = checkNotNull(buf.movePrev())
+        assertTrue(winBack.windowStart < win2.windowStart)
+        assertEquals(expected, buf.fullText())
+
+        // Jump to middle heading (Section 2300).
+        val midNeedle = "## Section 2300"
+        val midOffset = expected.indexOf(midNeedle)
+        assertTrue(midOffset > WINDOW_MAX_CHARS)
+        val midWin = buf.relocateToOffset(midOffset)
+        assertTrue(buf.containsOffset(midOffset))
+        assertTrue(midWin.startLine in 2100..2310)
+        val midMarker = "[MID_EDIT] "
+        val localMid = midOffset - midWin.windowStart
+        val editedMidWindow = buf.currentWindowText.substring(0, localMid) + midMarker + buf.currentWindowText.substring(localMid)
+        assertTrue(buf.spliceActiveWindow(editedMidWindow))
+        expected = expected.substring(0, midOffset) + midMarker + expected.substring(midOffset)
+        assertEquals(expected, buf.fullText())
+
+        // Save snapshot version marks clean; typing with stale version stays dirty.
+        val (_, savedVer) = buf.fullTextWithVersion()
+        buf.markSaved(savedVer)
+        assertFalse(buf.isDirty)
+        val staleVer = savedVer
+        assertTrue(buf.spliceActiveWindow(buf.currentWindowText + "\r\n"))
+        val editedEnd = buf.snapshot().windowEnd
+        val beforeTail = buf.fullText()
+        buf.markSaved(staleVer)
+        assertTrue("Stale save must keep dirty true", buf.isDirty)
+        assertTrue(editedEnd > 0 && beforeTail.length == expected.length + 2)
+
+        // Jump to tail heading (Section 4600) and verify full end preservation.
+        val tailOffset = beforeTail.indexOf("## Section 4600")
+        val tailWin = buf.relocateToOffset(tailOffset)
+        assertFalse(tailWin.canMoveNext)
+        assertEquals(4_601, tailWin.totalLines)
+        assertEquals(4_601, tailWin.endLine)
+        assertEquals(beforeTail, buf.fullText())
+
+        // Segmented findAll matches cross-segment hits identically to EditorCommands.matches.
+        val allMid = buf.findAll("Section 2300")
+        assertEquals(1, allMid.size)
+        assertEquals(beforeTail.indexOf("Section 2300"), allMid[0].start)
+
+        // ReplaceAll updates full buffer cleanly.
+        val (replacedCount, _) = buf.replaceAll("Section 4600", "Section 4600 DONE")
+        assertEquals(1, replacedCount)
+        assertEquals(beforeTail.replace("Section 4600", "Section 4600 DONE"), buf.fullText())
+    }
+
+    @Test
+    fun windowedBufferFindAllDetectsCrossSegmentBoundaryMatches() {
+        val text = buildString {
+            repeat(800) { i ->
+                append("line_$i padding words for window boundary testing.\n")
+            }
+        }
+        val buf = WindowedTextBuffer.fromText(text, anchorOffset = 0)
+        val boundary = buf.windowEnd
+        val needle = text.substring(boundary - 4, boundary + 5)
+        assertEquals(9, needle.length)
+        val hits = buf.findAll(needle)
+        assertTrue("Expected cross-boundary hit at $boundary", hits.any { it.start == boundary - 4 && it.end == boundary + 5 })
+    }
+
+    @Test
+    fun windowedBufferOutlineScanSkipsFrontmatterAndFencesWithExactOffsets() {
+        val doc = buildString {
+            append("---\n")
+            append("# yaml comment not heading\n")
+            append("title: Test\n")
+            append("---\n")
+            append("# Heading One ###\n")
+            append("```md\n")
+            append("## Fake Fence Heading\n")
+            append("```\n")
+            append("~~~\n")
+            append("### Fake Tilde Heading\n")
+            append("~~~\n")
+            append("  ## Heading Two\r\n")
+            append("body\n")
+            append("#### Heading Four")
+        }
+        val buf = WindowedTextBuffer.fromText(doc, anchorOffset = 0, targetChars = 40, maxChars = 60, longLineChars = 60)
+        val outline = buf.scanOutline()
+        assertEquals(3, outline.size)
+        assertEquals(1, outline[0].level)
+        assertEquals("Heading One", outline[0].title)
+        assertEquals(doc.indexOf("# Heading One"), outline[0].start)
+        assertEquals(2, outline[1].level)
+        assertEquals("Heading Two", outline[1].title)
+        assertEquals(doc.indexOf("  ## Heading Two"), outline[1].start)
+        assertEquals(4, outline[2].level)
+        assertEquals("Heading Four", outline[2].title)
+        assertEquals(doc.indexOf("#### Heading Four"), outline[2].start)
     }
 }

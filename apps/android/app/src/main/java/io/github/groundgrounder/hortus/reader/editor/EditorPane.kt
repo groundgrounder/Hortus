@@ -4,11 +4,16 @@ package io.github.groundgrounder.hortus.reader.editor
 import android.graphics.Typeface
 import android.os.SystemClock
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -24,8 +29,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -72,26 +80,56 @@ internal fun EditorPane(
     }
     var editor by remember { mutableStateOf<NativeEditor?>(null) }
     var editorTextRevision by remember(edit.sessionId) { mutableLongStateOf(0L) }
+    var lastLoadedWindowGen by remember(edit.sessionId) {
+        mutableLongStateOf(edit.window?.windowGeneration ?: 0L)
+    }
     var visibleLines by remember(edit.sessionId) { mutableStateOf<IntRange?>(null) }
+    val activeWindow = edit.window
+    val windowed = activeWindow != null
+    val latestWindow by rememberUpdatedState(activeWindow)
     var docMetrics by remember(edit.sessionId) {
         mutableStateOf(
-            DocumentMetrics(
-                length = edit.field.text.length,
-                lineCount = if (edit.field.text.length > HEAVY_DOC_MAX_CHARS) HEAVY_DOC_MAX_LINES + 1 else 1,
-                maxLineLength = 0,
-            ),
+            if (activeWindow != null) {
+                DocumentMetrics(
+                    length = activeWindow.fullLength,
+                    lineCount = activeWindow.totalLines,
+                    maxLineLength = activeWindow.maxLineLength,
+                )
+            } else {
+                DocumentMetrics(
+                    length = edit.field.text.length,
+                    lineCount = if (edit.field.text.length > HEAVY_DOC_MAX_CHARS) HEAVY_DOC_MAX_LINES + 1 else 1,
+                    maxLineLength = 0,
+                )
+            },
         )
     }
-    LaunchedEffect(edit.sessionId, edit.field.text.length) {
+    LaunchedEffect(edit.sessionId, edit.field.text.length, activeWindow) {
+        if (activeWindow != null) {
+            docMetrics = DocumentMetrics(
+                length = activeWindow.fullLength,
+                lineCount = activeWindow.totalLines,
+                maxLineLength = activeWindow.maxLineLength,
+            )
+            return@LaunchedEffect
+        }
         val computed = withContext(Dispatchers.Default) {
             EditorHeavyDocPolicy.measureDocument(edit.field.text)
         }
         docMetrics = computed
     }
-    val heavyMode = docMetrics.isHeavy
+    val heavyMode = windowed || docMetrics.requiresWindowedEditor
     val hasLongLines = docMetrics.hasLongLines
     var latestAnalysis by remember(edit.sessionId) { mutableStateOf<EditorAnalysis?>(null) }
     var previewBatch by remember(edit.sessionId) { mutableStateOf<PreviewBatch?>(null) }
+    val initialLocalOffset = remember(edit.sessionId) {
+        val win = edit.window
+        if (win != null) {
+            (edit.initialOffset - win.windowStart).coerceIn(0, edit.field.text.length)
+        } else {
+            edit.initialOffset.coerceIn(0, edit.field.text.length)
+        }
+    }
     val initialAnchorOffset = remember(edit.sessionId) {
         edit.initialOffset.takeIf { it > 0 } ?: edit.field.selection.min
     }
@@ -106,22 +144,46 @@ internal fun EditorPane(
     var wasFindOpen by remember { mutableStateOf(findOpen) }
     var activeTable by remember { mutableStateOf<TableEditorSession?>(null) }
     var committingTable by remember { mutableStateOf(false) }
+    var pendingWindowJump by remember(edit.sessionId) { mutableStateOf<Pair<Long, Int>?>(null) }
+    var pendingLocalFind by remember(edit.sessionId) { mutableStateOf<SourceRange?>(null) }
     val scope = rememberCoroutineScope()
     val currentText = edit.field.text
     var searchResult by remember(edit.sessionId) { mutableStateOf(SearchMatchState("", emptyList())) }
     var pendingJumpAfterMatch by remember(edit.sessionId) { mutableStateOf(false) }
     var pendingReplaceSeekOffset by remember(edit.sessionId) { mutableStateOf<Int?>(null) }
     val matches = if (findOpen && searchResult.query == query) searchResult.matches else emptyList()
-    LaunchedEffect(findOpen, currentText, query) {
+
+    fun navigateToMatch(hit: SourceRange) {
+        val win = latestWindow
+        if (win != null) {
+            if (hit.start >= win.windowStart && hit.end <= win.windowEnd) {
+                pendingLocalFind = null
+                editor?.find(SourceRange(hit.start - win.windowStart, hit.end - win.windowStart))
+            } else if (editor?.isComposing() != true) {
+                editor?.publish()
+                pendingLocalFind = hit
+                viewModel.relocateEditorWindow(edit.sessionId, hit.start)
+            }
+        } else {
+            editor?.find(hit)
+        }
+    }
+
+    LaunchedEffect(findOpen, currentText, query, activeWindow?.windowGeneration, activeWindow?.fullLength, edit.sessionId) {
         if (!findOpen || query.isEmpty()) {
             searchResult = SearchMatchState("", emptyList())
             pendingJumpAfterMatch = false
             pendingReplaceSeekOffset = null
+            pendingLocalFind = null
             return@LaunchedEffect
         }
         val activeQuery = query
         val found = withContext(Dispatchers.Default) {
-            EditorCommands.matches(currentText, activeQuery)
+            if (windowed) {
+                viewModel.findInEditorBuffer(edit.sessionId, activeQuery)
+            } else {
+                EditorCommands.matches(currentText, activeQuery)
+            }
         }
         searchResult = SearchMatchState(activeQuery, found)
         val seekOffset = pendingReplaceSeekOffset
@@ -130,13 +192,13 @@ internal fun EditorPane(
             pendingJumpAfterMatch = false
             val nextIndex = found.indexOfFirst { it.start >= seekOffset }.coerceAtLeast(0)
             resultIndex = nextIndex
-            found.getOrNull(nextIndex)?.let { hit -> editor?.find(hit) }
+            found.getOrNull(nextIndex)?.let(::navigateToMatch)
         } else if (pendingJumpAfterMatch) {
             pendingJumpAfterMatch = false
-            val start = edit.field.selection.min
+            val start = (latestWindow?.windowStart ?: 0) + edit.field.selection.min
             val nextIndex = found.indexOfFirst { it.start >= start }.coerceAtLeast(0)
             resultIndex = nextIndex
-            found.getOrNull(nextIndex)?.let { hit -> editor?.find(hit) }
+            found.getOrNull(nextIndex)?.let(::navigateToMatch)
         }
     }
     LaunchedEffect(findOpen) {
@@ -258,11 +320,32 @@ internal fun EditorPane(
     fun findAt(target: Int) {
         if (matches.isEmpty()) return
         resultIndex = Math.floorMod(target, matches.size)
-        editor?.find(matches[resultIndex])
+        navigateToMatch(matches[resultIndex])
     }
 
     fun replaceMatch() {
         val range = matches.getOrNull(index) ?: return
+        val win = latestWindow
+        if (win != null) {
+            if (range.start >= win.windowStart && range.end <= win.windowEnd) {
+                val localRange = SourceRange(range.start - win.windowStart, range.end - win.windowStart)
+                val matchedText = currentText.substring(localRange.start, localRange.end)
+                if (matchedText == replacement) {
+                    resultIndex = Math.floorMod(index + 1, matches.size)
+                    navigateToMatch(matches[resultIndex])
+                    return
+                }
+                pendingReplaceSeekOffset = range.start + replacement.length
+                editor?.replace(localRange, replacement)
+            } else if (editor?.isComposing() != true) {
+                editor?.publish()
+                scope.launch {
+                    pendingReplaceSeekOffset = range.start + replacement.length
+                    viewModel.replaceRangeInEditorBuffer(edit.sessionId, range, replacement)
+                }
+            }
+            return
+        }
         val matchedText = currentText.substring(range.start, range.end)
         if (matchedText == replacement) {
             if (matches.isNotEmpty()) {
@@ -277,14 +360,21 @@ internal fun EditorPane(
 
     Column(modifier) {
         if (heavyMode) {
-            Text(
-                stringResource(R.string.editor_heavy_mode_banner),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(horizontal = 20.dp, vertical = 7.dp),
+            EditorWindowBanner(
+                window = activeWindow,
+                canChange = canChange,
+                onPrev = {
+                    if (editor?.isComposing() != true) {
+                        editor?.publish()
+                        viewModel.moveEditorWindow(edit.sessionId, previous = true)
+                    }
+                },
+                onNext = {
+                    if (editor?.isComposing() != true) {
+                        editor?.publish()
+                        viewModel.moveEditorWindow(edit.sessionId, previous = false)
+                    }
+                },
             )
         }
         if (findOpen) {
@@ -301,10 +391,22 @@ internal fun EditorPane(
                 replaceAll = {
                     val snapshotMatches = matches
                     if (snapshotMatches.isNotEmpty()) {
-                        val updated = EditorCommands.replaceAll(currentText, snapshotMatches, replacement)
-                        val (range, value) = EditorCommands.difference(currentText, updated)
-                        editor?.replace(range, value)
-                        resultIndex = 0
+                        if (windowed) {
+                            if (editor?.isComposing() != true) {
+                                editor?.publish()
+                                val activeQuery = query
+                                val repl = replacement
+                                scope.launch {
+                                    viewModel.replaceAllInEditorBuffer(edit.sessionId, activeQuery, repl)
+                                    resultIndex = 0
+                                }
+                            }
+                        } else {
+                            val updated = EditorCommands.replaceAll(currentText, snapshotMatches, replacement)
+                            val (range, value) = EditorCommands.difference(currentText, updated)
+                            editor?.replace(range, value)
+                            resultIndex = 0
+                        }
                     }
                 },
                 close = {
@@ -325,8 +427,27 @@ internal fun EditorPane(
                     heavy = heavyMode,
                 ),
             )
-            // 管线 1：纯文本分析与实时大纲（严格不包含 visibleLines，滚屏绝不重分析文本）。
-            LaunchedEffect(edit.sessionId, content.path, content.vaultPath) {
+            // 管线 1：纯文本分析与实时大纲（严格不包含 visibleLines；heavyMode 不再打开第二份 Rust DocumentSession）。
+            LaunchedEffect(edit.sessionId, content.path, content.vaultPath, heavyMode) {
+                if (heavyMode) {
+                    latestAnalysis = null
+                    var firstScan = true
+                    snapshotFlow { editorTextRevision to (latestWindow?.windowGeneration ?: 0L) }
+                        .collectLatest {
+                            if (!firstScan) {
+                                delay(220)
+                            }
+                            firstScan = false
+                            val outlineRows = withContext(Dispatchers.Default) {
+                                viewModel.scanEditorOutline(edit.sessionId)
+                            }
+                            if (outlineRows != null) {
+                                lastOutlinePushMs = SystemClock.uptimeMillis()
+                                viewModel.updateLiveOutline(content.path, edit.sessionId, outlineRows)
+                            }
+                        }
+                    return@LaunchedEffect
+                }
                 var analyzer: EditorAnalyzer? = null
                 var session: DocumentSession? = null
                 var lastAnalyzedRevision = -1L
@@ -343,7 +464,7 @@ internal fun EditorPane(
                                     analyzer = EditorAnalyzer(document, content)
                                 }
                             } else if (lastAnalyzedRevision != request.textRevision) {
-                                delay(if (request.heavy) 180 else 45)
+                                delay(45)
                             }
                             val activeAnalyzer = checkNotNull(analyzer)
                             val parsed = withContext(Dispatchers.IO) {
@@ -479,7 +600,10 @@ internal fun EditorPane(
                         onValueRevision = { editorTextRevision = it }
                         onVisibleLinesChanged = { visibleLines = it }
                         onHistory = { undo, redo -> canUndo = undo; canRedo = redo }
-                        onViewport = { offset, offsetPx -> viewModel.updateEditorAnchor(edit.sessionId, offset, offsetPx) }
+                        onViewport = { offset, offsetPx ->
+                            val base = latestWindow?.windowStart ?: 0
+                            viewModel.updateEditorAnchor(edit.sessionId, base + offset, offsetPx)
+                        }
                         onOpenTable = { preview -> openTableAtRange(this, preview.range) }
                         onAsyncFormat = { fullText, selectionRange, expectedRevision, action ->
                             scope.launch {
@@ -506,7 +630,19 @@ internal fun EditorPane(
                             }
                         }
                         contentDescription = context.getString(R.string.editor_body)
-                        install(edit.field, edit.initialOffset, edit.initialOffsetPx)
+                        configure(
+                            palette = palette,
+                            bodySize = bodySize,
+                            gutter = gutter,
+                            font = font,
+                            spacing = settings.readerSpacing.multiplier,
+                            markdown = markdown,
+                            sourceMode = edit.sourceMode,
+                            density = density.density,
+                            heavyMode = heavyMode,
+                            hasLongLines = effectiveHasLongLines,
+                        )
+                        install(edit.field, initialLocalOffset, edit.initialOffsetPx)
                         editorTextRevision = currentTextRevision()
                         editor = this
                     }
@@ -527,8 +663,37 @@ internal fun EditorPane(
                     )
                 },
             )
-            LaunchedEffect(editor, edit.externalTextVersion) {
-                if (edit.externalTextVersion > 0) editor?.syncExternal(edit.field)
+            LaunchedEffect(editor, edit.externalTextVersion, activeWindow?.windowGeneration) {
+                val view = editor ?: return@LaunchedEffect
+                if (edit.externalTextVersion <= 0) return@LaunchedEffect
+                val win = activeWindow
+                if (win != null && win.windowGeneration != lastLoadedWindowGen) {
+                    val jumpTarget = pendingWindowJump
+                    val findTarget = pendingLocalFind
+                    val focusLocal = when {
+                        jumpTarget != null -> (jumpTarget.second - win.windowStart).coerceIn(0, edit.field.text.length)
+                        findTarget != null -> (findTarget.start - win.windowStart).coerceIn(0, edit.field.text.length)
+                        else -> edit.field.selection.min.coerceIn(0, edit.field.text.length)
+                    }
+                    val reloaded = view.syncExternal(edit.field, forceReload = true, focusOffset = focusLocal)
+                    if (reloaded) {
+                        lastLoadedWindowGen = win.windowGeneration
+                        if (jumpTarget != null) {
+                            pendingWindowJump = null
+                            view.jumpToOffset(focusLocal) {
+                                viewModel.consumeScrollTarget(jumpTarget.first)
+                            }
+                        }
+                        if (findTarget != null) {
+                            pendingLocalFind = null
+                            if (findTarget.start >= win.windowStart && findTarget.end <= win.windowEnd) {
+                                view.find(SourceRange(findTarget.start - win.windowStart, findTarget.end - win.windowStart))
+                            }
+                        }
+                    }
+                } else if (win == null) {
+                    view.syncExternal(edit.field)
+                }
             }
             LaunchedEffect(editor, previewBatch) {
                 val batch = previewBatch ?: return@LaunchedEffect
@@ -538,19 +703,53 @@ internal fun EditorPane(
                     editor?.setAnalysis(batch.analysis, batch.previews)
                 }
             }
-            LaunchedEffect(editor, scrollTarget, activeTable != null) {
+            LaunchedEffect(editor, scrollTarget, activeTable != null, activeWindow?.windowGeneration, edit.field.composition == null) {
                 val target = scrollTarget ?: return@LaunchedEffect
                 val view = editor ?: return@LaunchedEffect
                 if (activeTable != null) return@LaunchedEffect
-                val offset = target.sourceAnchor
+                val fullOffset = target.sourceAnchor
                     ?: content.items.getOrNull(target.itemIndex)?.sourceStart
                     ?: 0
-                view.jumpToOffset(offset) {
-                    viewModel.consumeScrollTarget(target.requestId)
+                val win = activeWindow
+                if (win != null) {
+                    if (lastLoadedWindowGen != win.windowGeneration) return@LaunchedEffect
+                    if (view.isComposing()) return@LaunchedEffect
+                    val inWindow = fullOffset in win.windowStart..win.windowEnd &&
+                        (fullOffset < win.windowEnd || win.windowEnd >= win.fullLength)
+                    if (inWindow) {
+                        pendingWindowJump = null
+                        view.jumpToOffset((fullOffset - win.windowStart).coerceIn(0, view.length())) {
+                            viewModel.consumeScrollTarget(target.requestId)
+                        }
+                    } else if (pendingWindowJump?.first != target.requestId) {
+                        view.publish()
+                        pendingWindowJump = target.requestId to fullOffset
+                        viewModel.relocateEditorWindow(edit.sessionId, fullOffset)
+                    }
+                } else {
+                    view.jumpToOffset(fullOffset) {
+                        viewModel.consumeScrollTarget(target.requestId)
+                    }
                 }
             }
         }
-        LaunchedEffect(editor, matches, index) { editor?.setSearch(matches, index) }
+        LaunchedEffect(editor, matches, index, activeWindow?.windowStart, activeWindow?.windowEnd) {
+            val view = editor ?: return@LaunchedEffect
+            val win = activeWindow
+            if (win != null) {
+                var activeLocal = -1
+                val localMatches = ArrayList<SourceRange>()
+                matches.forEachIndexed { idx, range ->
+                    if (range.start >= win.windowStart && range.end <= win.windowEnd) {
+                        if (idx == index) activeLocal = localMatches.size
+                        localMatches.add(SourceRange(range.start - win.windowStart, range.end - win.windowStart))
+                    }
+                }
+                view.setSearch(localMatches, activeLocal)
+            } else {
+                view.setSearch(matches, index)
+            }
+        }
         EditorFormatBar(
             markdown = markdown, sourceMode = edit.sourceMode, value = edit.field, editable = canChange,
             canUndo = canChange && canUndo, canRedo = canChange && canRedo,
@@ -631,6 +830,83 @@ private suspend fun reconcileTableWithSession(
     } finally {
         tempSession.close()
     }
+}
+
+@Composable
+private fun EditorWindowBanner(
+    window: EditorWindowState?,
+    canChange: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(scheme.surfaceVariant)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            stringResource(R.string.editor_heavy_mode_banner),
+            style = MaterialTheme.typography.labelMedium,
+            color = scheme.onSurfaceVariant,
+        )
+        if (window != null) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    stringResource(
+                        R.string.editor_window_range,
+                        window.startLine,
+                        window.endLine,
+                        window.totalLines,
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    WindowStepAction(
+                        labelRes = R.string.editor_window_prev,
+                        enabled = canChange && window.canMovePrev,
+                        onClick = onPrev,
+                    )
+                    WindowStepAction(
+                        labelRes = R.string.editor_window_next,
+                        enabled = canChange && window.canMoveNext,
+                        onClick = onNext,
+                    )
+                }
+            }
+        }
+    }
+    HorizontalDivider(color = scheme.outlineVariant)
+}
+
+@Composable
+private fun WindowStepAction(
+    labelRes: Int,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val color = if (enabled) scheme.primary else scheme.onSurfaceVariant.copy(alpha = 0.36f)
+    Text(
+        text = stringResource(labelRes),
+        style = MaterialTheme.typography.labelMedium,
+        color = color,
+        maxLines = 1,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    )
 }
 
 private data class SearchMatchState(

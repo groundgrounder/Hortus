@@ -458,10 +458,11 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     private fun scrollToSourceOffset(content: NoteContent, offset: Int) {
         val edit = editorController.editState.value
         val target = if (edit.active && edit.path == content.path) {
+            val maxOffset = if (edit.window != null) edit.fullTextLength else edit.field.text.length
             ScrollTarget(
                 itemIndex = 0,
                 offsetPx = 0,
-                sourceAnchor = offset.coerceIn(0, edit.field.text.length),
+                sourceAnchor = offset.coerceIn(0, maxOffset),
                 requestId = navigation.nextRequestId(),
             )
         } else {
@@ -567,6 +568,19 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         documentRepository.openEditorDocument(content.vaultPath, content.path)
 
     fun updateEditText(value: TextFieldValue) = editorController.updateEditText(value)
+    fun relocateEditorWindow(sessionId: Long, targetFullOffset: Int) =
+        editorController.relocateWindow(sessionId, targetFullOffset)
+    fun moveEditorWindow(sessionId: Long, previous: Boolean) =
+        editorController.moveWindow(sessionId, previous)
+    fun scanEditorOutline(sessionId: Long) = editorController.scanOutline(sessionId)
+    fun findInEditorBuffer(sessionId: Long, query: String) = editorController.findInBuffer(sessionId, query)
+    suspend fun replaceRangeInEditorBuffer(
+        sessionId: Long,
+        range: io.github.groundgrounder.hortus.reader.editor.SourceRange,
+        replacement: String,
+    ) = editorController.replaceRangeInBuffer(sessionId, range, replacement)
+    suspend fun replaceAllInEditorBuffer(sessionId: Long, query: String, replacement: String) =
+        editorController.replaceAllInBuffer(sessionId, query, replacement)
     private var editorAnchor: EditorAnchor? = null
 
     fun updateEditorAnchor(sessionId: Long, offset: Int, offsetPx: Int) {

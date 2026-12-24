@@ -18,6 +18,7 @@ import io.github.groundgrounder.hortus.core.model.SearchRow
 import io.github.groundgrounder.hortus.core.model.TagNoteRow
 import io.github.groundgrounder.hortus.core.model.TagRow
 import io.github.groundgrounder.hortus.core.model.TextLink
+import io.github.groundgrounder.hortus.reader.editor.EditorWindowState
 import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 
 internal data class ScrollTarget(
@@ -88,6 +89,8 @@ internal data class EditState(
     val sessionId: Long = 0,
     val readOnlyReason: String? = null,
     val choice: String? = null,
+    val window: EditorWindowState? = null,
+    val fullTextLength: Int = field.text.length,
 )
 
 internal data class NewNoteState(

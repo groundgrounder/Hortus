@@ -35,6 +35,7 @@ import kotlin.math.roundToInt
 
 internal class NativeEditor(context: Context) : EditText(context) {
     private var ready = false
+    private var textInitialized = false
     private var mutating = false
     private var scheduled = false
     private var inputNesting = 0
@@ -106,7 +107,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     init {
         background = null
         gravity = Gravity.TOP or Gravity.START
-        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
         setSingleLine(false)
         isVerticalScrollBarEnabled = true
@@ -132,7 +133,8 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
             override fun afterTextChanged(s: Editable) {
                 if (mutating || !ready) return
-                textRevision += 1L
+                textInitialized = true
+        textRevision += 1L
                 val composing = composition()
                 val start = pendingChangeStart
                 if (start >= 0) {
@@ -146,7 +148,8 @@ internal class NativeEditor(context: Context) : EditText(context) {
                         EditorCommands.listContinuation(s, safeStart)?.let { (range, replacement) ->
                             mutate {
                                 s.replace(range.start, range.end, replacement)
-                                textRevision += 1L
+                                textInitialized = true
+        textRevision += 1L
                                 setSelection(EditorHeavyDocPolicy.clampUtf16Offset(s, range.start + replacement.length))
                             }
                         }
@@ -252,6 +255,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
         if (typeface != face) typeface = face
         if (lineSpacingMultiplier != 1.0f || lineSpacingExtra != 0f) setLineSpacing(0f, 1.0f)
         if (paddingLeft != gutter) setPadding(gutter, gutter, gutter, gutter / 2)
+        if (!textInitialized) return
         if (heavyChanged && heavyMode) {
             projection?.clearAll()
             projection = null
@@ -264,10 +268,37 @@ internal class NativeEditor(context: Context) : EditText(context) {
         }
     }
 
-    fun syncExternal(value: TextFieldValue) {
-        if (published.text != value.text && composition() == null && currentTextCached() == published.text) {
-            installText(value)
+    fun isComposing(): Boolean = composition() != null
+
+    fun syncExternal(value: TextFieldValue, forceReload: Boolean = false, focusOffset: Int? = null): Boolean {
+        if (composition() != null) return false
+        if (!forceReload && (published.text == value.text || currentTextCached() != published.text)) {
+            return false
         }
+        installText(value)
+        if (focusOffset != null) {
+            val clamped = EditorHeavyDocPolicy.clampUtf16Offset(editableText, focusOffset)
+            mutate { setSelection(clamped) }
+            published = TextFieldValue(value.text, TextRange(clamped))
+            doOnPreDraw {
+                val activeLayout = layout
+                if (activeLayout != null && activeLayout.lineCount > 0) {
+                    val line = activeLayout.getLineForOffset(clamped.coerceIn(0, length()))
+                    val maximum = rawMaxScroll(activeLayout)
+                    val targetY = (activeLayout.getLineTop(line) - (height * 0.08f).toInt()).coerceIn(0, maximum)
+                    scrollTo(0, targetY)
+                } else {
+                    forceBringPointIntoView(clamped)
+                }
+                reportViewport()
+            }
+        } else {
+            doOnPreDraw {
+                scrollTo(0, 0)
+                reportViewport()
+            }
+        }
+        return true
     }
 
     private fun currentTextCached(): String {
@@ -287,6 +318,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
             val sEnd = EditorHeavyDocPolicy.clampUtf16Offset(buffer, value.selection.end)
             setSelection(sStart, sEnd)
         }
+        textInitialized = true
         textRevision += 1L
         cachedText = value.text
         cachedTextRevision = textRevision
@@ -596,7 +628,8 @@ internal class NativeEditor(context: Context) : EditText(context) {
             val start = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.start)
             val end = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.end).coerceAtLeast(start)
             buffer.replace(start, end, replacement)
-            textRevision += 1L
+            textInitialized = true
+        textRevision += 1L
             clearChangedLines(buffer, SourceRange(start, start + replacement.length), null)
             val selStart = EditorHeavyDocPolicy.clampUtf16Offset(buffer, selection.start)
             val selEnd = EditorHeavyDocPolicy.clampUtf16Offset(buffer, selection.end)

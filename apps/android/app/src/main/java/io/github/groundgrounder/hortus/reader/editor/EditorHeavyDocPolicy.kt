@@ -10,6 +10,7 @@ internal const val VISIBLE_SPAN_BUFFER_LINES = 60
 internal const val PREVIEW_BUFFER_LINES = 80
 internal const val INITIAL_VIEWPORT_ESTIMATE_LINES = 40
 internal const val FORMAT_CONTEXT_WINDOW_CHARS = 4_096
+internal const val FORMAT_CONTEXT_WINDOW_MAX_CHARS = 16_384
 internal const val LARGE_TABLE_MAX_CELLS = 200
 internal const val LARGE_TABLE_MAX_ESTIMATED_HEIGHT_PX = 2_000f
 internal const val READ_ONLY_CHUNK_LINES = 60
@@ -38,6 +39,9 @@ internal data class DocumentMetrics(
 
     val hasLongLines: Boolean
         get() = maxLineLength > LONG_LINE_MAX_CHARS
+
+    val requiresWindowedEditor: Boolean
+        get() = isHeavy || hasLongLines
 }
 
 internal data class FormatContextWindow(
@@ -212,16 +216,17 @@ internal object EditorHeavyDocPolicy {
         selectionStart: Int,
         selectionEnd: Int,
         radiusChars: Int = FORMAT_CONTEXT_WINDOW_CHARS,
+        maxWindowChars: Int = FORMAT_CONTEXT_WINDOW_MAX_CHARS,
     ): FormatContextWindow? {
         val len = text.length
         val rawStart = minOf(selectionStart, selectionEnd)
         val rawEnd = maxOf(selectionStart, selectionEnd)
         val selStart = clampUtf16Offset(text, rawStart)
         val selEnd = clampUtf16Offset(text, rawEnd)
-        if (len <= radiusChars * 2) {
+        if (len <= radiusChars * 2 && len <= maxWindowChars) {
             return FormatContextWindow(text, selStart, selEnd, baseOffset = 0)
         }
-        if (selEnd - selStart > radiusChars * 4) {
+        if (selEnd - selStart > maxWindowChars || selEnd - selStart > radiusChars * 4) {
             return null
         }
         var winStart = (selStart - radiusChars).coerceAtLeast(0)
@@ -234,7 +239,7 @@ internal object EditorHeavyDocPolicy {
             winEnd++
         }
         winEnd = clampUtf16Offset(text, winEnd)
-        if (winEnd < selEnd || winStart > selStart) {
+        if (winEnd < selEnd || winStart > selStart || winEnd - winStart > maxWindowChars) {
             return null
         }
         return FormatContextWindow(

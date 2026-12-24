@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.os.Environment
 import android.os.SystemClock
+import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
@@ -23,6 +24,7 @@ import io.github.groundgrounder.hortus.reader.editor.EditorTextSpan
 import io.github.groundgrounder.hortus.reader.editor.FrontmatterSummarySpan
 import io.github.groundgrounder.hortus.reader.editor.MediaSpan
 import io.github.groundgrounder.hortus.reader.editor.NativeEditor
+import io.github.groundgrounder.hortus.reader.editor.WINDOW_MAX_CHARS
 import io.github.groundgrounder.hortus.reader.model.KnowledgeTab
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.ui.TableCellLinks
@@ -570,6 +572,259 @@ class And160IStabilityAndNavigationTest {
                 lineTopScreen >= 0 && lineBottomScreen <= screenHeight
             }
         }
+    }
+
+    @Test
+    fun sample01DenseCjkEmojiWindowedEditOutlineJumpAndByteExactSave() {
+        val zwj = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val extB = "\uD840\uDC00\uD840\uDC01"
+        val cjkMix = "这里是一段密集中文正文内容，包含常见汉字与标点符号，用来压测移动端长文编辑排版。"
+        val asciiMix = "Mixed ASCII text words for wrapping and cursor movement check. "
+        val doc = buildString(capacity = 700_000) {
+            append("# 百万字级中文编辑稳定性合成文档\n")
+            for (i in 2..4_569) {
+                if (i % 10 == 0) {
+                    append("## 第 ").append(i / 10).append(" 节 · 密集中文标题 ").append(zwj).append(' ').append(extB)
+                        .append(" (").append(i).append(")\n")
+                } else {
+                    append("第").append(i).append("行：").append(cjkMix).append(asciiMix)
+                        .append(cjkMix, 0, 26).append(zwj).append(extB).append(" end.\n")
+                }
+            }
+        }
+        assertTrue("Expected >= 1.2 MB UTF-8", doc.toByteArray(Charsets.UTF_8).size >= 1_200_000)
+        assertTrue("Expected >= 660,000 UTF-16 chars", doc.length >= 660_000)
+        assertTrue("Expected >= 4,500 lines", doc.count { it == '\n' } >= 4_500)
+        verifyWindowedStressFlow(
+            fileName = "01-StressCjk.md",
+            original = doc,
+            headInsert = "开头中文_OK ",
+            midHeadingToken = "第 228 节",
+            midInsert = "[中段中文] ",
+            tailHeadingToken = "第 456 节",
+            tailInsert = "TAIL_OK ",
+        )
+    }
+
+    @Test
+    fun sample05UltraLongSingleLineSlicesSafelyAndSavesByteExact() {
+        val zwj = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val extB = "\uD840\uDC00\uD840\uDC01"
+        val repeatUnit = "超长单行测试_${zwj}${extB}_word_"
+        val longLine = repeatUnit.repeat((24_500 / repeatUnit.length) + 1)
+        assertTrue("Expected >= 24,500 chars single line", longLine.length >= 24_500)
+        val doc = "$longLine\n## Tail Marker Heading\nEnd line.\n"
+
+        withVault(mapOf("05-LongLine.md" to doc), "05-LongLine.md") { vault, activity ->
+            clickDesc(R.string.reader_edit)
+            await(activity, 20_000) {
+                viewModel.editState.value.active && nativeEditor() != null && viewModel.editState.value.window != null
+            }
+            activity.onActivity { host ->
+                val editor = checkNotNull(host.nativeEditor())
+                assertEquals(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE, editor.breakStrategy)
+                assertTrue(
+                    "TYPE_TEXT_FLAG_NO_SUGGESTIONS must be set",
+                    (editor.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0,
+                )
+                assertTrue("Ultra-long single line must slice <= 16 KB, got ${editor.length()}", editor.length() <= 16_384)
+            }
+            val headInsert = "L05_HEAD "
+            activity.onActivity { host ->
+                val editor = checkNotNull(host.nativeEditor())
+                editor.setSelection(0)
+                editor.editableText.insert(0, headInsert)
+                editor.publish()
+            }
+            val firstGen = activity.read { checkNotNull(viewModel.editState.value.window).windowGeneration }
+            clickText(R.string.editor_window_next)
+            await(activity, 15_000) {
+                val win = viewModel.editState.value.window ?: return@await false
+                win.windowGeneration > firstGen && win.windowStart > 0
+            }
+            val secondGen = activity.read { checkNotNull(viewModel.editState.value.window).windowGeneration }
+            clickText(R.string.editor_window_prev)
+            await(activity, 15_000) {
+                val win = viewModel.editState.value.window ?: return@await false
+                win.windowGeneration > secondGen && win.windowStart == 0
+            }
+            clickDesc(R.string.editor_done)
+            await(activity, 25_000) { !viewModel.editState.value.active && nativeEditor() == null }
+            assertEquals(headInsert + doc, File(vault, "05-LongLine.md").readText())
+        }
+    }
+
+    @Test
+    fun sample09FiveMbChineseMarkdownWindowedEditAndByteExactSave() {
+        val zwj = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val extB = "\uD840\uDC00\uD840\uDC01"
+        val mdCjk = "示例中文段落包含 **加粗文字**、*斜体*、`代码` 与常规说明，用于验证超长文档切编辑稳定性。"
+        val mdAscii = "Markdown prose with **bold** and *italic* plus `inline` tokens. "
+        val doc = buildString(capacity = 3_400_000) {
+            append("# 五兆级超大型文档合成样本\n")
+            for (i in 2..25_712) {
+                when {
+                    i % 50 == 0 -> append("## 章节 ").append(i / 50).append(" · 综合内容标题 ")
+                        .append(zwj).append(' ').append(extB).append(" [").append(i).append("]\n")
+                    i % 17 == 0 -> append("- 列表 ").append(i).append(": ").append(mdCjk).append(mdAscii)
+                        .append(" (").append(i).append(")\n")
+                    else -> append('P').append(i).append(": ").append(mdCjk).append(mdAscii)
+                        .append('补').append(i).append("。\n")
+                }
+            }
+        }
+        assertTrue("Expected >= 5.0 MB UTF-8", doc.toByteArray(Charsets.UTF_8).size >= 5_000_000)
+        assertTrue("Expected >= 3,000,000 UTF-16 chars", doc.length >= 3_000_000)
+        assertTrue("Expected >= 25,000 lines", doc.count { it == '\n' } >= 25_000)
+        verifyWindowedStressFlow(
+            fileName = "09-Stress5Mb.md",
+            original = doc,
+            headInsert = "五兆首段中文_OK ",
+            midHeadingToken = "章节 250",
+            midInsert = "[五兆中段] ",
+            tailHeadingToken = "章节 510",
+            tailInsert = "五兆末尾_OK ",
+        )
+    }
+
+    private fun verifyWindowedStressFlow(
+        fileName: String,
+        original: String,
+        headInsert: String,
+        midHeadingToken: String,
+        midInsert: String,
+        tailHeadingToken: String,
+        tailInsert: String,
+    ) {
+        withVault(mapOf(fileName to original), fileName) { vault, activity ->
+            clickDesc(R.string.reader_edit)
+            await(activity, 30_000) {
+                viewModel.editState.value.active &&
+                    nativeEditor() != null &&
+                    viewModel.editState.value.window != null
+            }
+            assertNotNull(
+                device.wait(Until.findObject(By.text(context.getString(R.string.editor_heavy_mode_banner))), 6_000),
+            )
+            activity.onActivity { host ->
+                val editor = checkNotNull(host.nativeEditor())
+                assertEquals(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE, editor.breakStrategy)
+                assertEquals(android.graphics.Typeface.MONOSPACE, editor.typeface)
+                assertTrue(
+                    "TYPE_TEXT_FLAG_NO_SUGGESTIONS must be set",
+                    (editor.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0,
+                )
+                assertTrue(
+                    "NativeEditor must hold bounded window <= $WINDOW_MAX_CHARS, got ${editor.length()}",
+                    editor.length() <= WINDOW_MAX_CHARS,
+                )
+            }
+
+            // Wait for lightweight O(N) live outline scan to populate all headings.
+            await(activity, 20_000) {
+                viewModel.knowledgeState.value.outline.any { it.title.contains(midHeadingToken) } &&
+                    viewModel.knowledgeState.value.outline.any { it.title.contains(tailHeadingToken) }
+            }
+
+            // 1. Type Chinese + ASCII in head window.
+            activity.onActivity { host ->
+                val editor = checkNotNull(host.nativeEditor())
+                editor.setSelection(0)
+                editor.editableText.insert(0, headInsert)
+                editor.publish()
+            }
+            var expected = headInsert + original
+
+            // 2. Navigate to middle heading via Outline, verify window relocated, and edit.
+            val midRow = activity.read {
+                checkNotNull(viewModel.knowledgeState.value.outline.firstOrNull { it.title.contains(midHeadingToken) })
+            }
+            val headGen = activity.read { checkNotNull(viewModel.editState.value.window).windowGeneration }
+            activity.onActivity { it.viewModel.openOutline(midRow.start) }
+            await(activity, 20_000) {
+                val win = viewModel.editState.value.window ?: return@await false
+                val target = expected.indexOf(midHeadingToken)
+                win.windowGeneration > headGen &&
+                    viewModel.readerState.value.scrollTarget == null &&
+                    target in win.windowStart until win.windowEnd
+            }
+            val midDocOffset = expected.indexOf(midHeadingToken)
+            activity.onActivity { host ->
+                val win = checkNotNull(host.viewModel.editState.value.window)
+                val editor = checkNotNull(host.nativeEditor())
+                val localOffset = midDocOffset - win.windowStart
+                editor.setSelection(localOffset)
+                editor.editableText.insert(localOffset, midInsert)
+                editor.publish()
+            }
+            expected = expected.substring(0, midDocOffset) + midInsert + expected.substring(midDocOffset)
+
+            // 3. Wait for live outline offset to shift after mid edit, then jump to tail heading and edit.
+            val expectedTailLineStart = expected.lastIndexOf('\n', expected.indexOf(tailHeadingToken)) + 1
+            await(activity, 20_000) {
+                viewModel.knowledgeState.value.outline.firstOrNull { it.title.contains(tailHeadingToken) }?.start == expectedTailLineStart
+            }
+            val tailRow = activity.read {
+                checkNotNull(viewModel.knowledgeState.value.outline.firstOrNull { it.title.contains(tailHeadingToken) })
+            }
+            val midGen = activity.read { checkNotNull(viewModel.editState.value.window).windowGeneration }
+            activity.onActivity { it.viewModel.openOutline(tailRow.start) }
+            await(activity, 20_000) {
+                val win = viewModel.editState.value.window ?: return@await false
+                val target = expected.indexOf(tailHeadingToken)
+                win.windowGeneration > midGen &&
+                    viewModel.readerState.value.scrollTarget == null &&
+                    target in win.windowStart until win.windowEnd
+            }
+            val tailDocOffset = expected.indexOf(tailHeadingToken)
+            activity.onActivity { host ->
+                val win = checkNotNull(host.viewModel.editState.value.window)
+                val editor = checkNotNull(host.nativeEditor())
+                val localOffset = tailDocOffset - win.windowStart
+                editor.setSelection(localOffset)
+                editor.editableText.insert(localOffset, tailInsert)
+                editor.publish()
+            }
+            expected = expected.substring(0, tailDocOffset) + tailInsert + expected.substring(tailDocOffset)
+
+            // 4. Test prev / next section pagination controls.
+            val beforePrev = activity.read { checkNotNull(viewModel.editState.value.window) }
+            clickText(R.string.editor_window_prev)
+            await(activity, 20_000) {
+                val win = viewModel.editState.value.window ?: return@await false
+                win.windowGeneration > beforePrev.windowGeneration && win.windowStart < beforePrev.windowStart
+            }
+            val afterPrev = activity.read { checkNotNull(viewModel.editState.value.window) }
+            clickText(R.string.editor_window_next)
+            await(activity, 20_000) {
+                val win = viewModel.editState.value.window ?: return@await false
+                win.windowGeneration > afterPrev.windowGeneration && win.windowStart > afterPrev.windowStart
+            }
+
+            // 5. Save and verify byte-for-byte full text integrity (all untouched 95%+ intact).
+            clickDesc(R.string.editor_done)
+            await(activity, 45_000) { !viewModel.editState.value.active && nativeEditor() == null }
+            val savedBytes = File(vault, fileName).readBytes()
+            val expectedBytes = expected.toByteArray(Charsets.UTF_8)
+            assertEquals("Saved file byte length mismatch", expectedBytes.size, savedBytes.size)
+            assertTrue("Saved file bytes diverged from authoritative full text", expectedBytes.contentEquals(savedBytes))
+
+            // 6. Switch to read-only source mode and scroll.
+            clickDesc(R.string.workspace_source)
+            assertNotNull(device.wait(Until.findObject(By.desc(context.getString(R.string.source_view_body))), 10_000))
+            val width = device.displayWidth
+            val height = device.displayHeight
+            device.swipe(width / 2, (height * 0.72f).toInt(), width / 2, (height * 0.28f).toInt(), 14)
+            instrumentation.waitForIdleSync()
+            assertNull("Must stay in read-only source mode", activity.read { viewModel.editState.value.active }.takeIf { it })
+        }
+    }
+
+    private fun clickText(label: Int) {
+        val text = context.getString(label)
+        checkNotNull(device.wait(Until.findObject(By.text(text)), 6_000)) {
+            "Missing text control: $text"
+        }.click()
     }
 
     private fun withVault(
