@@ -286,14 +286,37 @@ private fun ReaderScaffold(
             }
         } else if (usesReadOnlySourceView(editing = false, content = content, sourceModeByPath = sourceModeByPath)) {
             key(content.path, content.vaultPath) {
-                ReadOnlySourcePane(
+                val readOnlyInitial = remember(content.path, content.vaultPath, content.revision) {
+                    val saved = viewModel.readOnlySourceAnchor(content.path)
+                        ?: viewModel.restoreTarget(content)?.let { target ->
+                            val offset = target.sourceAnchor
+                                ?: content.items.getOrNull(target.itemIndex)?.sourceStart
+                                ?: 0
+                            offset to target.offsetPx
+                        }
+                    EditState(
+                        active = false,
+                        path = content.path,
+                        sourceMode = true,
+                        initialOffset = saved?.first ?: 0,
+                        initialOffsetPx = saved?.second ?: 0,
+                        sessionId = content.revision,
+                        readOnlyReason = content.readOnlyReason,
+                        fullTextLength = content.sourceText.length,
+                    )
+                }
+                EditorPane(
                     viewModel = viewModel,
                     content = content,
+                    edit = readOnlyInitial,
                     bodySize = bodySizePx,
                     palette = palette,
+                    dark = dark,
                     tablet = tablet,
                     modifier = modifier,
                     scrollTarget = initial.scrollTarget.takeIf { focused },
+                    readOnly = true,
+                    focused = focused,
                 )
             }
         } else {

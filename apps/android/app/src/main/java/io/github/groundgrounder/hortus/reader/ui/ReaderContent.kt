@@ -49,6 +49,8 @@ import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.model.ScrollTarget
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.buildWeightPrefixSums
+import io.github.groundgrounder.hortus.ui.estimateReaderItemWeights
 import io.github.groundgrounder.hortus.ui.verticalScrollbar
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -71,11 +73,12 @@ internal fun ReaderDetail(
         if (content?.readOnlyReason != null) {
             ReadOnlyBanner(content)
         }
-        val width = if (tablet && content?.isMmd != true) Modifier.widthIn(max = 740.dp) else Modifier
-        BoxWithConstraints(width.fillMaxWidth().weight(1f).align(Alignment.CenterHorizontally)) {
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            val columnWidth = if (tablet && content?.isMmd != true) maxWidth.coerceAtMost(740.dp) else maxWidth
+            val sidePadding = ((maxWidth - columnWidth) / 2).coerceAtLeast(0.dp)
             val density = LocalDensity.current
             val gutter = if (content?.isMmd == true) 8.dp else 24.dp
-            val contentWidth = with(density) { (maxWidth - gutter * 2).roundToPx() }.coerceAtLeast(1)
+            val contentWidth = with(density) { (columnWidth - gutter * 2).roundToPx() }.coerceAtLeast(1)
             val typography = ReaderTypography(
                 font = if (content?.isPlainText == true) ReaderFont.MONO else settings.readerFont,
                 spacing = settings.readerSpacing.multiplier,
@@ -95,7 +98,7 @@ internal fun ReaderDetail(
                     callbacks = callbacks,
                     contentWidthPx = contentWidth,
                     bottomPadding = maxHeight + 72.dp,
-                    gutter = gutter,
+                    horizontalPadding = sidePadding + gutter,
                     focused = focused,
                 )
             }
@@ -141,7 +144,7 @@ private fun ReaderContent(
     callbacks: ReaderCallbacks,
     contentWidthPx: Int,
     bottomPadding: Dp,
-    gutter: Dp,
+    horizontalPadding: Dp,
     focused: Boolean,
 ) {
     if (content == null) return
@@ -253,15 +256,25 @@ private fun ReaderContent(
         }
     }
     val ancestors = remember(content.path) { listOf(content.path) }
+    val itemWeights = remember(content.path, content.revision, contentWidthPx, bodySizePx, typography.spacing, density.density) {
+        estimateReaderItemWeights(content.items, contentWidthPx, bodySizePx, density.density, typography.spacing)
+    }
+    val weightPrefixSums = remember(itemWeights) {
+        buildWeightPrefixSums(itemWeights)
+    }
     CompositionLocalProvider(LocalVisibleTextViewRegistry provides visibleTextViews) {
         Box(Modifier.fillMaxSize()) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScrollbar(listState, ignoreAfterPadding = true)
-                    .padding(horizontal = gutter),
-                contentPadding = PaddingValues(top = topPaddingDp, bottom = bottomPadding),
+                    .verticalScrollbar(listState, itemWeights, weightPrefixSums, ignoreAfterPadding = true),
+                contentPadding = PaddingValues(
+                    start = horizontalPadding,
+                    end = horizontalPadding,
+                    top = topPaddingDp,
+                    bottom = bottomPadding,
+                ),
             ) {
                 itemsIndexed(
                     content.items,

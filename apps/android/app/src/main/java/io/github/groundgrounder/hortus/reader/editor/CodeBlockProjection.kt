@@ -16,6 +16,12 @@ internal data class FrontmatterBlock(
     val lines: IntRange get() = openingLine..closingLine
 }
 
+internal data class PrefixFenceState(
+    val fenceChar: Char,
+    val fenceLen: Int,
+    val language: String?,
+)
+
 internal data class FencedCodeBlock(
     val openingLine: Int,
     val closingLine: Int?,
@@ -26,6 +32,7 @@ internal data class FencedCodeBlock(
     val languageRange: SourceRange?,
     val fenceMarkerRange: SourceRange,
     val trailingInfoRange: SourceRange?,
+    val isContinuation: Boolean = false,
 ) {
     val lines: IntRange get() = openingLine..lastLine
     val isMermaid: Boolean get() = language == "mermaid"
@@ -71,14 +78,54 @@ internal fun parseFrontmatterBlock(text: String, projection: LivePreviewProjecti
 
 /**
  * 解析 Markdown 围栏代码块（跳过 Frontmatter 区域），保留语言标签范围供非激活态静默显示。
+ * 若窗口起始落在未闭合围栏内，传入 [initialFence] 即可衔接高亮并在遇匹配闭合围栏时收口。
  */
 internal fun parseFencedCodeBlocks(
     text: String,
     projection: LivePreviewProjection,
     frontmatter: FrontmatterBlock? = null,
+    initialFence: PrefixFenceState? = null,
 ): List<FencedCodeBlock> = buildList {
-    val startLine = (frontmatter?.closingLine ?: -1) + 1
-    var line = startLine
+    var line = (frontmatter?.closingLine ?: -1) + 1
+    if (initialFence != null && frontmatter == null && line < projection.lineCount) {
+        val fenceChar = initialFence.fenceChar
+        val fenceLen = initialFence.fenceLen
+        var closingLine: Int? = null
+        var scan = line
+        while (scan < projection.lineCount) {
+            val scanContent = projection.lineContent(scan)
+            val scanRaw = text.substring(scanContent.start, scanContent.end)
+            val stripped = scanRaw.trimStart(' ', '\t')
+            val leadingSpaces = scanRaw.length - stripped.length
+            if (leadingSpaces <= 3 && stripped.length >= fenceLen) {
+                var count = 0
+                while (count < stripped.length && stripped[count] == fenceChar) count++
+                if (count >= fenceLen && stripped.substring(count).all { it == ' ' || it == '\t' }) {
+                    closingLine = scan
+                    break
+                }
+            }
+            scan++
+        }
+        val lastLine = closingLine ?: (projection.lineCount - 1)
+        val bodyStart = projection.lineRange(line).start
+        val bodyEnd = if (closingLine != null) projection.lineRange(closingLine).start else projection.lineRange(lastLine).end
+        add(
+            FencedCodeBlock(
+                openingLine = line,
+                closingLine = closingLine,
+                lastLine = lastLine,
+                fullRange = SourceRange(bodyStart, projection.lineRange(lastLine).end),
+                contentRange = SourceRange(bodyStart, bodyEnd.coerceAtLeast(bodyStart)),
+                language = initialFence.language,
+                languageRange = null,
+                fenceMarkerRange = SourceRange(bodyStart, bodyStart),
+                trailingInfoRange = null,
+                isContinuation = true,
+            ),
+        )
+        line = lastLine + 1
+    }
     while (line < projection.lineCount) {
         val content = projection.lineContent(line)
         val raw = text.substring(content.start, content.end)

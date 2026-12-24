@@ -44,6 +44,28 @@ internal fun classifyBlockLineMode(
     return if (hasBlockMedia) BlockLineMode.BLOCK_MEDIA_LINE else BlockLineMode.TEXT_LINE
 }
 
+internal fun resolveEditorInlineBackgroundColor(
+    mask: Int,
+    palette: ReaderPalette,
+    sourceMode: Boolean,
+): Int? {
+    if (sourceMode) return null
+    val isBlockCode = mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE) != 0
+    return when {
+        mask and SourceMask.INLINE_CODE != 0 && !isBlockCode ->
+            palette.codeBackground.copy(alpha = 0.9f).toArgb()
+        mask and SourceMask.HIGHLIGHT != 0 -> palette.highlight.toArgb()
+        mask and SourceMask.TAG != 0 -> palette.tagBackground.toArgb()
+        else -> null
+    }
+}
+
+internal fun resolveActiveBlockLineSpacing(
+    userSpacing: Float,
+    blockSpacing: Float,
+    sourceMode: Boolean,
+): Float = if (sourceMode) userSpacing else blockSpacing
+
 /** Keeps an index of lines touched by each preview/block so crossing a fence unfolds the entire block. */
 internal class ProjectionSpans(
     private val editable: Editable,
@@ -175,7 +197,7 @@ internal class ProjectionSpans(
     }
 
     fun update(selection: SourceRange?, composition: SourceRange?, visibleWindow: IntRange? = null) {
-        if (analysis.isHeavy || editable.length != analysis.text.length) return
+        if (editable.length != analysis.text.length) return
         val next = if (sourceMode) emptySet() else projection.activeLines(selection, composition)
         val rawWindow = if (visibleWindow == null || visibleWindow.isEmpty()) {
             0 until projection.lineCount
@@ -241,7 +263,7 @@ internal class ProjectionSpans(
         composition: SourceRange?,
         visibleWindow: IntRange? = null,
     ): Boolean {
-        if (analysis.isHeavy || editable.length != analysis.text.length) return false
+        if (editable.length != analysis.text.length) return false
         if (!rendered) {
             previewEntries.clear()
             media.clear()
@@ -449,7 +471,10 @@ internal class ProjectionSpans(
                 }
                 return
             }
-            addTextLineSpacing(full, multiplier = 1.18f)
+            addTextLineSpacing(
+                full,
+                multiplier = resolveActiveBlockLineSpacing(lineSpacing, 1.18f, sourceMode),
+            )
             applyText(runs, emptyList())
             applyPlainRuns(content, codeRunsByLine[line].orEmpty())
             return
@@ -461,14 +486,18 @@ internal class ProjectionSpans(
             if (!blockActive) {
                 val insetPx = metrics.codeBlockInnerHorizontalPaddingPx
                 val cornerPx = 8f * density
-                val hasLanguage = !codeBlock.language.isNullOrBlank() && codeBlock.languageRange != null
-                val firstVisibleLine = if (hasLanguage) codeBlock.openingLine else codeBlock.openingLine + 1
+                val hasLanguage = !codeBlock.isContinuation && !codeBlock.language.isNullOrBlank() && codeBlock.languageRange != null
+                val firstVisibleLine = when {
+                    codeBlock.isContinuation -> codeBlock.openingLine
+                    hasLanguage -> codeBlock.openingLine
+                    else -> codeBlock.openingLine + 1
+                }
                 val lastVisibleLine = when {
                     codeBlock.closingLine == null -> codeBlock.lastLine
                     codeBlock.closingLine - 1 >= firstVisibleLine -> codeBlock.closingLine - 1
                     else -> firstVisibleLine
                 }
-                if (line == codeBlock.closingLine || (line == codeBlock.openingLine && !hasLanguage)) {
+                if (line == codeBlock.closingLine || (!codeBlock.isContinuation && line == codeBlock.openingLine && !hasLanguage)) {
                     add(ZeroWidthHiddenSpan(), content)
                     addParagraphSpan(CollapsedPreviewLine(), full)
                     return
@@ -480,12 +509,12 @@ internal class ProjectionSpans(
                         insetPx = insetPx,
                         backgroundColor = palette.codeBackgroundArgb,
                         cornerRadiusPx = cornerPx,
-                        roundTop = isFirstVisible,
+                        roundTop = isFirstVisible && !codeBlock.isContinuation,
                         roundBottom = isLastVisible,
                     ),
                     full,
                 )
-                val topPad = if (isFirstVisible) metrics.codeBlockInnerVerticalPaddingPx else 0
+                val topPad = if (isFirstVisible && !codeBlock.isContinuation) metrics.codeBlockInnerVerticalPaddingPx else 0
                 val bottomPad = if (isLastVisible) metrics.codeBlockInnerVerticalPaddingPx else 0
                 addTextLineSpacing(
                     full,
@@ -493,7 +522,7 @@ internal class ProjectionSpans(
                     topExtraPx = topPad,
                     bottomExtraPx = bottomPad,
                 )
-                if (line == codeBlock.openingLine && hasLanguage) {
+                if (!codeBlock.isContinuation && line == codeBlock.openingLine && hasLanguage) {
                     add(ZeroWidthHiddenSpan(), codeBlock.fenceMarkerRange)
                     codeBlock.trailingInfoRange?.let { add(ZeroWidthHiddenSpan(), it) }
                     val hiddenOpening = listOfNotNull(codeBlock.fenceMarkerRange, codeBlock.trailingInfoRange)
@@ -508,7 +537,10 @@ internal class ProjectionSpans(
                 }
                 return
             }
-            addTextLineSpacing(full, multiplier = metrics.codeBlockLineSpacing)
+            addTextLineSpacing(
+                full,
+                multiplier = resolveActiveBlockLineSpacing(lineSpacing, metrics.codeBlockLineSpacing, sourceMode),
+            )
             applyText(runs, emptyList())
             applyPlainRuns(content, codeRunsByLine[line].orEmpty())
             return
@@ -715,14 +747,7 @@ internal class ProjectionSpans(
         }
         fun emitSegment(mask: Int, start: Int, end: Int) {
             add(EditorTextSpan(mask, palette, sourceMode), SourceRange(start, end))
-            val isBlockCode = mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE) != 0
-            val bgColor = when {
-                mask and SourceMask.INLINE_CODE != 0 && !isBlockCode ->
-                    palette.codeBackground.copy(alpha = 0.9f).toArgb()
-                mask and SourceMask.HIGHLIGHT != 0 -> palette.highlight.toArgb()
-                mask and SourceMask.TAG != 0 -> palette.tagBackground.toArgb()
-                else -> null
-            }
+            val bgColor = resolveEditorInlineBackgroundColor(mask, palette, sourceMode)
             if (bgColor != null) {
                 if (pendingBgEnd == start && pendingBgColor == bgColor) {
                     pendingBgEnd = end

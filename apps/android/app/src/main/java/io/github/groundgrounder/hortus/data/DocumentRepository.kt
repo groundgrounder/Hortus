@@ -36,6 +36,9 @@ internal class DocumentRepository(
     private val vaultKnowledgeMarkup: suspend (String, String) -> KnowledgeMarkupInfo,
     private val onSavedContent: suspend (String, String) -> Unit,
     private val onContentMutated: () -> Unit,
+    private val openMemoryDocumentSession: suspend (String?, String, String) -> DocumentSession = { _, _, _ ->
+        error("document.memory_unsupported")
+    },
 ) : AutoCloseable {
     private val appContext = context.applicationContext
     private val sessionMutex = Mutex()
@@ -60,6 +63,13 @@ internal class DocumentRepository(
         sessionMutex.withLock {
             check(!closed) { "document.repository_closed" }
             openDocumentSession(vaultRoot, path)
+        }
+
+    /** 建立纯内存轻量分析会话（用于透明滑窗或只读源码，零磁盘重读与恢复缓存读写）。 */
+    suspend fun openMemoryDocument(vaultRoot: String?, path: String, text: String): DocumentSession =
+        sessionMutex.withLock {
+            check(!closed) { "document.repository_closed" }
+            openMemoryDocumentSession(vaultRoot, path, text)
         }
 
     suspend fun openNote(

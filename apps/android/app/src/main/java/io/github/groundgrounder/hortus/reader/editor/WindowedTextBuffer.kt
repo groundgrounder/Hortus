@@ -19,6 +19,7 @@ internal data class EditorWindowState(
     val totalLines: Int,
     val maxLineLength: Int,
     val windowGeneration: Long,
+    val prefixFence: PrefixFenceState? = null,
 ) {
     val canMovePrev: Boolean get() = windowStart > 0
     val canMoveNext: Boolean get() = windowEnd < fullLength
@@ -53,6 +54,7 @@ internal class WindowedTextBuffer private constructor(
     private var savedVersion: Long = 0L
     private var dirtyOutsideWindow: Boolean = false
     private var baselineWindowText: String = activeWindow
+    private var cachedPrefixFence: PrefixFenceState? = scanPrefixFenceState(prefix)
 
     val windowStart: Int get() = prefix.length
     val windowEnd: Int get() = prefix.length + activeWindow.length
@@ -80,8 +82,12 @@ internal class WindowedTextBuffer private constructor(
             totalLines = total,
             maxLineLength = maxLineLength,
             windowGeneration = generation,
+            prefixFence = cachedPrefixFence,
         )
     }
+
+    /** O(windowStart) 返回当前窗口起始位置是否位于未闭合代码围栏内及其语言。 */
+    fun prefixFenceState(): PrefixFenceState? = cachedPrefixFence
 
     /** 仅替换当前活动窗口切片，不复制 prefix/suffix。返回文本是否发生实际变化。 */
     fun spliceActiveWindow(editedSlice: String): Boolean {
@@ -131,17 +137,30 @@ internal class WindowedTextBuffer private constructor(
         start >= windowStart && end <= windowEnd
 
     /** 将活动窗口重定位至目标全文偏移附近，先提交当前窗口再切分。 */
-    fun relocateToOffset(targetOffset: Int): EditorWindowState {
+    fun relocateToOffset(targetOffset: Int, centerBias: Float = 0.25f): EditorWindowState {
         val assembled = fullText()
         val clamped = snapBackward(assembled, targetOffset.coerceIn(0, assembled.length), 0)
-        val bounds = computeWindowBounds(
+        val anchorBias = centerBias.coerceIn(0.1f, 0.9f)
+        val desiredStart = (clamped - (targetChars * anchorBias).toInt()).coerceAtLeast(0)
+        var bounds = computeWindowBounds(
             text = assembled,
             anchorOffset = clamped,
             preferEnd = null,
             targetChars = targetChars,
             maxChars = maxChars,
             longLineChars = longLineChars,
+            preferredStart = desiredStart,
         )
+        if (clamped !in bounds.start..bounds.end) {
+            bounds = computeWindowBounds(
+                text = assembled,
+                anchorOffset = clamped,
+                preferEnd = null,
+                targetChars = targetChars,
+                maxChars = maxChars,
+                longLineChars = longLineChars,
+            )
+        }
         applyBounds(assembled, bounds)
         return snapshot()
     }
@@ -263,6 +282,7 @@ internal class WindowedTextBuffer private constructor(
         prefixBreaks = countLineBreaks(prefix)
         activeBreaks = countLineBreaks(activeWindow)
         suffixBreaks = countLineBreaks(suffix)
+        cachedPrefixFence = scanPrefixFenceState(prefix)
         if (!dirtyOutsideWindow) {
             baselineWindowText = activeWindow
         }
@@ -482,6 +502,7 @@ internal class WindowedTextBuffer private constructor(
             targetChars: Int = WINDOW_TARGET_CHARS,
             maxChars: Int = WINDOW_MAX_CHARS,
             longLineChars: Int = WINDOW_LONG_LINE_CHARS,
+            preferredStart: Int? = null,
         ): WindowBounds {
             val len = text.length
             if (len == 0) return WindowBounds(0, 0)
@@ -521,10 +542,10 @@ internal class WindowedTextBuffer private constructor(
                 }
             }
 
-            val rawStart = if (preferEnd != null) {
-                (preferEnd - targetChars).coerceAtLeast(0)
-            } else {
-                (anchor - targetChars / 4).coerceAtLeast(0)
+            val rawStart = when {
+                preferEnd != null -> (preferEnd - targetChars).coerceAtLeast(0)
+                preferredStart != null -> preferredStart.coerceIn(0, anchor)
+                else -> (anchor - targetChars / 4).coerceAtLeast(0)
             }
             var start = if (rawStart == 0) 0 else snapStartToLine(text, rawStart, anchor)
             val rawEnd = (if (preferEnd != null) preferEnd else start + targetChars).coerceAtMost(len)
@@ -697,12 +718,97 @@ internal class WindowedTextBuffer private constructor(
             return WindowBounds(start.coerceIn(0, len), end.coerceIn(start, len))
         }
 
+        private fun isBlankLineBefore(text: CharSequence, lineStart: Int): Boolean {
+            if (lineStart <= 0) return false
+            var p = lineStart
+            if (text[p - 1] == '\n') {
+                p--
+                if (p > 0 && text[p - 1] == '\r') p--
+            } else if (text[p - 1] == '\r') {
+                p--
+            } else {
+                return false
+            }
+            while (p > 0) {
+                val ch = text[p - 1]
+                if (ch == '\n' || ch == '\r') return true
+                if (ch != ' ' && ch != '\t') return false
+                p--
+            }
+            return true
+        }
+
+        private fun findBlankBoundaryBackward(
+            text: CharSequence,
+            fromLineStart: Int,
+            minOffset: Int,
+            limitChars: Int,
+        ): Int? {
+            val floor = maxOf(minOffset, (fromLineStart - limitChars).coerceAtLeast(0))
+            var cursor = fromLineStart
+            while (cursor > floor) {
+                if (isBlankLineBefore(text, cursor) && !isUnsafeSplit(text, cursor)) {
+                    return cursor
+                }
+                if (cursor <= 0) break
+                val prevBreakEnd = if (text[cursor - 1] == '\n') {
+                    if (cursor >= 2 && text[cursor - 2] == '\r') cursor - 2 else cursor - 1
+                } else if (text[cursor - 1] == '\r') {
+                    cursor - 1
+                } else {
+                    break
+                }
+                val prevStart = findLineStartBounded(text, prevBreakEnd, limitChars)
+                if (prevStart >= cursor || !isAtLineStart(text, prevStart)) break
+                cursor = prevStart
+            }
+            return null
+        }
+
+        private fun findBlankBoundaryForward(
+            text: CharSequence,
+            fromLineStart: Int,
+            maxOffset: Int,
+            limitChars: Int,
+        ): Int? {
+            val len = text.length
+            val ceil = minOf(maxOffset, (fromLineStart + limitChars).coerceAtMost(len))
+            var cursor = fromLineStart
+            while (cursor < ceil) {
+                val nextStart = findLineEndBounded(text, cursor, (ceil - cursor).coerceAtLeast(1))
+                if (nextStart <= cursor || nextStart > ceil) break
+                if (nextStart < len && isAtLineStart(text, nextStart) &&
+                    isBlankLineBefore(text, nextStart) && !isUnsafeSplit(text, nextStart)
+                ) {
+                    return nextStart
+                }
+                cursor = nextStart
+            }
+            return null
+        }
+
         private fun snapStartToLine(text: CharSequence, rawStart: Int, upperBound: Int): Int {
             val clamped = rawStart.coerceIn(0, text.length)
-            if (clamped == 0 || isAtLineStart(text, clamped)) return snapBackward(text, clamped, 0)
-            // Prefer moving backward to a line start within WINDOW_LINE_SNAP_LIMIT.
+            if (clamped == 0) return 0
+            if (isAtLineStart(text, clamped)) {
+                val safe = snapBackward(text, clamped, 0)
+                if (safe == clamped) {
+                    val blockBack = findBlankBoundaryBackward(text, safe, 0, WINDOW_LINE_SNAP_LIMIT / 2)
+                    if (blockBack != null && blockBack <= upperBound) return blockBack
+                    val blockFwd = findBlankBoundaryForward(text, safe, upperBound, WINDOW_LINE_SNAP_LIMIT / 2)
+                    if (blockFwd != null && blockFwd <= upperBound) return blockFwd
+                }
+                return safe
+            }
+            // Prefer moving backward to a blank-line/block boundary, then line start within WINDOW_LINE_SNAP_LIMIT.
             val back = findLineStartBounded(text, clamped, WINDOW_LINE_SNAP_LIMIT)
-            if (isAtLineStart(text, back)) return snapBackward(text, back, 0)
+            if (isAtLineStart(text, back) && !isUnsafeSplit(text, back)) {
+                val blockBack = findBlankBoundaryBackward(text, back, 0, WINDOW_LINE_SNAP_LIMIT / 2)
+                if (blockBack != null && blockBack <= upperBound) return blockBack
+                val blockFwd = findBlankBoundaryForward(text, back, upperBound, WINDOW_LINE_SNAP_LIMIT / 2)
+                if (blockFwd != null && blockFwd <= upperBound) return blockFwd
+                return back
+            }
             // Otherwise try moving forward to the next line start without passing upperBound.
             val forward = findLineEndBounded(text, clamped, WINDOW_LINE_SNAP_LIMIT)
             if (forward <= upperBound && isAtLineStart(text, forward) && !isUnsafeSplit(text, forward)) return forward
@@ -718,20 +824,91 @@ internal class WindowedTextBuffer private constructor(
         ): Int {
             val len = text.length
             val clamped = rawEnd.coerceIn(minEnd, len)
-            if (clamped >= len || isAtLineStart(text, clamped)) return snapForward(text, clamped, len)
+            val maxAllowedEnd = (start + maxChars).coerceAtMost(len)
+            if (clamped >= len) return len
+            if (isAtLineStart(text, clamped) && !isUnsafeSplit(text, clamped)) {
+                val blockBack = findBlankBoundaryBackward(text, clamped, maxOf(start + 1, minEnd), WINDOW_LINE_SNAP_LIMIT / 2)
+                if (blockBack != null && blockBack - start <= maxChars) return blockBack
+                val blockFwd = findBlankBoundaryForward(text, clamped, maxAllowedEnd, WINDOW_LINE_SNAP_LIMIT / 2)
+                if (blockFwd != null && blockFwd - start <= maxChars) return blockFwd
+                return clamped
+            }
             val backLimit = (clamped - minEnd).coerceAtMost(WINDOW_LINE_SNAP_LIMIT)
             if (backLimit > 0) {
                 val back = findLineStartBounded(text, clamped, backLimit)
-                if (back > start && back >= minEnd && isAtLineStart(text, back) && !isUnsafeSplit(text, back)) return back
+                if (back > start && back >= minEnd && isAtLineStart(text, back) && !isUnsafeSplit(text, back)) {
+                    val blockBack = findBlankBoundaryBackward(text, back, maxOf(start + 1, minEnd), WINDOW_LINE_SNAP_LIMIT / 2)
+                    if (blockBack != null && blockBack - start <= maxChars) return blockBack
+                    val blockFwd = findBlankBoundaryForward(text, back, maxAllowedEnd, WINDOW_LINE_SNAP_LIMIT / 2)
+                    if (blockFwd != null && blockFwd - start <= maxChars) return blockFwd
+                    return back
+                }
             }
-            val forwardBudget = (start + maxChars - clamped).coerceAtMost(WINDOW_LINE_SNAP_LIMIT)
+            val forwardBudget = (maxAllowedEnd - clamped).coerceAtMost(WINDOW_LINE_SNAP_LIMIT)
             if (forwardBudget > 0) {
                 val forward = findLineEndBounded(text, clamped, forwardBudget)
                 if (forward - start <= maxChars && (forward == len || isAtLineStart(text, forward)) && !isUnsafeSplit(text, forward)) {
                     return forward
                 }
             }
-            return snapBackward(text, clamped.coerceAtMost((start + maxChars).coerceAtMost(len)), minEnd)
+            return snapBackward(text, clamped.coerceAtMost(maxAllowedEnd), minEnd)
+        }
+
+        /** 轻量 O(windowStart) 前缀围栏扫描：识别 prefix 结尾是否位于未闭合代码围栏内及其语言。 */
+        internal fun scanPrefixFenceState(prefix: String): PrefixFenceState? {
+            if (prefix.isEmpty()) return null
+            var inFrontmatter = false
+            var lineIndex = 0
+            var openFence: PrefixFenceState? = null
+            var pos = 0
+            val len = prefix.length
+            while (pos < len) {
+                var lineEnd = pos
+                while (lineEnd < len && prefix[lineEnd] != '\n' && prefix[lineEnd] != '\r') {
+                    lineEnd++
+                }
+                val rawEnd = minOf(lineEnd, pos + 512)
+                val line = prefix.substring(pos, rawEnd)
+                val trimmed = line.trimEnd(' ', '\t')
+                if (lineIndex == 0 && trimmed == "---") {
+                    inFrontmatter = true
+                } else if (inFrontmatter) {
+                    if (trimmed == "---" || trimmed == "...") {
+                        inFrontmatter = false
+                    }
+                } else {
+                    val fenceInfo = parseFenceMarker(line)
+                    val current = openFence
+                    if (current != null) {
+                        if (fenceInfo != null &&
+                            fenceInfo.first == current.fenceChar &&
+                            fenceInfo.second >= current.fenceLen &&
+                            fenceInfo.third.isBlank()
+                        ) {
+                            openFence = null
+                        }
+                    } else if (fenceInfo != null) {
+                        val info = fenceInfo.third
+                        if (fenceInfo.first != '`' || !info.contains('`')) {
+                            val langStart = info.indexOfFirst { it != ' ' && it != '\t' }
+                            val lang = if (langStart >= 0) {
+                                var langEnd = langStart
+                                while (langEnd < info.length && info[langEnd] != ' ' && info[langEnd] != '\t') langEnd++
+                                info.substring(langStart, langEnd).lowercase()
+                            } else null
+                            openFence = PrefixFenceState(fenceInfo.first, fenceInfo.second, lang)
+                        }
+                    }
+                }
+                lineIndex++
+                if (lineEnd >= len) break
+                pos = if (prefix[lineEnd] == '\r' && lineEnd + 1 < len && prefix[lineEnd + 1] == '\n') {
+                    lineEnd + 2
+                } else {
+                    lineEnd + 1
+                }
+            }
+            return openFence
         }
 
         /** O(N) 忽略大小写跨三段全文查找（含跨段边界），避免拼接整篇 5 MB 字符串。 */

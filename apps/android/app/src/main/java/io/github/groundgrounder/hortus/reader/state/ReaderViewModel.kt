@@ -342,9 +342,37 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         pane.active?.let { openNote(it) }
     }
 
+    private fun scheduleMissingPaneReload() {
+        val vaultRoot = vaultRepository.vaultRoot ?: return
+        val missing = _documentPanes.value.panes
+            .mapNotNull { it.active }
+            .distinct()
+            .filter { it !in _paneContents.value }
+        if (missing.isEmpty()) return
+        val width = syncController.resolvedWidthPx()
+        val size = bodySizePx.value
+        viewModelScope.launch {
+            loadMutex.withLock {
+                if (vaultRepository.vaultRoot != vaultRoot) return@withLock
+                for (path in missing) {
+                    val activePaths = _documentPanes.value.panes.mapNotNullTo(hashSetOf()) { it.active }
+                    if (path !in activePaths || path in _paneContents.value) continue
+                    val loaded = runCatching {
+                        documentRepository.openNote(vaultRoot, path, width, size, activate = false)
+                    }.getOrNull() ?: continue
+                    val currentActive = _documentPanes.value.panes.mapNotNullTo(hashSetOf()) { it.active }
+                    if (vaultRepository.vaultRoot == vaultRoot && path in currentActive) {
+                        _paneContents.value = prunePaneContents(_paneContents.value + (path to loaded))
+                    }
+                }
+            }
+        }
+    }
+
     fun moveTab(path: String, id: Int) {
         _documentPanes.value = _documentPanes.value.move(path, id)
         _paneContents.value = prunePaneContents(_paneContents.value)
+        scheduleMissingPaneReload()
         openNote(path)
     }
 
@@ -353,6 +381,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         if (next != _documentPanes.value) {
             _documentPanes.value = next
             _paneContents.value = prunePaneContents(_paneContents.value)
+            scheduleMissingPaneReload()
             openNote(path)
         }
     }
@@ -380,6 +409,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             sourceAnchors.remove(path)
             documentRepository.closeTab(path)
             if (_readerState.value.content?.path == path) openRemainingTab()
+            scheduleMissingPaneReload()
         }
     }
 
@@ -564,9 +594,16 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     suspend fun openEditorDocument(content: NoteContent) =
         documentRepository.openEditorDocument(content.vaultPath, content.path)
 
+    suspend fun openMemoryDocument(vaultPath: String?, path: String, text: String) =
+        documentRepository.openMemoryDocument(vaultPath, path, text)
+
     fun updateEditText(value: TextFieldValue) = editorController.updateEditText(value)
-    fun relocateEditorWindow(sessionId: Long, targetFullOffset: Int) =
-        editorController.relocateWindow(sessionId, targetFullOffset)
+    fun relocateEditorWindow(
+        sessionId: Long,
+        targetFullOffset: Int,
+        centerBias: Float = 0.25f,
+        preserveSelectionFullOffset: Int? = null,
+    ) = editorController.relocateWindow(sessionId, targetFullOffset, centerBias, preserveSelectionFullOffset)
     fun moveEditorWindow(sessionId: Long, previous: Boolean) =
         editorController.moveWindow(sessionId, previous)
     fun scanEditorOutline(sessionId: Long) = editorController.scanOutline(sessionId)

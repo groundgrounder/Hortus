@@ -40,7 +40,6 @@ internal data class EditorAnalysis(
     val diagrams: List<DiagramBlock>,
     val revision: Long,
     val textRevision: Long = 0L,
-    val isHeavy: Boolean = false,
     val hasLongLines: Boolean = false,
     val frontmatter: FrontmatterBlock? = null,
     val fencedBlocks: List<FencedCodeBlock> = emptyList(),
@@ -115,7 +114,8 @@ internal class EditorAnalyzer(
         width: Int,
         bodySize: Float,
         preview: Boolean,
-        heavyOverride: Boolean? = null,
+        allowFrontmatter: Boolean = true,
+        initialFence: PrefixFenceState? = null,
     ): EditorAnalysis = synchronized(sessionLock) {
         if (closed) throw kotlinx.coroutines.CancellationException("analyzer closed")
         if (text != next) {
@@ -137,23 +137,6 @@ internal class EditorAnalyzer(
             text = next
         }
         val metrics = EditorHeavyDocPolicy.measureDocument(text)
-        val isHeavy = heavyOverride ?: metrics.isHeavy
-        if (isHeavy) {
-            runs = emptyList()
-            val projection = LivePreviewProjection(text, emptyList())
-            return@synchronized EditorAnalysis(
-                text = text,
-                projection = projection,
-                plainRuns = emptyList(),
-                math = emptyList(),
-                images = emptyList(),
-                diagrams = emptyList(),
-                revision = styleRevision?.toLong() ?: 0L,
-                textRevision = textRevision,
-                isHeavy = true,
-                hasLongLines = metrics.hasLongLines,
-            )
-        }
         if (!plain) {
             val revision = styleRevision
             val styles = session.sourceStyles(revision ?: 0uL, revision == null)
@@ -174,8 +157,10 @@ internal class EditorAnalyzer(
         }
         val showMedia = markdown && preview
         val projection = LivePreviewProjection(text, runs)
-        val frontmatter = if (markdown) parseFrontmatterBlock(text, projection) else null
-        val fencedBlocks = if (markdown) parseFencedCodeBlocks(text, projection, frontmatter) else emptyList()
+        val frontmatter = if (markdown && allowFrontmatter) parseFrontmatterBlock(text, projection) else null
+        val fencedBlocks = if (markdown) {
+            parseFencedCodeBlocks(text, projection, frontmatter, initialFence = if (allowFrontmatter) null else initialFence)
+        } else emptyList()
         val callouts = if (markdown) parseCalloutBlocks(text, projection, frontmatter, fencedBlocks) else emptyList()
         val codeRuns = if (markdown) buildList {
             if (frontmatter != null && frontmatter.contentRange.length > 0 &&
@@ -213,7 +198,6 @@ internal class EditorAnalyzer(
             diagrams = if (showMedia) diagramBlocks(text) else emptyList(),
             revision = styleRevision?.toLong() ?: 0L,
             textRevision = textRevision,
-            isHeavy = false,
             hasLongLines = metrics.hasLongLines,
             frontmatter = frontmatter,
             fencedBlocks = fencedBlocks,
@@ -352,7 +336,6 @@ internal suspend fun prepareEditorPreviews(
     initialAnchorOffset: Int = 0,
     existingPreviews: Map<PreviewCacheKey, EditorPreview> = emptyMap(),
 ): List<EditorPreview> = withContext(Dispatchers.Default) {
-    if (analysis.isHeavy) return@withContext emptyList()
     val projection = analysis.projection
     val prepWindow = resolvePreviewWindow(projection, visibleLines, initialAnchorOffset)
     val centerLine = if (prepWindow == null || prepWindow.isEmpty()) 0 else (prepWindow.first + prepWindow.last) / 2

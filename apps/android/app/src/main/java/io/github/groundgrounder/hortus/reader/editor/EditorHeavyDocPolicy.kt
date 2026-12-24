@@ -13,8 +13,6 @@ internal const val FORMAT_CONTEXT_WINDOW_CHARS = 4_096
 internal const val FORMAT_CONTEXT_WINDOW_MAX_CHARS = 16_384
 internal const val LARGE_TABLE_MAX_CELLS = 200
 internal const val LARGE_TABLE_MAX_ESTIMATED_HEIGHT_PX = 2_000f
-internal const val READ_ONLY_CHUNK_LINES = 60
-internal const val READ_ONLY_MAX_CACHED_CHUNKS = 24
 
 internal data class StableScrollMetrics(
     val range: Int,
@@ -49,15 +47,6 @@ internal data class FormatContextWindow(
     val selStart: Int,
     val selEnd: Int,
     val baseOffset: Int = 0,
-)
-
-internal data class SourceChunk(
-    val index: Int,
-    val startLine: Int,
-    val endLine: Int,
-    val startOffset: Int,
-    val endOffset: Int,
-    val hasLongLine: Boolean,
 )
 
 internal object EditorHeavyDocPolicy {
@@ -169,36 +158,6 @@ internal object EditorHeavyDocPolicy {
             }
         }
         return StableScrollMetrics(range = safeExtent + stableMax, offset = mappedOffset)
-    }
-
-    fun shouldRebuildStyledChunk(
-        existingHighlighted: Boolean?,
-        existingRevision: Long?,
-        targetHighlighted: Boolean,
-        targetRevision: Long,
-    ): Boolean {
-        if (existingHighlighted == null || existingRevision == null) return true
-        if (!existingHighlighted && targetHighlighted) return true
-        return existingHighlighted != targetHighlighted || existingRevision != targetRevision
-    }
-
-    fun <T> pruneChunkCache(
-        cache: MutableMap<Int, T>,
-        window: IntRange,
-        maxEntries: Int = READ_ONLY_MAX_CACHED_CHUNKS,
-    ) {
-        val cap = maxEntries.coerceAtLeast(1)
-        if (cache.size <= cap) return
-        val center = if (window.isEmpty()) 0 else (window.first + window.last) / 2
-        val keep = cache.keys
-            .sortedWith(
-                compareBy<Int> { if (!window.isEmpty() && it in window) 0 else 1 }
-                    .thenBy { kotlin.math.abs(it - center) }
-                    .thenBy { it },
-            )
-            .take(cap)
-            .toHashSet()
-        cache.keys.retainAll(keep)
     }
 
     fun clampUtf16Offset(text: CharSequence, offset: Int): Int {
@@ -324,62 +283,5 @@ internal object EditorHeavyDocPolicy {
             targetIndex++
         }
         return result
-    }
-
-    fun splitSourceChunks(text: String, linesPerChunk: Int = READ_ONLY_CHUNK_LINES): List<SourceChunk> {
-        val step = linesPerChunk.coerceAtLeast(1)
-        val len = text.length
-        if (len == 0) {
-            return listOf(SourceChunk(0, 0, 0, 0, 0, false))
-        }
-        val chunks = ArrayList<SourceChunk>()
-        var chunkIndex = 0
-        var chunkStartOffset = 0
-        var chunkStartLine = 0
-        var line = 0
-        var lineLen = 0
-        var chunkHasLongLine = false
-        var i = 0
-        while (i < len) {
-            val ch = text[i]
-            if (ch == '\n' || ch == '\r') {
-                if (lineLen > LONG_LINE_MAX_CHARS) chunkHasLongLine = true
-                val nextI = if (ch == '\r' && i + 1 < len && text[i + 1] == '\n') i + 2 else i + 1
-                val lineEnded = line
-                line++
-                lineLen = 0
-                if (line - chunkStartLine >= step && nextI < len) {
-                    chunks.add(
-                        SourceChunk(
-                            index = chunkIndex++,
-                            startLine = chunkStartLine,
-                            endLine = lineEnded,
-                            startOffset = chunkStartOffset,
-                            endOffset = nextI,
-                            hasLongLine = chunkHasLongLine,
-                        ),
-                    )
-                    chunkStartOffset = nextI
-                    chunkStartLine = line
-                    chunkHasLongLine = false
-                }
-                i = nextI
-            } else {
-                lineLen++
-                i++
-            }
-        }
-        if (lineLen > LONG_LINE_MAX_CHARS) chunkHasLongLine = true
-        chunks.add(
-            SourceChunk(
-                index = chunkIndex,
-                startLine = chunkStartLine,
-                endLine = line,
-                startOffset = chunkStartOffset,
-                endOffset = len,
-                hasLongLine = chunkHasLongLine,
-            ),
-        )
-        return chunks
     }
 }

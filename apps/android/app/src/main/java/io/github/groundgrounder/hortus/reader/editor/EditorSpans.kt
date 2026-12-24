@@ -32,46 +32,75 @@ internal class ZeroWidthHiddenSpan : ReplacementSpan(), EditorSpan {
     override fun draw(canvas: Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int, y: Int, bottom: Int, paint: Paint) = Unit
 }
 
+internal data class EditorSpanStyle(
+    val colorArgb: Int?,
+    val bold: Boolean,
+    val italic: Boolean,
+    val mono: Boolean,
+    val sizeScale: Float,
+    val underline: Boolean,
+    val strike: Boolean,
+)
+
+internal fun resolveEditorSpanStyle(
+    mask: Int,
+    palette: ReaderPalette,
+    sourceMode: Boolean,
+): EditorSpanStyle {
+    val heading = SourceMask.heading(mask)
+    val inlineCode = mask and SourceMask.INLINE_CODE != 0
+    val blockCode = mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE) != 0
+    val sizeScale = if (sourceMode) {
+        1f
+    } else when {
+        heading > 0 -> ReaderTypographyMetrics.headingScale(heading)
+        blockCode -> ReaderTypographyMetrics.CODE_BLOCK_SCALE
+        inlineCode -> ReaderTypographyMetrics.INLINE_CODE_SCALE
+        else -> 1f
+    }
+    val colorArgb = when {
+        mask and (SourceMask.MARKER or SourceMask.COMMENT or SourceMask.FRONTMATTER) != 0 ->
+            palette.mutedArgb
+        mask and (SourceMask.LINK or SourceMask.TAG or SourceMask.CALLOUT) != 0 ->
+            palette.accentArgb
+        sourceMode && inlineCode ->
+            syntaxTokenColor(PlainToken.TYPE, palette)
+        sourceMode && mask and SourceMask.HIGHLIGHT != 0 ->
+            syntaxTokenColor(PlainToken.NUMBER, palette)
+        else -> null
+    }
+    return EditorSpanStyle(
+        colorArgb = colorArgb,
+        bold = mask and SourceMask.STRONG != 0 || heading > 0,
+        italic = mask and SourceMask.EMPHASIS != 0,
+        mono = inlineCode || blockCode,
+        sizeScale = sizeScale,
+        underline = mask and SourceMask.LINK != 0 && mask and SourceMask.MARKER == 0,
+        strike = mask and SourceMask.STRIKE != 0,
+    )
+}
+
 internal class EditorTextSpan(
     private val mask: Int,
     private val palette: ReaderPalette,
     private val sourceMode: Boolean,
 ) : MetricAffectingSpan(), EditorSpan {
     override fun updateMeasureState(paint: TextPaint) {
-        val heading = SourceMask.heading(mask)
-        if (!sourceMode && heading > 0) paint.textSize *= ReaderTypographyMetrics.headingScale(heading)
-        val inlineCode = mask and SourceMask.INLINE_CODE != 0
-        val blockCode = mask and (SourceMask.CODE_BLOCK or SourceMask.FENCED_CODE) != 0
-        val mono = inlineCode || blockCode
-        if (!sourceMode) {
-            when {
-                blockCode -> paint.textSize *= ReaderTypographyMetrics.CODE_BLOCK_SCALE
-                inlineCode -> paint.textSize *= ReaderTypographyMetrics.INLINE_CODE_SCALE
-            }
-        }
-        val bold = mask and SourceMask.STRONG != 0 || !sourceMode && heading > 0
-        val italic = mask and SourceMask.EMPHASIS != 0
-        if (mono || bold || italic) {
-            val mode = (if (bold) Typeface.BOLD else Typeface.NORMAL) or
-                (if (italic) Typeface.ITALIC else Typeface.NORMAL)
-            paint.typeface = Typeface.create(if (mono) Typeface.MONOSPACE else paint.typeface, mode)
+        val style = resolveEditorSpanStyle(mask, palette, sourceMode)
+        if (style.sizeScale != 1f) paint.textSize *= style.sizeScale
+        if (style.mono || style.bold || style.italic) {
+            val mode = (if (style.bold) Typeface.BOLD else Typeface.NORMAL) or
+                (if (style.italic) Typeface.ITALIC else Typeface.NORMAL)
+            paint.typeface = Typeface.create(if (style.mono) Typeface.MONOSPACE else paint.typeface, mode)
         }
     }
 
     override fun updateDrawState(paint: TextPaint) {
         updateMeasureState(paint)
-        when {
-            mask and (SourceMask.MARKER or SourceMask.COMMENT or SourceMask.FRONTMATTER) != 0 ->
-                paint.color = palette.mutedArgb
-            mask and (SourceMask.LINK or SourceMask.TAG or SourceMask.CALLOUT) != 0 ->
-                paint.color = palette.accentArgb
-        }
-        if (mask and SourceMask.LINK != 0 && mask and SourceMask.MARKER == 0) {
-            paint.isUnderlineText = true
-        }
-        if (mask and SourceMask.STRIKE != 0) {
-            paint.isStrikeThruText = true
-        }
+        val style = resolveEditorSpanStyle(mask, palette, sourceMode)
+        style.colorArgb?.let { paint.color = it }
+        if (style.underline) paint.isUnderlineText = true
+        if (style.strike) paint.isStrikeThruText = true
     }
 }
 
@@ -394,7 +423,15 @@ internal class TextLineSpacingSpan(
     private val maxReferenceHeightPx: Int,
     private val topExtraPx: Int = 0,
     private val bottomExtraPx: Int = 0,
-) : LineHeightSpan, UpdateLayout, EditorSpan {
+) : LineHeightSpan.WithDensity, UpdateLayout, EditorSpan {
+    private var hasBaseMetrics = false
+    private var baseTop = 0
+    private var baseAscent = 0
+    private var baseDescent = 0
+    private var baseBottom = 0
+    private val scratchPaint = TextPaint()
+    private val replacementMetrics = Paint.FontMetricsInt()
+
     override fun chooseHeight(
         text: CharSequence,
         start: Int,
@@ -403,18 +440,90 @@ internal class TextLineSpacingSpan(
         v: Int,
         fm: Paint.FontMetricsInt,
     ) {
-        val extra = computeLineSpacingExtraPx(fm.descent - fm.ascent, multiplier, maxReferenceHeightPx)
-        val topFromLine = extra / 2
-        val bottomFromLine = extra - topFromLine
+        chooseHeight(text, start, end, spanstartv, v, fm, null)
+    }
+
+    override fun chooseHeight(
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        spanstartv: Int,
+        v: Int,
+        fm: Paint.FontMetricsInt,
+        paint: TextPaint?,
+    ) {
         val isFirstVisualLine = start == 0 || text.getOrNull(start - 1) == '\n'
         val isLastVisualLine = end >= text.length || text.getOrNull(end - 1) == '\n'
+        val spanned = text as? android.text.Spanned
+        val lineReplacements = if (spanned != null && end > start) {
+            spanned.getSpans(start, end, ReplacementSpan::class.java)
+                .filter { it !is ZeroWidthHiddenSpan }
+        } else {
+            emptyList()
+        }
+        // StaticLayout 仅在段落首视觉行重置 fm，后续软折行复用上一行已修改过的 fm；
+        // 因此首行快照未膨胀基准，后续每行均基于基准直接赋值，避免行距逐行累加膨胀。
+        if (isFirstVisualLine || !hasBaseMetrics) {
+            if (isFirstVisualLine && lineReplacements.isEmpty()) {
+                baseTop = fm.top
+                baseAscent = fm.ascent
+                baseDescent = fm.descent
+                baseBottom = fm.bottom
+            } else if (paint != null) {
+                scratchPaint.set(paint)
+                if (spanned != null) {
+                    val metricSpans = spanned.getSpans(start, end, MetricAffectingSpan::class.java)
+                    for (ms in metricSpans) {
+                        if (ms is ReplacementSpan) continue
+                        if (spanned.getSpanStart(ms) <= start && spanned.getSpanEnd(ms) >= end) {
+                            ms.updateMeasureState(scratchPaint)
+                        }
+                    }
+                }
+                val fresh = scratchPaint.fontMetricsInt
+                baseTop = fresh.top
+                baseAscent = fresh.ascent
+                baseDescent = fresh.descent
+                baseBottom = fresh.bottom
+            } else {
+                baseTop = fm.top
+                baseAscent = fm.ascent
+                baseDescent = fm.descent
+                baseBottom = fm.bottom
+            }
+            hasBaseMetrics = true
+        }
+        var lineTop = baseTop
+        var lineAscent = baseAscent
+        var lineDescent = baseDescent
+        var lineBottom = baseBottom
+        if (spanned != null && paint != null && lineReplacements.isNotEmpty()) {
+            scratchPaint.set(paint)
+            for (span in lineReplacements) {
+                val sStart = spanned.getSpanStart(span)
+                val sEnd = spanned.getSpanEnd(span)
+                if (sStart >= sEnd || sStart < 0 || sEnd > text.length) continue
+                replacementMetrics.top = baseTop
+                replacementMetrics.ascent = baseAscent
+                replacementMetrics.descent = baseDescent
+                replacementMetrics.bottom = baseBottom
+                replacementMetrics.leading = 0
+                span.getSize(scratchPaint, text, sStart, sEnd, replacementMetrics)
+                lineAscent = minOf(lineAscent, replacementMetrics.ascent)
+                lineDescent = maxOf(lineDescent, replacementMetrics.descent)
+                lineTop = minOf(lineTop, replacementMetrics.top)
+                lineBottom = maxOf(lineBottom, replacementMetrics.bottom)
+            }
+        }
+        val extra = computeLineSpacingExtraPx(lineDescent - lineAscent, multiplier, maxReferenceHeightPx)
+        val topFromLine = extra / 2
+        val bottomFromLine = extra - topFromLine
         val totalTop = topFromLine + if (isFirstVisualLine) topExtraPx.coerceAtLeast(0) else 0
         val totalBottom = bottomFromLine + if (isLastVisualLine) bottomExtraPx.coerceAtLeast(0) else 0
-        if (totalTop <= 0 && totalBottom <= 0) return
-        fm.ascent -= totalTop
-        fm.descent += totalBottom
-        fm.top = minOf(fm.top, fm.ascent)
-        fm.bottom = maxOf(fm.bottom, fm.descent)
+        fm.ascent = lineAscent - totalTop
+        fm.descent = lineDescent + totalBottom
+        fm.top = minOf(lineTop, fm.ascent)
+        fm.bottom = maxOf(lineBottom, fm.descent)
     }
 }
 

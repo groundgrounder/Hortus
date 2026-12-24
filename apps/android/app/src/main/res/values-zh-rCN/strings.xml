@@ -83,10 +83,6 @@
     <string name="editor_save">保存</string>
     <string name="editor_done">完成</string>
     <string name="editor_body">正文编辑器</string>
-    <string name="editor_heavy_mode_banner">文档较大，已启用精简编辑模式以保持流畅。</string>
-    <string name="editor_window_range">第 %1$d–%2$d 行，共 %3$d 行</string>
-    <string name="editor_window_prev">上一段</string>
-    <string name="editor_window_next">下一段</string>
     <string name="editor_table_summary">%1$d × %2$d 表格 · 点击编辑</string>
     <string name="editor_recovery_title">发现未保存的草稿</string>
     <string name="editor_recovery_body">检测到此前未保存的草稿，请选择恢复或舍弃。</string>

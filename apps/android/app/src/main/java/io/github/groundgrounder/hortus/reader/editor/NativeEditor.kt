@@ -16,6 +16,8 @@ import android.text.Spannable
 import android.text.Spanned
 import android.text.TextPaint
 import android.text.TextWatcher
+import android.text.method.ArrowKeyMovementMethod
+import android.text.method.KeyListener
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -38,93 +40,15 @@ import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.model.drawInlineBackgrounds
 import io.github.groundgrounder.hortus.reader.render.diagramUnitScale
-import io.github.groundgrounder.hortus.ui.SCROLLBAR_MIN_THUMB_HEIGHT_DP
-import io.github.groundgrounder.hortus.ui.SCROLLBAR_THUMB_HIT_SLOP_DP
+import io.github.groundgrounder.hortus.ui.EditorScrollbarState
 import io.github.groundgrounder.hortus.ui.SCROLLBAR_TOUCH_TARGET_WIDTH_DP
-import io.github.groundgrounder.hortus.ui.SCROLLBAR_VERTICAL_PADDING_DP
-import io.github.groundgrounder.hortus.ui.ScrollbarMetrics
-import io.github.groundgrounder.hortus.ui.applyHortusVerticalScrollbar
-import io.github.groundgrounder.hortus.ui.computePointerScrollFraction
-import io.github.groundgrounder.hortus.ui.computeScrollbarMetrics
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-internal data class ScrollbarDragStart(
-    val onThumb: Boolean,
-    val grabOffsetPx: Float,
-    val initialScrollY: Int,
-)
-
 /**
- * 编辑态快速滚动纯函数策略：右缘 20 dp 热区命中、拖拽 scrollY 映射与惯性甩动速度边界。
+ * 编辑态惯性甩动与视口锚点换算纯函数策略（滚动条绘制与拖拽已统一收敛至 Compose `VerticalScrollbar`）。
  */
 internal object EditorFastScrollPolicy {
-    const val TOUCH_TARGET_WIDTH_DP = SCROLLBAR_TOUCH_TARGET_WIDTH_DP
-    const val THUMB_HIT_SLOP_DP = SCROLLBAR_THUMB_HIT_SLOP_DP
-
-    fun isInRightEdgeHotZone(
-        xPx: Float,
-        viewWidthPx: Int,
-        density: Float,
-        maxScrollY: Int,
-    ): Boolean {
-        if (maxScrollY <= 0 || viewWidthPx <= 0) return false
-        val touchTargetPx = TOUCH_TARGET_WIDTH_DP * density.coerceAtLeast(1f)
-        return xPx >= viewWidthPx - touchTargetPx
-    }
-
-    fun beginScrollbarDrag(
-        pointerYPx: Float,
-        metrics: ScrollbarMetrics,
-        verticalPaddingPx: Float,
-        thumbHitSlopPx: Float,
-        currentScrollY: Int,
-        maxScrollY: Int,
-    ): ScrollbarDragStart? {
-        if (!metrics.visible || maxScrollY <= 0) return null
-        val thumbTop = verticalPaddingPx + metrics.thumbOffsetPx
-        val thumbBottom = thumbTop + metrics.thumbHeightPx
-        val onThumb = pointerYPx in (thumbTop - thumbHitSlopPx)..(thumbBottom + thumbHitSlopPx)
-        val grabOffsetPx = if (onThumb) {
-            pointerYPx - thumbTop
-        } else {
-            metrics.thumbHeightPx / 2f
-        }
-        val initialScrollY = if (onThumb) {
-            currentScrollY.coerceIn(0, maxScrollY)
-        } else {
-            mapScrollbarDragScrollY(
-                pointerYPx = pointerYPx,
-                grabOffsetPx = grabOffsetPx,
-                verticalPaddingPx = verticalPaddingPx,
-                maxThumbOffsetPx = metrics.maxThumbOffsetPx,
-                maxScrollY = maxScrollY,
-            )
-        }
-        return ScrollbarDragStart(
-            onThumb = onThumb,
-            grabOffsetPx = grabOffsetPx,
-            initialScrollY = initialScrollY,
-        )
-    }
-
-    fun mapScrollbarDragScrollY(
-        pointerYPx: Float,
-        grabOffsetPx: Float,
-        verticalPaddingPx: Float,
-        maxThumbOffsetPx: Float,
-        maxScrollY: Int,
-    ): Int {
-        if (maxScrollY <= 0 || maxThumbOffsetPx <= 0f) return 0
-        val fraction = computePointerScrollFraction(
-            pointerYPx = pointerYPx,
-            grabOffsetPx = grabOffsetPx,
-            verticalPaddingPx = verticalPaddingPx,
-            maxThumbOffsetPx = maxThumbOffsetPx,
-        )
-        return (fraction * maxScrollY).roundToInt().coerceIn(0, maxScrollY)
-    }
-
     fun computeFlingVelocityY(
         pointerVelocityYPxPerSec: Int,
         minFlingVelocity: Int,
@@ -162,6 +86,10 @@ internal object EditorFastScrollPolicy {
 }
 
 internal class NativeEditor(context: Context) : EditText(context) {
+    private val defaultKeyListener: KeyListener? = keyListener
+    private val defaultInputType = InputType.TYPE_CLASS_TEXT or
+        InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+        InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
     private var ready = false
     private var textInitialized = false
     private var mutating = false
@@ -186,7 +114,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private var searchDirty = false
     private var markdown = true
     private var sourceMode = false
-    private var heavyMode = false
+    private var readOnly = false
     private var hasLongLines = false
     private var textRevision: Long = 0L
     private var cachedText: String = ""
@@ -194,15 +122,14 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private var lastScrollWindow: IntRange = IntRange.EMPTY
     private var pendingJump: Pair<Int, () -> Unit>? = null
     private var compensatingScroll = false
+    private var suppressEdgeSlide = false
+    private var edgeSlideBlocked = false
     private var stableScrollRange = 0
     private var stableScrollRangeKey: ScrollRangeKey? = null
     private var stableScrollRangeProjected = false
     private var lineSpacing = 1.0f
     private var displayDensity = context.resources.displayMetrics.density
     private var typographyMetrics = ReaderTypographyMetrics.compute(textSize, displayDensity, lineSpacing)
-    private var scrollbarAppliedColor: Int? = null
-    private var scrollbarAppliedDensity: Float? = null
-    private var scrollbarAppliedActive: Boolean = false
     private val viewConfig = ViewConfiguration.get(context)
     private val overScroller = OverScroller(context)
     private var velocityTracker: VelocityTracker? = null
@@ -210,13 +137,11 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private var flingStartScrollY = 0
     private var flingCount = 0L
     private var advancingFling = false
-    private var scrollbarDragging = false
-    private var scrollbarGrabOffsetPx = 0f
-    private var scrollbarMaxThumbOffsetPx = 0f
     private var downScrollY = 0
     private var touchMovedPastSlop = false
     private var selectionAtDown = EditorSelection(0)
     private var selectionChangedDuringDrag = false
+    private var windowInfo: Triple<Int, Int, Int>? = null
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val scratchPaint = TextPaint()
     private val scratchPath = Path()
@@ -241,6 +166,8 @@ internal class NativeEditor(context: Context) : EditText(context) {
     var onVisibleLinesChanged: (IntRange) -> Unit = {}
     var onOpenTable: (EditorPreview.Table) -> Unit = {}
     var onAsyncFormat: ((String, SourceRange, Long, MarkdownFormatAction) -> Unit)? = null
+    var onNearEdge: ((directionDown: Boolean, anchorLocalOffset: Int, anchorInlinePx: Int) -> Boolean)? = null
+    var scrollbarState: EditorScrollbarState? = null
     private val history = EditorHistory()
 
     private data class ScrollRangeKey(
@@ -249,20 +176,16 @@ internal class NativeEditor(context: Context) : EditText(context) {
         val textSize: Float,
         val lineSpacing: Float,
         val sourceMode: Boolean,
-        val heavyMode: Boolean,
     )
 
     init {
         includeFontPadding = false
         background = null
         gravity = Gravity.TOP or Gravity.START
-        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        inputType = defaultInputType
         imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
         setSingleLine(false)
-        isVerticalScrollBarEnabled = true
-        applyHortusVerticalScrollbar(this, currentTextColor, displayDensity)
-        scrollbarAppliedColor = currentTextColor
-        scrollbarAppliedDensity = displayDensity
+        isVerticalScrollBarEnabled = false
         setHorizontallyScrolling(false)
         showSoftInputOnFocus = false
         setLineSpacing(0f, 1.0f)
@@ -283,7 +206,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
             override fun afterTextChanged(s: Editable) {
                 if (mutating || !ready) return
                 textInitialized = true
-        textRevision += 1L
+                textRevision += 1L
                 val composing = composition()
                 val start = pendingChangeStart
                 if (start >= 0) {
@@ -291,27 +214,26 @@ internal class NativeEditor(context: Context) : EditText(context) {
                     val safeStart = start.coerceIn(0, end)
                     val inserted = s.subSequence(safeStart, end).toString()
                     clearChangedLines(s, SourceRange(safeStart, end), composing)
-                    if (markdown && !heavyMode && composing == null && inserted == "\n" &&
+                    if (markdown && !sourceMode && !readOnly && composing == null && inserted == "\n" &&
                         previousSelection.start == previousSelection.end && inputNesting <= 1
                     ) {
                         EditorCommands.listContinuation(s, safeStart)?.let { (range, replacement) ->
                             mutate {
                                 s.replace(range.start, range.end, replacement)
                                 textInitialized = true
-        textRevision += 1L
+                                textRevision += 1L
                                 setSelection(EditorHeavyDocPolicy.clampUtf16Offset(s, range.start + replacement.length))
                             }
                         }
                     }
                 }
                 searchDirty = true
-                if (!touchActive) revealCaretOnNextPreDraw = true
+                if (!touchActive && !readOnly) revealCaretOnNextPreDraw = true
                 if (inputNesting == 0) publish()
             }
 
             private var pendingChangeStart = -1
             private var pendingChangeCount = 0
-
         })
         ready = true
     }
@@ -319,15 +241,15 @@ internal class NativeEditor(context: Context) : EditText(context) {
     fun install(value: TextFieldValue, initialOffset: Int, initialInLinePx: Int) {
         installText(value)
         initialAnchor = initialOffset to initialInLinePx
-        pendingInitialSelection = selection()
-        requestFocus()
+        pendingInitialSelection = if (readOnly) null else selection()
+        if (!readOnly) requestFocus()
         doOnPreDraw {
-            showSoftInputOnFocus = true
+            if (!readOnly) showSoftInputOnFocus = true
             val anchor = initialAnchor
             val desiredSel = pendingInitialSelection
             initialAnchor = null
             pendingInitialSelection = null
-            if (desiredSel != null) {
+            if (!readOnly && desiredSel != null) {
                 editableText?.let { buffer ->
                     mutate {
                         setSelection(
@@ -339,12 +261,14 @@ internal class NativeEditor(context: Context) : EditText(context) {
             }
             if (anchor != null) restoreViewport(anchor)
             if (analysis != null) reportViewport()
+            syncScrollbarState(scrollingOverride = false)
         }
+        if (layout == null) requestLayout() else invalidate()
     }
 
     override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) {
         // ArrowKeyMovementMethod.onTakeFocus 会在 layout 未就绪或方向缺失时将光标强行跳到文末，这里保留原选区。
-        val preserve = if (focused) pendingInitialSelection ?: selection() else null
+        val preserve = if (focused && !readOnly) pendingInitialSelection ?: selection() else null
         super.onFocusChanged(focused, direction, previouslyFocusedRect)
         if (focused && preserve != null) {
             pendingInitialSelection = null
@@ -359,30 +283,73 @@ internal class NativeEditor(context: Context) : EditText(context) {
         }
     }
 
+    fun setWindowInfo(windowStart: Int, windowEnd: Int, fullLength: Int) {
+        windowInfo = Triple(windowStart, windowEnd, fullLength)
+        syncScrollbarState()
+    }
+
+    fun clearWindowInfo() {
+        windowInfo = null
+        syncScrollbarState()
+    }
+
+    fun scrollToLocalFraction(fraction: Float) {
+        val activeLayout = layout ?: return
+        abortFling()
+        val maxScroll = rawMaxScroll(activeLayout)
+        val targetY = (fraction.coerceIn(0f, 1f) * maxScroll).roundToInt().coerceIn(0, maxScroll)
+        if (targetY != scrollY) {
+            suppressEdgeSlide = true
+            try {
+                scrollTo(scrollX, targetY)
+            } finally {
+                suppressEdgeSlide = false
+            }
+        }
+        syncScrollbarState(scrollingOverride = scrollbarState?.dragging == true)
+    }
+
     fun configure(
         palette: ReaderPalette,
         bodySize: Float,
-        gutter: Int,
+        horizontalGutter: Int,
         font: Typeface,
         spacing: Float,
         markdown: Boolean,
         sourceMode: Boolean,
         density: Float = resources.displayMetrics.density,
-        heavyMode: Boolean = false,
         hasLongLines: Boolean = false,
+        readOnly: Boolean = false,
+        bottomPaddingPx: Int = 0,
     ) {
         val colorsChanged = this.palette != palette
         val modeChanged = this.sourceMode != sourceMode
-        val heavyChanged = this.heavyMode != heavyMode
+        val readOnlyChanged = this.readOnly != readOnly
         val spacingChanged = this.lineSpacing != spacing || this.displayDensity != density
         this.palette = palette
         this.markdown = markdown
         this.sourceMode = sourceMode
-        this.heavyMode = heavyMode
+        this.readOnly = readOnly
         this.hasLongLines = hasLongLines
         this.lineSpacing = spacing
         this.displayDensity = density
-        val desiredBreakStrategy = if (heavyMode || hasLongLines) {
+        if (readOnlyChanged || (readOnly && keyListener != null)) {
+            if (readOnly) {
+                keyListener = null
+                movementMethod = ArrowKeyMovementMethod.getInstance()
+                showSoftInputOnFocus = false
+                isCursorVisible = false
+                isLongClickable = true
+                setTextIsSelectable(true)
+            } else {
+                inputType = defaultInputType
+                keyListener = defaultKeyListener
+                movementMethod = ArrowKeyMovementMethod.getInstance()
+                showSoftInputOnFocus = true
+                isCursorVisible = true
+            }
+        }
+        val desiredBreakStrategy = if (hasLongLines) {
             android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE
         } else {
             android.graphics.text.LineBreaker.BREAK_STRATEGY_HIGH_QUALITY
@@ -392,45 +359,33 @@ internal class NativeEditor(context: Context) : EditText(context) {
             setTextColor(palette.textArgb)
             highlightColor = palette.accent.copy(alpha = 0.26f).toArgb()
         }
-        val mutedArgb = palette.mutedArgb
-        if (scrollbarAppliedColor != mutedArgb || scrollbarAppliedDensity != density || scrollbarAppliedActive != scrollbarDragging) {
-            applyHortusVerticalScrollbar(this, mutedArgb, density, active = scrollbarDragging)
-            scrollbarAppliedColor = mutedArgb
-            scrollbarAppliedDensity = density
-            scrollbarAppliedActive = scrollbarDragging
-        }
         val sizeChanged = bodySize != textSize
         if (sizeChanged) setTextSize(TypedValue.COMPLEX_UNIT_PX, bodySize)
-        val face = if (!markdown || sourceMode || heavyMode) Typeface.MONOSPACE else font
+        val face = if (!markdown || sourceMode) Typeface.MONOSPACE else font
         if (typeface != face) typeface = face
         if (lineSpacingMultiplier != 1.0f || lineSpacingExtra != 0f) setLineSpacing(0f, 1.0f)
         typographyMetrics = ReaderTypographyMetrics.compute(bodySize, density, spacing)
         val topPadding = typographyMetrics.containerTopPaddingPx
-        if (paddingLeft != gutter || paddingTop != topPadding) {
-            setPadding(gutter, topPadding, gutter, gutter / 2)
+        if (paddingLeft != horizontalGutter || paddingRight != horizontalGutter || paddingTop != topPadding || paddingBottom != bottomPaddingPx) {
+            setPadding(horizontalGutter, topPadding, horizontalGutter, bottomPaddingPx)
         }
         if (!textInitialized) return
-        if (heavyChanged && heavyMode) {
-            projection?.clearAll()
-            projection = null
-            analysis = null
-            previews = emptyList()
-            clearProjection(editableText, SourceRange(0, editableText.length), composition())
-        } else if (colorsChanged || modeChanged || spacingChanged || sizeChanged || heavyChanged) {
+        if (colorsChanged || modeChanged || spacingChanged || sizeChanged) {
             searchDirty = true
             rebuildProjection(keepAnchor = modeChanged || spacingChanged || sizeChanged)
         }
+        syncScrollbarState()
     }
 
+    internal fun isReadOnlyMode(): Boolean = readOnly
+    override fun onCheckIsTextEditor(): Boolean = !readOnly
+
     fun isComposing(): Boolean = composition() != null
-
     internal fun isFlingRunning(): Boolean = !overScroller.isFinished
-
     internal fun isAnalysisCurrent(): Boolean =
         analysis?.let { it.textRevision == textRevision && it.text.length == editableText.length } ?: true
 
     internal fun lastFlingStartScrollY(): Int = flingStartScrollY
-
     internal fun flingCount(): Long = flingCount
 
     private fun abortFling() {
@@ -438,35 +393,90 @@ internal class NativeEditor(context: Context) : EditText(context) {
         flingAnchorOffsetPx = 0
     }
 
-    fun syncExternal(value: TextFieldValue, forceReload: Boolean = false, focusOffset: Int? = null): Boolean {
+    fun syncExternal(
+        value: TextFieldValue,
+        forceReload: Boolean = false,
+        focusOffset: Int? = null,
+        restoreAnchor: Pair<Int, Int>? = null,
+    ): Boolean {
         abortFling()
-        if (composition() != null) return false
+        if (!readOnly && composition() != null) return false
         if (!forceReload && (published.text == value.text || currentTextCached() != published.text)) {
             return false
         }
+        edgeSlideBlocked = true
         installText(value)
-        if (focusOffset != null) {
-            val clamped = EditorHeavyDocPolicy.clampUtf16Offset(editableText, focusOffset)
-            mutate { setSelection(clamped) }
-            published = TextFieldValue(value.text, TextRange(clamped))
+        if (restoreAnchor != null) {
+            val safeSel = if (!readOnly && focusOffset != null) {
+                EditorHeavyDocPolicy.clampUtf16Offset(editableText, focusOffset)
+            } else null
+            if (safeSel != null) {
+                mutate { setSelection(safeSel) }
+                published = TextFieldValue(value.text, TextRange(safeSel))
+            }
             doOnPreDraw {
-                val activeLayout = layout
-                if (activeLayout != null && activeLayout.lineCount > 0) {
-                    val line = activeLayout.getLineForOffset(clamped.coerceIn(0, length()))
-                    val maximum = rawMaxScroll(activeLayout)
-                    val targetY = (activeLayout.getLineTop(line) - (height * 0.08f).toInt()).coerceIn(0, maximum)
-                    scrollTo(0, targetY)
-                } else {
-                    forceBringPointIntoView(clamped)
+                suppressEdgeSlide = true
+                try {
+                    val activeLayout = layout
+                    if (activeLayout != null && activeLayout.lineCount > 0) {
+                        val line = activeLayout.getLineForOffset(restoreAnchor.first.coerceIn(0, length()))
+                        val maximum = rawMaxScroll(activeLayout)
+                        val targetY = EditorFastScrollPolicy.restoreScrollY(
+                            anchorStart = restoreAnchor.first,
+                            anchorInlinePx = restoreAnchor.second,
+                            lineTopPx = activeLayout.getLineTop(line),
+                            totalPaddingTopPx = totalPaddingTop,
+                            maxScrollY = maximum,
+                        )
+                        scrollTo(0, targetY)
+                    }
+                    reportViewport()
+                    syncScrollbarState(scrollingOverride = scrollbarState?.dragging == true)
+                } finally {
+                    suppressEdgeSlide = false
+                    edgeSlideBlocked = false
                 }
-                reportViewport()
+            }
+            if (layout == null) requestLayout() else invalidate()
+        } else if (focusOffset != null) {
+            val clamped = EditorHeavyDocPolicy.clampUtf16Offset(editableText, focusOffset)
+            if (!readOnly) {
+                mutate { setSelection(clamped) }
+                published = TextFieldValue(value.text, TextRange(clamped))
+            }
+            doOnPreDraw {
+                suppressEdgeSlide = true
+                try {
+                    val activeLayout = layout
+                    if (activeLayout != null && activeLayout.lineCount > 0) {
+                        val line = activeLayout.getLineForOffset(clamped.coerceIn(0, length()))
+                        val maximum = rawMaxScroll(activeLayout)
+                        val targetY = (activeLayout.getLineTop(line) - (height * 0.08f).toInt()).coerceIn(0, maximum)
+                        scrollTo(0, targetY)
+                    } else if (!readOnly) {
+                        forceBringPointIntoView(clamped)
+                    }
+                    reportViewport()
+                    syncScrollbarState(scrollingOverride = scrollbarState?.dragging == true)
+                } finally {
+                    suppressEdgeSlide = false
+                    edgeSlideBlocked = false
+                }
             }
         } else {
             doOnPreDraw {
-                scrollTo(0, 0)
-                reportViewport()
+                suppressEdgeSlide = true
+                try {
+                    scrollTo(0, 0)
+                    reportViewport()
+                    syncScrollbarState(scrollingOverride = scrollbarState?.dragging == true)
+                } finally {
+                    suppressEdgeSlide = false
+                    edgeSlideBlocked = false
+                }
             }
         }
+        if (layout == null) requestLayout() else invalidate()
         return true
     }
 
@@ -484,9 +494,11 @@ internal class NativeEditor(context: Context) : EditText(context) {
             setText(value.text, BufferType.EDITABLE)
             val buffer = editableText
             buffer.setSpan(compositionObserver, 0, buffer.length, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
-            val sStart = EditorHeavyDocPolicy.clampUtf16Offset(buffer, value.selection.start)
-            val sEnd = EditorHeavyDocPolicy.clampUtf16Offset(buffer, value.selection.end)
-            setSelection(sStart, sEnd)
+            if (!readOnly) {
+                val sStart = EditorHeavyDocPolicy.clampUtf16Offset(buffer, value.selection.start)
+                val sEnd = EditorHeavyDocPolicy.clampUtf16Offset(buffer, value.selection.end)
+                setSelection(sStart, sEnd)
+            }
         }
         textInitialized = true
         textRevision += 1L
@@ -521,13 +533,13 @@ internal class NativeEditor(context: Context) : EditText(context) {
         val rawRange = super.computeVerticalScrollRange()
         val extent = super.computeVerticalScrollExtent()
         val rawScrollY = super.computeVerticalScrollOffset()
-        val key = ScrollRangeKey(textRevision, width, textSize, lineSpacing, sourceMode, heavyMode)
+        val key = ScrollRangeKey(textRevision, width, textSize, lineSpacing, sourceMode)
         if (key != stableScrollRangeKey) {
             stableScrollRangeKey = key
             stableScrollRange = 0
             stableScrollRangeProjected = false
         }
-        val hasProjectionNow = !sourceMode && !heavyMode && projection != null
+        val hasProjectionNow = !sourceMode && projection != null
         if (stableScrollRange <= 0 || (hasProjectionNow && !stableScrollRangeProjected)) {
             if (rawRange > extent) {
                 stableScrollRange = rawRange
@@ -548,6 +560,45 @@ internal class NativeEditor(context: Context) : EditText(context) {
         return resolveStableScrollMetrics().offset
     }
 
+    private fun syncScrollbarState(scrollingOverride: Boolean? = null) {
+        val state = scrollbarState ?: return
+        val activeLayout = layout
+        val maxScroll = if (activeLayout != null) rawMaxScroll(activeLayout) else 0
+        val scrolling = scrollingOverride ?: (touchActive || !overScroller.isFinished || state.dragging)
+        val info = windowInfo
+        if (info != null) {
+            state.updateWindowed(
+                viewportHeightPx = height,
+                rawScrollYPx = scrollY,
+                rawMaxScrollPx = maxScroll,
+                windowStart = info.first,
+                windowEnd = info.second,
+                fullLength = info.third,
+                scrolling = scrolling,
+            )
+        } else {
+            val stable = if (activeLayout != null) resolveStableScrollMetrics() else StableScrollMetrics(0, 0)
+            state.updateSingleWindow(
+                viewportHeightPx = height,
+                rawScrollYPx = scrollY,
+                rawMaxScrollPx = maxScroll,
+                contentRangePx = stable.range,
+                stableOffsetPx = stable.offset,
+                scrolling = scrolling,
+            )
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (ready) syncScrollbarState()
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (ready) syncScrollbarState()
+    }
+
     fun visibleLogicalLineRange(): IntRange? {
         val parsed = analysis ?: return null
         val activeLayout = layout ?: return null
@@ -562,14 +613,6 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     fun setAnalysis(result: EditorAnalysis, media: List<EditorPreview>) {
-        if (heavyMode || result.isHeavy) {
-            projection?.clearAll()
-            projection = null
-            analysis = null
-            previews = emptyList()
-            clearProjection(editableText, SourceRange(0, editableText.length), composition())
-            return
-        }
         if (result.textRevision != textRevision || result.text.length != editableText.length) return
         analysis = result
         previews = media
@@ -578,7 +621,6 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
     /** 滚屏补媒体或主题/图表状态增量刷新：原地合入预览，不重建 ProjectionSpans，不回拉视口。 */
     fun updatePreviews(resultRevision: Long, media: List<EditorPreview>) {
-        if (heavyMode) return
         val parsed = analysis ?: return
         if (parsed.textRevision != resultRevision || parsed.text.length != editableText.length) return
         previews = media
@@ -586,22 +628,17 @@ internal class NativeEditor(context: Context) : EditText(context) {
         val anchor = captureScrollAnchor()
         val changed = activeProjection.updatePreviews(
             nextPreviews = media,
-            selection = selection().range(),
+            selection = if (readOnly) null else selection().range(),
             composition = composition(),
             visibleWindow = computeSpanWindow(),
         )
         if (changed && anchor != null && compensateScrollAnchor(anchor)) {
             reportViewport()
         }
+        syncScrollbarState()
     }
 
     private fun rebuildProjection(keepAnchor: Boolean) {
-        if (heavyMode) {
-            projection?.clearAll()
-            projection = null
-            clearProjection(editableText, SourceRange(0, editableText.length), composition())
-            return
-        }
         val colors = palette ?: return
         val buffer = editableText
         val parsed = analysis?.takeIf { it.textRevision == textRevision && it.text.length == buffer.length }
@@ -636,8 +673,17 @@ internal class NativeEditor(context: Context) : EditText(context) {
         } else if (sourceMode) {
             clearProjection(buffer, SourceRange(0, buffer.length), composition())
         }
-        if (anchor != null) doOnPreDraw { restoreViewport(anchor) }
-        else doOnPreDraw { reportViewport() }
+        if (anchor != null) {
+            doOnPreDraw {
+                restoreViewport(anchor)
+                syncScrollbarState()
+            }
+        } else {
+            doOnPreDraw {
+                reportViewport()
+                syncScrollbarState()
+            }
+        }
     }
 
     private fun computeSpanWindow(): IntRange? {
@@ -653,13 +699,13 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     private fun updateProjection() {
-        if (heavyMode) return
         val window = computeSpanWindow()
         if (window != null) lastScrollWindow = window
         val anchor = if (initialAnchor == null && pendingJump == null) captureScrollAnchor() else null
-        projection?.update(selection().range(), composition(), visibleWindow = window)
+        projection?.update(if (readOnly) null else selection().range(), composition(), visibleWindow = window)
         if (anchor != null) compensateScrollAnchor(anchor)
         applySearch()
+        syncScrollbarState()
     }
 
     fun setSearch(matches: List<SourceRange>, index: Int) {
@@ -700,7 +746,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
     fun find(range: SourceRange) {
         abortFling()
-        if (composition() != null) return
+        if (readOnly || composition() != null) return
         val buffer = editableText
         val start = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.start)
         val end = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.end).coerceAtLeast(start)
@@ -711,7 +757,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
     fun jumpToOffset(offset: Int, onConsumed: () -> Unit) {
         abortFling()
-        if (composition() != null) {
+        if (!readOnly && composition() != null) {
             pendingJump = offset to onConsumed
             return
         }
@@ -719,30 +765,40 @@ internal class NativeEditor(context: Context) : EditText(context) {
         initialAnchor = null
         val buffer = editableText
         val clamped = EditorHeavyDocPolicy.clampUtf16Offset(buffer, offset)
-        requestFocus()
-        setSelection(clamped)
-        publish()
+        if (!readOnly) {
+            requestFocus()
+            setSelection(clamped)
+            publish()
+        }
         updateProjection()
         doOnPreDraw {
-            val activeLayout = layout
-            if (activeLayout != null && activeLayout.lineCount > 0) {
-                val line = activeLayout.getLineForOffset(clamped.coerceIn(0, length()))
-                val maximum = (activeLayout.height - height + totalPaddingTop + totalPaddingBottom).coerceAtLeast(0)
-                val targetY = (activeLayout.getLineTop(line) - (height * 0.08f).toInt()).coerceIn(0, maximum)
-                scrollTo(0, targetY)
-                updateProjection()
-                visibleLogicalLineRange()?.let(onVisibleLinesChanged)
-            } else {
-                forceBringPointIntoView(clamped)
+            suppressEdgeSlide = true
+            try {
+                val activeLayout = layout
+                if (activeLayout != null && activeLayout.lineCount > 0) {
+                    val line = activeLayout.getLineForOffset(clamped.coerceIn(0, length()))
+                    val maximum = rawMaxScroll(activeLayout)
+                    val targetY = (activeLayout.getLineTop(line) - (height * 0.08f).toInt()).coerceIn(0, maximum)
+                    scrollTo(0, targetY)
+                    updateProjection()
+                    visibleLogicalLineRange()?.let(onVisibleLinesChanged)
+                } else if (!readOnly) {
+                    forceBringPointIntoView(clamped)
+                }
+                reportViewport()
+                syncScrollbarState(scrollingOverride = false)
+            } finally {
+                suppressEdgeSlide = false
             }
-            reportViewport()
             onConsumed()
         }
+        if (layout == null) requestLayout() else invalidate()
     }
 
     fun currentSelection(): EditorSelection = selection()
 
     fun openSourceAt(offset: Int) {
+        if (readOnly) return
         abortFling()
         val clamped = EditorHeavyDocPolicy.clampUtf16Offset(editableText, offset)
         // 从模态表格编辑器切回源码时清除输入法残留的 composing 标记（不删除任何字符），确保光标稳定落到表首。
@@ -754,7 +810,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     fun format(action: MarkdownFormatAction) {
-        if (!markdown || composition() != null) return
+        if (readOnly || !markdown || composition() != null) return
         val selection = selection().range()
         val fullText = currentTextCached()
         val window = EditorHeavyDocPolicy.sliceFormatContextWindow(fullText, selection.start, selection.end)
@@ -781,7 +837,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     fun applyAsyncFormatResult(expectedRevision: Long, result: MappedFormatResult) {
-        if (expectedRevision != textRevision || composition() != null) return
+        if (readOnly || expectedRevision != textRevision || composition() != null) return
         if (result.replaceStart < 0 || result.replaceStart + result.replaceLength > length()) return
         replace(
             SourceRange(result.replaceStart, result.replaceStart + result.replaceLength),
@@ -791,7 +847,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     fun replace(range: SourceRange, replacement: String, selection: EditorSelection = EditorSelection(range.start + replacement.length)) {
-        if (composition() != null || range.end > length()) return
+        if (readOnly || composition() != null || range.end > length()) return
         publish()
         replaceRaw(range, replacement, selection)
         publish(typing = false)
@@ -804,7 +860,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
             val end = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.end).coerceAtLeast(start)
             buffer.replace(start, end, replacement)
             textInitialized = true
-        textRevision += 1L
+            textRevision += 1L
             clearChangedLines(buffer, SourceRange(start, start + replacement.length), null)
             val selStart = EditorHeavyDocPolicy.clampUtf16Offset(buffer, selection.start)
             val selEnd = EditorHeavyDocPolicy.clampUtf16Offset(buffer, selection.end)
@@ -814,8 +870,8 @@ internal class NativeEditor(context: Context) : EditText(context) {
         searchDirty = true
     }
 
-    fun undo(): Boolean = applyHistory(undo = true)
-    fun redo(): Boolean = applyHistory(undo = false)
+    fun undo(): Boolean = if (readOnly) false else applyHistory(undo = true)
+    fun redo(): Boolean = if (readOnly) false else applyHistory(undo = false)
 
     private fun applyHistory(undo: Boolean): Boolean {
         if (composition() != null) return false
@@ -828,24 +884,46 @@ internal class NativeEditor(context: Context) : EditText(context) {
         return true
     }
 
-    override fun onTextContextMenuItem(id: Int): Boolean = when (id) {
-        android.R.id.undo -> undo()
-        android.R.id.redo -> redo()
-        else -> super.onTextContextMenuItem(id)
+    override fun onTextContextMenuItem(id: Int): Boolean {
+        if (readOnly && (
+                id == android.R.id.cut ||
+                    id == android.R.id.paste ||
+                    id == android.R.id.pasteAsPlainText ||
+                    id == android.R.id.undo ||
+                    id == android.R.id.redo
+                )
+        ) {
+            return false
+        }
+        return when (id) {
+            android.R.id.undo -> undo()
+            android.R.id.redo -> redo()
+            else -> super.onTextContextMenuItem(id)
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (readOnly) {
+            return super.onKeyDown(keyCode, event)
+        }
         if (!touchActive) revealCaretOnNextPreDraw = true
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean = when {
+        readOnly && event.isCtrlPressed && (
+            keyCode == KeyEvent.KEYCODE_Z ||
+                keyCode == KeyEvent.KEYCODE_Y ||
+                keyCode == KeyEvent.KEYCODE_V ||
+                keyCode == KeyEvent.KEYCODE_X
+            ) -> false
         event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Z -> if (event.isShiftPressed) redo() else undo()
         event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Y -> redo()
         else -> super.onKeyShortcut(keyCode, event)
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        if (readOnly) return null
         val base = super.onCreateInputConnection(outAttrs) ?: return null
         return object : InputConnectionWrapper(base, false) {
             override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean = duringInput {
@@ -857,7 +935,6 @@ internal class NativeEditor(context: Context) : EditText(context) {
             }
 
             override fun finishComposingText(): Boolean = duringInput { super.finishComposingText() }
-
         }
     }
 
@@ -874,11 +951,11 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
     override fun onSelectionChanged(selStart: Int, selEnd: Int) {
         super.onSelectionChanged(selStart, selEnd)
-        schedulePublish()
+        if (!readOnly) schedulePublish()
     }
 
     override fun bringPointIntoView(offset: Int): Boolean {
-        if (touchActive) return false
+        if (readOnly || touchActive) return false
         if (!allowBringPointIntoView && !revealCaretOnNextPreDraw) return false
         revealCaretOnNextPreDraw = false
         return super.bringPointIntoView(offset)
@@ -899,29 +976,50 @@ internal class NativeEditor(context: Context) : EditText(context) {
         if (!ready || compensatingScroll) return
         if (touchActive) revealCaretOnNextPreDraw = false
         reportViewport()
-        if (!heavyMode) {
-            val window = computeSpanWindow()
-            if (window != null && !window.isEmpty()) {
-                val movedFar = lastScrollWindow.isEmpty() ||
-                    window.first < lastScrollWindow.first - 15 ||
-                    window.last > lastScrollWindow.last + 15 ||
-                    (window.first - lastScrollWindow.first) > 30 ||
-                    (lastScrollWindow.last - window.last) > 30
-                if (movedFar) {
-                    lastScrollWindow = window
-                    val anchor = captureScrollAnchor()
-                    projection?.update(selection().range(), composition(), visibleWindow = window)
-                    if (anchor != null && compensateScrollAnchor(anchor)) {
-                        reportViewport()
+        syncScrollbarState()
+        val window = computeSpanWindow()
+        if (window != null && !window.isEmpty()) {
+            val movedFar = lastScrollWindow.isEmpty() ||
+                window.first < lastScrollWindow.first - 15 ||
+                window.last > lastScrollWindow.last + 15 ||
+                (window.first - lastScrollWindow.first) > 30 ||
+                (lastScrollWindow.last - window.last) > 30
+            if (movedFar) {
+                lastScrollWindow = window
+                val anchor = captureScrollAnchor()
+                projection?.update(if (readOnly) null else selection().range(), composition(), visibleWindow = window)
+                if (anchor != null && compensateScrollAnchor(anchor)) {
+                    reportViewport()
+                    syncScrollbarState()
+                }
+                visibleLogicalLineRange()?.let(onVisibleLinesChanged)
+            }
+        }
+        val info = windowInfo
+        val deltaY = t - oldt
+        if (info != null && !suppressEdgeSlide && !edgeSlideBlocked && deltaY != 0 &&
+            !isComposing() && !selectionChangedDuringDrag && scrollbarState?.dragging != true
+        ) {
+            val activeLayout = layout
+            val maxScroll = if (activeLayout != null) rawMaxScroll(activeLayout) else 0
+            val edgeThreshold = maxOf((height * 0.30f).toInt(), (140f * displayDensity).roundToInt())
+            val nearBottom = info.second < info.third && deltaY > 0 && maxScroll > 0 && t >= maxScroll - edgeThreshold
+            val nearTop = info.first > 0 && deltaY < 0 && t <= edgeThreshold
+            if (nearBottom || nearTop) {
+                val anchor = viewport()
+                if (anchor != null) {
+                    val triggered = onNearEdge?.invoke(nearBottom, anchor.first, anchor.second) == true
+                    if (triggered) {
+                        edgeSlideBlocked = true
+                        abortFling()
                     }
-                    visibleLogicalLineRange()?.let(onVisibleLinesChanged)
                 }
             }
         }
     }
 
     fun publish(typing: Boolean = true, record: Boolean = true) {
-        if (!ready || mutating) return
+        if (readOnly || !ready || mutating) return
         val snapshot = snapshot()
         val old = published
         val textChanged = cachedTextRevision != -1L && snapshot.text !== old.text && snapshot.text != old.text
@@ -961,12 +1059,12 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     private fun reportHistory() {
-        val enabled = composition() == null
+        val enabled = !readOnly && composition() == null
         onHistory(enabled && history.canUndo, enabled && history.canRedo)
     }
 
     private fun schedulePublish() {
-        if (!ready || scheduled || mutating) return
+        if (readOnly || !ready || scheduled || mutating) return
         scheduled = true
         post {
             scheduled = false
@@ -1012,7 +1110,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     private fun compensateScrollAnchor(anchor: Pair<Int, Int>): Boolean {
-        if (scrollbarDragging || scrollY == 0) return false
+        if (scrollbarState?.dragging == true || scrollY == 0) return false
         val activeLayout = layout ?: return false
         if (activeLayout.lineCount <= 0) return false
         val newLine = activeLayout.getLineForOffset(anchor.first.coerceIn(0, length()))
@@ -1054,16 +1152,21 @@ internal class NativeEditor(context: Context) : EditText(context) {
         val line = activeLayout.getLineForOffset(anchor.first.coerceIn(0, length()))
             .coerceIn(0, activeLayout.lineCount - 1)
         val maximum = rawMaxScroll(activeLayout)
-        scrollTo(
-            0,
-            EditorFastScrollPolicy.restoreScrollY(
-                anchorStart = anchor.first,
-                anchorInlinePx = anchor.second,
-                lineTopPx = activeLayout.getLineTop(line),
-                totalPaddingTopPx = totalPaddingTop,
-                maxScrollY = maximum,
-            ),
-        )
+        suppressEdgeSlide = true
+        try {
+            scrollTo(
+                0,
+                EditorFastScrollPolicy.restoreScrollY(
+                    anchorStart = anchor.first,
+                    anchorInlinePx = anchor.second,
+                    lineTopPx = activeLayout.getLineTop(line),
+                    totalPaddingTopPx = totalPaddingTop,
+                    maxScrollY = maximum,
+                ),
+            )
+        } finally {
+            suppressEdgeSlide = false
+        }
         reportViewport()
     }
 
@@ -1073,7 +1176,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
     override fun onDraw(canvas: Canvas) {
         val activeLayout = layout
-        if (!heavyMode && activeLayout != null && text is Spanned) {
+        if (!sourceMode && activeLayout != null && text is Spanned) {
             val clipTopY = (scrollY - totalPaddingTop).coerceAtLeast(0)
             val clipBottomY = (clipTopY + height).coerceAtLeast(clipTopY)
             drawInlineBackgrounds(
@@ -1115,7 +1218,9 @@ internal class NativeEditor(context: Context) : EditText(context) {
             if (nextY != desiredY || overScroller.isFinished) {
                 if (nextY != desiredY) overScroller.abortAnimation()
                 flingAnchorOffsetPx = 0
+                syncScrollbarState(scrollingOverride = touchActive || scrollbarState?.dragging == true)
             } else {
+                syncScrollbarState(scrollingOverride = true)
                 postInvalidateOnAnimation()
             }
         } else {
@@ -1128,34 +1233,8 @@ internal class NativeEditor(context: Context) : EditText(context) {
         abortFling()
         velocityTracker?.recycle()
         velocityTracker = null
-        setScrollbarActive(false)
+        scrollbarState?.setScrolling(false)
         super.onDetachedFromWindow()
-    }
-
-    private fun setScrollbarActive(active: Boolean) {
-        if (scrollbarAppliedActive == active) return
-        val baseColor = palette?.mutedArgb ?: currentTextColor
-        applyHortusVerticalScrollbar(this, baseColor, displayDensity, active = active)
-        scrollbarAppliedColor = baseColor
-        scrollbarAppliedDensity = displayDensity
-        scrollbarAppliedActive = active
-        awakenScrollBars()
-        invalidate()
-    }
-
-    private fun currentScrollbarMetrics(maxScrollY: Int): ScrollbarMetrics {
-        if (maxScrollY <= 0 || height <= 0) return ScrollbarMetrics(false, 0f, 0f, 0f, 0f)
-        val stable = resolveStableScrollMetrics()
-        val extent = super.computeVerticalScrollExtent().coerceAtLeast(1)
-        val vertPadPx = SCROLLBAR_VERTICAL_PADDING_DP * displayDensity
-        val minThumbPx = SCROLLBAR_MIN_THUMB_HEIGHT_DP * displayDensity
-        return computeScrollbarMetrics(
-            viewportSizePx = height.toFloat(),
-            contentSizePx = maxOf(stable.range, extent + maxScrollY).toFloat(),
-            scrollOffsetPx = stable.offset.toFloat(),
-            minThumbSizePx = minThumbPx,
-            verticalPaddingPx = vertPadPx,
-        )
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -1164,6 +1243,14 @@ internal class NativeEditor(context: Context) : EditText(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (isFlingRunning()) abortFling()
+                val canScrollForBar = maxScroll > 0 || (windowInfo?.let { it.first > 0 || it.second < it.third } == true)
+                val touchTargetPx = SCROLLBAR_TOUCH_TARGET_WIDTH_DP * displayDensity.coerceAtLeast(1f)
+                // 将右缘 20 dp 滚动条热区交还外层 Compose VerticalScrollbar，绝不移光标或唤起软键盘。
+                if (canScrollForBar && event.x >= width - touchTargetPx) {
+                    touchActive = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return false
+                }
                 touchActive = true
                 revealCaretOnNextPreDraw = false
                 parent?.requestDisallowInterceptTouchEvent(true)
@@ -1173,47 +1260,12 @@ internal class NativeEditor(context: Context) : EditText(context) {
                 touchMovedPastSlop = false
                 selectionAtDown = selection()
                 selectionChangedDuringDrag = false
-                touchedReplacement = null
-                if (EditorFastScrollPolicy.isInRightEdgeHotZone(event.x, width, displayDensity, maxScroll)) {
-                    val metrics = currentScrollbarMetrics(maxScroll)
-                    val vertPadPx = SCROLLBAR_VERTICAL_PADDING_DP * displayDensity
-                    val hitSlopPx = SCROLLBAR_THUMB_HIT_SLOP_DP * displayDensity
-                    val dragStart = EditorFastScrollPolicy.beginScrollbarDrag(
-                        pointerYPx = event.y,
-                        metrics = metrics,
-                        verticalPaddingPx = vertPadPx,
-                        thumbHitSlopPx = hitSlopPx,
-                        currentScrollY = scrollY,
-                        maxScrollY = maxScroll,
-                    )
-                    if (dragStart != null) {
-                        scrollbarDragging = true
-                        scrollbarGrabOffsetPx = dragStart.grabOffsetPx
-                        scrollbarMaxThumbOffsetPx = metrics.maxThumbOffsetPx
-                        setScrollbarActive(true)
-                        if (!dragStart.onThumb) {
-                            scrollTo(scrollX, dragStart.initialScrollY)
-                        }
-                        return true
-                    }
-                }
-                touchedReplacement = replacementAt(event.x, event.y)
+                touchedReplacement = if (readOnly) null else replacementAt(event.x, event.y)
                 velocityTracker?.clear() ?: run { velocityTracker = VelocityTracker.obtain() }
                 velocityTracker?.addMovement(event)
+                syncScrollbarState(scrollingOverride = true)
             }
             MotionEvent.ACTION_MOVE -> {
-                if (scrollbarDragging) {
-                    val targetY = EditorFastScrollPolicy.mapScrollbarDragScrollY(
-                        pointerYPx = event.y,
-                        grabOffsetPx = scrollbarGrabOffsetPx,
-                        verticalPaddingPx = SCROLLBAR_VERTICAL_PADDING_DP * displayDensity,
-                        maxThumbOffsetPx = scrollbarMaxThumbOffsetPx,
-                        maxScrollY = maxScroll,
-                    )
-                    if (targetY != scrollY) scrollTo(scrollX, targetY)
-                    awakenScrollBars()
-                    return true
-                }
                 touchActive = true
                 parent?.requestDisallowInterceptTouchEvent(true)
                 if (abs(event.y - touch.second) >= viewConfig.scaledTouchSlop) {
@@ -1222,29 +1274,12 @@ internal class NativeEditor(context: Context) : EditText(context) {
                 velocityTracker?.addMovement(event)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (scrollbarDragging) {
-                    if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        val targetY = EditorFastScrollPolicy.mapScrollbarDragScrollY(
-                            pointerYPx = event.y,
-                            grabOffsetPx = scrollbarGrabOffsetPx,
-                            verticalPaddingPx = SCROLLBAR_VERTICAL_PADDING_DP * displayDensity,
-                            maxThumbOffsetPx = scrollbarMaxThumbOffsetPx,
-                            maxScrollY = maxScroll,
-                        )
-                        if (targetY != scrollY) scrollTo(scrollX, targetY)
-                    }
-                    scrollbarDragging = false
-                    setScrollbarActive(false)
-                    touchActive = false
-                    parent?.requestDisallowInterceptTouchEvent(false)
-                    return true
-                }
                 touchActive = false
                 parent?.requestDisallowInterceptTouchEvent(false)
                 velocityTracker?.addMovement(event)
             }
         }
-        val isTapCandidate = event.actionMasked == MotionEvent.ACTION_UP &&
+        val isTapCandidate = !readOnly && event.actionMasked == MotionEvent.ACTION_UP &&
             event.eventTime - touchStart < ViewConfiguration.getLongPressTimeout() &&
             composition() == null && !hasSelection() &&
             abs(event.x - touch.first) + abs(event.y - touch.second) < 12 * resources.displayMetrics.density
@@ -1288,6 +1323,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
         if (event.actionMasked == MotionEvent.ACTION_UP) {
             val tracker = velocityTracker
             velocityTracker = null
+            var startedFling = false
             if (tracker != null) {
                 tracker.computeCurrentVelocity(1000, viewConfig.scaledMaximumFlingVelocity.toFloat())
                 val startVelocityY = EditorFastScrollPolicy.computeFlingVelocityY(
@@ -1295,7 +1331,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
                     minFlingVelocity = viewConfig.scaledMinimumFlingVelocity,
                     maxFlingVelocity = viewConfig.scaledMaximumFlingVelocity,
                     scrolledVertically = touchMovedPastSlop && abs(scrollY - downScrollY) > 0,
-                    isScrollbarDragging = scrollbarDragging,
+                    isScrollbarDragging = scrollbarState?.dragging == true,
                     isSelectionDrag = selectionChangedDuringDrag,
                     maxScrollY = maxScroll,
                 )
@@ -1305,12 +1341,15 @@ internal class NativeEditor(context: Context) : EditText(context) {
                     flingStartScrollY = scrollY
                     flingCount += 1L
                     overScroller.fling(0, scrollY, 0, startVelocityY, 0, 0, 0, maxScroll)
+                    startedFling = true
                     postInvalidateOnAnimation()
                 }
             }
+            syncScrollbarState(scrollingOverride = startedFling)
         } else if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
             velocityTracker?.recycle()
             velocityTracker = null
+            syncScrollbarState(scrollingOverride = false)
         }
         return handled
     }

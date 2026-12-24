@@ -298,29 +298,63 @@ internal fun forEachInlineBackgroundPill(
         for (line in spanFirstLine..spanLastLine) {
             val lineStart = layout.getLineStart(line)
             val lineEnd = layout.getLineEnd(line)
+            val lineVisibleEnd = layout.getLineVisibleEnd(line)
             val segStart = max(clampedStart, lineStart)
-            var segEnd = min(clampedEnd, lineEnd)
-            while (segEnd > segStart && (text[segEnd - 1] == '\n' || text[segEnd - 1] == '\r')) {
-                segEnd--
+            val visSegEnd = min(clampedEnd, lineVisibleEnd)
+            if (visSegEnd <= segStart) continue
+            val segLeft: Float
+            val segRight: Float
+            if (visSegEnd < lineEnd) {
+                scratchPath.reset()
+                layout.getSelectionPath(segStart, visSegEnd, scratchPath)
+                if (scratchPath.isEmpty) continue
+                scratchPath.computeBounds(scratchRect, true)
+                if (scratchRect.width() <= 0.5f) continue
+                segLeft = scratchRect.left
+                segRight = scratchRect.right
+            } else {
+                // visSegEnd == lineEnd 时紧贴软折行末尾，传入 lineEnd 会让 getSelectionPath 跨入下一行整宽涂满。
+                val lastCharStart = if (visSegEnd - 2 >= segStart &&
+                    Character.isLowSurrogate(text[visSegEnd - 1]) &&
+                    Character.isHighSurrogate(text[visSegEnd - 2])
+                ) {
+                    visSegEnd - 2
+                } else {
+                    visSegEnd - 1
+                }
+                val lastStartX = layout.getPrimaryHorizontal(lastCharStart)
+                val lastEdgeX = if (layout.isRtlCharAt(lastCharStart)) {
+                    layout.getLineLeft(line)
+                } else {
+                    layout.getLineRight(line)
+                }
+                var left = min(lastStartX, lastEdgeX)
+                var right = max(lastStartX, lastEdgeX)
+                if (lastCharStart > segStart) {
+                    scratchPath.reset()
+                    layout.getSelectionPath(segStart, lastCharStart, scratchPath)
+                    if (!scratchPath.isEmpty) {
+                        scratchPath.computeBounds(scratchRect, true)
+                        left = min(left, scratchRect.left)
+                        right = max(right, scratchRect.right)
+                    }
+                }
+                if (right - left <= 0.5f) continue
+                segLeft = left
+                segRight = right
             }
-            if (segEnd <= segStart) continue
-            scratchPath.reset()
-            layout.getSelectionPath(segStart, segEnd, scratchPath)
-            if (scratchPath.isEmpty) continue
-            scratchPath.computeBounds(scratchRect, true)
-            if (scratchRect.width() <= 0.5f) continue
             scratchPaint.set(layout.paint)
-            val metricSpans = spanned.getSpans(segStart, segEnd, MetricAffectingSpan::class.java)
+            val metricSpans = spanned.getSpans(segStart, visSegEnd, MetricAffectingSpan::class.java)
             for (ms in metricSpans) {
                 if (ms is ReplacementSpan) continue
-                if (spanned.getSpanStart(ms) <= segStart && spanned.getSpanEnd(ms) >= segEnd) {
+                if (spanned.getSpanStart(ms) <= segStart && spanned.getSpanEnd(ms) >= visSegEnd) {
                     ms.updateMeasureState(scratchPaint)
                 }
             }
             val fm = scratchPaint.fontMetrics
             val bounds = ReaderTypographyMetrics.computeInlinePillBounds(
-                leftPx = scratchRect.left,
-                rightPx = scratchRect.right,
+                leftPx = segLeft,
+                rightPx = segRight,
                 baselinePx = layout.getLineBaseline(line).toFloat(),
                 glyphAscentPx = fm.ascent,
                 glyphDescentPx = fm.descent,

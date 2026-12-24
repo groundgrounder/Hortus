@@ -116,6 +116,7 @@ internal class HortusServices(context: Context) : AutoCloseable {
     ): DocumentRepository = DocumentRepository(
         context = appContext,
         openDocumentSession = { root, path -> withWorkspace { it.openDocument(root, path) } },
+        openMemoryDocumentSession = { vault, path, text -> withWorkspace { it.openMemoryDocument(vault, path, text) } },
         vaultKnowledgeMarkup = vaultRepository::knowledgeMarkup,
         onSavedContent = vaultRepository::upsertNoteContent,
         onContentMutated = onMutated,

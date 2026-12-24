@@ -145,15 +145,21 @@ internal class EditorSessionController(
         }
     }
 
-    fun relocateWindow(sessionId: Long, targetFullOffset: Int): EditorWindowState? {
+    fun relocateWindow(
+        sessionId: Long,
+        targetFullOffset: Int,
+        centerBias: Float = 0.25f,
+        preserveSelectionFullOffset: Int? = null,
+    ): EditorWindowState? {
         val current = _editState.value
         if (!current.active || current.sessionId != sessionId || current.field.composition != null) return null
         val (win, windowText, dirty) = synchronized(bufferLock) {
             val buf = windowedBuffer ?: return null
-            val next = buf.relocateToOffset(targetFullOffset)
+            val next = buf.relocateToOffset(targetFullOffset, centerBias = centerBias)
             Triple(next, buf.currentWindowText, buf.isDirty)
         }
-        val localOffset = (targetFullOffset - win.windowStart).coerceIn(0, windowText.length)
+        val desiredSelection = preserveSelectionFullOffset ?: targetFullOffset
+        val localOffset = (desiredSelection - win.windowStart).coerceIn(0, windowText.length)
         _editState.value = current.copy(
             field = TextFieldValue(windowText, TextRange(localOffset)),
             externalTextVersion = current.externalTextVersion + 1,
