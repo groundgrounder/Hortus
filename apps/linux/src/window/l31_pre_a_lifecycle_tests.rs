@@ -7,7 +7,7 @@
 
 use crate::core::cli::{encode_local_file_uri, parse_open_target};
 use crate::core::{CliOptions, ColorSchemeChoice, PanelRegion, StaticToolKind};
-use crate::platform::style::run_on_gtk_test_thread;
+use crate::platform::style::{ensure_virtual_screen_for_gtk_tests, run_on_gtk_test_thread};
 use crate::services::ui_prefs::{
     AgentChoices, load_agent_choices, load_show_format_toolbar_from, save_agent_choices,
     save_show_format_toolbar_to, should_block_automation_config_write,
@@ -1913,6 +1913,12 @@ fn f12_standalone_initial_load_window_reconcile_and_poll_fallback() {
 #[test]
 fn f13_f14_real_startup_entry_points_off_main_fonts_and_single_shared_registry() {
     if std::env::var_os("HORTUS_TEST_F13_SUBPROC").is_none() {
+        if !ensure_virtual_screen_for_gtk_tests() {
+            eprintln!(
+                "skipping f13_f14_real_startup_entry_points_off_main_fonts_and_single_shared_registry: headless environment without DISPLAY/WAYLAND_DISPLAY"
+            );
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("cfg");
         let cache = tmp.path().join("cache");
