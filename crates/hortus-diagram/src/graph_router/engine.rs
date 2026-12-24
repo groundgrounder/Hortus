@@ -52,12 +52,34 @@ fn effective_y_bounds(
     let flexible_labeled = edge.label.is_some()
         && edge.from_port.fixed_side().is_none()
         && edge.to_port.fixed_side().is_none();
-    if edge.from == edge.to || (!auto_ports && !flexible_labeled) {
-        return None;
-    }
     let from = nodes[edge.from].rect;
     let to = nodes[edge.to].rect;
     if contains(from, to) || contains(to, from) {
+        return None;
+    }
+    // 同带相邻列正向 Right -> Left 固定端口边限制在起止卡片纵向包络内，防止窄列隙反绕整列外围。
+    if from_side == PortSide::Right
+        && to_side == PortSide::Left
+        && matches!(edge.from_port, PortRule::FixedAt { .. })
+        && matches!(edge.to_port, PortRule::FixedAt { .. })
+        && to.x >= from.x + from.width - 1.0
+    {
+        let has_between = nodes.iter().enumerate().any(|(i, n)| {
+            i != edge.from
+                && i != edge.to
+                && !n.container
+                && n.rect.x >= from.x + from.width - 1.0
+                && n.rect.x + n.rect.width <= to.x + 1.0
+        });
+        if !has_between {
+            return Some((
+                from.y.min(to.y) - 0.5,
+                (from.y + from.height).max(to.y + to.height) + 0.5,
+                ENVELOPE_EXCURSION,
+            ));
+        }
+    }
+    if edge.from == edge.to || (!auto_ports && !flexible_labeled) {
         return None;
     }
     if to.y >= from.y + from.height + 4.0 {
@@ -308,11 +330,45 @@ impl Score {
     }
 }
 
+/// 构造绕远惩罚包围盒：流程图（`include_endpoint_rects`）下至少包含起止非容器卡片外廓，
+/// 消除宽卡片合法绕行自身侧边时的伪绕远重罚。
+fn detour_area(
+    nodes: &[RouteNode],
+    edge: &RouteEdge,
+    a: Point,
+    b: Point,
+    slack: f64,
+    include_endpoint_rects: bool,
+) -> Rect {
+    let mut x0 = a.x.min(b.x);
+    let mut y0 = a.y.min(b.y);
+    let mut x1 = a.x.max(b.x);
+    let mut y1 = a.y.max(b.y);
+    if include_endpoint_rects {
+        for index in [edge.from, edge.to] {
+            let node = nodes[index];
+            if !node.container {
+                x0 = x0.min(node.rect.x);
+                y0 = y0.min(node.rect.y);
+                x1 = x1.max(node.rect.x + node.rect.width);
+                y1 = y1.max(node.rect.y + node.rect.height);
+            }
+        }
+    }
+    Rect {
+        x: x0 - slack,
+        y: y0 - slack,
+        width: (x1 - x0) + slack * 2.0,
+        height: (y1 - y0) + slack * 2.0,
+    }
+}
+
 struct Context<'a> {
     request: &'a GeometricRequest<'a>,
     ports: &'a [Vec<(Port, Port)>],
     label_obstacles: &'a [Rect],
     cards: &'a [Rect],
+    include_endpoint_rects: bool,
 }
 
 // 在撤下自身占用和标签后，从实际折线重算。搜索代价不参与拆线决策。
@@ -392,12 +448,14 @@ impl Context<'_> {
         } else {
             DETOUR_SLACK
         };
-        let area = Rect {
-            x: points[0].x.min(points[last].x) - slack,
-            y: points[0].y.min(points[last].y) - slack,
-            width: (points[0].x - points[last].x).abs() + 2.0 * slack,
-            height: (points[0].y - points[last].y).abs() + 2.0 * slack,
-        };
+        let area = detour_area(
+            nodes,
+            edge,
+            points[0],
+            points[last],
+            slack,
+            self.include_endpoint_rects,
+        );
         let y_bounds = effective_y_bounds(nodes, edge, from, to);
         let mut conflict = grid.path_penalty(&path.cells, grid.owner(index), y_bounds);
         let label_miss = self.label_miss(index, points);
@@ -493,6 +551,7 @@ pub(crate) fn route_with_clearance(
         ports: &ports,
         label_obstacles: &label_obstacles,
         cards: &cards,
+        include_endpoint_rects: clearance == 0.0,
     };
     let mut scratch = Scratch::default();
     let mut routes: Vec<Routed> = vec![Routed::default(); edges.len()];
@@ -1560,12 +1619,14 @@ fn route_edge(
                 exempt,
                 owner,
                 allow_hard,
-                detour_box: Rect {
-                    x: source.stub.x.min(target.stub.x) - slack,
-                    y: source.stub.y.min(target.stub.y) - slack,
-                    width: (source.stub.x - target.stub.x).abs() + slack * 2.0,
-                    height: (source.stub.y - target.stub.y).abs() + slack * 2.0,
-                },
+                detour_box: detour_area(
+                    nodes,
+                    edge,
+                    source.stub,
+                    target.stub,
+                    slack,
+                    context.include_endpoint_rects,
+                ),
                 y_bounds,
                 cutoff: astar_cutoff,
             };
@@ -1858,6 +1919,7 @@ mod tests {
             ports: &ports,
             label_obstacles: &[],
             cards: &[],
+            include_endpoint_rects: true,
         };
         let mut grid = Grid::new(&request, &ports, metrics);
         let path = |grid: &Grid, points: Vec<Point>| Routed {

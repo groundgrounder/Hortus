@@ -933,8 +933,8 @@ fn with_lanes(values: &[f64], lanes: usize, spacing: f64) -> Vec<f64> {
         let count = if gap >= spacing * 2.0 {
             let fit = ((gap / spacing).floor() as usize).saturating_sub(1).max(1);
             lanes.min(fit)
-        } else if lanes >= 2 && gap >= CLOSE_GAP * 2.0 - 0.1 {
-            // 中等窄缝（如 8..14px）插入一条中线，供多汇入边无交叉并行通过。
+        } else if lanes >= 1 && gap >= CLOSE_GAP * 2.0 - 0.1 {
+            // 中等窄缝（如 8..14px）保底插入一条中线，避免降档后多扇出/多汇入边退化为双轨死锁。
             1
         } else {
             0

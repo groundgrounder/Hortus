@@ -477,34 +477,116 @@ pub(super) fn compute_ends(
             ),
         ));
     }
-    // 同列向右汇入时，长边须包住所有同向短边。将源短段延伸到
-    // 最内侧通道之外，避免等长的居中折线抢占后续边唯一的通道。
+    // 同列向右多汇入或多扇出时，外侧长边须包住所有同向内侧短边。按嵌套深度
+    // 将源短段错开到不越过对端短段的平行车道，避免等长折线抢占后续边唯一通道。
     if lr_bands.is_some() {
-        for (index, edge) in graph.edges.iter().enumerate() {
-            if edge_sides[index] != (false, true, false, false) || !accepted[index] {
-                continue;
+        let same_column = |a: Rect, b: Rect| a.x < b.x + b.width && b.x < a.x + a.width;
+        let orig_stubs: Vec<(f64, f64)> = ends
+            .iter()
+            .map(|((_, stub), (_, end))| (stub.x, end.x))
+            .collect();
+        let right_edges: Vec<usize> = (0..graph.edges.len())
+            .filter(|&i| edge_sides[i] == (false, true, false, false) && accepted[i])
+            .collect();
+        let nesting_depth = |index: usize,
+                             peers: &[(usize, bool)],
+                             outgoing_group: bool|
+         -> usize {
+            let ((source, _), (target, _)) = ends[index];
+            let dir = target.y - source.y;
+            if dir.abs() < 0.001 {
+                return 0;
             }
-            let ((source, stub), (target, end)) = ends[index];
-            let inner = port_groups[&(edge.to, false, false)]
+            let src_rect = nodes[graph.edges[index].from].0;
+            let dst_rect = nodes[graph.edges[index].to].0;
+            let candidates: Vec<usize> = peers
                 .iter()
-                .filter(|&&(_, out)| !out)
-                .filter(|&&(i, _)| {
+                .filter(|&&(_, out)| out == outgoing_group)
+                .map(|&(i, _)| i)
+                .filter(|&i| {
+                    if edge_sides[i] != (false, true, false, false) || !accepted[i] {
+                        return false;
+                    }
                     let ((a, _), (b, _)) = ends[i];
-                    (a.x - source.x).abs() < 0.001
-                        && (a.y - source.y) * (target.y - a.y) > 0.0
-                        && (b.y - target.y) * (target.y - source.y) > 0.0
-                        && (b.y - a.y) * (target.y - source.y) > 0.0
+                    let same_col = if outgoing_group {
+                        same_column(dst_rect, nodes[graph.edges[i].to].0)
+                    } else {
+                        same_column(src_rect, nodes[graph.edges[i].from].0)
+                    };
+                    same_col && (b.y - a.y) * dir > 0.0
                 })
-                .count();
-            let lane = stub.x + inner as f64 * super::grid::CLOSE_GAP;
+                .collect();
+            fn depth_of(
+                cur: usize,
+                dir: f64,
+                ends: &[Ends],
+                candidates: &[usize],
+                outgoing_group: bool,
+                memo: &mut BTreeMap<usize, usize>,
+                visiting: &mut Vec<usize>,
+            ) -> usize {
+                if let Some(&d) = memo.get(&cur) {
+                    return d;
+                }
+                if visiting.contains(&cur) {
+                    return 0;
+                }
+                visiting.push(cur);
+                let ((cs, _), (ct, _)) = ends[cur];
+                let sign = dir.signum();
+                let mut best = 0usize;
+                for &i in candidates {
+                    if i == cur {
+                        continue;
+                    }
+                    let ((a, _), (b, _)) = ends[i];
+                    let overlap = if outgoing_group {
+                        (ct.y - a.y) * sign > -super::grid::CLOSE_GAP
+                    } else {
+                        (ct.y - a.y) * dir > 0.0
+                    };
+                    if (a.y - cs.y) * dir > 0.0 && overlap && (b.y - ct.y) * dir > 0.0 {
+                        best = best.max(
+                            1 + depth_of(i, dir, ends, candidates, outgoing_group, memo, visiting),
+                        );
+                    }
+                }
+                visiting.pop();
+                memo.insert(cur, best);
+                best
+            }
+            let mut memo = BTreeMap::new();
+            let mut visiting = Vec::new();
+            depth_of(
+                index,
+                dir,
+                &ends,
+                &candidates,
+                outgoing_group,
+                &mut memo,
+                &mut visiting,
+            )
+        };
+        let mut stub_updates = Vec::new();
+        for index in right_edges {
+            let edge = &graph.edges[index];
+            let ((_, stub), _) = ends[index];
+            let (orig_stub_x, orig_end_x) = orig_stubs[index];
+            let sink_depth = nesting_depth(index, &port_groups[&(edge.to, false, false)], false);
+            let source_depth = nesting_depth(index, &port_groups[&(edge.from, false, true)], true);
+            let inner = sink_depth.max(source_depth);
+            let lane = orig_stub_x + inner as f64 * super::grid::CLOSE_GAP;
             if inner > 0
-                && lane <= end.x + 0.001
+                && lane <= orig_end_x + 0.001
                 && nodes.iter().enumerate().all(|(i, (r, _))| {
                     i == edge.from || !segment_intersects(stub, Point { x: lane, y: stub.y }, *r)
                 })
             {
-                ends[index].0.1.x = lane;
+                stub_updates.push((index, lane));
             }
+        }
+        for (index, lane) in stub_updates {
+            ends[index].0.1.x = lane;
         }
     }
     ends
