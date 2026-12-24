@@ -12,6 +12,7 @@ android = true
 [crates.hortus_ffi.bindings.kotlin.rename]
 "VaultHandle.close" = "stop_watching"
 "StandaloneFileWatchHandle.close" = "stop_watching"
+"ApiAgentSessionHandle.close" = "close_session"
 "MathFailure.Parse.message" = "detail"
 "MathFailure.ResourceLimit.message" = "detail"
 "MathFailure.Panic.message" = "detail"
