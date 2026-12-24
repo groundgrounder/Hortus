@@ -119,7 +119,7 @@ BUILD_TOOLS_DIR="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -typ
 APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
 ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
 
-# 2. 隔离后台无窗模拟器生命周期管理
+# 2. 隔离后台无窗模拟器生存期管理
 TMP_ROOT=""
 EMU_PID=""
 EMU_SERIAL=""

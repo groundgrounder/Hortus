@@ -2,7 +2,7 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! L31-PRE-A 组 2–5 生命周期、会话/布局持久化、解环与接触面定向回归测试
+//! L31-PRE-A 组 2–5 生存期、会话/布局持久化、解环与接触面定向回归测试
 //! （F-06、F-09、F-10、F-12..F-19、F-23..F-26、F-28..F-32、F-41..F-43）。
 
 use crate::core::cli::{encode_local_file_uri, parse_open_target};

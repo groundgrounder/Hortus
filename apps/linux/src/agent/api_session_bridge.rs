@@ -358,7 +358,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static STAGING_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 同文件系统、库外、私有 `0700` 暂存目录，随会话生命周期确定性清理。
+/// 同文件系统、库外、私有 `0700` 暂存目录，随会话生存期确定性清理。
 pub struct ApiStagingDir {
     path: PathBuf,
 }
