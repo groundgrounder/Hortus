@@ -10,8 +10,6 @@
 use super::engine::{GeometricRequest, Metrics, Port, PortSide};
 use crate::geometry::segment_intersects;
 use crate::{Point, Rect};
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 
 pub(super) const TURN: f64 = 24.0;
 pub(super) const SOFT: f64 = 300.0;
@@ -32,7 +30,17 @@ pub(super) const DETOUR_SLACK: f64 = 64.0;
 /// 单次 A* 的最大出堆次数；超出视为无路，交由外层回退。
 const MAX_POPS: usize = 250_000;
 /// 网格单元上限；超过时减少每段空隙内插入的平行泳道数。
+/// 带端点符号净空的图型（class/er/architecture/block/C4/requirement）保持 60_000；
+/// 流程图与状态图（`clearance == 0.0`）在大网格下收紧至 12_000，并优先保留 1 条泳道。
 const MAX_CELLS: usize = 60_000;
+const FLOWCHART_MAX_CELLS: usize = 12_000;
+const FLOWCHART_SINGLE_LANE_RAW_CELLS: usize = 2_000;
+
+/// 紧凑段占用句柄：0 为空，1..=0x7FFF_FFFE 为单条边 `id = v - 1`，
+/// 0x7FFF_FFFF 为单条外部边，高位 0x8000_0000 置位时低 31 位指向 `extra_uses` 多边列表。
+const USE_EMPTY: u32 = 0;
+const USE_SINGLE_FOREIGN: u32 = 0x7FFF_FFFF;
+const USE_MULTI_BIT: u32 = 0x8000_0000;
 
 /// 一条已登记边在占用表中的身份。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,44 +68,21 @@ impl Owner {
     }
 }
 
-/// 单个网格段的占用边列表；空段零堆分配，支持 O(1) 精确增删与共干线兼容判断。
-#[derive(Clone, Default)]
-struct Usage {
-    edges: Vec<u32>,
+#[inline]
+fn encode_single_use(edge: u32) -> u32 {
+    if edge == Owner::FOREIGN_ID {
+        USE_SINGLE_FOREIGN
+    } else {
+        edge + 1
+    }
 }
 
-impl Usage {
-    fn add(&mut self, edge: u32) {
-        self.edges.push(edge);
-    }
-
-    fn remove(&mut self, edge: u32) {
-        if let Some(pos) = self.edges.iter().position(|&id| id == edge) {
-            self.edges.swap_remove(pos);
-        }
-    }
-
-    fn conflicts(&self, me: Owner, owners: &[Owner]) -> bool {
-        if self.edges.is_empty() {
-            return false;
-        }
-        self.edges.iter().any(|&id| {
-            if id == Owner::FOREIGN_ID {
-                true
-            } else {
-                !owners[id as usize].compatible(me)
-            }
-        })
-    }
-
-    /// 检查本段是否存在与 `me` 兼容的另一条边（不含自身）。
-    fn has_compatible_other(&self, me: Owner, owners: &[Owner]) -> bool {
-        if self.edges.is_empty() {
-            return false;
-        }
-        self.edges.iter().any(|&id| {
-            id != Owner::FOREIGN_ID && id != me.edge && owners[id as usize].compatible(me)
-        })
+#[inline]
+fn decode_single_use(tag: u32) -> u32 {
+    if tag == USE_SINGLE_FOREIGN {
+        Owner::FOREIGN_ID
+    } else {
+        tag - 1
     }
 }
 
@@ -122,76 +107,144 @@ pub(super) struct Search {
 
 #[derive(Clone, Copy)]
 struct HeapItem {
-    f: f64,
-    g: f64,
-    state: usize,
+    f_bits: u64,
+    g_bits: u64,
+    state: u32,
+    x: u16,
+    y: u16,
 }
 
-impl PartialEq for HeapItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.f.to_bits() == other.f.to_bits() && self.state == other.state
+#[inline]
+fn heap_less(a: HeapItem, b: HeapItem) -> bool {
+    // 全部 f 均为非负有限 f64，IEEE-754 位序与数值序一致；
+    // 保持与原 BinaryHeap 完全一致的 `(f, state)` 升序平局裁决，确保既有图型路径零偏移。
+    a.f_bits < b.f_bits || (a.f_bits == b.f_bits && a.state < b.state)
+}
+
+/// 缓存友好的四叉最小堆（相比标准二叉堆减半树高，提升大规模 A* 吞吐）。
+#[derive(Default)]
+struct MinHeap4 {
+    data: Vec<HeapItem>,
+}
+
+impl MinHeap4 {
+    #[inline]
+    fn clear(&mut self) {
+        self.data.clear();
+    }
+
+    #[inline]
+    fn push(&mut self, item: HeapItem) {
+        let mut idx = self.data.len();
+        self.data.push(item);
+        while idx > 0 {
+            let parent = (idx - 1) >> 2;
+            if heap_less(item, self.data[parent]) {
+                self.data[idx] = self.data[parent];
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+        self.data[idx] = item;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<HeapItem> {
+        let first = *self.data.first()?;
+        let last = self.data.pop().unwrap();
+        let len = self.data.len();
+        if len > 0 {
+            let mut idx = 0usize;
+            loop {
+                let c0 = (idx << 2) + 1;
+                if c0 >= len {
+                    break;
+                }
+                let mut best = c0;
+                let end = (c0 + 4).min(len);
+                for c in (c0 + 1)..end {
+                    if heap_less(self.data[c], self.data[best]) {
+                        best = c;
+                    }
+                }
+                if heap_less(self.data[best], last) {
+                    self.data[idx] = self.data[best];
+                    idx = best;
+                } else {
+                    break;
+                }
+            }
+            self.data[idx] = last;
+        }
+        Some(first)
     }
 }
 
-impl Eq for HeapItem {}
-
-impl PartialOrd for HeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+#[derive(Clone, Copy, Default)]
+struct ScratchNode {
+    dist: f64,
+    base: f64,
+    stamp: u32,
+    prev: u32,
 }
 
-impl Ord for HeapItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .f
-            .total_cmp(&self.f)
-            .then_with(|| other.state.cmp(&self.state))
-    }
-}
-
-/// A* 复用缓冲：以代次标记代替逐次清零。
+/// A* 复用缓冲：单数组紧致布局，四叉堆，按需惰性计算 0-1 BFS 最小交叉下界。
 #[derive(Default)]
 pub(super) struct Scratch {
-    stamp: Vec<u32>,
+    nodes: Vec<ScratchNode>,
     generation: u32,
-    dist: Vec<f64>,
-    base: Vec<f64>,
-    prev: Vec<usize>,
-    heap: BinaryHeap<HeapItem>,
+    heap: MinHeap4,
+    min_cross: Vec<u16>,
+    q0: Vec<u32>,
+    q1: Vec<u32>,
 }
 
 impl Scratch {
     fn reset(&mut self, size: usize) {
-        if self.stamp.len() != size {
-            self.stamp = vec![0; size];
-            self.dist = vec![0.0; size];
-            self.base = vec![0.0; size];
-            self.prev = vec![usize::MAX; size];
+        if self.nodes.len() != size {
+            self.nodes = vec![ScratchNode::default(); size];
             self.generation = 0;
         }
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
-            self.stamp.fill(0);
+            for node in &mut self.nodes {
+                node.stamp = 0;
+            }
             self.generation = 1;
         }
         self.heap.clear();
     }
 
+    #[inline]
     fn dist(&self, state: usize) -> f64 {
-        if self.stamp[state] == self.generation {
-            self.dist[state]
+        let node = self.nodes[state];
+        if node.stamp == self.generation {
+            node.dist
         } else {
             f64::INFINITY
         }
     }
 
+    #[inline]
     fn set(&mut self, state: usize, dist: f64, base: f64, prev: usize) {
-        self.stamp[state] = self.generation;
-        self.dist[state] = dist;
-        self.base[state] = base;
-        self.prev[state] = prev;
+        self.nodes[state] = ScratchNode {
+            dist,
+            base,
+            stamp: self.generation,
+            prev: prev as u32,
+        };
     }
+}
+
+/// 单个网格段的紧致属性（24 字节，单次缓存行读取覆盖硬障/容器/静态代价/标签/占用）。
+#[derive(Clone, Copy, Default)]
+struct Seg {
+    box_mask: u64,
+    static_cost: f64,
+    use_tag: u32,
+    label: i16,
+    card: bool,
 }
 
 pub(super) struct Grid {
@@ -199,30 +252,14 @@ pub(super) struct Grid {
     ys: Vec<f64>,
     nx: usize,
     ny: usize,
-    /// 水平段 (x, y)->(x+1, y) 与竖直段 (x, y)->(x, y+1) 的硬障碍（卡片）。
-    h_card: Vec<bool>,
-    v_card: Vec<bool>,
-    /// 容器覆盖位图（前 64 个容器）。
-    h_box: Vec<u64>,
-    v_box: Vec<u64>,
-    h_soft: Vec<u16>,
-    v_soft: Vec<u16>,
-    /// 距卡片边框不足走廊净空的网格段。
-    h_near: Vec<bool>,
-    v_near: Vec<bool>,
-    /// 预计算静态段代价（软障 + 贴卡净空），供 A* 内层直接读取。
-    h_static: Vec<f64>,
-    v_static: Vec<f64>,
+    h_seg: Vec<Seg>,
+    v_seg: Vec<Seg>,
     /// 预计算相邻网格线是否小于 `CLOSE_GAP - 0.05`，跳过绝大多数无拥挤检测。
     x_close_prev: Vec<bool>,
     x_close_next: Vec<bool>,
     y_close_prev: Vec<bool>,
     y_close_next: Vec<bool>,
-    /// 已预留标签位覆盖的网格段计数。
-    h_label: Vec<i32>,
-    v_label: Vec<i32>,
-    h_use: Vec<Usage>,
-    v_use: Vec<Usage>,
+    extra_uses: Vec<Vec<u32>>,
     owners: Vec<Owner>,
     pub containers: Vec<usize>,
 }
@@ -232,6 +269,7 @@ impl Grid {
         request: &GeometricRequest<'_>,
         ports: &[Vec<(Port, Port)>],
         metrics: Metrics,
+        compact_lanes: bool,
     ) -> Self {
         let (width, height) = request.canvas;
         let lo_x = metrics.margin.min(width / 2.0);
@@ -306,12 +344,29 @@ impl Grid {
         }
         sort_dedup(&mut xs);
         sort_dedup(&mut ys);
-        // 走廊泳道：按边数在走廊内均分平行通道，让并行/多汇边各走独立线。
-        let mut lanes = request.edges.len().clamp(1, 3);
+        // 走廊泳道：按边数在走廊内均分平行通道，让并行/多汇边各走独立线；
+        // 流程图与状态图在原始网格已较大时直接收敛为 1 条中线（保底窄缝 8..14px 中线），
+        // 避免多带大图在宽大跨度插满 3 条泳道，同时保证带符号图型（compact_lanes == false）零退化。
+        let max_cells = if compact_lanes {
+            FLOWCHART_MAX_CELLS
+        } else {
+            MAX_CELLS
+        };
+        let raw_cells = xs.len() * ys.len();
+        let compact_large = compact_lanes && raw_cells > FLOWCHART_SINGLE_LANE_RAW_CELLS;
+        let mut lanes = if compact_large {
+            1
+        } else {
+            request.edges.len().clamp(1, 3)
+        };
         let (xs, ys) = loop {
-            let gx = with_lanes(&xs, lanes, metrics.lane);
-            let gy = with_lanes(&ys, lanes, metrics.lane);
-            if gx.len() * gy.len() <= MAX_CELLS || lanes == 0 {
+            let max_gap = if compact_large { 18.0 } else { f64::INFINITY };
+            let gx = with_lanes(&xs, lanes, metrics.lane, max_gap);
+            let gy = with_lanes(&ys, lanes, metrics.lane, max_gap);
+            if gx.len() * gy.len() <= max_cells
+                || lanes == 0
+                || (compact_lanes && lanes == 1 && gx.len() * gy.len() <= MAX_CELLS)
+            {
                 break (gx, gy);
             }
             lanes -= 1;
@@ -343,25 +398,18 @@ impl Grid {
         let y_close_next = (0..ny)
             .map(|y| y + 1 < ny && (ys[y + 1] - ys[y]).abs() < threshold)
             .collect();
+        let mut h_soft = vec![0u16; count];
+        let mut v_soft = vec![0u16; count];
+        let mut h_near = vec![false; count];
+        let mut v_near = vec![false; count];
         let mut grid = Self {
-            h_card: vec![false; count],
-            v_card: vec![false; count],
-            h_box: vec![0; count],
-            v_box: vec![0; count],
-            h_soft: vec![0; count],
-            v_soft: vec![0; count],
-            h_near: vec![false; count],
-            v_near: vec![false; count],
-            h_static: vec![0.0; count],
-            v_static: vec![0.0; count],
+            h_seg: vec![Seg::default(); count],
+            v_seg: vec![Seg::default(); count],
             x_close_prev,
             x_close_next,
             y_close_prev,
             y_close_next,
-            h_label: vec![0; count],
-            v_label: vec![0; count],
-            h_use: vec![Usage::default(); count],
-            v_use: vec![Usage::default(); count],
+            extra_uses: Vec::new(),
             owners,
             containers: Vec::new(),
             xs,
@@ -376,35 +424,35 @@ impl Grid {
                 if bit < 64 {
                     grid.mark(node.rect, 0.0, |grid, i, horizontal| {
                         if horizontal {
-                            grid.h_box[i] |= 1 << bit;
+                            grid.h_seg[i].box_mask |= 1 << bit;
                         } else {
-                            grid.v_box[i] |= 1 << bit;
+                            grid.v_seg[i].box_mask |= 1 << bit;
                         }
                     });
                 }
             } else {
                 grid.mark(node.rect, 2.0, |grid, i, horizontal| {
                     if horizontal {
-                        grid.h_card[i] = true;
+                        grid.h_seg[i].card = true;
                     } else {
-                        grid.v_card[i] = true;
+                        grid.v_seg[i].card = true;
                     }
                 });
-                grid.mark(node.rect, metrics.gap - 0.5, |grid, i, horizontal| {
+                grid.mark(node.rect, metrics.gap - 0.5, |_grid, i, horizontal| {
                     if horizontal {
-                        grid.h_near[i] = true;
+                        h_near[i] = true;
                     } else {
-                        grid.v_near[i] = true;
+                        v_near[i] = true;
                     }
                 });
             }
         }
         for rect in &soft {
-            grid.mark(*rect, 0.0, |grid, i, horizontal| {
+            grid.mark(*rect, 0.0, |_grid, i, horizontal| {
                 if horizontal {
-                    grid.h_soft[i] = grid.h_soft[i].saturating_add(1);
+                    h_soft[i] = h_soft[i].saturating_add(1);
                 } else {
-                    grid.v_soft[i] = grid.v_soft[i].saturating_add(1);
+                    v_soft[i] = v_soft[i].saturating_add(1);
                 }
             });
         }
@@ -413,20 +461,20 @@ impl Grid {
             for x in 0..grid.nx {
                 let seg = row + x;
                 if x + 1 < grid.nx {
-                    let near = if grid.h_near[seg] {
+                    let near = if h_near[seg] {
                         (grid.xs[x + 1] - grid.xs[x]) * NEAR
                     } else {
                         0.0
                     };
-                    grid.h_static[seg] = f64::from(grid.h_soft[seg]) * SOFT + near;
+                    grid.h_seg[seg].static_cost = f64::from(h_soft[seg]) * SOFT + near;
                 }
                 if y + 1 < grid.ny {
-                    let near = if grid.v_near[seg] {
+                    let near = if v_near[seg] {
                         (grid.ys[y + 1] - grid.ys[y]) * NEAR
                     } else {
                         0.0
                     };
-                    grid.v_static[seg] = f64::from(grid.v_soft[seg]) * SOFT + near;
+                    grid.v_seg[seg].static_cost = f64::from(v_soft[seg]) * SOFT + near;
                 }
             }
         }
@@ -544,19 +592,77 @@ impl Grid {
         path.iter().map(|point| self.locate(*point)).collect()
     }
 
+    #[inline]
+    fn use_conflicts(&self, tag: u32, me: Owner) -> bool {
+        if tag == USE_EMPTY {
+            return false;
+        }
+        if tag & USE_MULTI_BIT == 0 {
+            let id = decode_single_use(tag);
+            return id == Owner::FOREIGN_ID || !self.owners[id as usize].compatible(me);
+        }
+        let idx = (tag & !USE_MULTI_BIT) as usize;
+        self.extra_uses[idx]
+            .iter()
+            .any(|&id| id == Owner::FOREIGN_ID || !self.owners[id as usize].compatible(me))
+    }
+
+    #[inline]
+    fn use_has_compatible_other(&self, tag: u32, me: Owner) -> bool {
+        if tag == USE_EMPTY {
+            return false;
+        }
+        if tag & USE_MULTI_BIT == 0 {
+            let id = decode_single_use(tag);
+            return id != Owner::FOREIGN_ID
+                && id != me.edge
+                && self.owners[id as usize].compatible(me);
+        }
+        let idx = (tag & !USE_MULTI_BIT) as usize;
+        self.extra_uses[idx].iter().any(|&id| {
+            id != Owner::FOREIGN_ID && id != me.edge && self.owners[id as usize].compatible(me)
+        })
+    }
+
     /// 登记（`add = true`）或撤销（`add = false`）一条折线经过的网格段。
     pub fn occupy(&mut self, cells: &[usize], edge: u32, add: bool) {
         for (u, v) in self.steps(cells) {
             let segment = u.min(v);
-            let usage = if v.abs_diff(u) == 1 {
-                &mut self.h_use[segment]
+            let slot = if v.abs_diff(u) == 1 {
+                &mut self.h_seg[segment].use_tag
             } else {
-                &mut self.v_use[segment]
+                &mut self.v_seg[segment].use_tag
             };
+            let tag = *slot;
             if add {
-                usage.add(edge);
+                if tag == USE_EMPTY {
+                    *slot = encode_single_use(edge);
+                } else if tag & USE_MULTI_BIT == 0 {
+                    let prev = decode_single_use(tag);
+                    let idx = self.extra_uses.len() as u32;
+                    self.extra_uses.push(vec![prev, edge]);
+                    *slot = USE_MULTI_BIT | idx;
+                } else {
+                    let idx = (tag & !USE_MULTI_BIT) as usize;
+                    self.extra_uses[idx].push(edge);
+                }
+            } else if tag == USE_EMPTY {
+                continue;
+            } else if tag & USE_MULTI_BIT == 0 {
+                if decode_single_use(tag) == edge {
+                    *slot = USE_EMPTY;
+                }
             } else {
-                usage.remove(edge);
+                let idx = (tag & !USE_MULTI_BIT) as usize;
+                let list = &mut self.extra_uses[idx];
+                if let Some(pos) = list.iter().position(|&id| id == edge) {
+                    list.swap_remove(pos);
+                    if list.len() == 1 {
+                        *slot = encode_single_use(list.pop().unwrap());
+                    } else if list.is_empty() {
+                        *slot = USE_EMPTY;
+                    }
+                }
             }
         }
     }
@@ -575,15 +681,15 @@ impl Grid {
         for (idx, &(u, v)) in steps.iter().enumerate() {
             let segment = u.min(v);
             let horizontal = v.abs_diff(u) == 1;
-            let (usage, static_cost) = if horizontal {
-                (&self.h_use[segment], self.h_static[segment])
+            let seg = if horizontal {
+                self.h_seg[segment]
             } else {
-                (&self.v_use[segment], self.v_static[segment])
+                self.v_seg[segment]
             };
-            penalty += static_cost
-                + self.label_cost(segment, horizontal)
+            penalty += seg.static_cost
+                + f64::from(seg.label.max(0)) * LABEL_ZONE
                 + excursion(self.point(u), self.point(v), y_bounds);
-            if usage.conflicts(owner, &self.owners) {
+            if self.use_conflicts(seg.use_tag, owner) {
                 penalty += OVERLAP;
             } else if self.crowded(segment, horizontal, owner) {
                 penalty += CLOSE;
@@ -611,21 +717,13 @@ impl Grid {
 
     pub fn mark_label(&mut self, rect: Rect, delta: i32) {
         self.mark(rect, 2.0, |grid, i, horizontal| {
-            if horizontal {
-                grid.h_label[i] += delta;
+            let label = if horizontal {
+                &mut grid.h_seg[i].label
             } else {
-                grid.v_label[i] += delta;
-            }
+                &mut grid.v_seg[i].label
+            };
+            *label = label.saturating_add(delta as i16);
         });
-    }
-
-    fn label_cost(&self, segment: usize, horizontal: bool) -> f64 {
-        let count = if horizontal {
-            self.h_label[segment]
-        } else {
-            self.v_label[segment]
-        };
-        f64::from(count.max(0)) * LABEL_ZONE
     }
 
     /// 相邻平行网格线距离过近且被不兼容边占用。
@@ -644,12 +742,14 @@ impl Grid {
         owner: Owner,
     ) -> bool {
         if horizontal {
-            (self.y_close_prev[y] && self.h_use[segment - self.nx].conflicts(owner, &self.owners))
+            (self.y_close_prev[y]
+                && self.use_conflicts(self.h_seg[segment - self.nx].use_tag, owner))
                 || (self.y_close_next[y]
-                    && self.h_use[segment + self.nx].conflicts(owner, &self.owners))
+                    && self.use_conflicts(self.h_seg[segment + self.nx].use_tag, owner))
         } else {
-            (self.x_close_prev[x] && self.v_use[segment - 1].conflicts(owner, &self.owners))
-                || (self.x_close_next[x] && self.v_use[segment + 1].conflicts(owner, &self.owners))
+            (self.x_close_prev[x] && self.use_conflicts(self.v_seg[segment - 1].use_tag, owner))
+                || (self.x_close_next[x]
+                    && self.use_conflicts(self.v_seg[segment + 1].use_tag, owner))
         }
     }
 
@@ -680,42 +780,154 @@ impl Grid {
         if horizontal {
             let up = vy > 0;
             let down = vy + 1 < self.ny;
-            let conflict = (up && self.v_use[vertex - self.nx].conflicts(owner, &self.owners))
-                || (down && self.v_use[vertex].conflicts(owner, &self.owners));
-            if conflict {
+            let u_tag = if up {
+                self.v_seg[vertex - self.nx].use_tag
+            } else {
+                USE_EMPTY
+            };
+            let d_tag = if down {
+                self.v_seg[vertex].use_tag
+            } else {
+                USE_EMPTY
+            };
+            if self.use_conflicts(u_tag, owner) || self.use_conflicts(d_tag, owner) {
                 return true;
             }
             straight
-                && up
-                && down
-                && self.v_use[vertex - self.nx].has_compatible_other(owner, &self.owners)
-                && self.v_use[vertex].has_compatible_other(owner, &self.owners)
+                && self.use_has_compatible_other(u_tag, owner)
+                && self.use_has_compatible_other(d_tag, owner)
         } else {
             let left = vx > 0;
             let right = vx + 1 < self.nx;
-            let conflict = (left && self.h_use[vertex - 1].conflicts(owner, &self.owners))
-                || (right && self.h_use[vertex].conflicts(owner, &self.owners));
-            if conflict {
+            let l_tag = if left {
+                self.h_seg[vertex - 1].use_tag
+            } else {
+                USE_EMPTY
+            };
+            let r_tag = if right {
+                self.h_seg[vertex].use_tag
+            } else {
+                USE_EMPTY
+            };
+            if self.use_conflicts(l_tag, owner) || self.use_conflicts(r_tag, owner) {
                 return true;
             }
             straight
-                && left
-                && right
-                && self.h_use[vertex - 1].has_compatible_other(owner, &self.owners)
-                && self.h_use[vertex].has_compatible_other(owner, &self.owners)
+                && self.use_has_compatible_other(l_tag, owner)
+                && self.use_has_compatible_other(r_tag, owner)
         }
     }
 
-    fn blocked(&self, segment: usize, horizontal: bool, exempt: u64) -> bool {
-        let (card, boxes) = if horizontal {
-            (self.h_card[segment], self.h_box[segment])
-        } else {
-            (self.v_card[segment], self.v_box[segment])
-        };
-        card || boxes & !exempt != 0
+    /// 从 `goal` 反向执行无堆 0-1 BFS，计算每个网格顶点到终点的最小冲突数下界。
+    /// 权重 1 仅在 `astar` 必然付出 `>= CROSS`（叠线/垂直交叉/越界）时置位，
+    /// 因此 `min_cross[v] * CROSS` 与曼哈顿距离及 `h_detour` 之和严格可采纳且一致。
+    #[allow(clippy::too_many_arguments)]
+    fn compute_min_cross(
+        &self,
+        goal: usize,
+        exempt: u64,
+        owner: Owner,
+        y_bounds: Option<(f64, f64, f64)>,
+        min_cross: &mut Vec<u16>,
+        q0: &mut Vec<u32>,
+        q1: &mut Vec<u32>,
+    ) {
+        let nx = self.nx;
+        let ny = self.ny;
+        let count = nx * ny;
+        min_cross.resize(count, u16::MAX);
+        min_cross.fill(u16::MAX);
+        q0.clear();
+        q1.clear();
+        min_cross[goal] = 0;
+        q0.push(goal as u32);
+        let mut level = 0u16;
+        while !q0.is_empty() {
+            while let Some(v_u32) = q0.pop() {
+                let v = v_u32 as usize;
+                if min_cross[v] != level {
+                    continue;
+                }
+                let vx = v % nx;
+                let vy = v / nx;
+                let pv = Point {
+                    x: self.xs[vx],
+                    y: self.ys[vy],
+                };
+                let check_perp = v != goal;
+                let perp_for_h = check_perp
+                    && ((vy > 0 && self.use_conflicts(self.v_seg[v - nx].use_tag, owner))
+                        || (vy + 1 < ny && self.use_conflicts(self.v_seg[v].use_tag, owner)));
+                let perp_for_v = check_perp
+                    && ((vx > 0 && self.use_conflicts(self.h_seg[v - 1].use_tag, owner))
+                        || (vx + 1 < nx && self.use_conflicts(self.h_seg[v].use_tag, owner)));
+                let next_level = level.saturating_add(1);
+                let dirs = [
+                    (
+                        vx > 0,
+                        v.wrapping_sub(1),
+                        vx.wrapping_sub(1),
+                        vy,
+                        true,
+                        v.wrapping_sub(1),
+                    ),
+                    (vx + 1 < nx, v + 1, vx + 1, vy, true, v),
+                    (
+                        vy > 0,
+                        v.wrapping_sub(nx),
+                        vx,
+                        vy.wrapping_sub(1),
+                        false,
+                        v.wrapping_sub(nx),
+                    ),
+                    (vy + 1 < ny, v + nx, vx, vy + 1, false, v),
+                ];
+                for (valid, u, ux, uy, horizontal, segment) in dirs {
+                    if !valid {
+                        continue;
+                    }
+                    let seg = if horizontal {
+                        self.h_seg[segment]
+                    } else {
+                        self.v_seg[segment]
+                    };
+                    if seg.card || seg.box_mask & !exempt != 0 {
+                        continue;
+                    }
+                    let pu = Point {
+                        x: self.xs[ux],
+                        y: self.ys[uy],
+                    };
+                    let conflict = self.use_conflicts(seg.use_tag, owner)
+                        || (if horizontal { perp_for_h } else { perp_for_v })
+                        || excursion(pu, pv, y_bounds) > 0.0;
+                    let w = u16::from(conflict);
+                    let nd = if w == 0 { level } else { next_level };
+                    if nd < min_cross[u] {
+                        min_cross[u] = nd;
+                        if w == 0 {
+                            q0.push(u as u32);
+                        } else {
+                            q1.push(u as u32);
+                        }
+                    }
+                }
+            }
+            std::mem::swap(q0, q1);
+            level = level.saturating_add(1);
+        }
     }
 
     pub fn astar(&self, search: &Search, scratch: &mut Scratch) -> Option<(f64, f64, Vec<usize>)> {
+        self.astar_inner(search, scratch, false)
+    }
+
+    fn astar_inner(
+        &self,
+        search: &Search,
+        scratch: &mut Scratch,
+        use_min_cross: bool,
+    ) -> Option<(f64, f64, Vec<usize>)> {
         let Search {
             start,
             start_axis,
@@ -730,42 +942,96 @@ impl Grid {
             y_bounds,
             cutoff,
         } = *search;
-        let count = self.nx * self.ny;
+        let nx = self.nx;
+        let ny = self.ny;
+        let count = nx * ny;
+        if use_min_cross {
+            self.compute_min_cross(
+                goal,
+                exempt,
+                owner,
+                y_bounds,
+                &mut scratch.min_cross,
+                &mut scratch.q0,
+                &mut scratch.q1,
+            );
+            if scratch.min_cross[start] == u16::MAX {
+                return None;
+            }
+        }
         let goal_point = self.point(goal);
         scratch.reset(count * 2);
         let first = start * 2 + usize::from(start_axis);
-        let start_point = self.point(start);
+        let start_x = start % nx;
+        let start_y = start / nx;
+        let start_point = Point {
+            x: self.xs[start_x],
+            y: self.ys[start_y],
+        };
         scratch.set(first, 0.0, 0.0, usize::MAX);
+        let cross_h0 = if use_min_cross {
+            f64::from(scratch.min_cross[start]) * CROSS
+        } else {
+            0.0
+        };
+        let h0 =
+            (start_point.x - goal_point.x).abs() + (start_point.y - goal_point.y).abs() + cross_h0;
         scratch.heap.push(HeapItem {
-            f: (start_point.x - goal_point.x).abs() + (start_point.y - goal_point.y).abs(),
-            g: 0.0,
-            state: first,
+            f_bits: h0.to_bits(),
+            g_bits: 0.0_f64.to_bits(),
+            state: first as u32,
+            x: start_x as u16,
+            y: start_y as u16,
         });
+        let detour_x0 = detour_box.x;
+        let detour_y0 = detour_box.y;
+        let detour_x1 = detour_box.x + detour_box.width;
+        let detour_y1 = detour_box.y + detour_box.height;
+        let goal_inside_detour = goal_point.x >= detour_x0
+            && goal_point.x <= detour_x1
+            && goal_point.y >= detour_y0
+            && goal_point.y <= detour_y1;
+        let cutoff_bits = cutoff.to_bits();
         let mut pops = 0usize;
         let mut found = None;
         while let Some(item) = scratch.heap.pop() {
-            if item.f >= cutoff {
+            if item.f_bits >= cutoff_bits {
                 break;
             }
-            if item.g > scratch.dist(item.state) + 1e-9 {
+            let cur_state = item.state as usize;
+            let cur_g = f64::from_bits(item.g_bits);
+            let cur_node = scratch.nodes[cur_state];
+            if cur_node.stamp != scratch.generation || cur_g > cur_node.dist + 1e-9 {
                 continue;
             }
             pops += 1;
+            // 仅对复杂阻塞长边（> 256 次出堆）按需切换至 0-1 BFS 最小交叉下界重搜，
+            // 短边与无冲突边保持零额外开销。
+            if !use_min_cross && !allow_hard && count >= 4_000 && pops == 256 {
+                return self.astar_inner(search, scratch, true);
+            }
             if pops > MAX_POPS {
                 break;
             }
-            let index = item.state / 2;
-            let axis = (item.state % 2) as u8;
+            let index = cur_state / 2;
+            let axis = (cur_state & 1) as u8;
             if index == goal {
-                found = Some(item.state);
+                found = Some(cur_state);
                 break;
             }
-            let x = index % self.nx;
-            let y = index / self.nx;
+            let x = item.x as usize;
+            let y = item.y as usize;
+            let prev_cell = if cur_node.prev == u32::MAX {
+                usize::MAX
+            } else {
+                (cur_node.prev as usize) / 2
+            };
             let p = Point {
                 x: self.xs[x],
                 y: self.ys[y],
             };
+            let p_inside =
+                p.x >= detour_x0 && p.x <= detour_x1 && p.y >= detour_y0 && p.y <= detour_y1;
             let neighbours = [
                 (
                     x > 0,
@@ -777,22 +1043,22 @@ impl Grid {
                     x.wrapping_sub(1),
                     y,
                 ),
-                (x + 1 < self.nx, index + 1, x + 1, y, 0u8, index, x, y),
+                (x + 1 < nx, index + 1, x + 1, y, 0u8, index, x, y),
                 (
                     y > 0,
-                    index.wrapping_sub(self.nx),
+                    index.wrapping_sub(nx),
                     x,
                     y.wrapping_sub(1),
                     1u8,
-                    index.wrapping_sub(self.nx),
+                    index.wrapping_sub(nx),
                     x,
                     y.wrapping_sub(1),
                 ),
-                (y + 1 < self.ny, index + self.nx, x, y + 1, 1u8, index, x, y),
+                (y + 1 < ny, index + nx, x, y + 1, 1u8, index, x, y),
             ];
             for (valid, next, nx_x, nx_y, next_axis, segment, seg_x, seg_y) in neighbours {
-                // 非回退模式下，不得从起点退回源节点方向，也不得从目标节点一侧抵达终点短段。
                 if !valid
+                    || next == prev_cell
                     || (!allow_hard
                         && ((index == start && Some(next) == start_back)
                             || (next == goal && Some(index) == goal_back)))
@@ -800,7 +1066,12 @@ impl Grid {
                     continue;
                 }
                 let horizontal = next_axis == 0;
-                let hard = self.blocked(segment, horizontal, exempt);
+                let seg = if horizontal {
+                    self.h_seg[segment]
+                } else {
+                    self.v_seg[segment]
+                };
+                let hard = seg.card || seg.box_mask & !exempt != 0;
                 if hard && !allow_hard {
                     continue;
                 }
@@ -813,8 +1084,30 @@ impl Grid {
                 if next == goal && next_axis != goal_axis {
                     turn += TURN;
                 }
-                let h = (q.x - goal_point.x).abs() + (q.y - goal_point.y).abs();
-                let base_g = item.g + length + turn;
+                let dx = (q.x - goal_point.x).abs();
+                let dy = (q.y - goal_point.y).abs();
+                let q_inside =
+                    q.x >= detour_x0 && q.x <= detour_x1 && q.y >= detour_y0 && q.y <= detour_y1;
+                let h_detour = if goal_inside_detour && !q_inside {
+                    ((detour_x0 - q.x).max(0.0)
+                        + (q.x - detour_x1).max(0.0)
+                        + (detour_y0 - q.y).max(0.0)
+                        + (q.y - detour_y1).max(0.0))
+                        * DETOUR
+                } else {
+                    0.0
+                };
+                let h_cross = if use_min_cross {
+                    let mc = scratch.min_cross[next];
+                    if mc == u16::MAX {
+                        continue;
+                    }
+                    f64::from(mc) * CROSS
+                } else {
+                    0.0
+                };
+                let h = dx + dy + h_detour + h_cross;
+                let base_g = cur_g + length + turn;
                 if base_g + h >= cutoff {
                     continue;
                 }
@@ -823,14 +1116,10 @@ impl Grid {
                 if base_g + 1e-9 >= old_dist {
                     continue;
                 }
-                let (usage, static_cost) = if horizontal {
-                    (&self.h_use[segment], self.h_static[segment])
-                } else {
-                    (&self.v_use[segment], self.v_static[segment])
-                };
-                let mut penalty =
-                    static_cost + self.label_cost(segment, horizontal) + excursion(p, q, y_bounds);
-                if usage.conflicts(owner, &self.owners) {
+                let mut penalty = seg.static_cost
+                    + f64::from(seg.label.max(0)) * LABEL_ZONE
+                    + excursion(p, q, y_bounds);
+                if self.use_conflicts(seg.use_tag, owner) {
                     penalty += OVERLAP;
                 } else if self.crowded_at(segment, seg_x, seg_y, horizontal, owner) {
                     penalty += CLOSE;
@@ -842,14 +1131,23 @@ impl Grid {
                 if hard {
                     penalty += HARD;
                 }
-                penalty += outside(p, q, detour_box) * DETOUR;
+                if !(p_inside && q_inside) {
+                    penalty += outside(p, q, detour_box) * DETOUR;
+                }
                 let g = base_g + penalty;
-                if g + h >= cutoff || g + 1e-9 >= old_dist {
+                let f = g + h;
+                if f >= cutoff || g + 1e-9 >= old_dist {
                     continue;
                 }
-                let base = scratch.base[item.state] + length + turn;
-                scratch.set(state, g, base, item.state);
-                scratch.heap.push(HeapItem { f: g + h, g, state });
+                let base = cur_node.base + length + turn;
+                scratch.set(state, g, base, cur_state);
+                scratch.heap.push(HeapItem {
+                    f_bits: f.to_bits(),
+                    g_bits: g.to_bits(),
+                    state: state as u32,
+                    x: nx_x as u16,
+                    y: nx_y as u16,
+                });
             }
         }
         let last = found?;
@@ -857,13 +1155,14 @@ impl Grid {
         let mut state = last;
         loop {
             cells.push(state / 2);
-            if state == first || scratch.prev[state] == usize::MAX {
+            let prev = scratch.nodes[state].prev as usize;
+            if state == first || prev == usize::MAX || prev == u32::MAX as usize {
                 break;
             }
-            state = scratch.prev[state];
+            state = prev;
         }
         cells.reverse();
-        Some((scratch.dist(last), scratch.base[last], cells))
+        Some((scratch.nodes[last].dist, scratch.nodes[last].base, cells))
     }
 }
 
@@ -923,13 +1222,16 @@ fn sort_dedup(values: &mut Vec<f64>) {
     values.dedup_by(|a, b| (*a - *b).abs() < 0.5);
 }
 
-fn with_lanes(values: &[f64], lanes: usize, spacing: f64) -> Vec<f64> {
+fn with_lanes(values: &[f64], lanes: usize, spacing: f64, max_gap: f64) -> Vec<f64> {
     if lanes == 0 {
         return values.to_vec();
     }
     let mut result = values.to_vec();
     for pair in values.windows(2) {
         let gap = pair[1] - pair[0];
+        if gap > max_gap {
+            continue;
+        }
         let count = if gap >= spacing * 2.0 {
             let fit = ((gap / spacing).floor() as usize).saturating_sub(1).max(1);
             lanes.min(fit)

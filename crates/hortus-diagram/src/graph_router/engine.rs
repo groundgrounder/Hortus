@@ -523,7 +523,8 @@ pub(crate) fn route_with_clearance(
             }
         }
     }
-    let mut grid = Grid::new(request, &ports, metrics);
+    let flowchart_mode = clearance == 0.0 && marker_length == 0.0 && !request.center_vertical;
+    let mut grid = Grid::new(request, &ports, metrics, flowchart_mode);
     for path in request.existing_paths {
         let cells = grid.cells_of(path);
         grid.occupy(&cells, Owner::FOREIGN_ID, true);
@@ -709,9 +710,34 @@ pub(crate) fn route_with_clearance(
         }
     };
     refresh_penalties(&mut grid, &mut routes, &reserved);
-    for _ in 0..REROUTE_ROUNDS {
+    // 仅对初排或线段邻域确实受前序重布影响的边执行重搜，避免无变动时重复触发全图 A* 泛洪。
+    let mut dirty = vec![true; edges.len()];
+    let seg_near = |a: &[Point], b: &[Point], pad: f64| -> bool {
+        a.windows(2).any(|sa| {
+            let ra = Rect {
+                x: sa[0].x.min(sa[1].x) - pad,
+                y: sa[0].y.min(sa[1].y) - pad,
+                width: (sa[0].x - sa[1].x).abs() + pad * 2.0,
+                height: (sa[0].y - sa[1].y).abs() + pad * 2.0,
+            };
+            b.windows(2)
+                .any(|sb| crate::geometry::segment_intersects(sb[0], sb[1], ra))
+        })
+    };
+    let path_near_rect = |a: &[Point], r: Rect| -> bool {
+        a.windows(2)
+            .any(|sa| crate::geometry::segment_intersects(sa[0], sa[1], r))
+    };
+    for round in 0..REROUTE_ROUNDS {
+        // 第 0 轮覆盖全部 >= SOFT 冲突边；仅流程图后续轮次聚焦叠线/缺标签/硬冲突（>= OVERLAP），
+        // 避免把 2..3 次纯拓扑必交（8_000..12_000）误判为 CLOSE 反复触发全图 exhaustive 泛洪。
+        let min_penalty = if round == 0 || !flowchart_mode {
+            SOFT
+        } else {
+            super::grid::OVERLAP
+        };
         let mut conflicted: Vec<usize> = (0..edges.len())
-            .filter(|i| routes[*i].penalty >= SOFT)
+            .filter(|i| dirty[*i] && routes[*i].penalty >= min_penalty)
             .collect();
         if conflicted.is_empty() {
             break;
@@ -724,6 +750,8 @@ pub(crate) fn route_with_clearance(
         });
         let mut improved = false;
         for &index in conflicted.iter().take(REROUTE_EDGES) {
+            let old_points = routes[index].points.clone();
+            let old_label_box = reserved[index];
             grid.occupy(&routes[index].cells, index as u32, false);
             let old_label = release(&mut grid, &mut reserved, index);
             let current = context.score(&grid, index, &routes[index]);
@@ -735,10 +763,29 @@ pub(crate) fn route_with_clearance(
             let (candidate, cand_score) =
                 route_edge(&context, &grid, index, true, cutoff, &mut scratch);
             let score = cand_score.unwrap_or_else(|| context.score(&grid, index, &candidate));
+            if flowchart_mode {
+                dirty[index] = false;
+            }
             if score.improves(current) {
                 routes[index] = candidate;
                 improved = true;
                 reserve(&mut grid, &mut reserved, index, &routes[index].points);
+                let pad = super::grid::CLOSE_GAP + 2.0;
+                let touch_old_lbl = old_label_box.map(|r| inflate(r, 2.0));
+                let touch_new_lbl = reserved[index].map(|r| inflate(r, 2.0));
+                for other in 0..edges.len() {
+                    if other == index {
+                        continue;
+                    }
+                    let op = &routes[other].points;
+                    if seg_near(op, &old_points, pad)
+                        || seg_near(op, &routes[index].points, pad)
+                        || touch_old_lbl.is_some_and(|r| path_near_rect(op, r))
+                        || touch_new_lbl.is_some_and(|r| path_near_rect(op, r))
+                    {
+                        dirty[other] = true;
+                    }
+                }
             } else if let Some(rect) = old_label {
                 grid.mark_label(rect, 1);
                 reserved[index] = old_label;
@@ -1921,7 +1968,7 @@ mod tests {
             cards: &[],
             include_endpoint_rects: true,
         };
-        let mut grid = Grid::new(&request, &ports, metrics);
+        let mut grid = Grid::new(&request, &ports, metrics, true);
         let path = |grid: &Grid, points: Vec<Point>| Routed {
             cells: grid.cells_of(&points),
             points,

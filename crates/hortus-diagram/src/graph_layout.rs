@@ -159,6 +159,52 @@ pub(super) fn layout_graph_inner(
     )
 }
 
+fn crossing_node_flags(graph: &Graph, scene: &GraphScene) -> Vec<bool> {
+    let mut flags = vec![false; graph.nodes.len()];
+    let anchors: Vec<(usize, usize, &[Point])> = scene
+        .previous
+        .edges
+        .iter()
+        .filter_map(|anchor| {
+            let edge = graph.edges.iter().find(|e| e.id == anchor.edge_id)?;
+            (edge.visible && anchor.points.len() >= 2).then_some((
+                edge.from,
+                edge.to,
+                anchor.points.as_slice(),
+            ))
+        })
+        .collect();
+    for i in 0..anchors.len() {
+        for j in (i + 1)..anchors.len() {
+            let (f0, t0, p0) = anchors[i];
+            let (f1, t1, p1) = anchors[j];
+            let crosses = p0.windows(2).any(|sa| {
+                p1.windows(2).any(|sb| {
+                    let orient = |a: Point, b: Point, c: Point| {
+                        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+                    };
+                    if sa[0].x.max(sa[1].x) < sb[0].x.min(sb[1].x)
+                        || sb[0].x.max(sb[1].x) < sa[0].x.min(sa[1].x)
+                        || sa[0].y.max(sa[1].y) < sb[0].y.min(sb[1].y)
+                        || sb[0].y.max(sb[1].y) < sa[0].y.min(sa[1].y)
+                    {
+                        return false;
+                    }
+                    orient(sa[0], sa[1], sb[0]) * orient(sa[0], sa[1], sb[1]) < -1e-6
+                        && orient(sb[0], sb[1], sa[0]) * orient(sb[0], sb[1], sa[1]) < -1e-6
+                })
+            });
+            if crosses {
+                flags[f0] = true;
+                flags[t0] = true;
+                flags[f1] = true;
+                flags[t1] = true;
+            }
+        }
+    }
+    flags
+}
+
 /// 既有分层换行布局与共享几何布线（含小图层内排列枚举）。
 fn layout_graph_legacy(
     graph: &Graph,
@@ -175,14 +221,27 @@ fn layout_graph_legacy(
         container_members,
         visible_width_override,
     )?;
-    if graph.nodes.len() > 16 || initial.metrics.edge_crossings == 0 {
+    // 高边数横向多带容器子图在 `order_ranks` 阶段已完成层内枚举；
+    // 跳过重复全图路由重排，避免因必交跨带边触发 10 倍以上冗余重算。
+    if graph.nodes.len() > 16
+        || initial.metrics.edge_crossings == 0
+        || (container_members
+            && matches!(
+                graph.direction,
+                Direction::LeftToRight | Direction::RightToLeft
+            )
+            && graph.edges.len() >= 16)
+    {
         return Ok(initial);
     }
     let (ranks, count, _) = assign_ranks(graph);
     let base = order_ranks(graph, &ranks, count);
+    let active_nodes = crossing_node_flags(graph, &initial);
     let mut best = initial;
     for rank in 0..count {
-        if !(2..=3).contains(&base[rank].len()) {
+        if !(2..=3).contains(&base[rank].len())
+            || !base[rank].iter().any(|&node| active_nodes[node])
+        {
             continue;
         }
         let mut permutations = Vec::new();
