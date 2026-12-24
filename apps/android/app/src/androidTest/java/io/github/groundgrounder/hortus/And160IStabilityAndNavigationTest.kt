@@ -20,11 +20,13 @@ import io.github.groundgrounder.hortus.core.model.TableItem
 import io.github.groundgrounder.hortus.core.settings.LaunchExtras
 import io.github.groundgrounder.hortus.core.settings.ThemeMode
 import io.github.groundgrounder.hortus.reader.editor.EditorHeavyDocPolicy
+import io.github.groundgrounder.hortus.reader.editor.EditorInlineBackgroundSpan
 import io.github.groundgrounder.hortus.reader.editor.EditorTextSpan
 import io.github.groundgrounder.hortus.reader.editor.FrontmatterSummarySpan
 import io.github.groundgrounder.hortus.reader.editor.MediaSpan
 import io.github.groundgrounder.hortus.reader.editor.NativeEditor
 import io.github.groundgrounder.hortus.reader.editor.WINDOW_MAX_CHARS
+import io.github.groundgrounder.hortus.reader.editor.ZeroWidthHiddenSpan
 import io.github.groundgrounder.hortus.reader.model.KnowledgeTab
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.ui.TableCellLinks
@@ -81,20 +83,22 @@ class And160IStabilityAndNavigationTest {
         withVault(mapOf(fileName to heavyText), fileName) { vault, activity ->
             clickDesc(R.string.reader_edit)
             await(activity, 20_000) {
-                viewModel.editState.value.active && nativeEditor() != null
+                val editor = nativeEditor() ?: return@await false
+                viewModel.editState.value.active &&
+                    viewModel.editState.value.window != null &&
+                    editor.text.getSpans(0, editor.length(), ZeroWidthHiddenSpan::class.java).isNotEmpty()
             }
-            assertNotNull(
-                "Heavy-mode banner should appear in editor",
-                device.wait(Until.findObject(By.text(context.getString(R.string.editor_heavy_mode_banner))), 6_000),
-            )
-            // Verify simple break strategy on long-line heavy editor.
+            // Verify simple break strategy on long-line window and NO legacy pagination banner.
             activity.onActivity { host ->
                 val editor = checkNotNull(host.nativeEditor())
                 assertEquals(
                     android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE,
                     editor.breakStrategy,
                 )
+                assertTrue("Editor must keep bounded window <= $WINDOW_MAX_CHARS", editor.length() <= WINDOW_MAX_CHARS)
             }
+            assertNull("Legacy pagination banner must be removed", device.findObject(By.textContains("simplified editing")))
+            assertNull("Legacy pagination banner must be removed", device.findObject(By.textContains("精简编辑模式")))
 
             // Prepend a marker and save; full disk file must remain byte-for-byte intact.
             val marker = "PREFIX_OK "
@@ -112,13 +116,20 @@ class And160IStabilityAndNavigationTest {
             val saved = File(vault, fileName).readText()
             assertEquals("Saved heavy doc must keep full exact text without truncation", marker + heavyText, saved)
 
-            // Switch to read-only source mode (chunked LazyColumn virtualization) without crashing.
+            // Switch to read-only source mode (unified NativeEditor readOnly=true) without crashing.
             clickDesc(R.string.workspace_source)
             assertNotNull(
                 "Read-only source view should render",
                 device.wait(Until.findObject(By.desc(context.getString(R.string.source_view_body))), 8_000),
             )
-            assertNull("Must stay out of edit mode", activity.read { viewModel.editState.value.active }.takeIf { it })
+            await(activity, 15_000) {
+                val editor = nativeEditor() ?: return@await false
+                !viewModel.editState.value.active &&
+                    editor.isReadOnlyMode() &&
+                    editor.length() <= WINDOW_MAX_CHARS &&
+                    editor.text.getSpans(0, editor.length(), EditorTextSpan::class.java).isNotEmpty() &&
+                    editor.text.getSpans(0, editor.length(), EditorInlineBackgroundSpan::class.java).isEmpty()
+            }
         }
     }
 
@@ -536,11 +547,11 @@ class And160IStabilityAndNavigationTest {
         withVault(mapOf("WrappedSource.md" to doc), "WrappedSource.md") { _, activity ->
             clickDesc(R.string.workspace_source)
             assertNotNull(device.wait(Until.findObject(By.desc(context.getString(R.string.source_view_body))), 8_000))
-            // First-screen chunk must upgrade from plain text to syntax-highlighted EditorTextSpan.
             await(activity, 15_000) {
-                val firstChunk = findTextViewContaining("Wrapped Source Title") ?: return@await false
-                val spanned = firstChunk.text as? android.text.Spanned ?: return@await false
-                spanned.getSpans(0, spanned.length, EditorTextSpan::class.java).isNotEmpty()
+                val editor = nativeEditor() ?: return@await false
+                editor.isReadOnlyMode() &&
+                    editor.text.getSpans(0, editor.length(), EditorTextSpan::class.java).isNotEmpty() &&
+                    editor.text.getSpans(0, editor.length(), EditorInlineBackgroundSpan::class.java).isEmpty()
             }
 
             if (!tablet) {
@@ -559,17 +570,15 @@ class And160IStabilityAndNavigationTest {
 
             await(activity, 12_000) {
                 if (viewModel.readerState.value.scrollTarget != null) return@await false
-                val targetView = findTextViewContaining("## Wrapped Target Heading") ?: return@await false
+                val targetView = nativeEditor() ?: return@await false
                 val layout = targetView.layout ?: return@await false
                 val text = targetView.text?.toString() ?: return@await false
                 val localOffset = text.indexOf("## Wrapped Target Heading")
                 if (localOffset < 0) return@await false
                 val line = layout.getLineForOffset(localOffset)
-                val loc = IntArray(2).also(targetView::getLocationOnScreen)
-                val lineTopScreen = loc[1] + targetView.totalPaddingTop + layout.getLineTop(line)
-                val lineBottomScreen = loc[1] + targetView.totalPaddingTop + layout.getLineBottom(line)
-                val screenHeight = resources.displayMetrics.heightPixels
-                lineTopScreen >= 0 && lineBottomScreen <= screenHeight
+                val lineTopInView = targetView.totalPaddingTop + layout.getLineTop(line) - targetView.scrollY
+                val lineBottomInView = targetView.totalPaddingTop + layout.getLineBottom(line) - targetView.scrollY
+                lineTopInView >= 0 && lineBottomInView <= targetView.height
             }
         }
     }
@@ -637,13 +646,40 @@ class And160IStabilityAndNavigationTest {
                 editor.publish()
             }
             val firstGen = activity.read { checkNotNull(viewModel.editState.value.window).windowGeneration }
-            clickText(R.string.editor_window_next)
-            await(activity, 15_000) {
-                val win = viewModel.editState.value.window ?: return@await false
-                win.windowGeneration > firstGen && win.windowStart > 0
+            // Scroll down inside the 24.5K single-line window to just above the edge-slide threshold,
+            // then swipe upward with real touch gestures to trigger transparent automatic edge slide.
+            activity.onActivity { host ->
+                val editor = checkNotNull(host.nativeEditor())
+                val activeLayout = checkNotNull(editor.layout)
+                val maxScroll = (activeLayout.height + editor.totalPaddingTop + editor.totalPaddingBottom - editor.height).coerceAtLeast(0)
+                val density = host.resources.displayMetrics.density
+                val edgeThreshold = maxOf((editor.height * 0.30f).toInt(), (140f * density).toInt())
+                val stagingY = (maxScroll - edgeThreshold - (160f * density).toInt()).coerceAtLeast(0)
+                editor.scrollTo(0, stagingY)
             }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(200)
+            val swipeBounds = activity.read {
+                val editor = checkNotNull(nativeEditor())
+                val loc = IntArray(2).also(editor::getLocationOnScreen)
+                intArrayOf(loc[0] + editor.width / 2, loc[1] + (editor.height * 0.80f).toInt(), loc[1] + (editor.height * 0.20f).toInt())
+            }
+            var slidForward = false
+            repeat(6) {
+                if (!slidForward) {
+                    device.swipe(swipeBounds[0], swipeBounds[1], swipeBounds[0], swipeBounds[2], 14)
+                    instrumentation.waitForIdleSync()
+                    SystemClock.sleep(250)
+                    slidForward = activity.read {
+                        val win = viewModel.editState.value.window ?: return@read false
+                        win.windowGeneration > firstGen && win.windowStart > 0
+                    }
+                }
+            }
+            assertTrue("Expected transparent automatic edge slide on 24.5K single line", slidForward)
             val secondGen = activity.read { checkNotNull(viewModel.editState.value.window).windowGeneration }
-            clickText(R.string.editor_window_prev)
+            // Return to head via outline/relocate and save byte-exact full text.
+            activity.onActivity { it.viewModel.relocateEditorWindow(it.viewModel.editState.value.sessionId, 0) }
             await(activity, 15_000) {
                 val win = viewModel.editState.value.window ?: return@await false
                 win.windowGeneration > secondGen && win.windowStart == 0
@@ -699,17 +735,22 @@ class And160IStabilityAndNavigationTest {
         withVault(mapOf(fileName to original), fileName) { vault, activity ->
             clickDesc(R.string.reader_edit)
             await(activity, 30_000) {
+                val editor = nativeEditor() ?: return@await false
                 viewModel.editState.value.active &&
-                    nativeEditor() != null &&
-                    viewModel.editState.value.window != null
+                    viewModel.editState.value.window != null &&
+                    editor.text.getSpans(0, editor.length(), ZeroWidthHiddenSpan::class.java).isNotEmpty()
             }
-            assertNotNull(
-                device.wait(Until.findObject(By.text(context.getString(R.string.editor_heavy_mode_banner))), 6_000),
+            assertNull(
+                "No legacy pagination banner should appear on large markdown docs",
+                device.findObject(By.textContains("simplified editing")),
+            )
+            assertNull(
+                "No legacy pagination banner should appear on large markdown docs",
+                device.findObject(By.textContains("精简编辑模式")),
             )
             activity.onActivity { host ->
                 val editor = checkNotNull(host.nativeEditor())
-                assertEquals(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE, editor.breakStrategy)
-                assertEquals(android.graphics.Typeface.MONOSPACE, editor.typeface)
+                assertFalse("Large markdown prose must keep live preview font, not forced monospace", editor.typeface == android.graphics.Typeface.MONOSPACE)
                 assertTrue(
                     "TYPE_TEXT_FLAG_NO_SUGGESTIONS must be set",
                     (editor.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0,
@@ -787,18 +828,27 @@ class And160IStabilityAndNavigationTest {
             }
             expected = expected.substring(0, tailDocOffset) + tailInsert + expected.substring(tailDocOffset)
 
-            // 4. Test prev / next section pagination controls.
-            val beforePrev = activity.read { checkNotNull(viewModel.editState.value.window) }
-            clickText(R.string.editor_window_prev)
-            await(activity, 20_000) {
-                val win = viewModel.editState.value.window ?: return@await false
-                win.windowGeneration > beforePrev.windowGeneration && win.windowStart < beforePrev.windowStart
+            // 4. Verify transparent automatic edge slide while scrolling downward near bottom edge.
+            val beforeSlide = activity.read { checkNotNull(viewModel.editState.value.window) }
+            val swipeBounds = activity.read {
+                val editor = checkNotNull(nativeEditor())
+                val loc = IntArray(2).also(editor::getLocationOnScreen)
+                intArrayOf(loc[0] + editor.width / 2, loc[1] + (editor.height * 0.80f).toInt(), loc[1] + (editor.height * 0.20f).toInt())
             }
-            val afterPrev = activity.read { checkNotNull(viewModel.editState.value.window) }
-            clickText(R.string.editor_window_next)
-            await(activity, 20_000) {
-                val win = viewModel.editState.value.window ?: return@await false
-                win.windowGeneration > afterPrev.windowGeneration && win.windowStart > afterPrev.windowStart
+            if (beforeSlide.canMoveNext) {
+                var movedForward = false
+                repeat(12) {
+                    if (!movedForward) {
+                        device.swipe(swipeBounds[0], swipeBounds[1], swipeBounds[0], swipeBounds[2], 14)
+                        instrumentation.waitForIdleSync()
+                        SystemClock.sleep(220)
+                        movedForward = activity.read {
+                            val win = viewModel.editState.value.window ?: return@read false
+                            win.windowGeneration > beforeSlide.windowGeneration
+                        }
+                    }
+                }
+                assertTrue("Expected transparent automatic edge slide while scrolling", movedForward)
             }
 
             // 5. Save and verify byte-for-byte full text integrity (all untouched 95%+ intact).
@@ -809,22 +859,21 @@ class And160IStabilityAndNavigationTest {
             assertEquals("Saved file byte length mismatch", expectedBytes.size, savedBytes.size)
             assertTrue("Saved file bytes diverged from authoritative full text", expectedBytes.contentEquals(savedBytes))
 
-            // 6. Switch to read-only source mode and scroll.
+            // 6. Switch to read-only source mode (unified NativeEditor readOnly=true) and scroll.
             clickDesc(R.string.workspace_source)
             assertNotNull(device.wait(Until.findObject(By.desc(context.getString(R.string.source_view_body))), 10_000))
+            await(activity, 15_000) {
+                val editor = nativeEditor() ?: return@await false
+                editor.isReadOnlyMode() &&
+                    editor.length() <= WINDOW_MAX_CHARS &&
+                    editor.text.getSpans(0, editor.length(), EditorTextSpan::class.java).isNotEmpty()
+            }
             val width = device.displayWidth
             val height = device.displayHeight
             device.swipe(width / 2, (height * 0.72f).toInt(), width / 2, (height * 0.28f).toInt(), 14)
             instrumentation.waitForIdleSync()
             assertNull("Must stay in read-only source mode", activity.read { viewModel.editState.value.active }.takeIf { it })
         }
-    }
-
-    private fun clickText(label: Int) {
-        val text = context.getString(label)
-        checkNotNull(device.wait(Until.findObject(By.text(text)), 6_000)) {
-            "Missing text control: $text"
-        }.click()
     }
 
     private fun withVault(

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus
 
+import androidx.compose.ui.graphics.Color
 import io.github.groundgrounder.hortus.core.DocumentHeading
 import io.github.groundgrounder.hortus.core.DocumentOutline
 import io.github.groundgrounder.hortus.core.KnowledgeMarkupInfo
@@ -9,11 +10,16 @@ import io.github.groundgrounder.hortus.core.model.NoteContent
 import io.github.groundgrounder.hortus.core.model.ReadingBlock
 import io.github.groundgrounder.hortus.core.model.TextItem
 import io.github.groundgrounder.hortus.reader.editor.EditorFastScrollPolicy
+import io.github.groundgrounder.hortus.reader.editor.SourceMask
+import io.github.groundgrounder.hortus.reader.editor.resolveActiveBlockLineSpacing
+import io.github.groundgrounder.hortus.reader.editor.resolveEditorInlineBackgroundColor
+import io.github.groundgrounder.hortus.reader.editor.resolveEditorSpanStyle
+import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.state.ReaderNavigation
-import io.github.groundgrounder.hortus.ui.ScrollbarMetrics
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -106,68 +112,7 @@ class And160JUnitTest {
     }
 
     @Test
-    fun fastScrollHotZoneDragMappingAndFlingBoundariesWork() {
-        assertFalse(EditorFastScrollPolicy.isInRightEdgeHotZone(1000f, 1080, 3f, maxScrollY = 0))
-        assertFalse(EditorFastScrollPolicy.isInRightEdgeHotZone(1000f, 0, 3f, maxScrollY = 500))
-        assertFalse(EditorFastScrollPolicy.isInRightEdgeHotZone(1019f, 1080, 3f, maxScrollY = 500))
-        assertTrue(EditorFastScrollPolicy.isInRightEdgeHotZone(1020f, 1080, 3f, maxScrollY = 500))
-        assertTrue(EditorFastScrollPolicy.isInRightEdgeHotZone(1079f, 1080, 3f, maxScrollY = 500))
-
-        val metrics = ScrollbarMetrics(
-            visible = true,
-            thumbHeightPx = 100f,
-            thumbOffsetPx = 200f,
-            maxThumbOffsetPx = 700f,
-            scrollFraction = 200f / 700f,
-        )
-        // Grabbing on thumb preserves grabOffset and avoids jumping on ACTION_DOWN.
-        val grabThumb = checkNotNull(
-            EditorFastScrollPolicy.beginScrollbarDrag(
-                pointerYPx = 260f,
-                metrics = metrics,
-                verticalPaddingPx = 12f,
-                thumbHitSlopPx = 24f,
-                currentScrollY = 1234,
-                maxScrollY = 4000,
-            ),
-        )
-        assertTrue(grabThumb.onThumb)
-        assertEquals(260f - 212f, grabThumb.grabOffsetPx, 0.001f)
-        assertEquals(1234, grabThumb.initialScrollY)
-
-        // Pressing track outside thumb jumps proportionally.
-        val pressTrack = checkNotNull(
-            EditorFastScrollPolicy.beginScrollbarDrag(
-                pointerYPx = 762f,
-                metrics = metrics,
-                verticalPaddingPx = 12f,
-                thumbHitSlopPx = 24f,
-                currentScrollY = 0,
-                maxScrollY = 4000,
-            ),
-        )
-        assertFalse(pressTrack.onThumb)
-        assertEquals(50f, pressTrack.grabOffsetPx, 0.001f)
-        assertEquals(4000, pressTrack.initialScrollY)
-
-        assertEquals(
-            0,
-            EditorFastScrollPolicy.mapScrollbarDragScrollY(-100f, 50f, 12f, 700f, 4000),
-        )
-        assertEquals(
-            2000,
-            EditorFastScrollPolicy.mapScrollbarDragScrollY(412f, 50f, 12f, 700f, 4000),
-        )
-        assertEquals(
-            4000,
-            EditorFastScrollPolicy.mapScrollbarDragScrollY(2000f, 50f, 12f, 700f, 4000),
-        )
-        assertEquals(
-            0,
-            EditorFastScrollPolicy.mapScrollbarDragScrollY(400f, 50f, 12f, 0f, 4000),
-        )
-
-        // Fling velocity boundaries.
+    fun flingVelocityBoundariesWork() {
         assertNull(EditorFastScrollPolicy.computeFlingVelocityY(-2000, 150, 8000, false, false, false, 1000))
         assertNull(EditorFastScrollPolicy.computeFlingVelocityY(-2000, 150, 8000, true, true, false, 1000))
         assertNull(EditorFastScrollPolicy.computeFlingVelocityY(-2000, 150, 8000, true, false, true, 1000))
@@ -175,6 +120,56 @@ class And160JUnitTest {
         assertNull(EditorFastScrollPolicy.computeFlingVelocityY(-120, 150, 8000, true, false, false, 1000))
         assertEquals(2000, EditorFastScrollPolicy.computeFlingVelocityY(-2000, 150, 8000, true, false, false, 1000))
         assertEquals(-8000, EditorFastScrollPolicy.computeFlingVelocityY(12000, 150, 8000, true, false, false, 1000))
+    }
+
+    @Test
+    fun sourceModeUsesUniformSpacingNoInlinePillsAndSyntaxColors() {
+        val palette = ReaderPalette(
+            text = Color(0xFF1F2421),
+            muted = Color(0xFF6B756F),
+            accent = Color(0xFF236C47),
+            codeBackground = Color(0xFFF4F7F5),
+            codeHeaderBackground = Color(0xFFECF1EE),
+            highlight = Color(0x57ECC85C),
+            tagBackground = Color(0xFFDCEEE4),
+            quoteBackground = Color(0xFFF2F5F3),
+            calloutBackground = Color(0xFFE7F2EC),
+            rule = Color(0xFFD2DBD6),
+            error = Color(0xFFB42B23),
+            surface = Color(0xFFFFFFFF),
+            chrome = Color(0xFFF6F8F7),
+            dark = false,
+        )
+        // Uniform single line spacing across frontmatter, fenced code, and body in sourceMode.
+        assertEquals(1.72f, resolveActiveBlockLineSpacing(1.72f, 1.18f, sourceMode = true), 0.0001f)
+        assertEquals(1.72f, resolveActiveBlockLineSpacing(1.72f, 1.32f, sourceMode = true), 0.0001f)
+        assertEquals(1.18f, resolveActiveBlockLineSpacing(1.72f, 1.18f, sourceMode = false), 0.0001f)
+        assertEquals(1.32f, resolveActiveBlockLineSpacing(1.72f, 1.32f, sourceMode = false), 0.0001f)
+
+        // No rounded background pills in sourceMode; preserved in live preview.
+        assertNull(resolveEditorInlineBackgroundColor(SourceMask.INLINE_CODE, palette, sourceMode = true))
+        assertNull(resolveEditorInlineBackgroundColor(SourceMask.HIGHLIGHT, palette, sourceMode = true))
+        assertNull(resolveEditorInlineBackgroundColor(SourceMask.TAG, palette, sourceMode = true))
+        assertNotNull(resolveEditorInlineBackgroundColor(SourceMask.INLINE_CODE, palette, sourceMode = false))
+        assertNotNull(resolveEditorInlineBackgroundColor(SourceMask.HIGHLIGHT, palette, sourceMode = false))
+        assertNotNull(resolveEditorInlineBackgroundColor(SourceMask.TAG, palette, sourceMode = false))
+
+        // Headings bolded at uniform 1.0x font size in sourceMode.
+        val h1Source = resolveEditorSpanStyle(1 shl 24, palette, sourceMode = true)
+        assertTrue(h1Source.bold)
+        assertEquals(1f, h1Source.sizeScale, 0.0001f)
+
+        val h1Live = resolveEditorSpanStyle(1 shl 24, palette, sourceMode = false)
+        assertTrue(h1Live.bold)
+        assertEquals(1.6f, h1Live.sizeScale, 0.0001f)
+
+        // Inline code and highlight receive distinct foreground colors in sourceMode.
+        val inlineCodeSource = resolveEditorSpanStyle(SourceMask.INLINE_CODE, palette, sourceMode = true)
+        val highlightSource = resolveEditorSpanStyle(SourceMask.HIGHLIGHT, palette, sourceMode = true)
+        assertNotNull(inlineCodeSource.colorArgb)
+        assertNotNull(highlightSource.colorArgb)
+        assertNotEquals(inlineCodeSource.colorArgb, highlightSource.colorArgb)
+        assertEquals(1f, inlineCodeSource.sizeScale, 0.0001f)
     }
 
     @Test

@@ -84,8 +84,14 @@ class SelectableTextTest {
             bounds.top + bounds.height() / 2,
             900,
         )
-        val copy = device.wait(Until.findObject(By.textContains("复制")), 4_000)
-            ?: device.wait(Until.findObject(By.textContains("Copy")), 3_000)
+        val copy = device.wait(
+            Until.findObject(By.res("android", "floating_toolbar_menu_item_text").text("复制")),
+            2_000,
+        ) ?: device.wait(
+            Until.findObject(By.res("android", "floating_toolbar_menu_item_text").text("Copy")),
+            3_000,
+        ) ?: device.wait(Until.findObject(By.text("复制")), 1_500)
+            ?: device.wait(Until.findObject(By.text("Copy")), 1_500)
         assertNotNull("selection toolbar with copy did not appear", copy)
         copy!!.click()
         device.waitForIdle()
@@ -106,6 +112,7 @@ class SelectableTextTest {
         )
         val targetPath = link!!.target ?: ""
         waitForNote(scenario, targetPath)
+        instrumentation.waitForIdleSync()
         var linkOpened = false
         scenario.onActivity { linkOpened = it.viewModel.readerState.value.content?.path == targetPath }
         assertTrue("link did not open target", linkOpened)
@@ -164,13 +171,25 @@ class SelectableTextTest {
                     bounds.top + bounds.height() / 2,
                     900,
                 )
-                val selectAll = device.wait(Until.findObject(By.textContains("全选")), 3_000)
-                    ?: device.wait(Until.findObject(By.textContains("Select all")), 3_000)
+                val selectAll = device.wait(
+                    Until.findObject(By.res("android", "floating_toolbar_menu_item_text").text("全选")),
+                    2_000,
+                ) ?: device.wait(
+                    Until.findObject(By.res("android", "floating_toolbar_menu_item_text").text("Select all")),
+                    3_000,
+                ) ?: device.wait(Until.findObject(By.text("全选")), 1_500)
+                    ?: device.wait(Until.findObject(By.text("Select all")), 1_500)
                 assertNotNull("select all action did not appear", selectAll)
                 selectAll!!.click()
                 device.waitForIdle()
-                val copy = device.wait(Until.findObject(By.textContains("复制")), 4_000)
-                    ?: device.wait(Until.findObject(By.textContains("Copy")), 3_000)
+                val copy = device.wait(
+                    Until.findObject(By.res("android", "floating_toolbar_menu_item_text").text("复制")),
+                    2_000,
+                ) ?: device.wait(
+                    Until.findObject(By.res("android", "floating_toolbar_menu_item_text").text("Copy")),
+                    3_000,
+                ) ?: device.wait(Until.findObject(By.text("复制")), 1_500)
+                    ?: device.wait(Until.findObject(By.text("Copy")), 1_500)
                 assertNotNull("copy action did not appear", copy)
                 copy!!.click()
                 device.waitForIdle()

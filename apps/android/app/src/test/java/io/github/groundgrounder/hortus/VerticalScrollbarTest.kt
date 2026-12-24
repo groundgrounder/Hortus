@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus
 
+import io.github.groundgrounder.hortus.ui.buildWeightPrefixSums
 import io.github.groundgrounder.hortus.ui.computeLazyScrollTarget
 import io.github.groundgrounder.hortus.ui.computePointerScrollFraction
 import io.github.groundgrounder.hortus.ui.computeScrollbarMetrics
+import io.github.groundgrounder.hortus.ui.computeWeightedLazyListMetrics
+import io.github.groundgrounder.hortus.ui.computeWeightedLazyScrollTarget
+import io.github.groundgrounder.hortus.ui.computeWindowedScrollbarMetrics
 import io.github.groundgrounder.hortus.ui.estimateLazyListMetrics
+import io.github.groundgrounder.hortus.ui.mapWindowedScrollFractionToTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -266,5 +271,144 @@ class VerticalScrollbarTest {
         // total = 20 + 2000 + 190 = 2210, maxScroll = 1410, target = 1390, stride = 110 => idx 12, off 70
         assertEquals(12, end.itemIndex)
         assertEquals(70, end.itemOffsetPx)
+    }
+
+    @Test
+    fun weightedLazyListScrollbarKeepsConstantThumbHeightAndIsStrictlyMonotonic() {
+        val weights = floatArrayOf(60f, 900f, 80f, 650f, 120f, 70f, 840f, 90f, 400f, 100f)
+        val prefix = buildWeightPrefixSums(weights)
+        val viewport = 1000f
+        var expectedThumbHeight: Float? = null
+        var prevOffset = -1f
+        for (i in weights.indices) {
+            for (step in 0..4) {
+                val frac = step / 4f
+                val itemSize = weights[i].toInt()
+                val scrollInItem = (itemSize * frac).toInt()
+                val isTop = i == 0 && scrollInItem == 0
+                val isBottom = i == weights.lastIndex && step == 4
+                val m = computeWeightedLazyListMetrics(
+                    weights = weights,
+                    prefix = prefix,
+                    firstVisibleIndex = i,
+                    firstVisibleScrollOffsetPx = scrollInItem,
+                    firstVisibleItemSizePx = itemSize,
+                    lastVisibleItemIndex = if (isBottom) weights.lastIndex else minOf(i + 1, weights.lastIndex),
+                    lastVisibleItemBottomPx = if (isBottom) viewport else viewport + 200f,
+                    itemSpacingPx = 0f,
+                    viewportSizePx = viewport,
+                    beforeContentPaddingPx = 0f,
+                    afterContentPaddingPx = 1000f,
+                    canScrollForward = !isBottom,
+                    canScrollBackward = !isTop,
+                    minThumbSizePx = 64f,
+                    verticalPaddingPx = 8f,
+                    ignoreAfterPadding = true,
+                )
+                assertTrue(m.visible)
+                if (expectedThumbHeight == null) {
+                    expectedThumbHeight = m.thumbHeightPx
+                } else {
+                    assertEquals(
+                        "Thumb height must have 0.0px jitter at item=$i step=$step",
+                        expectedThumbHeight,
+                        m.thumbHeightPx,
+                        0.0f,
+                    )
+                }
+                assertTrue(
+                    "Thumb offset must be strictly non-decreasing (prev=$prevOffset, cur=${m.thumbOffsetPx})",
+                    m.thumbOffsetPx >= prevOffset - 0.0001f,
+                )
+                if (isTop) assertEquals(0f, m.scrollFraction, 0.0001f)
+                if (isBottom) assertEquals(1f, m.scrollFraction, 0.0001f)
+                prevOffset = m.thumbOffsetPx
+            }
+        }
+
+        // Binary-search drag targets map accurately onto variable-height items.
+        val topTarget = computeWeightedLazyScrollTarget(weights, prefix, 0f, 0f, viewport, 0f, 0f, ignoreAfterPadding = true)
+        assertEquals(0, topTarget.itemIndex)
+        assertEquals(0, topTarget.itemOffsetPx)
+
+        val midTarget = computeWeightedLazyScrollTarget(weights, prefix, 0.5f, 0f, viewport, 0f, 0f, ignoreAfterPadding = true)
+        // total=3310, maxScroll=2310, target=1155 -> prefix[3]=1040..1690 -> index 3, offset 115
+        assertEquals(3, midTarget.itemIndex)
+        assertEquals(115, midTarget.itemOffsetPx)
+
+        val bottomTarget = computeWeightedLazyScrollTarget(weights, prefix, 1f, 0f, viewport, 0f, 0f, ignoreAfterPadding = true)
+        assertEquals(weights.lastIndex, bottomTarget.itemIndex)
+    }
+
+    @Test
+    fun windowedScrollbarMapsFullDocumentCoordinatesAndCrossWindowTargets() {
+        val full = 500_000
+        val viewport = 1000f
+        val windowMax = 4000f
+        val top = computeWindowedScrollbarMetrics(
+            viewportSizePx = viewport,
+            windowStart = 0,
+            windowEnd = 36_000,
+            fullLength = full,
+            windowScrollOffsetPx = 0f,
+            windowMaxScrollPx = windowMax,
+            minThumbSizePx = 64f,
+            verticalPaddingPx = 8f,
+        )
+        assertTrue(top.visible)
+        assertEquals(0f, top.scrollFraction, 0.001f)
+
+        val mid = computeWindowedScrollbarMetrics(
+            viewportSizePx = viewport,
+            windowStart = 230_000,
+            windowEnd = 266_000,
+            fullLength = full,
+            windowScrollOffsetPx = 2000f,
+            windowMaxScrollPx = windowMax,
+            minThumbSizePx = 64f,
+            verticalPaddingPx = 8f,
+        )
+        assertTrue(mid.scrollFraction in 0.45f..0.55f)
+
+        val bottom = computeWindowedScrollbarMetrics(
+            viewportSizePx = viewport,
+            windowStart = 464_000,
+            windowEnd = full,
+            fullLength = full,
+            windowScrollOffsetPx = windowMax,
+            windowMaxScrollPx = windowMax,
+            minThumbSizePx = 64f,
+            verticalPaddingPx = 8f,
+        )
+        assertEquals(1f, bottom.scrollFraction, 0.001f)
+        assertTrue(bottom.thumbOffsetPx > mid.thumbOffsetPx && mid.thumbOffsetPx > top.thumbOffsetPx)
+
+        // Short single-window doc that fits viewport hides scrollbar.
+        val fits = computeWindowedScrollbarMetrics(1000f, 0, 200, 200, 0f, 0f, 64f)
+        assertFalse(fits.visible)
+
+        // Dragging inside current window maps to local scroll fraction without relocating.
+        val inWin = mapWindowedScrollFractionToTarget(
+            fraction = 0.50f,
+            windowStart = 230_000,
+            windowEnd = 266_000,
+            fullLength = full,
+            windowScrollExtentPx = viewport,
+            windowMaxScrollPx = windowMax,
+        )
+        assertTrue(inWin.withinCurrentWindow)
+        assertTrue(inWin.localScrollFraction in 0.1f..0.9f)
+
+        // Dragging far outside current window requests cross-window relocation.
+        val outWin = mapWindowedScrollFractionToTarget(
+            fraction = 0.90f,
+            windowStart = 0,
+            windowEnd = 36_000,
+            fullLength = full,
+            windowScrollExtentPx = viewport,
+            windowMaxScrollPx = windowMax,
+        )
+        assertFalse(outWin.withinCurrentWindow)
+        assertTrue(outWin.fullOffset > 400_000)
     }
 }

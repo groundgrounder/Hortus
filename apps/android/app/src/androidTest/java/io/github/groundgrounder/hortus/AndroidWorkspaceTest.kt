@@ -69,7 +69,7 @@ class AndroidWorkspaceTest {
         assertEquals(2, activity.sample { documentPanes.value.panes.size })
         assertEquals("Anchor.md", activity.sample { documentPanes.value.panes.first().active })
         assertEquals("settings.yaml", activity.sample { documentPanes.value.panes.last().active })
-        assertTrue(activity.sample { paneContents.value.containsKey("Anchor.md") && paneContents.value.containsKey("settings.yaml") })
+        waitFor(activity) { paneContents.value.containsKey("Anchor.md") && paneContents.value.containsKey("settings.yaml") }
 
         val first = activity.sample { documentPanes.value.panes.first().id }
         activity.onActivity { it.viewModel.focusPane(first) }

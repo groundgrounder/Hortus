@@ -238,11 +238,23 @@ class AgentApiIntegrationTest {
         agentSession.state.value.conversation.items.last() as AgentMessage.Assistant
 
     private fun field(id: Int, value: String) {
-        val label = node(id)
-        val bounds = label.visibleBounds
-        val editable = device.findObjects(By.clazz("android.widget.EditText"))
-            .firstOrNull { it.visibleBounds.contains(bounds.centerX(), bounds.centerY()) }
-        checkNotNull(editable) { "Missing input for ${context.getString(id)}" }
+        val name = context.getString(id)
+        val descSelector = By.clazz("android.widget.EditText").desc(name)
+        val editable = device.wait(Until.findObject(descSelector), 1500)
+            ?: run {
+                val label = node(id)
+                val bounds = label.visibleBounds
+                device.findObject(descSelector)
+                    ?: device.findObjects(By.clazz("android.widget.EditText"))
+                        .firstOrNull { it.visibleBounds.contains(bounds.centerX(), bounds.centerY()) }
+                    ?: device.findObjects(By.clazz("android.widget.EditText"))
+                        .filter {
+                            val box = it.visibleBounds
+                            box.top >= bounds.top && box.left <= bounds.right && box.right >= bounds.left
+                        }
+                        .minByOrNull { it.visibleBounds.top - bounds.bottom }
+                    ?: find(descSelector)
+            }
         editable.text = value
         device.waitForIdle()
     }
@@ -253,9 +265,13 @@ class AgentApiIntegrationTest {
     private fun find(selector: BySelector): UiObject2 {
         device.wait(Until.findObject(selector), 2500)?.let { return it }
         val display = device.displayHeight
-        val column = device.displayWidth * 4 / 5
-        repeat(5) {
-            device.swipe(column, display * 3 / 4, column, display / 3, 18)
+        val column = device.displayWidth / 2
+        repeat(4) {
+            device.swipe(column, display * 2 / 3, column, display / 2, 28)
+            device.wait(Until.findObject(selector), 750)?.let { return it }
+        }
+        repeat(6) {
+            device.swipe(column, display / 3, column, display * 2 / 3, 28)
             device.wait(Until.findObject(selector), 750)?.let { return it }
         }
         error("Missing UI element $selector")

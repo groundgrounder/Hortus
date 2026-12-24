@@ -11,6 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.FileInputStream
+import java.util.regex.Pattern
 
 @RunWith(AndroidJUnit4::class)
 class DocumentExportTest {
@@ -32,11 +33,13 @@ class DocumentExportTest {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
         val device = UiDevice.getInstance(instrumentation)
-        val save = device.wait(
-            Until.findObject(By.textContains("Save")),
-            12_000,
-        ) ?: device.wait(Until.findObject(By.textContains("保存")), 5_000)
-        ?: device.wait(Until.findObject(By.descContains("Save")), 3_000)
+        val savePattern = Pattern.compile("(?i).*(save|保存).*")
+        val save = device.wait(Until.findObject(By.text(savePattern)), 12_000)
+            ?: device.wait(Until.findObject(By.desc(savePattern)), 3_000)
+            ?: device.wait(
+                Until.findObject(By.pkg("com.google.android.documentsui").res("android:id/button1")),
+                3_000,
+            )
         assertTrue("system document picker did not show a save action", save != null)
         save!!.click()
         device.waitForIdle()

@@ -25,13 +25,14 @@ import io.github.groundgrounder.hortus.reader.editor.LONG_LINE_MAX_CHARS
 import io.github.groundgrounder.hortus.reader.editor.LivePreviewProjection
 import io.github.groundgrounder.hortus.reader.editor.PlainTextStyles
 import io.github.groundgrounder.hortus.reader.editor.PlainToken
-import io.github.groundgrounder.hortus.reader.editor.READ_ONLY_MAX_CACHED_CHUNKS
+import io.github.groundgrounder.hortus.reader.editor.PrefixFenceState
 import io.github.groundgrounder.hortus.reader.editor.SourceMask
 import io.github.groundgrounder.hortus.reader.editor.SourceRange
 import io.github.groundgrounder.hortus.reader.editor.StyleRun
 import io.github.groundgrounder.hortus.reader.editor.WINDOW_LONG_LINE_CHARS
 import io.github.groundgrounder.hortus.reader.editor.WINDOW_MAX_CHARS
 import io.github.groundgrounder.hortus.reader.editor.WindowedTextBuffer
+import io.github.groundgrounder.hortus.reader.editor.parseFencedCodeBlocks
 import io.github.groundgrounder.hortus.reader.editor.resolvePreviewWindow
 import io.github.groundgrounder.hortus.reader.editor.selectWindowedRanges
 import io.github.groundgrounder.hortus.reader.render.DiagramExporter
@@ -150,21 +151,10 @@ class And160IUnitTest {
     }
 
     @Test
-    fun clampUtf16OffsetProtectsSurrogatePairsAndSplitChunksFlagsLongLines() {
+    fun clampUtf16OffsetProtectsSurrogatePairs() {
         val emoji = "a😀b"
         assertEquals(1, EditorHeavyDocPolicy.clampUtf16Offset(emoji, 2))
         assertEquals(3, EditorHeavyDocPolicy.clampUtf16Offset(emoji, 3))
-
-        val text = buildString {
-            repeat(65) { append("line $it\n") }
-            append("x".repeat(LONG_LINE_MAX_CHARS + 5))
-        }
-        val chunks = EditorHeavyDocPolicy.splitSourceChunks(text, linesPerChunk = 60)
-        assertEquals(2, chunks.size)
-        assertFalse(chunks[0].hasLongLine)
-        assertTrue(chunks[1].hasLongLine)
-        assertEquals(0, chunks[0].startOffset)
-        assertEquals(text.length, chunks[1].endOffset)
     }
 
     @Test
@@ -754,27 +744,45 @@ class And160IUnitTest {
         assertNull(EditorHeavyDocPolicy.sliceFormatContextWindow(big, 0, 10_000, radiusChars = 1_024))
     }
 
-    @Test
-    fun readOnlySourceChunkCacheEvictsFarEntriesAndRebuildsAfterAnalysisArrives() {
-        // First-frame unhighlighted chunk must be rebuilt when background analysis arrives.
-        assertTrue(EditorHeavyDocPolicy.shouldRebuildStyledChunk(null, null, false, -1L))
-        assertTrue(EditorHeavyDocPolicy.shouldRebuildStyledChunk(false, -1L, true, 1L))
-        assertFalse(EditorHeavyDocPolicy.shouldRebuildStyledChunk(true, 1L, true, 1L))
-        assertTrue(EditorHeavyDocPolicy.shouldRebuildStyledChunk(true, 1L, true, 2L))
-        assertFalse(EditorHeavyDocPolicy.shouldRebuildStyledChunk(false, -1L, false, -1L))
-
-        val cache = (0 until 40).associateWith { "chunk-$it" }.toMutableMap()
-        EditorHeavyDocPolicy.pruneChunkCache(cache, window = 28..32, maxEntries = READ_ONLY_MAX_CACHED_CHUNKS)
-        assertEquals(READ_ONLY_MAX_CACHED_CHUNKS, cache.size)
-        for (visible in 28..32) {
-            assertTrue("Visible chunk $visible must stay cached", visible in cache)
-        }
-        for (far in 0..5) {
-            assertFalse("Far chunk $far must be evicted", far in cache)
-        }
-    }
-
     // --- v4: WindowedTextBuffer, grapheme/ZWJ/CRLF safety, outline scan, format 16 KB cap ---
+
+    @Test
+    fun windowedBufferPrefersBlankLineBlockBoundariesAndScansPrefixFenceState() {
+        // Build paragraphs separated by blank lines so block-boundary snapping activates.
+        val blockPara = "Paragraph content line A with words.\nParagraph content line B with words.\n\n"
+        val doc = blockPara.repeat(1_200)
+        val buf = WindowedTextBuffer.fromText(doc, anchorOffset = 0)
+        val win = buf.snapshot()
+        assertTrue(win.windowEnd <= WINDOW_MAX_CHARS)
+        assertTrue(
+            "Window end should snap to blank line boundary: preceding='${doc.substring(win.windowEnd - 4, win.windowEnd)}'",
+            doc.substring(0, win.windowEnd).endsWith("\n\n"),
+        )
+        assertNull(buf.prefixFenceState())
+
+        // Prefix fence scan: skips YAML frontmatter, handles closed fence, and detects unclosed fence language.
+        val prefixClosed = "---\ntitle: demo\n# ```python\n---\n```js\nconst x = 1;\n```\n\nplain\n"
+        assertNull(WindowedTextBuffer.scanPrefixFenceState(prefixClosed))
+
+        val prefixOpen = "---\ntitle: demo\n---\n\n```kotlin title=\"sample\"\nfun main() {\n"
+        val fence = checkNotNull(WindowedTextBuffer.scanPrefixFenceState(prefixOpen))
+        assertEquals(PrefixFenceState('`', 3, "kotlin"), fence)
+
+        // Continuation fence inside active window highlights body from line 0 until matching closing fence.
+        val windowText = "    println(1)\n    println(2)\n```\n\nAfter fence.\n"
+        val projection = LivePreviewProjection(windowText, emptyList())
+        val blocks = parseFencedCodeBlocks(windowText, projection, frontmatter = null, initialFence = fence)
+        assertEquals(1, blocks.size)
+        assertTrue(blocks[0].isContinuation)
+        assertEquals("kotlin", blocks[0].language)
+        assertEquals(0, blocks[0].openingLine)
+        assertEquals(2, blocks[0].closingLine)
+        assertEquals(0, blocks[0].contentRange.start)
+        assertEquals(windowText.indexOf("```"), blocks[0].contentRange.end)
+
+        // Backtick info string containing backticks is ignored per CommonMark.
+        assertNull(WindowedTextBuffer.scanPrefixFenceState("```foo`bar\nnot a fence\n"))
+    }
 
     @Test
     fun formatContextWindowEnforcesHard16KbCapOnSingleLongLine() {

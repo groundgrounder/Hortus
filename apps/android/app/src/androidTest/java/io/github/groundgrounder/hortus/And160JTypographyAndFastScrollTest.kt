@@ -25,11 +25,13 @@ import io.github.groundgrounder.hortus.core.settings.ThemeMode
 import io.github.groundgrounder.hortus.reader.editor.EditorColorSpan
 import io.github.groundgrounder.hortus.reader.editor.EditorInlineBackgroundSpan
 import io.github.groundgrounder.hortus.reader.editor.EditorStrikethroughSpan
+import io.github.groundgrounder.hortus.reader.editor.EditorTextSpan
 import io.github.groundgrounder.hortus.reader.editor.HeadingBottomRuleSpan
 import io.github.groundgrounder.hortus.reader.editor.MediaSpan
 import io.github.groundgrounder.hortus.reader.editor.NativeEditor
 import io.github.groundgrounder.hortus.reader.editor.QuoteMargin
 import io.github.groundgrounder.hortus.reader.editor.TaskCheckboxSpan
+import io.github.groundgrounder.hortus.reader.editor.TextLineSpacingSpan
 import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.model.RoundedInlineBackgroundSpan
 import io.github.groundgrounder.hortus.reader.model.forEachInlineBackgroundPill
@@ -514,6 +516,227 @@ class And160JTypographyAndFastScrollTest {
             await(activity) {
                 val content = viewModel.readerState.value.content ?: return@await false
                 (viewModel.restoreTarget(content)?.itemIndex ?: 0) >= readerBefore + 20
+            }
+        }
+    }
+
+    @Test
+    fun unifiedSourceModeHasUniformSpacingNoPillsAndFullSyntaxHighlighting() {
+        val doc = buildString {
+            append("---\ntitle: Source Test\ntags: [one, two]\n---\n\n")
+            append("# Bold Heading\n\n")
+            append("Text with `code()`, ==highlight==, and [[WikiLink]].\n\n")
+            append("```kotlin\nfun greet(name: String): String = \"hi\"\n```\n")
+        }
+        withVault(mapOf("UnifiedSource.md" to doc), "UnifiedSource.md") { _, activity ->
+            clickDesc(R.string.workspace_source)
+            await(activity, 15_000) {
+                val editor = nativeEditor() ?: return@await false
+                editor.isReadOnlyMode() &&
+                    editor.layout != null &&
+                    editor.text.getSpans(0, editor.length(), EditorTextSpan::class.java).isNotEmpty() &&
+                    editor.text.getSpans(0, editor.length(), EditorColorSpan::class.java).isNotEmpty()
+            }
+            fun MainActivity.assertUnifiedSourceInvariants(expectedReadOnly: Boolean) {
+                val editor = checkNotNull(nativeEditor())
+                assertEquals(expectedReadOnly, editor.isReadOnlyMode())
+                assertFalse("Native scrollbar must be disabled in favor of unified Compose scrollbar", editor.isVerticalScrollBarEnabled)
+                assertEquals(android.graphics.Typeface.MONOSPACE, editor.typeface)
+                assertFalse(editor.includeFontPadding)
+                val buf = editor.text
+                assertTrue(
+                    "sourceMode must not attach rounded inline pills",
+                    buf.getSpans(0, buf.length, EditorInlineBackgroundSpan::class.java).isEmpty(),
+                )
+                val fmStart = doc.indexOf("title: Source Test")
+                val codeStart = doc.indexOf("fun greet")
+                val bodyStart = doc.indexOf("Text with")
+                val fmLine = checkNotNull(editor.layout).getLineForOffset(fmStart)
+                val codeLine = checkNotNull(editor.layout).getLineForOffset(codeStart)
+                val bodyLine = checkNotNull(editor.layout).getLineForOffset(bodyStart)
+                val layout = checkNotNull(editor.layout)
+                val fmH = layout.getLineBottom(fmLine) - layout.getLineTop(fmLine)
+                val codeH = layout.getLineBottom(codeLine) - layout.getLineTop(codeLine)
+                val bodyH = layout.getLineBottom(bodyLine) - layout.getLineTop(bodyLine)
+                assertEquals("Frontmatter and body line heights must match in sourceMode", bodyH, fmH)
+                assertEquals("Code block and body line heights must match in sourceMode", bodyH, codeH)
+                assertTrue(
+                    "Frontmatter YAML must have syntax color spans",
+                    buf.getSpans(fmStart, fmStart + 5, EditorColorSpan::class.java).isNotEmpty(),
+                )
+                assertTrue(
+                    "Fenced code block must have syntax color spans",
+                    buf.getSpans(codeStart, codeStart + 3, EditorColorSpan::class.java).isNotEmpty(),
+                )
+                assertTrue(
+                    "TextLineSpacingSpan must be applied uniformly",
+                    buf.getSpans(0, buf.length, TextLineSpacingSpan::class.java).isNotEmpty(),
+                )
+            }
+            activity.onActivity { it.assertUnifiedSourceInvariants(expectedReadOnly = true) }
+
+            // Enter Edit mode while keeping sourceMode=true -> identical engine and invariants.
+            clickDesc(R.string.reader_edit)
+            await(activity, 15_000) {
+                val editor = nativeEditor() ?: return@await false
+                viewModel.editState.value.active &&
+                    viewModel.editState.value.sourceMode &&
+                    !editor.isReadOnlyMode() &&
+                    editor.text.getSpans(0, editor.length(), EditorColorSpan::class.java).isNotEmpty()
+            }
+            activity.onActivity { it.assertUnifiedSourceInvariants(expectedReadOnly = false) }
+        }
+    }
+
+    @Test
+    fun softWrappedParagraphSpacingIsConstantAndHighlightPillHugsFirstChar() {
+        val longParagraph = buildString {
+            append("Long wrapped paragraph start ")
+            repeat(18) { i -> append("segment$i alpha beta gamma delta ") }
+            append("end.")
+        }
+        // 生成多个前置逐字递增的跨行高亮候选并放在首屏，确保手机与平板均必有 ==高亮跨行测试标记文字== 跨软折行换行。
+        val highlightWord = "高亮跨行测试标记文字"
+        val wrapSamples = (0..18).map { pad ->
+            "P$pad: " + "甲".repeat(pad) + "常规说明文字 ==$highlightWord== 后续说明。"
+        }
+        val doc = buildString {
+            append("# Very Long Wrapped Heading One That Spans Multiple Visual Lines On Mobile\n\n")
+            for (line in wrapSamples) append(line).append("\n\n")
+            append("$longParagraph\n\n")
+            append("Tail paragraph to keep caret away from heading and samples.\n")
+        }
+        withVault(mapOf("WrapParity.md" to doc), "WrapParity.md") { _, activity ->
+            activity.join { viewModel.setReaderSpacing(ReaderSpacing.COMFORTABLE) }
+            SystemClock.sleep(200)
+            instrumentation.waitForIdleSync()
+
+            // 1. 阅读态跨软折行高亮首行左缘须紧贴高亮首字而非从 x=0 铺满整行。
+            val readingChecked = activity.read {
+                var checked = 0
+                for (index in wrapSamples.indices) {
+                    val view = findReaderTextView("P$index:") ?: continue
+                    val layout = view.layout ?: continue
+                    val text = view.text
+                    val hlStart = text.indexOf(highlightWord)
+                    if (hlStart < 0) continue
+                    val hlEnd = hlStart + highlightWord.length
+                    if (layout.getLineForOffset(hlStart) == layout.getLineForOffset(hlEnd - 1)) continue
+                    val spans = (text as android.text.Spanned).getSpans(hlStart, hlEnd, RoundedInlineBackgroundSpan::class.java)
+                    if (spans.isEmpty()) continue
+                    val targetSpan = spans.first()
+                    val firstLinePills = ArrayList<io.github.groundgrounder.hortus.reader.model.InlinePillBounds>()
+                    forEachInlineBackgroundPill(
+                        layout = layout,
+                        text = text,
+                        clipTopY = 0,
+                        clipBottomY = layout.height,
+                        scratchPaint = TextPaint(),
+                        scratchPath = Path(),
+                        scratchRect = RectF(),
+                    ) { span, bounds ->
+                        if (span === targetSpan) firstLinePills.add(bounds)
+                    }
+                    assertTrue("Expected multi-line pill segments on P$index", firstLinePills.size >= 2)
+                    val firstCharX = layout.getPrimaryHorizontal(hlStart)
+                    val firstPill = firstLinePills.first()
+                    assertTrue(
+                        "Reading wrapped highlight left=${firstPill.left} should hug firstCharX=$firstCharX (width=${layout.width})",
+                        abs(firstPill.left - (firstCharX - targetSpan.horizontalPaddingPx)) <= 6f &&
+                            firstPill.left > layout.width * 0.15f,
+                    )
+                    checked++
+                    break
+                }
+                checked
+            }
+            assertTrue("Expected at least one soft-wrapped highlight sample in Reading view", readingChecked >= 1)
+
+            // 2. 切入实时预览编辑态，移走光标确保全部段落处于预览状态并验证底部无永久裁切白边。
+            clickDesc(R.string.reader_edit)
+            await(activity, 15_000) {
+                val editor = nativeEditor() ?: return@await false
+                editor.layout != null &&
+                    editor.text.getSpans(0, editor.length(), EditorInlineBackgroundSpan::class.java).isNotEmpty()
+            }
+            activity.onActivity { host ->
+                val editor = checkNotNull(host.nativeEditor())
+                editor.setSelection(doc.indexOf("Tail paragraph"))
+                editor.publish()
+            }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(250)
+
+            activity.onActivity { host ->
+                val editor = checkNotNull(host.nativeEditor())
+                assertEquals("Editor bottom padding must be 0 to avoid floating clip band", 0, editor.paddingBottom)
+                val layout = checkNotNull(editor.layout)
+                val buf = editor.text
+
+                // 2a. 长段落 5+ 软折行相邻基线间距必须恒定（误差 <= 1 px），折行 H1 的 topExtraPx 不得泄漏至第 2 行。
+                val h1End = doc.indexOf("\n")
+                val h1First = layout.getLineForOffset(0)
+                val h1Last = layout.getLineForOffset((h1End - 1).coerceAtLeast(0))
+                if (h1Last > h1First) {
+                    val h1Line0H = layout.getLineBottom(h1First) - layout.getLineTop(h1First)
+                    val h1Line1H = layout.getLineBottom(h1First + 1) - layout.getLineTop(h1First + 1)
+                    assertTrue(
+                        "Wrapped H1 topExtraPx leaked into line 2: line0=$h1Line0H, line1=$h1Line1H",
+                        h1Line1H <= h1Line0H,
+                    )
+                }
+                val pStart = doc.indexOf("Long wrapped paragraph start")
+                val pEnd = pStart + longParagraph.length
+                val pFirst = layout.getLineForOffset(pStart)
+                val pLast = layout.getLineForOffset((pEnd - 1).coerceAtLeast(pStart))
+                assertTrue("Expected >= 5 wrapped lines in long paragraph, got ${pLast - pFirst + 1}", pLast - pFirst + 1 >= 5)
+                val deltas = (pFirst until pLast).map { line ->
+                    layout.getLineBaseline(line + 1) - layout.getLineBaseline(line)
+                }
+                val refDelta = deltas.first()
+                for ((i, delta) in deltas.withIndex()) {
+                    assertTrue(
+                        "Wrapped line baseline delta drifted at line offset $i: expected $refDelta, got $delta (all=$deltas)",
+                        abs(delta - refDelta) <= 1,
+                    )
+                }
+
+                // 2b. 跨软折行高亮首行左缘须紧贴高亮首字而非从 x=0 铺满整行。
+                var editorChecked = 0
+                for (index in wrapSamples.indices) {
+                    val sampleOffset = doc.indexOf("P$index:")
+                    if (sampleOffset < 0) continue
+                    val hlStart = doc.indexOf(highlightWord, sampleOffset)
+                    if (hlStart < 0) continue
+                    val hlEnd = hlStart + highlightWord.length
+                    if (layout.getLineForOffset(hlStart) == layout.getLineForOffset(hlEnd - 1)) continue
+                    val spans = buf.getSpans(hlStart, hlEnd, RoundedInlineBackgroundSpan::class.java)
+                    if (spans.isEmpty()) continue
+                    val targetSpan = spans.first()
+                    val pills = ArrayList<io.github.groundgrounder.hortus.reader.model.InlinePillBounds>()
+                    forEachInlineBackgroundPill(
+                        layout = layout,
+                        text = buf,
+                        clipTopY = 0,
+                        clipBottomY = layout.height,
+                        scratchPaint = TextPaint(),
+                        scratchPath = Path(),
+                        scratchRect = RectF(),
+                    ) { span, bounds ->
+                        if (span === targetSpan) pills.add(bounds)
+                    }
+                    assertTrue("Expected multi-line editor pill segments on P$index", pills.size >= 2)
+                    val firstCharX = layout.getPrimaryHorizontal(hlStart)
+                    val firstPill = pills.first()
+                    assertTrue(
+                        "Editor wrapped highlight left=${firstPill.left} should hug firstCharX=$firstCharX (width=${layout.width})",
+                        abs(firstPill.left - (firstCharX - targetSpan.horizontalPaddingPx)) <= 6f &&
+                            firstPill.left > layout.width * 0.15f,
+                    )
+                    editorChecked++
+                    break
+                }
+                assertTrue("Expected at least one soft-wrapped highlight sample in Editor view", editorChecked >= 1)
             }
         }
     }

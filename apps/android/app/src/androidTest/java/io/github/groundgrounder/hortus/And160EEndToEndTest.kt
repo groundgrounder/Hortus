@@ -185,12 +185,12 @@ class And160EEndToEndTest {
         assertFalse(activity.read { viewModel.editState.value.active })
         assertFalse(activity.read { viewModel.isSourceMode() })
 
-        // Reading + rendered -> click [</>] -> Reading + read-only source (NO editing, NO format bar).
+        // Reading + rendered -> click [</>] -> Reading + read-only source (unified NativeEditor readOnly=true, NO format bar).
         click(R.string.workspace_source)
         await(activity) {
             !viewModel.editState.value.active &&
                 viewModel.isSourceMode() &&
-                nativeEditor() == null
+                nativeEditor()?.isReadOnlyMode() == true
         }
         assertNotNull(device.wait(Until.findObject(By.desc(context.getString(R.string.source_view_body))), 5_000))
         assertNull(device.findObject(By.desc(context.getString(R.string.editor_find_replace))))
@@ -198,11 +198,11 @@ class And160EEndToEndTest {
 
         // Click [Edit] -> Editing + source mode.
         click(R.string.reader_edit)
-        await(activity) { viewModel.editState.value.active && viewModel.editState.value.sourceMode && nativeEditor() != null }
+        await(activity) { viewModel.editState.value.active && viewModel.editState.value.sourceMode && nativeEditor()?.isReadOnlyMode() == false }
 
         // Click [Done] -> Reading + source mode preserved.
         click(R.string.editor_done)
-        await(activity) { !viewModel.editState.value.active && viewModel.isSourceMode() && nativeEditor() == null }
+        await(activity) { !viewModel.editState.value.active && viewModel.isSourceMode() && nativeEditor()?.isReadOnlyMode() == true }
 
         // Click [</>] -> Reading + rendered mode.
         click(R.string.workspace_source)
@@ -346,12 +346,8 @@ class And160EEndToEndTest {
         }
         val (columnRightPx, density, screenHeightPx) = activity.read {
             val dm = resources.displayMetrics
-            val colWidthPx = if (tablet) {
-                minOf(dm.widthPixels, (740f * dm.density).toInt())
-            } else {
-                dm.widthPixels
-            }
-            Triple((dm.widthPixels + colWidthPx) / 2, dm.density, dm.heightPixels)
+            // Full-pane scroll container places the scrollbar at the detail pane outer right edge.
+            Triple(dm.widthPixels, dm.density, dm.heightPixels)
         }
         val navBottomPx = activity.read {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
