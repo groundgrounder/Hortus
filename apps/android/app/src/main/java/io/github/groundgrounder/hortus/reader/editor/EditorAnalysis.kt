@@ -221,6 +221,79 @@ private fun intersectsWindow(
     return covered.last >= window.first && covered.first <= window.last
 }
 
+private fun distanceToLine(projection: LivePreviewProjection, range: SourceRange, targetLine: Int): Int {
+    val covered = projection.coveredLines(range)
+    return when {
+        targetLine in covered -> 0
+        targetLine < covered.first -> covered.first - targetLine
+        else -> targetLine - covered.last
+    }
+}
+
+internal fun resolvePreviewWindow(
+    projection: LivePreviewProjection,
+    visibleLines: IntRange?,
+    initialAnchorOffset: Int = 0,
+): IntRange? {
+    if (projection.lineCount <= 0) return IntRange.EMPTY
+    val base = visibleLines?.takeIf { !it.isEmpty() }
+        ?: EditorHeavyDocPolicy.initialVisibleLineWindow(
+            anchorOffset = initialAnchorOffset,
+            lineCount = projection.lineCount,
+            lineAtOffset = projection::lineAt,
+            bufferLines = 0,
+        )
+    if (base.isEmpty()) return IntRange.EMPTY
+    return EditorHeavyDocPolicy.visibleLineWindow(
+        base.first,
+        base.last,
+        projection.lineCount,
+        PREVIEW_BUFFER_LINES,
+    )
+}
+
+internal fun previewCacheKey(preview: EditorPreview): PreviewCacheKey = when (preview) {
+    is EditorPreview.Math -> PreviewCacheKey(kind = 0, start = preview.range.start, end = preview.range.end)
+    is EditorPreview.Image -> PreviewCacheKey(kind = 1, start = preview.range.start, end = preview.range.end)
+    is EditorPreview.Diagram -> PreviewCacheKey(kind = 2, start = preview.range.start, end = preview.range.end)
+    is EditorPreview.Table -> PreviewCacheKey(kind = 3, start = preview.range.start, end = preview.range.end)
+}
+
+internal data class PreviewCacheKey(
+    val kind: Int,
+    val start: Int,
+    val end: Int,
+)
+
+internal fun isPreviewReusable(preview: EditorPreview): Boolean = when (preview) {
+    is EditorPreview.Image -> !preview.bitmap.isRecycled
+    else -> true
+}
+
+internal fun <T> selectWindowedRanges(
+    items: List<T>,
+    projection: LivePreviewProjection,
+    window: IntRange?,
+    centerLine: Int,
+    maxCount: Int,
+    rangeOf: (T) -> SourceRange?,
+): List<Pair<T, SourceRange>> {
+    if (items.isEmpty() || maxCount <= 0) return emptyList()
+    val candidates = ArrayList<Pair<T, SourceRange>>()
+    for (item in items) {
+        val range = rangeOf(item) ?: continue
+        if (range.start < 0 || range.length <= 0 || !intersectsWindow(projection, range, window)) continue
+        candidates.add(item to range)
+    }
+    if (candidates.size <= maxCount) return candidates
+    return candidates
+        .sortedWith(
+            compareBy<Pair<T, SourceRange>> { distanceToLine(projection, it.second, centerLine) }
+                .thenBy { it.second.start },
+        )
+        .take(maxCount)
+}
+
 internal suspend fun prepareEditorPreviews(
     analysis: EditorAnalysis,
     content: NoteContent,
@@ -231,54 +304,96 @@ internal suspend fun prepareEditorPreviews(
     palette: ReaderPalette,
     dark: Boolean,
     visibleLines: IntRange? = null,
+    initialAnchorOffset: Int = 0,
+    existingPreviews: Map<PreviewCacheKey, EditorPreview> = emptyMap(),
 ): List<EditorPreview> = withContext(Dispatchers.Default) {
     if (analysis.isHeavy) return@withContext emptyList()
     val projection = analysis.projection
-    val prepWindow = visibleLines?.takeIf { !it.isEmpty() }?.let {
-        EditorHeavyDocPolicy.visibleLineWindow(it.first, it.last, projection.lineCount, PREVIEW_BUFFER_LINES)
+    val prepWindow = resolvePreviewWindow(projection, visibleLines, initialAnchorOffset)
+    val centerLine = if (prepWindow == null || prepWindow.isEmpty()) 0 else (prepWindow.first + prepWindow.last) / 2
+    val selectedMath = selectWindowedRanges(
+        items = analysis.math,
+        projection = projection,
+        window = prepWindow,
+        centerLine = centerLine,
+        maxCount = MAX_PREVIEW_MATH,
+        rangeOf = { block -> block.sourceRange().takeIf { it.end <= analysis.text.length } },
+    )
+    val mathToPrepare = ArrayList<MathBlock>()
+    val mathResults = HashMap<PreviewCacheKey, EditorPreview.Math>(selectedMath.size)
+    for ((block, range) in selectedMath) {
+        val key = PreviewCacheKey(kind = 0, start = range.start, end = range.end)
+        val cached = existingPreviews[key] as? EditorPreview.Math
+        if (cached != null && cached.block == block.block && cached.prepared != null) {
+            mathResults[key] = cached
+        } else {
+            mathToPrepare.add(block)
+        }
     }
-    val visibleMath = analysis.math.filter {
-        val range = it.sourceRange()
-        range.end <= analysis.text.length && intersectsWindow(projection, range, prepWindow)
-    }.take(MAX_PREVIEW_MATH)
-    val formulas = if (visibleMath.isNotEmpty()) {
-        renderBridge.prepareMath(visibleMath, bodySize)
-    } else {
-        emptyList()
+    if (mathToPrepare.isNotEmpty()) {
+        val formulas = renderBridge.prepareMath(mathToPrepare, bodySize)
+        mathToPrepare.zip(formulas).forEach { (block, result) ->
+            val range = block.sourceRange()
+            val preview = EditorPreview.Math(range, block.block, result.prepared)
+            mathResults[previewCacheKey(preview)] = preview
+        }
     }
     val tableFontSize = bodySize * 0.94f
     buildList {
-        visibleMath.zip(formulas).forEach { (block, result) ->
-            add(EditorPreview.Math(block.sourceRange(), block.block, result.prepared))
+        for ((_, range) in selectedMath) {
+            mathResults[PreviewCacheKey(kind = 0, start = range.start, end = range.end)]?.let(this::add)
         }
-        var imageCount = 0
-        for (image in analysis.images) {
-            if (imageCount >= MAX_PREVIEW_IMAGES) break
-            val range = SourceRange(image.sourceStart.toInt(), (image.sourceStart + image.sourceLength).toInt())
-            if (range.end > analysis.text.length || !intersectsWindow(projection, range, prepWindow)) continue
+        val selectedImages = selectWindowedRanges(
+            items = analysis.images,
+            projection = projection,
+            window = prepWindow,
+            centerLine = centerLine,
+            maxCount = MAX_PREVIEW_IMAGES,
+            rangeOf = { image ->
+                SourceRange(image.sourceStart.toInt(), (image.sourceStart + image.sourceLength).toInt())
+                    .takeIf { it.end <= analysis.text.length }
+            },
+        )
+        for ((image, range) in selectedImages) {
+            val key = PreviewCacheKey(kind = 1, start = range.start, end = range.end)
+            val cached = existingPreviews[key] as? EditorPreview.Image
+            if (cached != null && isPreviewReusable(cached)) {
+                add(cached)
+                continue
+            }
             coroutineContext.ensureActive()
             val bitmap = renderBridge.loadImage(image.imagePath, width, image.imageWidth?.toInt()).bitmap
             if (bitmap != null) {
                 add(EditorPreview.Image(range, bitmap))
-                imageCount++
             }
         }
-        var tableCount = 0
-        for (table in analysis.tables) {
-            if (tableCount >= MAX_PREVIEW_TABLES) break
+        val selectedTables = selectWindowedRanges(
+            items = analysis.tables,
+            projection = projection,
+            window = prepWindow,
+            centerLine = centerLine,
+            maxCount = MAX_PREVIEW_TABLES,
+            rangeOf = { table ->
+                TableModel.previewRange(
+                    analysis.text,
+                    table.sourceStart.toInt(),
+                    table.sourceLength.toInt(),
+                )
+            },
+        )
+        for ((table, range) in selectedTables) {
+            val key = PreviewCacheKey(kind = 3, start = range.start, end = range.end)
+            val cached = existingPreviews[key] as? EditorPreview.Table
+            if (cached != null && cached.media == table) {
+                add(cached)
+                continue
+            }
             coroutineContext.ensureActive()
-            val range = TableModel.previewRange(
-                analysis.text,
-                table.sourceStart.toInt(),
-                table.sourceLength.toInt(),
-            ) ?: continue
-            if (!intersectsWindow(projection, range, prepWindow)) continue
             val rows = table.rows.toInt()
             val cols = table.columns.size
             val estimatedHeight = EditorHeavyDocPolicy.estimateTableHeightPx(rows, density)
             if (EditorHeavyDocPolicy.shouldDegradeTable(rows, cols, estimatedHeight)) {
                 add(EditorPreview.Table(range, table, isSummary = true))
-                tableCount++
                 continue
             }
             val tableFormulas = table.cells.flatMap { it.math }
@@ -298,7 +413,6 @@ internal suspend fun prepareEditorPreviews(
             } else {
                 add(EditorPreview.Table(range, table, mathMap, tableLayout = layout, isSummary = false))
             }
-            tableCount++
         }
         if (analysis.diagrams.isNotEmpty()) {
             val rawTargets = IntArray(analysis.diagrams.size * 2)
@@ -312,18 +426,29 @@ internal suspend fun prepareEditorPreviews(
                 val idx = sortedTargets.binarySearch(byteOffset)
                 return if (idx >= 0) converted[idx].takeIf { it >= 0 } else null
             }
+            val selectedDiagrams = selectWindowedRanges(
+                items = analysis.diagrams,
+                projection = projection,
+                window = prepWindow,
+                centerLine = centerLine,
+                maxCount = MAX_PREVIEW_DIAGRAMS,
+                rangeOf = { diagram ->
+                    val start = lookupOffset(diagram.fenceStart.toInt()) ?: return@selectWindowedRanges null
+                    var end = lookupOffset(diagram.fenceEnd.toInt()) ?: return@selectWindowedRanges null
+                    while (end > start && analysis.text[end - 1] in "\r\n") end--
+                    SourceRange(start, end).takeIf { end > start && it.end <= analysis.text.length }
+                },
+            )
             val unitScale = diagramUnitScale(bodySize, density)
             val layoutWidth = (width / unitScale).toDouble()
-            var diagramCount = 0
-            for (diagram in analysis.diagrams) {
-                if (diagramCount >= MAX_PREVIEW_DIAGRAMS) break
+            for ((diagram, range) in selectedDiagrams) {
+                val key = PreviewCacheKey(kind = 2, start = range.start, end = range.end)
+                val cached = existingPreviews[key] as? EditorPreview.Diagram
+                if (cached != null) {
+                    add(cached)
+                    continue
+                }
                 coroutineContext.ensureActive()
-                val start = lookupOffset(diagram.fenceStart.toInt()) ?: continue
-                var end = lookupOffset(diagram.fenceEnd.toInt()) ?: continue
-                while (end > start && analysis.text[end - 1] in "\r\n") end--
-                if (end <= start) continue
-                val range = SourceRange(start, end)
-                if (!intersectsWindow(projection, range, prepWindow)) continue
                 val ordinal = diagram.ordinal.toInt()
                 val collapsed = DiagramStateBus.nodes(content.vaultPath, content.path, ordinal)
                     ?: renderBridge.collapsedNodes(content.vaultPath, content.path, ordinal)
@@ -341,7 +466,6 @@ internal suspend fun prepareEditorPreviews(
                     previewUnitScale = unitScale,
                 ).scene ?: continue
                 add(EditorPreview.Diagram(range, scene))
-                diagramCount++
             }
         }
     }.filter { it.range.start >= 0 && it.range.length > 0 && it.range.end <= analysis.text.length }

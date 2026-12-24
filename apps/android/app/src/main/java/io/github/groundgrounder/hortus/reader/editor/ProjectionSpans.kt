@@ -64,6 +64,7 @@ internal class ProjectionSpans(
     private val maxSpacingRefHeightPx = ceil(bodySize * 2.1f).toInt().coerceAtLeast(1)
     private val frontmatter = analysis.frontmatter
     private val media = HashMap<Int, MutableList<EditorPreview>>()
+    private val previewEntries = HashMap<PreviewCacheKey, EditorPreview>()
     private val diagramLines = HashSet<Int>()
     private val plain = HashMap<Int, MutableList<PlainRun>>()
     private val codeRunsByLine = HashMap<Int, MutableList<PlainRun>>()
@@ -73,6 +74,7 @@ internal class ProjectionSpans(
 
     init {
         for (preview in previews) {
+            previewEntries[previewCacheKey(preview)] = preview
             val isDiagram = preview is EditorPreview.Diagram
             for (line in projection.coveredLines(preview.range)) {
                 media.getOrPut(line) { ArrayList(2) }.add(preview)
@@ -94,6 +96,14 @@ internal class ProjectionSpans(
                 math.getOrPut(line) { ArrayList(2) }.add(range)
             }
         }
+        rebuildFencedIndex()
+        for (block in analysis.callouts) {
+            for (line in block.lines) calloutByLine[line] = block
+        }
+    }
+
+    private fun rebuildFencedIndex() {
+        fencedByLine.clear()
         for (block in analysis.fencedBlocks) {
             if (block.isMermaid) continue
             var coveredByDiagram = false
@@ -106,9 +116,15 @@ internal class ProjectionSpans(
             if (coveredByDiagram) continue
             for (line in block.lines) fencedByLine[line] = block
         }
-        for (block in analysis.callouts) {
-            for (line in block.lines) calloutByLine[line] = block
-        }
+    }
+
+    private fun samePreviewVisual(a: EditorPreview, b: EditorPreview): Boolean = when {
+        a is EditorPreview.Math && b is EditorPreview.Math -> a.block == b.block && a.prepared === b.prepared
+        a is EditorPreview.Image && b is EditorPreview.Image -> a.bitmap === b.bitmap
+        a is EditorPreview.Diagram && b is EditorPreview.Diagram -> a.scene === b.scene
+        a is EditorPreview.Table && b is EditorPreview.Table ->
+            a.isSummary == b.isSummary && a.tableLayout === b.tableLayout && a.media == b.media
+        else -> false
     }
 
     private var active = emptySet<Int>()
@@ -212,6 +228,136 @@ internal class ProjectionSpans(
             applyLine(line)
             appliedLines.add(line)
         }
+    }
+
+    /**
+     * 原地合入新的媒体预览集合，仅重刷发生变更且落在当前窗口内的行，避免重建 `ProjectionSpans` 全删全挂。
+     * 返回是否有实际 Span 改动。
+     */
+    fun updatePreviews(
+        nextPreviews: List<EditorPreview>,
+        selection: SourceRange?,
+        composition: SourceRange?,
+        visibleWindow: IntRange? = null,
+    ): Boolean {
+        if (analysis.isHeavy || editable.length != analysis.text.length) return false
+        if (!rendered) {
+            previewEntries.clear()
+            media.clear()
+            diagramLines.clear()
+            for (preview in nextPreviews) {
+                previewEntries[previewCacheKey(preview)] = preview
+                val isDiagram = preview is EditorPreview.Diagram
+                for (line in projection.coveredLines(preview.range)) {
+                    media.getOrPut(line) { ArrayList(2) }.add(preview)
+                    if (isDiagram) diagramLines.add(line)
+                }
+            }
+            rebuildFencedIndex()
+            update(selection, composition, visibleWindow)
+            return true
+        }
+        val nextMap = HashMap<PreviewCacheKey, EditorPreview>(nextPreviews.size)
+        for (preview in nextPreviews) {
+            nextMap[previewCacheKey(preview)] = preview
+        }
+        val dirtyLines = HashSet<Int>()
+        val removed = ArrayList<EditorPreview>()
+        val added = ArrayList<EditorPreview>()
+        var diagramTouched = false
+        for ((key, old) in previewEntries) {
+            val next = nextMap[key]
+            if (next == null || !samePreviewVisual(old, next)) {
+                removed.add(old)
+                if (old is EditorPreview.Diagram) diagramTouched = true
+                for (line in projection.coveredLines(old.range)) dirtyLines.add(line)
+            }
+        }
+        for ((key, next) in nextMap) {
+            val old = previewEntries[key]
+            if (old == null || !samePreviewVisual(old, next)) {
+                added.add(next)
+                if (next is EditorPreview.Diagram) diagramTouched = true
+                for (line in projection.coveredLines(next.range)) dirtyLines.add(line)
+            }
+        }
+        if (removed.isEmpty() && added.isEmpty()) return false
+        for (old in removed) {
+            previewEntries.remove(previewCacheKey(old))
+            for (line in projection.coveredLines(old.range)) {
+                media[line]?.let { list ->
+                    list.remove(old)
+                    if (list.isEmpty()) media.remove(line)
+                }
+            }
+        }
+        for (next in added) {
+            previewEntries[previewCacheKey(next)] = next
+            for (line in projection.coveredLines(next.range)) {
+                media.getOrPut(line) { ArrayList(2) }.add(next)
+            }
+        }
+        if (diagramTouched) {
+            val previousFenced = HashMap(fencedByLine)
+            diagramLines.clear()
+            for (entry in previewEntries.values) {
+                if (entry is EditorPreview.Diagram) {
+                    for (line in projection.coveredLines(entry.range)) diagramLines.add(line)
+                }
+            }
+            rebuildFencedIndex()
+            for ((line, block) in previousFenced) {
+                if (fencedByLine[line] !== block) dirtyLines.add(line)
+            }
+            for ((line, block) in fencedByLine) {
+                if (previousFenced[line] !== block) dirtyLines.add(line)
+            }
+        }
+        val nextActive = if (sourceMode) emptySet() else projection.activeLines(selection, composition)
+        val activeDirty = LivePreviewProjection.symmetricDifference(active, nextActive)
+        dirtyLines.addAll(activeDirty)
+        if (composing != composition) {
+            composing?.let { dirtyLines.addAll(projection.coveredLines(it)) }
+            composition?.let { dirtyLines.addAll(projection.coveredLines(it)) }
+        }
+        active = nextActive
+        composing = composition
+        recomputeActiveBlocks()
+        val rawWindow = if (visibleWindow == null || visibleWindow.isEmpty()) {
+            0 until projection.lineCount
+        } else {
+            visibleWindow
+        }
+        val window = expandWindow(rawWindow)
+        var changed = false
+        val toRemove = ArrayList<Int>()
+        for (line in appliedLines) {
+            if (line !in window) toRemove.add(line)
+        }
+        if (toRemove.isNotEmpty()) {
+            changed = true
+            for (line in toRemove) {
+                removeIn(projection.lineRange(line))
+                appliedLines.remove(line)
+            }
+        }
+        val widenedDirty = widenDirty(dirtyLines)
+        val toReapply = HashSet<Int>(widenedDirty.size)
+        for (line in widenedDirty) {
+            if (line in window) toReapply.add(line)
+        }
+        for (line in window) {
+            if (line !in appliedLines) toReapply.add(line)
+        }
+        if (toReapply.isEmpty()) return changed
+        for (line in toReapply) {
+            if (line in appliedLines) removeIn(projection.lineRange(line))
+        }
+        for (line in toReapply) {
+            applyLine(line)
+            appliedLines.add(line)
+        }
+        return true
     }
 
     fun clearAll() {

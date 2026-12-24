@@ -1,15 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus.reader.editor
 
+import kotlin.math.roundToInt
+
 internal const val HEAVY_DOC_MAX_CHARS = 200_000
 internal const val HEAVY_DOC_MAX_LINES = 4_000
 internal const val LONG_LINE_MAX_CHARS = 8_000
 internal const val VISIBLE_SPAN_BUFFER_LINES = 60
 internal const val PREVIEW_BUFFER_LINES = 80
+internal const val INITIAL_VIEWPORT_ESTIMATE_LINES = 40
 internal const val FORMAT_CONTEXT_WINDOW_CHARS = 4_096
 internal const val LARGE_TABLE_MAX_CELLS = 200
 internal const val LARGE_TABLE_MAX_ESTIMATED_HEIGHT_PX = 2_000f
 internal const val READ_ONLY_CHUNK_LINES = 60
+internal const val READ_ONLY_MAX_CACHED_CHUNKS = 24
+
+internal data class StableScrollMetrics(
+    val range: Int,
+    val offset: Int,
+)
+
+internal data class MappedFormatResult(
+    val replaceStart: Int,
+    val replaceLength: Int,
+    val replacement: String,
+    val selectionStart: Int,
+    val selectionEnd: Int,
+)
 
 internal data class DocumentMetrics(
     val length: Int,
@@ -27,6 +44,7 @@ internal data class FormatContextWindow(
     val text: String,
     val selStart: Int,
     val selEnd: Int,
+    val baseOffset: Int = 0,
 )
 
 internal data class SourceChunk(
@@ -92,6 +110,93 @@ internal object EditorHeavyDocPolicy {
         return start..end
     }
 
+    /** 仅围绕当前可见视口扩缓冲，严禁将视口外旧光标拉通进窗口。 */
+    fun computeSpanWindowLines(
+        firstVisibleLogicalLine: Int,
+        lastVisibleLogicalLine: Int,
+        lineCount: Int,
+        bufferLines: Int = VISIBLE_SPAN_BUFFER_LINES,
+    ): IntRange = visibleLineWindow(firstVisibleLogicalLine, lastVisibleLogicalLine, lineCount, bufferLines)
+
+    /** 初入编辑态 `visibleLines == null` 时，以初始偏移/光标所在行构造首屏窗口。 */
+    fun initialVisibleLineWindow(
+        anchorOffset: Int,
+        lineCount: Int,
+        lineAtOffset: (Int) -> Int,
+        viewportEstimateLines: Int = INITIAL_VIEWPORT_ESTIMATE_LINES,
+        bufferLines: Int = PREVIEW_BUFFER_LINES,
+    ): IntRange {
+        if (lineCount <= 0) return IntRange.EMPTY
+        val anchorLine = lineAtOffset(anchorOffset.coerceAtLeast(0)).coerceIn(0, lineCount - 1)
+        val lastLine = (anchorLine + viewportEstimateLines.coerceAtLeast(0)).coerceAtMost(lineCount - 1)
+        return visibleLineWindow(anchorLine, lastLine, lineCount, bufferLines)
+    }
+
+    /**
+     * 冻结编辑态滚动条总高参考值 `stableRange`，并按物理进度映射 offset，
+     * 同时保证触顶/触底与 `View.canScrollVertically(±1)` 语义严格等价。
+     */
+    fun computeStableScrollMetrics(
+        rawRange: Int,
+        extent: Int,
+        rawScrollY: Int,
+        stableRange: Int,
+    ): StableScrollMetrics {
+        val safeExtent = extent.coerceAtLeast(0)
+        val rawMax = (rawRange - safeExtent).coerceAtLeast(0)
+        if (rawMax == 0) {
+            return StableScrollMetrics(range = safeExtent, offset = 0)
+        }
+        val clampedRawY = rawScrollY.coerceIn(0, rawMax)
+        if (rawMax == 1) {
+            return StableScrollMetrics(range = safeExtent + 1, offset = clampedRawY)
+        }
+        val stableMax = (stableRange - safeExtent).coerceAtLeast(0)
+        if (stableMax < 3) {
+            return StableScrollMetrics(range = safeExtent + rawMax, offset = clampedRawY)
+        }
+        val mappedOffset = when {
+            clampedRawY == 0 -> 0
+            clampedRawY >= rawMax -> stableMax
+            clampedRawY == rawMax - 1 -> stableMax - 1
+            else -> {
+                val scaled = (clampedRawY.toDouble() / rawMax.toDouble()) * stableMax.toDouble()
+                scaled.roundToInt().coerceIn(1, stableMax - 2)
+            }
+        }
+        return StableScrollMetrics(range = safeExtent + stableMax, offset = mappedOffset)
+    }
+
+    fun shouldRebuildStyledChunk(
+        existingHighlighted: Boolean?,
+        existingRevision: Long?,
+        targetHighlighted: Boolean,
+        targetRevision: Long,
+    ): Boolean {
+        if (existingHighlighted == null || existingRevision == null) return true
+        if (!existingHighlighted && targetHighlighted) return true
+        return existingHighlighted != targetHighlighted || existingRevision != targetRevision
+    }
+
+    fun <T> pruneChunkCache(
+        cache: MutableMap<Int, T>,
+        window: IntRange,
+        maxEntries: Int = READ_ONLY_MAX_CACHED_CHUNKS,
+    ) {
+        val cap = maxEntries.coerceAtLeast(1)
+        if (cache.size <= cap) return
+        val center = if (window.isEmpty()) 0 else (window.first + window.last) / 2
+        val keep = cache.keys
+            .sortedWith(
+                compareBy<Int> { if (!window.isEmpty() && it in window) 0 else 1 }
+                    .thenBy { kotlin.math.abs(it - center) }
+                    .thenBy { it },
+            )
+            .take(cap)
+            .toHashSet()
+        cache.keys.retainAll(keep)
+    }
+
     fun clampUtf16Offset(text: CharSequence, offset: Int): Int {
         val len = text.length
         if (len == 0) return 0
@@ -114,7 +219,7 @@ internal object EditorHeavyDocPolicy {
         val selStart = clampUtf16Offset(text, rawStart)
         val selEnd = clampUtf16Offset(text, rawEnd)
         if (len <= radiusChars * 2) {
-            return FormatContextWindow(text, selStart, selEnd)
+            return FormatContextWindow(text, selStart, selEnd, baseOffset = 0)
         }
         if (selEnd - selStart > radiusChars * 4) {
             return null
@@ -136,6 +241,35 @@ internal object EditorHeavyDocPolicy {
             text = text.substring(winStart, winEnd),
             selStart = selStart - winStart,
             selEnd = selEnd - winStart,
+            baseOffset = winStart,
+        )
+    }
+
+    fun mapFormatResultFromWindow(
+        window: FormatContextWindow,
+        replaceStart: Int,
+        replaceLength: Int,
+        replacement: String,
+        selectionStart: Int,
+        selectionEnd: Int,
+        documentLength: Int,
+    ): MappedFormatResult? {
+        if (window.baseOffset < 0 || replaceStart < 0 || replaceLength < 0) return null
+        if (replaceStart + replaceLength > window.text.length) return null
+        if (selectionStart < 0 || selectionEnd < 0) return null
+        val docReplaceStart = window.baseOffset + replaceStart
+        val docReplaceEnd = docReplaceStart + replaceLength
+        if (docReplaceStart < 0 || docReplaceEnd > documentLength) return null
+        val newDocLength = documentLength - replaceLength + replacement.length
+        if (newDocLength < 0) return null
+        val docSelStart = (window.baseOffset + selectionStart).coerceIn(0, newDocLength)
+        val docSelEnd = (window.baseOffset + selectionEnd).coerceIn(0, newDocLength)
+        return MappedFormatResult(
+            replaceStart = docReplaceStart,
+            replaceLength = replaceLength,
+            replacement = replacement,
+            selectionStart = docSelStart,
+            selectionEnd = docSelEnd,
         )
     }
 

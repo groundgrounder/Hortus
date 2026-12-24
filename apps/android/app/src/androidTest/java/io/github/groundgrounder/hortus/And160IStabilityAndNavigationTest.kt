@@ -19,6 +19,9 @@ import io.github.groundgrounder.hortus.core.model.TableItem
 import io.github.groundgrounder.hortus.core.settings.LaunchExtras
 import io.github.groundgrounder.hortus.core.settings.ThemeMode
 import io.github.groundgrounder.hortus.reader.editor.EditorHeavyDocPolicy
+import io.github.groundgrounder.hortus.reader.editor.EditorTextSpan
+import io.github.groundgrounder.hortus.reader.editor.FrontmatterSummarySpan
+import io.github.groundgrounder.hortus.reader.editor.MediaSpan
 import io.github.groundgrounder.hortus.reader.editor.NativeEditor
 import io.github.groundgrounder.hortus.reader.model.KnowledgeTab
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
@@ -337,6 +340,235 @@ class And160IStabilityAndNavigationTest {
             await(activity) { viewModel.readerState.value.content?.path == "02-target.md" }
 
             assertFalse(activity.read { viewModel.readerState.value.content?.path == "01-target.md" })
+        }
+    }
+
+    @Test
+    fun phoneEditorVerticalAndDiagonalSwipesDoNotOpenDrawerAndMenuButtonStillWorks() {
+        if (tablet) return
+        val doc = buildString {
+            append("# Drawer Isolation\n\n")
+            repeat(80) { i ->
+                append("Paragraph $i with enough text to scroll vertically and diagonally inside the editor.\n\n")
+            }
+        }
+        withVault(mapOf("Drawer.md" to doc), "Drawer.md") { _, _ ->
+            clickDesc(R.string.reader_edit)
+            assertNotNull(device.wait(Until.findObject(By.desc(context.getString(R.string.editor_body))), 8_000))
+            val searchTab = context.getString(R.string.workspace_search)
+            val width = device.displayWidth
+            val height = device.displayHeight
+
+            // Vertical swipe inside editor.
+            device.swipe(width / 2, (height * 0.65f).toInt(), width / 2, (height * 0.25f).toInt(), 12)
+            instrumentation.waitForIdleSync()
+            assertNull("Vertical swipe must not open drawer", device.findObject(By.text(searchTab)))
+
+            // Diagonal swipe starting inside the editor (past system Back edge gesture inset).
+            val safeLeftX = (width * 0.14f).toInt()
+            device.swipe(safeLeftX, (height * 0.55f).toInt(), (width * 0.78f).toInt(), (height * 0.25f).toInt(), 14)
+            instrumentation.waitForIdleSync()
+            assertNull("Diagonal right swipe must not open drawer", device.findObject(By.text(searchTab)))
+            assertNotNull("Diagonal swipe must keep editor active", device.findObject(By.desc(context.getString(R.string.editor_body))))
+
+            // Horizontal right swipe inside editor.
+            device.swipe(safeLeftX, (height * 0.45f).toInt(), (width * 0.80f).toInt(), (height * 0.45f).toInt(), 12)
+            instrumentation.waitForIdleSync()
+            assertNull("Horizontal right swipe must not open drawer", device.findObject(By.text(searchTab)))
+            assertNotNull("Horizontal swipe must keep editor active", device.findObject(By.desc(context.getString(R.string.editor_body))))
+
+            // Menu button still opens the drawer, and left swipe inside open drawer closes it.
+            clickDesc(R.string.reader_menu)
+            assertNotNull("Menu button must still open drawer", device.wait(Until.findObject(By.text(searchTab)), 5_000))
+            device.swipe((width * 0.65f).toInt(), (height * 0.45f).toInt(), 16, (height * 0.45f).toInt(), 12)
+            assertTrue(
+                "Left swipe inside open drawer must close it",
+                device.wait(Until.gone(By.text(searchTab)), 5_000),
+            )
+        }
+    }
+
+    @Test
+    fun editorScrollbarRangeStaysStableAcrossElementFocusSwitches() {
+        val doc = buildString {
+            append("---\ntitle: Stable Scroll\nauthor: Hortus\ntags: [a, b]\nstatus: draft\n---\n\n")
+            append("# Scroll Stability\n\n")
+            append("Regular paragraph one.\n\n")
+            append("```kotlin\nfun sample() {\n    val x = 1\n    val y = 2\n    println(x + y)\n}\n```\n\n")
+            append("| ColA | ColB | ColC |\n| :--- | :---: | ---: |\n")
+            repeat(5) { r -> append("| R${r}A | R${r}B | R${r}C |\n") }
+            append("\n$$\n\\frac{a+b}{c+d}\n$$\n\n")
+            append("```mermaid\nflowchart LR\n    A[Start] --> B[End]\n```\n\n")
+            repeat(50) { i ->
+                append("Trailing paragraph $i with enough lines to ensure vertical scrolling is active.\n\n")
+            }
+        }
+        withVault(mapOf("StableScroll.md" to doc), "StableScroll.md") { _, activity ->
+            clickDesc(R.string.reader_edit)
+            await(activity, 20_000) {
+                val editor = nativeEditor() ?: return@await false
+                val buf = editor.text
+                editor.layout != null &&
+                    buf.getSpans(0, buf.length, MediaSpan::class.java).size >= 3
+            }
+            // Move out of frontmatter (initial sel=0 sits inside frontmatter) to ensure FrontmatterSummarySpan collapses.
+            activity.onActivity { host ->
+                val editor = checkNotNull(host.nativeEditor())
+                editor.setSelection(doc.indexOf("Regular paragraph one."))
+                editor.publish()
+            }
+            await(activity, 10_000) {
+                val editor = nativeEditor() ?: return@await false
+                editor.text.getSpans(0, editor.length(), FrontmatterSummarySpan::class.java).isNotEmpty()
+            }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(250)
+
+            val focusOffsets = listOf(
+                "frontmatter" to doc.indexOf("author: Hortus"),
+                "paragraph" to doc.indexOf("Regular paragraph one."),
+                "code" to doc.indexOf("val x = 1"),
+                "table" to doc.indexOf("R2B"),
+                "math" to doc.indexOf("\\frac"),
+                "mermaid" to doc.indexOf("A[Start]"),
+                "trailing" to doc.indexOf("Trailing paragraph 1 with"),
+            )
+            val ranges = linkedMapOf<String, Int>()
+            for ((label, offset) in focusOffsets) {
+                assertTrue("Missing target offset for $label", offset >= 0)
+                activity.onActivity { host ->
+                    val editor = checkNotNull(host.nativeEditor())
+                    editor.setSelection(offset)
+                    editor.publish()
+                }
+                instrumentation.waitForIdleSync()
+                SystemClock.sleep(120)
+                val range = activity.read {
+                    val editor = checkNotNull(nativeEditor())
+                    val layout = checkNotNull(editor.layout)
+                    val rawMax = (layout.height + editor.totalPaddingTop + editor.totalPaddingBottom - editor.height).coerceAtLeast(0)
+                    val physicalCanDown = editor.scrollY < rawMax - 1
+                    assertEquals("canScrollVertically(1) mismatch at $label", physicalCanDown, editor.canScrollVertically(1))
+                    val rangeMethod = View::class.java.getDeclaredMethod("computeVerticalScrollRange").apply {
+                        isAccessible = true
+                    }
+                    rangeMethod.invoke(editor) as Int
+                }
+                ranges[label] = range
+            }
+            val unique = ranges.values.toSet()
+            assertEquals("Expected constant vertical scroll range across focus switches, got $ranges", 1, unique.size)
+        }
+    }
+
+    @Test
+    fun editorScrollingAdvancesSmoothlyWithoutSnappingBack() {
+        val doc = buildString {
+            append("# Smooth Scroll\n\n")
+            repeat(45) { section ->
+                append("## Section $section\n\n")
+                repeat(8) { p ->
+                    append("Section $section paragraph $p with filler prose for multi-screen smooth scrolling verification across preview windows.\n\n")
+                }
+                if (section % 5 == 0) {
+                    append("| H1 | H2 | H3 |\n| :--- | :--- | :--- |\n")
+                    append("| S$section | V1 | V2 |\n| S$section | V3 | V4 |\n\n")
+                }
+                if (section == 6 || section == 18 || section == 30) {
+                    append("```mermaid\nflowchart LR\n    N${section}A --> N${section}B\n```\n\n")
+                }
+            }
+        }
+        withVault(mapOf("ScrollSmooth.md" to doc), "ScrollSmooth.md") { _, activity ->
+            clickDesc(R.string.reader_edit)
+            await(activity, 20_000) {
+                val editor = nativeEditor() ?: return@await false
+                editor.layout != null && editor.text.getSpans(0, editor.length(), MediaSpan::class.java).isNotEmpty()
+            }
+            fun topVisibleOffset(): Int = activity.read {
+                val editor = checkNotNull(nativeEditor())
+                val layout = checkNotNull(editor.layout)
+                val line = layout.getLineForVertical((editor.scrollY - editor.totalPaddingTop).coerceAtLeast(0))
+                layout.getLineStart(line)
+            }
+            val editorSwipe = activity.read {
+                val editor = checkNotNull(nativeEditor())
+                val loc = IntArray(2).also(editor::getLocationOnScreen)
+                intArrayOf(loc[0] + editor.width / 2, loc[1] + (editor.height * 0.78f).toInt(), loc[1] + (editor.height * 0.22f).toInt())
+            }
+            var previousOffset = topVisibleOffset()
+            repeat(8) { step ->
+                device.swipe(editorSwipe[0], editorSwipe[1], editorSwipe[0], editorSwipe[2], 28)
+                instrumentation.waitForIdleSync()
+                val immediatelyAfter = topVisibleOffset()
+                SystemClock.sleep(650)
+                instrumentation.waitForIdleSync()
+                val settled = topVisibleOffset()
+                assertTrue(
+                    "Step $step did not advance forward: prev=$previousOffset, after=$immediatelyAfter (docLen=${doc.length})",
+                    immediatelyAfter > previousOffset,
+                )
+                assertTrue(
+                    "Step $step snapped backward after async preview settle: after=$immediatelyAfter, settled=$settled",
+                    settled >= immediatelyAfter - 80,
+                )
+                previousOffset = settled
+            }
+            // Confirm we crossed multiple preview windows (> 15 lines) and stayed strictly monotonic.
+            assertTrue("Expected multi-screen scroll progress, ended at $previousOffset", previousOffset > 1_500)
+        }
+    }
+
+    @Test
+    fun readOnlySourceHighlightsFirstScreenAndOutlineJumpHandlesWrappedParagraphs() {
+        val doc = buildString {
+            append("# Wrapped Source Title\n\n")
+            repeat(10) { i ->
+                append("Wrapped paragraph $i: ")
+                append("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi ".repeat(5))
+                append("\n\n")
+            }
+            append("## Wrapped Target Heading\n\n")
+            append("Reached wrapped target line.\n")
+        }
+        withVault(mapOf("WrappedSource.md" to doc), "WrappedSource.md") { _, activity ->
+            clickDesc(R.string.workspace_source)
+            assertNotNull(device.wait(Until.findObject(By.desc(context.getString(R.string.source_view_body))), 8_000))
+            // First-screen chunk must upgrade from plain text to syntax-highlighted EditorTextSpan.
+            await(activity, 15_000) {
+                val firstChunk = findTextViewContaining("Wrapped Source Title") ?: return@await false
+                val spanned = firstChunk.text as? android.text.Spanned ?: return@await false
+                spanned.getSpans(0, spanned.length, EditorTextSpan::class.java).isNotEmpty()
+            }
+
+            if (!tablet) {
+                val outlineLabel = context.getString(R.string.knowledge_outline)
+                checkNotNull(
+                    device.wait(Until.findObject(By.text(outlineLabel)), 6_000)
+                        ?: device.findObject(By.desc(outlineLabel)),
+                ) { "Missing control: $outlineLabel" }.click()
+            } else {
+                activity.onActivity { it.viewModel.openKnowledge(KnowledgeTab.OUTLINE, sheet = true) }
+            }
+            val targetHeadingNode = checkNotNull(
+                device.wait(Until.findObject(By.textContains("Wrapped Target Heading")), 6_000),
+            )
+            targetHeadingNode.click()
+
+            await(activity, 12_000) {
+                if (viewModel.readerState.value.scrollTarget != null) return@await false
+                val targetView = findTextViewContaining("## Wrapped Target Heading") ?: return@await false
+                val layout = targetView.layout ?: return@await false
+                val text = targetView.text?.toString() ?: return@await false
+                val localOffset = text.indexOf("## Wrapped Target Heading")
+                if (localOffset < 0) return@await false
+                val line = layout.getLineForOffset(localOffset)
+                val loc = IntArray(2).also(targetView::getLocationOnScreen)
+                val lineTopScreen = loc[1] + targetView.totalPaddingTop + layout.getLineTop(line)
+                val lineBottomScreen = loc[1] + targetView.totalPaddingTop + layout.getLineBottom(line)
+                val screenHeight = resources.displayMetrics.heightPixels
+                lineTopScreen >= 0 && lineBottomScreen <= screenHeight
+            }
         }
     }
 

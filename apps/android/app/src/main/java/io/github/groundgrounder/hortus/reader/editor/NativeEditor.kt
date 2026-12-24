@@ -6,6 +6,7 @@ import android.graphics.Typeface
 import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
+import android.text.Layout
 import android.text.SpanWatcher
 import android.text.Spannable
 import android.text.Spanned
@@ -43,6 +44,10 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private var analysis: EditorAnalysis? = null
     private var previews = emptyList<EditorPreview>()
     private var initialAnchor: Pair<Int, Int>? = null
+    private var pendingInitialSelection: EditorSelection? = null
+    private var touchActive = false
+    private var allowBringPointIntoView = false
+    private var revealCaretOnNextPreDraw = false
     private var palette: ReaderPalette? = null
     private var searchRanges = emptyList<SourceRange>()
     private var searchIndex = -1
@@ -59,6 +64,10 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private var cachedTextRevision: Long = -1L
     private var lastScrollWindow: IntRange = IntRange.EMPTY
     private var pendingJump: Pair<Int, () -> Unit>? = null
+    private var compensatingScroll = false
+    private var stableScrollRange = 0
+    private var stableScrollRangeKey: ScrollRangeKey? = null
+    private var stableScrollRangeProjected = false
     private var lineSpacing = 1.0f
     private var displayDensity = context.resources.displayMetrics.density
     private var scrollbarAppliedColor: Int? = null
@@ -82,7 +91,17 @@ internal class NativeEditor(context: Context) : EditText(context) {
     var onViewport: (Int, Int) -> Unit = { _, _ -> }
     var onVisibleLinesChanged: (IntRange) -> Unit = {}
     var onOpenTable: (EditorPreview.Table) -> Unit = {}
+    var onAsyncFormat: ((String, SourceRange, Long, MarkdownFormatAction) -> Unit)? = null
     private val history = EditorHistory()
+
+    private data class ScrollRangeKey(
+        val textRevision: Long,
+        val width: Int,
+        val textSize: Float,
+        val lineSpacing: Float,
+        val sourceMode: Boolean,
+        val heavyMode: Boolean,
+    )
 
     init {
         background = null
@@ -134,6 +153,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
                     }
                 }
                 searchDirty = true
+                if (!touchActive) revealCaretOnNextPreDraw = true
                 if (inputNesting == 0) publish()
             }
 
@@ -147,13 +167,43 @@ internal class NativeEditor(context: Context) : EditText(context) {
     fun install(value: TextFieldValue, initialOffset: Int, initialInLinePx: Int) {
         installText(value)
         initialAnchor = initialOffset to initialInLinePx
+        pendingInitialSelection = selection()
         requestFocus()
         doOnPreDraw {
             showSoftInputOnFocus = true
             val anchor = initialAnchor
+            val desiredSel = pendingInitialSelection
             initialAnchor = null
+            pendingInitialSelection = null
+            if (desiredSel != null) {
+                editableText?.let { buffer ->
+                    mutate {
+                        setSelection(
+                            EditorHeavyDocPolicy.clampUtf16Offset(buffer, desiredSel.start),
+                            EditorHeavyDocPolicy.clampUtf16Offset(buffer, desiredSel.end),
+                        )
+                    }
+                }
+            }
             if (anchor != null) restoreViewport(anchor)
             if (analysis != null) reportViewport()
+        }
+    }
+
+    override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) {
+        // ArrowKeyMovementMethod.onTakeFocus 会在 layout 未就绪或方向缺失时将光标强行跳到文末，这里保留原选区。
+        val preserve = if (focused) pendingInitialSelection ?: selection() else null
+        super.onFocusChanged(focused, direction, previouslyFocusedRect)
+        if (focused && preserve != null) {
+            pendingInitialSelection = null
+            editableText?.let { buffer ->
+                mutate {
+                    setSelection(
+                        EditorHeavyDocPolicy.clampUtf16Offset(buffer, preserve.start),
+                        EditorHeavyDocPolicy.clampUtf16Offset(buffer, preserve.end),
+                    )
+                }
+            }
         }
     }
 
@@ -265,6 +315,50 @@ internal class NativeEditor(context: Context) : EditText(context) {
         return first..last
     }
 
+    private fun resolveStableScrollMetrics(): StableScrollMetrics {
+        val rawRange = super.computeVerticalScrollRange()
+        val extent = super.computeVerticalScrollExtent()
+        val rawScrollY = super.computeVerticalScrollOffset()
+        val key = ScrollRangeKey(textRevision, width, textSize, lineSpacing, sourceMode, heavyMode)
+        if (key != stableScrollRangeKey) {
+            stableScrollRangeKey = key
+            stableScrollRange = 0
+            stableScrollRangeProjected = false
+        }
+        val hasProjectionNow = !sourceMode && !heavyMode && projection != null
+        if (stableScrollRange <= 0 || (hasProjectionNow && !stableScrollRangeProjected)) {
+            if (rawRange > extent) {
+                stableScrollRange = rawRange
+                stableScrollRangeProjected = hasProjectionNow
+            }
+        }
+        val reference = if (stableScrollRange > 0) stableScrollRange else rawRange
+        return EditorHeavyDocPolicy.computeStableScrollMetrics(rawRange, extent, rawScrollY, reference)
+    }
+
+    override fun computeVerticalScrollRange(): Int {
+        if (!ready || layout == null) return super.computeVerticalScrollRange()
+        return resolveStableScrollMetrics().range
+    }
+
+    override fun computeVerticalScrollOffset(): Int {
+        if (!ready || layout == null) return super.computeVerticalScrollOffset()
+        return resolveStableScrollMetrics().offset
+    }
+
+    fun visibleLogicalLineRange(): IntRange? {
+        val parsed = analysis ?: return null
+        val activeLayout = layout ?: return null
+        val lineCount = parsed.projection.lineCount
+        if (lineCount <= 0) return null
+        val visible = visibleLineRange() ?: return null
+        val firstVisChar = activeLayout.getLineStart(visible.first.coerceIn(0, activeLayout.lineCount - 1))
+        val lastVisChar = activeLayout.getLineEnd(visible.last.coerceIn(0, activeLayout.lineCount - 1))
+        val firstLogical = parsed.projection.lineAt(firstVisChar)
+        val lastLogical = parsed.projection.lineAt(lastVisChar.coerceAtMost(parsed.text.length))
+        return firstLogical.coerceIn(0, lineCount - 1)..lastLogical.coerceIn(0, lineCount - 1)
+    }
+
     fun setAnalysis(result: EditorAnalysis, media: List<EditorPreview>) {
         if (heavyMode || result.isHeavy) {
             projection?.clearAll()
@@ -278,6 +372,25 @@ internal class NativeEditor(context: Context) : EditText(context) {
         analysis = result
         previews = media
         rebuildProjection(keepAnchor = initialAnchor == null && pendingJump == null)
+    }
+
+    /** 滚屏补媒体或主题/图表状态增量刷新：原地合入预览，不重建 ProjectionSpans，不回拉视口。 */
+    fun updatePreviews(resultRevision: Long, media: List<EditorPreview>) {
+        if (heavyMode) return
+        val parsed = analysis ?: return
+        if (parsed.textRevision != resultRevision || parsed.text.length != editableText.length) return
+        previews = media
+        val activeProjection = projection ?: return
+        val anchor = captureScrollAnchor()
+        val changed = activeProjection.updatePreviews(
+            nextPreviews = media,
+            selection = selection().range(),
+            composition = composition(),
+            visibleWindow = computeSpanWindow(),
+        )
+        if (changed && anchor != null && compensateScrollAnchor(anchor)) {
+            reportViewport()
+        }
     }
 
     private fun rebuildProjection(keepAnchor: Boolean) {
@@ -325,25 +438,23 @@ internal class NativeEditor(context: Context) : EditText(context) {
 
     private fun computeSpanWindow(): IntRange? {
         val parsed = analysis ?: return null
-        val layout = layout ?: return null
         val lineCount = parsed.projection.lineCount
         if (lineCount <= 0) return null
-        val visible = visibleLineRange() ?: return null
-        val sel = selection().range()
-        val firstVisChar = layout.getLineStart(visible.first.coerceIn(0, layout.lineCount - 1))
-        val lastVisChar = layout.getLineEnd(visible.last.coerceIn(0, layout.lineCount - 1))
-        val firstLogical = parsed.projection.lineAt(firstVisChar)
-        val lastLogical = parsed.projection.lineAt(lastVisChar.coerceAtMost(parsed.text.length))
-        val winFirst = minOf(firstLogical, parsed.projection.lineAt(sel.start))
-        val winLast = maxOf(lastLogical, parsed.projection.lineAt(sel.end))
-        return EditorHeavyDocPolicy.visibleLineWindow(winFirst, winLast, lineCount)
+        val visibleLogical = visibleLogicalLineRange() ?: return null
+        return EditorHeavyDocPolicy.computeSpanWindowLines(
+            firstVisibleLogicalLine = visibleLogical.first,
+            lastVisibleLogicalLine = visibleLogical.last,
+            lineCount = lineCount,
+        )
     }
 
     private fun updateProjection() {
         if (heavyMode) return
         val window = computeSpanWindow()
         if (window != null) lastScrollWindow = window
+        val anchor = if (initialAnchor == null && pendingJump == null) captureScrollAnchor() else null
         projection?.update(selection().range(), composition(), visibleWindow = window)
+        if (anchor != null) compensateScrollAnchor(anchor)
         applySearch()
     }
 
@@ -390,7 +501,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
         val end = EditorHeavyDocPolicy.clampUtf16Offset(buffer, range.end).coerceAtLeast(start)
         setSelection(start, end)
         updateProjection()
-        doOnPreDraw { if (!bringPointIntoView(start)) reportViewport() }
+        doOnPreDraw { if (!forceBringPointIntoView(start)) reportViewport() }
     }
 
     fun jumpToOffset(offset: Int, onConsumed: () -> Unit) {
@@ -413,8 +524,10 @@ internal class NativeEditor(context: Context) : EditText(context) {
                 val maximum = (activeLayout.height - height + totalPaddingTop + totalPaddingBottom).coerceAtLeast(0)
                 val targetY = (activeLayout.getLineTop(line) - (height * 0.08f).toInt()).coerceIn(0, maximum)
                 scrollTo(0, targetY)
+                updateProjection()
+                visibleLogicalLineRange()?.let(onVisibleLinesChanged)
             } else {
-                bringPointIntoView(clamped)
+                forceBringPointIntoView(clamped)
             }
             reportViewport()
             onConsumed()
@@ -430,19 +543,43 @@ internal class NativeEditor(context: Context) : EditText(context) {
         requestFocus()
         setSelection(clamped)
         publish()
-        doOnPreDraw { bringPointIntoView(clamped) }
+        doOnPreDraw { forceBringPointIntoView(clamped) }
     }
 
     fun format(action: MarkdownFormatAction) {
         if (!markdown || composition() != null) return
         val selection = selection().range()
         val fullText = currentTextCached()
-        val result = applyMarkdownFormat(fullText, selection.start.toULong(), selection.end.toULong(), action)
+        val window = EditorHeavyDocPolicy.sliceFormatContextWindow(fullText, selection.start, selection.end)
+        if (window == null) {
+            onAsyncFormat?.invoke(fullText, selection, textRevision, action)
+            return
+        }
+        val result = applyMarkdownFormat(window.text, window.selStart.toULong(), window.selEnd.toULong(), action)
         if (!result.changed) return
+        val mapped = EditorHeavyDocPolicy.mapFormatResultFromWindow(
+            window = window,
+            replaceStart = result.replaceStart.toInt(),
+            replaceLength = result.replaceLength.toInt(),
+            replacement = result.replacement,
+            selectionStart = result.selectionStart.toInt(),
+            selectionEnd = result.selectionEnd.toInt(),
+            documentLength = fullText.length,
+        ) ?: return
         replace(
-            SourceRange(result.replaceStart.toInt(), (result.replaceStart + result.replaceLength).toInt()),
+            SourceRange(mapped.replaceStart, mapped.replaceStart + mapped.replaceLength),
+            mapped.replacement,
+            EditorSelection(mapped.selectionStart, mapped.selectionEnd),
+        )
+    }
+
+    fun applyAsyncFormatResult(expectedRevision: Long, result: MappedFormatResult) {
+        if (expectedRevision != textRevision || composition() != null) return
+        if (result.replaceStart < 0 || result.replaceStart + result.replaceLength > length()) return
+        replace(
+            SourceRange(result.replaceStart, result.replaceStart + result.replaceLength),
             result.replacement,
-            EditorSelection(result.selectionStart.toInt(), result.selectionEnd.toInt()),
+            EditorSelection(result.selectionStart, result.selectionEnd),
         )
     }
 
@@ -489,6 +626,11 @@ internal class NativeEditor(context: Context) : EditText(context) {
         else -> super.onTextContextMenuItem(id)
     }
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (!touchActive) revealCaretOnNextPreDraw = true
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean = when {
         event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Z -> if (event.isShiftPressed) redo() else undo()
         event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Y -> redo()
@@ -514,6 +656,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private inline fun duringInput(block: () -> Boolean): Boolean {
         inputNesting++
         return try {
+            if (!touchActive) revealCaretOnNextPreDraw = true
             block()
         } finally {
             inputNesting--
@@ -526,9 +669,27 @@ internal class NativeEditor(context: Context) : EditText(context) {
         schedulePublish()
     }
 
+    override fun bringPointIntoView(offset: Int): Boolean {
+        if (touchActive) return false
+        if (!allowBringPointIntoView && !revealCaretOnNextPreDraw) return false
+        revealCaretOnNextPreDraw = false
+        return super.bringPointIntoView(offset)
+    }
+
+    private fun forceBringPointIntoView(offset: Int): Boolean {
+        val previous = allowBringPointIntoView
+        allowBringPointIntoView = true
+        return try {
+            super.bringPointIntoView(offset)
+        } finally {
+            allowBringPointIntoView = previous
+        }
+    }
+
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
-        if (!ready) return
+        if (!ready || compensatingScroll) return
+        if (touchActive) revealCaretOnNextPreDraw = false
         reportViewport()
         if (!heavyMode) {
             val window = computeSpanWindow()
@@ -540,8 +701,12 @@ internal class NativeEditor(context: Context) : EditText(context) {
                     (lastScrollWindow.last - window.last) > 30
                 if (movedFar) {
                     lastScrollWindow = window
+                    val anchor = captureScrollAnchor()
                     projection?.update(selection().range(), composition(), visibleWindow = window)
-                    onVisibleLinesChanged(window)
+                    if (anchor != null && compensateScrollAnchor(anchor)) {
+                        reportViewport()
+                    }
+                    visibleLogicalLineRange()?.let(onVisibleLinesChanged)
                 }
             }
         }
@@ -630,6 +795,36 @@ internal class NativeEditor(context: Context) : EditText(context) {
         }
     }
 
+    private fun captureScrollAnchor(): Pair<Int, Int>? {
+        val activeLayout = layout ?: return null
+        if (activeLayout.lineCount <= 0) return null
+        val line = activeLayout.getLineForVertical((scrollY - totalPaddingTop).coerceAtLeast(0))
+            .coerceIn(0, activeLayout.lineCount - 1)
+        return activeLayout.getLineStart(line) to activeLayout.getLineTop(line)
+    }
+
+    private fun compensateScrollAnchor(anchor: Pair<Int, Int>): Boolean {
+        val activeLayout = layout ?: return false
+        if (activeLayout.lineCount <= 0) return false
+        val newLine = activeLayout.getLineForOffset(anchor.first.coerceIn(0, length()))
+            .coerceIn(0, activeLayout.lineCount - 1)
+        val deltaY = activeLayout.getLineTop(newLine) - anchor.second
+        if (deltaY == 0) return false
+        val maximum = rawMaxScroll(activeLayout)
+        val targetY = (scrollY + deltaY).coerceIn(0, maximum)
+        if (targetY == scrollY) return false
+        compensatingScroll = true
+        try {
+            scrollTo(scrollX, targetY)
+        } finally {
+            compensatingScroll = false
+        }
+        return true
+    }
+
+    private fun rawMaxScroll(activeLayout: Layout): Int =
+        (activeLayout.height + totalPaddingTop + totalPaddingBottom - height).coerceAtLeast(0)
+
     private fun viewport(): Pair<Int, Int>? {
         val layout = layout ?: return null
         val line = layout.getLineForVertical(scrollY)
@@ -639,7 +834,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
     private fun restoreViewport(anchor: Pair<Int, Int>) {
         val layout = layout ?: return
         val line = layout.getLineForOffset(anchor.first.coerceIn(0, length()))
-        val maximum = (layout.height - height + totalPaddingTop + totalPaddingBottom).coerceAtLeast(0)
+        val maximum = rawMaxScroll(layout)
         scrollTo(0, (layout.getLineTop(line) + anchor.second).coerceIn(0, maximum))
         reportViewport()
     }
@@ -649,10 +844,23 @@ internal class NativeEditor(context: Context) : EditText(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            touch = event.x to event.y
-            touchStart = event.eventTime
-            touchedReplacement = replacementAt(event.x, event.y)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchActive = true
+                revealCaretOnNextPreDraw = false
+                parent?.requestDisallowInterceptTouchEvent(true)
+                touch = event.x to event.y
+                touchStart = event.eventTime
+                touchedReplacement = replacementAt(event.x, event.y)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                touchActive = true
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                touchActive = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
         }
         if (event.actionMasked == MotionEvent.ACTION_UP && event.eventTime - touchStart < ViewConfiguration.getLongPressTimeout() &&
             composition() == null && !hasSelection() &&
@@ -679,7 +887,7 @@ internal class NativeEditor(context: Context) : EditText(context) {
                 cancelNativeTouch(event)
                 setSelection(start)
                 publish()
-                doOnPreDraw { bringPointIntoView(start) }
+                doOnPreDraw { forceBringPointIntoView(start) }
                 performClick()
                 return true
             }

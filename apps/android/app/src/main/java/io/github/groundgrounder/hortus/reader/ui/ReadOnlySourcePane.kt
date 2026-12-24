@@ -25,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
@@ -42,6 +43,7 @@ import io.github.groundgrounder.hortus.reader.editor.EditorAnalyzer
 import io.github.groundgrounder.hortus.reader.editor.EditorHeavyDocPolicy
 import io.github.groundgrounder.hortus.reader.editor.EditorTextSpan
 import io.github.groundgrounder.hortus.reader.editor.READ_ONLY_CHUNK_LINES
+import io.github.groundgrounder.hortus.reader.editor.READ_ONLY_MAX_CACHED_CHUNKS
 import io.github.groundgrounder.hortus.reader.editor.SourceChunk
 import io.github.groundgrounder.hortus.reader.editor.TextLineSpacingSpan
 import io.github.groundgrounder.hortus.reader.editor.isValidParagraphBoundary
@@ -74,15 +76,30 @@ internal fun ReadOnlySourcePane(
     val density = LocalDensity.current
     val gutter = with(density) { 24.dp.roundToPx() }
     val sourceText = content.sourceText
-    val chunks = remember(content.path, content.vaultPath, content.revision, sourceText.length) {
+    val sourceHash = sourceText.hashCode()
+    val chunks = remember(content.path, content.vaultPath, content.revision, sourceText.length, sourceHash) {
         EditorHeavyDocPolicy.splitSourceChunks(sourceText, READ_ONLY_CHUNK_LINES)
     }
-    val docMetrics = remember(content.path, content.vaultPath, content.revision, sourceText.length) {
+    val docMetrics = remember(content.path, content.vaultPath, content.revision, sourceText.length, sourceHash) {
         EditorHeavyDocPolicy.measureDocument(sourceText)
     }
-    var analysis by remember(content.path, content.vaultPath, content.revision) { mutableStateOf<EditorAnalysis?>(null) }
-    val styledChunks = remember(content.path, content.vaultPath, content.revision, palette, bodySize, settings.readerSpacing.multiplier) {
-        mutableStateMapOf<Int, SpannableString>()
+    var analysis by remember(content.path, content.vaultPath, content.revision, sourceText.length, sourceHash) {
+        mutableStateOf<EditorAnalysis?>(null)
+    }
+    val styledChunks = remember(
+        content.path,
+        content.vaultPath,
+        content.revision,
+        sourceText.length,
+        sourceHash,
+        palette,
+        bodySize,
+        settings.readerSpacing.multiplier,
+    ) {
+        mutableStateMapOf<Int, StyledSourceChunk>()
+    }
+    val chunkTextViews = remember(content.path, content.vaultPath) {
+        mutableMapOf<Int, TextView>()
     }
     val initialAnchor = remember(content.path, content.vaultPath) {
         viewModel.readOnlySourceAnchor(content.path)
@@ -109,7 +126,7 @@ internal fun ReadOnlySourcePane(
             LaunchedEffect(width) {
                 viewModel.setContentWidth(width)
             }
-            LaunchedEffect(content.path, content.vaultPath, content.revision, sourceText.hashCode(), docMetrics.isHeavy) {
+            LaunchedEffect(content.path, content.vaultPath, content.revision, sourceText.length, sourceHash, docMetrics.isHeavy) {
                 if (docMetrics.isHeavy) {
                     analysis = null
                     return@LaunchedEffect
@@ -140,6 +157,8 @@ internal fun ReadOnlySourcePane(
             // Prepare highlighted Spannable only for visible chunks + small buffer off the main thread.
             val activeAnalysis = analysis?.takeIf { it.text.length == sourceText.length }
             LaunchedEffect(listState, chunks, activeAnalysis, palette, bodySize, settings.readerSpacing.multiplier) {
+                val targetHighlighted = activeAnalysis != null
+                val targetRevision = activeAnalysis?.revision ?: -1L
                 snapshotFlow {
                     val info = listState.layoutInfo.visibleItemsInfo
                     if (info.isEmpty()) 0..minOf(2, chunks.lastIndex)
@@ -150,7 +169,16 @@ internal fun ReadOnlySourcePane(
                     }
                 }.collect { window ->
                     for (index in window) {
-                        if (index in styledChunks) continue
+                        val existing = styledChunks[index]
+                        if (!EditorHeavyDocPolicy.shouldRebuildStyledChunk(
+                                existingHighlighted = existing?.highlighted,
+                                existingRevision = existing?.analysisRevision,
+                                targetHighlighted = targetHighlighted,
+                                targetRevision = targetRevision,
+                            )
+                        ) {
+                            continue
+                        }
                         val chunk = chunks.getOrNull(index) ?: continue
                         val built = withContext(Dispatchers.Default) {
                             buildSourceChunkSpannable(
@@ -162,8 +190,13 @@ internal fun ReadOnlySourcePane(
                                 lineSpacing = settings.readerSpacing.multiplier,
                             )
                         }
-                        styledChunks[index] = built
+                        styledChunks[index] = StyledSourceChunk(
+                            text = built,
+                            highlighted = targetHighlighted,
+                            analysisRevision = targetRevision,
+                        )
                     }
+                    EditorHeavyDocPolicy.pruneChunkCache(styledChunks, window, READ_ONLY_MAX_CACHED_CHUNKS)
                 }
             }
 
@@ -186,13 +219,24 @@ internal fun ReadOnlySourcePane(
                     ?: 0).coerceIn(0, sourceText.length)
                 val targetChunkIndex = chunkIndexForOffset(chunks, offset)
                 val chunk = chunks.getOrNull(targetChunkIndex)
-                val relativeOffsetPx = if (chunk != null && chunk.endLine > chunk.startLine) {
-                    val lineInChunk = countNewlinesBefore(sourceText, chunk.startOffset, offset)
-                    (lineInChunk * bodySize * settings.readerSpacing.multiplier).toInt().coerceAtLeast(0)
-                } else {
-                    0
+                listState.scrollToItem(targetChunkIndex, 0)
+                if (chunk != null) {
+                    val expectedLen = chunkDisplaySlice(sourceText, chunk).length
+                    var exactOffsetPx: Int? = null
+                    for (attempt in 0 until 12) {
+                        withFrameNanos { }
+                        val targetView = chunkTextViews[targetChunkIndex] ?: continue
+                        val layout = targetView.layout ?: continue
+                        if (layout.lineCount <= 0 || targetView.text.length < expectedLen) continue
+                        val localOffset = (offset - chunk.startOffset).coerceIn(0, targetView.text.length)
+                        val line = layout.getLineForOffset(localOffset)
+                        exactOffsetPx = layout.getLineTop(line).coerceAtLeast(0)
+                        break
+                    }
+                    if (exactOffsetPx != null && exactOffsetPx > 0) {
+                        listState.scrollToItem(targetChunkIndex, exactOffsetPx)
+                    }
                 }
-                listState.scrollToItem(targetChunkIndex, relativeOffsetPx)
                 viewModel.consumeScrollTarget(target.requestId)
             }
 
@@ -207,9 +251,10 @@ internal fun ReadOnlySourcePane(
                 contentPadding = PaddingValues(top = 24.dp, bottom = 24.dp),
             ) {
                 itemsIndexed(chunks, key = { _, chunk -> chunk.index }) { _, chunk ->
-                    val chunkText = styledChunks[chunk.index] ?: remember(chunk.index, sourceText.length) {
-                        chunkDisplaySlice(sourceText, chunk)
-                    }
+                    val chunkText = styledChunks[chunk.index]?.text
+                        ?: remember(chunk.index, content.revision, sourceText.length, sourceHash) {
+                            chunkDisplaySlice(sourceText, chunk)
+                        }
                     AndroidView(
                         factory = { context ->
                             TextView(context).apply {
@@ -228,6 +273,7 @@ internal fun ReadOnlySourcePane(
                             }
                         },
                         update = { view ->
+                            chunkTextViews[chunk.index] = view
                             view.setTextColor(palette.textArgb)
                             view.highlightColor = palette.accent.copy(alpha = 0.26f).toArgb()
                             if (view.textSize != bodySize) {
@@ -249,6 +295,11 @@ internal fun ReadOnlySourcePane(
                                 view.setText(chunkText, TextView.BufferType.SPANNABLE)
                             }
                         },
+                        onRelease = { view ->
+                            if (chunkTextViews[chunk.index] === view) {
+                                chunkTextViews.remove(chunk.index)
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -256,6 +307,12 @@ internal fun ReadOnlySourcePane(
         }
     }
 }
+
+private data class StyledSourceChunk(
+    val text: SpannableString,
+    val highlighted: Boolean,
+    val analysisRevision: Long,
+)
 
 private fun chunkIndexForOffset(chunks: List<SourceChunk>, offset: Int): Int {
     if (chunks.isEmpty()) return 0
@@ -272,25 +329,6 @@ private fun chunkIndexForOffset(chunks: List<SourceChunk>, offset: Int): Int {
         }
     }
     return 0
-}
-
-private fun countNewlinesBefore(text: String, start: Int, end: Int): Int {
-    var count = 0
-    var i = start.coerceIn(0, text.length)
-    val limit = end.coerceIn(i, text.length)
-    while (i < limit) {
-        val ch = text[i]
-        if (ch == '\n') {
-            count++
-            i++
-        } else if (ch == '\r') {
-            count++
-            i += if (i + 1 < limit && text[i + 1] == '\n') 2 else 1
-        } else {
-            i++
-        }
-    }
-    return count
 }
 
 private fun chunkDisplaySlice(sourceText: String, chunk: SourceChunk): CharSequence {

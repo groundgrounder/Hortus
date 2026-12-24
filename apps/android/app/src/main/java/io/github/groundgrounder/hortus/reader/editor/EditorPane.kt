@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.core.DocumentSession
 import io.github.groundgrounder.hortus.core.MarkdownFormatAction
+import io.github.groundgrounder.hortus.core.applyMarkdownFormat
 import io.github.groundgrounder.hortus.core.model.NoteContent
 import io.github.groundgrounder.hortus.core.settings.ReaderFont
 import io.github.groundgrounder.hortus.reader.model.EditState
@@ -89,8 +90,12 @@ internal fun EditorPane(
     }
     val heavyMode = docMetrics.isHeavy
     val hasLongLines = docMetrics.hasLongLines
-    var pairedBatch by remember(edit.sessionId) { mutableStateOf<PreviewBatch?>(null) }
-    val effectiveHasLongLines = hasLongLines || pairedBatch?.analysis?.hasLongLines == true
+    var latestAnalysis by remember(edit.sessionId) { mutableStateOf<EditorAnalysis?>(null) }
+    var previewBatch by remember(edit.sessionId) { mutableStateOf<PreviewBatch?>(null) }
+    val initialAnchorOffset = remember(edit.sessionId) {
+        edit.initialOffset.takeIf { it > 0 } ?: edit.field.selection.min
+    }
+    val effectiveHasLongLines = hasLongLines || latestAnalysis?.hasLongLines == true
     val latestPalette by rememberUpdatedState(palette)
     var lastOutlinePushMs by remember(edit.sessionId) { mutableLongStateOf(0L) }
     var canUndo by remember { mutableStateOf(false) }
@@ -103,8 +108,36 @@ internal fun EditorPane(
     var committingTable by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val currentText = edit.field.text
-    val matches = remember(currentText, query, findOpen) {
-        if (findOpen) EditorCommands.matches(currentText, query) else emptyList()
+    var searchResult by remember(edit.sessionId) { mutableStateOf(SearchMatchState("", emptyList())) }
+    var pendingJumpAfterMatch by remember(edit.sessionId) { mutableStateOf(false) }
+    var pendingReplaceSeekOffset by remember(edit.sessionId) { mutableStateOf<Int?>(null) }
+    val matches = if (findOpen && searchResult.query == query) searchResult.matches else emptyList()
+    LaunchedEffect(findOpen, currentText, query) {
+        if (!findOpen || query.isEmpty()) {
+            searchResult = SearchMatchState("", emptyList())
+            pendingJumpAfterMatch = false
+            pendingReplaceSeekOffset = null
+            return@LaunchedEffect
+        }
+        val activeQuery = query
+        val found = withContext(Dispatchers.Default) {
+            EditorCommands.matches(currentText, activeQuery)
+        }
+        searchResult = SearchMatchState(activeQuery, found)
+        val seekOffset = pendingReplaceSeekOffset
+        if (seekOffset != null) {
+            pendingReplaceSeekOffset = null
+            pendingJumpAfterMatch = false
+            val nextIndex = found.indexOfFirst { it.start >= seekOffset }.coerceAtLeast(0)
+            resultIndex = nextIndex
+            found.getOrNull(nextIndex)?.let { hit -> editor?.find(hit) }
+        } else if (pendingJumpAfterMatch) {
+            pendingJumpAfterMatch = false
+            val start = edit.field.selection.min
+            val nextIndex = found.indexOfFirst { it.start >= start }.coerceAtLeast(0)
+            resultIndex = nextIndex
+            found.getOrNull(nextIndex)?.let { hit -> editor?.find(hit) }
+        }
     }
     LaunchedEffect(findOpen) {
         if (wasFindOpen && !findOpen) editor?.requestFocus()
@@ -230,12 +263,16 @@ internal fun EditorPane(
 
     fun replaceMatch() {
         val range = matches.getOrNull(index) ?: return
+        val matchedText = currentText.substring(range.start, range.end)
+        if (matchedText == replacement) {
+            if (matches.isNotEmpty()) {
+                resultIndex = Math.floorMod(index + 1, matches.size)
+                editor?.find(matches[resultIndex])
+            }
+            return
+        }
+        pendingReplaceSeekOffset = range.start + replacement.length
         editor?.replace(range, replacement)
-        val newText = currentText.replaceRange(range.start, range.end, replacement)
-        val next = EditorCommands.matches(newText, query)
-        val nextIndex = next.indexOfFirst { it.start >= range.start + replacement.length }
-        resultIndex = nextIndex.coerceAtLeast(0)
-        next.getOrNull(resultIndex)?.let { editor?.find(it) }
     }
 
     Column(modifier) {
@@ -256,19 +293,19 @@ internal fun EditorPane(
                 canChange = canChange,
                 onQuery = {
                     query = it
-                    val found = EditorCommands.matches(currentText, it)
-                    val start = edit.field.selection.min
-                    resultIndex = found.indexOfFirst { hit -> hit.start >= start }.coerceAtLeast(0)
-                    found.getOrNull(resultIndex)?.let { hit -> editor?.find(hit) }
+                    pendingJumpAfterMatch = true
                 },
                 onReplacement = { replacement = it },
                 previous = { findAt(index - 1) }, next = { findAt(index + 1) },
                 replace = ::replaceMatch,
                 replaceAll = {
-                    val updated = EditorCommands.replaceAll(currentText, matches, replacement)
-                    val (range, value) = EditorCommands.difference(currentText, updated)
-                    editor?.replace(range, value)
-                    resultIndex = 0
+                    val snapshotMatches = matches
+                    if (snapshotMatches.isNotEmpty()) {
+                        val updated = EditorCommands.replaceAll(currentText, snapshotMatches, replacement)
+                        val (range, value) = EditorCommands.difference(currentText, updated)
+                        editor?.replace(range, value)
+                        resultIndex = 0
+                    }
                 },
                 close = {
                     onFindOpenChange(false)
@@ -278,27 +315,24 @@ internal fun EditorPane(
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
             val columnWidth = if (tablet) maxWidth.coerceAtMost(740.dp) else maxWidth
             val width = with(density) { columnWidth.roundToPx() - 2 * gutter }.coerceAtLeast(1)
-            val latestRequest by rememberUpdatedState(
-                AnalysisRequest(
+            val latestTextRequest by rememberUpdatedState(
+                TextAnalysisRequest(
                     text = currentText,
                     textRevision = editorTextRevision,
                     width = width,
                     bodySize = bodySize,
                     preview = markdown && !edit.sourceMode && !heavyMode,
                     heavy = heavyMode,
-                    dark = dark,
-                    paletteArgb = palette.textArgb,
-                    visibleLines = visibleLines,
-                    diagramVersion = DiagramStateBus.version,
                 ),
             )
+            // 管线 1：纯文本分析与实时大纲（严格不包含 visibleLines，滚屏绝不重分析文本）。
             LaunchedEffect(edit.sessionId, content.path, content.vaultPath) {
                 var analyzer: EditorAnalyzer? = null
                 var session: DocumentSession? = null
                 var lastAnalyzedRevision = -1L
                 var lastOutlineRevision = -1L
                 try {
-                    snapshotFlow { latestRequest }.collectLatest { request ->
+                    snapshotFlow { latestTextRequest }.collectLatest { request ->
                         if (request.textRevision <= 0L) return@collectLatest
                         try {
                             val firstRun = analyzer == null
@@ -323,35 +357,7 @@ internal fun EditorPane(
                                 )
                             }
                             lastAnalyzedRevision = request.textRevision
-                            val preparedPreviews = if (!request.preview || parsed.isHeavy) {
-                                emptyList()
-                            } else {
-                                try {
-                                    prepareEditorPreviews(
-                                        analysis = parsed,
-                                        content = content,
-                                        renderBridge = viewModel.renderBridge,
-                                        width = request.width,
-                                        bodySize = request.bodySize,
-                                        density = density.density,
-                                        palette = latestPalette,
-                                        dark = request.dark,
-                                        visibleLines = request.visibleLines,
-                                    )
-                                } catch (failure: CancellationException) {
-                                    throw failure
-                                } catch (_: Exception) {
-                                    pairedBatch
-                                        ?.takeIf { it.analysis.textRevision == parsed.textRevision && it.analysis.revision == parsed.revision }
-                                        ?.previews
-                                        .orEmpty()
-                                }
-                            }
-                            pairedBatch = PreviewBatch(
-                                analysis = parsed,
-                                previews = preparedPreviews,
-                                previewKey = PreviewKey(request.width, request.bodySize, request.dark, request.diagramVersion),
-                            )
+                            latestAnalysis = parsed
                             val outlineChanged = firstRun || lastOutlineRevision != request.textRevision
                             if (outlineChanged) {
                                 val waitMs = if (firstRun) {
@@ -379,6 +385,93 @@ internal fun EditorPane(
                     withContext(NonCancellable + Dispatchers.IO) { session?.close() }
                 }
             }
+            val latestPreviewRequest by rememberUpdatedState(
+                PreviewRequest(
+                    analysis = latestAnalysis,
+                    preview = markdown && !edit.sourceMode && !heavyMode,
+                    width = width,
+                    bodySize = bodySize,
+                    dark = dark,
+                    paletteArgb = palette.textArgb,
+                    visibleLines = visibleLines,
+                    diagramVersion = DiagramStateBus.version,
+                ),
+            )
+            // 管线 2：媒体预览按需管线（滚屏/主题/图表版本变化时复用缓存并增量合入，严禁重建 ProjectionSpans）。
+            LaunchedEffect(edit.sessionId, content.path, content.vaultPath) {
+                var cachedTextRevision = -1L
+                var cachedAnalysisRevision = -1L
+                var cachedPreviewKey: PreviewKey? = null
+                val previewCache = HashMap<PreviewCacheKey, EditorPreview>()
+                var lastCommittedTextRevision = -1L
+                var lastCommittedPreview = false
+                var batchSeq = 0L
+                snapshotFlow { latestPreviewRequest }.collectLatest { request ->
+                    val parsed = request.analysis ?: return@collectLatest
+                    val previewKey = PreviewKey(request.width, request.bodySize, request.dark, request.paletteArgb, request.diagramVersion)
+                    val previewKeyChanged = cachedPreviewKey != previewKey
+                    if (cachedTextRevision != parsed.textRevision ||
+                        cachedAnalysisRevision != parsed.revision ||
+                        previewKeyChanged
+                    ) {
+                        previewCache.clear()
+                        cachedTextRevision = parsed.textRevision
+                        cachedAnalysisRevision = parsed.revision
+                        cachedPreviewKey = previewKey
+                    }
+                    val preparedPreviews = if (!request.preview || parsed.isHeavy) {
+                        previewCache.clear()
+                        emptyList()
+                    } else {
+                        try {
+                            prepareEditorPreviews(
+                                analysis = parsed,
+                                content = content,
+                                renderBridge = viewModel.renderBridge,
+                                width = request.width,
+                                bodySize = request.bodySize,
+                                density = density.density,
+                                palette = latestPalette,
+                                dark = request.dark,
+                                visibleLines = request.visibleLines,
+                                initialAnchorOffset = initialAnchorOffset,
+                                existingPreviews = previewCache,
+                            )
+                        } catch (failure: CancellationException) {
+                            throw failure
+                        } catch (_: Exception) {
+                            previewBatch
+                                ?.takeIf { it.analysis.textRevision == parsed.textRevision && it.analysis.revision == parsed.revision }
+                                ?.previews
+                                .orEmpty()
+                        }
+                    }
+                    val isInitialOrTextChange =
+                        lastCommittedTextRevision != parsed.textRevision || lastCommittedPreview != request.preview
+                    if (!isInitialOrTextChange && !previewKeyChanged) {
+                        val sameSet = preparedPreviews.size == previewCache.size &&
+                            preparedPreviews.all { item ->
+                                val cached = previewCache[previewCacheKey(item)]
+                                cached === item
+                            }
+                        if (sameSet) return@collectLatest
+                    }
+                    previewCache.clear()
+                    for (item in preparedPreviews) {
+                        previewCache[previewCacheKey(item)] = item
+                    }
+                    lastCommittedTextRevision = parsed.textRevision
+                    lastCommittedPreview = request.preview
+                    batchSeq += 1L
+                    previewBatch = PreviewBatch(
+                        analysis = parsed,
+                        previews = preparedPreviews,
+                        previewKey = previewKey,
+                        incremental = !isInitialOrTextChange,
+                        seq = batchSeq,
+                    )
+                }
+            }
             AndroidView(
                 factory = { context ->
                     NativeEditor(context).apply {
@@ -388,6 +481,30 @@ internal fun EditorPane(
                         onHistory = { undo, redo -> canUndo = undo; canRedo = redo }
                         onViewport = { offset, offsetPx -> viewModel.updateEditorAnchor(edit.sessionId, offset, offsetPx) }
                         onOpenTable = { preview -> openTableAtRange(this, preview.range) }
+                        onAsyncFormat = { fullText, selectionRange, expectedRevision, action ->
+                            scope.launch {
+                                val mapped = withContext(Dispatchers.Default) {
+                                    val result = applyMarkdownFormat(
+                                        fullText,
+                                        selectionRange.start.toULong(),
+                                        selectionRange.end.toULong(),
+                                        action,
+                                    )
+                                    if (!result.changed) return@withContext null
+                                    val fullWindow = FormatContextWindow(fullText, selectionRange.start, selectionRange.end, baseOffset = 0)
+                                    EditorHeavyDocPolicy.mapFormatResultFromWindow(
+                                        window = fullWindow,
+                                        replaceStart = result.replaceStart.toInt(),
+                                        replaceLength = result.replaceLength.toInt(),
+                                        replacement = result.replacement,
+                                        selectionStart = result.selectionStart.toInt(),
+                                        selectionEnd = result.selectionEnd.toInt(),
+                                        documentLength = fullText.length,
+                                    )
+                                } ?: return@launch
+                                applyAsyncFormatResult(expectedRevision, mapped)
+                            }
+                        }
                         contentDescription = context.getString(R.string.editor_body)
                         install(edit.field, edit.initialOffset, edit.initialOffsetPx)
                         editorTextRevision = currentTextRevision()
@@ -413,9 +530,13 @@ internal fun EditorPane(
             LaunchedEffect(editor, edit.externalTextVersion) {
                 if (edit.externalTextVersion > 0) editor?.syncExternal(edit.field)
             }
-            LaunchedEffect(editor, pairedBatch) {
-                val batch = pairedBatch ?: return@LaunchedEffect
-                editor?.setAnalysis(batch.analysis, batch.previews)
+            LaunchedEffect(editor, previewBatch) {
+                val batch = previewBatch ?: return@LaunchedEffect
+                if (batch.incremental) {
+                    editor?.updatePreviews(batch.analysis.textRevision, batch.previews)
+                } else {
+                    editor?.setAnalysis(batch.analysis, batch.previews)
+                }
             }
             LaunchedEffect(editor, scrollTarget, activeTable != null) {
                 val target = scrollTarget ?: return@LaunchedEffect
@@ -512,13 +633,25 @@ private suspend fun reconcileTableWithSession(
     }
 }
 
-private data class AnalysisRequest(
+private data class SearchMatchState(
+    val query: String,
+    val matches: List<SourceRange>,
+)
+
+private data class TextAnalysisRequest(
     val text: String,
     val textRevision: Long,
     val width: Int,
     val bodySize: Float,
     val preview: Boolean,
     val heavy: Boolean,
+)
+
+private data class PreviewRequest(
+    val analysis: EditorAnalysis?,
+    val preview: Boolean,
+    val width: Int,
+    val bodySize: Float,
     val dark: Boolean,
     val paletteArgb: Int,
     val visibleLines: IntRange?,
@@ -529,6 +662,7 @@ private data class PreviewKey(
     val width: Int,
     val bodySize: Float,
     val dark: Boolean,
+    val paletteArgb: Int,
     val diagramVersion: Int,
 )
 
@@ -536,4 +670,6 @@ private data class PreviewBatch(
     val analysis: EditorAnalysis,
     val previews: List<EditorPreview>,
     val previewKey: PreviewKey,
+    val incremental: Boolean,
+    val seq: Long,
 )

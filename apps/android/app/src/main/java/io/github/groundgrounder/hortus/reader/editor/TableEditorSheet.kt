@@ -46,6 +46,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -113,13 +114,7 @@ internal fun TableEditorSheet(
 ) {
     var model by remember(initialModel) { mutableStateOf(initialModel) }
     val cellValues = remember(initialModel) {
-        mutableStateMapOf<TableCellCoord, TextFieldValue>().apply {
-            initialModel.rows.forEachIndexed { r, row ->
-                row.forEachIndexed { c, text ->
-                    put(TableCellCoord(r, c), TextFieldValue(text, TextRange(text.length)))
-                }
-            }
-        }
+        mutableStateMapOf<TableCellCoord, TextFieldValue>()
     }
     var focused by remember(initialModel) { mutableStateOf(TableCellCoord(0, 0)) }
     // 手机端打开时先完整展示表格与操作栏，点击单元格后再唤起软键盘；平板端直接聚焦便于硬件键盘输入。
@@ -150,11 +145,6 @@ internal fun TableEditorSheet(
         val (nextModel, nextFocus) = result ?: return
         model = nextModel
         cellValues.clear()
-        nextModel.rows.forEachIndexed { r, row ->
-            row.forEachIndexed { c, text ->
-                cellValues[TableCellCoord(r, c)] = TextFieldValue(text, TextRange(text.length))
-            }
-        }
         focusRequesters.keys.retainAll { it.row in 0 until nextModel.rowCount && it.column in 0 until nextModel.columnCount }
         val clamped = nextModel.clamped(nextFocus)
         focused = clamped
@@ -201,12 +191,23 @@ internal fun TableEditorSheet(
     LaunchedEffect(pendingFocus, model.rowCount, model.columnCount) {
         val target = pendingFocus ?: return@LaunchedEffect
         val clampedRow = target.row.coerceIn(0, (model.rowCount - 1).coerceAtLeast(0))
+        val clampedCol = target.column.coerceIn(0, (model.columnCount - 1).coerceAtLeast(0))
+        val clampedTarget = TableCellCoord(clampedRow, clampedCol)
         if (listState.layoutInfo.visibleItemsInfo.none { it.index == clampedRow }) {
             listState.scrollToItem(clampedRow)
         }
-        val requester = focusRequesters[target] ?: return@LaunchedEffect
-        runCatching { requester.requestFocus() }
-        pendingFocus = null
+        var focusedOk = false
+        for (attempt in 0 until 8) {
+            withFrameNanos { }
+            val requester = focusRequesters[clampedTarget]
+            if (requester != null) {
+                focusedOk = runCatching { requester.requestFocus() }.isSuccess
+                if (focusedOk) break
+            }
+        }
+        if (focusedOk || pendingFocus == target) {
+            pendingFocus = null
+        }
     }
 
     val safeFocus = model.clamped(focused)

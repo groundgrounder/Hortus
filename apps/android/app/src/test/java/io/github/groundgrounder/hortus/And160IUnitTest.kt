@@ -23,9 +23,12 @@ import io.github.groundgrounder.hortus.reader.editor.LONG_LINE_MAX_CHARS
 import io.github.groundgrounder.hortus.reader.editor.LivePreviewProjection
 import io.github.groundgrounder.hortus.reader.editor.PlainTextStyles
 import io.github.groundgrounder.hortus.reader.editor.PlainToken
+import io.github.groundgrounder.hortus.reader.editor.READ_ONLY_MAX_CACHED_CHUNKS
 import io.github.groundgrounder.hortus.reader.editor.SourceMask
 import io.github.groundgrounder.hortus.reader.editor.SourceRange
 import io.github.groundgrounder.hortus.reader.editor.StyleRun
+import io.github.groundgrounder.hortus.reader.editor.resolvePreviewWindow
+import io.github.groundgrounder.hortus.reader.editor.selectWindowedRanges
 import io.github.groundgrounder.hortus.reader.render.DiagramExporter
 import io.github.groundgrounder.hortus.reader.state.ReaderNavigation
 import io.github.groundgrounder.hortus.reader.state.SourceLines
@@ -605,5 +608,164 @@ class And160IUnitTest {
             ExternalRefreshDecision.IGNORE,
             decideExternalRefresh(true, false, 3L, 3L, accepted = true, dirty = false, composing = false),
         )
+    }
+
+    // --- v3: Stable scrollbar, viewport windowing, initial preview quota, format mapping, source cache ---
+
+    @Test
+    fun stableScrollMetricsFreezeRangeStayMonotonicAndMatchCanScrollVertically() {
+        val extent = 1_000
+        val stableRange = 4_500
+        val rawRanges = listOf(3_600, 4_000, 4_500, 5_200, 6_500)
+        for (rawRange in rawRanges) {
+            val rawMax = rawRange - extent
+            var prevOffset = -1
+            for (y in listOf(-50, 0, 1, 2, rawMax / 4, rawMax / 2, rawMax - 2, rawMax - 1, rawMax, rawMax + 50)) {
+                val clampedY = y.coerceIn(0, rawMax)
+                val metrics = EditorHeavyDocPolicy.computeStableScrollMetrics(rawRange, extent, y, stableRange)
+                assertEquals("rawRange=$rawRange must keep stable range", stableRange, metrics.range)
+                val mMax = metrics.range - extent
+                assertTrue("offset=${metrics.offset} must be non-decreasing (prev=$prevOffset)", metrics.offset >= prevOffset)
+                prevOffset = metrics.offset
+                assertEquals("atTop mismatch rawRange=$rawRange y=$y", clampedY == 0, metrics.offset == 0)
+                assertEquals("atBottom mismatch rawRange=$rawRange y=$y", clampedY == rawMax, metrics.offset == mMax)
+                assertEquals("canScroll(-1) mismatch rawRange=$rawRange y=$y", clampedY > 0, metrics.offset > 0)
+                assertEquals(
+                    "canScroll(1) mismatch rawRange=$rawRange y=$y",
+                    clampedY < rawMax - 1,
+                    metrics.offset < mMax - 1,
+                )
+            }
+        }
+
+        // Degenerate cases (rawMax = 0, 1, 2) and tiny stableMax (< 3) must stay safe and exact.
+        for (rawRange in listOf(800, 1_000, 1_001, 1_002, 1_005)) {
+            val rawMax = (rawRange - extent).coerceAtLeast(0)
+            for (stable in listOf(0, 1_000, 1_001, 1_002, 1_003, 5_000)) {
+                for (y in 0..rawMax) {
+                    val m = EditorHeavyDocPolicy.computeStableScrollMetrics(rawRange, extent, y, stable)
+                    val mMax = m.range - extent
+                    assertEquals(y > 0, mMax > 0 && m.offset > 0)
+                    assertEquals(y < rawMax - 1, mMax > 0 && m.offset < mMax - 1)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun spanWindowTracksViewportWithoutPullingDistantCursor() {
+        assertEquals(140..290, EditorHeavyDocPolicy.computeSpanWindowLines(200, 230, lineCount = 500))
+        assertEquals(0..85, EditorHeavyDocPolicy.computeSpanWindowLines(0, 25, lineCount = 500))
+        assertEquals(420..499, EditorHeavyDocPolicy.computeSpanWindowLines(480, 499, lineCount = 500))
+        assertEquals(IntRange.EMPTY, EditorHeavyDocPolicy.computeSpanWindowLines(0, 10, lineCount = 0))
+    }
+
+    @Test
+    fun initialPreviewWindowAndQuotaFavorMidAndLateDocumentAnchor() {
+        val lines = List(600) { "line $it" }
+        val text = lines.joinToString("\n")
+        val projection = LivePreviewProjection(text, emptyList())
+        val earlyTables = (0 until 10).map { idx ->
+            val line = 10 + idx * 18
+            val start = projection.lineRange(line).start
+            SourceRange(start, projection.lineRange(line + 2).end)
+        }
+        val lateTables = (0 until 5).map { idx ->
+            val line = 430 + idx * 16
+            val start = projection.lineRange(line).start
+            SourceRange(start, projection.lineRange(line + 2).end)
+        }
+        val allTables = earlyTables + lateTables
+        val anchorOffset = projection.lineRange(440).start
+        val prepWindow = resolvePreviewWindow(projection, visibleLines = null, initialAnchorOffset = anchorOffset)
+        assertNotNull(prepWindow)
+        val center = (prepWindow!!.first + prepWindow.last) / 2
+        val selected = selectWindowedRanges(
+            items = allTables,
+            projection = projection,
+            window = prepWindow,
+            centerLine = center,
+            maxCount = 8,
+            rangeOf = { it },
+        ).map { it.second }
+        assertTrue("All late tables near initial anchor must receive quota", selected.containsAll(lateTables))
+        assertTrue("Early off-screen tables must not starve late anchor", earlyTables.none { it in selected })
+
+        // Dense tables inside the same buffered window: closest to viewport center win the 8-table quota.
+        val denseTables = (0 until 12).map { idx ->
+            val line = 380 + idx * 12
+            val start = projection.lineRange(line).start
+            SourceRange(start, projection.lineRange(line + 1).end)
+        }
+        val denseSelected = selectWindowedRanges(
+            items = denseTables,
+            projection = projection,
+            window = prepWindow,
+            centerLine = 440,
+            maxCount = 8,
+            rangeOf = { it },
+        ).map { it.second }
+        assertEquals(8, denseSelected.size)
+        val centerTable = denseTables[5] // line 440
+        assertTrue(centerTable in denseSelected)
+    }
+
+    @Test
+    fun formatWindowMapsOffsetsBackAndGuardsBoundaries() {
+        val line = "0123456789abcdef\n"
+        val big = line.repeat(2_500) // 42.5 KB
+        val docSelStart = big.indexOf("abcdef", startIndex = 20_000)
+        val docSelEnd = docSelStart + 6
+        val window = EditorHeavyDocPolicy.sliceFormatContextWindow(big, docSelStart, docSelEnd, radiusChars = 1_024)
+        assertNotNull(window)
+        assertTrue(window!!.baseOffset > 0)
+        assertEquals('\n', big[window.baseOffset - 1])
+        assertEquals("abcdef", window.text.substring(window.selStart, window.selEnd))
+
+        val mapped = EditorHeavyDocPolicy.mapFormatResultFromWindow(
+            window = window,
+            replaceStart = window.selStart,
+            replaceLength = 6,
+            replacement = "**abcdef**",
+            selectionStart = window.selStart + 2,
+            selectionEnd = window.selStart + 8,
+            documentLength = big.length,
+        )
+        assertNotNull(mapped)
+        assertEquals(docSelStart, mapped!!.replaceStart)
+        assertEquals(6, mapped.replaceLength)
+        assertEquals(docSelStart + 2, mapped.selectionStart)
+        assertEquals(docSelStart + 8, mapped.selectionEnd)
+        val updated = big.replaceRange(mapped.replaceStart, mapped.replaceStart + mapped.replaceLength, mapped.replacement)
+        assertEquals("abcdef", updated.substring(mapped.selectionStart, mapped.selectionEnd))
+        assertEquals("**abcdef**", updated.substring(mapped.replaceStart, mapped.replaceStart + 10))
+
+        // Boundary guards
+        assertNull(EditorHeavyDocPolicy.mapFormatResultFromWindow(window, -1, 1, "x", 0, 1, big.length))
+        assertNull(
+            EditorHeavyDocPolicy.mapFormatResultFromWindow(window, window.text.length, 2, "x", 0, 1, big.length),
+        )
+        assertNull(EditorHeavyDocPolicy.mapFormatResultFromWindow(window, 0, 1, "x", 0, 1, window.baseOffset))
+        assertNull(EditorHeavyDocPolicy.sliceFormatContextWindow(big, 0, 10_000, radiusChars = 1_024))
+    }
+
+    @Test
+    fun readOnlySourceChunkCacheEvictsFarEntriesAndRebuildsAfterAnalysisArrives() {
+        // First-frame unhighlighted chunk must be rebuilt when background analysis arrives.
+        assertTrue(EditorHeavyDocPolicy.shouldRebuildStyledChunk(null, null, false, -1L))
+        assertTrue(EditorHeavyDocPolicy.shouldRebuildStyledChunk(false, -1L, true, 1L))
+        assertFalse(EditorHeavyDocPolicy.shouldRebuildStyledChunk(true, 1L, true, 1L))
+        assertTrue(EditorHeavyDocPolicy.shouldRebuildStyledChunk(true, 1L, true, 2L))
+        assertFalse(EditorHeavyDocPolicy.shouldRebuildStyledChunk(false, -1L, false, -1L))
+
+        val cache = (0 until 40).associateWith { "chunk-$it" }.toMutableMap()
+        EditorHeavyDocPolicy.pruneChunkCache(cache, window = 28..32, maxEntries = READ_ONLY_MAX_CACHED_CHUNKS)
+        assertEquals(READ_ONLY_MAX_CACHED_CHUNKS, cache.size)
+        for (visible in 28..32) {
+            assertTrue("Visible chunk $visible must stay cached", visible in cache)
+        }
+        for (far in 0..5) {
+            assertFalse("Far chunk $far must be evicted", far in cache)
+        }
     }
 }

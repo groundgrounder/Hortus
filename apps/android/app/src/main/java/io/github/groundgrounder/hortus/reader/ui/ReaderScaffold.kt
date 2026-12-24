@@ -349,6 +349,7 @@ private fun PhoneWorkspace(
     val scheme = MaterialTheme.colorScheme
     ModalNavigationDrawer(
         drawerState = drawerState,
+        gesturesEnabled = drawerState.isOpen,
         drawerContent = {
             ModalDrawerSheet(
                 Modifier.widthIn(max = 312.dp),
