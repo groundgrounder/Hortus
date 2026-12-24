@@ -571,10 +571,15 @@ internal class WindowedTextBuffer private constructor(
             var start = if (desiredLongLine) {
                 snapBackward(text, probeStart, 0)
             } else {
-                snapStartToLine(text, probeStart, len)
+                snapStartToLine(text, probeStart, currentEnd.coerceAtMost(len))
             }
             if (start <= currentStart) {
-                start = snapForward(text, currentEnd.coerceAtMost(len - 1), len)
+                val fallback = snapBackward(text, currentEnd.coerceAtMost(len - 1), 0)
+                start = if (fallback > currentStart) {
+                    fallback
+                } else {
+                    snapForward(text, (currentStart + 1).coerceAtMost(currentEnd), currentEnd)
+                }
             }
             if (start >= len) {
                 start = snapBackward(text, (len - 1).coerceAtLeast(0), 0)
@@ -585,8 +590,12 @@ internal class WindowedTextBuffer private constructor(
             if (isLong) {
                 var end = snapBackward(text, (start + longLineChars).coerceAtMost(len), start)
                 if (end <= currentEnd && currentEnd < len) {
-                    start = snapForward(text, currentEnd.coerceAtMost(len - 1), len)
-                    if (start >= len) start = snapBackward(text, (len - 1).coerceAtLeast(0), 0)
+                    val fallback = snapBackward(text, currentEnd.coerceAtMost(len - 1), 0)
+                    start = if (fallback > currentStart) {
+                        fallback
+                    } else {
+                        snapForward(text, (currentStart + 1).coerceAtMost(currentEnd), currentEnd)
+                    }
                     end = snapBackward(text, (start + longLineChars).coerceAtMost(len), start)
                 }
                 if (end <= start) end = snapForward(text, (start + 1).coerceAtMost(len), len)
@@ -621,28 +630,66 @@ internal class WindowedTextBuffer private constructor(
             longLineChars: Int,
         ): WindowBounds {
             val len = text.length
-            var end = snapEndToLine(text, desiredEnd.coerceAtMost(len), 0, 0, maxChars)
-            if (end >= currentEnd && currentStart > 0) {
-                end = snapBackward(text, currentStart, 0)
-            }
-            if (end <= 0) return computeWindowBounds(text, 0, null, targetChars, maxChars, longLineChars)
+            if (len == 0) return WindowBounds(0, 0)
+            // Right edge retreats inside the current window so the new window never skips
+            // text ahead of it: currentStart <= end < currentEnd.
+            val lastAllowedEnd = (currentEnd - 1).coerceIn(0, len)
+            val lowerEnd = currentStart.coerceAtMost(lastAllowedEnd)
+            val clamped = desiredEnd.coerceIn(lowerEnd, lastAllowedEnd)
+            val end = if (isAtLineStart(text, clamped) && !isUnsafeSplit(text, clamped)) {
+                clamped
+            } else {
+                val backLimit = (clamped - currentStart).coerceIn(0, WINDOW_LINE_SNAP_LIMIT)
+                val back = findLineStartBounded(text, clamped, backLimit)
+                val backIsLineBoundary = back >= currentStart && back < currentEnd &&
+                    isAtLineStart(text, back) && !isUnsafeSplit(text, back)
+                val forwardLimit = (lastAllowedEnd - clamped).coerceIn(0, WINDOW_LINE_SNAP_LIMIT)
+                val forward = findLineEndBounded(text, clamped, forwardLimit)
+                val forwardIsLineBoundary = forward > clamped && forward >= currentStart && forward < currentEnd &&
+                    isAtLineStart(text, forward) && !isUnsafeSplit(text, forward)
+                when {
+                    backIsLineBoundary && forwardIsLineBoundary ->
+                        if (clamped - back <= forward - clamped) back else forward
+                    backIsLineBoundary -> back
+                    forwardIsLineBoundary -> forward
+                    else -> {
+                        val backSafe = snapBackward(text, clamped, 0)
+                        val forwardSafe = snapForward(text, clamped, len)
+                        val backValid = backSafe >= currentStart && backSafe < currentEnd
+                        val forwardValid = forwardSafe >= currentStart && forwardSafe < currentEnd
+                        when {
+                            backValid && forwardValid ->
+                                if (clamped - backSafe <= forwardSafe - clamped) backSafe else forwardSafe
+                            backValid -> backSafe
+                            forwardValid -> forwardSafe
+                            else -> clamped.coerceIn(lowerEnd, lastAllowedEnd)
+                        }
+                    }
+                }
+            }.coerceIn(lowerEnd, lastAllowedEnd)
+
             val lineStart = findLineStartBounded(text, (end - 1).coerceAtLeast(0), longLineChars + 1)
             val isLong = end - lineStart > longLineChars || !isAtLineStart(text, lineStart)
+            var start: Int
             if (isLong) {
-                var start = snapBackward(text, (end - longLineChars).coerceAtLeast(0), 0)
-                if (start >= currentStart && currentStart > 0) {
-                    start = snapBackward(text, (currentStart - longLineChars).coerceAtLeast(0), 0)
+                var rawStart = (end - longLineChars).coerceAtLeast(0)
+                if (rawStart >= currentStart) {
+                    rawStart = (currentStart - longLineChars).coerceAtLeast(0)
                 }
-                if (start >= end) start = snapBackward(text, (end - 1).coerceAtLeast(0), 0)
-                return WindowBounds(start.coerceIn(0, len), end.coerceIn(start, len))
-            }
-            val rawStart = (end - targetChars).coerceAtLeast(0)
-            var start = if (rawStart == 0) 0 else snapStartToLine(text, rawStart, (end - 1).coerceAtLeast(0))
-            if (start >= currentStart && currentStart > 0) {
-                start = snapStartToLine(text, (currentStart - targetChars / 2).coerceAtLeast(0), currentStart - 1)
+                start = snapBackward(text, rawStart, 0)
+            } else {
+                var rawStart = (end - targetChars).coerceAtLeast(0)
+                if (rawStart >= currentStart) {
+                    rawStart = (currentStart - 1).coerceAtLeast(0)
+                }
+                val upperStart = (currentStart - 1).coerceAtLeast(0)
+                start = if (rawStart == 0) 0 else snapStartToLine(text, rawStart, upperStart)
             }
             if (end - start > maxChars) {
-                start = snapForward(text, end - maxChars, end)
+                start = snapForward(text, (end - maxChars).coerceAtLeast(0), end)
+            }
+            if (start >= currentStart) {
+                start = snapBackward(text, (currentStart - 1).coerceAtLeast(0), 0)
             }
             if (start >= end) {
                 start = snapBackward(text, (end - 1).coerceAtLeast(0), 0)

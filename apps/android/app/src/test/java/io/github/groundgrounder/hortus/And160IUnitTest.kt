@@ -17,6 +17,7 @@ import io.github.groundgrounder.hortus.core.model.TextItem
 import io.github.groundgrounder.hortus.data.ImageLoader
 import io.github.groundgrounder.hortus.data.ManagedVaultHandle
 import io.github.groundgrounder.hortus.reader.editor.EditorHeavyDocPolicy
+import io.github.groundgrounder.hortus.reader.editor.EditorWindowState
 import io.github.groundgrounder.hortus.reader.editor.FORMAT_CONTEXT_WINDOW_MAX_CHARS
 import io.github.groundgrounder.hortus.reader.editor.HEAVY_DOC_MAX_CHARS
 import io.github.groundgrounder.hortus.reader.editor.HEAVY_DOC_MAX_LINES
@@ -1247,5 +1248,213 @@ class And160IUnitTest {
         assertEquals(expected, buffer.fullText())
         assertTrue(buffer.spliceActiveWindow(localText))
         assertEquals(doc, buffer.fullText())
+    }
+
+    // --- v6: movePrev never teleports or truncates when desiredEnd > maxChars; bidirectional zero-gap ---
+
+    private fun assertWindowSafe(full: String, state: EditorWindowState, maxChars: Int) {
+        assertTrue("window bounds out of doc: $state", state.windowStart in 0..state.windowEnd && state.windowEnd <= full.length)
+        assertFalse("windowStart unsafe at ${state.windowStart}", WindowedTextBuffer.isUnsafeSplit(full, state.windowStart))
+        assertFalse("windowEnd unsafe at ${state.windowEnd}", WindowedTextBuffer.isUnsafeSplit(full, state.windowEnd))
+        assertTrue("window width ${state.windowEnd - state.windowStart} > $maxChars", state.windowEnd - state.windowStart <= maxChars)
+    }
+
+    private fun assertBidirectionalRoundTrip(
+        full: String,
+        targetChars: Int,
+        maxChars: Int,
+        longLineChars: Int,
+        overlapChars: Int,
+    ) {
+        val buffer = WindowedTextBuffer.fromText(
+            full,
+            anchorOffset = 0,
+            targetChars = targetChars,
+            maxChars = maxChars,
+            longLineChars = longLineChars,
+            overlapChars = overlapChars,
+        )
+        var current = buffer.snapshot()
+        assertEquals(0, current.windowStart)
+        assertWindowSafe(full, current, maxChars)
+        assertEquals(full, buffer.fullText())
+
+        var coveredEnd = current.windowEnd
+        var nextSteps = 0
+        while (true) {
+            val next = buffer.moveNext() ?: break
+            assertWindowSafe(full, next, maxChars)
+            assertTrue("moveNext start must advance: prev=$current next=$next", next.windowStart > current.windowStart)
+            assertTrue("moveNext end must advance: prev=$current next=$next", next.windowEnd > current.windowEnd)
+            assertTrue(
+                "moveNext zero-gap violated: nextStart=${next.windowStart} > prevEnd=${current.windowEnd} (overlap=$overlapChars)",
+                next.windowStart <= current.windowEnd,
+            )
+            assertTrue("coverage regressed: coveredEnd=$coveredEnd nextStart=${next.windowStart}", next.windowStart <= coveredEnd)
+            coveredEnd = maxOf(coveredEnd, next.windowEnd)
+            assertEquals(full, buffer.fullText())
+            current = next
+            nextSteps++
+            assertTrue("moveNext did not terminate", nextSteps < 5_000)
+        }
+        assertTrue("expected forward pagination", nextSteps >= 1)
+        assertEquals(full.length, coveredEnd)
+        assertEquals(full.length, current.windowEnd)
+
+        var coveredStart = current.windowStart
+        var prevSteps = 0
+        while (true) {
+            val back = buffer.movePrev() ?: break
+            assertWindowSafe(full, back, maxChars)
+            assertTrue("movePrev start must retreat: prev=$current back=$back", back.windowStart < current.windowStart)
+            assertTrue("movePrev end must retreat: prev=$current back=$back", back.windowEnd < current.windowEnd)
+            assertTrue(
+                "movePrev zero-gap violated: prevEnd=${back.windowEnd} < curStart=${current.windowStart} (overlap=$overlapChars)",
+                back.windowEnd >= current.windowStart,
+            )
+            assertTrue(
+                "coverage regressed: coveredStart=$coveredStart prevEnd=${back.windowEnd}",
+                back.windowEnd >= coveredStart,
+            )
+            coveredStart = minOf(coveredStart, back.windowStart)
+            assertEquals(full, buffer.fullText())
+            current = back
+            prevSteps++
+            assertTrue("movePrev did not terminate", prevSteps < 5_000)
+        }
+        assertEquals(0, coveredStart)
+        assertEquals(0, current.windowStart)
+        assertEquals(full.length, current.fullLength)
+        assertEquals(full, buffer.fullText())
+    }
+
+    @Test
+    fun windowedBufferMovePrevSingle200kLineKeepsOverlapAndContinuity() {
+        val doc = "a".repeat(200_000)
+        val buffer = WindowedTextBuffer.fromText(doc, anchorOffset = 180_000)
+        val cur = buffer.snapshot()
+        assertEquals(171_808, cur.windowStart)
+        assertEquals(188_192, cur.windowEnd)
+        val prev = checkNotNull(buffer.movePrev())
+        assertWindowSafe(doc, prev, WINDOW_MAX_CHARS)
+        assertTrue("movePrev must not skip ahead of next window: prev=$prev cur=$cur", prev.windowEnd >= cur.windowStart)
+        assertTrue(prev.windowEnd < cur.windowEnd)
+        assertTrue(prev.windowStart < cur.windowStart)
+        assertEquals(172_832, prev.windowEnd)
+        assertTrue(prev.windowStart < prev.windowEnd)
+        assertEquals(doc, buffer.fullText())
+    }
+
+    @Test
+    fun windowedBufferMovePrevMixed120kLongLineAtEndKeepsContinuity() {
+        val doc = buildString {
+            for (i in 1..60) {
+                append("short line $i ").append('0' + (i % 10)).append(" filler\n")
+            }
+            append("x".repeat(120_000))
+        }
+        val buffer = WindowedTextBuffer.fromText(doc, anchorOffset = 0)
+        while (buffer.moveNext() != null) {
+            // Page to the tail before exercising movePrev.
+        }
+        val cur = buffer.snapshot()
+        assertEquals(doc.length, cur.windowEnd)
+        assertTrue("cur.windowStart=${cur.windowStart} must force desiredEnd > maxChars", cur.windowStart + 1_024 > WINDOW_MAX_CHARS)
+        val prev = checkNotNull(buffer.movePrev())
+        assertWindowSafe(doc, prev, WINDOW_MAX_CHARS)
+        assertTrue("movePrev must not skip ahead of next window: prev=$prev cur=$cur", prev.windowEnd >= cur.windowStart)
+        assertTrue(prev.windowEnd < cur.windowEnd)
+        assertTrue(prev.windowStart < cur.windowStart)
+        assertEquals(cur.windowStart + 1_024, prev.windowEnd)
+        assertTrue(prev.windowEnd > WINDOW_MAX_CHARS)
+        assertTrue(prev.windowStart < prev.windowEnd)
+        assertEquals(doc, buffer.fullText())
+    }
+
+    @Test
+    fun windowedBufferMovePrevNormal12kLinesKeepsContinuity() {
+        val doc = buildString {
+            repeat(12) {
+                append("a".repeat(12_000)).append('\n')
+            }
+        }
+        assertTrue(doc.lines().all { it.length <= 12_000 })
+        val buffer = WindowedTextBuffer.fromText(doc, anchorOffset = 75_221)
+        val cur = buffer.snapshot()
+        assertEquals(66_005, cur.windowStart)
+        assertEquals(102_869, cur.windowEnd)
+        assertTrue(cur.windowStart + 1_024 > WINDOW_MAX_CHARS)
+        val prev = checkNotNull(buffer.movePrev())
+        assertWindowSafe(doc, prev, WINDOW_MAX_CHARS)
+        assertTrue("movePrev must not skip ahead of next window: prev=$prev cur=$cur", prev.windowEnd >= cur.windowStart)
+        assertTrue(prev.windowEnd < cur.windowEnd)
+        assertTrue(prev.windowStart < cur.windowStart)
+        assertEquals(cur.windowStart + 1_024, prev.windowEnd)
+        assertTrue(prev.windowStart < prev.windowEnd)
+        assertEquals(doc, buffer.fullText())
+    }
+
+    @Test
+    fun windowedBufferMovePrevSmallParamsSingleLineKeepsContinuity() {
+        val doc = "b".repeat(1_000)
+        val buffer = WindowedTextBuffer.fromText(
+            doc,
+            anchorOffset = 800,
+            targetChars = 120,
+            maxChars = 180,
+            longLineChars = 64,
+            overlapChars = 10,
+        )
+        val cur = buffer.snapshot()
+        assertEquals(768, cur.windowStart)
+        assertEquals(832, cur.windowEnd)
+        val prev = checkNotNull(buffer.movePrev())
+        assertWindowSafe(doc, prev, 180)
+        assertTrue("movePrev must not skip ahead of next window: prev=$prev cur=$cur", prev.windowEnd >= cur.windowStart)
+        assertTrue(prev.windowEnd < cur.windowEnd)
+        assertTrue(prev.windowStart < cur.windowStart)
+        assertEquals(cur.windowStart + 10, prev.windowEnd)
+        assertTrue(prev.windowStart < prev.windowEnd)
+        assertEquals(doc, buffer.fullText())
+    }
+
+    @Test
+    fun windowedBufferDefaultParamsRoundTripAcrossMixedClusterDocument() {
+        val zwj = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val flag = "\uD83C\uDDE8\uD83C\uDDF3"
+        val extB = "\uD840\uDC00"
+        val clusterUnit = "a\u0301$zwj$flag$extB"
+        val doc = buildString {
+            repeat(200) { append("short line $it $clusterUnit 中文\n") }
+            append(clusterUnit.repeat(2_000))
+            append('\n')
+            repeat(100) { append("crlf line $it $clusterUnit\r\n") }
+            append(clusterUnit.repeat(3_000))
+            append('\n')
+            repeat(200) { append("tail line $it $clusterUnit\n") }
+        }
+        assertTrue(doc.length > WINDOW_MAX_CHARS * 2)
+        assertBidirectionalRoundTrip(doc, 36_864, WINDOW_MAX_CHARS, WINDOW_LONG_LINE_CHARS, 1_024)
+    }
+
+    @Test
+    fun windowedBufferSmallParamsRoundTripAcrossMixedClusterDocument() {
+        val clusters = v5ClusterCases()
+        val doc = buildString {
+            var idx = 0
+            while (length < 6_000) {
+                val cluster = clusters[idx % clusters.size]
+                when (idx % 6) {
+                    0 -> append("## Heading $idx ").append(cluster).append(" tail words\n")
+                    1 -> append("short ").append(cluster).append('\n')
+                    2 -> append("mixed ").append(cluster).append(cluster).append(" alpha beta gamma delta epsilon\n")
+                    3 -> append("x".repeat(40)).append(cluster).append("y".repeat(10)).append('\n')
+                    4 -> append("prefix ").append(cluster).append(" suffix text 中文\r\n")
+                    else -> append("L".repeat(70)).append(cluster).append("M".repeat(70)).append('\n')
+                }
+                idx++
+            }
+        }
+        assertBidirectionalRoundTrip(doc, 120, 180, 64, 10)
     }
 }
