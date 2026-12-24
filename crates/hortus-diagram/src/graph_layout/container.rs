@@ -117,6 +117,7 @@ pub(super) fn layout_container_graph(
     options: &LayoutOptions,
     fonts: &mut dyn FontMetrics,
 ) -> Result<GraphScene, LayoutError> {
+    let started = Instant::now();
     if !options.width.is_finite() || options.width < 120.0 {
         return Err(LayoutError(
             "Width must be a finite value of at least 120px".into(),
@@ -309,7 +310,7 @@ pub(super) fn layout_container_graph(
     )?;
 
     Ok(compose_container_scene(
-        graph, options, fonts, contents, outer, &depths, pad,
+        graph, options, fonts, contents, outer, &depths, pad, started,
     ))
 }
 
@@ -322,6 +323,7 @@ fn compose_container_scene(
     outer: GraphScene,
     depths: &[usize],
     pad: f64,
+    started: Instant,
 ) -> GraphScene {
     let theme = DiagramTheme::new(options.theme);
     let node_by_id: HashMap<&str, usize> = graph
@@ -862,7 +864,7 @@ fn compose_container_scene(
             horizontal_overflow,
             node_overlaps,
             fonts: fonts.used_fonts(),
-            layout_ms: outer.scene.metrics.layout_ms,
+            layout_ms: started.elapsed().as_secs_f64() * 1000.0,
             root_hue: None,
             branch_hues: Vec::new(),
             diagram_kind: "flowchart".into(),
