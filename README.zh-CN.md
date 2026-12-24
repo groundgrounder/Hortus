@@ -90,7 +90,7 @@ Hortus 由 Rust 引擎统一排版 22 类 Mermaid 图型，三端应用和命令
   <sub>macOS 原生 Agent 对话面板（演示会话）</sub>
 </p>
 
-- **对话面板**：按 `⌘⇧A` / `Ctrl+Shift+A` 在右侧栏从 13 项内置预设中启动本机已安装的 ACP 或 Codex 客户端，并可在**设置**中按需测试连接。回复流式渲染为原生 Markdown、高亮代码、LaTeX 公式和 Mermaid 图表，支持审批控制、模型切换、上下文附件、`0600` 本地会话记录，以及历史会话搜索、重命名和清理。
+- **对话面板**：按 `⌘⇧A` / `Ctrl+Shift+A` 在右侧栏启动本机已安装的 ACP 或 Codex 客户端（13 项内置预设），或直接使用内置直连 API Agent（支持 OpenAI 兼容、Anthropic 双协议，含 7 家预设、13 项限库工具、本机 `0600` 私有 API Key 存储和只读根目录 `AGENTS.md`），并可在**设置**中按需测试连接。回复流式渲染为原生 Markdown、高亮代码、LaTeX 公式和 Mermaid 图表，支持审批控制、模型切换、上下文附件、`0600` 本地会话记录，以及历史会话搜索、重命名和清理。
 - **快照恢复**：发送首条 Agent 消息前，Hortus 会在应用数据目录创建全文件夹写时复制快照（支持时使用 APFS 或 reflink，跳过 `.git` 和符号链接）。可在**改动**面板查看行级差异，校验摘要后按块、单文件或整场会话恢复。
 - **本地接口**：内置终端（`` ⌃` `` / `Ctrl+J`）默认位于文件夹根目录，自动注入 `HORTUS_VAULT` 并将内置 `hortus` 加入 `PATH`。`hortus` CLI 和 stdio `hortus mcp` 均保持离线只读。
 
@@ -98,21 +98,21 @@ Hortus 由 Rust 引擎统一排版 22 类 Mermaid 图型，三端应用和命令
 
 ## 安装
 
-最新版本 `v1.5.3` 全部安装包和原生 SHA-256 摘要发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
+最新版本 `v1.5.4` 全部安装包和原生 SHA-256 摘要发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
 
-| 平台 | 原生框架 | 系统要求 | 下载包（`v1.5.3`） |
+| 平台 | 原生框架 | 系统要求 | 下载包（`v1.5.4`） |
 | --- | --- | --- | --- |
-| **macOS** | AppKit, SwiftUI, TextKit 2, SwiftTerm | macOS 26.0+，Apple 芯片 | [`Hortus-1.5.3-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.5.3-arm64.tar.gz`][dl-mac-cli] |
-| **Linux** | GTK4, libadwaita, VTE4, Cairo/Pango | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.5.3_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.5.3-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.5.3-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.5.3-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Jetpack Compose, Canvas, UniFFI | Android 10+（API 29+），`arm64-v8a`，不申请 `INTERNET` 权限 | [`Hortus-1.5.3-android-arm64.apk`][dl-android] |
+| **macOS** | AppKit, SwiftUI, TextKit 2, SwiftTerm | macOS 26.0+，Apple 芯片 | [`Hortus-1.5.4-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.5.4-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | GTK4, libadwaita, VTE4, Cairo/Pango | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.5.4_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.5.4-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.5.4-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.5.4-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Jetpack Compose, Canvas, UniFFI | Android 10+（API 29+），`arm64-v8a`，不申请 `INTERNET` 权限 | [`Hortus-1.5.4-android-arm64.apk`][dl-android] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/Hortus-1.5.3-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/hortus-cli-1.5.3-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/hortus-linux_1.5.3_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/hortus-linux-1.5.3-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/hortus-linux-1.5.3-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/hortus-cli-1.5.3-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.3/Hortus-1.5.3-android-arm64.apk
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/Hortus-1.5.4-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-cli-1.5.4-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-linux_1.5.4_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-linux-1.5.4-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-linux-1.5.4-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-cli-1.5.4-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/Hortus-1.5.4-android-arm64.apk
 
 ### macOS
 

@@ -102,7 +102,7 @@
         {
           hortus-cli = pkgs.rustPlatform.buildRustPackage {
             pname = "hortus-cli";
-            version = "1.5.3";
+            version = "1.5.4";
             src = self;
 
             cargoLock = {
@@ -128,7 +128,7 @@
 
           hortus-linux = pkgs.rustPlatform.buildRustPackage {
             pname = "hortus-linux";
-            version = "1.5.3";
+            version = "1.5.4";
             src = self;
             cargoRoot = "apps/linux";
             buildAndTestSubdir = "apps/linux";
@@ -217,7 +217,7 @@
 
           workspace-checks = pkgs.rustPlatform.buildRustPackage {
             pname = "hortus-workspace-checks";
-            version = "1.5.3";
+            version = "1.5.4";
             src = self;
             buildType = "debug";
 
@@ -251,7 +251,7 @@
 
           linux-app-checks = pkgs.rustPlatform.buildRustPackage {
             pname = "hortus-linux-checks";
-            version = "1.5.3";
+            version = "1.5.4";
             src = self;
             cargoRoot = "apps/linux";
             buildAndTestSubdir = "apps/linux";

@@ -545,7 +545,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hortus-agent"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "futures-util",
  "hortus-diagram",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "hortus-cli"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "hortus-config",
  "hortus-diagram",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "hortus-config"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "hortus-diagram"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "csscolorparser",
  "fontdb",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "hortus-document"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "hortus-diagram",
  "hortus-math",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "hortus-ffi"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "hortus-agent",
  "hortus-config",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "hortus-history"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "hortus-vault",
  "libc",
@@ -643,14 +643,14 @@ dependencies = [
 
 [[package]]
 name = "hortus-links"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "pulldown-cmark",
 ]
 
 [[package]]
 name = "hortus-math"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "ratex-font",
  "ratex-layout",
@@ -663,14 +663,14 @@ dependencies = [
 
 [[package]]
 name = "hortus-search"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "unicode-segmentation",
 ]
 
 [[package]]
 name = "hortus-vault"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "core-foundation 0.10.1",
  "notify",

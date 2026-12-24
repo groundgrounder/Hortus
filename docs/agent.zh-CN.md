@@ -8,13 +8,17 @@ Hortus 将本机 Agent 工作流直接放入桌面工作区，同时保留只读
 
 ## 对话面板
 
-在 macOS 按 `⌘⇧A`、在 Linux 按 `Ctrl+Shift+A` 打开右侧栏的原生 Agent 对话面板。Hortus 在共享配置层统一维护 13 项内置 CLI 预设，覆盖 Codex（`codex app-server`）以及 Antigravity CLI, OMP, Claude Code, OpenCode, Hermes, Pi, Gemini CLI, GitHub Copilot, Kimi CLI, Qwen Code, Goose 和 Kiro CLI 等标准 ACP 客户端。
+在 macOS 按 `⌘⇧A`、在 Linux 按 `Ctrl+Shift+A` 打开右侧栏的原生 Agent 对话面板。Hortus 在共享配置层统一维护 13 项内置 CLI 预设，覆盖 Codex（`codex app-server`）以及 Antigravity CLI, OMP, Claude Code, OpenCode, Hermes, Pi, Gemini CLI, GitHub Copilot, Kimi CLI, Qwen Code, Goose 和 Kiro CLI 等标准 ACP 客户端。桌面端同时提供基于共享 Rust 内核的内置直连 API Agent，独立 `hortus` CLI 仍保持离线只读。
 
-- **连接测试**：在「设置 → Agent」按需点击**测试连接**发起 `initialize` 握手探测，展示服务端名称、版本以及声明的能力标签（恢复、MCP、审批、只读），支持取消、超时和进程清理。
+- **内置 API**：支持 **OpenAI 兼容**（`/v1/chat/completions`, `/v1/models`）和 **Anthropic**（`/v1/messages`, `/v1/models`）双协议流式对话。提供 7 家单源服务商预设（DeepSeek, OpenAI, Anthropic, Google AI Studio, OpenRouter, SiliconFlow 和本地 Ollama），同时支持自定义端点以及跟随系统、直连、自定义代理三态设置。
+- **连接测试**：在「设置 → Agent」按需点击**测试连接**，探测 CLI 客户端的 `initialize` 握手（展示服务端名称、版本以及恢复、MCP、审批、只读等能力标签），或检测 API 端点耗时与实际能力。API 配置还提供按需**拉取列表**以获取可用模型。
+- **限库工具**：内置 13 项限库工具，含 8 项只读工具（`list_files`, `read_note`, `search_notes`, `backlinks`, `outline`, `tags`, `broken_links`, `mermaid_check`）和 5 项写入工具（`create_note`, `edit_note`, `write_note`, `move_note`, `delete_note`）。全程校验目录边界，支持只读、审批和自动批准三档权限会话内实时切换；移动笔记会同步改写双链和 Markdown 链接，失败时自动恢复原状。
+- **目录规则**：若当前文件夹根目录存在 `AGENTS.md`，发送 API 消息时自动以只读方式附带（上限 32 KB，按 UTF-8 边界截断）。不扫描子目录，不跟随符号链接，也不会创建或修改该文件。
+- **凭证存储**：API Key 仅保存在各平台应用数据目录的本机 `0600` 私有文件 `api-keys.json` 中（`0700` 父目录、`O_NOFOLLOW`、原子替换），绝不写入 `config.toml` 或笔记文件夹，日志和错误信息均做脱敏处理。
 - **会话历史**：支持跨会话标题和本地对话正文搜索并展示命中摘要，按适配器和状态筛选，行内重命名、单条删除以及已结束会话批量清理。运行中的会话受保护不可删除；删除带可用快照的会话前会显示快照体积并确认改动无法再恢复，不会修改用户文件夹内容。
 - **流式排版**：回复直接以原生 Markdown、高亮代码、LaTeX 公式和 Mermaid 图表呈现，工具调用和思考轨迹可原地展开。
-- **会话控制**：支持将当前笔记或选区附为上下文片段、响应权限审批、切换模型和思考强度（取决于客户端支持）、复制或单步撤销插入回复；按 `Esc` 可中止当前回合。
-- **本地存储**：会话记录以 `0600` 权限保存在平台应用数据目录中（滚动上限 8 MB）。重新打开可恢复的会话即可沿用原有快照继续对话。
+- **会话控制**：支持将当前笔记或选区附为上下文片段、响应权限审批、在空闲态或会话中实时切换模型和思考强度、在模型菜单原地刷新 API 模型列表、复制或单步撤销插入回复；按 `Esc` 可中止当前回合。
+- **本地存储**：会话记录（`transcript.json`）以 `0600` 权限保存在平台应用数据目录中（滚动上限 8 MB）。重新打开可恢复的会话即可基于本地记录沿用原有快照继续多轮对话。
 
 ## 文件夹快照
 
