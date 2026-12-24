@@ -26,12 +26,12 @@ internal class WorkspaceLayoutRepository(directory: File) {
     }
 
     companion object {
-        fun encode(layout: WorkspaceLayout): String = """
-            {
-              "left": ${encodeSide(layout.left)},
-              "right": ${encodeSide(layout.right)}
-            }
-        """.trimIndent() + "\n"
+        fun encode(layout: WorkspaceLayout): String = ConfigJson.write(
+            linkedMapOf(
+                "left" to encodeSide(layout.left),
+                "right" to encodeSide(layout.right),
+            ),
+        ) + "\n"
 
         fun decode(source: String): WorkspaceLayout = runCatching {
             val json = ConfigJson.read(source)
@@ -42,13 +42,16 @@ internal class WorkspaceLayoutRepository(directory: File) {
             WorkspaceLayout(left, right)
         }.getOrDefault(WorkspaceLayout())
 
-        private fun encodeSide(side: SidebarLayout): String {
-            val groups = side.groups.joinToString { group ->
-                val members = group.tools.joinToString { "\"${it.name}\"" }
-                """{"active": "${group.active.name}", "tools": [$members]}"""
-            }
-            return """{"visible": ${side.visible}, "upperFraction": ${side.upperFraction}, "groups": [$groups]}"""
-        }
+        private fun encodeSide(side: SidebarLayout): Map<String, Any> = linkedMapOf(
+            "visible" to side.visible,
+            "upperFraction" to side.upperFraction,
+            "groups" to side.groups.map { group ->
+                linkedMapOf(
+                    "active" to group.active.name,
+                    "tools" to group.tools.map { it.name },
+                )
+            },
+        )
 
         private fun decodeSide(json: Map<*, *>): SidebarLayout {
             val groups = json["groups"] as List<*>

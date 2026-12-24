@@ -32,7 +32,7 @@ class FocusGestureTest {
         vault = File(context.getExternalFilesDir(null), "focus-vault").apply { mkdirs() }
         File(vault, "diagram.md").writeText("# Diagram\n")
         runBlocking {
-            HortusServices.get(context).rememberDiagramFocus(
+            HortusServices.get(context).diagramService.rememberDiagramFocus(
                 vaultPath = vault.absolutePath,
                 note = "diagram.md",
                 block = 1,

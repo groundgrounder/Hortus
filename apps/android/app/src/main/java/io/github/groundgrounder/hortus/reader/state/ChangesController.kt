@@ -9,6 +9,7 @@ import io.github.groundgrounder.hortus.app.HortusServices
 import io.github.groundgrounder.hortus.core.AgentHistorySearchQueryInfo
 import io.github.groundgrounder.hortus.core.ReviewCancellation
 import io.github.groundgrounder.hortus.core.ReviewDiffHunk
+import io.github.groundgrounder.hortus.core.ReviewEntryDetail
 import io.github.groundgrounder.hortus.core.ReviewEntryInfo
 import io.github.groundgrounder.hortus.reader.model.ChangesFeedback
 import io.github.groundgrounder.hortus.reader.model.ChangesSessionOption
@@ -32,8 +33,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
-private const val MAX_AUTO_STATS_ENTRIES = 60
-private val MAX_AUTO_STATS_BYTES: ULong = 4uL * 1024uL * 1024uL
+internal class ChangesDetailCache<T> {
+    private var generation = 0L
+    private val entries = HashMap<String, T>()
+    fun get(key: String): T? = entries[key]
+    fun put(key: String, value: T, expectedGeneration: Long) {
+        if (generation == expectedGeneration) entries[key] = value
+    }
+    fun currentGeneration(): Long = generation
+    fun retainKeys(validKeys: Set<String>) { entries.keys.retainAll(validKeys) }
+    fun clear() { generation += 1L; entries.clear() }
+}
 
 internal class ChangesController(
     context: Context,
@@ -50,20 +60,23 @@ internal class ChangesController(
     private val _state = MutableStateFlow(ChangesState())
     val state = _state.asStateFlow()
 
+    private val refreshGeneration = AtomicLong(0L)
     private val summaryGeneration = AtomicLong(0L)
     private val detailGeneration = AtomicLong(0L)
+    private var refreshJob: Job? = null
     private var summaryJob: Job? = null
     private var detailJob: Job? = null
-    private var statsJob: Job? = null
+    private var refreshCancellation: ReviewCancellation? = null
     private var summaryCancellation: ReviewCancellation? = null
     private var detailCancellation: ReviewCancellation? = null
-    private var statsCancellation: ReviewCancellation? = null
+    private val detailCache = ChangesDetailCache<Pair<ReviewEntryDetail, DiffLineStats?>>()
     private var loadedVault: String? = null
     @Volatile
     private var restoreInFlight: Boolean = false
 
     fun reset() {
         cancelScans()
+        detailCache.clear()
         loadedVault = null
         _state.value = ChangesState()
     }
@@ -77,17 +90,21 @@ internal class ChangesController(
     }
 
     fun cancelScans() {
+        refreshGeneration.incrementAndGet()
         summaryGeneration.incrementAndGet()
         detailGeneration.incrementAndGet()
+        refreshJob?.cancel()
         summaryJob?.cancel()
         detailJob?.cancel()
-        statsJob?.cancel()
+        refreshCancellation?.cancel()
         summaryCancellation?.cancel()
         detailCancellation?.cancel()
-        statsCancellation?.cancel()
+        refreshJob = null
+        summaryJob = null
+        detailJob = null
+        refreshCancellation = null
         summaryCancellation = null
         detailCancellation = null
-        statsCancellation = null
     }
 
     fun activate(preferred: String? = null): Job {
@@ -98,19 +115,24 @@ internal class ChangesController(
         }
         if (loadedVault != vault) {
             cancelScans()
+            detailCache.clear()
             loadedVault = vault
             _state.value = ChangesState()
         }
         return refreshSessionsAndSummary(preferred ?: _state.value.selectedSessionId ?: preferredSessionId())
     }
 
-    fun refresh(): Job = refreshSessionsAndSummary(_state.value.selectedSessionId ?: preferredSessionId())
+    fun refresh(): Job {
+        detailCache.clear()
+        return refreshSessionsAndSummary(_state.value.selectedSessionId ?: preferredSessionId())
+    }
 
     fun selectSession(sessionId: String): Job {
         if (_state.value.selectedSessionId == sessionId) {
             return if (_state.value.summary == null) refreshSummary() else scope.launch { }
         }
         cancelScans()
+        detailCache.clear()
         _state.value = _state.value.copy(
             selectedSessionId = sessionId,
             summary = null,
@@ -241,6 +263,7 @@ internal class ChangesController(
                         }
                     }
                     onAfterRollback(vault, action.affectedPaths)
+                    detailCache.clear()
                     _state.value = _state.value.copy(
                         restoring = false,
                         feedback = ChangesFeedback(appContext.getString(R.string.changes_restored_block, action.path)),
@@ -254,6 +277,7 @@ internal class ChangesController(
                         }
                     }
                     onAfterRollback(vault, action.affectedPaths)
+                    detailCache.clear()
                     _state.value = _state.value.copy(
                         restoring = false,
                         feedback = ChangesFeedback(
@@ -270,6 +294,7 @@ internal class ChangesController(
                     }
                     val summary = summarizeSessionRollback(report)
                     onAfterRollback(vault, action.affectedPaths)
+                    detailCache.clear()
                     val details = buildList {
                         for (path in summary.stalePaths) {
                             add(appContext.getString(R.string.changes_report_stale_item, path))
@@ -319,38 +344,48 @@ internal class ChangesController(
         }
     }
 
+    private suspend fun <T> withReviewCancellation(
+        assign: (ReviewCancellation) -> Unit,
+        clearIfCurrent: (ReviewCancellation) -> Unit,
+        block: (io.github.groundgrounder.hortus.core.WorkspaceCore, ReviewCancellation) -> T,
+    ): T {
+        val cancellation = ReviewCancellation()
+        assign(cancellation)
+        return try {
+            withContext(Dispatchers.IO) { services.withWorkspace { core -> block(core, cancellation) } }
+        } finally {
+            clearIfCurrent(cancellation)
+            cancellation.close()
+        }
+    }
+
     private fun refreshSessionsAndSummary(wantedId: String?, clearError: Boolean = true): Job {
         val vault = currentVault() ?: return scope.launch { }
-        return scope.launch {
+        val token = refreshGeneration.incrementAndGet()
+        refreshJob?.cancel()
+        refreshCancellation?.cancel()
+        val job = scope.launch {
             _state.value = _state.value.copy(
                 loadingSessions = true,
                 errorCode = if (clearError) null else _state.value.errorCode,
             )
-            var cancellation: ReviewCancellation? = null
             try {
-                val activeCancellation = ReviewCancellation()
-                cancellation = activeCancellation
-                val (records, metadata) = withContext(Dispatchers.IO) {
-                    services.withWorkspace { core ->
-                        val sessions = core.listAgentSessions(vault)
-                        val history = runCatching {
-                            core.searchAgentHistory(
-                                AgentHistorySearchQueryInfo(vault, "", null, emptyList(), false, 200u),
-                                activeCancellation,
-                            )
-                        }.getOrDefault(emptyList())
-                        sessions to history.associateBy { it.detail.base.id }
-                    }
+                val (records, metadata) = withReviewCancellation(
+                    assign = { refreshCancellation = it },
+                    clearIfCurrent = { if (refreshCancellation === it) refreshCancellation = null },
+                ) { core, active ->
+                    val sessions = core.listAgentSessions(vault)
+                    val history = runCatching {
+                        core.searchAgentHistory(AgentHistorySearchQueryInfo(vault, "", null, emptyList(), false, 200u), active)
+                    }.getOrDefault(emptyList())
+                    sessions to history.associateBy { it.detail.base.id }
                 }
-                if (currentVault() != vault) return@launch
-                val options = records.map { session ->
-                    val hit = metadata[session.id]
-                    ChangesSessionOption(session, hit?.detail?.title, hit?.detail?.adapter)
-                }
+                if (refreshGeneration.get() != token || currentVault() != vault) return@launch
+                val options = records.map { s -> metadata[s.id]?.detail.let { ChangesSessionOption(s, it?.title, it?.adapter) } }
                 val chosen = wantedId?.let { id -> options.firstOrNull { it.session.id == id } }
-                    ?: options.firstOrNull { it.session.usable }
-                    ?: options.firstOrNull()
+                    ?: options.firstOrNull { it.session.usable } ?: options.firstOrNull()
                 val sessionChanged = _state.value.selectedSessionId != chosen?.session?.id
+                if (sessionChanged) detailCache.clear()
                 _state.value = _state.value.copy(
                     sessions = options,
                     selectedSessionId = chosen?.session?.id,
@@ -363,26 +398,22 @@ internal class ChangesController(
                 if (chosen?.session?.usable == true) {
                     refreshSummary(clearError = clearError).join()
                 } else {
-                    cancelScans()
-                    _state.value = _state.value.copy(
-                        loadingSummary = false,
-                        loadingDetail = false,
-                        summary = null,
-                        selectedEntryId = null,
-                        detail = null,
-                    )
+                    summaryGeneration.incrementAndGet(); detailGeneration.incrementAndGet()
+                    summaryJob?.cancel(); detailJob?.cancel()
+                    summaryCancellation?.cancel(); detailCancellation?.cancel()
+                    detailCache.clear()
+                    _state.value = _state.value.copy(loadingSummary = false, loadingDetail = false, summary = null, selectedEntryId = null, detail = null)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (currentVault() != vault) return@launch
+                if (refreshGeneration.get() != token || currentVault() != vault) return@launch
                 val code = failure.agentCode()
-                if (isHistoryCancellation(code)) return@launch
-                _state.value = _state.value.copy(loadingSessions = false, errorCode = code)
-            } finally {
-                cancellation?.close()
+                if (!isHistoryCancellation(code)) _state.value = _state.value.copy(loadingSessions = false, errorCode = code)
             }
         }
+        refreshJob = job
+        return job
     }
 
     private fun refreshSummary(clearError: Boolean = true): Job {
@@ -390,64 +421,41 @@ internal class ChangesController(
         val session = _state.value.selectedSession
         val token = summaryGeneration.incrementAndGet()
         detailGeneration.incrementAndGet()
-        summaryJob?.cancel()
-        detailJob?.cancel()
-        statsJob?.cancel()
-        summaryCancellation?.cancel()
-        detailCancellation?.cancel()
-        statsCancellation?.cancel()
+        summaryJob?.cancel(); detailJob?.cancel()
+        summaryCancellation?.cancel(); detailCancellation?.cancel()
         if (session == null || !session.usable) {
-            _state.value = _state.value.copy(
-                loadingSummary = false,
-                loadingDetail = false,
-                summary = null,
-                selectedEntryId = null,
-                detail = null,
-            )
+            detailCache.clear()
+            _state.value = _state.value.copy(loadingSummary = false, loadingDetail = false, summary = null, selectedEntryId = null, detail = null)
             return scope.launch { }
         }
-        _state.value = _state.value.copy(
-            loadingSummary = true,
-            errorCode = if (clearError) null else _state.value.errorCode,
-        )
+        _state.value = _state.value.copy(loadingSummary = true, errorCode = if (clearError) null else _state.value.errorCode)
         val job = scope.launch {
-            var cancellation: ReviewCancellation? = null
             try {
-                val activeCancellation = ReviewCancellation()
-                cancellation = activeCancellation
-                summaryCancellation = activeCancellation
-                val summary = withContext(Dispatchers.IO) {
-                    services.withWorkspace { it.reviewAgentSession(session.id, activeCancellation) }
+                val summary = withReviewCancellation(
+                    assign = { summaryCancellation = it },
+                    clearIfCurrent = { if (summaryCancellation === it) summaryCancellation = null },
+                ) { core, active ->
+                    core.reviewAgentSession(session.id, active)
                 }
                 if (summaryGeneration.get() != token || currentVault() != vault) return@launch
-                val existingSelection = _state.value.selectedEntryId
-                    ?.takeIf { id -> summary.entries.any { it.id == id } }
+                val validKeys = summary.entries.mapTo(hashSetOf()) { entryLineStatsKey(session.id, it) }
+                detailCache.retainKeys(validKeys)
+                val existingSelection = _state.value.selectedEntryId?.takeIf { id -> summary.entries.any { it.id == id } }
                     ?: summary.entries.firstOrNull()?.id
                 _state.value = _state.value.copy(
                     summary = summary,
                     selectedEntryId = existingSelection,
                     detail = if (existingSelection == null) null else _state.value.detail,
+                    lineStats = _state.value.lineStats.filterKeys { it in validKeys },
                     loadingSummary = false,
                 )
-                if (existingSelection != null) {
-                    loadDetail(existingSelection)
-                }
-                computeEntryLineStats(session.id, summary.entries, existingSelection, token, vault)
+                if (existingSelection != null) loadDetail(existingSelection)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 if (summaryGeneration.get() != token || currentVault() != vault) return@launch
                 val code = failure.agentCode()
-                if (isHistoryCancellation(code)) return@launch
-                _state.value = _state.value.copy(
-                    loadingSummary = false,
-                    summary = null,
-                    detail = null,
-                    errorCode = code,
-                )
-            } finally {
-                if (cancellation != null && summaryCancellation === cancellation) summaryCancellation = null
-                cancellation?.close()
+                if (!isHistoryCancellation(code)) _state.value = _state.value.copy(loadingSummary = false, summary = null, detail = null, errorCode = code)
             }
         }
         summaryJob = job
@@ -459,101 +467,51 @@ internal class ChangesController(
         val sessionId = _state.value.selectedSessionId ?: return scope.launch { }
         val entry = _state.value.summary?.entries?.firstOrNull { it.id == entryId }
         val token = detailGeneration.incrementAndGet()
-        detailJob?.cancel()
-        detailCancellation?.cancel()
+        detailJob?.cancel(); detailCancellation?.cancel()
         if (entry == null) {
             _state.value = _state.value.copy(loadingDetail = false, detail = null)
             return scope.launch { }
         }
+        val cacheKey = entryLineStatsKey(sessionId, entry)
+        detailCache.get(cacheKey)?.let { (detail, stats) ->
+            _state.value = _state.value.copy(
+                detail = detail, loadingDetail = false,
+                lineStats = if (stats != null) _state.value.lineStats + (cacheKey to stats) else _state.value.lineStats,
+            )
+            return scope.launch { }
+        }
+        val cacheGen = detailCache.currentGeneration()
         _state.value = _state.value.copy(loadingDetail = true)
         val path = entry.newPath ?: entry.id
-        val oldPath = entry.oldPath
         val job = scope.launch {
-            var cancellation: ReviewCancellation? = null
             try {
-                val activeCancellation = ReviewCancellation()
-                cancellation = activeCancellation
-                detailCancellation = activeCancellation
-                val detail = withContext(Dispatchers.IO) {
-                    services.withWorkspace {
-                        it.reviewAgentSessionEntry(sessionId, path, oldPath, activeCancellation)
-                    }
+                val detail = withReviewCancellation(
+                    assign = { detailCancellation = it },
+                    clearIfCurrent = { if (detailCancellation === it) detailCancellation = null },
+                ) { core, active ->
+                    core.reviewAgentSessionEntry(sessionId, path, entry.oldPath, active)
                 }
-                if (detailGeneration.get() != token || currentVault() != vault ||
-                    _state.value.selectedEntryId != entryId
-                ) return@launch
-                val stats = if (detail.text && !detail.binary && !detail.large) {
-                    entryLineStatsKey(sessionId, entry) to computeDiffLineStats(detail.hunks)
-                } else null
+                if (detailGeneration.get() != token || currentVault() != vault || _state.value.selectedEntryId != entryId) return@launch
+                val stats = if (detail.text && !detail.binary && !detail.large) computeDiffLineStats(detail.hunks) else null
+                detailCache.put(cacheKey, detail to stats, cacheGen)
                 _state.value = _state.value.copy(
-                    detail = detail,
-                    loadingDetail = false,
-                    lineStats = if (stats != null) _state.value.lineStats + stats else _state.value.lineStats,
+                    detail = detail, loadingDetail = false,
+                    lineStats = if (stats != null) _state.value.lineStats + (cacheKey to stats) else _state.value.lineStats,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 if (detailGeneration.get() != token || currentVault() != vault) return@launch
                 val code = failure.agentCode()
-                if (isHistoryCancellation(code)) return@launch
-                _state.value = _state.value.copy(loadingDetail = false, detail = null, errorCode = code)
-            } finally {
-                if (cancellation != null && detailCancellation === cancellation) detailCancellation = null
-                cancellation?.close()
+                if (!isHistoryCancellation(code)) _state.value = _state.value.copy(loadingDetail = false, detail = null, errorCode = code)
             }
         }
         detailJob = job
         return job
     }
 
-    private fun computeEntryLineStats(
-        sessionId: String,
-        entries: List<ReviewEntryInfo>,
-        skipEntryId: String?,
-        token: Long,
-        vault: String,
-    ) {
-        statsJob?.cancel()
-        statsCancellation?.cancel()
-        val textEntries = entries.filter {
-            it.id != skipEntryId && !it.contentIdentical &&
-                (it.after?.kind == "file" || it.before?.kind == "file") &&
-                (it.after?.size ?: it.before?.size ?: 0uL) <= MAX_AUTO_STATS_BYTES
-        }.take(MAX_AUTO_STATS_ENTRIES)
-        if (textEntries.isEmpty()) return
-        statsJob = scope.launch {
-            var cancellation: ReviewCancellation? = null
-            try {
-                val activeCancellation = ReviewCancellation()
-                cancellation = activeCancellation
-                statsCancellation = activeCancellation
-                for (entry in textEntries) {
-                    if (summaryGeneration.get() != token || currentVault() != vault) return@launch
-                    val key = entryLineStatsKey(sessionId, entry)
-                    if (key in _state.value.lineStats) continue
-                    val detail = withContext(Dispatchers.IO) {
-                        services.withWorkspace {
-                            it.reviewAgentSessionEntry(sessionId, entry.newPath ?: entry.id, entry.oldPath, activeCancellation)
-                        }
-                    }
-                    if (summaryGeneration.get() != token || currentVault() != vault) return@launch
-                    if (detail.text && !detail.binary && !detail.large) {
-                        val stats: DiffLineStats = computeDiffLineStats(detail.hunks)
-                        _state.value = _state.value.copy(lineStats = _state.value.lineStats + (key to stats))
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // Non-critical line count preview; full detail surfaces real errors when selected.
-            } finally {
-                if (cancellation != null && statsCancellation === cancellation) statsCancellation = null
-                cancellation?.close()
-            }
-        }
-    }
-
     internal suspend fun awaitIdle() {
+        refreshJob?.join()
         summaryJob?.join()
         detailJob?.join()
     }

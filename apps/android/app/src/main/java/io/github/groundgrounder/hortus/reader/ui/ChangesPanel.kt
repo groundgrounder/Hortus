@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -667,9 +666,9 @@ private fun DiffBlockView(
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val viewportWidth = maxWidth
             Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                Column(Modifier.widthIn(min = viewportWidth).width(IntrinsicSize.Max)) {
+                Column(Modifier.widthIn(min = viewportWidth)) {
                     for (line in hunk.lines) {
-                        DiffLineRow(line, addBg, addFg, delBg, delFg)
+                        DiffLineRow(line, viewportWidth, addBg, addFg, delBg, delFg)
                     }
                 }
             }
@@ -680,6 +679,7 @@ private fun DiffBlockView(
 @Composable
 private fun DiffLineRow(
     line: ReviewDiffLine,
+    minWidth: Dp,
     addBg: Color,
     addFg: Color,
     delBg: Color,
@@ -705,7 +705,7 @@ private fun DiffLineRow(
     }
     Row(
         Modifier
-            .fillMaxWidth()
+            .widthIn(min = minWidth)
             .background(bg)
             .padding(horizontal = 6.dp, vertical = 1.dp),
         verticalAlignment = Alignment.Top,

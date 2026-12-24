@@ -28,7 +28,12 @@ internal interface IntentDispatchTarget {
     fun openVaultAndPath(vaultPath: String, notePath: String, heading: String?, persistPreference: Boolean): Job
     fun openExternalPreview(fileName: String, text: String): Job
     fun showNotice(message: String)
-    fun onPersistedVault(vaultPath: String)
+}
+
+private sealed interface ExternalIntentAction {
+    data class Notice(val messageRes: Int) : ExternalIntentAction
+    data class OpenKnownVault(val vault: String, val note: String) : ExternalIntentAction
+    data class OpenPreview(val fileName: String, val text: String) : ExternalIntentAction
 }
 
 /**
@@ -79,6 +84,20 @@ internal object IntentRouter {
         }
     }
 
+    private fun readBoundedUtf8(input: java.io.InputStream): String {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            output.write(buffer, 0, read)
+            if (output.size() > MAX_PREVIEW_BYTES) {
+                throw IllegalStateException("preview.too_large")
+            }
+        }
+        return output.toByteArray().toString(Charsets.UTF_8)
+    }
+
     fun handleExternalIntent(
         context: Context,
         scope: CoroutineScope,
@@ -87,104 +106,81 @@ internal object IntentRouter {
         target: IntentDispatchTarget,
     ): Job? {
         val uri = intent.data ?: return null
-        val physical = resolvePhysicalPath(context, uri)
-        if (physical != null) {
-            val file = File(physical)
-            if (isAppPrivatePath(context, file)) {
-                target.showNotice(context.getString(R.string.error_permission_denied))
-                return null
-            }
-            if (file.isFile && (hasAccess || uri.scheme != "content")) {
-                if (ReadableFile.fromPath(file.name) == null) {
-                    target.showNotice(context.getString(R.string.preview_error))
-                    return null
-                }
-                if (!hasAccess) {
-                    target.showNotice(context.getString(R.string.error_permission_denied))
-                    return null
-                }
-                val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return null
-                val known = target.currentVaultPath ?: target.savedVaultPath
-                val knownRoot = known?.let { runCatching { File(it).canonicalPath }.getOrNull() }
-                val vault: String
-                val note: String
-                val mode: String
-                val persistPreference: Boolean
-                if (knownRoot != null && canonical.startsWith(knownRoot + File.separator)) {
-                    vault = knownRoot
-                    note = canonical.removePrefix(knownRoot + File.separator)
-                    mode = "vault"
-                    persistPreference = true
-                } else {
-                    val parent = file.parentFile ?: return null
-                    if (isStorageRoot(parent)) {
-                        return scope.launch {
-                            val loaded = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    if (file.length() > MAX_PREVIEW_BYTES.toLong()) {
-                                        throw IllegalStateException("preview.too_large")
-                                    }
-                                    file.name to file.readText(Charsets.UTF_8)
-                                }.getOrNull()
-                            }
-                            if (loaded == null) {
-                                target.showNotice(context.getString(R.string.preview_error))
-                            } else {
-                                target.openExternalPreview(loaded.first, loaded.second)
-                            }
-                        }
-                    }
-                    vault = parent.absolutePath
-                    note = file.name
-                    mode = "parent_vault"
-                    persistPreference = false
-                }
-                return if (target.currentVaultPath == vault) {
-                    DebugProbes.recordExternalMode(mode)
-                    target.openNote(note.replace(File.separatorChar, '/'))
-                } else {
-                    if (persistPreference) target.onPersistedVault(vault)
-                    val job = target.startVault(
-                        vault,
-                        note.replace(File.separatorChar, '/'),
-                        persistPreference = persistPreference,
-                    )
-                    DebugProbes.recordExternalMode(mode)
-                    job
-                }
-            }
+        val knownCandidates = buildList {
+            target.currentVaultPath?.let(::add)
+            target.savedVaultPath?.let(::add)
+            addAll(target.knownShortcutVaults)
         }
         return scope.launch {
-            val loaded = withContext(Dispatchers.IO) {
-                runCatching {
+            val action = withContext(Dispatchers.IO) {
+                val physical = resolvePhysicalPath(context, uri)
+                if (physical != null) {
+                    val file = File(physical)
+                    if (isAppPrivatePath(context, file)) {
+                        return@withContext ExternalIntentAction.Notice(R.string.error_permission_denied)
+                    }
+                    if (file.isFile && (hasAccess || uri.scheme != "content")) {
+                        if (ReadableFile.fromPath(file.name) == null) {
+                            return@withContext ExternalIntentAction.Notice(R.string.preview_error)
+                        }
+                        if (!hasAccess) {
+                            return@withContext ExternalIntentAction.Notice(R.string.error_permission_denied)
+                        }
+                        val canonical = runCatching { file.canonicalPath }.getOrNull()
+                            ?: return@withContext ExternalIntentAction.Notice(R.string.preview_error)
+                        val matchedVault = knownCandidates
+                            .asSequence()
+                            .mapNotNull { candidate -> runCatching { File(candidate).canonicalPath }.getOrNull() }
+                            .distinct()
+                            .firstOrNull { root -> canonical.startsWith(root + File.separator) }
+                        if (matchedVault != null) {
+                            val note = canonical.removePrefix(matchedVault + File.separator)
+                                .replace(File.separatorChar, '/')
+                            return@withContext ExternalIntentAction.OpenKnownVault(matchedVault, note)
+                        }
+                        // 已知库外的独立外部文件严格走只读预览，不扫描父目录。
+                        val loaded = runCatching {
+                            if (file.length() > MAX_PREVIEW_BYTES.toLong()) {
+                                throw IllegalStateException("preview.too_large")
+                            }
+                            file.inputStream().use { input -> file.name to readBoundedUtf8(input) }
+                        }.getOrNull()
+                        return@withContext if (loaded == null) {
+                            ExternalIntentAction.Notice(R.string.preview_error)
+                        } else {
+                            ExternalIntentAction.OpenPreview(loaded.first, loaded.second)
+                        }
+                    }
+                }
+                val loaded = runCatching {
                     val name = displayName(context, uri) ?: uri.path?.substringAfterLast('/') ?: "Preview.md"
                     require(ReadableFile.fromPath(name) != null)
                     val stream = context.contentResolver.openInputStream(uri)
                         ?: throw IllegalStateException("preview.unreadable")
-                    stream.use { input ->
-                        val output = ByteArrayOutputStream()
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            if (output.size() > MAX_PREVIEW_BYTES) {
-                                throw IllegalStateException("preview.too_large")
-                            }
-                        }
-                        name to output.toByteArray().toString(Charsets.UTF_8)
-                    }
+                    stream.use { input -> name to readBoundedUtf8(input) }
                 }.getOrNull()
-            }
-            if (loaded == null) {
-                target.showNotice(
-                    context.getString(
+                if (loaded == null) {
+                    ExternalIntentAction.Notice(
                         if (!hasAccess && uri.scheme != "content") R.string.error_permission_denied
                         else R.string.preview_error,
-                    ),
-                )
-            } else {
-                target.openExternalPreview(loaded.first, loaded.second)
+                    )
+                } else {
+                    ExternalIntentAction.OpenPreview(loaded.first, loaded.second)
+                }
+            }
+            when (action) {
+                is ExternalIntentAction.Notice -> target.showNotice(context.getString(action.messageRes))
+                is ExternalIntentAction.OpenKnownVault -> {
+                    DebugProbes.recordExternalMode("vault")
+                    if (target.currentVaultPath == action.vault) {
+                        target.openNote(action.note).join()
+                    } else {
+                        target.startVault(action.vault, action.note, persistPreference = true)?.join()
+                    }
+                }
+                is ExternalIntentAction.OpenPreview -> {
+                    target.openExternalPreview(action.fileName, action.text).join()
+                }
             }
         }
     }
@@ -209,7 +205,6 @@ internal object IntentRouter {
         val persistPreference = (vault == target.currentVaultPath) ||
             (vault == target.savedVaultPath) ||
             (vault in target.knownShortcutVaults)
-        if (persistPreference) target.onPersistedVault(vault)
         return if (target.currentVaultPath == vault) {
             target.openPath(note, heading)
         } else {

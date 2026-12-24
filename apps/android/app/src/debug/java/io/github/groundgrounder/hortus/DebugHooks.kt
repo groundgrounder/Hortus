@@ -9,7 +9,8 @@ import io.github.groundgrounder.hortus.reader.DebugReadingExports
 import io.github.groundgrounder.hortus.reader.DebugSessionMetrics
 import io.github.groundgrounder.hortus.reader.model.KnowledgeTab
 import io.github.groundgrounder.hortus.reader.model.SearchTab
-import io.github.groundgrounder.hortus.reader.model.SideMode
+import io.github.groundgrounder.hortus.reader.state.SidebarSide
+import io.github.groundgrounder.hortus.reader.state.WorkspaceTool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -165,7 +166,7 @@ internal object DebugHooks {
                 viewModel.awaitKnowledgeIdle()
             }
             "close_knowledge" -> viewModel.closeKnowledge()
-            "pane" -> viewModel.toggleSidePane()
+            "pane" -> viewModel.toggleSidebar(SidebarSide.LEFT)
             "finish_edit" -> {
                 awaitEdit(activity)
                 viewModel.finishEditing()?.join()
@@ -173,13 +174,21 @@ internal object DebugHooks {
             }
             "side" -> {
                 awaitContent(activity, expectedVault, expectedNote, minSequence, openJob)
-                val mode = when (intent.getStringExtra("debug_tab")) {
-                    "outline" -> SideMode.OUTLINE
-                    "backlinks" -> SideMode.BACKLINKS
-                    "tags" -> SideMode.TAGS
-                    else -> SideMode.FILES
+                val tool = when (intent.getStringExtra("debug_tab")) {
+                    "outline" -> WorkspaceTool.OUTLINE
+                    "backlinks" -> WorkspaceTool.BACKLINKS
+                    "tags" -> WorkspaceTool.TAGS
+                    else -> WorkspaceTool.FILES
                 }
-                viewModel.selectSideMode(mode)
+                val layout = viewModel.workspaceLayout.value
+                val side = SidebarSide.entries.firstOrNull { layout[it].groupOf(tool) >= 0 } ?: SidebarSide.LEFT
+                viewModel.activateTool(side, tool)
+                when (tool) {
+                    WorkspaceTool.OUTLINE -> viewModel.openKnowledge(KnowledgeTab.OUTLINE, sheet = false)
+                    WorkspaceTool.BACKLINKS -> viewModel.openKnowledge(KnowledgeTab.BACKLINKS, sheet = false)
+                    WorkspaceTool.TAGS -> viewModel.openKnowledge(KnowledgeTab.TAGS, sheet = false)
+                    else -> Unit
+                }
                 viewModel.awaitKnowledgeIdle()
             }
             "tag" -> {

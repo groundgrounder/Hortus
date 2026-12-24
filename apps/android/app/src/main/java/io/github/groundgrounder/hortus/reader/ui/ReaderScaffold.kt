@@ -409,7 +409,7 @@ private fun PhoneWorkspace(
                 }
                 WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = true)
                 WorkspaceEditorButton(viewModel, state, edit, onToggleEdit, sourceOnly = false)
-                WorkspaceMore(viewModel, state, onPickFolder)
+                WorkspaceMore(viewModel, state, onPickFolder, showResetWorkspace = false)
             }
             HorizontalDivider(color = scheme.outlineVariant)
             detail(Modifier.weight(1f).fillMaxWidth())
@@ -479,7 +479,12 @@ private fun PhoneBottomPill(
 }
 
 @Composable
-internal fun WorkspaceMore(viewModel: ReaderViewModel, state: ReaderUiState, onPickFolder: () -> Unit) {
+internal fun WorkspaceMore(
+    viewModel: ReaderViewModel,
+    state: ReaderUiState,
+    onPickFolder: () -> Unit,
+    showResetWorkspace: Boolean = true,
+) {
     var menu by remember { mutableStateOf(false) }
     Box {
         WorkspaceButton(WorkspaceGlyph.MORE, R.string.reader_more) { menu = true }
@@ -493,7 +498,9 @@ internal fun WorkspaceMore(viewModel: ReaderViewModel, state: ReaderUiState, onP
                 menu = false
                 viewModel.pinCurrentNote()
             }
-            WorkspaceMenuItem(R.string.workspace_reset) { menu = false; viewModel.resetWorkspace() }
+            if (showResetWorkspace) {
+                WorkspaceMenuItem(R.string.workspace_reset) { menu = false; viewModel.resetWorkspace() }
+            }
             WorkspaceMenuItem(R.string.settings_title) { menu = false; viewModel.openSettings() }
         }
     }

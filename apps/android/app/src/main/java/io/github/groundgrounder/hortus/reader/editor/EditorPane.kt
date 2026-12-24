@@ -38,7 +38,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.groundgrounder.hortus.R
-import io.github.groundgrounder.hortus.core.DocumentSession
 import io.github.groundgrounder.hortus.core.MarkdownFormatAction
 import io.github.groundgrounder.hortus.core.applyMarkdownFormat
 import io.github.groundgrounder.hortus.core.model.NoteContent
@@ -121,6 +120,7 @@ internal fun EditorPane(
     val heavyMode = windowed || docMetrics.requiresWindowedEditor
     val hasLongLines = docMetrics.hasLongLines
     var latestAnalysis by remember(edit.sessionId) { mutableStateOf<EditorAnalysis?>(null) }
+    var activeAnalyzerRef by remember(edit.sessionId) { mutableStateOf<EditorAnalyzer?>(null) }
     var previewBatch by remember(edit.sessionId) { mutableStateOf<PreviewBatch?>(null) }
     val initialLocalOffset = remember(edit.sessionId) {
         val win = edit.window
@@ -280,8 +280,7 @@ internal fun EditorPane(
         scope.launch {
             try {
                 val finalReplacement = reconcileTableWithSession(
-                    viewModel = viewModel,
-                    content = content,
+                    analyzer = if (heavyMode) null else activeAnalyzerRef,
                     originalText = originalText,
                     tableRange = session.range,
                     serialized = serialized,
@@ -449,7 +448,6 @@ internal fun EditorPane(
                     return@LaunchedEffect
                 }
                 var analyzer: EditorAnalyzer? = null
-                var session: DocumentSession? = null
                 var lastAnalyzedRevision = -1L
                 var lastOutlineRevision = -1L
                 try {
@@ -460,9 +458,9 @@ internal fun EditorPane(
                             if (firstRun) {
                                 withContext(NonCancellable + Dispatchers.IO) {
                                     val document = viewModel.openEditorDocument(content)
-                                    session = document
                                     analyzer = EditorAnalyzer(document, content)
                                 }
+                                activeAnalyzerRef = analyzer
                             } else if (lastAnalyzedRevision != request.textRevision) {
                                 delay(45)
                             }
@@ -503,7 +501,8 @@ internal fun EditorPane(
                         }
                     }
                 } finally {
-                    withContext(NonCancellable + Dispatchers.IO) { session?.close() }
+                    activeAnalyzerRef = null
+                    withContext(NonCancellable + Dispatchers.IO) { analyzer?.close() }
                 }
             }
             val latestPreviewRequest by rememberUpdatedState(
@@ -793,43 +792,12 @@ internal fun EditorPane(
 }
 
 private suspend fun reconcileTableWithSession(
-    viewModel: ReaderViewModel,
-    content: NoteContent,
+    analyzer: EditorAnalyzer?,
     originalText: String,
     tableRange: SourceRange,
     serialized: String,
 ): String = withContext(Dispatchers.IO) {
-    val candidate = originalText.replaceRange(tableRange.start, tableRange.end, serialized)
-    val tempSession = try {
-        viewModel.openEditorDocument(content)
-    } catch (failure: Exception) {
-        if (failure is CancellationException) throw failure
-        null
-    } ?: return@withContext serialized
-    try {
-        val initial = tempSession.initial().text.orEmpty()
-        if (initial != candidate) {
-            val (diffRange, diffValue) = EditorCommands.difference(initial, candidate)
-            tempSession.replace(diffRange.start.toULong(), diffRange.length.toULong(), diffValue)
-        }
-        val patch = tempSession.alignTable(tableRange.start.toULong()) ?: return@withContext serialized
-        val patchStart = patch.start.toInt()
-        val patchEnd = (patch.start + patch.length).toInt()
-        val expectedEnd = tableRange.start + serialized.length
-        if (patchStart == tableRange.start && patchEnd >= expectedEnd && patchEnd <= candidate.length) {
-            val alignedFull = candidate.replaceRange(patchStart, patchEnd, patch.replacement)
-            val sliceEnd = (expectedEnd + (alignedFull.length - candidate.length))
-                .coerceIn(tableRange.start, alignedFull.length)
-            alignedFull.substring(tableRange.start, sliceEnd)
-        } else {
-            serialized
-        }
-    } catch (failure: Exception) {
-        if (failure is CancellationException) throw failure
-        serialized
-    } finally {
-        tempSession.close()
-    }
+    analyzer?.alignTableSlice(originalText, tableRange, serialized) ?: serialized
 }
 
 @Composable

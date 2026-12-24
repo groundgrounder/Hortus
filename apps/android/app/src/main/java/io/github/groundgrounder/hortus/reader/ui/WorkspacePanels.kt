@@ -186,7 +186,7 @@ internal fun WorkspaceEmpty(label: Int) {
 
 @Composable
 private fun SidebarSearch(viewModel: ReaderViewModel, closeDrawer: (() -> Unit)?) {
-    val search by viewModel.searchState.collectAsStateWithLifecycle()
+    val search by viewModel.sidebarSearchState.collectAsStateWithLifecycle()
     val palette = readerPalette()
     val scheme = MaterialTheme.colorScheme
     val hint = stringResource(R.string.search_hint)
@@ -211,7 +211,7 @@ private fun SidebarSearch(viewModel: ReaderViewModel, closeDrawer: (() -> Unit)?
             WorkspaceIcon(WorkspaceGlyph.SEARCH, Modifier.size(15.dp), scheme.onSurfaceVariant)
             BasicTextField(
                 value = search.query,
-                onValueChange = viewModel::setSearchQuery,
+                onValueChange = viewModel::setSidebarSearchQuery,
                 singleLine = true,
                 modifier = Modifier.weight(1f).semantics { contentDescription = hint },
                 textStyle = MaterialTheme.typography.bodySmall.copy(color = scheme.onSurface),
@@ -227,7 +227,7 @@ private fun SidebarSearch(viewModel: ReaderViewModel, closeDrawer: (() -> Unit)?
             )
             if (search.query.isNotEmpty()) {
                 WorkspaceButton(WorkspaceGlyph.CLOSE, R.string.search_clear, Modifier.size(22.dp)) {
-                    viewModel.setSearchQuery("")
+                    viewModel.setSidebarSearchQuery("")
                 }
             }
         }

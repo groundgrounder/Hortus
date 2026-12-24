@@ -51,8 +51,6 @@ internal enum class KnowledgeTab { OUTLINE, BACKLINKS, TAGS, CHANGES }
 
 internal enum class SearchTab { QUICK, FULL }
 
-internal enum class SideMode { FILES, OUTLINE, BACKLINKS, TAGS }
-
 internal data class SearchState(
     val open: Boolean = false,
     val tab: SearchTab = SearchTab.QUICK,

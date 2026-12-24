@@ -90,7 +90,9 @@ internal fun FileTreeList(
         }
     }
     Column(modifier.fillMaxSize()) {
-        val headerTitle = if (showHeader) vaultName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.side_files) else null
+        val headerTitle = if (showHeader || onSwitchFolder != null) {
+            vaultName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.side_files)
+        } else null
         PanelHeader(
             labelText = headerTitle,
             onLabelClick = onSwitchFolder,

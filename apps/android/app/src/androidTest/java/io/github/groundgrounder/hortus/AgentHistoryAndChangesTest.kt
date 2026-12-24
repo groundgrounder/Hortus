@@ -383,7 +383,7 @@ class AgentHistoryAndChangesTest {
                 }
             }
 
-            // Select Anchor.md and verify 2 hunks + all 3 line stats loaded.
+            // Select Anchor.md and verify 2 hunks + on-demand lineStats (Keep.md must NOT be scanned eagerly).
             activity.onActivity { it.viewModel.changesController.selectEntry("Anchor.md") }
             await({
                 val s = activity.sample { changesController.state.value }
@@ -393,7 +393,8 @@ class AgentHistoryAndChangesTest {
                     val state = changesController.state.value
                     state.detail?.entry?.id == "Anchor.md" &&
                         state.detail?.hunks?.size == 2 &&
-                        state.lineStats.size >= 3
+                        state.lineStats.keys.any { it.contains("|Anchor.md|") } &&
+                        state.lineStats.keys.none { it.contains("|Keep.md|") }
                 }
             }
             device.waitForIdle()
@@ -411,7 +412,12 @@ class AgentHistoryAndChangesTest {
 
             // 1) review_stale guard: modify Keep.md on disk after review, try restoring it.
             activity.onActivity { it.viewModel.changesController.selectEntry("Keep.md") }
-            await { activity.sample { changesController.state.value.detail?.entry?.id == "Keep.md" } }
+            await {
+                activity.sample {
+                    val s = changesController.state.value
+                    s.detail?.entry?.id == "Keep.md" && s.lineStats.keys.any { it.contains("|Keep.md|") }
+                }
+            }
             val keepEntry = activity.sample { changesController.state.value.selectedEntry!! }
             File(vault, "Keep.md").writeText("# Keep\nExternal edit after review\n")
             activity.onActivity { it.viewModel.changesController.requestRestoreEntry(keepEntry) }

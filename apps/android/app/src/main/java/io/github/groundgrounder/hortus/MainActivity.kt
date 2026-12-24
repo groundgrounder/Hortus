@@ -51,7 +51,6 @@ class MainActivity : ComponentActivity() {
         private set
     private var shortcutHandler: ((GlobalShortcut) -> Boolean)? = null
     private var hasAccess by mutableStateOf(false)
-    private var path by mutableStateOf("")
 
     private val settings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         refreshPermission()
@@ -78,9 +77,6 @@ class MainActivity : ComponentActivity() {
         override fun openExternalPreview(fileName: String, text: String): Job =
             viewModel.openExternalPreview(fileName, text)
         override fun showNotice(message: String) = viewModel.notice(message)
-        override fun onPersistedVault(vaultPath: String) {
-            path = vaultPath
-        }
     }
 
     @Suppress("DEPRECATION") // Receives IME insets on API 29 with edge-to-edge.
@@ -130,11 +126,11 @@ class MainActivity : ComponentActivity() {
             if (!handledExternal && !handledDebug) {
                 if (intent.getStringExtra(EXTRA_OPEN_NOTE) != null) {
                     if (intent.getStringExtra(EXTRA_OPEN_VAULT) != null || viewModel.isPreferencesLoaded) {
-                        pendingIntentJob = IntentRouter.handleOpenIntent(intent, path, dispatchTarget)
+                        pendingIntentJob = IntentRouter.handleOpenIntent(intent, "", dispatchTarget)
                     } else {
                         pendingIntentJob = lifecycleScope.launch {
                             viewModel.awaitPreferences()
-                            IntentRouter.handleOpenIntent(intent, path, dispatchTarget)?.join()
+                            IntentRouter.handleOpenIntent(intent, "", dispatchTarget)?.join()
                         }
                     }
                 }
@@ -159,7 +155,7 @@ class MainActivity : ComponentActivity() {
             false
         }
         if (!handledExternal && !DebugHooks.handlesLaunch(intent)) {
-            pendingIntentJob = IntentRouter.handleOpenIntent(intent, path, dispatchTarget)
+            pendingIntentJob = IntentRouter.handleOpenIntent(intent, "", dispatchTarget)
         }
         DebugHooks.onNewIntent(this, intent)
     }

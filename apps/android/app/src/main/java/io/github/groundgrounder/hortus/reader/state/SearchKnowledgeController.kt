@@ -23,115 +23,160 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal interface SearchBackend {
+    fun newCancel(): () -> Unit
+    suspend fun quickOpen(query: String, limit: Int): List<QuickRow>
+    suspend fun search(query: String, cancel: () -> Unit): List<io.github.groundgrounder.hortus.core.model.SearchRow>
+}
+
+private class RepositorySearchBackend(private val vaultRepository: VaultRepository?) : SearchBackend {
+    private val active = java.util.Collections.synchronizedMap(
+        java.util.IdentityHashMap<() -> Unit, SearchCancellation>(),
+    )
+    override fun newCancel(): () -> Unit {
+        val native = SearchCancellation()
+        lateinit var fn: () -> Unit
+        fn = { active.remove(fn); native.cancel() }
+        active[fn] = native
+        return fn
+    }
+    override suspend fun quickOpen(query: String, limit: Int): List<QuickRow> =
+        DebugProbes.traceMainThread("quickOpen") { checkNotNull(vaultRepository).quickOpen(query, limit) }
+    override suspend fun search(query: String, cancel: () -> Unit): List<io.github.groundgrounder.hortus.core.model.SearchRow> {
+        val native = active[cancel] ?: SearchCancellation()
+        return DebugProbes.traceMainThread("search") { checkNotNull(vaultRepository).search(query, native) }
+    }
+}
+
 /**
  * 独立管理搜索防抖取消（SearchCancellation）与大纲/反链/标签异步加载。
  */
 internal class SearchKnowledgeController(
     private val scope: CoroutineScope,
-    private val vaultRepository: VaultRepository,
-    private val documentRepository: DocumentRepository,
+    private val vaultRepository: VaultRepository?,
+    private val documentRepository: DocumentRepository?,
     private val currentContent: () -> NoteContent?,
     private val liveOutline: () -> List<io.github.groundgrounder.hortus.core.model.OutlineRow>? = { null },
+    private val searchBackend: SearchBackend = RepositorySearchBackend(vaultRepository),
+    private val nowMs: () -> Long = { SystemClock.uptimeMillis() },
 ) {
     private val _searchState = MutableStateFlow(SearchState())
     val searchState: StateFlow<SearchState> = _searchState.asStateFlow()
+
+    private val _sidebarSearchState = MutableStateFlow(SearchState(tab = SearchTab.FULL))
+    val sidebarSearchState: StateFlow<SearchState> = _sidebarSearchState.asStateFlow()
 
     private val _knowledgeState = MutableStateFlow(KnowledgeState())
     val knowledgeState: StateFlow<KnowledgeState> = _knowledgeState.asStateFlow()
 
     private var searchJob: Job? = null
-    private var searchCancellation: SearchCancellation? = null
+    private var searchCancel: (() -> Unit)? = null
+    private var sidebarSearchJob: Job? = null
+    private var sidebarSearchCancel: (() -> Unit)? = null
     private var knowledgeJob: Job? = null
     private var tagJob: Job? = null
 
     fun reset() {
         cancelAll()
         _searchState.value = SearchState()
+        _sidebarSearchState.value = SearchState(tab = SearchTab.FULL)
         _knowledgeState.value = KnowledgeState()
     }
 
     fun cancelAll() {
         searchJob?.cancel()
-        searchCancellation?.cancel()
-        searchCancellation = null
+        searchCancel?.invoke()
+        searchCancel = null
+        sidebarSearchJob?.cancel()
+        sidebarSearchCancel?.invoke()
+        sidebarSearchCancel = null
         knowledgeJob?.cancel()
         tagJob?.cancel()
     }
 
     fun showSidebarSearch() {
-        _searchState.value = _searchState.value.copy(tab = SearchTab.FULL)
-        runSearch(immediate = true)
+        _sidebarSearchState.value = _sidebarSearchState.value.copy(tab = SearchTab.FULL)
+        if (_sidebarSearchState.value.query.isNotBlank() && _sidebarSearchState.value.full.isEmpty()) {
+            runSearch(sidebar = true, immediate = true)
+        }
+    }
+
+    fun setSidebarSearchQuery(query: String) {
+        _sidebarSearchState.value = _sidebarSearchState.value.copy(query = query, tab = SearchTab.FULL)
+        runSearch(sidebar = true, immediate = false)
     }
 
     fun openSearch(isEditing: Boolean) {
         if (isEditing) return
         _searchState.value = _searchState.value.copy(open = true, tab = SearchTab.QUICK)
-        runSearch(immediate = true)
+        runSearch(sidebar = false, immediate = true)
     }
 
     fun closeSearch() {
         searchJob?.cancel()
-        searchCancellation?.cancel()
-        searchCancellation = null
+        searchCancel?.invoke()
+        searchCancel = null
         _searchState.value = _searchState.value.copy(open = false, running = false)
     }
 
     fun setSearchTab(tab: SearchTab) {
         if (_searchState.value.tab == tab) return
         _searchState.value = _searchState.value.copy(tab = tab)
-        runSearch(immediate = true)
+        runSearch(sidebar = false, immediate = true)
     }
 
     fun setSearchQuery(query: String) {
         _searchState.value = _searchState.value.copy(query = query)
-        runSearch(immediate = false)
+        runSearch(sidebar = false, immediate = false)
     }
 
-    private fun runSearch(immediate: Boolean) {
-        searchJob?.cancel()
-        searchCancellation?.cancel()
-        val prev = _searchState.value
+    private fun runSearch(sidebar: Boolean, immediate: Boolean) {
+        val target = if (sidebar) _sidebarSearchState else _searchState
+        if (sidebar) {
+            sidebarSearchJob?.cancel()
+            sidebarSearchCancel?.invoke()
+        } else {
+            searchJob?.cancel()
+            searchCancel?.invoke()
+        }
+        val prev = target.value
         val hadRunning = prev.running
         val generation = prev.generation + 1
         val query = prev.query
-        val tab = prev.tab
-        val cancellation = SearchCancellation()
-        searchCancellation = cancellation
-        _searchState.value = prev.copy(
+        val tab = if (sidebar) SearchTab.FULL else prev.tab
+        val cancel = searchBackend.newCancel()
+        if (sidebar) sidebarSearchCancel = cancel else searchCancel = cancel
+        target.value = prev.copy(
             generation = generation,
             running = tab == SearchTab.FULL && query.isNotBlank(),
             cancelled = prev.cancelled + if (hadRunning) 1 else 0,
         )
         if (tab == SearchTab.FULL && query.isBlank()) {
-            _searchState.value = _searchState.value.copy(full = emptyList(), running = false)
+            target.value = target.value.copy(full = emptyList(), running = false)
             return
         }
-        searchJob = scope.launch {
+        val job = scope.launch {
             try {
                 if (!immediate) delay(140)
-                val started = SystemClock.uptimeMillis()
+                val started = nowMs()
                 val pair = withContext(Dispatchers.IO) {
                     if (tab == SearchTab.QUICK) {
-                        DebugProbes.traceMainThread("quickOpen") {
-                            vaultRepository.quickOpen(query, 50)
-                        } to emptyList()
+                        searchBackend.quickOpen(query, 50) to emptyList()
                     } else {
-                        emptyList<QuickRow>() to DebugProbes.traceMainThread("search") {
-                            vaultRepository.search(query, cancellation)
-                        }
+                        emptyList<QuickRow>() to searchBackend.search(query, cancel)
                     }
                 }
-                val elapsedMs = SystemClock.uptimeMillis() - started
+                val elapsedMs = nowMs() - started
                 DebugProbes.recordSearchMicros(elapsedMs)
-                val latest = _searchState.value
+                val latest = target.value
                 if (generation != latest.generation || latest.tab != tab) {
-                    _searchState.value = latest.copy(
+                    target.value = latest.copy(
                         staleDiscarded = latest.staleDiscarded + 1,
                         running = false,
                     )
                     return@launch
                 }
-                _searchState.value = latest.copy(
+                target.value = latest.copy(
                     quick = pair.first,
                     full = pair.second,
                     running = false,
@@ -148,11 +193,12 @@ internal class SearchKnowledgeController(
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
-                if (generation == _searchState.value.generation) {
-                    _searchState.value = _searchState.value.copy(running = false)
+                if (generation == target.value.generation) {
+                    target.value = target.value.copy(running = false)
                 }
             }
         }
+        if (sidebar) sidebarSearchJob = job else searchJob = job
     }
 
     fun openKnowledge(tab: KnowledgeTab, tag: String? = null, sheet: Boolean = true, isEditing: Boolean = false) {
@@ -195,12 +241,12 @@ internal class SearchKnowledgeController(
                 val draftOutline = liveOutline()
                 val loaded = withContext(Dispatchers.IO) {
                     val outline = draftOutline ?: DebugProbes.traceMainThread("outline") {
-                        documentRepository.outlineRows()
+                        documentRepository?.outlineRows().orEmpty()
                     }
                     val backlinks = DebugProbes.traceMainThread("backlinks") {
-                        content?.let { vaultRepository.backlinks(it.path) }.orEmpty()
+                        content?.let { vaultRepository?.backlinks(it.path) }.orEmpty()
                     }
-                    val tags = DebugProbes.traceMainThread("tags") { vaultRepository.tags() }
+                    val tags = DebugProbes.traceMainThread("tags") { vaultRepository?.tags().orEmpty() }
                     Triple(outline, backlinks, tags)
                 }
                 if (currentContent()?.path != content?.path) return@launch
@@ -225,7 +271,7 @@ internal class SearchKnowledgeController(
         tagJob = scope.launch {
             try {
                 val notes = withContext(Dispatchers.IO) {
-                    DebugProbes.traceMainThread("tags") { vaultRepository.notesWithTag(tag) }
+                    DebugProbes.traceMainThread("tags") { vaultRepository?.notesWithTag(tag).orEmpty() }
                 }
                 if (_knowledgeState.value.selectedTag == tag) {
                     _knowledgeState.value = _knowledgeState.value.copy(tagNotes = notes)
@@ -240,6 +286,7 @@ internal class SearchKnowledgeController(
 
     suspend fun awaitSearchIdle() {
         searchJob?.join()
+        sidebarSearchJob?.join()
     }
 
     suspend fun awaitKnowledgeIdle() {

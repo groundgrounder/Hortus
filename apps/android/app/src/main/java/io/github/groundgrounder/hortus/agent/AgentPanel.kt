@@ -244,10 +244,20 @@ internal fun AgentPanel(
             contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            itemsIndexed(messages) { _, message ->
+            itemsIndexed(
+                messages,
+                key = { index, message ->
+                    val kind = if (message is AgentMessage.User) "u" else "a"
+                    "${state.activeSessionId.orEmpty()}-$index-$kind"
+                },
+            ) { index, message ->
                 when (message) {
-                    is AgentMessage.User -> UserTurnBubble(message.text, note)
-                    is AgentMessage.Assistant -> AgentReply(message, controller::resolve)
+                    is AgentMessage.User -> UserTurnBubble(message.text, message.notePath)
+                    is AgentMessage.Assistant -> AgentReply(
+                        message = message,
+                        streaming = state.busy && index == messages.lastIndex,
+                        resolve = controller::resolve,
+                    )
                 }
             }
         }
@@ -501,7 +511,11 @@ private fun AgentComposer(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AgentReply(message: AgentMessage.Assistant, resolve: (ULong, AgentApprovalDecisionInput) -> Unit) {
+private fun AgentReply(
+    message: AgentMessage.Assistant,
+    streaming: Boolean,
+    resolve: (ULong, AgentApprovalDecisionInput) -> Unit,
+) {
     var expanded by remember(message.steps.isNotEmpty()) { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
     val dark = scheme.surfaceContainerLowest.luminance() < 0.5f
@@ -522,7 +536,7 @@ private fun AgentReply(message: AgentMessage.Assistant, resolve: (ULong, AgentAp
                 }
             }
         }
-        if (message.text.isNotBlank()) AgentMarkdown(message.text)
+        if (message.text.isNotBlank()) AgentMarkdown(message.text, streaming = streaming)
         for (approval in message.approvals) {
             ApprovalCard(approval, dark, resolve)
         }

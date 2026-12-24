@@ -55,6 +55,7 @@ internal class EditorAnalyzer(
     private val session: DocumentSession,
     content: NoteContent,
 ) {
+    private val sessionLock = Any()
     private val markdown = !content.isMmd && !content.isPlainText
     private val plain = content.isPlainText
     private val extension = content.path.substringAfterLast('.').lowercase()
@@ -62,9 +63,51 @@ internal class EditorAnalyzer(
     private var text = session.initial().text.orEmpty()
     private var styleRevision: ULong? = null
     private var runs = emptyList<StyleRun>()
+    private var closed = false
 
-    fun outlineRows(): List<OutlineRow> =
+    fun close() {
+        synchronized(sessionLock) {
+            if (closed) return
+            closed = true
+            session.close()
+        }
+    }
+
+    fun alignTableSlice(originalText: String, tableRange: SourceRange, serialized: String): String {
+        val candidate = originalText.replaceRange(tableRange.start, tableRange.end, serialized)
+        return synchronized(sessionLock) {
+            if (closed) return@synchronized serialized
+            val previousText = text
+            var replaced = false
+            try {
+                if (previousText != candidate) {
+                    val (diffRange, diffValue) = EditorCommands.difference(previousText, candidate)
+                    session.replace(diffRange.start.toULong(), diffRange.length.toULong(), diffValue)
+                    replaced = true
+                }
+                val patch = session.alignTable(tableRange.start.toULong()) ?: return@synchronized serialized
+                val patchStart = patch.start.toInt()
+                val patchEnd = (patch.start + patch.length).toInt()
+                val expectedEnd = tableRange.start + serialized.length
+                if (patchStart == tableRange.start && patchEnd in expectedEnd..candidate.length) {
+                    val aligned = candidate.replaceRange(patchStart, patchEnd, patch.replacement)
+                    aligned.substring(tableRange.start, (expectedEnd + aligned.length - candidate.length).coerceIn(tableRange.start, aligned.length))
+                } else serialized
+            } catch (_: Exception) {
+                serialized
+            } finally {
+                if (replaced) runCatching {
+                    val (restoreRange, restoreValue) = EditorCommands.difference(candidate, previousText)
+                    session.replace(restoreRange.start.toULong(), restoreRange.length.toULong(), restoreValue)
+                }
+            }
+        }
+    }
+
+    fun outlineRows(): List<OutlineRow> = synchronized(sessionLock) {
+        if (closed) return@synchronized emptyList()
         session.outline().headings.map { OutlineRow(it.level.toInt(), it.title, it.start.toInt()) }
+    }
 
     fun analyze(
         next: String,
@@ -73,7 +116,8 @@ internal class EditorAnalyzer(
         bodySize: Float,
         preview: Boolean,
         heavyOverride: Boolean? = null,
-    ): EditorAnalysis {
+    ): EditorAnalysis = synchronized(sessionLock) {
+        if (closed) throw kotlinx.coroutines.CancellationException("analyzer closed")
         if (text != next) {
             val (range, replacement) = EditorCommands.difference(text, next)
             session.replace(range.start.toULong(), range.length.toULong(), replacement)
@@ -97,7 +141,7 @@ internal class EditorAnalyzer(
         if (isHeavy) {
             runs = emptyList()
             val projection = LivePreviewProjection(text, emptyList())
-            return EditorAnalysis(
+            return@synchronized EditorAnalysis(
                 text = text,
                 projection = projection,
                 plainRuns = emptyList(),
@@ -160,7 +204,7 @@ internal class EditorAnalyzer(
         }
         val images = mediaBlocks.filter { it.imagePath.isNotEmpty() }
         val tables = mediaBlocks.filter { it.columns.isNotEmpty() && it.rows > 0uL }
-        return EditorAnalysis(
+        EditorAnalysis(
             text = text,
             projection = projection,
             plainRuns = if (plain) PlainTextStyles.runs(text, language, extension) else emptyList(),

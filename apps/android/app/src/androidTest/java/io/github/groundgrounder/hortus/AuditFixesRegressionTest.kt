@@ -217,16 +217,24 @@ class AuditFixesRegressionTest {
         val previewFile = File(externalDir, "m4b-shared-${System.nanoTime()}.md").apply {
             writeText("# Shared\n\nFallback stream.\n")
         }
+        val outsideDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "and160j2-outside-${System.nanoTime()}").apply { mkdirs() }
+        val outsideFile = File(outsideDir, "Standalone.md").apply {
+            writeText("# Standalone\n\nOutside known vaults.\n")
+        }
         try {
             val notices = ArrayList<String>()
             var openedPreview: Pair<String, String>? = null
+            var startVaultCalls = 0
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
             val target = object : IntentDispatchTarget {
                 override val currentVaultPath: String? = null
                 override val savedVaultPath: String? = null
                 override val knownShortcutVaults: Set<String> = emptySet()
                 override fun openNote(path: String, heading: String?) = Job()
-                override fun startVault(vaultPath: String, notePath: String?, persistPreference: Boolean): Job? = null
+                override fun startVault(vaultPath: String, notePath: String?, persistPreference: Boolean): Job? {
+                    startVaultCalls += 1
+                    return null
+                }
                 override fun openPath(path: String, heading: String?): Job? = null
                 override fun openVaultAndPath(vaultPath: String, notePath: String, heading: String?, persistPreference: Boolean) = Job()
                 override fun openExternalPreview(fileName: String, text: String): Job {
@@ -234,7 +242,6 @@ class AuditFixesRegressionTest {
                     return Job().apply { complete() }
                 }
                 override fun showNotice(message: String) { notices.add(message) }
-                override fun onPersistedVault(vaultPath: String) = Unit
             }
             val privateIntent = Intent(Intent.ACTION_VIEW, Uri.fromFile(privateFile))
             val privateJob = IntentRouter.handleExternalIntent(context, scope, privateIntent, hasAccess = true, target = target)
@@ -242,6 +249,14 @@ class AuditFixesRegressionTest {
             assertNull("private filesDir URI must never open preview", openedPreview)
             assertTrue("private filesDir URI must emit denial notice", notices.isNotEmpty())
 
+            val outsideIntent = Intent(Intent.ACTION_VIEW, Uri.fromFile(outsideFile))
+            val outsideJob = IntentRouter.handleExternalIntent(context, scope, outsideIntent, hasAccess = true, target = target)
+            outsideJob?.join()
+            assertEquals("standalone file outside known vaults must not scan parent as vault", 0, startVaultCalls)
+            assertEquals("Standalone.md", openedPreview?.first)
+            assertTrue(openedPreview?.second.orEmpty().contains("Outside known vaults"))
+
+            openedPreview = null
             val contentUri = Uri.parse("content://${context.packageName}.debugpreview/${previewFile.name}")
             val contentIntent = Intent(Intent.ACTION_VIEW, contentUri)
             val contentJob = IntentRouter.handleExternalIntent(context, scope, contentIntent, hasAccess = false, target = target)
@@ -258,6 +273,7 @@ class AuditFixesRegressionTest {
         } finally {
             privateFile.delete()
             previewFile.delete()
+            outsideDir.deleteRecursively()
         }
     }
 

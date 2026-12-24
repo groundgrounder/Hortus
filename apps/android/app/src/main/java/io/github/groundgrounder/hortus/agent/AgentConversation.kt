@@ -51,7 +51,7 @@ internal fun decodeAgentTranscript(json: String?): DecodedAgentTranscript {
                     continue
                 }
                 flushPendingSteps()
-                messages.add(AgentMessage.User(text))
+                messages.add(AgentMessage.User(text, obj["note_path"] as? String))
                 if (text.isNotBlank()) apiMessages.add(ApiHistoryMessageInfo.User(text))
             }
             kind == "assistant" -> {
@@ -79,12 +79,10 @@ internal fun decodeAgentTranscript(json: String?): DecodedAgentTranscript {
                 val tracePayload = swiftPayload(obj, "traceGroup")
                 when {
                     userPayload != null -> {
-                        val text = userPayload["text"] as? String ?: run {
-                            skippedMalformed = true
-                            continue
-                        }
+                        val text = userPayload["text"] as? String ?: run { skippedMalformed = true; continue }
                         flushPendingSteps()
-                        messages.add(AgentMessage.User(text))
+                        val notePath = (userPayload["note_path"] as? String) ?: (userPayload["notePath"] as? String)
+                        messages.add(AgentMessage.User(text, notePath))
                         if (text.isNotBlank()) apiMessages.add(ApiHistoryMessageInfo.User(text))
                     }
                     assistantPayload != null -> {
@@ -126,49 +124,31 @@ private fun swiftPayload(obj: Map<*, *>, key: String): Map<*, *>? {
     return (outer["_0"] as? Map<*, *>) ?: outer
 }
 
-private fun decodeTraceSteps(
-    rawSteps: List<*>,
-    target: MutableList<AgentStep>,
-    nextId: () -> ULong,
-): Boolean {
+private fun decodeToolStep(step: Map<*, *>, nextId: () -> ULong): AgentStep.Tool {
+    val inputSummary = (step["input_summary"] as? String) ?: (step["inputSummary"] as? String) ?: ""
+    return AgentStep.Tool(
+        id = nextId(),
+        kind = step["kind"] as? String ?: "",
+        title = step["title"] as? String ?: "",
+        status = step["status"] as? String ?: "",
+        output = step["output"] as? String ?: "",
+        inputSummary = inputSummary,
+    )
+}
+
+private fun decodeTraceSteps(rawSteps: List<*>, target: MutableList<AgentStep>, nextId: () -> ULong): Boolean {
     var skipped = false
     for (rawStep in rawSteps) {
-        val step = rawStep as? Map<*, *> ?: run {
-            skipped = true
-            continue
-        }
-        val stepKind = step["step_kind"] as? String
-        when (stepKind) {
-            "thought" -> {
-                val text = step["text"] as? String ?: run {
-                    skipped = true
-                    continue
-                }
-                if (text.isNotEmpty()) target.add(AgentStep.Thought(text))
-            }
-            "tool" -> {
-                val title = step["title"] as? String ?: ""
-                val status = step["status"] as? String ?: ""
-                val output = step["output"] as? String ?: ""
-                target.add(AgentStep.Tool(id = nextId(), kind = "", title = title, status = status, output = output))
-            }
+        val step = rawStep as? Map<*, *> ?: run { skipped = true; continue }
+        when (step["step_kind"] as? String) {
+            "thought" -> (step["text"] as? String)?.let { if (it.isNotEmpty()) target.add(AgentStep.Thought(it)) } ?: run { skipped = true }
+            "tool" -> target.add(decodeToolStep(step, nextId))
             null -> {
                 val thought = swiftPayload(step, "thought")
                 val tool = swiftPayload(step, "tool")
                 when {
-                    thought != null -> {
-                        val text = thought["text"] as? String ?: run {
-                            skipped = true
-                            continue
-                        }
-                        if (text.isNotEmpty()) target.add(AgentStep.Thought(text))
-                    }
-                    tool != null -> {
-                        val title = tool["title"] as? String ?: ""
-                        val status = tool["status"] as? String ?: ""
-                        val output = tool["output"] as? String ?: ""
-                        target.add(AgentStep.Tool(id = nextId(), kind = "", title = title, status = status, output = output))
-                    }
+                    thought != null -> (thought["text"] as? String)?.let { if (it.isNotEmpty()) target.add(AgentStep.Thought(it)) } ?: run { skipped = true }
+                    tool != null -> target.add(decodeToolStep(tool, nextId))
                     else -> skipped = true
                 }
             }
@@ -179,7 +159,23 @@ private fun decodeTraceSteps(
 }
 
 internal data class AgentConversation(val items: List<AgentMessage> = emptyList()) {
-    fun send(text: String) = copy(items = items + AgentMessage.User(text) + AgentMessage.Assistant())
+    fun send(text: String, notePath: String? = null) =
+        copy(items = items + AgentMessage.User(text, notePath) + AgentMessage.Assistant())
+
+    fun applyDeltas(events: List<ApiAgentEventInfo>): AgentConversation {
+        if (events.isEmpty()) return this
+        val current = items.lastOrNull() as? AgentMessage.Assistant ?: return this
+        val text = StringBuilder(current.text)
+        val thought = StringBuilder()
+        for (event in events) when (event) {
+            is ApiAgentEventInfo.TextDelta -> text.append(event.text)
+            is ApiAgentEventInfo.ThoughtDelta -> thought.append(event.text)
+            else -> Unit
+        }
+        val next = if (thought.isEmpty()) current.copy(text = text.toString())
+        else current.withThought(thought.toString()).copy(text = text.toString())
+        return if (next == current) this else copy(items = items.dropLast(1) + next)
+    }
 
     fun update(event: ApiAgentEventInfo): AgentConversation {
         val current = items.lastOrNull() as? AgentMessage.Assistant ?: return this
@@ -207,15 +203,18 @@ internal data class AgentConversation(val items: List<AgentMessage> = emptyList(
     fun transcript(): String = ConfigJson.write(
         mapOf("version" to 1, "items" to items.flatMap { message ->
             when (message) {
-                is AgentMessage.User -> listOf(mapOf("kind" to "user", "text" to message.text))
+                is AgentMessage.User -> listOf(
+                    if (message.notePath == null) mapOf("kind" to "user", "text" to message.text)
+                    else mapOf("kind" to "user", "text" to message.text, "note_path" to message.notePath),
+                )
                 is AgentMessage.Assistant -> buildList {
                     if (message.steps.isNotEmpty()) {
                         add(mapOf("kind" to "trace_group", "steps" to message.steps.map { step ->
                             when (step) {
                                 is AgentStep.Thought -> mapOf("step_kind" to "thought", "text" to step.text)
                                 is AgentStep.Tool -> mapOf(
-                                    "step_kind" to "tool", "title" to step.title,
-                                    "status" to step.status, "output" to step.output,
+                                    "step_kind" to "tool", "kind" to step.kind, "title" to step.title,
+                                    "status" to step.status, "output" to step.output, "input_summary" to step.inputSummary,
                                 )
                             }
                         }))
@@ -228,7 +227,7 @@ internal data class AgentConversation(val items: List<AgentMessage> = emptyList(
 }
 
 internal sealed interface AgentMessage {
-    data class User(val text: String) : AgentMessage
+    data class User(val text: String, val notePath: String? = null) : AgentMessage
 
     data class Assistant(
         val text: String = "",

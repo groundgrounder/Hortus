@@ -4,6 +4,7 @@ package io.github.groundgrounder.hortus.reader.editor
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.reader.ui.scanYamlFrontmatter
 
 internal data class FrontmatterBlock(
     val openingLine: Int,
@@ -36,7 +37,6 @@ internal data class CalloutBlock(
     val lines: IntRange,
 )
 
-private val frontmatterKeyRegex = Regex("""^[^#\s:\-][^:\r\n]*:(?:[ \t]|$)""")
 private val openingFenceRegex = Regex("""^([ \t]{0,3})(`{3,}|~{3,})([^\r\n]*)$""")
 private val calloutHeaderRegex = Regex("""^[ \t]{0,3}>[ \t]*\[!([a-zA-Z-]+)\][+-]?[ \t]*""")
 private val quotePrefixRegex = Regex("""^[ \t]{0,3}>""")
@@ -47,34 +47,25 @@ private val quotePrefixRegex = Regex("""^[ \t]{0,3}>""")
  */
 internal fun parseFrontmatterBlock(text: String, projection: LivePreviewProjection): FrontmatterBlock? {
     if (!text.startsWith("---\n") && !text.startsWith("---\r\n")) return null
-    var closingLine = -1
-    var propertyCount = 0
-    for (line in 1 until projection.lineCount) {
-        val content = projection.lineContent(line)
-        val raw = text.substring(content.start, content.end)
-        val trimmed = raw.trimEnd(' ', '\t')
-        if (trimmed == "---" || trimmed == "...") {
-            closingLine = line
-            break
-        }
-        val first = raw.firstOrNull()
-        if (first == null || first == ' ' || first == '\t' || first == '#') continue
-        if (raw.startsWith("- ")) continue
-        if (frontmatterKeyRegex.containsMatchIn(raw)) {
-            propertyCount++
-        }
-    }
-    if (closingLine < 1) return null
+    val scan = scanYamlFrontmatter(
+        lineCount = projection.lineCount,
+        lineAt = { line ->
+            val content = projection.lineContent(line)
+            text.substring(content.start, content.end)
+        },
+        requireOpeningFence = true,
+        requireClosingFence = true,
+    ) ?: return null
     val start = projection.lineRange(0).start
-    val fullEnd = projection.lineRange(closingLine).end
+    val fullEnd = projection.lineRange(scan.closingLine).end
     val bodyStart = projection.lineRange(1).start
-    val bodyEnd = projection.lineRange(closingLine).start
+    val bodyEnd = projection.lineRange(scan.closingLine).start
     return FrontmatterBlock(
-        openingLine = 0,
-        closingLine = closingLine,
+        openingLine = scan.openingLine,
+        closingLine = scan.closingLine,
         fullRange = SourceRange(start, fullEnd),
         contentRange = SourceRange(bodyStart, bodyEnd.coerceAtLeast(bodyStart)),
-        propertyCount = propertyCount,
+        propertyCount = scan.propertyCount,
     )
 }
 

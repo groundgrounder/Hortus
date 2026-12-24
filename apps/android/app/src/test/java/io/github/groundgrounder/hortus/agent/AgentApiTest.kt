@@ -119,7 +119,14 @@ class AgentApiTest {
         assertEquals(
             listOf(
                 mapOf("step_kind" to "thought", "text" to "Consider this"),
-                mapOf("step_kind" to "tool", "title" to "write_note", "status" to "completed", "output" to "output"),
+                mapOf(
+                    "step_kind" to "tool",
+                    "kind" to "write_note",
+                    "title" to "write_note",
+                    "status" to "completed",
+                    "output" to "output",
+                    "input_summary" to "summary",
+                ),
             ),
             items[1]["steps"],
         )

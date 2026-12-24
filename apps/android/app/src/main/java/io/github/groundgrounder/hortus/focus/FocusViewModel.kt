@@ -89,7 +89,7 @@ internal class FocusViewModel(application: Application) : AndroidViewModel(appli
         DebugProbes.recordFocusCollapsed(next)
         DebugProbes.writeFocusDebug(getApplication())
         viewModelScope.launch {
-            services.rememberCollapsed(currentPayload.vaultPath, currentPayload.notePath, currentPayload.ordinal, next)
+            services.diagramService.rememberCollapsed(currentPayload.vaultPath, currentPayload.notePath, currentPayload.ordinal, next)
         }
         loadScene(currentPayload, dark, next)
     }
@@ -104,7 +104,7 @@ internal class FocusViewModel(application: Application) : AndroidViewModel(appli
     private fun loadScene(payload: FocusPayload, dark: Boolean, collapsed: List<String>) {
         viewModelScope.launch {
             try {
-                val rendered = services.renderDiagram(
+                val rendered = services.diagramService.renderDiagramRaw(
                     documentKey = payload.documentKey,
                     engineText = payload.engineText,
                     mmd = payload.mmd,
@@ -143,7 +143,7 @@ internal class FocusViewModel(application: Application) : AndroidViewModel(appli
     }
 
     suspend fun loadStoredFocus() = payload?.let {
-        services.diagramFocus(it.vaultPath, it.notePath, it.ordinal)
+        services.diagramService.diagramFocus(it.vaultPath, it.notePath, it.ordinal)
     }
 
     suspend fun resolveVaultLink(target: String): String? {
@@ -156,7 +156,7 @@ internal class FocusViewModel(application: Application) : AndroidViewModel(appli
         val value = _uiState.value.scene ?: throw IllegalStateException("diagram unavailable")
         val collapsed = _uiState.value.collapsed
         return when (format) {
-            DiagramExportFormat.Svg -> services.renderSvg(
+            DiagramExportFormat.Svg -> services.diagramService.renderSvg(
                 engineText = currentPayload.engineText,
                 mmd = currentPayload.mmd,
                 ordinal = currentPayload.ordinal,
@@ -173,7 +173,7 @@ internal class FocusViewModel(application: Application) : AndroidViewModel(appli
         val value = payload ?: return
         val scale = viewportScale
         if (scale <= 0f) return
-        services.persistDiagramFocusAsync(
+        services.diagramService.persistDiagramFocusAsync(
             vaultPath = value.vaultPath,
             note = value.notePath,
             block = value.ordinal,

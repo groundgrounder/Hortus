@@ -9,7 +9,9 @@ import io.github.groundgrounder.hortus.reader.ui.extractFencedCodeMeta
 import io.github.groundgrounder.hortus.reader.ui.formatFriendlyFolderPath
 import io.github.groundgrounder.hortus.reader.ui.isConfigDataFile
 import io.github.groundgrounder.hortus.reader.ui.parseFrontmatterProperties
+import io.github.groundgrounder.hortus.ui.DarkColors
 import io.github.groundgrounder.hortus.ui.HortusPaletteTokens
+import io.github.groundgrounder.hortus.ui.LightColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -189,40 +191,40 @@ class And160HUiPolishTest {
 
     @Test
     fun semanticPaletteMeetsWcagAaContrastThreshold() {
-        // Light surfaces vs primary/secondary/muted inks and accent
         val lightSurfaces = listOf(
-            "paper" to HortusPaletteTokens.lightPaper,
-            "chrome" to HortusPaletteTokens.lightChrome,
-            "surfaceContainer" to HortusPaletteTokens.lightSurfaceContainer,
-            "surfaceHigh" to HortusPaletteTokens.lightSurfaceHigh,
+            "surface" to LightColors.surface,
+            "surfaceContainerLow" to LightColors.surfaceContainerLow,
+            "surfaceContainer" to LightColors.surfaceContainer,
+            "surfaceContainerHigh" to LightColors.surfaceContainerHigh,
         )
         for ((name, bg) in lightSurfaces) {
-            assertContrast("lightInk on $name", HortusPaletteTokens.lightInk, bg, 4.5)
-            assertContrast("lightInkSecondary on $name", HortusPaletteTokens.lightInkSecondary, bg, 4.5)
-            assertContrast("lightInkMuted on $name", HortusPaletteTokens.lightInkMuted, bg, 4.5)
-            assertContrast("lightPrimary on $name", HortusPaletteTokens.lightPrimary, bg, 4.5)
+            assertContrast("light onBackground on $name", LightColors.onBackground, bg, 4.5)
+            assertContrast("light onSurface on $name", LightColors.onSurface, bg, 4.5)
+            assertContrast("light onSurfaceVariant on $name", LightColors.onSurfaceVariant, bg, 4.5)
+            assertContrast("light primary on $name", LightColors.primary, bg, 4.5)
         }
-        assertContrast("white on lightPrimary", Color.White, HortusPaletteTokens.lightPrimary, 4.5)
-        assertContrast("lightDanger on paper", HortusPaletteTokens.lightDanger, HortusPaletteTokens.lightPaper, 4.5)
-        assertContrast("lightSuccess on paper", HortusPaletteTokens.lightSuccess, HortusPaletteTokens.lightPaper, 4.5)
-        assertContrast("lightAmber on paper", HortusPaletteTokens.lightAmber, HortusPaletteTokens.lightPaper, 4.5)
+        assertContrast("onPrimary on light primary", LightColors.onPrimary, LightColors.primary, 4.5)
+        assertContrast("lightDanger on surface", HortusPaletteTokens.lightDanger, LightColors.surface, 4.5)
+        assertContrast("lightSuccess on surface", HortusPaletteTokens.lightSuccess, LightColors.surface, 4.5)
+        assertContrast("lightAmber on surface", HortusPaletteTokens.lightAmber, LightColors.surface, 4.5)
+        assertContrast("lightInfo on surface", HortusPaletteTokens.lightInfo, LightColors.surface, 4.5)
 
-        // Dark surfaces vs primary/secondary/muted inks and accent
         val darkSurfaces = listOf(
-            "paper" to HortusPaletteTokens.darkPaper,
-            "chrome" to HortusPaletteTokens.darkChrome,
-            "surfaceContainer" to HortusPaletteTokens.darkSurfaceContainer,
-            "surfaceHigh" to HortusPaletteTokens.darkSurfaceHigh,
+            "surface" to DarkColors.surface,
+            "surfaceContainerLow" to DarkColors.surfaceContainerLow,
+            "surfaceContainer" to DarkColors.surfaceContainer,
+            "surfaceContainerHigh" to DarkColors.surfaceContainerHigh,
         )
         for ((name, bg) in darkSurfaces) {
-            assertContrast("darkInk on $name", HortusPaletteTokens.darkInk, bg, 4.5)
-            assertContrast("darkInkSecondary on $name", HortusPaletteTokens.darkInkSecondary, bg, 4.5)
-            assertContrast("darkInkMuted on $name", HortusPaletteTokens.darkInkMuted, bg, 4.5)
-            assertContrast("darkPrimary on $name", HortusPaletteTokens.darkPrimary, bg, 4.5)
+            assertContrast("dark onBackground on $name", DarkColors.onBackground, bg, 4.5)
+            assertContrast("dark onSurface on $name", DarkColors.onSurface, bg, 4.5)
+            assertContrast("dark onSurfaceVariant on $name", DarkColors.onSurfaceVariant, bg, 4.5)
+            assertContrast("dark primary on $name", DarkColors.primary, bg, 4.5)
         }
-        assertContrast("darkDanger on paper", HortusPaletteTokens.darkDanger, HortusPaletteTokens.darkPaper, 4.5)
-        assertContrast("darkSuccess on paper", HortusPaletteTokens.darkSuccess, HortusPaletteTokens.darkPaper, 4.5)
-        assertContrast("darkAmber on paper", HortusPaletteTokens.darkAmber, HortusPaletteTokens.darkPaper, 4.5)
+        assertContrast("darkDanger on surface", HortusPaletteTokens.darkDanger, DarkColors.surface, 4.5)
+        assertContrast("darkSuccess on surface", HortusPaletteTokens.darkSuccess, DarkColors.surface, 4.5)
+        assertContrast("darkAmber on surface", HortusPaletteTokens.darkAmber, DarkColors.surface, 4.5)
+        assertContrast("darkInfo on surface", HortusPaletteTokens.darkInfo, DarkColors.surface, 4.5)
     }
 
     private fun assertContrast(label: String, fg: Color, bg: Color, minRatio: Double) {

@@ -35,7 +35,6 @@ import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.model.ScrollTarget
 import io.github.groundgrounder.hortus.reader.model.SearchState
 import io.github.groundgrounder.hortus.reader.model.SearchTab
-import io.github.groundgrounder.hortus.reader.model.SideMode
 import io.github.groundgrounder.hortus.reader.model.selectRollbackStagingDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +48,17 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
+
+internal fun evictHiddenPaneContents(
+    contents: Map<String, NoteContent>,
+    visiblePaths: Set<String>,
+    dirtyEditorPath: String?,
+): Map<String, NoteContent> {
+    if (contents.isEmpty()) return contents
+    val keep = if (dirtyEditorPath != null) visiblePaths + dirtyEditorPath else visiblePaths
+    val retained = contents.filterKeys { it in keep }
+    return if (retained.size == contents.size) contents else retained
+}
 
 /**
  * 阅读与轻编辑主 ViewModel：跨配置变更存活，协调 VaultRepository、DocumentRepository、
@@ -99,12 +109,6 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     private val _readerState = MutableStateFlow(ReaderUiState())
     val readerState: StateFlow<ReaderUiState> = _readerState.asStateFlow()
 
-    private val _sidePaneOpen = MutableStateFlow(true)
-    val sidePaneOpen: StateFlow<Boolean> = _sidePaneOpen.asStateFlow()
-
-    private val _sideMode = MutableStateFlow(SideMode.FILES)
-    val sideMode: StateFlow<SideMode> = _sideMode.asStateFlow()
-
     private val _settingsOpen = MutableStateFlow(false)
     val settingsOpen: StateFlow<Boolean> = _settingsOpen.asStateFlow()
     var agentSettingsFirst = false
@@ -148,14 +152,13 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             val layout = withContext(Dispatchers.IO) { layoutRepository.read() }
             if (!layoutUserChanged) {
                 _workspaceLayout.value = layout
-                _sidePaneOpen.value = layout.left.visible
             }
         }
         viewModelScope.launch {
             readerState.collect { state ->
                 val content = state.content ?: return@collect
                 if (!content.externalPreview && _documentPanes.value.panes.any { content.path in it.tabs }) {
-                    _paneContents.value = _paneContents.value + (content.path to content)
+                    _paneContents.value = prunePaneContents(_paneContents.value + (content.path to content))
                 }
             }
         }
@@ -219,6 +222,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         },
     )
     val searchState: StateFlow<SearchState> = searchKnowledgeController.searchState
+    val sidebarSearchState: StateFlow<SearchState> = searchKnowledgeController.sidebarSearchState
     val knowledgeState: StateFlow<KnowledgeState> = searchKnowledgeController.knowledgeState
 
     private val newNoteShortcuts = NewNoteShortcutController(
@@ -282,8 +286,6 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         settingsRepository.setReaderSpacing(spacing)
     }
 
-    fun toggleSidePane() = toggleSidebar(SidebarSide.LEFT)
-
     fun toggleSidebar(side: SidebarSide) {
         val current = _workspaceLayout.value
         updateWorkspace(current.update(side, current[side].copy(visible = !current[side].visible)))
@@ -311,13 +313,22 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     fun resetWorkspace() {
         updateWorkspace(WorkspaceLayout())
         _documentPanes.value = _documentPanes.value.reset()
+        _paneContents.value = prunePaneContents(_paneContents.value)
+    }
+
+    private fun prunePaneContents(contents: Map<String, NoteContent>): Map<String, NoteContent> {
+        val visiblePaths = _documentPanes.value.panes.mapNotNullTo(hashSetOf()) { it.active }
+        _readerState.value.content?.takeUnless { it.externalPreview }?.path?.let(visiblePaths::add)
+        val dirtyPath = if (::editorController.isInitialized && editorController.isActive && editorController.isDirty) {
+            editorController.editState.value.path
+        } else null
+        return evictHiddenPaneContents(contents, visiblePaths, dirtyPath)
     }
 
     private fun updateWorkspace(layout: WorkspaceLayout) {
         if (layout == _workspaceLayout.value) return
         layoutUserChanged = true
         _workspaceLayout.value = layout
-        _sidePaneOpen.value = layout.left.visible
         viewModelScope.launch {
             layoutWriteMutex.withLock {
                 val latest = _workspaceLayout.value
@@ -333,6 +344,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     fun moveTab(path: String, id: Int) {
         _documentPanes.value = _documentPanes.value.move(path, id)
+        _paneContents.value = prunePaneContents(_paneContents.value)
         openNote(path)
     }
 
@@ -340,6 +352,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         val next = _documentPanes.value.split(path)
         if (next != _documentPanes.value) {
             _documentPanes.value = next
+            _paneContents.value = prunePaneContents(_paneContents.value)
             openNote(path)
         }
     }
@@ -361,7 +374,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             val next = _documentPanes.value.close(path)
             if (next == _documentPanes.value) return@withLock
             _documentPanes.value = next
-            _paneContents.value = _paneContents.value - path
+            _paneContents.value = prunePaneContents(_paneContents.value - path)
             navigation.removePaths(setOf(path))
             _sourceModeByPath.value = _sourceModeByPath.value - path
             sourceAnchors.remove(path)
@@ -380,25 +393,8 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
     }
 
-    fun selectSideMode(mode: SideMode) {
-        _sideMode.value = mode
-        val tool = when (mode) {
-            SideMode.FILES -> WorkspaceTool.FILES
-            SideMode.OUTLINE -> WorkspaceTool.OUTLINE
-            SideMode.BACKLINKS -> WorkspaceTool.BACKLINKS
-            SideMode.TAGS -> WorkspaceTool.TAGS
-        }
-        val side = SidebarSide.entries.first { _workspaceLayout.value[it].groupOf(tool) >= 0 }
-        activateTool(side, tool)
-        when (mode) {
-            SideMode.OUTLINE -> searchKnowledgeController.loadKnowledge(KnowledgeTab.OUTLINE, null)
-            SideMode.BACKLINKS -> searchKnowledgeController.loadKnowledge(KnowledgeTab.BACKLINKS, null)
-            SideMode.TAGS -> searchKnowledgeController.loadKnowledge(KnowledgeTab.TAGS, null)
-            SideMode.FILES -> Unit
-        }
-    }
-
     fun showSidebarSearch() = searchKnowledgeController.showSidebarSearch()
+    fun setSidebarSearchQuery(query: String) = searchKnowledgeController.setSidebarSearchQuery(query)
     fun loadWorkspaceKnowledge() = searchKnowledgeController.loadKnowledge(
         knowledgeState.value.tab, knowledgeState.value.selectedTag,
     )
@@ -734,7 +730,6 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         persistSessionPreference = persistPreference
         searchKnowledgeController.reset()
         newNoteShortcuts.reset()
-        _sideMode.value = SideMode.FILES
         previewReturn = null
         navigation.resetForVault()
         documentRepository.cleanupExternalPreview()
@@ -925,8 +920,13 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             val target = sourceLines?.let { navigation.sourceLineTarget(content, it) }
                 ?: navigation.resolveOpenTarget(content, heading, restoreAnchor)
             val panes = _documentPanes.value
-            _documentPanes.value = if (beside) panes.openBeside(path) else panes.open(path)
-            _paneContents.value = _paneContents.value + (path to content)
+            val nextPanes = if (beside) panes.openBeside(path) else panes.open(path)
+            _documentPanes.value = nextPanes
+            val visiblePaths = nextPanes.panes.mapNotNullTo(hashSetOf()) { it.active }.apply { add(path) }
+            val dirtyPath = if (::editorController.isInitialized && editorController.isActive && editorController.isDirty) {
+                editorController.editState.value.path
+            } else null
+            _paneContents.value = evictHiddenPaneContents(_paneContents.value + (path to content), visiblePaths, dirtyPath)
             DebugProbes.recordOpenTarget(target)
             val prev = _readerState.value
             _readerState.value = prev.copy(
@@ -1086,7 +1086,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     fun renameEntry(entry: TreeEntry, name: String): Job = mutateFiles {
         val root = checkNotNull(vaultRepository.vaultRoot)
-        val temporary = withContext(Dispatchers.IO) { renameStagingDirectory(root).path }
+        val temporary = withContext(Dispatchers.IO) { rollbackStagingDirectoryOrNull(root) ?: appContext.cacheDir.path }
         val result = checkNotNull(vaultRepository.renameEntry(entry, name.trim(), temporary))
         if (result.entry.path != entry.path) {
             val transform = { path: String ->
@@ -1100,46 +1100,23 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             sourceAnchors.clear()
             sourceAnchors.putAll(renamedAnchors)
             _documentPanes.value = _documentPanes.value.replacePaths(transform)
-            _paneContents.value = _paneContents.value - (moved + result.rewrittenPaths).toSet()
+            val remainingContents = prunePaneContents(
+                _paneContents.value - (moved + result.rewrittenPaths).toSet(),
+            ).toMutableMap()
             runCatching {
                 services.withWorkspace { it.renameDiagramState(root, entry.path, result.entry.path, entry.directory) }
             }.onFailure { notice(appContext.getString(R.string.file_operation_failed)) }
             _documentPanes.value.panes.mapNotNull { it.active }
-                .filter { it != _documentPanes.value.focused.active && it !in _paneContents.value }
+                .filter { it != _documentPanes.value.focused.active && it !in remainingContents }
                 .forEach { path ->
-                    val content = documentRepository.openNote(
+                    remainingContents[path] = documentRepository.openNote(
                         root, path, syncController.resolvedWidthPx(), bodySizePx.value, activate = false,
                     )
-                    _paneContents.value = _paneContents.value + (path to content)
                 }
+            _paneContents.value = prunePaneContents(remainingContents)
             openRemainingTab()
             if (result.incompleteLinks) notice(appContext.getString(R.string.file_rename_incomplete))
         }
-    }
-
-    private fun renameStagingDirectory(vault: String): File {
-        val root = File(vault).canonicalFile.toPath()
-        for (directory in appContext.getExternalFilesDirs(null).filterNotNull()) {
-            val files = directory.canonicalFile
-            if (root.startsWith(files.toPath())) {
-                // Android may reject a rename between the app's external cache and files trees.
-                // Stage in the files tree when it lies outside the folder being renamed.
-                return if (root == files.toPath()) checkNotNull(files.parentFile) else files
-            }
-        }
-        val internal = File(appContext.dataDir.path).canonicalFile.toPath()
-        if (root.startsWith(internal)) {
-            return if (appContext.cacheDir.canonicalFile.toPath().startsWith(root)) {
-                appContext.filesDir
-            } else appContext.cacheDir
-        }
-        val device = android.system.Os.stat(root.toString()).st_dev
-        return appContext.externalCacheDirs.filterNotNull().firstOrNull { directory ->
-            runCatching {
-                !directory.canonicalFile.toPath().startsWith(root) &&
-                    android.system.Os.stat(directory.path).st_dev == device
-            }.getOrDefault(false)
-        } ?: appContext.cacheDir
     }
 
     private fun rollbackStagingDirectoryOrNull(vault: String): String? =
@@ -1192,14 +1169,14 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
                     syncController.refreshInternal()
                 }
                 val focused = _readerState.value.content?.path
-                val updated = _paneContents.value.toMutableMap()
+                val updated = prunePaneContents(_paneContents.value).toMutableMap()
                 for (path in _documentPanes.value.panes.mapNotNull { it.active }.distinct()) {
                     if (path == focused) continue
                     updated[path] = documentRepository.openNote(
                         root, path, syncController.resolvedWidthPx(), bodySizePx.value, activate = false,
                     )
                 }
-                _paneContents.value = updated
+                _paneContents.value = prunePaneContents(updated)
                 loadWorkspaceKnowledge()
             } catch (cancelled: CancellationException) {
                 throw cancelled

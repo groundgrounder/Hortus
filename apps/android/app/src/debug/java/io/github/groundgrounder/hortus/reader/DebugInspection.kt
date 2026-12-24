@@ -237,8 +237,11 @@ internal object DebugInspection {
             .put("layoutMode", DebugSessionMetrics.layoutMode)
             .put("sidePaneWidthPx", DebugSessionMetrics.sidePaneWidthPx)
             .put("detailPaneWidthPx", DebugSessionMetrics.detailPaneWidthPx)
-            .put("sidePaneOpen", viewModel.sidePaneOpen.value)
-            .put("sideMode", viewModel.sideMode.value.name.lowercase())
+            .put("sidePaneOpen", viewModel.workspaceLayout.value.left.visible)
+            .put(
+                "sideMode",
+                viewModel.workspaceLayout.value.left.groups.firstOrNull()?.active?.name?.lowercase() ?: "files",
+            )
             .put("externalOpenMode", DebugSessionMetrics.externalMode)
             .put("canEdit", viewModel.canEdit)
             .put("search", JSONObject()

@@ -9,7 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 // 克制的自然绿灰纸墨配色：以 surfaceContainerLowest 承载正文/分组卡片，surfaceContainerLow 承载侧栏与底面。
-private val LightColors = lightColorScheme(
+internal val LightColors = lightColorScheme(
     primary = Color(0xFF2B5B4A),
     onPrimary = Color(0xFFFFFFFF),
     primaryContainer = Color(0xFFDFECE5),
@@ -39,7 +39,7 @@ private val LightColors = lightColorScheme(
     onError = Color(0xFFFFFFFF),
 )
 
-private val DarkColors = darkColorScheme(
+internal val DarkColors = darkColorScheme(
     primary = Color(0xFF84C4AC),
     onPrimary = Color(0xFF0C291F),
     primaryContainer = Color(0xFF1D382F),
@@ -70,26 +70,6 @@ private val DarkColors = darkColorScheme(
 )
 
 internal object HortusPaletteTokens {
-    val lightPaper = Color(0xFFFFFFFF)
-    val lightChrome = Color(0xFFF3F5F3)
-    val lightSurfaceContainer = Color(0xFFEAEFEA)
-    val lightSurfaceHigh = Color(0xFFDFE6E1)
-    val lightInk = Color(0xFF171C19)
-    val lightInkSecondary = Color(0xFF43504A)
-    val lightInkMuted = Color(0xFF526059)
-    val lightPrimary = Color(0xFF2B5B4A)
-    val lightPrimaryContainer = Color(0xFFDFECE5)
-
-    val darkPaper = Color(0xFF121514)
-    val darkChrome = Color(0xFF181C1A)
-    val darkSurfaceContainer = Color(0xFF1E2321)
-    val darkSurfaceHigh = Color(0xFF262D2A)
-    val darkInk = Color(0xFFE6ECE9)
-    val darkInkSecondary = Color(0xFFA2B0A9)
-    val darkInkMuted = Color(0xFF93A29A)
-    val darkPrimary = Color(0xFF84C4AC)
-    val darkPrimaryContainer = Color(0xFF1D382F)
-
     val lightTreeFolder = Color(0xFF547E9E)
     val darkTreeFolder = Color(0xFF7CA8C9)
     val lightTreeMd = Color(0xFF596660)

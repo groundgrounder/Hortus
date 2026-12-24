@@ -26,6 +26,61 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal const val AGENT_STREAM_BATCH_MS = 40L
+internal const val AGENT_CLOSING_DRAIN_MS = 2_000L
+
+internal suspend fun drainAgentTurnEvents(
+    pollEvent: suspend (UInt) -> ApiAgentEventInfo?,
+    queryState: suspend () -> String,
+    nowMs: () -> Long,
+    isEnding: () -> Boolean,
+    onDeltaBatch: (List<ApiAgentEventInfo>) -> Unit,
+    onImmediateEvent: suspend (ApiAgentEventInfo) -> Boolean,
+    onAbnormalExit: suspend () -> Unit,
+    batchWindowMs: Long = AGENT_STREAM_BATCH_MS,
+    closingDrainMs: Long = AGENT_CLOSING_DRAIN_MS,
+) {
+    val pending = ArrayList<ApiAgentEventInfo>()
+    var batchStartMs = 0L
+    var closingDeadlineMs = 0L
+    fun flush() {
+        if (pending.isEmpty()) return
+        onDeltaBatch(pending.toList())
+        pending.clear()
+        batchStartMs = 0L
+    }
+    while (true) {
+        val timeout = if (pending.isNotEmpty()) {
+            (batchWindowMs - (nowMs() - batchStartMs)).coerceIn(1L, batchWindowMs).toUInt()
+        } else 150u
+        val event = pollEvent(timeout)
+        val now = nowMs()
+        if (event == null) {
+            if (pending.isNotEmpty() && now - batchStartMs >= batchWindowMs) flush()
+            val runtimeState = queryState()
+            val timedOutClosing = (isEnding() || runtimeState == "closing") &&
+                (if (closingDeadlineMs == 0L) { closingDeadlineMs = now + closingDrainMs; false } else now >= closingDeadlineMs)
+            if (!isEnding() && runtimeState != "closing") closingDeadlineMs = 0L
+            if (runtimeState == "exited" || timedOutClosing) {
+                flush()
+                onAbnormalExit()
+                return
+            }
+            continue
+        }
+        closingDeadlineMs = 0L
+        if (event is ApiAgentEventInfo.TextDelta || event is ApiAgentEventInfo.ThoughtDelta) {
+            if (pending.isEmpty()) batchStartMs = now
+            pending.add(event)
+            if (now - batchStartMs >= batchWindowMs) flush()
+        } else {
+            flush()
+            if (onImmediateEvent(event)) return
+        }
+    }
+}
 
 internal data class AgentSessionNotice(
     val messageRes: Int,
@@ -188,7 +243,7 @@ internal class AgentSessionController(
                 }
                 val safeText = session.redact(text)
                 val shouldSetTitle = session.conversation.items.isEmpty() && !session.hasExistingTitle
-                session.conversation = session.conversation.send(safeText)
+                session.conversation = session.conversation.send(safeText, attachment)
                 _state.value = _state.value.copy(
                     draft = "", detachedNote = null, conversation = session.conversation,
                     activeSessionId = session.id,
@@ -447,37 +502,46 @@ internal class AgentSessionController(
 
     private suspend fun readTurn(session: Session, handle: ApiAgentSessionHandle) {
         var mayHaveWritten = false
-        while (true) {
-            val event = withContext(Dispatchers.IO) { handle.pollEvent(150u) } ?: continue
-            session.conversation = session.conversation.update(event)
-            if (active === session) _state.value = _state.value.copy(conversation = session.conversation)
-            when (event) {
-                is ApiAgentEventInfo.ToolUpdated -> {
-                    if (event.kind in writeTools && (event.status == "in_progress" || event.status == "completed")) {
-                        mayHaveWritten = true
-                    }
-                }
-                is ApiAgentEventInfo.Error -> if (active === session && event.code != "agent.cancelled") {
-                    _state.value = _state.value.copy(error = event.code)
-                }
-                is ApiAgentEventInfo.TurnFinished -> {
-                    session.outcome = when (event.status) {
-                        "cancelled", "failed" -> event.status
-                        else -> "exited"
-                    }
-                    persist(session)
-                    if (mayHaveWritten) onVaultWritten(session.root)
-                    return
-                }
-                ApiAgentEventInfo.Exited -> {
-                    session.conversation = session.conversation.finish("cancelled")
-                    persist(session)
-                    if (mayHaveWritten) onVaultWritten(session.root)
-                    throw AgentFailure("agent.closed")
-                }
-                else -> Unit
-            }
+        suspend fun abortTurn(outcome: String) {
+            session.outcome = outcome
+            session.conversation = session.conversation.finish("cancelled")
+            persist(session)
+            if (mayHaveWritten) onVaultWritten(session.root)
+            throw AgentFailure("agent.closed")
         }
+        drainAgentTurnEvents(
+            pollEvent = { timeout -> withContext(Dispatchers.IO) { handle.pollEvent(timeout) } },
+            queryState = { withContext(Dispatchers.IO) { handle.state() } },
+            nowMs = { android.os.SystemClock.uptimeMillis() },
+            isEnding = { session.ending },
+            onDeltaBatch = { batch ->
+                session.conversation = session.conversation.applyDeltas(batch)
+                if (active === session) _state.value = _state.value.copy(conversation = session.conversation)
+            },
+            onImmediateEvent = { event ->
+                session.conversation = session.conversation.update(event)
+                if (active === session) _state.value = _state.value.copy(conversation = session.conversation)
+                when (event) {
+                    is ApiAgentEventInfo.ToolUpdated -> {
+                        if (event.kind in writeTools && (event.status == "in_progress" || event.status == "completed")) mayHaveWritten = true
+                        false
+                    }
+                    is ApiAgentEventInfo.Error -> {
+                        if (active === session && event.code != "agent.cancelled") _state.value = _state.value.copy(error = event.code)
+                        false
+                    }
+                    is ApiAgentEventInfo.TurnFinished -> {
+                        session.outcome = if (event.status == "cancelled" || event.status == "failed") event.status else "exited"
+                        persist(session)
+                        if (mayHaveWritten) onVaultWritten(session.root)
+                        true
+                    }
+                    ApiAgentEventInfo.Exited -> { abortTurn(session.outcome); true }
+                    else -> false
+                }
+            },
+            onAbnormalExit = { abortTurn(if (session.stopRequested) "cancelled" else "failed") },
+        )
     }
 
     private suspend fun persist(session: Session) {
@@ -519,7 +583,14 @@ internal class AgentSessionController(
             earlierClose?.join()
             // Close the Rust worker first to interrupt a blocking turn, then drain terminal events.
             session.handle?.let { withContext(Dispatchers.IO) { runCatching { it.closeSession() } } }
-            session.work?.join()
+            val joined = withTimeoutOrNull(AGENT_CLOSING_DRAIN_MS + 2_000L) {
+                session.work?.join()
+                true
+            } ?: false
+            if (!joined) {
+                session.work?.cancel()
+                withTimeoutOrNull(1_000L) { session.work?.join() }
+            }
             controls?.join()
             session.handle?.let { handle ->
                 withContext(Dispatchers.IO) {

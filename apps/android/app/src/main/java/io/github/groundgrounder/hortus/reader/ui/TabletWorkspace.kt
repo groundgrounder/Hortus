@@ -413,12 +413,12 @@ private fun TabletSidebar(
                 focusedGroupIndex = focusedGroup,
             )
             Column(Modifier.fillMaxSize()) {
-                if (plan.showUpper) {
-                    val index = 0
+                @Composable
+                fun SidebarGroupPane(index: Int, groupModifier: Modifier) {
                     val group = layout.groups[index]
                     key(index) {
                         Box(
-                            (if (plan.showLower) Modifier.height(plan.upperHeightDp.dp) else Modifier.weight(1f))
+                            groupModifier
                                 .fillMaxWidth()
                                 .onFocusChanged { focusState ->
                                     if (focusState.hasFocus) focusedGroup = index
@@ -436,6 +436,12 @@ private fun TabletSidebar(
                             }
                         }
                     }
+                }
+                if (plan.showUpper) {
+                    SidebarGroupPane(
+                        index = 0,
+                        groupModifier = if (plan.showLower) Modifier.height(plan.upperHeightDp.dp) else Modifier.weight(1f),
+                    )
                 }
                 if (plan.showHandle) {
                     val dragHandle = rememberDraggableState { delta ->
@@ -453,29 +459,7 @@ private fun TabletSidebar(
                     ) { HorizontalDivider(color = scheme.outlineVariant) }
                 }
                 if (plan.showLower && layout.groups.size > 1) {
-                    val index = 1
-                    val group = layout.groups[index]
-                    key(index) {
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .onFocusChanged { focusState ->
-                                    if (focusState.hasFocus) focusedGroup = index
-                                    else if (focusedGroup == index) focusedGroup = null
-                                }
-                                .workspaceDrop(drag, WorkspaceDrop.Group(side, index, DropRegion.PANEL)),
-                        ) {
-                            key(group.active) {
-                                WorkspacePanel(
-                                    group.active, viewModel, state, knowledge, dark, onFileRequest,
-                                    onOpen = { viewModel.openNote(it) },
-                                    onOpenBeside = onOpenBeside,
-                                    onSwitchFolder = onSwitchFolder,
-                                )
-                            }
-                        }
-                    }
+                    SidebarGroupPane(index = 1, groupModifier = Modifier.weight(1f))
                 }
             }
             if (drag.item is WorkspaceDragItem.Tool) {

@@ -16,21 +16,57 @@ internal fun TextItem.isFrontmatterBlock(): Boolean {
     return runs.all { (it.mask and MASK_FRONTMATTER) != 0 }
 }
 
+private val topLevelYamlKeyRegex = Regex("""^[^#\s:\-][^:\r\n]*:(?:[ \t]|$)""")
+
+internal data class FrontmatterScan(
+    val openingLine: Int,
+    val closingLine: Int,
+    val bodyStartLine: Int,
+    val bodyEndLine: Int,
+    val propertyCount: Int,
+)
+
+internal fun isTopLevelYamlKeyLine(line: String): Boolean {
+    val first = line.firstOrNull() ?: return false
+    return first != ' ' && first != '\t' && first != '#' && !line.startsWith("- ") &&
+        topLevelYamlKeyRegex.containsMatchIn(line)
+}
+
+internal fun scanYamlFrontmatter(
+    lineCount: Int,
+    lineAt: (Int) -> String,
+    requireOpeningFence: Boolean,
+    requireClosingFence: Boolean,
+): FrontmatterScan? {
+    if (lineCount <= 0) return null
+    val first = lineAt(0)
+    val hasOpening = (if (requireOpeningFence) first.trimEnd(' ', '\t') else first.trim()) == "---"
+    if (requireOpeningFence && !hasOpening) return null
+    val bodyStart = if (hasOpening) 1 else 0
+    var closing = -1
+    var count = 0
+    for (line in bodyStart until lineCount) {
+        val raw = lineAt(line)
+        val trimmed = raw.trimEnd(' ', '\t')
+        if (hasOpening && (trimmed == "---" || trimmed == "...")) { closing = line; break }
+        if (isTopLevelYamlKeyLine(raw)) count++
+    }
+    if (requireClosingFence && closing < 1) return null
+    return FrontmatterScan(0, closing, bodyStart, if (closing >= 0) closing else lineCount, count)
+}
+
 /**
  * 从 YAML Frontmatter 原文或显示文本提取顶层属性项（键 + 单值/列表值），
  * 供阅读态圆角属性条与窄屏 `属性 · N 项` 折叠条复用。
  */
 internal fun parseFrontmatterProperties(raw: String): List<FrontmatterProperty> {
     val lines = raw.lines()
-    if (lines.isEmpty()) return emptyList()
-    val startIdx = if (lines.first().trim() == "---") 1 else 0
-    val endIdx = if (startIdx == 1) {
-        val close = lines.drop(1).indexOfFirst {
-            val t = it.trim()
-            t == "---" || t == "..."
-        }
-        if (close >= 0) close + 1 else lines.size
-    } else lines.size
+    val scan = scanYamlFrontmatter(
+        lineCount = lines.size,
+        lineAt = lines::get,
+        requireOpeningFence = false,
+        requireClosingFence = false,
+    ) ?: return emptyList()
 
     val properties = mutableListOf<FrontmatterProperty>()
     var currentKey: String? = null
@@ -49,23 +85,22 @@ internal fun parseFrontmatterProperties(raw: String): List<FrontmatterProperty> 
         currentIsList = false
     }
 
-    for (i in startIdx until endIdx) {
+    for (i in scan.bodyStartLine until scan.bodyEndLine) {
         val line = lines[i]
         val trimmed = line.trim()
         if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-        val isIndented = line.startsWith(" ") || line.startsWith("\t")
         if (trimmed.startsWith("- ") && currentKey != null) {
             currentIsList = true
             val v = unquoteYamlValue(trimmed.removePrefix("- ").trim())
             if (v.isNotEmpty()) currentValues += v
             continue
         }
-        if (isIndented) continue
+        if (!isTopLevelYamlKeyLine(line)) continue
         val colon = line.indexOf(':')
         if (colon <= 0) continue
         flush()
         val key = line.substring(0, colon).trim()
-        if (key.isEmpty() || key.startsWith("#")) continue
+        if (key.isEmpty()) continue
         val rest = line.substring(colon + 1).trim()
         currentKey = key
         if (rest.startsWith("[") && rest.endsWith("]")) {

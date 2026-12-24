@@ -27,14 +27,14 @@ internal data class AppSettings(
     val readerFont: ReaderFont = ReaderFont.SANS,
     val readerSpacing: ReaderSpacing = ReaderSpacing.COMFORTABLE,
 ) {
-    fun toJson(): String = """
-        {
-          "themeMode": "${themeMode.serialized}",
-          "fontSizeSp": $fontSizeSp,
-          "readerFont": "${readerFont.name}",
-          "readerSpacing": "${readerSpacing.name}"
-        }
-    """.trimIndent()
+    fun toJson(): String = ConfigJson.write(
+        linkedMapOf(
+            "themeMode" to themeMode.serialized,
+            "fontSizeSp" to fontSizeSp,
+            "readerFont" to readerFont.name,
+            "readerSpacing" to readerSpacing.name,
+        ),
+    )
 
     companion object {
         fun fromJson(source: String): AppSettings = runCatching {

@@ -14,9 +14,10 @@ class AgentHistoryTest {
     @Test
     fun transcriptRoundTripRestoresConversationAndApiMessages() {
         val original = AgentConversation()
-            .send("Summarize Roadmap.md")
+            .send("Summarize Roadmap.md", notePath = "Roadmap.md")
             .update(ApiAgentEventInfo.ThoughtDelta(1u, "Reading note"))
-            .update(ApiAgentEventInfo.ToolUpdated(1u, 1u, "read_note", "read_note", "completed", listOf("ok")))
+            .update(ApiAgentEventInfo.ToolUpdated(1u, 1u, "read_note", "read_note", "pending", listOf("path=Roadmap.md")))
+            .update(ApiAgentEventInfo.ToolUpdated(1u, 1u, null, null, "completed", listOf("ok")))
             .update(ApiAgentEventInfo.TextDelta(1u, "Done summarizing."))
             .update(ApiAgentEventInfo.TurnFinished(1u, "completed"))
             .send("   ")
@@ -27,14 +28,18 @@ class AgentHistoryTest {
         assertFalse(decoded.corrupt)
         assertFalse(decoded.truncated)
         assertEquals(4, decoded.conversation.items.size)
+        val firstUser = decoded.conversation.items[0] as AgentMessage.User
+        assertEquals("Roadmap.md", firstUser.notePath)
         val firstAssistant = decoded.conversation.items[1] as AgentMessage.Assistant
         assertEquals("Done summarizing.", firstAssistant.text)
         assertEquals(2, firstAssistant.steps.size)
         assertEquals(AgentStep.Thought("Reading note"), firstAssistant.steps[0])
         val tool = firstAssistant.steps[1] as AgentStep.Tool
+        assertEquals("read_note", tool.kind)
         assertEquals("read_note", tool.title)
         assertEquals("completed", tool.status)
         assertEquals("ok", tool.output)
+        assertEquals("path=Roadmap.md", tool.inputSummary)
 
         val secondAssistant = decoded.conversation.items[3] as AgentMessage.Assistant
         assertEquals("", secondAssistant.text)

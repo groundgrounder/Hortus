@@ -21,7 +21,12 @@ import io.github.groundgrounder.hortus.reader.render.DIAGRAM_LOGICAL_FONT_SIZE
 import io.github.groundgrounder.hortus.reader.render.DiagramBitmapCacheStore
 import io.github.groundgrounder.hortus.reader.render.diagramUnitScale
 import io.github.groundgrounder.hortus.reader.render.previewDrawZoom
-import io.github.groundgrounder.hortus.reader.state.ViewModeState
+import io.github.groundgrounder.hortus.core.model.DecodedReadingModel
+import io.github.groundgrounder.hortus.core.model.NoteContent
+import io.github.groundgrounder.hortus.core.DocumentOutline
+import io.github.groundgrounder.hortus.core.KnowledgeMarkupInfo
+import io.github.groundgrounder.hortus.reader.state.isMarkdownSourceToggleable
+import io.github.groundgrounder.hortus.reader.state.usesReadOnlySourceView
 import io.github.groundgrounder.hortus.reader.ui.EscapeTarget
 import io.github.groundgrounder.hortus.reader.ui.GlobalShortcut
 import io.github.groundgrounder.hortus.reader.ui.ShortcutKey
@@ -136,57 +141,43 @@ class And160ERegressionTest {
     }
 
     @Test
-    fun viewModeStateMaintainsOrthogonalMatrixAndPerPathIsolation() {
-        val a = "Notes/A.md"
-        val b = "Notes/B.md"
-        val yaml = "config.yaml"
-        val mmd = "chart.mmd"
+    fun sourceModePolicyMaintainsOrthogonalMatrixAndPerPathIsolation() {
+        fun note(path: String, mmd: Boolean = false, plain: Boolean = false) = NoteContent(
+            vaultPath = "/vault",
+            path = path,
+            revision = 1L,
+            model = DecodedReadingModel(1L, 1L, "", emptyList(), 0),
+            items = emptyList(),
+            media = emptyList(),
+            math = emptyList(),
+            knowledge = KnowledgeMarkupInfo(emptyList(), emptyList()),
+            sourceText = "",
+            outline = DocumentOutline(0uL, emptyList()),
+            readOnlyReason = null,
+            diagramBlocks = emptyList(),
+            width = 600,
+            bodySize = 17f,
+            isMmd = mmd,
+            isPlainText = plain,
+        )
+        val a = note("Notes/A.md")
+        val b = note("Notes/B.md")
+        val yaml = note("config.yaml", plain = true)
+        val mmd = note("chart.mmd", mmd = true)
 
-        var state = ViewModeState()
-        assertFalse(state.editing)
-        assertFalse(state.isSourceMode(a, isMarkdown = true))
-        assertFalse(state.usesReadOnlySource(a, isMarkdown = true))
+        assertTrue(isMarkdownSourceToggleable(a))
+        assertTrue(isMarkdownSourceToggleable(b))
+        assertFalse(isMarkdownSourceToggleable(yaml))
+        assertFalse(isMarkdownSourceToggleable(mmd))
+        assertFalse(isMarkdownSourceToggleable(null))
 
-        // Reading + rendered -> Reading + source (does NOT start editing).
-        state = state.toggleSourceMode(a, isMarkdown = true)
-        assertFalse(state.editing)
-        assertTrue(state.isSourceMode(a, isMarkdown = true))
-        assertTrue(state.usesReadOnlySource(a, isMarkdown = true))
-        assertFalse(state.isSourceMode(b, isMarkdown = true))
-
-        // Reading + source -> Editing + source (preserves sourceMode).
-        state = state.toggleEditing()
-        assertTrue(state.editing)
-        assertTrue(state.isSourceMode(a, isMarkdown = true))
-        assertFalse(state.usesReadOnlySource(a, isMarkdown = true))
-        assertFalse(state.isSourceMode(b, isMarkdown = true))
-
-        // Editing + source -> Editing + preview (does NOT exit editing).
-        state = state.toggleSourceMode(a, isMarkdown = true)
-        assertTrue(state.editing)
-        assertFalse(state.isSourceMode(a, isMarkdown = true))
-
-        // Editing + preview -> Editing + source -> Reading + source -> Reading + rendered.
-        state = state.toggleSourceMode(a, isMarkdown = true).toggleEditing()
-        assertFalse(state.editing)
-        assertTrue(state.usesReadOnlySource(a, isMarkdown = true))
-        state = state.toggleSourceMode(a, isMarkdown = true)
-        assertFalse(state.editing)
-        assertFalse(state.usesReadOnlySource(a, isMarkdown = true))
-
-        // Companion plain-text and .mmd are always source mode and non-toggleable.
-        assertTrue(state.isSourceMode(yaml, isMarkdown = false))
-        assertTrue(state.isSourceMode(mmd, isMarkdown = false))
-        assertFalse(state.usesReadOnlySource(yaml, isMarkdown = false))
-        val unchanged = state.toggleSourceMode(yaml, isMarkdown = false).toggleSourceMode(mmd, isMarkdown = false)
-        assertEquals(state, unchanged)
-
-        // Rename and remove keep per-path isolation clean.
-        val isolated = ViewModeState().toggleSourceMode(a, isMarkdown = true)
-            .renamePaths { path -> if (path == a) "Notes/Renamed.md" else path }
-        assertFalse(isolated.isSourceMode(a, isMarkdown = true))
-        assertTrue(isolated.isSourceMode("Notes/Renamed.md", isMarkdown = true))
-        assertFalse(isolated.removePaths(setOf("Notes/Renamed.md")).isSourceMode("Notes/Renamed.md", isMarkdown = true))
+        val sourceByPath = mapOf(a.path to true)
+        assertTrue(usesReadOnlySourceView(editing = false, content = a, sourceModeByPath = sourceByPath))
+        assertFalse(usesReadOnlySourceView(editing = true, content = a, sourceModeByPath = sourceByPath))
+        assertFalse(usesReadOnlySourceView(editing = false, content = b, sourceModeByPath = sourceByPath))
+        assertFalse(usesReadOnlySourceView(editing = false, content = yaml, sourceModeByPath = mapOf(yaml.path to true)))
+        assertFalse(usesReadOnlySourceView(editing = false, content = mmd, sourceModeByPath = mapOf(mmd.path to true)))
+        assertFalse(usesReadOnlySourceView(editing = false, content = null, sourceModeByPath = sourceByPath))
     }
 
     @Test

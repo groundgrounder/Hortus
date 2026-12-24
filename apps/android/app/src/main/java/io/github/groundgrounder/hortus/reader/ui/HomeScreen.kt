@@ -375,18 +375,24 @@ internal fun HomeScreen(
 internal fun VaultPickerDialog(onDismiss: () -> Unit, onPick: (String) -> Unit) {
     var directory by remember { mutableStateOf(File("/storage/emulated/0")) }
     var children by remember { mutableStateOf<List<File>>(emptyList()) }
+    var isValidVault by remember { mutableStateOf(false) }
     val internalLabel = stringResource(R.string.home_internal_storage)
     LaunchedEffect(directory) {
-        children = withContext(Dispatchers.IO) {
-            try {
-                directory.listFiles()
+        isValidVault = false
+        val current = directory
+        val (listed, valid) = withContext(Dispatchers.IO) {
+            val dirs = try {
+                current.listFiles()
                     ?.filter { it.isDirectory && !it.name.startsWith(".") }
                     ?.sortedBy { it.name.lowercase() }
                     ?: emptyList()
             } catch (_: Exception) {
                 emptyList()
             }
+            dirs to IntentRouter.isValidVaultDirectory(current.path)
         }
+        children = listed
+        isValidVault = valid
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -431,10 +437,9 @@ internal fun VaultPickerDialog(onDismiss: () -> Unit, onPick: (String) -> Unit) 
             }
         },
         confirmButton = {
-            val valid = IntentRouter.isValidVaultDirectory(directory.path)
             TextButton(
                 onClick = { onPick(directory.path) },
-                enabled = valid,
+                enabled = isValidVault,
             ) {
                 Text(stringResource(R.string.reader_use_folder))
             }

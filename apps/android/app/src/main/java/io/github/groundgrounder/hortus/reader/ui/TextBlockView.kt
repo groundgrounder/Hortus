@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -68,6 +69,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.groundgrounder.hortus.DebugProbes
@@ -79,6 +81,7 @@ import io.github.groundgrounder.hortus.core.model.TextItem
 import io.github.groundgrounder.hortus.core.model.TextLink
 import io.github.groundgrounder.hortus.core.model.TextTag
 import io.github.groundgrounder.hortus.reader.editor.EditorHeavyDocPolicy
+import io.github.groundgrounder.hortus.reader.editor.PlainRun
 import io.github.groundgrounder.hortus.reader.editor.PlainTextStyles
 import io.github.groundgrounder.hortus.reader.editor.PlainToken
 import io.github.groundgrounder.hortus.reader.editor.syntaxTokenColor
@@ -913,6 +916,67 @@ private fun FrontmatterBar(
     }
 }
 
+internal fun plainCodeRuns(code: String, language: String?): List<PlainRun> {
+    val normalized = PlainTextStyles.normalizeLanguage(language) ?: return emptyList()
+    return PlainTextStyles.runs(code, normalized, "")
+}
+
+@Composable
+internal fun CodeBlockCard(
+    language: String?,
+    code: String,
+    palette: ReaderPalette,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 12.dp,
+    headerHeight: Dp = 32.dp,
+    headerStartPadding: Dp = 12.dp,
+    headerEndPadding: Dp = 8.dp,
+    innerHorizontalPadding: Dp = 12.dp,
+    innerVerticalPadding: Dp = 10.dp,
+    body: @Composable (runs: List<PlainRun>) -> Unit,
+) {
+    val context = LocalContext.current
+    var copied by remember(code) { mutableStateOf(false) }
+    LaunchedEffect(copied) { if (copied) { delay(2_200L); copied = false } }
+    val runs = remember(code, language) { plainCodeRuns(code, language) }
+    val shape = RoundedCornerShape(cornerRadius)
+    val copyLabel = stringResource(if (copied) R.string.agent_code_copied else R.string.settings_copy_link)
+    Column(modifier.fillMaxWidth().clip(shape).background(palette.codeBackground, shape).border(1.dp, palette.rule, shape)) {
+        DisableSelection {
+            Row(
+                Modifier.fillMaxWidth().height(headerHeight).background(palette.codeHeaderBackground)
+                    .padding(start = headerStartPadding, end = headerEndPadding),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    language.orEmpty(), Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium),
+                    color = palette.muted, maxLines = 1,
+                )
+                Row(
+                    Modifier.height(24.dp).clip(RoundedCornerShape(6.dp))
+                        .clickable(role = Role.Button) {
+                            context.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("code", code))
+                            copied = true
+                        }
+                        .padding(horizontal = 7.dp).semantics { contentDescription = copyLabel },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    val tint = if (copied) palette.accent else palette.muted
+                    WorkspaceIcon(if (copied) WorkspaceGlyph.CHECK else WorkspaceGlyph.COPY, Modifier.size(13.dp), tint)
+                    Text(copyLabel, style = MaterialTheme.typography.labelSmall, color = tint, maxLines = 1)
+                }
+            }
+        }
+        HorizontalDivider(color = palette.rule)
+        Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(innerHorizontalPadding, innerVerticalPadding)) {
+            body(runs)
+        }
+    }
+}
+
 @Composable
 private fun ReaderCodeBlockCard(
     language: String?,
@@ -921,120 +985,55 @@ private fun ReaderCodeBlockCard(
     metrics: ReaderTypographyMetrics,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     val density = LocalDensity.current
-    var copied by remember(code) { mutableStateOf(false) }
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(2_200L)
-            copied = false
-        }
-    }
-    val highlighted = remember(code, language, palette) {
-        val normalized = PlainTextStyles.normalizeLanguage(language)
-        val runs = if (normalized != null) PlainTextStyles.runs(code, normalized, "") else emptyList()
-        SpannableString(code).apply {
-            for (run in runs) {
-                val start = run.range.start.coerceIn(0, code.length)
-                val end = run.range.end.coerceIn(start, code.length)
-                if (end <= start) continue
-                setSpan(
-                    ForegroundColorSpan(syntaxTokenColor(run.token, palette)),
-                    start,
-                    end,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                )
-                if (run.token == PlainToken.KEYWORD || run.token == PlainToken.HEADER) {
-                    setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                }
-            }
-        }
-    }
-    val shape = RoundedCornerShape(12.dp)
-    val copyLabel = stringResource(if (copied) R.string.agent_code_copied else R.string.settings_copy_link)
     val outerVerticalPad = with(density) { metrics.codeBlockOuterVerticalPaddingPx.toDp() }
     val innerHorizontalPad = with(density) { metrics.codeBlockInnerHorizontalPaddingPx.toDp() }
     val innerVerticalPad = with(density) { metrics.codeBlockInnerVerticalPaddingPx.toDp() }
-    Column(
-        modifier
-            .fillMaxWidth()
-            .padding(vertical = outerVerticalPad)
-            .clip(shape)
-            .background(palette.codeBackground, shape)
-            .border(1.dp, palette.rule, shape),
-    ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .height(32.dp)
-                .background(palette.codeHeaderBackground)
-                .padding(start = 12.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                language.orEmpty(),
-                Modifier.weight(1f),
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium,
-                ),
-                color = palette.muted,
-                maxLines = 1,
-            )
-            Row(
-                Modifier
-                    .height(24.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button) {
-                        val clipboard = context.getSystemService(ClipboardManager::class.java)
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("code", code))
-                        copied = true
+    CodeBlockCard(
+        language = language,
+        code = code,
+        palette = palette,
+        modifier = modifier.padding(vertical = outerVerticalPad),
+        innerHorizontalPadding = innerHorizontalPad,
+        innerVerticalPadding = innerVerticalPad,
+    ) { runs ->
+        val highlighted = remember(code, runs, palette) {
+            SpannableString(code).apply {
+                for (run in runs) {
+                    val start = run.range.start.coerceIn(0, code.length)
+                    val end = run.range.end.coerceIn(start, code.length)
+                    if (end <= start) continue
+                    setSpan(
+                        ForegroundColorSpan(syntaxTokenColor(run.token, palette)),
+                        start,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    if (run.token == PlainToken.KEYWORD || run.token == PlainToken.HEADER) {
+                        setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
-                    .padding(horizontal = 7.dp)
-                    .semantics { contentDescription = copyLabel },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                WorkspaceIcon(
-                    if (copied) WorkspaceGlyph.CHECK else WorkspaceGlyph.COPY,
-                    Modifier.size(13.dp),
-                    if (copied) palette.accent else palette.muted,
-                )
-                Text(
-                    copyLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (copied) palette.accent else palette.muted,
-                    maxLines = 1,
-                )
+                }
             }
         }
-        HorizontalDivider(color = palette.rule)
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = innerHorizontalPad, vertical = innerVerticalPad),
-        ) {
-            AndroidView(
-                factory = { ctx ->
-                    TextView(ctx).apply {
-                        typeface = Typeface.MONOSPACE
-                        includeFontPadding = false
-                        setTextIsSelectable(true)
-                        setLineSpacing(0f, metrics.codeBlockLineSpacing)
-                        setTextSize(TypedValue.COMPLEX_UNIT_PX, metrics.codeBlockSizePx)
-                        setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                    }
-                },
-                update = { view ->
-                    view.setLineSpacing(0f, metrics.codeBlockLineSpacing)
-                    if (view.textSize != metrics.codeBlockSizePx) {
-                        view.setTextSize(TypedValue.COMPLEX_UNIT_PX, metrics.codeBlockSizePx)
-                    }
-                    view.setTextColor(palette.textArgb)
-                    view.setText(highlighted, TextView.BufferType.SPANNABLE)
-                },
-            )
-        }
+        AndroidView(
+            factory = { ctx ->
+                TextView(ctx).apply {
+                    typeface = Typeface.MONOSPACE
+                    includeFontPadding = false
+                    setTextIsSelectable(true)
+                    setLineSpacing(0f, metrics.codeBlockLineSpacing)
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, metrics.codeBlockSizePx)
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                }
+            },
+            update = { view ->
+                view.setLineSpacing(0f, metrics.codeBlockLineSpacing)
+                if (view.textSize != metrics.codeBlockSizePx) {
+                    view.setTextSize(TypedValue.COMPLEX_UNIT_PX, metrics.codeBlockSizePx)
+                }
+                view.setTextColor(palette.textArgb)
+                view.setText(highlighted, TextView.BufferType.SPANNABLE)
+            },
+        )
     }
 }

@@ -10,9 +10,6 @@ import io.github.groundgrounder.hortus.agent.AgentModelCache
 import io.github.groundgrounder.hortus.agent.KeystoreAgentApiSecretStore
 import io.github.groundgrounder.hortus.core.AndroidFonts
 import io.github.groundgrounder.hortus.core.CoreEnvironment
-import io.github.groundgrounder.hortus.core.DiagramFocus
-import io.github.groundgrounder.hortus.core.MathBlock
-import io.github.groundgrounder.hortus.core.SceneData
 import io.github.groundgrounder.hortus.core.VaultHandle
 import io.github.groundgrounder.hortus.core.WorkspaceCore
 import io.github.groundgrounder.hortus.core.settings.AppSettingsRepository
@@ -26,7 +23,6 @@ import io.github.groundgrounder.hortus.data.VaultRepository
 import io.github.groundgrounder.hortus.reader.render.DiagramExporter
 import io.github.groundgrounder.hortus.reader.render.DiagramPreviewCache
 import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
-import io.github.groundgrounder.hortus.reader.render.MathRenderResult
 import io.github.groundgrounder.hortus.reader.render.SceneTextMetrics
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -127,72 +123,6 @@ internal class HortusServices(context: Context) : AutoCloseable {
 
     fun createEmbedRepository(vaultRepository: VaultRepository): EmbedRepository =
         EmbedRepository(vaultRepository)
-
-    suspend fun collapsedNodes(vaultPath: String, note: String, block: Int): List<String> =
-        diagramService.collapsedNodes(vaultPath, note, block)
-
-    suspend fun rememberCollapsed(
-        vaultPath: String,
-        note: String,
-        block: Int,
-        collapsed: List<String>,
-    ) = diagramService.rememberCollapsed(vaultPath, note, block, collapsed)
-
-    suspend fun diagramFocus(vaultPath: String, note: String, block: Int): DiagramFocus? =
-        diagramService.diagramFocus(vaultPath, note, block)
-
-    suspend fun rememberDiagramFocus(
-        vaultPath: String,
-        note: String,
-        block: Int,
-        scale: Double,
-        offsetX: Double,
-        offsetY: Double,
-    ) = diagramService.rememberDiagramFocus(vaultPath, note, block, scale, offsetX, offsetY)
-
-    fun persistDiagramFocusAsync(
-        vaultPath: String,
-        note: String,
-        block: Int,
-        scale: Double,
-        offsetX: Double,
-        offsetY: Double,
-    ) = diagramService.persistDiagramFocusAsync(vaultPath, note, block, scale, offsetX, offsetY)
-
-    suspend fun renderDiagram(
-        documentKey: String,
-        engineText: String,
-        mmd: Boolean,
-        ordinal: Int,
-        width: Double,
-        dark: Boolean,
-        collapsed: List<String>,
-        revision: Long,
-    ): SceneData = diagramService.renderDiagramRaw(
-        documentKey = documentKey,
-        engineText = engineText,
-        mmd = mmd,
-        ordinal = ordinal,
-        width = width,
-        dark = dark,
-        collapsed = collapsed,
-        revision = revision,
-    )
-
-    suspend fun renderSvg(
-        engineText: String,
-        mmd: Boolean,
-        ordinal: Int,
-        width: Double,
-        dark: Boolean,
-        collapsed: List<String>,
-    ): String = diagramService.renderSvg(engineText, mmd, ordinal, width, dark, collapsed)
-
-    suspend fun prepareMath(
-        formulas: List<MathBlock>,
-        bodySize: Float,
-        notePath: String,
-    ): List<MathRenderResult> = mathService.prepareMath(formulas, bodySize, notePath)
 
     fun registerActiveVault(vaultPath: String, resolver: suspend (String, String) -> String?) {
         synchronized(resolverLock) {
