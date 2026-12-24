@@ -351,8 +351,8 @@ class And160GTableAndAgentMarkdownTest {
                 instrumentation.waitForIdleSync()
                 SystemClock.sleep(350)
 
-                assertNotNull(device.wait(Until.findObject(By.text("Column")), 5_000))
-                assertNotNull(device.findObject(By.text("Header")))
+                assertNotNull(device.wait(Until.findObject(By.descContains("Column")), 5_000))
+                assertNotNull(device.findObject(By.descContains("Header")))
                 assertNotNull(device.findObject(By.text("kotlin")))
                 val copyButton = checkNotNull(device.wait(Until.findObject(By.desc(context.getString(R.string.settings_copy_link))), 5_000))
                 if (tablet) capture("tablet-agent-markdown-table-code")

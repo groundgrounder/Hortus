@@ -705,7 +705,16 @@ if (( RUN_VISUAL_SHOTS == 1 )); then
         "$ADB" -s "$EMU_SERIAL" shell cmd uimode night no >/dev/null
       fi
       sleep 1
-      # 1. 阅读态 + 2. 只读源码态 + 3. 实时预览编辑态
+      # 1. 首页（含最近文件夹列表，验证左上角无品牌 logo）+ 2. 设置页（原生 M3 字号 Slider 与分组圆角）
+      open_note_on_device "00-rich-demo.md"
+      sleep 1
+      "$ADB" -s "$EMU_SERIAL" shell am start -W -S -n "$MAIN_ACTIVITY" >/dev/null
+      sleep 2
+      take_shot "${form}-${theme}-home"
+      tap_ui_control "Settings|设置"
+      sleep 2
+      take_shot "${form}-${theme}-settings"
+      # 3. 阅读态 + 4. 只读源码态 + 5. 实时预览编辑态
       open_note_on_device "00-rich-demo.md"
       sleep 2
       take_shot "${form}-${theme}-reading"
@@ -717,7 +726,7 @@ if (( RUN_VISUAL_SHOTS == 1 )); then
       tap_ui_control "Edit note|编辑笔记"
       sleep 2
       take_shot "${form}-${theme}-live-preview-edit"
-      # 4. 大文件完整实时预览编辑态
+      # 6. 大文件完整实时预览编辑态
       open_note_on_device "01-stress-cjk.md"
       sleep 2
       tap_ui_control "Edit note|编辑笔记"
