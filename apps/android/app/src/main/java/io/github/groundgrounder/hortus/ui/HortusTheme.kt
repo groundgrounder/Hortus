@@ -2,11 +2,14 @@
 package io.github.groundgrounder.hortus.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 
 // 克制的自然绿灰纸墨配色：以 surfaceContainerLowest 承载正文/分组卡片，surfaceContainerLow 承载侧栏与底面。
 internal val LightColors = lightColorScheme(
@@ -104,7 +107,53 @@ internal object HortusPaletteTokens {
     val darkInfo = Color(0xFF8BBCE8)
     val darkInfoSoft = Color(0x1C8BBCE8)
     val darkInfoBorder = Color(0x388BBCE8)
+
+    val lightCodeBackground = Color(0xFFF4F7F5)
+    val darkCodeBackground = Color(0xFF191E1C)
+    val lightCodeHeaderBackground = Color(0xFFECF1EE)
+    val darkCodeHeaderBackground = Color(0xFF202624)
+    val lightHighlight = Color(0x57ECC85C)
+    val darkHighlight = Color(0x40E6B86E)
+    val lightCalloutQuestion = Color(0xFF6D3FA0)
+    val darkCalloutQuestion = Color(0xFFC2A3EA)
+    val lightCalloutExample = Color(0xFF7B5733)
+    val darkCalloutExample = Color(0xFFD6B284)
+
+    val lightSyntaxKeyword = Color(0xFF6D3FA0)
+    val darkSyntaxKeyword = Color(0xFFC6A0F6)
+    val lightSyntaxComment = Color(0xFF73807A)
+    val darkSyntaxComment = Color(0xFF7E8D86)
+    val lightSyntaxType = Color(0xFF1D6278)
+    val darkSyntaxType = Color(0xFF7DC4E4)
+    val lightSyntaxString = Color(0xFF236C47)
+    val darkSyntaxString = Color(0xFF8BD5A4)
+    val lightSyntaxNumber = Color(0xFF8A5306)
+    val darkSyntaxNumber = Color(0xFFE6B86E)
+    val lightSyntaxLiteral = Color(0xFFB42B23)
+    val darkSyntaxLiteral = Color(0xFFF2B4B0)
+
+    val lightDiffAddFg = Color(0xFF134B2F)
+    val darkDiffAddFg = Color(0xFF9CE3BE)
+    val lightDiffAddBg = Color(0x1A1F6A44)
+    val darkDiffAddBg = Color(0x217BD0A5)
+    val lightDiffDelFg = Color(0xFF8C1A13)
+    val darkDiffDelFg = Color(0xFFFFCBC8)
+    val lightDiffDelBg = Color(0x17B3261E)
+    val darkDiffDelBg = Color(0x24F2B8B5)
+
+    val lightCheckboxBorder = Color(0xFFB8C2BC)
+    val darkCheckboxBorder = Color(0xFF56635D)
+    val lightCheckboxCheck = Color(0xFFFFFFFF)
+    val darkCheckboxCheck = Color(0xFF0C291F)
 }
+
+internal val HortusShapes = Shapes(
+    extraSmall = RoundedCornerShape(4.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(12.dp),
+    large = RoundedCornerShape(16.dp),
+    extraLarge = RoundedCornerShape(22.dp),
+)
 
 @Composable
 fun HortusTheme(
@@ -113,6 +162,7 @@ fun HortusTheme(
 ) {
     MaterialTheme(
         colorScheme = if (darkTheme) DarkColors else LightColors,
+        shapes = HortusShapes,
         content = content,
     )
 }

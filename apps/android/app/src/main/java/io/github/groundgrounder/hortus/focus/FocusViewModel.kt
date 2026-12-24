@@ -15,6 +15,7 @@ import io.github.groundgrounder.hortus.reader.render.DiagramExporter
 import io.github.groundgrounder.hortus.reader.render.DiagramStateBus
 import io.github.groundgrounder.hortus.reader.render.diagramUnitScale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,6 +39,7 @@ internal class FocusViewModel(application: Application) : AndroidViewModel(appli
     private var initialized = false
     private var payload: FocusPayload? = null
     private var lastDark: Boolean? = null
+    private var sceneJob: Job? = null
 
     @Volatile var viewportScale: Float = 0f
         private set
@@ -102,7 +104,8 @@ internal class FocusViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private fun loadScene(payload: FocusPayload, dark: Boolean, collapsed: List<String>) {
-        viewModelScope.launch {
+        sceneJob?.cancel()
+        sceneJob = viewModelScope.launch {
             try {
                 val rendered = services.diagramService.renderDiagramRaw(
                     documentKey = payload.documentKey,
@@ -184,6 +187,7 @@ internal class FocusViewModel(application: Application) : AndroidViewModel(appli
     }
 
     override fun onCleared() {
+        sceneJob?.cancel()
         persistViewport()
         super.onCleared()
     }

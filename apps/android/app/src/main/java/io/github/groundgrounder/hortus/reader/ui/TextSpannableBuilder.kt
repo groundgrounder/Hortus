@@ -32,7 +32,9 @@ import io.github.groundgrounder.hortus.core.model.MASK_STRONG
 import io.github.groundgrounder.hortus.core.model.MASK_TAG
 import io.github.groundgrounder.hortus.core.model.ReadingRun
 import io.github.groundgrounder.hortus.core.model.TextItem
+import androidx.compose.ui.graphics.toArgb
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
+import io.github.groundgrounder.hortus.ui.HortusPaletteTokens
 import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.model.RoundedInlineBackgroundSpan
 import io.github.groundgrounder.hortus.reader.model.calloutAccent
@@ -452,8 +454,8 @@ internal fun buildTextSpannable(
                 val ch = item.text[first]
                 if (ch == '☐' || ch == '☑') {
                     val checked = ch == '☑'
-                    val border = if (palette.dark) 0xFF56635D.toInt() else 0xFFB8C2BC.toInt()
-                    val checkColor = if (palette.dark) 0xFF0C291F.toInt() else 0xFFFFFFFF.toInt()
+                    val border = if (palette.dark) HortusPaletteTokens.darkCheckboxBorder.toArgb() else HortusPaletteTokens.lightCheckboxBorder.toArgb()
+                    val checkColor = if (palette.dark) HortusPaletteTokens.darkCheckboxCheck.toArgb() else HortusPaletteTokens.lightCheckboxCheck.toArgb()
                     spannable.setSpan(
                         RoundedTaskCheckboxSpan(
                             checked = checked,

@@ -42,7 +42,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -642,7 +641,7 @@ internal fun TextBlockView(
     }
     val callout = item.callout
     if (callout != null) {
-        val cardShape = RoundedCornerShape(12.dp)
+        val cardShape = MaterialTheme.shapes.medium
         val accentColor = calloutAccent(callout.kind, palette)
         val bgColor = calloutBackground(callout.kind, palette)
         val borderColor = calloutBorder(callout.kind, palette)
@@ -825,7 +824,7 @@ private fun FrontmatterBar(
 ) {
     var expanded by remember(tablet, properties.size) { mutableStateOf(tablet) }
     val scheme = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(9.dp)
+    val shape = MaterialTheme.shapes.small
     val label = stringResource(R.string.frontmatter_label)
     val summary = stringResource(R.string.editor_frontmatter_summary, properties.size)
     Column(
@@ -888,11 +887,11 @@ private fun FrontmatterBar(
                                     Modifier
                                         .background(
                                             if (isTag) scheme.primaryContainer else scheme.surfaceContainerLowest,
-                                            RoundedCornerShape(5.dp),
+                                            MaterialTheme.shapes.extraSmall,
                                         )
                                         .then(
                                             if (isTag) Modifier
-                                            else Modifier.border(1.dp, scheme.outlineVariant, RoundedCornerShape(5.dp)),
+                                            else Modifier.border(1.dp, scheme.outlineVariant, MaterialTheme.shapes.extraSmall),
                                         )
                                         .padding(horizontal = 7.dp, vertical = 1.dp),
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
@@ -927,10 +926,6 @@ internal fun CodeBlockCard(
     code: String,
     palette: ReaderPalette,
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 12.dp,
-    headerHeight: Dp = 32.dp,
-    headerStartPadding: Dp = 12.dp,
-    headerEndPadding: Dp = 8.dp,
     innerHorizontalPadding: Dp = 12.dp,
     innerVerticalPadding: Dp = 10.dp,
     body: @Composable (runs: List<PlainRun>) -> Unit,
@@ -939,13 +934,13 @@ internal fun CodeBlockCard(
     var copied by remember(code) { mutableStateOf(false) }
     LaunchedEffect(copied) { if (copied) { delay(2_200L); copied = false } }
     val runs = remember(code, language) { plainCodeRuns(code, language) }
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = MaterialTheme.shapes.medium
     val copyLabel = stringResource(if (copied) R.string.agent_code_copied else R.string.settings_copy_link)
     Column(modifier.fillMaxWidth().clip(shape).background(palette.codeBackground, shape).border(1.dp, palette.rule, shape)) {
         DisableSelection {
             Row(
-                Modifier.fillMaxWidth().height(headerHeight).background(palette.codeHeaderBackground)
-                    .padding(start = headerStartPadding, end = headerEndPadding),
+                Modifier.fillMaxWidth().height(32.dp).background(palette.codeHeaderBackground)
+                    .padding(start = 12.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -954,7 +949,7 @@ internal fun CodeBlockCard(
                     color = palette.muted, maxLines = 1,
                 )
                 Row(
-                    Modifier.height(24.dp).clip(RoundedCornerShape(6.dp))
+                    Modifier.height(24.dp).clip(MaterialTheme.shapes.extraSmall)
                         .clickable(role = Role.Button) {
                             context.getSystemService(ClipboardManager::class.java)
                                 ?.setPrimaryClip(ClipData.newPlainText("code", code))

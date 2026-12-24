@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -47,6 +48,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.HortusEmptyState
 import io.github.groundgrounder.hortus.ui.verticalScrollbar
 
 @Composable
@@ -59,7 +61,10 @@ internal fun KnowledgeSheet(
         onDismissRequest = viewModel::closeKnowledge,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+        shape = MaterialTheme.shapes.extraLarge.copy(
+            bottomStart = CornerSize(0.dp),
+            bottomEnd = CornerSize(0.dp),
+        ),
     ) {
         Column(
             Modifier
@@ -311,12 +316,7 @@ private fun TagList(
 
 @Composable
 private fun EmptyRow(text: String) {
-    Text(
-        text,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(20.dp),
-    )
+    HortusEmptyState(message = text)
 }
 
 private fun KnowledgeTab.label(): Int = when (this) {

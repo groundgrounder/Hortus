@@ -49,6 +49,8 @@ import io.github.groundgrounder.hortus.reader.model.ReaderTypographyMetrics
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.model.ScrollTarget
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.HortusBanner
+import io.github.groundgrounder.hortus.ui.HortusBannerTone
 import io.github.groundgrounder.hortus.ui.buildWeightPrefixSums
 import io.github.groundgrounder.hortus.ui.estimateReaderItemWeights
 import io.github.groundgrounder.hortus.ui.verticalScrollbar
@@ -108,26 +110,19 @@ internal fun ReaderDetail(
 
 @Composable
 internal fun ReadOnlyBanner(content: NoteContent) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(horizontal = 20.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            if (content.externalPreview) {
-                stringResource(R.string.reader_external_preview)
-            } else {
-                stringResource(
-                    R.string.reader_read_only_reason,
-                    content.readOnlyReason ?: "",
-                )
-            },
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
+    HortusBanner(
+        message = if (content.externalPreview) {
+            stringResource(R.string.reader_external_preview)
+        } else {
+            stringResource(
+                R.string.reader_read_only_reason,
+                content.readOnlyReason ?: "",
+            )
+        },
+        tone = HortusBannerTone.Neutral,
+        horizontalPadding = 20.dp,
+        verticalPadding = 7.dp,
+    )
 }
 
 @Composable

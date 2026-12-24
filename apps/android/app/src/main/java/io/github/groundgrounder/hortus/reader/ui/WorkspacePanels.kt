@@ -5,8 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -14,7 +12,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -31,6 +28,8 @@ import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.model.readerPalette
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 import io.github.groundgrounder.hortus.reader.state.WorkspaceTool
+import io.github.groundgrounder.hortus.ui.HortusCompactTextField
+import io.github.groundgrounder.hortus.ui.HortusEmptyState
 
 internal val WorkspaceTool.label: Int
     get() = when (this) {
@@ -81,7 +80,7 @@ internal fun PanelHeader(
                     .then(
                         if (onLabelClick != null) {
                             Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(MaterialTheme.shapes.extraSmall)
                                 .clickable(role = Role.Button, onClick = onLabelClick)
                                 .semantics {
                                     if (labelContentDescription != null) contentDescription = labelContentDescription
@@ -175,20 +174,16 @@ internal fun WorkspacePanel(
 
 @Composable
 internal fun WorkspaceEmpty(label: Int) {
-    Box(Modifier.fillMaxSize().padding(14.dp), contentAlignment = Alignment.TopStart) {
-        Text(
-            stringResource(label),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall,
-        )
-    }
+    HortusEmptyState(
+        message = stringResource(label),
+        modifier = Modifier.fillMaxSize(),
+    )
 }
 
 @Composable
 private fun SidebarSearch(viewModel: ReaderViewModel, closeDrawer: (() -> Unit)?) {
     val search by viewModel.sidebarSearchState.collectAsStateWithLifecycle()
     val palette = readerPalette()
-    val scheme = MaterialTheme.colorScheme
     val hint = stringResource(R.string.search_hint)
     LaunchedEffect(viewModel) { viewModel.showSidebarSearch() }
     Column(
@@ -196,41 +191,17 @@ private fun SidebarSearch(viewModel: ReaderViewModel, closeDrawer: (() -> Unit)?
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
     ) {
-        val shape = RoundedCornerShape(9.dp)
-        Row(
-            Modifier
+        HortusCompactTextField(
+            value = search.query,
+            onValueChange = viewModel::setSidebarSearchQuery,
+            contentDescription = hint,
+            placeholder = hint,
+            leadingGlyph = WorkspaceGlyph.SEARCH,
+            onClear = { viewModel.setSidebarSearchQuery("") },
+            modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-                .height(34.dp)
-                .background(scheme.surfaceContainerLowest, shape)
-                .border(1.dp, scheme.outlineVariant, shape)
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            WorkspaceIcon(WorkspaceGlyph.SEARCH, Modifier.size(15.dp), scheme.onSurfaceVariant)
-            BasicTextField(
-                value = search.query,
-                onValueChange = viewModel::setSidebarSearchQuery,
-                singleLine = true,
-                modifier = Modifier.weight(1f).semantics { contentDescription = hint },
-                textStyle = MaterialTheme.typography.bodySmall.copy(color = scheme.onSurface),
-                cursorBrush = SolidColor(scheme.primary),
-                decorationBox = { inner ->
-                    Box(contentAlignment = Alignment.CenterStart) {
-                        if (search.query.isEmpty()) {
-                            Text(hint, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1)
-                        }
-                        inner()
-                    }
-                },
-            )
-            if (search.query.isNotEmpty()) {
-                WorkspaceButton(WorkspaceGlyph.CLOSE, R.string.search_clear, Modifier.size(22.dp)) {
-                    viewModel.setSidebarSearchQuery("")
-                }
-            }
-        }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        )
         if (search.running) {
             LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
         }

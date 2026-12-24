@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -213,7 +212,7 @@ internal fun TableEditorSheet(
     val safeFocus = model.clamped(focused)
     val currentAlign = model.alignments.getOrNull(safeFocus.column) ?: TableColumnAlignment.LEFT
     val hScroll = rememberScrollState()
-    val shape = RoundedCornerShape(12.dp)
+    val shape = MaterialTheme.shapes.medium
 
     BackHandler(enabled = !committing, onBack = onCancel)
 
@@ -557,7 +556,7 @@ private fun TableSourceButton(
     Row(
         Modifier
             .height(32.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(MaterialTheme.shapes.small)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = padding)
             .semantics { contentDescription = label },
@@ -585,7 +584,7 @@ private fun TableActionPill(
 ) {
     val label = stringResource(labelRes)
     val scheme = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(8.dp)
+    val shape = MaterialTheme.shapes.small
     val bg = when {
         primary && enabled -> scheme.primary
         primary -> scheme.primary.copy(alpha = 0.38f)
@@ -637,7 +636,7 @@ private fun TableGlyphButton(
     Box(
         Modifier
             .size(slotSize)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(MaterialTheme.shapes.small)
             .background(bg)
             .semantics {
                 contentDescription = label

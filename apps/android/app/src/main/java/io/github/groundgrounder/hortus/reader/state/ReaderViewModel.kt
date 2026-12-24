@@ -266,6 +266,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     fun setThemeMode(mode: ThemeMode): Job = syncController.setThemeMode(mode)
     fun setFontSizeSp(fontSizeSp: Float): Job = syncController.setFontSizeSp(fontSizeSp)
+    fun setFontScale(fontScale: Float): Job? = syncController.setFontScale(fontScale)
     fun clearCaches(): Job = syncController.clearCaches()
     fun openSettings() {
         agentSettingsFirst = false

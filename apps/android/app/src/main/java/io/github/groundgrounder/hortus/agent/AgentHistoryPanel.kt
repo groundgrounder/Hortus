@@ -21,8 +21,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -43,11 +41,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
@@ -58,7 +53,11 @@ import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.core.AgentHistoryItemInfo
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceButton
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceGlyph
-import io.github.groundgrounder.hortus.reader.ui.WorkspaceIcon
+import io.github.groundgrounder.hortus.ui.HortusBanner
+import io.github.groundgrounder.hortus.ui.HortusBannerTone
+import io.github.groundgrounder.hortus.ui.HortusCompactTextField
+import io.github.groundgrounder.hortus.ui.HortusEmptyState
+import io.github.groundgrounder.hortus.ui.HortusPaletteTokens
 import io.github.groundgrounder.hortus.ui.verticalScrollbar
 
 @Composable
@@ -185,27 +184,14 @@ internal fun AgentHistoryPanel(
         HorizontalDivider()
 
         if (state.items.isEmpty() && !state.loading) {
-            Column(
-                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    stringResource(
-                        if (state.hasActiveFilters) R.string.agent_history_empty_filtered
-                        else R.string.agent_history_empty,
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (state.hasActiveFilters) {
-                    TextButton(
-                        onClick = historyController::resetFilters,
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                    ) {
-                        Text(stringResource(R.string.agent_history_clear_filters))
-                    }
-                }
-            }
+            HortusEmptyState(
+                message = stringResource(
+                    if (state.hasActiveFilters) R.string.agent_history_empty_filtered
+                    else R.string.agent_history_empty,
+                ),
+                actionLabel = if (state.hasActiveFilters) stringResource(R.string.agent_history_clear_filters) else null,
+                onAction = if (state.hasActiveFilters) historyController::resetFilters else null,
+            )
         } else {
             val listState = rememberLazyListState()
             LazyColumn(
@@ -334,7 +320,6 @@ private fun HistorySearchBox(
     onComposingChange: (Boolean) -> Unit,
 ) {
     val label = stringResource(R.string.agent_history_search)
-    val shape = RoundedCornerShape(8.dp)
     var fieldValue by remember { mutableStateOf(TextFieldValue(query, TextRange(query.length))) }
     LaunchedEffect(query) {
         if (fieldValue.text != query) {
@@ -347,50 +332,19 @@ private fun HistorySearchBox(
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose { onComposingChange(false) }
     }
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .height(34.dp)
-            .background(MaterialTheme.colorScheme.surfaceContainerLowest, shape)
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        WorkspaceIcon(
-            WorkspaceGlyph.SEARCH,
-            Modifier.size(15.dp),
-            MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.width(6.dp))
-        BasicTextField(
-            value = fieldValue,
-            onValueChange = { next ->
-                fieldValue = next
-                if (next.text != query) onQueryChange(next.text)
-            },
-            singleLine = true,
-            modifier = Modifier.weight(1f).semantics { contentDescription = label },
-            textStyle = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurface),
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            decorationBox = { inner ->
-                Box(contentAlignment = Alignment.CenterStart) {
-                    if (fieldValue.text.isEmpty()) {
-                        Text(
-                            label,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    inner()
-                }
-            },
-        )
-        if (fieldValue.text.isNotEmpty()) {
-            WorkspaceButton(WorkspaceGlyph.CLOSE, R.string.search_clear, Modifier.size(24.dp), onClick = onClear)
-        }
-    }
+    HortusCompactTextField(
+        value = fieldValue,
+        onValueChange = { next ->
+            fieldValue = next
+            if (next.text != query) onQueryChange(next.text)
+        },
+        contentDescription = label,
+        placeholder = label,
+        leadingGlyph = WorkspaceGlyph.SEARCH,
+        horizontalPadding = 8.dp,
+        onClear = onClear,
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 @Composable
@@ -399,22 +353,14 @@ private fun HistoryFeedbackStrip(
     isError: Boolean,
     onDismiss: () -> Unit,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .background(if (isError) scheme.error.copy(alpha = 0.08f) else scheme.surfaceContainerLow)
-            .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text,
-            Modifier.weight(1f),
-            style = MaterialTheme.typography.bodySmall,
-            color = if (isError) scheme.error else scheme.onSurfaceVariant,
-        )
-        WorkspaceButton(WorkspaceGlyph.CLOSE, R.string.agent_history_dismiss, Modifier.size(26.dp), onClick = onDismiss)
-    }
+    HortusBanner(
+        message = text,
+        tone = if (isError) HortusBannerTone.Danger else HortusBannerTone.Neutral,
+        horizontalPadding = 10.dp,
+        verticalPadding = 5.dp,
+        onDismiss = onDismiss,
+        dismissLabel = R.string.agent_history_dismiss,
+    )
 }
 
 @Composable
@@ -434,8 +380,8 @@ private fun HistorySessionRow(
     val dark = scheme.surface.luminance() < 0.5f
     val state = item.detail.base.state
     val dotColor = when (state) {
-        "running", "ready" -> if (dark) Color(0xFF7BD0A5) else Color(0xFF1F6A44)
-        "preparing", "interrupted" -> if (dark) Color(0xFFE2B46A) else Color(0xFF8A5600)
+        "running", "ready" -> if (dark) HortusPaletteTokens.darkSuccess else HortusPaletteTokens.lightSuccess
+        "preparing", "interrupted" -> if (dark) HortusPaletteTokens.darkAmber else HortusPaletteTokens.lightAmber
         "failed", "cancelled" -> scheme.error
         else -> scheme.onSurfaceVariant.copy(alpha = 0.55f)
     }
@@ -459,7 +405,7 @@ private fun HistorySessionRow(
         if (item.hasUsableSnapshot) add(stringResource(R.string.agent_history_snapshot_available))
     }
 
-    val cardShape = RoundedCornerShape(11.dp)
+    val cardShape = MaterialTheme.shapes.medium
     Column(
         Modifier
             .fillMaxWidth()
@@ -579,7 +525,7 @@ private fun HistoryActionChip(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(7.dp)
+    val shape = MaterialTheme.shapes.small
     Box(
         Modifier
             .height(26.dp)

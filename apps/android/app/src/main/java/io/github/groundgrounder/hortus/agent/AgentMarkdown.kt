@@ -1,25 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus.agent
 
-import androidx.compose.foundation.horizontalScroll
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.key
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -27,17 +29,48 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import io.github.groundgrounder.hortus.core.extractMarkdownLinkAtUtf16
+import io.github.groundgrounder.hortus.core.model.EmbeddedContent
+import io.github.groundgrounder.hortus.core.model.TextLink
+import io.github.groundgrounder.hortus.core.model.buildEmbeddedItems
+import io.github.groundgrounder.hortus.core.prepareInlineMarkdown
+import io.github.groundgrounder.hortus.core.settings.ReaderFont
+import io.github.groundgrounder.hortus.focus.DiagramFocusActivity
+import io.github.groundgrounder.hortus.focus.FocusPayload
+import io.github.groundgrounder.hortus.focus.FocusPayloads
 import io.github.groundgrounder.hortus.reader.editor.PlainToken
 import io.github.groundgrounder.hortus.reader.editor.TableColumnAlignment
 import io.github.groundgrounder.hortus.reader.editor.TableModel
 import io.github.groundgrounder.hortus.reader.editor.syntaxTokenColor
+import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
+import io.github.groundgrounder.hortus.reader.model.ReaderCallbacks
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.readerPalette
 import io.github.groundgrounder.hortus.reader.ui.CodeBlockCard
+import io.github.groundgrounder.hortus.reader.ui.LocalReaderTypography
+import io.github.groundgrounder.hortus.reader.ui.ReaderItemView
+import io.github.groundgrounder.hortus.reader.ui.ReaderTypography
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private const val AGENT_VIRTUAL_DOC = "__agent_msg__.md"
+private const val AGENT_MARKDOWN_CACHE_LIMIT = 32
+private val AllowedExternalSchemes = setOf("http", "https", "mailto")
+
+private val agentRenderedCache = object : LinkedHashMap<String, EmbeddedContent>(24, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, EmbeddedContent>): Boolean =
+        size > AGENT_MARKDOWN_CACHE_LIMIT
+}
+
+private fun cachedAgentMarkdown(key: String): EmbeddedContent? =
+    synchronized(agentRenderedCache) { agentRenderedCache[key] }
+
+private fun cacheAgentMarkdown(key: String, content: EmbeddedContent) {
+    synchronized(agentRenderedCache) { agentRenderedCache[key] = content }
+}
 
 /**
  * 流式增量分块缓存：只对未封闭尾段重新解析块结构与行内样式，已封闭前缀块复用既有结果。
@@ -70,8 +103,7 @@ internal class AgentMarkdownStreamCache {
 internal data class RenderedAgentBlock(
     val block: AgentMarkdownBlock,
     val inlineText: AnnotatedString? = null,
-    val tableHeaders: List<AnnotatedString> = emptyList(),
-    val tableRows: List<List<AnnotatedString>> = emptyList(),
+    val tablePreview: String? = null,
 )
 
 private fun renderAgentBlock(block: AgentMarkdownBlock): RenderedAgentBlock = when (block) {
@@ -81,11 +113,19 @@ private fun renderAgentBlock(block: AgentMarkdownBlock): RenderedAgentBlock = wh
     is AgentMarkdownBlock.CodeBlock -> RenderedAgentBlock(block)
     is AgentMarkdownBlock.Table -> RenderedAgentBlock(
         block = block,
-        tableHeaders = block.headers.map { agentInlineMarkdown(TableModel.unescapeCellForDisplay(it)) },
-        tableRows = block.rows.map { row ->
-            row.map { agentInlineMarkdown(TableModel.unescapeCellForDisplay(it)) }
-        },
+        tablePreview = formatStreamingTablePreview(block),
     )
+}
+
+private fun formatStreamingTablePreview(block: AgentMarkdownBlock.Table): String = buildString {
+    append("| ")
+    append(block.headers.joinToString(" | ") { TableModel.unescapeCellForDisplay(it) })
+    append(" |")
+    for (row in block.rows) {
+        append("\n| ")
+        append(row.joinToString(" | ") { TableModel.unescapeCellForDisplay(it) })
+        append(" |")
+    }
 }
 
 private fun isFenceClose(marker: String?, line: String, fence: String): Boolean =
@@ -119,17 +159,166 @@ internal fun findClosedMarkdownPrefixEnd(source: String): Int {
 }
 
 @Composable
-internal fun AgentMarkdown(markdown: String, streaming: Boolean = false) {
-    val streamCache = remember { AgentMarkdownStreamCache() }
-    val rendered = remember(markdown, streaming) {
-        if (streaming) streamCache.update(markdown)
-        else agentMarkdownBlocks(markdown).map(::renderAgentBlock)
-    }
+internal fun AgentMarkdown(
+    markdown: String,
+    streaming: Boolean = false,
+    renderBridge: ItemRenderBridge? = null,
+) {
     val palette = readerPalette()
+    if (!streaming && renderBridge != null) {
+        CompletedAgentMarkdown(
+            markdown = markdown,
+            palette = palette,
+            renderBridge = renderBridge,
+        )
+        return
+    }
+    StreamingAgentMarkdown(
+        markdown = markdown,
+        palette = palette,
+    )
+}
+
+@Composable
+private fun CompletedAgentMarkdown(
+    markdown: String,
+    palette: ReaderPalette,
+    renderBridge: ItemRenderBridge,
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val bodySizeSp = MaterialTheme.typography.bodyMedium.fontSize
+    val bodySizePx = with(density) { bodySizeSp.toPx() }.coerceAtLeast(1f)
+    val callbacks = remember(context, palette.dark) {
+        ReaderCallbacks(
+            onLink = { link, _, sourceText -> openAllowedExternalLink(context, link, sourceText) },
+            onTag = {},
+            onOpenPath = { _, _ -> },
+            onFocus = { item, scene, collapsed ->
+                val token = FocusPayloads.put(
+                    FocusPayload(
+                        vaultPath = "",
+                        notePath = item.documentKey,
+                        documentKey = item.documentKey,
+                        engineText = item.engineText,
+                        mmd = item.mmd,
+                        ordinal = item.ordinal,
+                        revision = 0L,
+                        dark = palette.dark,
+                        collapsed = collapsed,
+                        title = "",
+                        renderWidth = scene.width,
+                    ),
+                )
+                DiagramFocusActivity.start(context, token)
+            },
+            onNotice = {},
+            onDoubleTapEdit = null,
+        )
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val widthPx = with(density) { maxWidth.roundToPx() }.coerceAtLeast(1)
+        val cacheKey = remember(markdown, widthPx, bodySizePx) {
+            "$widthPx|${bodySizePx.roundToInt()}|$markdown"
+        }
+        var rendered by remember(cacheKey) { mutableStateOf(cachedAgentMarkdown(cacheKey)) }
+        var failed by remember(cacheKey) { mutableStateOf(false) }
+
+        LaunchedEffect(cacheKey) {
+            if (rendered != null) return@LaunchedEffect
+            val built = withContext(Dispatchers.Default) {
+                runCatching {
+                    val info = prepareInlineMarkdown(
+                        markdown,
+                        null,
+                        widthPx.toDouble(),
+                        bodySizePx.toDouble(),
+                    )
+                    buildEmbeddedItems(info, AGENT_VIRTUAL_DOC)
+                }.getOrNull()
+            }
+            if (built != null) {
+                cacheAgentMarkdown(cacheKey, built)
+                rendered = built
+            } else {
+                failed = true
+            }
+        }
+
+        val content = rendered
+        when {
+            content != null -> {
+                val typography = remember { ReaderTypography(ReaderFont.SANS, 1.5f, tablet = false) }
+                CompositionLocalProvider(LocalReaderTypography provides typography) {
+                    Column(
+                        Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        for (item in content.items) {
+                            androidx.compose.runtime.key(item.key) {
+                                ReaderItemView(
+                                    item = item,
+                                    engineText = content.info.content,
+                                    contentWidth = widthPx,
+                                    bodySizePx = bodySizePx,
+                                    dark = palette.dark,
+                                    palette = palette,
+                                    renderBridge = renderBridge,
+                                    vaultPath = "",
+                                    notePath = AGENT_VIRTUAL_DOC,
+                                    revision = 0L,
+                                    embedVersion = 0L,
+                                    ancestors = emptyList(),
+                                    callbacks = callbacks,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            failed -> StreamingAgentMarkdown(markdown = markdown, palette = palette)
+            else -> {
+                val firstFrame = remember(markdown) { agentInlineMarkdown(markdown) }
+                SelectionContainer {
+                    Text(
+                        firstFrame,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.text,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun openAllowedExternalLink(context: Context, link: TextLink, sourceText: String) {
+    val destination = when (link.resolution) {
+        "markdown" -> {
+            val offset = link.sourceOffset ?: return
+            runCatching { extractMarkdownLinkAtUtf16(sourceText, offset.toULong())?.destination }.getOrNull()
+        }
+        "markdown_direct" -> link.target
+        else -> link.target.takeIf { it.contains("://") || it.startsWith("mailto:", ignoreCase = true) }
+    } ?: return
+    val uri = runCatching { Uri.parse(destination) }.getOrNull() ?: return
+    val scheme = uri.scheme?.lowercase() ?: return
+    if (scheme !in AllowedExternalSchemes) return
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+}
+
+@Composable
+private fun StreamingAgentMarkdown(
+    markdown: String,
+    palette: ReaderPalette,
+) {
+    val streamCache = remember { AgentMarkdownStreamCache() }
+    val rendered = remember(markdown) { streamCache.update(markdown) }
     SelectionContainer {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             rendered.forEachIndexed { index, item ->
-                key(index, item.block::class) {
+                androidx.compose.runtime.key(index, item.block::class) {
                     when (val block = item.block) {
                         is AgentMarkdownBlock.Heading -> {
                             val style = when (block.level) {
@@ -149,9 +338,11 @@ internal fun AgentMarkdown(markdown: String, streaming: Boolean = false) {
                             Text(item.inlineText ?: AnnotatedString(block.text), style = MaterialTheme.typography.bodyMedium)
                         }
                         is AgentMarkdownBlock.CodeBlock -> CodeBlockCard(
-                            block.language, block.code, palette,
-                            cornerRadius = 10.dp, headerHeight = 30.dp, headerStartPadding = 10.dp,
-                            headerEndPadding = 6.dp, innerHorizontalPadding = 10.dp, innerVerticalPadding = 8.dp,
+                            language = block.language,
+                            code = block.code,
+                            palette = palette,
+                            innerHorizontalPadding = 10.dp,
+                            innerVerticalPadding = 8.dp,
                         ) { runs ->
                             val highlighted = remember(block.code, runs, palette) {
                                 if (runs.isEmpty()) AnnotatedString(block.code) else buildAnnotatedString {
@@ -172,112 +363,15 @@ internal fun AgentMarkdown(markdown: String, streaming: Boolean = false) {
                             Text(highlighted, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, color = palette.text))
                         }
                         is AgentMarkdownBlock.Table -> {
-                            AgentTableBlock(
-                                block = block,
-                                headers = item.tableHeaders,
-                                rows = item.tableRows,
-                                palette = palette,
+                            Text(
+                                item.tablePreview ?: formatStreamingTablePreview(block),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    color = palette.text,
+                                ),
                             )
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AgentTableBlock(
-    block: AgentMarkdownBlock.Table,
-    headers: List<AnnotatedString>,
-    rows: List<List<AnnotatedString>>,
-    palette: ReaderPalette,
-) {
-    val density = LocalDensity.current
-    val columnCount = block.alignments.size
-    val rowCount = 1 + block.rows.size
-    if (columnCount <= 0) return
-
-    val hPadPx = with(density) { 10.dp.roundToPx() }
-    val vPadPx = with(density) { 7.dp.roundToPx() }
-    val minColWidthPx = with(density) { 64.dp.roundToPx() }
-    val maxColWidthPx = with(density) { 220.dp.roundToPx() }
-    val ruleHeightPx = with(density) { 1.dp.toPx().coerceAtLeast(1f) }
-    val headerBg = palette.codeBackground.copy(alpha = 0.55f)
-    val ruleColor = palette.rule
-
-    val rowHeights = remember(block) { IntArray(rowCount) }
-    Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-        Layout(
-            modifier = Modifier.drawBehind {
-                var y = 0f
-                for (r in rowHeights.indices) {
-                    val h = rowHeights[r].toFloat()
-                    if (r == 0) {
-                        drawRect(color = headerBg, topLeft = Offset(0f, y), size = Size(size.width, h))
-                    }
-                    y += h
-                    drawRect(
-                        color = ruleColor,
-                        topLeft = Offset(0f, y - ruleHeightPx),
-                        size = Size(size.width, ruleHeightPx),
-                    )
-                }
-            },
-            content = {
-                for (r in 0 until rowCount) {
-                    val cells = if (r == 0) headers else rows[r - 1]
-                    for (c in 0 until columnCount) {
-                        val textAlign = when (block.alignments[c]) {
-                            TableColumnAlignment.LEFT -> TextAlign.Start
-                            TableColumnAlignment.CENTER -> TextAlign.Center
-                            TableColumnAlignment.RIGHT -> TextAlign.End
-                        }
-                        Text(
-                            text = cells.getOrNull(c) ?: AnnotatedString(""),
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontWeight = if (r == 0) FontWeight.Bold else FontWeight.Normal,
-                                textAlign = textAlign,
-                                color = palette.text,
-                            ),
-                        )
-                    }
-                }
-            },
-        ) { measurables, _ ->
-            val maxContentWidth = (maxColWidthPx - hPadPx * 2).coerceAtLeast(1)
-            val cellConstraints = Constraints(maxWidth = maxContentWidth)
-            val placeables = measurables.map { it.measure(cellConstraints) }
-            val colWidths = IntArray(columnCount) { minColWidthPx }
-            val heights = IntArray(rowCount)
-            for (r in 0 until rowCount) {
-                for (c in 0 until columnCount) {
-                    val p = placeables[r * columnCount + c]
-                    val neededW = p.width + hPadPx * 2
-                    if (neededW > colWidths[c]) colWidths[c] = neededW
-                    val neededH = p.height + vPadPx * 2
-                    if (neededH > heights[r]) heights[r] = neededH
-                }
-            }
-            for (r in 0 until rowCount) rowHeights[r] = heights[r]
-            layout(colWidths.sum(), heights.sum()) {
-                var y = 0
-                for (r in 0 until rowCount) {
-                    var x = 0
-                    val rowH = heights[r]
-                    for (c in 0 until columnCount) {
-                        val p = placeables[r * columnCount + c]
-                        val colW = colWidths[c]
-                        val availableW = (colW - hPadPx * 2).coerceAtLeast(0)
-                        val dx = when (block.alignments[c]) {
-                            TableColumnAlignment.LEFT -> 0
-                            TableColumnAlignment.CENTER -> (availableW - p.width) / 2
-                            TableColumnAlignment.RIGHT -> availableW - p.width
-                        }
-                        p.placeRelative(x + hPadPx + dx, y + (rowH - p.height) / 2)
-                        x += colW
-                    }
-                    y += rowH
                 }
             }
         }

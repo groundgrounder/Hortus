@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -171,7 +170,7 @@ internal fun EmbedBlockView(
         DebugProbes.recordEmbed("$notePath|${item.target}|${item.heading}", info)
     }
     val density = LocalDensity.current.density
-    val cardShape = RoundedCornerShape(10.dp)
+    val cardShape = MaterialTheme.shapes.medium
     Column(
         modifier
             .fillMaxWidth()

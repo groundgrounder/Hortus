@@ -2,7 +2,6 @@
 package io.github.groundgrounder.hortus.reader.state
 
 import android.content.Context
-import android.util.TypedValue
 import io.github.groundgrounder.hortus.core.settings.AppSettings
 import io.github.groundgrounder.hortus.core.settings.AppSettingsRepository
 import io.github.groundgrounder.hortus.core.settings.MAX_READER_BODY_SP
@@ -20,13 +19,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 /**
  * 协调阅读器偏好（字号/主题/缓存清理）、仓库目录树与外部变更监听、宽度防抖重排及短提示计时。
@@ -53,6 +53,8 @@ internal class ReaderSyncController(
     private var noticeJob: Job? = null
     private var refreshJob: Job? = null
 
+    private val fontScale = MutableStateFlow(context.resources.configuration.fontScale.coerceAtLeast(0.5f))
+
     private val _cacheClearedCount = MutableStateFlow(0L)
     val cacheClearedCount: StateFlow<Long> = _cacheClearedCount
 
@@ -61,19 +63,40 @@ internal class ReaderSyncController(
 
     val appSettings: StateFlow<AppSettings> = settingsRepository.settings
 
-    val bodySizePx: StateFlow<Float> = settingsRepository.settings
-        .map { spToPx(it.fontSizeSp) }
-        .stateIn(
-            scope = scope,
-            started = SharingStarted.Eagerly,
-            initialValue = spToPx(settingsRepository.settings.value.fontSizeSp),
-        )
-
-    private fun spToPx(sp: Float): Float = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_SP,
-        sp,
-        context.resources.displayMetrics,
+    val bodySizePx: StateFlow<Float> = combine(settingsRepository.settings, fontScale) { settings, scale ->
+        spToPx(settings.fontSizeSp, scale)
+    }.stateIn(
+        scope = scope,
+        started = SharingStarted.Eagerly,
+        initialValue = spToPx(settingsRepository.settings.value.fontSizeSp, fontScale.value),
     )
+
+    private fun spToPx(sp: Float, scale: Float = fontScale.value): Float =
+        sp * context.resources.displayMetrics.density * scale
+
+    fun setFontScale(newScale: Float): Job? {
+        val safeScale = newScale.coerceAtLeast(0.5f)
+        if (abs(safeScale - fontScale.value) <= 0.001f) return null
+        fontScale.value = safeScale
+        fontSizeJob?.cancel()
+        val job = scope.launch {
+            DiagramPreviewCache.reset()
+            diagramService.clearCache()
+            val sizePx = spToPx(settingsRepository.settings.value.fontSizeSp, safeScale)
+            val width = resolvedWidthPx()
+            loadMutex.withLock {
+                val content = readerState.value.content ?: return@withLock
+                val updated = withContext(Dispatchers.IO) {
+                    documentRepository.rebuildForWidth(content, width, sizePx)
+                }
+                if (readerState.value.content?.path == updated.path) {
+                    readerState.value = readerState.value.copy(content = updated)
+                }
+            }
+        }
+        fontSizeJob = job
+        return job
+    }
 
     fun resolvedWidthPx(): Int {
         if (contentWidthPx > 0) return contentWidthPx

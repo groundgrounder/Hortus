@@ -16,8 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -39,13 +37,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -63,8 +56,9 @@ import io.github.groundgrounder.hortus.core.apiProviderPresets
 import io.github.groundgrounder.hortus.reader.ui.RecessedSegmentedRow
 import io.github.groundgrounder.hortus.reader.ui.SettingsCard
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceGlyph
-import io.github.groundgrounder.hortus.reader.ui.WorkspaceIcon
-import io.github.groundgrounder.hortus.ui.HortusPaletteTokens
+import io.github.groundgrounder.hortus.ui.HortusBanner
+import io.github.groundgrounder.hortus.ui.HortusBannerTone
+import io.github.groundgrounder.hortus.ui.HortusCompactTextField
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -112,7 +106,7 @@ internal fun AgentSettings(store: AgentApiProfiles) {
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        val cardShape = RoundedCornerShape(16.dp)
+        val cardShape = MaterialTheme.shapes.large
         Column(
             Modifier
                 .fillMaxWidth()
@@ -135,7 +129,7 @@ internal fun AgentSettings(store: AgentApiProfiles) {
                 Box(
                     Modifier
                         .height(32.dp)
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(MaterialTheme.shapes.small)
                         .background(scheme.primaryContainer)
                         .clickable(enabled = profiles.digest != null && !saving, role = Role.Button) {
                             error = null
@@ -194,7 +188,7 @@ internal fun AgentSettings(store: AgentApiProfiles) {
                             Text(
                                 stringResource(R.string.agent_default),
                                 Modifier
-                                    .background(scheme.primaryContainer, RoundedCornerShape(6.dp))
+                                    .background(scheme.primaryContainer, MaterialTheme.shapes.extraSmall)
                                     .padding(horizontal = 7.dp, vertical = 2.dp),
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                                 color = scheme.onPrimaryContainer,
@@ -303,7 +297,6 @@ private fun AgentProfileEditor(
     val preset = profile.preset(presets)
     val endpoint = runCatching { profile.endpoint() }.getOrNull()
     val scheme = MaterialTheme.colorScheme
-    val dark = scheme.surfaceContainerLowest.luminance() < 0.5f
 
     LaunchedEffect(initial.id) {
         try {
@@ -467,7 +460,7 @@ private fun AgentProfileEditor(
                 OutlinedButton(
                     enabled = enabled,
                     onClick = { inspect(probe = false) },
-                    shape = RoundedCornerShape(9.dp),
+                    shape = MaterialTheme.shapes.small,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                     modifier = Modifier.height(38.dp),
                 ) {
@@ -513,32 +506,21 @@ private fun AgentProfileEditor(
             null -> null
         }
         if (status != null) {
-            val ok = if (dark) HortusPaletteTokens.darkSuccess else HortusPaletteTokens.lightSuccess
-            val okSoft = if (dark) HortusPaletteTokens.darkSuccessSoft else HortusPaletteTokens.lightSuccessSoft
-            val okBorder = if (dark) HortusPaletteTokens.darkSuccessBorder else HortusPaletteTokens.lightSuccessBorder
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .background(okSoft, RoundedCornerShape(10.dp))
-                    .border(1.dp, okBorder, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                WorkspaceIcon(WorkspaceGlyph.CHECK_CIRCLE, Modifier.size(16.dp), ok)
-                Text(status, style = MaterialTheme.typography.labelMedium, color = ok)
-            }
+            HortusBanner(
+                message = status,
+                tone = HortusBannerTone.Success,
+                icon = WorkspaceGlyph.CHECK_CIRCLE,
+                rounded = true,
+                horizontalPadding = 12.dp,
+            )
         }
         error?.let { code ->
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .background(if (dark) HortusPaletteTokens.darkDangerSoft else HortusPaletteTokens.lightDangerSoft, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AgentErrorText(code)
-            }
+            HortusBanner(
+                message = stringResource(agentErrorLabel(code)),
+                tone = HortusBannerTone.Danger,
+                rounded = true,
+                horizontalPadding = 12.dp,
+            )
         }
         HorizontalDivider(color = scheme.outlineVariant)
         if (request.value != null) {
@@ -558,7 +540,7 @@ private fun AgentProfileEditor(
                     OutlinedButton(
                         enabled = enabled,
                         onClick = { inspect(probe = true) },
-                        shape = RoundedCornerShape(9.dp),
+                        shape = MaterialTheme.shapes.small,
                         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 0.dp),
                         modifier = Modifier.height(36.dp),
                     ) {
@@ -575,7 +557,7 @@ private fun AgentProfileEditor(
                                 error = failure.code
                             }
                         },
-                        shape = RoundedCornerShape(10.dp),
+                        shape = MaterialTheme.shapes.small,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = scheme.primary,
                             contentColor = scheme.onPrimary,
@@ -631,37 +613,18 @@ private fun AgentInputBox(
     onChange: (String) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(10.dp)
-    BasicTextField(
+    HortusCompactTextField(
         value = value,
         onValueChange = onChange,
+        contentDescription = contentDesc,
         enabled = enabled,
-        singleLine = true,
-        textStyle = MaterialTheme.typography.bodySmall.copy(
-            color = if (enabled) scheme.onSurface else scheme.onSurfaceVariant,
-        ),
-        cursorBrush = SolidColor(scheme.primary),
+        height = 38.dp,
+        horizontalPadding = 12.dp,
+        containerColor = scheme.surfaceContainerLow,
+        focusedContainerColor = scheme.surfaceContainerLowest,
         keyboardOptions = KeyboardOptions(keyboardType = keyboard),
         visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-        modifier = Modifier
-            .fillMaxWidth()
-            .onFocusChanged { focused = it.isFocused }
-            .semantics { contentDescription = contentDesc },
-        decorationBox = { inner ->
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .clip(shape)
-                    .background(if (focused) scheme.surfaceContainerLowest else scheme.surfaceContainerLow, shape)
-                    .border(1.dp, if (focused) scheme.primary else scheme.outlineVariant, shape)
-                    .padding(horizontal = 12.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                inner()
-            }
-        },
+        modifier = Modifier.fillMaxWidth(),
     )
 }
 

@@ -15,17 +15,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SearchBar
@@ -54,6 +50,7 @@ import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.model.SearchState
 import io.github.groundgrounder.hortus.reader.model.SearchTab
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.HortusEmptyState
 import io.github.groundgrounder.hortus.ui.verticalScrollbar
 
 @Composable
@@ -84,15 +81,20 @@ internal fun SearchOverlay(
             active = false,
             onActiveChange = {},
             placeholder = { Text(stringResource(R.string.search_hint)) },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+            leadingIcon = {
+                WorkspaceIcon(
+                    WorkspaceGlyph.SEARCH,
+                    Modifier.size(18.dp),
+                    MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            },
             trailingIcon = {
                 if (search.query.isNotEmpty()) {
-                    IconButton(onClick = { viewModel.setSearchQuery("") }) {
-                        Icon(
-                            Icons.Default.Clear,
-                            contentDescription = stringResource(R.string.search_clear),
-                        )
-                    }
+                    WorkspaceButton(
+                        glyph = WorkspaceGlyph.CLOSE,
+                        label = R.string.search_clear,
+                        onClick = { viewModel.setSearchQuery("") },
+                    )
                 }
             },
             modifier = Modifier.fillMaxWidth(),
@@ -295,17 +297,10 @@ internal fun FullResults(
 
 @Composable
 private fun EmptySearch() {
-    Column(
-        Modifier.fillMaxSize().padding(32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(
-            stringResource(R.string.search_empty),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
+    HortusEmptyState(
+        message = stringResource(R.string.search_empty),
+        centered = true,
+    )
 }
 
 @Composable

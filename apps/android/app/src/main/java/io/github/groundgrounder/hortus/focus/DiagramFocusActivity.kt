@@ -28,13 +28,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -76,6 +71,8 @@ import io.github.groundgrounder.hortus.reader.model.readerPalette
 import io.github.groundgrounder.hortus.reader.render.DiagramExportFormat
 import io.github.groundgrounder.hortus.reader.render.DiagramExporter
 import io.github.groundgrounder.hortus.reader.render.SceneRenderer
+import io.github.groundgrounder.hortus.reader.ui.WorkspaceButton
+import io.github.groundgrounder.hortus.reader.ui.WorkspaceGlyph
 import io.github.groundgrounder.hortus.reader.ui.localizedRenderError
 import io.github.groundgrounder.hortus.ui.HortusTheme
 import kotlinx.coroutines.Dispatchers
@@ -506,12 +503,12 @@ private fun FocusScreen(
                 .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(
-                onClick = onClose,
+            WorkspaceButton(
+                glyph = WorkspaceGlyph.BACK,
+                label = R.string.reader_back,
                 modifier = Modifier.debugFocusBackTop(),
-            ) {
-                Icon(Icons.Default.ArrowBack, contentDescription = stringResource(R.string.reader_back))
-            }
+                onClick = onClose,
+            )
             Text(
                 payload.title.ifBlank { stringResource(R.string.focus_title) },
                 maxLines = 1,
@@ -520,9 +517,11 @@ private fun FocusScreen(
             )
             Text(stringResource(R.string.focus_zoom, (scale * 100).roundToInt()))
             Box {
-                IconButton(onClick = { menuOpen = true }) {
-                    Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.diagram_menu))
-                }
+                WorkspaceButton(
+                    glyph = WorkspaceGlyph.MORE,
+                    label = R.string.diagram_menu,
+                    onClick = { menuOpen = true },
+                )
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.focus_fit)) },

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -204,7 +203,7 @@ internal fun DiagramBlock(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .background(palette.codeBackground, RoundedCornerShape(8.dp))
+                    .background(palette.codeBackground, MaterialTheme.shapes.small)
                     .padding(12.dp),
             ) {
                 Text(

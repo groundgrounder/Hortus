@@ -21,6 +21,8 @@ import io.github.groundgrounder.hortus.reader.render.SceneRenderer
 import io.github.groundgrounder.hortus.reader.render.previewDrawZoom
 import io.github.groundgrounder.hortus.reader.ui.TableLayout
 import io.github.groundgrounder.hortus.reader.ui.drawTable
+import io.github.groundgrounder.hortus.ui.HortusPaletteTokens
+import androidx.compose.ui.graphics.toArgb
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -373,7 +375,7 @@ internal class TaskCheckboxSpan(val checked: Boolean, private val color: Int) : 
             val luminance = 0.2126f * ((color shr 16) and 0xFF) / 255f +
                 0.7152f * ((color shr 8) and 0xFF) / 255f +
                 0.0722f * (color and 0xFF) / 255f
-            pen.color = if (luminance > 0.5f) 0xFF0C291F.toInt() else 0xFFFFFFFF.toInt()
+            pen.color = if (luminance > 0.5f) HortusPaletteTokens.darkCheckboxCheck.toArgb() else HortusPaletteTokens.lightCheckboxCheck.toArgb()
             pen.style = Paint.Style.STROKE
             pen.strokeWidth = maxOf(1.5f, boxSize * 0.13f)
             val path = android.graphics.Path().apply {

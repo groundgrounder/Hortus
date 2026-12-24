@@ -46,9 +46,9 @@ internal fun readerPalette(): ReaderPalette {
         text = scheme.onSurface,
         muted = scheme.onSurfaceVariant,
         accent = scheme.primary,
-        codeBackground = if (dark) Color(0xFF191E1C) else Color(0xFFF4F7F5),
-        codeHeaderBackground = if (dark) Color(0xFF202624) else Color(0xFFECF1EE),
-        highlight = if (dark) Color(0x40E6B86E) else Color(0x57ECC85C),
+        codeBackground = if (dark) HortusPaletteTokens.darkCodeBackground else HortusPaletteTokens.lightCodeBackground,
+        codeHeaderBackground = if (dark) HortusPaletteTokens.darkCodeHeaderBackground else HortusPaletteTokens.lightCodeHeaderBackground,
+        highlight = if (dark) HortusPaletteTokens.darkHighlight else HortusPaletteTokens.lightHighlight,
         tagBackground = scheme.primaryContainer,
         quoteBackground = scheme.surfaceContainerLow,
         calloutBackground = if (dark) HortusPaletteTokens.darkSuccessSoft else HortusPaletteTokens.lightSuccessSoft,
@@ -65,8 +65,8 @@ internal fun calloutAccent(kind: String, palette: ReaderPalette): Color = when (
     "danger", "error", "bug", "failure" -> palette.error
     "success", "check", "done", "tip", "hint" -> if (palette.dark) HortusPaletteTokens.darkSuccess else HortusPaletteTokens.lightSuccess
     "important", "info", "note" -> if (palette.dark) HortusPaletteTokens.darkInfo else HortusPaletteTokens.lightInfo
-    "question", "help", "faq" -> if (palette.dark) Color(0xFFC2A3EA) else Color(0xFF6D3FA0)
-    "example" -> if (palette.dark) Color(0xFFD6B284) else Color(0xFF7B5733)
+    "question", "help", "faq" -> if (palette.dark) HortusPaletteTokens.darkCalloutQuestion else HortusPaletteTokens.lightCalloutQuestion
+    "example" -> if (palette.dark) HortusPaletteTokens.darkCalloutExample else HortusPaletteTokens.lightCalloutExample
     else -> palette.accent
 }
 

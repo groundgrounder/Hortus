@@ -30,7 +30,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -77,6 +76,7 @@ import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.core.AgentApprovalDecisionInput
 import io.github.groundgrounder.hortus.core.AgentPermissionMode
 import io.github.groundgrounder.hortus.core.apiProviderPresets
+import io.github.groundgrounder.hortus.reader.model.ItemRenderBridge
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceButton
@@ -256,6 +256,7 @@ internal fun AgentPanel(
                     is AgentMessage.Assistant -> AgentReply(
                         message = message,
                         streaming = state.busy && index == messages.lastIndex,
+                        renderBridge = viewModel.renderBridge,
                         resolve = controller::resolve,
                     )
                 }
@@ -288,7 +289,7 @@ private fun UserTurnBubble(text: String, notePath: String?) {
     Column(
         Modifier
             .fillMaxWidth()
-            .background(scheme.surfaceContainer, RoundedCornerShape(12.dp))
+            .background(scheme.surfaceContainer, MaterialTheme.shapes.medium)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -341,7 +342,7 @@ private fun AgentComposer(
     }
     val scheme = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
-    val cardShape = RoundedCornerShape(14.dp)
+    val cardShape = MaterialTheme.shapes.medium
     val borderColor = if (focused) scheme.primary else scheme.outline
     Box(
         Modifier
@@ -514,6 +515,7 @@ private fun AgentComposer(
 private fun AgentReply(
     message: AgentMessage.Assistant,
     streaming: Boolean,
+    renderBridge: ItemRenderBridge,
     resolve: (ULong, AgentApprovalDecisionInput) -> Unit,
 ) {
     var expanded by remember(message.steps.isNotEmpty()) { mutableStateOf(false) }
@@ -536,7 +538,13 @@ private fun AgentReply(
                 }
             }
         }
-        if (message.text.isNotBlank()) AgentMarkdown(message.text, streaming = streaming)
+        if (message.text.isNotBlank()) {
+            AgentMarkdown(
+                markdown = message.text,
+                streaming = streaming,
+                renderBridge = renderBridge,
+            )
+        }
         for (approval in message.approvals) {
             ApprovalCard(approval, dark, resolve)
         }
@@ -561,7 +569,7 @@ private fun ToolStepRow(step: AgentStep.Tool, dark: Boolean) {
         "pending", "in_progress" -> if (dark) HortusPaletteTokens.darkAmber else HortusPaletteTokens.lightAmber
         else -> scheme.error
     }
-    val cardShape = RoundedCornerShape(9.dp)
+    val cardShape = MaterialTheme.shapes.small
     Column(
         Modifier
             .fillMaxWidth()
@@ -634,7 +642,7 @@ private fun ApprovalCard(
     val amberBorder = if (dark) HortusPaletteTokens.darkAmberBorder else HortusPaletteTokens.lightAmberBorder
     val success = if (dark) HortusPaletteTokens.darkSuccess else HortusPaletteTokens.lightSuccess
     val summary = remember(approval.title) { parseAgentApprovalDisplay(approval.title) }
-    val shape = RoundedCornerShape(12.dp)
+    val shape = MaterialTheme.shapes.medium
     Column(
         Modifier
             .fillMaxWidth()
@@ -682,7 +690,7 @@ private fun ApprovalCard(
                 Box(
                     Modifier
                         .height(30.dp)
-                        .clip(RoundedCornerShape(7.dp))
+                        .clip(MaterialTheme.shapes.small)
                         .clickable(role = Role.Button) {
                             resolve(approval.id, AgentApprovalDecisionInput.Deny)
                         }
@@ -698,9 +706,9 @@ private fun ApprovalCard(
                 Box(
                     Modifier
                         .height(30.dp)
-                        .clip(RoundedCornerShape(7.dp))
+                        .clip(MaterialTheme.shapes.small)
                         .background(scheme.surfaceContainerLowest)
-                        .border(1.dp, scheme.outline, RoundedCornerShape(7.dp))
+                        .border(1.dp, scheme.outline, MaterialTheme.shapes.small)
                         .clickable(role = Role.Button) {
                             resolve(approval.id, AgentApprovalDecisionInput.AllowOnce)
                         }
@@ -716,7 +724,7 @@ private fun ApprovalCard(
                 Box(
                     Modifier
                         .height(30.dp)
-                        .clip(RoundedCornerShape(7.dp))
+                        .clip(MaterialTheme.shapes.small)
                         .background(scheme.primaryContainer)
                         .clickable(role = Role.Button) {
                             resolve(approval.id, AgentApprovalDecisionInput.AllowAlways)
@@ -762,7 +770,7 @@ internal fun QuietMenu(
     var open by remember { mutableStateOf(false) }
     Box(modifier) {
         Row(
-            Modifier.heightIn(min = 32.dp).clip(RoundedCornerShape(7.dp))
+            Modifier.heightIn(min = 32.dp).clip(MaterialTheme.shapes.small)
                 .clickable(enabled = enabled, role = Role.Button) { open = true }
                 .semantics { if (label != null) contentDescription = label }
                 .padding(horizontal = 6.dp),
@@ -792,7 +800,7 @@ internal fun QuietDisclosure(title: String, expanded: Boolean, onClick: () -> Un
     val scheme = MaterialTheme.colorScheme
     Row(
         Modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(MaterialTheme.shapes.extraSmall)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,

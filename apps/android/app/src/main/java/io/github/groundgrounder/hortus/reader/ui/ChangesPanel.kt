@@ -24,7 +24,6 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -63,6 +62,10 @@ import io.github.groundgrounder.hortus.core.ReviewDiffLine
 import io.github.groundgrounder.hortus.core.ReviewEntryDetail
 import io.github.groundgrounder.hortus.core.ReviewEntryInfo
 import io.github.groundgrounder.hortus.core.ReviewMetadata
+import io.github.groundgrounder.hortus.ui.HortusBanner
+import io.github.groundgrounder.hortus.ui.HortusBannerTone
+import io.github.groundgrounder.hortus.ui.HortusEmptyState
+import io.github.groundgrounder.hortus.ui.HortusPaletteTokens
 import io.github.groundgrounder.hortus.reader.model.ChangesSessionOption
 import io.github.groundgrounder.hortus.reader.model.PendingRestoreAction
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
@@ -179,14 +182,11 @@ internal fun ChangesPanel(
         }
 
         if (state.sessionActive) {
-            Text(
-                stringResource(R.string.changes_active_readonly),
-                Modifier
-                    .fillMaxWidth()
-                    .background(if (dark) Color(0x21E2B46A) else Color(0x178A5600))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                style = MaterialTheme.typography.bodySmall,
-                color = if (dark) Color(0xFFE2B46A) else Color(0xFF8A5600),
+            HortusBanner(
+                message = stringResource(R.string.changes_active_readonly),
+                tone = HortusBannerTone.Warning,
+                horizontalPadding = 10.dp,
+                verticalPadding = 6.dp,
             )
         }
 
@@ -211,25 +211,19 @@ internal fun ChangesPanel(
         val selectedSession = state.selectedSession
         when {
             reader.vaultPath == null || state.sessions.isEmpty() -> WorkspaceEmpty(R.string.workspace_empty_changes)
-            selectedSession != null && !selectedSession.usable -> Box(Modifier.fillMaxSize().padding(12.dp)) {
-                Text(
-                    stringResource(R.string.changes_no_snapshot),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onSurfaceVariant,
-                )
-            }
-            summary == null && state.loadingSummary -> Box(Modifier.fillMaxSize().padding(12.dp)) {
-                Text(
-                    stringResource(R.string.knowledge_loading),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onSurfaceVariant,
-                )
-            }
+            selectedSession != null && !selectedSession.usable -> HortusEmptyState(
+                message = stringResource(R.string.changes_no_snapshot),
+                modifier = Modifier.fillMaxSize(),
+            )
+            summary == null && state.loadingSummary -> HortusEmptyState(
+                message = stringResource(R.string.knowledge_loading),
+                modifier = Modifier.fillMaxSize(),
+            )
             summary == null || summary.entries.isEmpty() -> WorkspaceEmpty(R.string.workspace_empty_changes)
             else -> {
                 val selectedSessionId = selectedSession?.id.orEmpty()
-                val addFg = if (dark) Color(0xFF9CE3BE) else Color(0xFF134B2F)
-                val delFg = if (dark) Color(0xFFFFCBC8) else Color(0xFF8C1A13)
+                val addFg = if (dark) HortusPaletteTokens.darkDiffAddFg else HortusPaletteTokens.lightDiffAddFg
+                val delFg = if (dark) HortusPaletteTokens.darkDiffDelFg else HortusPaletteTokens.lightDiffDelFg
                 val selectedEntry = state.selectedEntry
                 val listState = rememberLazyListState()
                 LazyColumn(Modifier.weight(1f).fillMaxWidth().verticalScrollbar(listState), state = listState) {
@@ -625,16 +619,16 @@ private fun DiffBlockView(
     onRestore: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val addBg = if (dark) Color(0x217BD0A5) else Color(0x1A1F6A44)
-    val addFg = if (dark) Color(0xFF9CE3BE) else Color(0xFF134B2F)
-    val delBg = if (dark) Color(0x24F2B8B5) else Color(0x17B3261E)
-    val delFg = if (dark) Color(0xFFFFCBC8) else Color(0xFF8C1A13)
+    val addBg = if (dark) HortusPaletteTokens.darkDiffAddBg else HortusPaletteTokens.lightDiffAddBg
+    val addFg = if (dark) HortusPaletteTokens.darkDiffAddFg else HortusPaletteTokens.lightDiffAddFg
+    val delBg = if (dark) HortusPaletteTokens.darkDiffDelBg else HortusPaletteTokens.lightDiffDelBg
+    val delFg = if (dark) HortusPaletteTokens.darkDiffDelFg else HortusPaletteTokens.lightDiffDelFg
     val lineNum = if (hunk.newStart > 0u) hunk.newStart.toInt() else hunk.oldStart.toInt()
 
     Column(
         Modifier
             .fillMaxWidth()
-            .background(scheme.surfaceContainerLow, RoundedCornerShape(8.dp))
+            .background(scheme.surfaceContainerLow, MaterialTheme.shapes.small)
             .padding(vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(1.dp),
     ) {

@@ -28,8 +28,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -80,7 +79,6 @@ import io.github.groundgrounder.hortus.core.settings.ReaderSpacing
 import io.github.groundgrounder.hortus.core.settings.ThemeMode
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
 import io.github.groundgrounder.hortus.ui.verticalScrollbar
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -209,7 +207,7 @@ internal fun SettingsCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(16.dp)
+    val shape = MaterialTheme.shapes.large
     Column(
         Modifier
             .fillMaxWidth()
@@ -244,8 +242,8 @@ internal fun <T> RecessedSegmentedRow(
 ) {
     val scheme = MaterialTheme.colorScheme
     val dark = scheme.surfaceContainerLowest.luminance() < 0.5f
-    val trackShape = RoundedCornerShape(10.dp)
-    val thumbShape = RoundedCornerShape(8.dp)
+    val trackShape = MaterialTheme.shapes.medium
+    val thumbShape = MaterialTheme.shapes.small
     Row(
         Modifier
             .fillMaxWidth()
@@ -352,14 +350,9 @@ private fun FontSizeSection(
     val minSp = MIN_READER_BODY_SP.roundToInt()
     val maxSp = MAX_READER_BODY_SP.roundToInt()
     var pendingSp by remember(currentSp) { mutableIntStateOf(currentSp.coerceIn(minSp, maxSp)) }
+    var pendingFromDrag by remember { mutableStateOf(false) }
     val decreaseDesc = stringResource(R.string.settings_font_decrease)
     val increaseDesc = stringResource(R.string.settings_font_increase)
-    LaunchedEffect(pendingSp) {
-        if (pendingSp != currentSp) {
-            delay(180)
-            onChangeSp(pendingSp)
-        }
-    }
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Row(
             Modifier.fillMaxWidth(),
@@ -385,6 +378,7 @@ private fun FontSizeSection(
             StepperSquareButton("−", decreaseDesc, enabled = pendingSp > minSp) {
                 val next = (pendingSp - 1).coerceIn(minSp, maxSp)
                 if (next != pendingSp) {
+                    pendingFromDrag = false
                     pendingSp = next
                     onChangeSp(next)
                 }
@@ -393,45 +387,25 @@ private fun FontSizeSection(
                 value = pendingSp.toFloat(),
                 onValueChange = { raw ->
                     val rounded = raw.roundToInt().coerceIn(minSp, maxSp)
-                    if (rounded != pendingSp) pendingSp = rounded
-                },
-                onValueChangeFinished = {
-                    if (pendingSp != currentSp) onChangeSp(pendingSp)
-                },
-                valueRange = minSp.toFloat()..maxSp.toFloat(),
-                thumb = {
-                    Box(
-                        Modifier
-                            .size(16.dp)
-                            .clip(CircleShape)
-                            .background(scheme.primary),
-                    )
-                },
-                track = { sliderState ->
-                    val fraction = ((sliderState.value - sliderState.valueRange.start) /
-                        (sliderState.valueRange.endInclusive - sliderState.valueRange.start).coerceAtLeast(0.001f))
-                        .coerceIn(0f, 1f)
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(CircleShape)
-                            .background(scheme.surfaceContainerHigh),
-                    ) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth(fraction)
-                                .height(4.dp)
-                                .clip(CircleShape)
-                                .background(scheme.primary),
-                        )
+                    if (rounded != pendingSp) {
+                        pendingFromDrag = true
+                        pendingSp = rounded
                     }
                 },
+                onValueChangeFinished = {
+                    if (pendingFromDrag) {
+                        pendingFromDrag = false
+                        if (pendingSp != currentSp) onChangeSp(pendingSp)
+                    }
+                },
+                valueRange = minSp.toFloat()..maxSp.toFloat(),
+                steps = (maxSp - minSp - 1).coerceAtLeast(0),
                 modifier = Modifier.weight(1f),
             )
             StepperSquareButton("+", increaseDesc, enabled = pendingSp < maxSp) {
                 val next = (pendingSp + 1).coerceIn(minSp, maxSp)
                 if (next != pendingSp) {
+                    pendingFromDrag = false
                     pendingSp = next
                     onChangeSp(next)
                 }
@@ -462,7 +436,7 @@ private fun StepperSquareButton(
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(9.dp)
+    val shape = MaterialTheme.shapes.small
     Box(
         Modifier
             .size(32.dp)
@@ -498,7 +472,7 @@ private fun CacheCard(onClear: () -> Unit) {
             )
             OutlinedButton(
                 onClick = onClear,
-                shape = RoundedCornerShape(9.dp),
+                shape = MaterialTheme.shapes.small,
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 modifier = Modifier.height(34.dp),
             ) {

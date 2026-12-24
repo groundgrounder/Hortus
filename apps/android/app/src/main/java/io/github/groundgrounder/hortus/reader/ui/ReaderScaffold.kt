@@ -8,7 +8,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -17,6 +16,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -110,6 +110,10 @@ private fun ReaderScaffold(
     val knowledge by viewModel.knowledgeState.collectAsStateWithLifecycle()
     val newNoteState by viewModel.newNoteState.collectAsStateWithLifecycle()
     val bodySizePx by viewModel.bodySizePx.collectAsStateWithLifecycle()
+    val fontScale = LocalDensity.current.fontScale
+    LaunchedEffect(fontScale) {
+        viewModel.setFontScale(fontScale)
+    }
     var chooseFolder by remember { mutableStateOf(false) }
     var fileRequest by remember { mutableStateOf<FileRequest?>(null) }
     var phoneAgent by remember { mutableStateOf(false) }
@@ -476,7 +480,7 @@ private fun PhoneBottomPill(
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(9.dp)
+    val shape = MaterialTheme.shapes.small
     val bg = if (raised) scheme.surfaceContainerLowest else Color.Transparent
     val borderMod = if (raised) Modifier.border(1.dp, scheme.outlineVariant, shape) else Modifier
     val tint = if (raised) scheme.primary else scheme.onSurfaceVariant

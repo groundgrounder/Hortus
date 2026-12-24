@@ -31,7 +31,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -53,6 +52,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -219,6 +219,21 @@ internal fun TableBlockView(
             }
         }
     }
+    val tableAccessibilityText = remember(media.cells, media.columns, media.rows) {
+        val cols = media.columns.size.coerceAtLeast(1)
+        val rows = media.rows.toInt().coerceAtLeast(0)
+        buildString {
+            for (r in 0 until rows) {
+                val rowText = (0 until cols)
+                    .mapNotNull { c -> media.cells.getOrNull(r * cols + c)?.text?.trim()?.takeIf { it.isNotEmpty() } }
+                    .joinToString(" | ")
+                if (rowText.isNotEmpty()) {
+                    if (isNotEmpty()) append('\n')
+                    append(rowText)
+                }
+            }
+        }
+    }
     val scrollContainerModifier = if (needsHorizontalScroll) {
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
     } else {
@@ -226,7 +241,7 @@ internal fun TableBlockView(
     }
     val columnsFloat = remember(media.columns) { media.columns.map { it.toFloat() } }
     val alignmentsInt = remember(media.alignments) { media.alignments.map { it.toInt() } }
-    val tableShape = RoundedCornerShape(11.dp)
+    val tableShape = MaterialTheme.shapes.medium
     val verticalPaddingDp = with(composeDensity) {
         ReaderTypographyMetrics.compute(bodySizePx, density, 1f).blockMediaPaddingPx.toDp()
     }
@@ -244,6 +259,9 @@ internal fun TableBlockView(
                     Modifier.fillMaxWidth().height(tableHeightDp)
                 })
                     .semantics {
+                        if (tableAccessibilityText.isNotEmpty()) {
+                            contentDescription = tableAccessibilityText
+                        }
                         if (accessibilityLinks.isNotEmpty()) {
                             customActions = accessibilityLinks
                         }
@@ -528,7 +546,7 @@ internal fun ImageBlockView(
             modifier
                 .fillMaxWidth()
                 .padding(vertical = verticalPaddingDp)
-                .background(palette.codeBackground, RoundedCornerShape(8.dp))
+                .background(palette.codeBackground, MaterialTheme.shapes.small)
                 .padding(12.dp),
         ) {
             Text(
@@ -630,7 +648,7 @@ internal fun MathBlockView(
                     Modifier
                         .fillMaxWidth()
                         .padding(vertical = with(density) { verticalPadding.toDp() })
-                        .background(palette.codeBackground, RoundedCornerShape(6.dp))
+                        .background(palette.codeBackground, MaterialTheme.shapes.small)
                         .padding(10.dp),
                 ) {
                     Text(

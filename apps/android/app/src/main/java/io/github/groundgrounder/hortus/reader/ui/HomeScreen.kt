@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -48,7 +47,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,6 +55,8 @@ import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.app.IntentRouter
 import io.github.groundgrounder.hortus.reader.model.ReaderUiState
 import io.github.groundgrounder.hortus.reader.state.ReaderViewModel
+import io.github.groundgrounder.hortus.ui.HortusBanner
+import io.github.groundgrounder.hortus.ui.HortusBannerTone
 import io.github.groundgrounder.hortus.ui.HortusPaletteTokens
 import io.github.groundgrounder.hortus.ui.verticalScrollbar
 import kotlinx.coroutines.Dispatchers
@@ -109,24 +109,10 @@ internal fun HomeScreen(
                         titleContentColor = scheme.onSurface,
                     ),
                     title = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(28.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(scheme.primary),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                WorkspaceIcon(WorkspaceGlyph.BRAND_MARK, Modifier.size(16.dp), scheme.onPrimary)
-                            }
-                            Text(
-                                stringResource(R.string.app_name),
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            )
-                        }
+                        Text(
+                            stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        )
                     },
                     actions = {
                         WorkspaceButton(
@@ -139,44 +125,15 @@ internal fun HomeScreen(
                 )
                 HorizontalDivider(color = scheme.outlineVariant)
                 if (!hasAccess) {
-                    val amber = if (dark) HortusPaletteTokens.darkAmber else HortusPaletteTokens.lightAmber
-                    val amberSoft = if (dark) HortusPaletteTokens.darkAmberSoft else HortusPaletteTokens.lightAmberSoft
-                    val amberBorder = if (dark) HortusPaletteTokens.darkAmberBorder else HortusPaletteTokens.lightAmberBorder
-                    Column {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(amberSoft)
-                                .padding(horizontal = 16.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text(
-                                stringResource(R.string.permission_body),
-                                modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = amber,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Box(
-                                Modifier
-                                    .height(28.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(scheme.primaryContainer)
-                                    .clickable(role = Role.Button, onClick = onRequestPermission)
-                                    .padding(horizontal = 11.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    stringResource(R.string.permission_grant_action),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                    color = scheme.onPrimaryContainer,
-                                )
-                            }
-                        }
-                        HorizontalDivider(color = amberBorder)
-                    }
+                    HortusBanner(
+                        message = stringResource(R.string.permission_body),
+                        tone = HortusBannerTone.Warning,
+                        horizontalPadding = 16.dp,
+                        maxLines = 2,
+                        showBottomDivider = true,
+                        actionLabel = stringResource(R.string.permission_grant_action),
+                        onAction = onRequestPermission,
+                    )
                 }
             }
         },
@@ -202,7 +159,7 @@ internal fun HomeScreen(
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                 color = scheme.onSurfaceVariant,
                             )
-                            val cardShape = RoundedCornerShape(16.dp)
+                            val cardShape = MaterialTheme.shapes.large
                             Row(
                                 Modifier
                                     .fillMaxWidth()
@@ -217,7 +174,7 @@ internal fun HomeScreen(
                                 Box(
                                     Modifier
                                         .size(40.dp)
-                                        .clip(RoundedCornerShape(11.dp))
+                                        .clip(MaterialTheme.shapes.medium)
                                         .background(scheme.primaryContainer),
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -265,7 +222,7 @@ internal fun HomeScreen(
                             Button(
                                 onClick = { pickerOpen = true },
                                 enabled = hasAccess,
-                                shape = RoundedCornerShape(10.dp),
+                                shape = MaterialTheme.shapes.small,
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = scheme.primary,
@@ -282,7 +239,7 @@ internal fun HomeScreen(
                             }
                         }
                         if (displayed.recentFolders.isNotEmpty()) {
-                            val cardShape = RoundedCornerShape(16.dp)
+                            val cardShape = MaterialTheme.shapes.large
                             val folderTint = if (dark) HortusPaletteTokens.darkTreeFolder else HortusPaletteTokens.lightTreeFolder
                             Column(
                                 Modifier
@@ -304,7 +261,7 @@ internal fun HomeScreen(
                                         Box(
                                             Modifier
                                                 .size(36.dp)
-                                                .clip(RoundedCornerShape(10.dp))
+                                                .clip(MaterialTheme.shapes.small)
                                                 .background(scheme.surfaceContainerLow),
                                             contentAlignment = Alignment.Center,
                                         ) {
@@ -350,10 +307,10 @@ internal fun HomeScreen(
                 }
                 state.error?.let { error ->
                     item {
-                        Text(
-                            error,
-                            color = scheme.error,
-                            modifier = Modifier.padding(vertical = 8.dp),
+                        HortusBanner(
+                            message = error,
+                            tone = HortusBannerTone.Danger,
+                            rounded = true,
                         )
                     }
                 }

@@ -175,7 +175,6 @@ def android_dependencies(catalog_path=ROOT / 'apps/android/gradle/libs.versions.
         ('androidx-compose-foundation', None, versions.get('composeBom', ''), 'Apache-2.0', 'https://developer.android.com/jetpack/androidx/compose'),
         ('androidx-compose-ui', None, versions.get('composeBom', ''), 'Apache-2.0', 'https://developer.android.com/jetpack/androidx/compose'),
         ('androidx-compose-material3', None, versions.get('composeBom', ''), 'Apache-2.0', 'https://developer.android.com/jetpack/androidx/compose'),
-        ('androidx-compose-material-icons-core', None, versions.get('composeBom', ''), 'Apache-2.0', 'https://developer.android.com/jetpack/androidx/compose'),
         ('androidx-profileinstaller', None, None, 'Apache-2.0', 'https://developer.android.com/jetpack/androidx'),
         ('androidsvg', None, None, 'Apache-2.0', 'https://github.com/BigBadaboom/androidsvg'),
         ('jna', None, None, 'LGPL-2.1-or-later OR Apache-2.0', 'https://github.com/java-native-access/jna'),

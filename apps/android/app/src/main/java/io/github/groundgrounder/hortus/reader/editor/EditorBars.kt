@@ -6,8 +6,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.HorizontalDivider
@@ -17,16 +15,8 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
@@ -34,8 +24,9 @@ import io.github.groundgrounder.hortus.R
 import io.github.groundgrounder.hortus.core.MarkdownFormatAction
 import io.github.groundgrounder.hortus.core.MarkdownFormatContext
 import io.github.groundgrounder.hortus.core.markdownFormatContext
+import io.github.groundgrounder.hortus.reader.ui.WorkspaceButton
 import io.github.groundgrounder.hortus.reader.ui.WorkspaceGlyph
-import io.github.groundgrounder.hortus.reader.ui.WorkspaceIcon
+import io.github.groundgrounder.hortus.ui.HortusCompactTextField
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -112,7 +103,13 @@ internal fun EditorFormatBar(
                 val opensExistingTable = tool == FormatTool.TABLE && context?.table == true && !sourceMode
                 val enabled = editable && context?.formattingDisabled != true &&
                     (!tool.block || context?.blockFormattingDisabled != true || opensExistingTable)
-                ToolButton(tool.title, tool.icon, enabled, active) { format(tool.action) }
+                WorkspaceButton(
+                    glyph = tool.icon,
+                    label = tool.title,
+                    enabled = enabled,
+                    active = active,
+                    iconSize = 16.dp,
+                ) { format(tool.action) }
                 if (tool.separatorAfter) {
                     VerticalDivider(
                         Modifier.height(16.dp).padding(horizontal = 4.dp),
@@ -120,8 +117,8 @@ internal fun EditorFormatBar(
                     )
                 }
             }
-            ToolButton(R.string.editor_undo, WorkspaceGlyph.UNDO, canUndo, onClick = undo)
-            ToolButton(R.string.editor_redo, WorkspaceGlyph.REDO, canRedo, onClick = redo)
+            WorkspaceButton(WorkspaceGlyph.UNDO, R.string.editor_undo, enabled = canUndo, iconSize = 16.dp, onClick = undo)
+            WorkspaceButton(WorkspaceGlyph.REDO, R.string.editor_redo, enabled = canRedo, iconSize = 16.dp, onClick = redo)
         }
         if (saving || dirty) {
             Text(
@@ -132,7 +129,14 @@ internal fun EditorFormatBar(
                 maxLines = 1,
             )
         }
-        ToolButton(R.string.editor_find_replace, WorkspaceGlyph.SEARCH, enabled = true, active = searchOpen, onClick = find)
+        WorkspaceButton(
+            glyph = WorkspaceGlyph.SEARCH,
+            label = R.string.editor_find_replace,
+            enabled = true,
+            active = searchOpen,
+            iconSize = 16.dp,
+            onClick = find,
+        )
     }
 }
 
@@ -162,79 +166,45 @@ internal fun EditorFindBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        FindField(R.string.editor_find, query, onQuery, Modifier.weight(1f).focusRequester(focus), next)
+        val findLabel = stringResource(R.string.editor_find)
+        val replaceLabel = stringResource(R.string.editor_replace)
+        HortusCompactTextField(
+            value = query,
+            onValueChange = onQuery,
+            contentDescription = findLabel,
+            placeholder = findLabel,
+            height = 30.dp,
+            horizontalPadding = 8.dp,
+            showBorder = false,
+            focusRequester = focus,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { next() }),
+            modifier = Modifier.weight(1f),
+        )
         Text(
             if (count == 0) "0/0" else "${index + 1}/$count",
             Modifier.padding(horizontal = 4.dp),
             style = MaterialTheme.typography.labelSmall,
             color = scheme.onSurfaceVariant,
         )
-        ToolButton(R.string.editor_previous_match, WorkspaceGlyph.ARROW_UP, count > 0 && canChange, compact = true, onClick = previous)
-        ToolButton(R.string.editor_next_match, WorkspaceGlyph.ARROW_DOWN, count > 0 && canChange, compact = true, onClick = next)
-        FindField(R.string.editor_replace, replacement, onReplacement, Modifier.weight(1f), replace)
-        ToolButton(R.string.editor_replace_match, WorkspaceGlyph.REPLACE, count > 0 && canChange, compact = true, onClick = replace)
-        ToolButton(R.string.editor_replace_all, WorkspaceGlyph.REPLACE_ALL, count > 0 && canChange, compact = true, onClick = replaceAll)
-        ToolButton(R.string.editor_close_find, WorkspaceGlyph.CLOSE, enabled = true, compact = true, onClick = close)
+        WorkspaceButton(WorkspaceGlyph.ARROW_UP, R.string.editor_previous_match, enabled = count > 0 && canChange, size = 28.dp, iconSize = 16.dp, onClick = previous)
+        WorkspaceButton(WorkspaceGlyph.ARROW_DOWN, R.string.editor_next_match, enabled = count > 0 && canChange, size = 28.dp, iconSize = 16.dp, onClick = next)
+        HortusCompactTextField(
+            value = replacement,
+            onValueChange = onReplacement,
+            contentDescription = replaceLabel,
+            placeholder = replaceLabel,
+            height = 30.dp,
+            horizontalPadding = 8.dp,
+            showBorder = false,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { replace() }),
+            modifier = Modifier.weight(1f),
+        )
+        WorkspaceButton(WorkspaceGlyph.REPLACE, R.string.editor_replace_match, enabled = count > 0 && canChange, size = 28.dp, iconSize = 16.dp, onClick = replace)
+        WorkspaceButton(WorkspaceGlyph.REPLACE_ALL, R.string.editor_replace_all, enabled = count > 0 && canChange, size = 28.dp, iconSize = 16.dp, onClick = replaceAll)
+        WorkspaceButton(WorkspaceGlyph.CLOSE, R.string.editor_close_find, enabled = true, size = 28.dp, iconSize = 16.dp, onClick = close)
     }
     HorizontalDivider(color = scheme.outlineVariant)
     LaunchedEffect(Unit) { focus.requestFocus() }
-}
-
-@Composable
-private fun FindField(label: Int, value: String, onValue: (String) -> Unit, modifier: Modifier, action: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val style = MaterialTheme.typography.bodySmall
-    val description = stringResource(label)
-    BasicTextField(
-        value = value, onValueChange = onValue, singleLine = true,
-        modifier = modifier.semantics { contentDescription = description },
-        textStyle = style.copy(color = colors.onSurface),
-        cursorBrush = SolidColor(colors.primary),
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = { action() }),
-        decorationBox = { field ->
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(30.dp)
-                    .background(colors.surfaceContainerLowest, RoundedCornerShape(7.dp))
-                    .padding(horizontal = 8.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (value.isEmpty()) Text(description, color = colors.onSurfaceVariant, style = style, maxLines = 1)
-                field()
-            }
-        },
-    )
-}
-
-@Composable
-private fun ToolButton(
-    label: Int,
-    icon: WorkspaceGlyph,
-    enabled: Boolean,
-    active: Boolean = false,
-    compact: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val description = stringResource(label)
-    val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(8.dp)
-    val background = if (active) colors.primaryContainer else Color.Transparent
-    val color = when {
-        !enabled -> colors.onSurfaceVariant.copy(alpha = 0.36f)
-        active -> colors.onPrimaryContainer
-        else -> colors.onSurfaceVariant
-    }
-    Box(
-        Modifier
-            .size(width = if (compact) 28.dp else 34.dp, height = 32.dp)
-            .clip(shape)
-            .background(background)
-            .semantics { contentDescription = description; selected = active }
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        WorkspaceIcon(icon, Modifier.size(16.dp), color)
-    }
 }

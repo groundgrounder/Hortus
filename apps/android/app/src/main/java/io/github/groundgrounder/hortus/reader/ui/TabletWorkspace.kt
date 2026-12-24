@@ -10,7 +10,6 @@ import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.foundation.layout.WindowInsets
@@ -492,7 +491,7 @@ private fun ToolSlot(
     val scheme = MaterialTheme.colorScheme
     val dark = scheme.surfaceContainerLowest.luminance() < 0.5f
     val group = layout.groupOf(tool)
-    val shape = RoundedCornerShape(8.dp)
+    val shape = MaterialTheme.shapes.small
     val bg = when {
         !active -> Color.Transparent
         dark -> scheme.surfaceContainerHigh
@@ -552,7 +551,7 @@ private fun DocumentTab(
     var menu by remember { mutableStateOf(false) }
     val active = pane.active == path
     val scheme = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(8.dp)
+    val shape = MaterialTheme.shapes.small
     val selectedTab = active && focused
     Box {
         Row(

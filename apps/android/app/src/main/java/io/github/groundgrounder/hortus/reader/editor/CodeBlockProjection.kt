@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package io.github.groundgrounder.hortus.reader.editor
 
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import io.github.groundgrounder.hortus.reader.model.ReaderPalette
 import io.github.groundgrounder.hortus.reader.ui.scanYamlFrontmatter
+import io.github.groundgrounder.hortus.ui.HortusPaletteTokens
 
 internal data class FrontmatterBlock(
     val openingLine: Int,
@@ -260,12 +260,12 @@ internal fun parseCalloutBlocks(
 internal fun syntaxTokenColor(token: PlainToken, palette: ReaderPalette): Int {
     val dark = palette.dark
     return when (token) {
-        PlainToken.KEY, PlainToken.HEADER -> if (dark) Color(0xFFC6A0F6).toArgb() else Color(0xFF6D3FA0).toArgb()
-        PlainToken.COMMENT, PlainToken.SEPARATOR -> if (dark) Color(0xFF7E8D86).toArgb() else Color(0xFF73807A).toArgb()
-        PlainToken.KEYWORD -> if (dark) Color(0xFFC6A0F6).toArgb() else Color(0xFF6D3FA0).toArgb()
-        PlainToken.TYPE -> if (dark) Color(0xFF7DC4E4).toArgb() else Color(0xFF1D6278).toArgb()
-        PlainToken.STRING -> if (dark) Color(0xFF8BD5A4).toArgb() else Color(0xFF236C47).toArgb()
-        PlainToken.NUMBER -> if (dark) Color(0xFFE6B86E).toArgb() else Color(0xFF8A5306).toArgb()
-        PlainToken.LITERAL -> if (dark) Color(0xFFF2B4B0).toArgb() else Color(0xFFB42B23).toArgb()
+        PlainToken.KEY, PlainToken.HEADER -> if (dark) HortusPaletteTokens.darkSyntaxKeyword.toArgb() else HortusPaletteTokens.lightSyntaxKeyword.toArgb()
+        PlainToken.COMMENT, PlainToken.SEPARATOR -> if (dark) HortusPaletteTokens.darkSyntaxComment.toArgb() else HortusPaletteTokens.lightSyntaxComment.toArgb()
+        PlainToken.KEYWORD -> if (dark) HortusPaletteTokens.darkSyntaxKeyword.toArgb() else HortusPaletteTokens.lightSyntaxKeyword.toArgb()
+        PlainToken.TYPE -> if (dark) HortusPaletteTokens.darkSyntaxType.toArgb() else HortusPaletteTokens.lightSyntaxType.toArgb()
+        PlainToken.STRING -> if (dark) HortusPaletteTokens.darkSyntaxString.toArgb() else HortusPaletteTokens.lightSyntaxString.toArgb()
+        PlainToken.NUMBER -> if (dark) HortusPaletteTokens.darkSyntaxNumber.toArgb() else HortusPaletteTokens.lightSyntaxNumber.toArgb()
+        PlainToken.LITERAL -> if (dark) HortusPaletteTokens.darkSyntaxLiteral.toArgb() else HortusPaletteTokens.lightSyntaxLiteral.toArgb()
     }
 }
