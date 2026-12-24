@@ -26,8 +26,11 @@ import io.github.groundgrounder.hortus.reader.editor.parseFrontmatterBlock
 import io.github.groundgrounder.hortus.reader.state.ChangesDetailCache
 import io.github.groundgrounder.hortus.reader.state.SearchBackend
 import io.github.groundgrounder.hortus.reader.state.SearchKnowledgeController
+import io.github.groundgrounder.hortus.reader.deriveDebugSideMode
 import io.github.groundgrounder.hortus.reader.model.SearchTab
+import io.github.groundgrounder.hortus.reader.state.SidebarLayout
 import io.github.groundgrounder.hortus.reader.state.SidebarSide
+import io.github.groundgrounder.hortus.reader.state.ToolGroup
 import io.github.groundgrounder.hortus.reader.state.WorkspaceLayout
 import io.github.groundgrounder.hortus.reader.state.WorkspaceLayoutRepository
 import io.github.groundgrounder.hortus.reader.state.WorkspaceTool
@@ -339,5 +342,82 @@ class And160J2RefactorTest {
             dirtyEditorPath = null,
         )
         assertEquals(setOf("a.md"), cleanEvicted.keys)
+    }
+
+    @Test
+    fun deriveDebugSideModeFollowsRealLayoutAndRejectsStalePreference() {
+        val defaultLayout = WorkspaceLayout()
+        assertEquals("files", deriveDebugSideMode(defaultLayout))
+        assertEquals("files", deriveDebugSideMode(defaultLayout, WorkspaceTool.FILES))
+        assertEquals("outline", deriveDebugSideMode(defaultLayout, WorkspaceTool.OUTLINE))
+        assertEquals(
+            "backlinks",
+            deriveDebugSideMode(
+                defaultLayout.update(SidebarSide.RIGHT, defaultLayout.right.activate(WorkspaceTool.BACKLINKS)),
+                WorkspaceTool.BACKLINKS,
+            ),
+        )
+        val tagsLayout = defaultLayout.update(
+            SidebarSide.LEFT,
+            defaultLayout.left.activate(WorkspaceTool.TAGS),
+        )
+        assertEquals("tags", deriveDebugSideMode(tagsLayout, WorkspaceTool.TAGS))
+        assertEquals("tags", deriveDebugSideMode(tagsLayout))
+
+        // 右侧隐藏时，过期的右侧偏好被忽略并回退到真实左栏。
+        val hiddenRight = defaultLayout.update(
+            SidebarSide.RIGHT,
+            defaultLayout.right.copy(visible = false),
+        )
+        assertEquals("tags", deriveDebugSideMode(
+            hiddenRight.update(SidebarSide.LEFT, hiddenRight.left.activate(WorkspaceTool.TAGS)),
+            WorkspaceTool.OUTLINE,
+        ))
+        // 左栏隐藏且偏好位于隐藏侧时同样回退。
+        val hiddenLeftOutline = defaultLayout.update(
+            SidebarSide.LEFT,
+            defaultLayout.left.copy(visible = false),
+        ).update(
+            SidebarSide.RIGHT,
+            SidebarLayout(
+                listOf(ToolGroup(listOf(WorkspaceTool.OUTLINE, WorkspaceTool.AGENT), WorkspaceTool.AGENT)),
+                visible = false,
+            ),
+        )
+        assertEquals("files", deriveDebugSideMode(hiddenLeftOutline, WorkspaceTool.OUTLINE))
+
+        // 分组已切到其他工具时，旧偏好不再生效。
+        val switchedRight = defaultLayout.update(
+            SidebarSide.RIGHT,
+            SidebarLayout(
+                listOf(
+                    ToolGroup(listOf(WorkspaceTool.OUTLINE, WorkspaceTool.AGENT), WorkspaceTool.AGENT),
+                ),
+            ),
+        )
+        assertEquals("files", deriveDebugSideMode(switchedRight, WorkspaceTool.OUTLINE))
+        val switchedLeft = defaultLayout.update(
+            SidebarSide.LEFT,
+            SidebarLayout(
+                listOf(
+                    ToolGroup(listOf(WorkspaceTool.FILES, WorkspaceTool.SEARCH), WorkspaceTool.SEARCH),
+                ),
+            ),
+        )
+        assertEquals("files", deriveDebugSideMode(switchedLeft, WorkspaceTool.FILES))
+        assertEquals("files", deriveDebugSideMode(switchedLeft))
+
+        // 可追踪工具不属于默认左右两侧时，偏好与左栏回退均被过滤。
+        val customOnly = WorkspaceLayout(
+            left = SidebarLayout(listOf(ToolGroup(listOf(WorkspaceTool.SEARCH), WorkspaceTool.SEARCH))),
+            right = SidebarLayout(listOf(ToolGroup(listOf(WorkspaceTool.CHANGES), WorkspaceTool.CHANGES))),
+        )
+        assertEquals("files", deriveDebugSideMode(customOnly, WorkspaceTool.OUTLINE))
+
+        // 工具跨侧移动后按移动后的真实布局派生。
+        val movedOutline = defaultLayout.move(WorkspaceTool.OUTLINE, SidebarSide.LEFT, 1)
+        assertEquals("outline", deriveDebugSideMode(movedOutline, WorkspaceTool.OUTLINE))
+        val movedTags = defaultLayout.move(WorkspaceTool.TAGS, SidebarSide.RIGHT, 1)
+        assertEquals("tags", deriveDebugSideMode(movedTags, WorkspaceTool.TAGS))
     }
 }

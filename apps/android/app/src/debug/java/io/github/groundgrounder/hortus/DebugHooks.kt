@@ -49,6 +49,7 @@ internal object DebugHooks {
                         minSequence = initialSequence + 1L
                     }
                 } else {
+                    DebugInspection.preferredSideTool = null
                     openJob = viewModel.start(vault, note)
                     minSequence = initialSequence + 1L
                 }
@@ -59,6 +60,7 @@ internal object DebugHooks {
                     val savedVault = viewModel.preferencesState.vaultPath
                     if (savedVault != null) {
                         expectedVault = savedVault
+                        DebugInspection.preferredSideTool = null
                         openJob = viewModel.start(savedVault, note)
                         minSequence = initialSequence + 1L
                     } else if (!viewModel.isPreferencesLoaded) {
@@ -66,6 +68,7 @@ internal object DebugHooks {
                         openJob = activity.lifecycleScope.launch {
                             val loaded = viewModel.awaitPreferences().vaultPath ?: return@launch
                             expectedVault = loaded
+                            DebugInspection.preferredSideTool = null
                             viewModel.start(loaded, note)?.join()
                         }
                     }
@@ -182,6 +185,8 @@ internal object DebugHooks {
                 }
                 val layout = viewModel.workspaceLayout.value
                 val side = SidebarSide.entries.firstOrNull { layout[it].groupOf(tool) >= 0 } ?: SidebarSide.LEFT
+                if (!layout[side].visible) viewModel.toggleSidebar(side)
+                DebugInspection.preferredSideTool = tool
                 viewModel.activateTool(side, tool)
                 when (tool) {
                     WorkspaceTool.OUTLINE -> viewModel.openKnowledge(KnowledgeTab.OUTLINE, sheet = false)

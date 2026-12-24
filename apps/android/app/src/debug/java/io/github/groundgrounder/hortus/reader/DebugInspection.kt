@@ -20,6 +20,9 @@ import io.github.groundgrounder.hortus.core.model.TextItem
 import io.github.groundgrounder.hortus.data.ImageLoader
 import io.github.groundgrounder.hortus.reader.render.DiagramPreviewCache
 import io.github.groundgrounder.hortus.reader.render.diagramUnitScale
+import io.github.groundgrounder.hortus.reader.state.SidebarSide
+import io.github.groundgrounder.hortus.reader.state.WorkspaceLayout
+import io.github.groundgrounder.hortus.reader.state.WorkspaceTool
 import io.github.groundgrounder.hortus.reader.ui.snippetDisplay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -41,7 +44,35 @@ private fun occurrences(text: String, needle: String): Int {
     return count
 }
 
+private val modeledSideTools = setOf(
+    WorkspaceTool.FILES,
+    WorkspaceTool.OUTLINE,
+    WorkspaceTool.BACKLINKS,
+    WorkspaceTool.TAGS,
+)
+
+internal fun deriveDebugSideMode(
+    layout: WorkspaceLayout,
+    preferredTool: WorkspaceTool? = null,
+): String {
+    if (preferredTool != null &&
+        preferredTool in modeledSideTools &&
+        SidebarSide.entries.any { side ->
+            val sidebar = layout[side]
+            sidebar.visible && sidebar.groups.any { it.active == preferredTool }
+        }
+    ) {
+        return preferredTool.name.lowercase()
+    }
+    val fallback = layout.left.groups.asSequence()
+        .map { it.active }
+        .firstOrNull { it in modeledSideTools } ?: WorkspaceTool.FILES
+    return fallback.name.lowercase()
+}
+
 internal object DebugInspection {
+    @Volatile var preferredSideTool: WorkspaceTool? = null
+
     suspend fun write(
         activity: MainActivity,
         name: String,
@@ -240,7 +271,7 @@ internal object DebugInspection {
             .put("sidePaneOpen", viewModel.workspaceLayout.value.left.visible)
             .put(
                 "sideMode",
-                viewModel.workspaceLayout.value.left.groups.firstOrNull()?.active?.name?.lowercase() ?: "files",
+                deriveDebugSideMode(viewModel.workspaceLayout.value, preferredSideTool),
             )
             .put("externalOpenMode", DebugSessionMetrics.externalMode)
             .put("canEdit", viewModel.canEdit)
