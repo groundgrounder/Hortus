@@ -416,17 +416,9 @@ internal class WindowedTextBuffer private constructor(
 
         internal fun snapBackward(text: CharSequence, rawOffset: Int, minOffset: Int = 0): Int {
             var pos = rawOffset.coerceIn(minOffset.coerceAtLeast(0), text.length)
-            var steps = 0
-            while (pos > minOffset && isUnsafeSplit(text, pos) && steps < MAX_CLUSTER_WALK_UNITS) {
-                pos--
-                steps++
-            }
-            // Hard guarantee: never split CRLF or UTF-16 surrogate pair even past cluster cap.
-            while (pos > 0 && (
-                    (text[pos - 1] == '\r' && pos < text.length && text[pos] == '\n') ||
-                        (text[pos - 1].isHighSurrogate() && pos < text.length && text[pos].isLowSurrogate())
-                    )
-            ) {
+            // A requested floor inside a cluster is not a safe stopping point: keep walking
+            // back past minOffset until the cut lands on a real cluster boundary.
+            while (pos > 0 && isUnsafeSplit(text, pos)) {
                 pos--
             }
             return pos
@@ -435,19 +427,12 @@ internal class WindowedTextBuffer private constructor(
         internal fun snapForward(text: CharSequence, rawOffset: Int, maxOffset: Int = text.length): Int {
             val upper = maxOffset.coerceAtMost(text.length)
             var pos = rawOffset.coerceIn(0, upper)
-            var steps = 0
-            while (pos < upper && isUnsafeSplit(text, pos) && steps < MAX_CLUSTER_WALK_UNITS) {
-                pos++
-                steps++
-            }
-            while (pos < text.length && pos > 0 && (
-                    (text[pos - 1] == '\r' && text[pos] == '\n') ||
-                        (text[pos - 1].isHighSurrogate() && text[pos].isLowSurrogate())
-                    )
-            ) {
+            // A requested ceiling inside a cluster is not a safe stopping point: keep walking
+            // forward past maxOffset until the cut lands on a real cluster boundary.
+            while (pos < text.length && isUnsafeSplit(text, pos)) {
                 pos++
             }
-            return pos.coerceAtMost(text.length)
+            return pos
         }
 
         private fun findLineStartBounded(text: CharSequence, from: Int, limitChars: Int): Int {
@@ -481,6 +466,15 @@ internal class WindowedTextBuffer private constructor(
             return prev == '\n' || prev == '\r'
         }
 
+        private fun lineIsUltraLong(text: CharSequence, offset: Int, longLineChars: Int): Boolean {
+            val len = text.length
+            val probeStart = findLineStartBounded(text, offset, longLineChars + 1)
+            val probeEnd = findLineEndBounded(text, offset, longLineChars + 1)
+            return (probeEnd - probeStart > longLineChars) ||
+                !isAtLineStart(text, probeStart) ||
+                (probeEnd < len && text[probeEnd - 1] != '\n' && text[probeEnd - 1] != '\r')
+        }
+
         internal fun computeWindowBounds(
             text: CharSequence,
             anchorOffset: Int,
@@ -494,13 +488,9 @@ internal class WindowedTextBuffer private constructor(
             val anchor = snapBackward(text, anchorOffset.coerceIn(0, len), 0)
 
             // Check if the anchor resides inside an ultra-long line (> longLineChars).
-            val probeStart = findLineStartBounded(text, anchor, longLineChars + 1)
-            val probeEnd = findLineEndBounded(text, anchor, longLineChars + 1)
-            val anchorLineIsLong =
-                (probeEnd - probeStart > longLineChars) ||
-                    (!isAtLineStart(text, probeStart)) ||
-                    (probeEnd < len && text[probeEnd - 1] != '\n' && text[probeEnd - 1] != '\r')
-            if (anchorLineIsLong) {
+            if (lineIsUltraLong(text, anchor, longLineChars)) {
+                val probeStart = findLineStartBounded(text, anchor, longLineChars + 1)
+                val probeEnd = findLineEndBounded(text, anchor, longLineChars + 1)
                 var fullLineStart = probeStart
                 while (fullLineStart > 0 && text[fullLineStart - 1] != '\n' && text[fullLineStart - 1] != '\r') {
                     fullLineStart--
@@ -516,6 +506,8 @@ internal class WindowedTextBuffer private constructor(
                     val rawStart = (anchor - longLineChars / 2).coerceAtLeast(fullLineStart)
                     var start = snapBackward(text, rawStart, fullLineStart)
                     var end = snapForward(text, (start + longLineChars).coerceAtMost(fullLineEnd), fullLineEnd)
+                    if (end > fullLineEnd) end = snapBackward(text, fullLineEnd, 0)
+                    if (end < start) end = snapForward(text, (start + 1).coerceAtMost(len), len)
                     if (end - start > longLineChars) {
                         val trimmed = snapBackward(text, start + longLineChars, start)
                         if (trimmed >= anchor && trimmed > start) {
@@ -555,6 +547,11 @@ internal class WindowedTextBuffer private constructor(
             start = snapBackward(text, start, 0)
             end = snapForward(text, end, len)
             if (end < start) end = start
+            if (end <= start && len > 0) {
+                val nextStart = if (start >= len) snapBackward(text, len - 1, 0) else start
+                start = nextStart
+                end = snapForward(text, (nextStart + 1).coerceAtMost(len), len)
+            }
             return WindowBounds(start, end)
         }
 
@@ -568,7 +565,14 @@ internal class WindowedTextBuffer private constructor(
             longLineChars: Int,
         ): WindowBounds {
             val len = text.length
-            var start = snapStartToLine(text, desiredStart, desiredStart)
+            val probeStart = desiredStart.coerceIn(0, len)
+            val desiredLongLine = lineIsUltraLong(text, probeStart, longLineChars) &&
+                findLineEndBounded(text, probeStart, longLineChars + 1) - probeStart > longLineChars
+            var start = if (desiredLongLine) {
+                snapBackward(text, probeStart, 0)
+            } else {
+                snapStartToLine(text, probeStart, len)
+            }
             if (start <= currentStart) {
                 start = snapForward(text, currentEnd.coerceAtMost(len - 1), len)
             }
@@ -580,14 +584,29 @@ internal class WindowedTextBuffer private constructor(
             val isLong = lineEnd - start > longLineChars || (lineEnd < len && text[lineEnd - 1] != '\n' && text[lineEnd - 1] != '\r')
             if (isLong) {
                 var end = snapBackward(text, (start + longLineChars).coerceAtMost(len), start)
+                if (end <= currentEnd && currentEnd < len) {
+                    start = snapForward(text, currentEnd.coerceAtMost(len - 1), len)
+                    if (start >= len) start = snapBackward(text, (len - 1).coerceAtLeast(0), 0)
+                    end = snapBackward(text, (start + longLineChars).coerceAtMost(len), start)
+                }
                 if (end <= start) end = snapForward(text, (start + 1).coerceAtMost(len), len)
-                return WindowBounds(start, end)
+                if (end - start > maxChars) end = snapBackward(text, start + maxChars, start)
+                if (end <= start) end = snapForward(text, (start + 1).coerceAtMost(len), len)
+                return WindowBounds(start, end.coerceAtMost(len))
             }
             val rawEnd = (start + targetChars).coerceAtMost(len)
             var end = if (rawEnd >= len) len else snapEndToLine(text, rawEnd, start, start, maxChars)
             if (end <= currentEnd && currentEnd < len) {
                 end = snapEndToLine(text, (currentEnd + targetChars / 2).coerceAtMost(len), start, currentEnd, maxChars)
-                if (end <= start) end = snapForward(text, (start + 1).coerceAtMost(len), len)
+            }
+            if (end <= currentEnd && currentEnd < len) {
+                end = snapForward(text, (currentEnd + 1).coerceAtMost(len), len)
+            }
+            if (end - start > maxChars) {
+                end = snapBackward(text, start + maxChars, start)
+            }
+            if (end <= start) {
+                end = snapForward(text, (start + 1).coerceAtMost(len), len)
             }
             return WindowBounds(start, end.coerceAtMost(len))
         }
@@ -602,7 +621,7 @@ internal class WindowedTextBuffer private constructor(
             longLineChars: Int,
         ): WindowBounds {
             val len = text.length
-            var end = snapEndToLine(text, desiredEnd.coerceAtMost(len), 0, desiredEnd.coerceAtMost(len), maxChars)
+            var end = snapEndToLine(text, desiredEnd.coerceAtMost(len), 0, 0, maxChars)
             if (end >= currentEnd && currentStart > 0) {
                 end = snapBackward(text, currentStart, 0)
             }
@@ -614,7 +633,8 @@ internal class WindowedTextBuffer private constructor(
                 if (start >= currentStart && currentStart > 0) {
                     start = snapBackward(text, (currentStart - longLineChars).coerceAtLeast(0), 0)
                 }
-                return WindowBounds(start, end.coerceAtMost(len))
+                if (start >= end) start = snapBackward(text, (end - 1).coerceAtLeast(0), 0)
+                return WindowBounds(start.coerceIn(0, len), end.coerceIn(start, len))
             }
             val rawStart = (end - targetChars).coerceAtLeast(0)
             var start = if (rawStart == 0) 0 else snapStartToLine(text, rawStart, (end - 1).coerceAtLeast(0))
@@ -624,6 +644,9 @@ internal class WindowedTextBuffer private constructor(
             if (end - start > maxChars) {
                 start = snapForward(text, end - maxChars, end)
             }
+            if (start >= end) {
+                start = snapBackward(text, (end - 1).coerceAtLeast(0), 0)
+            }
             return WindowBounds(start.coerceIn(0, len), end.coerceIn(start, len))
         }
 
@@ -632,10 +655,10 @@ internal class WindowedTextBuffer private constructor(
             if (clamped == 0 || isAtLineStart(text, clamped)) return snapBackward(text, clamped, 0)
             // Prefer moving backward to a line start within WINDOW_LINE_SNAP_LIMIT.
             val back = findLineStartBounded(text, clamped, WINDOW_LINE_SNAP_LIMIT)
-            if (isAtLineStart(text, back)) return back
+            if (isAtLineStart(text, back)) return snapBackward(text, back, 0)
             // Otherwise try moving forward to the next line start without passing upperBound.
             val forward = findLineEndBounded(text, clamped, WINDOW_LINE_SNAP_LIMIT)
-            if (forward <= upperBound && isAtLineStart(text, forward)) return forward
+            if (forward <= upperBound && isAtLineStart(text, forward) && !isUnsafeSplit(text, forward)) return forward
             return snapBackward(text, clamped, 0)
         }
 
@@ -652,12 +675,12 @@ internal class WindowedTextBuffer private constructor(
             val backLimit = (clamped - minEnd).coerceAtMost(WINDOW_LINE_SNAP_LIMIT)
             if (backLimit > 0) {
                 val back = findLineStartBounded(text, clamped, backLimit)
-                if (back > start && back >= minEnd && isAtLineStart(text, back)) return back
+                if (back > start && back >= minEnd && isAtLineStart(text, back) && !isUnsafeSplit(text, back)) return back
             }
             val forwardBudget = (start + maxChars - clamped).coerceAtMost(WINDOW_LINE_SNAP_LIMIT)
             if (forwardBudget > 0) {
                 val forward = findLineEndBounded(text, clamped, forwardBudget)
-                if (forward - start <= maxChars && (forward == len || isAtLineStart(text, forward))) {
+                if (forward - start <= maxChars && (forward == len || isAtLineStart(text, forward)) && !isUnsafeSplit(text, forward)) {
                     return forward
                 }
             }

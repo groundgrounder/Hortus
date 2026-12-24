@@ -989,4 +989,263 @@ class And160IUnitTest {
         assertEquals("Heading Four", outline[2].title)
         assertEquals(doc.indexOf("#### Heading Four"), outline[2].start)
     }
+
+    // --- v5: cluster-safe window boundaries for movePrev / moveNext / relocate ---
+
+    private fun v5ClusterCases(): List<String> = listOf(
+        "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66", // 👨‍👩‍👧‍👦
+        "e\u0301", // e + combining acute
+        "\uD83C\uDDE8\uD83C\uDDF3", // 🇨🇳
+        "\uD83D\uDC4D\uD83C\uDFFD", // 👍🏽
+        "\uD840\uDC00", // 𠀀
+        "\r\n",
+    )
+
+    private fun v5BuildClusterDoc(cluster: String, padBefore: Int, lineLength: Int, lineStart: Int): String {
+        val sb = StringBuilder()
+        while (sb.length < lineStart) {
+            val remaining = lineStart - sb.length
+            if (remaining >= 41) {
+                sb.append("P".repeat(40)).append('\n')
+            } else {
+                sb.append("p".repeat(remaining - 1)).append('\n')
+            }
+        }
+        sb.append("a".repeat(padBefore))
+        sb.append(cluster)
+        sb.append("b".repeat(lineLength - padBefore - cluster.length))
+        sb.append('\n')
+        var i = 0
+        while (sb.length < lineStart + lineLength + 46_000) {
+            sb.append("Tail filler line $i 0123456789abcdef\n")
+            i++
+        }
+        return sb.toString()
+    }
+
+    @Test
+    fun windowedBufferMovePrevKeepsZwjFamilyBoundarySafeAtExactOverlapOffset() {
+        val zwj = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val s = 60_060
+        val doc = buildString {
+            val line = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n"
+            while (length + line.length <= s) append(line)
+            val rest = s - length
+            if (rest > 0) append("b".repeat(rest - 1)).append('\n')
+            append("x".repeat(1022))
+            append(zwj)
+            append('\n')
+            var i = 0
+            while (length < s + 100_000) {
+                append("Tail line $i with filler text and emoji $zwj.\n")
+                i++
+            }
+        }
+        assertEquals('\n', doc[s - 1])
+        val buffer = WindowedTextBuffer.fromText(doc, anchorOffset = 0)
+        val relocated = buffer.relocateToOffset(s + 9_216)
+        assertEquals(s, relocated.windowStart)
+        val rawDesiredEnd = s + 1_024
+        assertTrue(WindowedTextBuffer.isUnsafeSplit(doc, rawDesiredEnd))
+        val raw = buffer.movePrev()
+        assertNotNull(raw)
+        val prev = raw!!
+        assertFalse(WindowedTextBuffer.isUnsafeSplit(doc, prev.windowStart))
+        assertFalse(WindowedTextBuffer.isUnsafeSplit(doc, prev.windowEnd))
+        assertTrue(prev.windowStart < relocated.windowStart)
+        assertNotEquals(rawDesiredEnd, prev.windowEnd)
+        assertEquals(doc, buffer.fullText())
+    }
+
+    @Test
+    fun windowedBufferSnapHonorsClusterBoundariesOverUnsafeMinMaxOffsets() {
+        for (cluster in v5ClusterCases()) {
+            val context = "a${cluster}b"
+            val clusterStart = 1
+            for (k in 1 until cluster.length) {
+                val interior = clusterStart + k
+                assertTrue("$cluster cut at $k must be unsafe", WindowedTextBuffer.isUnsafeSplit(context, interior))
+                val back = WindowedTextBuffer.snapBackward(context, interior, interior)
+                val forward = WindowedTextBuffer.snapForward(context, interior, interior)
+                assertFalse("snapBackward still unsafe for $cluster@$k", WindowedTextBuffer.isUnsafeSplit(context, back))
+                assertFalse("snapForward still unsafe for $cluster@$k", WindowedTextBuffer.isUnsafeSplit(context, forward))
+                assertTrue(back <= clusterStart)
+                assertTrue(forward >= clusterStart + cluster.length)
+            }
+        }
+    }
+
+    @Test
+    fun windowedBufferMovePrevDesiredEndInsideClusterFallsBackSafely() {
+        val lineStart = 2_000
+        val lineLength = 15_000
+        val padBefore = 5_000
+        for (cluster in v5ClusterCases()) {
+            val doc = v5BuildClusterDoc(cluster, padBefore, lineLength, lineStart)
+            val clusterOffset = lineStart + padBefore
+            for (k in 1 until cluster.length) {
+                val overlap = padBefore + k
+                val buffer = WindowedTextBuffer.fromText(
+                    doc,
+                    anchorOffset = lineStart + 9_216,
+                    overlapChars = overlap,
+                )
+                val current = buffer.snapshot()
+                assertEquals(lineStart, current.windowStart)
+                val desiredEnd = current.windowStart + overlap
+                assertEquals(clusterOffset + k, desiredEnd)
+                assertTrue(WindowedTextBuffer.isUnsafeSplit(doc, desiredEnd))
+                val raw = buffer.movePrev()
+                assertNotNull("Expected movePrev for $cluster@$k", raw)
+                val prev = raw!!
+                assertFalse("windowStart unsafe for $cluster@$k", WindowedTextBuffer.isUnsafeSplit(doc, prev.windowStart))
+                assertFalse("windowEnd unsafe for $cluster@$k", WindowedTextBuffer.isUnsafeSplit(doc, prev.windowEnd))
+                assertTrue(
+                    "windowEnd must fall outside cluster interior for $cluster@$k",
+                    prev.windowEnd <= clusterOffset || prev.windowEnd >= clusterOffset + cluster.length,
+                )
+                assertTrue(prev.windowStart < current.windowStart)
+                assertEquals(doc, buffer.fullText())
+            }
+        }
+    }
+
+    @Test
+    fun windowedBufferMoveNextDesiredStartInsideClusterFallsBackSafely() {
+        val lineStart = 2_000
+        val lineLength = 15_000
+        val padBefore = 5_000
+        for (cluster in v5ClusterCases()) {
+            val doc = v5BuildClusterDoc(cluster, padBefore, lineLength, lineStart)
+            val clusterOffset = lineStart + padBefore
+            for (k in 1 until cluster.length) {
+                val probe = WindowedTextBuffer.fromText(doc, anchorOffset = 0, overlapChars = 1)
+                val probeState = probe.snapshot()
+                val desiredStart = clusterOffset + k
+                assertTrue(WindowedTextBuffer.isUnsafeSplit(doc, desiredStart))
+                assertTrue(probeState.windowStart < desiredStart)
+                assertTrue(probeState.windowEnd > desiredStart)
+                val overlap = probeState.windowEnd - desiredStart
+                assertTrue(overlap > 0)
+                val buffer = WindowedTextBuffer.fromText(doc, anchorOffset = 0, overlapChars = overlap)
+                val current = buffer.snapshot()
+                assertEquals(probeState.windowEnd, current.windowEnd)
+                val raw = buffer.moveNext()
+                assertNotNull("Expected moveNext for $cluster@$k", raw)
+                val next = raw!!
+                assertFalse("windowStart unsafe for $cluster@$k", WindowedTextBuffer.isUnsafeSplit(doc, next.windowStart))
+                assertFalse("windowEnd unsafe for $cluster@$k", WindowedTextBuffer.isUnsafeSplit(doc, next.windowEnd))
+                assertEquals(clusterOffset, next.windowStart)
+                assertTrue(next.windowStart > current.windowStart)
+                assertEquals(doc, buffer.fullText())
+            }
+        }
+    }
+
+    @Test
+    fun windowedBufferRelocateInsideEveryClusterStaysBoundarySafe() {
+        val sb = StringBuilder()
+        val interiors = ArrayList<Int>()
+        for ((idx, cluster) in v5ClusterCases().withIndex()) {
+            sb.append("line $idx prefix ")
+            val start = sb.length
+            for (k in 1 until cluster.length) interiors.add(start + k)
+            sb.append(cluster).append(" suffix text\n")
+        }
+        repeat(200) { sb.append("Filler line $it 0123456789abcdefghijklmnopqrstuvwxyz\n") }
+        val doc = sb.toString()
+        val buffer = WindowedTextBuffer.fromText(doc, anchorOffset = 0)
+        for (offset in interiors) {
+            val state = buffer.relocateToOffset(offset)
+            assertFalse("relocate start unsafe at $offset", WindowedTextBuffer.isUnsafeSplit(doc, state.windowStart))
+            assertFalse("relocate end unsafe at $offset", WindowedTextBuffer.isUnsafeSplit(doc, state.windowEnd))
+            assertEquals(doc, buffer.fullText())
+        }
+    }
+
+    @Test
+    fun windowedBufferBoundariesStayClusterSafeAcrossBothDirections() {
+        val clusters = v5ClusterCases()
+        val doc = buildString {
+            var idx = 0
+            while (length < 6_000) {
+                val cluster = clusters[idx % clusters.size]
+                when (idx % 6) {
+                    0 -> append("## Heading $idx ").append(cluster).append(" tail words\n")
+                    1 -> append("short ").append(cluster).append('\n')
+                    2 -> append("mixed ").append(cluster).append(cluster).append(" alpha beta gamma delta epsilon\n")
+                    3 -> append("x".repeat(40)).append(cluster).append("y".repeat(10)).append('\n')
+                    4 -> append("prefix ").append(cluster).append(" suffix text 中文\n")
+                    else -> append("L".repeat(70)).append(cluster).append("M".repeat(70)).append('\n')
+                }
+                idx++
+            }
+        }
+        val target = 120
+        val maxChars = 180
+        val longLine = 64
+        for (overlap in 1..24) {
+            val buffer = WindowedTextBuffer.fromText(
+                doc,
+                anchorOffset = 0,
+                targetChars = target,
+                maxChars = maxChars,
+                longLineChars = longLine,
+                overlapChars = overlap,
+            )
+            var prev = buffer.snapshot()
+            assertFalse(WindowedTextBuffer.isUnsafeSplit(doc, prev.windowStart))
+            assertFalse(WindowedTextBuffer.isUnsafeSplit(doc, prev.windowEnd))
+            assertTrue(prev.windowEnd - prev.windowStart <= maxChars)
+            var nextSteps = 0
+            while (true) {
+                val next = buffer.moveNext() ?: break
+                assertFalse(WindowedTextBuffer.isUnsafeSplit(doc, next.windowStart))
+                assertFalse(WindowedTextBuffer.isUnsafeSplit(doc, next.windowEnd))
+                assertTrue("moveNext start must advance", next.windowStart > prev.windowStart)
+                assertTrue("moveNext end must advance (overlap=$overlap prev=$prev next=$next)", next.windowEnd > prev.windowEnd)
+                assertTrue("window length ${next.windowEnd - next.windowStart} > $maxChars", next.windowEnd - next.windowStart <= maxChars)
+                assertEquals(doc, buffer.fullText())
+                prev = next
+                nextSteps++
+                assertTrue("moveNext did not terminate", nextSteps < 2_000)
+            }
+            assertTrue("expected several next steps", nextSteps > 5)
+            var prevSteps = 0
+            while (true) {
+                val back = buffer.movePrev() ?: break
+                assertFalse(WindowedTextBuffer.isUnsafeSplit(doc, back.windowStart))
+                assertFalse(WindowedTextBuffer.isUnsafeSplit(doc, back.windowEnd))
+                assertTrue("movePrev start must retreat", back.windowStart < prev.windowStart)
+                assertTrue("movePrev end must retreat", back.windowEnd < prev.windowEnd)
+                assertTrue("window length ${back.windowEnd - back.windowStart} > $maxChars", back.windowEnd - back.windowStart <= maxChars)
+                assertEquals(doc, buffer.fullText())
+                prev = back
+                prevSteps++
+                assertTrue("movePrev did not terminate", prevSteps < 2_000)
+            }
+            assertTrue("expected several prev steps", prevSteps > 5)
+            assertEquals(0, prev.windowStart)
+            assertEquals(doc, buffer.fullText())
+        }
+
+        val buffer = WindowedTextBuffer.fromText(
+            doc,
+            anchorOffset = 0,
+            targetChars = target,
+            maxChars = maxChars,
+            longLineChars = longLine,
+            overlapChars = 7,
+        )
+        val raw = buffer.moveNext()
+        assertNotNull(raw)
+        val moved = raw!!
+        val localText = buffer.currentWindowText
+        val edited = "[EDIT]" + localText + "[END]"
+        assertTrue(buffer.spliceActiveWindow(edited))
+        val expected = doc.substring(0, moved.windowStart) + edited + doc.substring(moved.windowEnd)
+        assertEquals(expected, buffer.fullText())
+        assertTrue(buffer.spliceActiveWindow(localText))
+        assertEquals(doc, buffer.fullText())
+    }
 }
