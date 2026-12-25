@@ -76,7 +76,10 @@ Hortus is an offline Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **A
 ## Mermaid diagrams
 
 <p align="center">
-  <img alt="The same 81-node Mermaid tree at 700 px: Mermaid default layout beside Hortus readable columns" src="docs/images/mermaid-comparison.png" width="860">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mermaid-comparison-dark.png">
+    <img alt="The same 81-node Mermaid tree at 700 px: Mermaid default layout beside Hortus readable columns" src="docs/images/mermaid-comparison-light.png" width="860">
+  </picture>
   <br>
   <sub>The same 81-node Mermaid tree at 700 px: Mermaid default layout (left) beside Hortus native Rust columns (right)</sub>
 </p>

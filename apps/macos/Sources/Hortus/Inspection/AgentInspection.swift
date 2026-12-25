@@ -74,6 +74,9 @@ enum AgentInspection {
 
     static func run(workspace: Workspace, layout: Layout, arguments: [String]) async throws -> [String: Any] {
         let mode = argument("agent-mode", in: arguments) ?? "tabs"
+        if mode == "doc-assets-160" {
+            return try await runDocAssets160(workspace: workspace, layout: layout, arguments: arguments)
+        }
         let controller = workspace.terminals
         workspace.showTerminal()
         var result: [String: Any] = ["mode": mode, "root": workspace.root ?? ""]
@@ -110,6 +113,316 @@ enum AgentInspection {
                           userInfo: [NSLocalizedDescriptionKey: "未知 agent-mode \(mode)"])
         }
         return result
+    }
+
+    /// 公开演示库 1.6.0 文档配图抓拍（严格后台无打扰、零光标悬停高亮、零私密路径）。
+    private static func runDocAssets160(
+        workspace: Workspace,
+        layout: Layout,
+        arguments: [String]
+    ) async throws -> [String: Any] {
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
+        guard let outputDir = argument("doc-assets-output", in: arguments),
+              let application = workspace.application,
+              let mainWindow = application.records.first(where: { $0.workspace === workspace })?.window
+                ?? NSApp.windows.first(where: \.isVisible) else {
+            throw CocoaError(.coderValueNotFound)
+        }
+        let scene = argument("doc-assets-scene", in: arguments) ?? "reading"
+        try FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+        application.applyShowToolbarLabels(false)
+
+        func clearFileTreeHover(in root: NSView?) {
+            guard let root else { return }
+            if let row = root as? FileTreeRowView, row.isHovered {
+                row.isHovered = false
+            }
+            for child in root.subviews {
+                clearFileTreeHover(in: child)
+            }
+        }
+
+        func findFileTreeScroll(in root: NSView) -> FileTreeScrollView? {
+            if let scroll = root as? FileTreeScrollView { return scroll }
+            for child in root.subviews {
+                if let found = findFileTreeScroll(in: child) { return found }
+            }
+            return nil
+        }
+
+        func syncFileTree(expandAll: Bool, selectPath: String) {
+            guard let content = mainWindow.contentView,
+                  let scroll = findFileTreeScroll(in: content),
+                  let outline = scroll.documentView as? NSOutlineView else { return }
+            if expandAll {
+                outline.expandItem(nil, expandChildren: true)
+            } else {
+                outline.collapseItem(nil, collapseChildren: true)
+            }
+            outline.layoutSubtreeIfNeeded()
+            let targetName = URL(fileURLWithPath: selectPath).lastPathComponent
+            for row in 0..<outline.numberOfRows {
+                if let rowView = outline.rowView(atRow: row, makeIfNecessary: false) as? FileTreeRowView {
+                    rowView.isHovered = false
+                }
+                if let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false),
+                   let field = cell.subviews.compactMap({ $0 as? NSTextField }).first,
+                   field.stringValue == targetName {
+                    outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                }
+            }
+            clearFileTreeHover(in: outline)
+        }
+
+        func scrollNoteToTop(_ view: DiagramTextView) {
+            guard let scroll = view.enclosingScrollView else { return }
+            let topY: CGFloat = scroll.documentView?.isFlipped == true ? -scroll.contentInsets.top : max(0, (scroll.documentView?.bounds.height ?? 0) - scroll.contentView.bounds.height + scroll.contentInsets.top)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: topY))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            view.layoutSubtreeIfNeeded()
+        }
+
+        func settleAppearance(_ appearanceName: NSAppearance.Name, expandAll: Bool, selectPath: String, editing: Bool) async throws {
+            let appearance = NSAppearance(named: appearanceName)
+            NSApp.appearance = appearance
+            mainWindow.appearance = appearance
+            if !editing { mainWindow.makeFirstResponder(nil) }
+            InspectionWindowPolicy.present(mainWindow)
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+            try await wait(seconds: 12, until: "文档渲染完成") {
+                guard let view = workspace.current?.document?.mountedTextView else { return false }
+                return !view.diagramPending && view.isReading == !editing
+            }
+            if let view = workspace.current?.document?.mountedTextView {
+                scrollNoteToTop(view)
+            }
+            syncFileTree(expandAll: expandAll, selectPath: selectPath)
+            try await Task.sleep(for: .milliseconds(600))
+            clearFileTreeHover(in: mainWindow.contentView)
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            clearFileTreeHover(in: mainWindow.contentView)
+        }
+
+        let baseName: String
+        let expandAll: Bool
+        let selectPath: String
+        let editing: Bool
+
+        switch scene {
+        case "reading", "editing":
+            baseName = scene == "reading" ? "workspace-reading" : "workspace-editing"
+            expandAll = false
+            selectPath = "Markdown field guide.md"
+            editing = (scene == "editing")
+
+            let targetHeight = min(840, (mainWindow.screen?.visibleFrame.height ?? 840) - 40)
+            mainWindow.setContentSize(NSSize(width: 1320, height: max(760, targetHeight)))
+            mainWindow.center()
+            layout.visible[.left] = true
+            layout.size[.left] = 270
+            layout.visible[.right] = true
+            layout.size[.right] = 262
+            workspace.showStaticTool(.outline, in: .right)
+
+            let notes = ["Start here.md", "Learning/Learning map.md", "Markdown field guide.md"]
+            for note in notes { workspace.openNote(note) }
+            workspace.selected = selectPath
+            try await wait(seconds: 15, until: "演示笔记加载完成") {
+                workspace.tabs.count == notes.count
+                    && !workspace.tabs.contains(where: \.loading)
+                    && workspace.current?.document?.mountedTextView != nil
+                    && !(workspace.current?.document?.mountedTextView?.diagramPending ?? true)
+            }
+            if let doc = workspace.current?.document {
+                doc.sourceMode = false
+                if doc.reading == editing {
+                    await workspace.toggleCurrentView()
+                }
+            }
+            try await wait(seconds: 10, until: "阅读/编辑模式切换完成") {
+                guard let view = workspace.current?.document?.mountedTextView else { return false }
+                return view.isReading == !editing && !view.diagramPending
+            }
+            if editing, let view = workspace.current?.document?.mountedTextView {
+                // 将光标置于一级标题行，直观展开 Live Preview 源码标记并保持其余块级元素原地渲染。
+                let ns = view.string as NSString
+                let range = ns.range(of: "# Markdown field guide")
+                let location = range.location != NSNotFound ? range.location + 2 : 0
+                view.setSelectedRange(NSRange(location: location, length: 0))
+                view.editingCoordinator?.mediaSelectionChanged()
+                scrollNoteToTop(view)
+                view.displayIfNeeded()
+            } else if let view = workspace.current?.document?.mountedTextView {
+                scrollNoteToTop(view)
+            }
+
+        case "agent":
+            baseName = "agent-panel"
+            expandAll = true
+            selectPath = "Project/Project workflow.md"
+            editing = false
+
+            let profiles: [StructuredAgentProfileInfo] = [
+                StructuredAgentProfileInfo(
+                    id: "demo-codex",
+                    name: "Codex",
+                    command: "/usr/local/bin/hortus-demo-codex",
+                    args: ["app-server", "--stdio"],
+                    adapter: "codex",
+                    homeMode: "native",
+                    env: [:],
+                    envUnset: [],
+                    proxyMode: nil,
+                    proxyUrl: nil,
+                    proxyProfile: nil
+                ),
+                StructuredAgentProfileInfo(
+                    id: "demo-omp",
+                    name: "OMP",
+                    command: "/usr/local/bin/hortus-demo-omp",
+                    args: ["--mode=acp"],
+                    adapter: "acp",
+                    homeMode: "native",
+                    env: [:],
+                    envUnset: [],
+                    proxyMode: nil,
+                    proxyUrl: nil,
+                    proxyProfile: nil
+                ),
+            ]
+            application.applyAgentProfiles(profiles, defaultProfile: "demo-codex")
+            let targetHeight = min(840, (mainWindow.screen?.visibleFrame.height ?? 840) - 40)
+            mainWindow.setContentSize(NSSize(width: 1340, height: max(760, targetHeight)))
+            mainWindow.center()
+            layout.visible[.left] = true
+            layout.size[.left] = 270
+            layout.visible[.right] = true
+            layout.size[.right] = 356
+
+            let notes = ["Start here.md", "Learning/Study loop.md", "Project/Project workflow.md"]
+            for note in notes { workspace.openNote(note) }
+            workspace.selected = selectPath
+            try await wait(seconds: 15, until: "Agent 演示笔记加载完成") {
+                workspace.tabs.count == notes.count
+                    && !workspace.tabs.contains(where: \.loading)
+                    && workspace.current?.document?.mountedTextView != nil
+                    && !(workspace.current?.document?.mountedTextView?.diagramPending ?? true)
+            }
+            if let doc = workspace.current?.document {
+                doc.reading = true
+                doc.sourceMode = false
+            }
+
+            workspace.showAgentPanel(selectingProfileID: "demo-codex")
+            let panel = workspace.agentPanel
+            panel.errorMessage = nil
+            panel.phase = .ready
+            panel.applySessionControls(AgentSessionControlsInfo(
+                models: [
+                    AgentModelOptionInfo(
+                        id: "gpt-5.4",
+                        name: "GPT-5.4",
+                        description: nil,
+                        thoughtLevels: [
+                            AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                            AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                            AgentThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+                        ],
+                        defaultThoughtLevelId: "high"
+                    ),
+                ],
+                thoughtLevels: [
+                    AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                    AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                    AgentThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+                ],
+                currentModelId: "gpt-5.4",
+                currentThoughtLevelId: "high",
+                modelConfigId: nil,
+                thoughtLevelConfigId: nil
+            ))
+            panel.timeline = [
+                .user(AgentUserMessage(
+                    id: UUID(),
+                    text: "Summarize the experiment steps in this note and check which review items still need to be filled in.",
+                    contextBadges: [AgentContextChip.activeNote(relpath: "Project/Project workflow.md").badge]
+                )),
+                .traceGroup(AgentTraceGroup(
+                    id: UUID(),
+                    steps: [
+                        .tool(AgentToolStep(
+                            id: UUID(),
+                            turnId: 1,
+                            itemId: 1,
+                            kind: "read",
+                            title: "Read Project workflow.md",
+                            rawStatus: "completed",
+                            statusTone: .done,
+                            output: "Question, experiment, and decision flow."
+                        )),
+                        .tool(AgentToolStep(
+                            id: UUID(),
+                            turnId: 1,
+                            itemId: 2,
+                            kind: "search",
+                            title: "Check links",
+                            rawStatus: "completed",
+                            statusTone: .done,
+                            output: "Found [[Weekly review]] and [[Reading plan]]."
+                        )),
+                    ],
+                    latestTitle: "Check links",
+                    finalized: true,
+                    userToggled: false,
+                    isExpanded: false
+                )),
+                .assistant(AgentAssistantSegment(
+                    id: UUID(),
+                    turnId: 1,
+                    itemId: 3,
+                    text: """
+                    Here is the experiment flow in **Project workflow**:
+
+                    1. **Choose a question** and plan a small experiment.
+                    2. **Run the experiment** and check whether the evidence is useful.
+                    3. If unclear, adjust one variable and repeat; otherwise write what changed and share a short note.
+
+                    Open items in [[Weekly review]]: explain aloud versus writing, compare gaps, and update [[Reading plan]].
+                    """,
+                    meta: "GPT-5.4 · 96 in · 118 out",
+                    isStreaming: false
+                )),
+            ]
+            panel.contextChips.removeAll()
+            panel.composerText = ""
+
+        default:
+            throw NSError(domain: "Hortus.AgentInspection", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "未知 doc-assets-scene \(scene)"])
+        }
+
+        try await settleAppearance(.aqua, expandAll: expandAll, selectPath: selectPath, editing: editing)
+        let lightShot = URL(fileURLWithPath: outputDir).appendingPathComponent("\(baseName)-light.png").path
+        try await AppDelegate.snapshot(to: lightShot, window: mainWindow)
+
+        try await settleAppearance(.darkAqua, expandAll: expandAll, selectPath: selectPath, editing: editing)
+        let darkShot = URL(fileURLWithPath: outputDir).appendingPathComponent("\(baseName)-dark.png").path
+        try await AppDelegate.snapshot(to: darkShot, window: mainWindow)
+
+        return [
+            "mode": "doc-assets-160",
+            "scene": scene,
+            "shots": [lightShot, darkShot],
+            "selected": workspace.selected ?? "",
+            "tabs": workspace.tabs.map(\.path),
+        ]
+        #else
+        throw NSError(domain: "Hortus.AgentInspection", code: 4,
+                      userInfo: [NSLocalizedDescriptionKey: "需要 HORTUS_DEBUG_INSPECTION 构建"])
+        #endif
     }
 }
 #endif

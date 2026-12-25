@@ -76,7 +76,10 @@ Hortus 是一款离线 Markdown 应用，支持 **macOS 26.0+**、**Linux（GTK4
 ## Mermaid 图表
 
 <p align="center">
-  <img alt="同一张 81 节点 Mermaid 树形图在 700 px 宽度下的排版对比：左为 Mermaid 默认布局，右为 Hortus 分栏排版" src="docs/images/mermaid-comparison.png" width="860">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mermaid-comparison-dark.png">
+    <img alt="同一张 81 节点 Mermaid 树形图在 700 px 宽度下的排版对比：左为 Mermaid 默认布局，右为 Hortus 分栏排版" src="docs/images/mermaid-comparison-light.png" width="860">
+  </picture>
   <br>
   <sub>同一张 81 节点 Mermaid 树形图在 700 px 宽度下：左为 Mermaid 默认布局，右为 Hortus 原生 Rust 分栏排版</sub>
 </p>
