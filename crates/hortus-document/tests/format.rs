@@ -328,7 +328,15 @@ fn selections_for(text: &str, needles: &[&str]) -> Vec<(u64, u64)> {
 
 #[test]
 fn document_format_window_matches_full_text_oracle() {
-    let cases: [(&str, &[&str]); 27] = [
+    let quote_large = format!(
+        "> ```rust\n{}> ```\n> hello\n",
+        "> 0123456789\n".repeat(7000)
+    );
+    let list_large = format!(
+        "- ```rust\n{}  ```\n  hello\n",
+        "  0123456789\n".repeat(7000)
+    );
+    let cases: [(&str, &[&str]); 46] = [
         (
             "---\nx: y\n---\n\nbody **bold** 😀\n",
             &["x: y", "body **bold** 😀"],
@@ -398,9 +406,79 @@ fn document_format_window_matches_full_text_oracle() {
         ("paragraph\n   \nsecond\n", &["paragraph", "second"]),
         ("paragraph\n\n", &["paragraph"]),
         ("---\n---\n---\n", &["---"]),
+        // P1a / P1b: 窗口内开启且跨空行闭合的 $$ 数学块与空模板
+        ("$$\nhello\n\nworld\n$$\n", &["hello", "world"]),
+        ("$$\n\n$$\n", &["$$"]),
+        // P2a / P2b: 前置 $$ 在窗口内闭合后接空行/新开跨空行 $$
+        ("$$\nx\n\ny\n$$\nhello\n\nworld\n", &["hello\n", "hello"]),
+        (
+            "$$\nx\n\ny\n$$\n$$\nhello\n\nworld\n$$\n",
+            &["hello", "world"],
+        ),
+        // P3a / P3b: 前置围栏在窗口内闭合后接空行/新开跨空行 $$
+        (
+            "```rust\nx\n\ny\n```\nhello\n\nworld\n",
+            &["hello\n", "hello"],
+        ),
+        (
+            "```rust\nx\n\ny\n```\n$$\nhello\n\nworld\n$$\n",
+            &["hello", "world"],
+        ),
+        // P5a / P5c: 引用容器内未闭合围栏遇空行退出及顶层围栏重启
+        (
+            "> ```rust\n> let x = 1;\n\nhello world\n",
+            &["let x = 1;", "hello"],
+        ),
+        (
+            "> ```rust\n> let x = 1;\n```\n\nhello world\n",
+            &["let x = 1;", "hello"],
+        ),
+        // P6a / P6b: 列表项内跨空行围栏及无序/有序列表围栏内 $$ 屏蔽
+        (
+            "- ```rust\n  let x = 1;\n\n  let y = 2;\n  ```\n",
+            &["let x = 1;", "let y = 2;"],
+        ),
+        ("$$\nhello\n\n- ```rust\n  $$\n  ```\n", &["hello"]),
+        ("$$\nhello\n\n1. ```rust\n   $$\n   ```\n", &["hello"]),
+        // P7a / P7b: 跨 frontmatter 全选保留正文语义标记
+        (
+            "---\nx: y\n---\n\n```mermaid\nflowchart TD\n```\n",
+            &["x: y", "flowchart TD"],
+        ),
+        (
+            "---\nx: y\n---\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n",
+            &["x: y", "| a | b |"],
+        ),
+        // 嵌套引用/列表容器与有序兄弟项围栏
+        (
+            "> > ```rust\n> > let x = 1;\n> \n> hello\n",
+            &["let x = 1;", "hello"],
+        ),
+        ("- > ```rust\n  > let x = 1;\n\n  hello\n", &["hello"]),
+        (
+            "- a\n  - b\n\n    ```rust\n    let x = 1;\n\n    let y = 2;\n    ```\n",
+            &["let y = 2;"],
+        ),
+        (
+            "1. foo\n2. ```rust\n   let x = 1;\n\n   let y = 2;\n   ```\n",
+            &["let y = 2;"],
+        ),
+        // P8a: 超 64 KiB 引用内与列表内围栏
+        (quote_large.as_str(), &["hello"]),
+        (list_large.as_str(), &["hello"]),
     ];
+    assert!(!context("$$\nhello\n\n- ```rust\n  $$\n  ```\n", 3, 8).math_block);
+    assert!(!context("$$\nhello\n\n1. ```rust\n   $$\n   ```\n", 3, 8).math_block);
     for (case_index, &(text, needles)) in cases.iter().enumerate() {
-        let selections = selections_for(text, needles);
+        let selections = if text.len() > 65_536 {
+            let mut result = Vec::new();
+            for needle in needles {
+                result.extend(needle_selections(text, needle));
+            }
+            result
+        } else {
+            selections_for(text, needles)
+        };
         for styled in [false, true] {
             let mut document = Document::new(text);
             if styled {

@@ -90,36 +90,6 @@ fn byte(text: &str, offset: u64, ceil: bool) -> usize {
     text.len()
 }
 
-fn starts_opening_fence(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut index = 0;
-    loop {
-        let mut spaces = 0;
-        while index < bytes.len() && bytes[index] == b' ' && spaces < 4 {
-            index += 1;
-            spaces += 1;
-        }
-        if bytes.get(index) == Some(&b'\t') || spaces >= 4 {
-            return false;
-        }
-        if bytes.get(index) == Some(&b'>') {
-            index += 1;
-            if bytes.get(index) == Some(&b' ') {
-                index += 1;
-            }
-            continue;
-        }
-        break;
-    }
-    let content = &bytes[index..];
-    let symbol = match content.first() {
-        Some(&symbol) if symbol == b'`' || symbol == b'~' => symbol,
-        _ => return false,
-    };
-    let width = content.iter().take_while(|&&unit| unit == symbol).count();
-    width >= 3 && (symbol != b'`' || !content[width..].contains(&b'`'))
-}
-
 fn selection(text: &str, a: u64, b: u64) -> Range<usize> {
     let mut start = byte(text, a.min(b), false);
     let mut end = byte(text, a.max(b), a != b);
@@ -181,14 +151,19 @@ fn inspect(text: &str, sel: &Range<usize>, lines: &Lines) -> FormatContext {
         ..Default::default()
     };
     let touched = lines.range();
+    let math_scan_end = touched.end.min(text.len()).max(body);
+    let has_math_before_end = text[body..math_scan_end].contains("$$");
     let mut fences = Vec::new();
     for (ev, r) in Parser::new_ext(&text[body..], OPTIONS).into_offset_iter() {
         let range = r.start + body..r.end + body;
-        if range.start > touched.end {
-            break;
-        }
         if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = &ev {
             fences.push(range.clone());
+        }
+        if range.start > touched.end {
+            if has_math_before_end {
+                continue;
+            }
+            break;
         }
         if range.end <= touched.start {
             // 未闭合围栏也覆盖文末空行。
@@ -234,35 +209,34 @@ fn inspect(text: &str, sel: &Range<usize>, lines: &Lines) -> FormatContext {
         }
     }
     // pulldown 不发出跨空段的 DisplayMath 事件（包括刚插入的空模板）。
-    let mut fences = fences.into_iter().peekable();
-    let mut opening = None;
-    let mut start = body;
-    for row in markdown::split_lines_inclusive(&text[body..]) {
-        if start > touched.end && opening.is_none() {
-            break;
-        }
-        let end = start + row.len();
-        if start > touched.end && opening.is_some() && starts_opening_fence(row) {
-            break;
-        }
-        while fences.peek().is_some_and(|f| f.end <= start) {
-            fences.next();
-        }
-        if fences.peek().is_some_and(|f| f.start < end) {
-            opening = None;
-        } else {
-            let line = row.trim();
-            if line == "$$" {
-                if let Some(first) = opening.take() {
-                    ctx.math_block |= first <= touched.end && end > touched.start;
-                } else {
-                    opening = Some(start)
-                }
-            } else if line.starts_with("$$") && line.ends_with("$$") && line.len() >= 4 {
-                ctx.math_block |= start <= touched.end && end > touched.start;
+    if has_math_before_end {
+        let mut fences = fences.into_iter().peekable();
+        let mut opening = None;
+        let mut start = body;
+        for row in markdown::split_lines_inclusive(&text[body..]) {
+            if start > touched.end && opening.is_none() {
+                break;
             }
+            let end = start + row.len();
+            while fences.peek().is_some_and(|f| f.end <= start) {
+                fences.next();
+            }
+            if fences.peek().is_some_and(|f| f.start < end) {
+                opening = None;
+            } else {
+                let line = row.trim();
+                if line == "$$" {
+                    if let Some(first) = opening.take() {
+                        ctx.math_block |= first <= touched.end && end > touched.start;
+                    } else {
+                        opening = Some(start)
+                    }
+                } else if line.starts_with("$$") && line.ends_with("$$") && line.len() >= 4 {
+                    ctx.math_block |= start <= touched.end && end > touched.start;
+                }
+            }
+            start = end;
         }
-        start = end;
     }
     ctx.formatting_disabled = ctx.frontmatter || ctx.code_block || ctx.math_block;
     ctx.block_formatting_disabled = ctx.formatting_disabled || ctx.table;
