@@ -164,6 +164,9 @@ pub struct WindowInner {
     pub mode_toggle_btn: gtk4::Button,
     pub primary_menu_button: gtk4::MenuButton,
     pub state: Rc<RefCell<WindowState>>,
+    pub(super) split_session_persist_source: RefCell<Option<glib::SourceId>>,
+    pub(super) last_applied_config: RefCell<Option<crate::services::ConfigSnapshot>>,
+    pub(super) tab_style_sync: RefCell<HashMap<u64, (Option<u64>, bool)>>,
     pub outline_sync_pending: std::cell::Cell<bool>,
     pub commands: CommandQueue<WindowCommand>,
     pub options: CliOptions,
@@ -468,6 +471,9 @@ impl HortusWindow {
             mode_toggle_btn,
             primary_menu_button: menu_button,
             state,
+            split_session_persist_source: RefCell::new(None),
+            last_applied_config: RefCell::new(None),
+            tab_style_sync: RefCell::new(HashMap::new()),
             outline_sync_pending: std::cell::Cell::new(false),
             commands: CommandQueue::new(),
             options,
@@ -736,6 +742,11 @@ impl WindowInner {
             standalone_ctx,
             pending_alert,
         ) = taken;
+        if let Some(id) = self.split_session_persist_source.borrow_mut().take() {
+            id.remove();
+        }
+        self.tab_style_sync.borrow_mut().clear();
+        self.last_applied_config.borrow_mut().take();
         if let Some(alert) = pending_alert {
             alert.force_close();
         }

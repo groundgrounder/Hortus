@@ -336,6 +336,7 @@ impl WindowInner {
             }
         }
         if let Some(mut tab) = removed {
+            self.tab_style_sync.borrow_mut().remove(&tab.tab_id);
             if self.focus.is_open()
                 && self.focus.active_note_path().as_deref() == Some(tab.path.as_str())
             {

@@ -265,12 +265,12 @@ impl WindowInner {
                         let mut st = win.state.borrow_mut();
                         st.math_service = Arc::clone(&services.math_service);
                         st.services = Some(Arc::clone(&services));
-                        st.last_applied_config = Some(cfg_snap.clone());
                         st.window_reg_id = Some(reg_id);
                         st.window_reg_token = reg_token;
                         st.login_path = login_env.path;
                         st.login_proxy_env = login_env.proxy_env;
                     }
+                    *win.last_applied_config.borrow_mut() = Some(cfg_snap.clone());
                     if !win.state.borrow().format_toolbar_pref_user_set {
                         let saved_show =
                             crate::services::ui_prefs::load_show_format_toolbar_with_core(

@@ -388,10 +388,7 @@ impl WindowInner {
     }
 
     pub fn apply_config_update(self: &Rc<Self>, cfg: &ConfigSnapshot) {
-        let prev = {
-            let mut st = self.state.borrow_mut();
-            st.last_applied_config.replace(cfg.clone())
-        };
+        let prev = self.last_applied_config.borrow_mut().replace(cfg.clone());
         let font_size_changed = prev
             .as_ref()
             .is_none_or(|p| (p.font_size - cfg.font_size).abs() > f64::EPSILON);

@@ -377,7 +377,7 @@ impl WindowInner {
     }
 
     fn schedule_restyle(self: &Rc<Self>, path: &str) {
-        let (tab_id, vault_open_gen, session, edit_state, generation, since_rev) = {
+        let (tab_id, vault_open_gen, session, edit_state, generation) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
                 return;
@@ -400,9 +400,13 @@ impl WindowInner {
                 session,
                 edit_state,
                 generation,
-                tab.last_styled_revision,
             )
         };
+        let since_rev = self
+            .tab_style_sync
+            .borrow()
+            .get(&tab_id)
+            .and_then(|(rev, _)| *rev);
         let weak = Rc::downgrade(self);
         let edit_timer = edit_state.clone();
         let session_id = Arc::clone(&session);
@@ -413,18 +417,18 @@ impl WindowInner {
                 .state
                 .borrow()
                 .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
-                .map(|tab| {
-                    (
-                        tab.edit_state.borrow().restyle_gen,
-                        tab.last_styled_revision,
-                    )
-                });
-            let Some((cur_gen, cur_since)) = current else {
+                .map(|tab| tab.edit_state.borrow().restyle_gen);
+            let Some(cur_gen) = current else {
                 return;
             };
             if cur_gen != generation {
                 return;
             }
+            let cur_since = win
+                .tab_style_sync
+                .borrow()
+                .get(&tab_id)
+                .and_then(|(rev, _)| *rev);
             let req_since = cur_since.or(since_rev);
             let session_bg = Arc::clone(&session);
             let session_check = Arc::clone(&session);
@@ -468,7 +472,7 @@ impl WindowInner {
                 else {
                     return;
                 };
-                let Some((path_now, buffer, live_preview, tab_since, plain_tags_applied)) = win
+                let Some((path_now, buffer, live_preview, is_plain_file)) = win
                     .state
                     .borrow()
                     .tab_by_identity(tab_id, vault_open_gen, Some(&session_check))
@@ -477,13 +481,18 @@ impl WindowInner {
                             tab.path.clone(),
                             tab.edit_buffer.clone(),
                             tab.live_preview.clone(),
-                            tab.last_styled_revision,
-                            tab.plain_text_tags_applied,
+                            tab.file_kind == crate::core::FileKind::PlainText,
                         )
                     })
                 else {
                     return;
                 };
+                let (tab_since, plain_tags_applied) = win
+                    .tab_style_sync
+                    .borrow()
+                    .get(&tab_id)
+                    .copied()
+                    .unwrap_or((None, is_plain_file));
                 if styles.revision != outline.revision {
                     return;
                 }
@@ -520,8 +529,9 @@ impl WindowInner {
                     vault_open_gen,
                     Some(&session_check),
                 ) {
-                    tab.last_styled_revision = Some(styles.revision);
-                    tab.plain_text_tags_applied = next_plain_tags_applied;
+                    win.tab_style_sync
+                        .borrow_mut()
+                        .insert(tab_id, (Some(styles.revision), next_plain_tags_applied));
                     if tab.headings != headings {
                         tab.headings = headings.clone();
                         headings_changed = true;
@@ -560,7 +570,7 @@ impl WindowInner {
             let (Some(win), Ok(Ok(styles))) = (weak.upgrade(), styles) else {
                 return;
             };
-            let Some((path_now, buffer, live_preview, plain_tags_applied)) = win
+            let Some((path_now, buffer, live_preview, is_plain_file)) = win
                 .state
                 .borrow()
                 .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
@@ -569,12 +579,17 @@ impl WindowInner {
                         t.path.clone(),
                         t.edit_buffer.clone(),
                         t.live_preview.clone(),
-                        t.plain_text_tags_applied,
+                        t.file_kind == crate::core::FileKind::PlainText,
                     )
                 })
             else {
                 return;
             };
+            let plain_tags_applied = win
+                .tab_style_sync
+                .borrow()
+                .get(&tab_id)
+                .map_or(is_plain_file, |(_, applied)| *applied);
             if let Some((_, next_plain_tags_applied)) = apply_edit_restyle_optimized(
                 &path_now,
                 &buffer,
@@ -584,13 +599,15 @@ impl WindowInner {
                 &styles.packed_runs,
                 false,
                 plain_tags_applied,
-            ) && let Some(tab) = win.state.borrow_mut().tab_by_identity_mut(
-                tab_id,
-                vault_open_gen,
-                Some(&session_id),
-            ) {
-                tab.last_styled_revision = Some(styles.revision);
-                tab.plain_text_tags_applied = next_plain_tags_applied;
+            ) && win
+                .state
+                .borrow()
+                .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
+                .is_some()
+            {
+                win.tab_style_sync
+                    .borrow_mut()
+                    .insert(tab_id, (Some(styles.revision), next_plain_tags_applied));
             }
         });
     }
@@ -1055,12 +1072,13 @@ fn schedule_buffer_rollback(
             edit.rollback_pending = false;
             (edit.is_edit_locked(), edit.save_after_rollback.take())
         };
-        if let Some(tab) =
-            w.state
-                .borrow_mut()
-                .tab_by_identity_mut(tab_id, vault_open_gen, Some(&session_id))
+        if w.state
+            .borrow()
+            .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
+            .is_some()
+            && let Some((rev, _)) = w.tab_style_sync.borrow_mut().get_mut(&tab_id)
         {
-            tab.last_styled_revision = None;
+            *rev = None;
         }
         view.set_editable(!locked && !readonly_source);
         w.reapply_styles_for_tab(&path_now);

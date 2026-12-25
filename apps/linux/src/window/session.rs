@@ -380,22 +380,22 @@ impl WindowInner {
             return;
         }
         {
-            let mut st = self.state.borrow_mut();
+            let st = self.state.borrow();
             if st.disposing || st.suppressing_session_save {
                 return;
             }
-            if let Some(old) = st.split_session_persist_source.take() {
-                old.remove();
-            }
+        }
+        if let Some(old) = self.split_session_persist_source.borrow_mut().take() {
+            old.remove();
         }
         let weak = Rc::downgrade(self);
         let id = glib::timeout_add_local_once(Duration::from_millis(280), move || {
             let Some(win) = weak.upgrade() else {
                 return;
             };
+            win.split_session_persist_source.borrow_mut().take();
             let services = {
                 let mut st = win.state.borrow_mut();
-                st.split_session_persist_source = None;
                 if st.disposing || st.suppressing_session_save {
                     return;
                 }
@@ -445,18 +445,18 @@ impl WindowInner {
                 write_session_entries_to_core(&core, &entries);
             });
         });
-        self.state.borrow_mut().split_session_persist_source = Some(id);
+        *self.split_session_persist_source.borrow_mut() = Some(id);
     }
 
     pub fn persist_window_session(&self) {
         if self.is_automation_mode() || self.is_standalone() {
             return;
         }
+        if let Some(old) = self.split_session_persist_source.borrow_mut().take() {
+            old.remove();
+        }
         let services = {
             let mut st = self.state.borrow_mut();
-            if let Some(old) = st.split_session_persist_source.take() {
-                old.remove();
-            }
             if st.disposing || st.suppressing_session_save {
                 return;
             }
@@ -502,7 +502,7 @@ impl WindowInner {
     }
 
     pub fn persist_session_before_close(&self) {
-        if let Some(old) = self.state.borrow_mut().split_session_persist_source.take() {
+        if let Some(old) = self.split_session_persist_source.borrow_mut().take() {
             old.remove();
         }
         if self.is_automation_mode() || self.is_standalone() {
