@@ -42,7 +42,7 @@ enum InspectionWindowPolicy {
         current == .background
     }
 
-    private nonisolated static func isTruthy(_ raw: String?) -> Bool {
+    nonisolated static func isTruthy(_ raw: String?) -> Bool {
         guard let raw else { return false }
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "1", "true", "yes", "on":
@@ -52,6 +52,7 @@ enum InspectionWindowPolicy {
         }
     }
 
+    #if DEBUG
     nonisolated static func isCurrentProcessTestHost(
         arguments: [String] = ProcessInfo.processInfo.arguments,
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -72,8 +73,10 @@ enum InspectionWindowPolicy {
         }
         return false
     }
+    #endif
 
     /// 纯函数模式解析，供应用启动与单测矩阵共用。
+    /// Release 仅保留正常 `.interactive` 与服务后台烟测的 `HORTUS_TEST_BACKGROUND` 环境变量，零调试/测试嗅探泄漏。
     nonisolated static func resolve(
         arguments: [String] = ProcessInfo.processInfo.arguments,
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -93,14 +96,12 @@ enum InspectionWindowPolicy {
         if isTruthy(environment["HORTUS_INSPECT_FOREGROUND"]) { return .foreground }
         if isTruthy(environment["HORTUS_INSPECT_BACKGROUND"]) { return .background }
 
-        #endif
         // 3. 单元测试宿主默认后台无干扰
         let resolvedTestHost = isTestHost ?? isCurrentProcessTestHost(arguments: arguments, environment: environment)
         if resolvedTestHost {
             return .background
         }
 
-        #if DEBUG
         // 4. 确需真实前台 WindowServer / 硬件 CGEvent 坐标的自检入口
         if requiresForegroundInspection(arguments) {
             return .foreground
@@ -110,7 +111,11 @@ enum InspectionWindowPolicy {
         if hasBackgroundInspectionArgument(arguments) {
             return .background
         }
-
+        #else
+        if isTruthy(environment["HORTUS_TEST_BACKGROUND"]) {
+            return .background
+        }
+        _ = isTestHost
         #endif
         return .interactive
     }
@@ -137,13 +142,7 @@ enum InspectionWindowPolicy {
                 || arg.hasPrefix("--diagram-inspection=")
                 || arg.hasPrefix("--diagram-scroll-stability=")
                 || arg.hasPrefix("--toolbar-inspection=")
-                || arg.hasPrefix(M33aInspection.argument)
-                || arg.hasPrefix(M33bInspection.argument)
-                || arg.hasPrefix(SourceNavInspection.argument)
-                || arg.hasPrefix(AgentCliInspection.argument)
-                || arg.hasPrefix(AgentApiInspection.argument)
                 || arg.hasPrefix("--standalone-metrics=")
-                || arg.hasPrefix("--menubar-inspection=")
                 || arg.hasPrefix("--terminal-inspection=")
                 || arg.hasPrefix("--terminal-idle=")
                 || arg.hasPrefix("--multi-window-inspection=")
@@ -155,8 +154,6 @@ enum InspectionWindowPolicy {
         if arguments.contains(where: { arg in
             arg.hasPrefix("--agent-")
                 || arg.hasPrefix("--settings-inspection=")
-                || arg.hasPrefix("--tool-tabs-inspection=")
-                || arg.hasPrefix("--tool-label-inspection=")
                 || arg.hasPrefix("--file-ops-inspection=")
                 || arg.hasPrefix("--embeds-inspection=")
                 || arg.hasPrefix("--knowledge-ui-inspection=")

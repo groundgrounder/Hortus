@@ -536,16 +536,6 @@ final class Layout {
         lastTerminalID = nil
     }
 
-    /// 在默认位置加入一个新终端工具；用于布局复位或模板实例化。
-    func insertTerminal(_ id: UUID) {
-        if let anchor = terminalAnchor, let located = anchor.groupID.flatMap({ locate(groupID: $0) }) {
-            add(.terminal(id), to: groups(in: located.0)[located.1].id)
-        } else {
-            add(.terminal(id))
-        }
-        lastTerminalID = id
-    }
-
     private func removeTerminalTool(_ id: UUID) {
         remove(.terminal(id))
     }

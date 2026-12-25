@@ -226,61 +226,6 @@ enum FormatMenuShortcuts {
     }
 }
 
-#if DEBUG
-@MainActor
-enum MenuBarInspection {
-    private struct Item: Encodable {
-        let title: String
-        let key: String
-        let modifiers: UInt
-        let enabled: Bool
-        let hidden: Bool
-        let separator: Bool
-        let items: [Item]?
-
-        init(_ item: NSMenuItem) {
-            title = item.title
-            key = item.keyEquivalent
-            modifiers = item.keyEquivalentModifierMask.rawValue
-            enabled = item.isEnabled
-            hidden = item.isHidden
-            separator = item.isSeparatorItem
-            items = item.submenu?.items.map(Item.init)
-        }
-    }
-
-    static func schedule(arguments: [String], ready: @escaping @MainActor () -> Bool) {
-        let prefix = "--menubar-inspection="
-        guard let argument = arguments.first(where: { $0.hasPrefix(prefix) }) else { return }
-        let url = URL(fileURLWithPath: String(argument.dropFirst(prefix.count)))
-        Task { @MainActor in
-            do {
-                for _ in 0..<100 where !ready() { try await Task.sleep(for: .milliseconds(50)) }
-                guard InspectionWindowPolicy.isBackground, let menu = NSApp.mainMenu, ready() else {
-                    throw CocoaError(.fileWriteUnknown)
-                }
-                // Allow SwiftUI's menu graph to publish the window-specific commands.
-                try await Task.sleep(for: .milliseconds(250))
-                updateForDisplay(menu)
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-                try encoder.encode(menu.items.map(Item.init)).write(to: url)
-                exit(EXIT_SUCCESS)
-            } catch {
-                fputs("Hortus menu bar inspection failed: \(error)\n", stderr)
-                exit(EXIT_FAILURE)
-            }
-        }
-    }
-
-    private static func updateForDisplay(_ menu: NSMenu) {
-        // Accessory applications never enter menu tracking during an inspection.
-        menu.delegate?.menuNeedsUpdate?(menu)
-        for submenu in menu.items.compactMap(\.submenu) { updateForDisplay(submenu) }
-    }
-}
-#endif
-
 struct MarkdownMenuCommands: View {
     let target: MarkdownMenuTarget
 

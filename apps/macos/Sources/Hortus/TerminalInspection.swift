@@ -48,7 +48,7 @@ enum TerminalInspection {
     private static func showTerminal(workspace: Workspace) async throws -> TerminalSession {
         workspace.showTerminal()
         guard let session = workspace.currentTerminalSession else { throw CocoaError(.coderValueNotFound) }
-        try await wait(seconds: 20, until: "终端视图挂载并启动 shell") { session.state == .running && session.inspectionShellPid > 0 && session.inspectionViewAttached }
+        try await wait(seconds: 20, until: "终端视图挂载并启动 shell") { session.state == .running && session.activeShellPid > 0 && session.inspectionViewAttached }
         return session
     }
 
@@ -64,7 +64,7 @@ enum TerminalInspection {
         let second = String(cString: resolved)
         free(resolved)
         let session = try await showTerminal(workspace: workspace)
-        let shell = session.inspectionShellPid
+        let shell = session.activeShellPid
         var result: [String: Any] = [:]
         session.focus()
         result["shell_pid"] = Int(shell)
@@ -118,11 +118,11 @@ enum TerminalInspection {
         try await Task.sleep(for: .milliseconds(800))
         workspace.fontSize -= 1
         try await Task.sleep(for: .milliseconds(800))
-        result["exit_stays_exited"] = exited() && session.inspectionShellPid == 0
+        result["exit_stays_exited"] = exited() && session.activeShellPid == 0
         if let shot = argument("terminal-exit-snapshot", in: arguments) { try await AppDelegate.snapshot(to: shot) }
         session.restart()
-        try await wait(seconds: 20, until: "重新启动 shell") { session.state == .running && session.inspectionShellPid > 0 && session.inspectionShellPid != shell }
-        let restarted = session.inspectionShellPid
+        try await wait(seconds: 20, until: "重新启动 shell") { session.state == .running && session.activeShellPid > 0 && session.activeShellPid != shell }
+        let restarted = session.activeShellPid
         result["restarted_pid"] = Int(restarted)
 
         // 5. 新库开新窗口；旧窗口的 shell、后台任务和缓冲保持不变。
@@ -134,12 +134,12 @@ enum TerminalInspection {
         await workspace.openFolder(second)
         guard let destination = application.records.first(where: { $0.workspace.root == second }) else { throw CocoaError(.coderValueNotFound) }
         let secondSession = try await showTerminal(workspace: destination.workspace)
-        let shell2 = secondSession.inspectionShellPid
+        let shell2 = secondSession.activeShellPid
         result["new_window_ms"] = (ProcessInfo.processInfo.systemUptime - started) * 1000
-        result["old_shell_preserved"] = alive(restarted) && alive(job1) && session.inspectionShellPid == restarted && workspace.root == root
+        result["old_shell_preserved"] = alive(restarted) && alive(job1) && session.activeShellPid == restarted && workspace.root == root
         application.activate(destination)
         secondSession.focus()
-        result["focus_isolated"] = destination.window?.firstResponder === secondSession.inspectionView && first.window?.firstResponder !== secondSession.inspectionView
+        result["focus_isolated"] = destination.window?.firstResponder === secondSession.attachedView && first.window?.firstResponder !== secondSession.attachedView
         secondSession.inspectionSend("printf '\nHORTUS_SECOND_WINDOW_MARKER\n'\r")
         try await wait(seconds: 10, until: "第二窗口终端显示标记") { screen(secondSession).contains("HORTUS_SECOND_WINDOW_MARKER") }
         try await Task.sleep(for: .milliseconds(100))
@@ -152,7 +152,7 @@ enum TerminalInspection {
         first.window?.performClose(nil)
         try await wait(seconds: 10, until: "关闭第一窗口后旧 shell 和后台程序结束") { !alive(restarted) && !alive(job1) && application.records.count == 1 }
         result["switch_old_exit_ms"] = (ProcessInfo.processInfo.systemUptime - started) * 1000
-        result["other_shell_survived_close"] = alive(shell2) && secondSession.inspectionShellPid == shell2
+        result["other_shell_survived_close"] = alive(shell2) && secondSession.activeShellPid == shell2
         result["job1_pid"] = Int(job1)
         result["shell2_pid"] = Int(shell2)
         result["shell2_cwd"] = currentDirectory(shell2) ?? ""
@@ -167,7 +167,7 @@ enum TerminalInspection {
     }
 
     private static func screen(_ session: TerminalSession) -> String {
-        guard let view = session.inspectionView else { return "" }
+        guard let view = session.attachedView else { return "" }
         return view.visibleRowsText(0..<view.terminalDimensions.rows).joined(separator: "\n")
     }
 
@@ -175,7 +175,7 @@ enum TerminalInspection {
     static func idle(workspace: Workspace, layout: Layout, arguments: [String]) async throws -> [String: Any] {
         let mode = argument("terminal-idle-mode", in: arguments) ?? "focused"
         let session = try await showTerminal(workspace: workspace)
-        let shell = session.inspectionShellPid
+        let shell = session.activeShellPid
         workspace.terminals.focus()
         if mode == "hidden" {
             layout.setTerminalVisible(false)

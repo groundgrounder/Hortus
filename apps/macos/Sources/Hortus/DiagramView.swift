@@ -16,12 +16,10 @@ final class DiagramView: NSView {
     var highlightedNodeID: String? {
         didSet { if oldValue != highlightedNodeID { needsDisplay = true } }
     }
-    /// 仅在显式实拍/自检参数下保持悬浮专注胶囊可见，正常运行时严格按悬停显隐。
-    static var alwaysShowFocusButtonForInspection = false
     private var hover: NSTrackingArea?
     private lazy var focusButton: DiagramFocusCapsuleButton = {
         let button = DiagramFocusCapsuleButton(title: L10n.string("Focus"), target: self, action: #selector(enterFocus))
-        button.isHidden = !(Self.alwaysShowFocusButtonForInspection && onFocus != nil)
+        button.isHidden = true
         addSubview(button)
         return button
     }()
@@ -128,9 +126,6 @@ final class DiagramView: NSView {
         let width = min(size.width, max(0, bounds.width - x - 4))
         let height = min(size.height, max(0, bounds.height - y - 4))
         focusButton.frame = NSRect(x: x, y: y, width: width, height: height)
-        if Self.alwaysShowFocusButtonForInspection {
-            focusButton.isHidden = onFocus == nil
-        }
     }
 
     /// 编辑态且笔记可写时允许双击空白区展开图块源码。
@@ -143,9 +138,7 @@ final class DiagramView: NSView {
         focusButton.isHidden = onFocus == nil
     }
     override func mouseExited(with event: NSEvent) {
-        if !Self.alwaysShowFocusButtonForInspection {
-            focusButton.isHidden = true
-        }
+        focusButton.isHidden = true
     }
     @objc private func enterFocus() { onFocus?() }
     @objc private func jumpFromMenu(_ item: NSMenuItem) {
@@ -171,8 +164,10 @@ final class DiagramView: NSView {
     }
     func refreshHoverButtons() { updateTrackingAreas() }
     override func draw(_ dirtyRect: NSRect) {
+        #if DEBUG
         let started = ProcessInfo.processInfo.systemUptime
         defer { (superview as? DiagramTextView)?.recordMainWork(since: started) }
+        #endif
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         SceneRenderer.draw(prepared, in: context, highlight: highlightStyle())
         drawLinkHints(in: context)

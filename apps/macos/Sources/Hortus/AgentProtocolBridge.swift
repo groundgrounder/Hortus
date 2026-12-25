@@ -71,10 +71,6 @@ enum AgentProtocolBridge {
         }
     }
 
-    nonisolated static func isStructuredAdapter(_ raw: String?) -> Bool {
-        parseAdapter(raw) != nil
-    }
-
     nonisolated static func isStructuredProfile(_ profile: StructuredAgentProfileInfo) -> Bool {
         parseAdapter(profile.adapter) != nil
     }

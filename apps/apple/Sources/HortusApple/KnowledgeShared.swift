@@ -1,9 +1,6 @@
+import AppKit
 import Foundation
 import HortusCore
-
-#if canImport(AppKit)
-import AppKit
-#endif
 
 public struct TagPanelRow: Identifiable, Sendable {
     public let id: String
@@ -81,27 +78,27 @@ public enum SourceStylePalette {
         let heading = Int(mask >> 24)
         let code = mask & 48 != 0
         let size = fontSize * ([1: 1.6, 2: 1.35, 3: 1.15][heading] ?? 1)
-        var font = code ? PlatformGraphics.monospacedFont(ofSize: size, weight: .regular)
-            : PlatformGraphics.systemFont(ofSize: size, weight: heading > 0 || mask & 2 != 0 ? .bold : .regular)
-        if mask & 4 != 0 { font = PlatformGraphics.italicFont(font) }
+        var font = code ? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+            : NSFont.systemFont(ofSize: size, weight: heading > 0 || mask & 2 != 0 ? .bold : .regular)
+        if mask & 4 != 0 { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 4
         paragraph.paragraphSpacing = heading > 0 ? 6 : 0
         paragraph.paragraphSpacingBefore = heading > 0 ? 10 : 0
-        var color = PlatformGraphics.textColor
-        if mask & (128 | 256 | 512 | 8192) != 0 { color = PlatformGraphics.accentColor }
-        if mask & (64 | 2048 | 16384) != 0 { color = PlatformGraphics.secondaryLabelColor }
-        if mask & 512 != 0 { color = PlatformGraphics.secondaryLabelColor }
-        if mask & (1 << 18) != 0 { color = PlatformGraphics.linkColor }
-        if mask & (1 << 19) != 0 { color = PlatformGraphics.secondaryLabelColor }
-        if mask & 1 != 0 { color = contrast ? PlatformGraphics.secondaryLabelColor : PlatformGraphics.tertiaryLabelColor }
+        var color = NSColor.textColor
+        if mask & (128 | 256 | 512 | 8192) != 0 { color = .controlAccentColor }
+        if mask & (64 | 2048 | 16384) != 0 { color = .secondaryLabelColor }
+        if mask & 512 != 0 { color = .secondaryLabelColor }
+        if mask & (1 << 18) != 0 { color = .linkColor }
+        if mask & (1 << 19) != 0 { color = .secondaryLabelColor }
+        if mask & 1 != 0 { color = contrast ? .secondaryLabelColor : .tertiaryLabelColor }
         var result: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color,
             .paragraphStyle: paragraph, .sourceStyle: mask]
-        if mask & 4 != 0 && !PlatformGraphics.hasItalicTrait(font) { result[.obliqueness] = 0.12 }
+        if mask & 4 != 0 && !font.fontDescriptor.symbolicTraits.contains(.italic) { result[.obliqueness] = 0.12 }
         if mask & 8 != 0 { result[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-        if mask & 16 != 0 { result[.backgroundColor] = PlatformGraphics.quaternaryLabelColor.withAlphaComponent(0.10) }
-        if mask & 512 != 0 { result[.backgroundColor] = PlatformGraphics.accentColor.withAlphaComponent(0.08) }
-        if mask & 1024 != 0 { result[.backgroundColor] = PlatformGraphics.systemYellow.withAlphaComponent(0.19) }
+        if mask & 16 != 0 { result[.backgroundColor] = NSColor.quaternaryLabelColor.withAlphaComponent(0.10) }
+        if mask & 512 != 0 { result[.backgroundColor] = NSColor.controlAccentColor.withAlphaComponent(0.08) }
+        if mask & 1024 != 0 { result[.backgroundColor] = NSColor.systemYellow.withAlphaComponent(0.19) }
         return result
     }
 }

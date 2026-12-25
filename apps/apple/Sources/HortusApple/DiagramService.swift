@@ -84,7 +84,7 @@ public actor DiagramService {
     private lazy var renderThreadEvidence: [String] = Self.threadEvidence()
     private var documentCaches: [String: DocumentCache] = [:]
     private var documentOrder: [String] = []
-    private let engine = Task.detached(priority: .userInitiated) { try PlatformGraphics.makeDiagramEngine() }
+    private let engine = Task.detached(priority: .userInitiated) { try DiagramEngine() }
 
     public init() {}
 

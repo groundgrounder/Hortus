@@ -74,7 +74,7 @@ public actor DiagramSVGEngine {
             #if DEBUG
             inspectionInitializedOnMain = Thread.isMainThread
             #endif
-            engine = try? PlatformGraphics.makeDiagramEngine()
+            engine = try? DiagramEngine()
         }
         guard let engine else { throw DiagramExportError.render }
         return try engine.renderSvg(source: source, mmd: mmd, block: block,

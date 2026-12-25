@@ -1,7 +1,6 @@
 #if DEBUG
 import AppKit
 import Darwin
-import ScreenCaptureKit
 
 /// 显式检查参数下操作真实 NSWindow；正常运行不创建采样或计时任务。
 @MainActor
@@ -11,12 +10,10 @@ enum MultiWindowInspection {
         do {
             guard let application = workspace.application else { throw CocoaError(.coderValueNotFound) }
             let args = ProcessInfo.processInfo.arguments
-            #if DEBUG
             if args.contains("--multi-window-tab-drag") {
                 try await TabDragInspection.run(application, output: output)
                 return
             }
-            #endif
             let restoring = args.contains("--multi-window-restore")
             var result: [String: Any] = [:]
             if args.contains("--multi-window-edge") {
@@ -119,8 +116,8 @@ enum MultiWindowInspection {
                 application.activate(first)
                 result["background_terminal_preserved"] = aPID == first.workspace.terminalPid
                     && second.layout.terminalIDs.count == 2
-                    && second.workspace.terminals.shellTabs.contains { $0.session.inspectionShellPid == bPID }
-                    && second.workspace.terminals.shellTabs.contains { $0.session.inspectionShellPid == added }
+                    && second.workspace.terminals.shellTabs.contains { $0.session.activeShellPid == bPID }
+                    && second.workspace.terminals.shellTabs.contains { $0.session.activeShellPid == added }
                 // 外部批次覆盖同名路径、创建、改名与删除；每库独立刷新。
                 let aURL = URL(fileURLWithPath: root!)
                 stage = "external refresh"
@@ -285,7 +282,7 @@ enum MultiWindowInspection {
          "documents": record.workspace.tabs.compactMap { $0.document.map { String(describing: ObjectIdentifier($0)) } },
          "terminal_pid": record.workspace.terminalPid,
          "terminal_count": record.layout.terminalIDs.count,
-         "agent_count": record.workspace.terminals.allTabs.filter { $0.kind == .agent }.count,
+         "agent_count": 0,
          "terminal_root": record.workspace.root ?? "",
          "left_size": record.layout.size[.left] ?? 0,
          "left_visible": record.layout.visible[.left] ?? true,

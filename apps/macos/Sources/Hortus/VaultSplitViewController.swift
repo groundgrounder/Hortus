@@ -28,7 +28,6 @@ final class VaultSplitViewController: NSSplitViewController {
     nonisolated static let minimumDetailWidth: CGFloat = 260
     let appearance: ShellAppearance
     private let leftHost: NSHostingController<AnyView>
-    private let legacyDetailHost: NSHostingController<AnyView>?
     private(set) var noteSplitController: NoteSplitViewController?
     private let rightHost: NSHostingController<AnyView>
     private let model: Layout
@@ -98,8 +97,7 @@ final class VaultSplitViewController: NSSplitViewController {
     private(set) var toolbarController: ShellToolbarController?
 
     var hostingSizingOptions: [NSHostingSizingOptions] {
-        let detailOptions = noteSplitController?.hostingSizingOptions
-            ?? (legacyDetailHost.map { [$0.sizingOptions] } ?? [])
+        let detailOptions = noteSplitController?.hostingSizingOptions ?? []
         return [leftHost.sizingOptions] + detailOptions + [rightHost.sizingOptions]
     }
 
@@ -146,32 +144,6 @@ final class VaultSplitViewController: NSSplitViewController {
         return (left, right)
     }
 
-    convenience init(
-        left: AnyView,
-        detail: AnyView,
-        right: AnyView,
-        layout: Layout,
-        application: ApplicationWorkspace? = nil,
-        workspace: Workspace? = nil,
-        contrastOverride: Bool = false,
-        appearance: ShellAppearance = ShellAppearance()
-    ) {
-        let detailHost = NSHostingController(rootView: detail)
-        detailHost.sizingOptions = []
-        self.init(
-            left: left,
-            detailController: detailHost,
-            legacyDetailHost: detailHost,
-            noteSplit: nil,
-            right: right,
-            layout: layout,
-            application: application,
-            workspace: workspace,
-            contrastOverride: contrastOverride,
-            appearance: appearance
-        )
-    }
-
     private convenience init(
         left: AnyView,
         noteSplit: NoteSplitViewController,
@@ -186,7 +158,6 @@ final class VaultSplitViewController: NSSplitViewController {
         self.init(
             left: left,
             detailController: container,
-            legacyDetailHost: nil,
             noteSplit: noteSplit,
             right: right,
             layout: layout,
@@ -200,7 +171,6 @@ final class VaultSplitViewController: NSSplitViewController {
     private init(
         left: AnyView,
         detailController: NSViewController,
-        legacyDetailHost: NSHostingController<AnyView>?,
         noteSplit: NoteSplitViewController?,
         right: AnyView,
         layout: Layout,
@@ -210,7 +180,6 @@ final class VaultSplitViewController: NSSplitViewController {
         appearance: ShellAppearance
     ) {
         leftHost = NSHostingController(rootView: left)
-        self.legacyDetailHost = legacyDetailHost
         noteSplitController = noteSplit
         rightHost = NSHostingController(rootView: right)
         leftHost.sizingOptions = []

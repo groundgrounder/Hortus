@@ -4,12 +4,6 @@ import HortusCore
 
 /// 基于共享 Rust 内核的统一文件分类、图标与无障碍语义辅助。
 enum HortusFile {
-    /// 全部受支持的 13 种文件扩展名（大小写不敏感）。
-    nonisolated static let supportedExtensions: [String] = [
-        "md", "markdown", "mkd", "mdown", "mkdn", "mmd", "txt", "yaml", "yml", "toml", "json",
-        "csv", "tsv",
-    ]
-
     nonisolated static func kind(for path: String) -> FileKind? {
         fileKindForPath(path: path)
     }

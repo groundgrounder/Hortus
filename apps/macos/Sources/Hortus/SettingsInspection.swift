@@ -76,12 +76,12 @@ enum SettingsInspection {
 
     private static func screen(_ workspace: Workspace) -> String {
         guard let tab = workspace.currentTerminalTab ?? workspace.terminals.shellTabs.first,
-              let view = tab.session.inspectionView else { return "" }
+              let view = tab.session.attachedView else { return "" }
         return view.visibleRowsText(0..<view.terminalDimensions.rows).joined(separator: "\n")
     }
 
     private static func terminalView(_ workspace: Workspace) -> HortusTerminalView? {
-        (workspace.currentTerminalTab ?? workspace.terminals.shellTabs.first)?.session.inspectionView
+        (workspace.currentTerminalTab ?? workspace.terminals.shellTabs.first)?.session.attachedView
     }
 
     private static func nerdGlyph(in catalog: TerminalNerdFonts) -> (scalar: UnicodeScalar, text: String)? {
@@ -231,7 +231,7 @@ enum SettingsInspection {
             result["pids_stable"] = pidsBefore == pidsAfter
             result["font_size_propagated"] = application.records.allSatisfy {
                 $0.workspace.fontSize == 20 && $0.workspace.terminals.shellTabs.allSatisfy {
-                    $0.session.inspectionView?.font.pointSize == 20
+                    $0.session.attachedView?.font.pointSize == 20
                 }
             }
             if let chosenFont {
@@ -239,7 +239,7 @@ enum SettingsInspection {
                 result["font_name"] = expected ?? ""
                 result["font_propagated"] = application.records.allSatisfy {
                     $0.workspace.terminals.shellTabs.allSatisfy {
-                        $0.session.inspectionView?.font.fontName == expected
+                        $0.session.attachedView?.font.fontName == expected
                     }
                 }
             }

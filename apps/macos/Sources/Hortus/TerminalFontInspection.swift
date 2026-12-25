@@ -96,7 +96,7 @@ enum TerminalFontInspection {
         layout.size[.right] = 480
         guard let tab = workspace.currentTerminalTab, let session = workspace.currentTerminalSession else { throw CocoaError(.coderValueNotFound) }
         try await wait { session.state == .running && session.inspectionViewAttached }
-        guard let view = session.inspectionView, let catalog = session.nerdFonts,
+        guard let view = session.attachedView, let catalog = session.nerdFonts,
               let window = view.window else { throw CocoaError(.coderValueNotFound) }
         // The complete fixture needs 92 columns at the product's default 15 pt.
         // Only this Debug inspection owns the larger window; normal launch is unchanged.

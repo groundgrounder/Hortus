@@ -145,7 +145,7 @@ def idle(base, output, mode=None, appearance='--light', snapshot=None):
 
 
 def tabs(base, output, app):
-    """同一窗口两个普通 shell 与一个假 Agent 标签：PID、cwd、缓冲、焦点、清屏与关闭隔离。"""
+    """同一窗口两个普通 shell 标签：PID、cwd、环境隔离、单签关闭及退出回收。"""
     if not app.exists():
         print(f'跳过多标签检查：缺少 Debug 可执行文件 {app}（先运行 ./tools/test-macos.sh）', flush=True)
         return None
@@ -154,17 +154,12 @@ def tabs(base, output, app):
     (vault / 'note.md').write_text('# Note\n')
     env = environment(base / 'state')
     env['FAKE_AGENT_SCRATCH'] = str(base / 'scratch')
-    (base / 'state/config/config.toml').write_text(
-        'font_size = 15.0\ndefault_view = "reading"\n\n[agent]\n'
-        f'command = {json.dumps(str(FAKE_AGENT))}\n'
-        'args = ["--guide", "{guide}", "--sleep=30"]\n')
     result_path = output / 'terminal-tabs.json'
     result_path.unlink(missing_ok=True)
     screenshot = output / 'terminal-tabs.png'
     screenshot.unlink(missing_ok=True)
     command = [str(app), '--light', f'--vault={vault}', '--agent-mode=tabs',
                f'--agent-launch-inspection={result_path}',
-               f'--agent-scratch={base / "scratch"}',
                f'--snapshot={screenshot}', '--inspect-hold-open']
     with subprocess.Popen(command, env=env) as process:
         HELPERS.wait_for(result_path, process, seconds=180)
@@ -172,24 +167,22 @@ def tabs(base, output, app):
         result = json.loads(result_path.read_text())
         process.terminate()
         process.wait(timeout=30)
-    pids = result['shell_pids']
-    assert len(set(pids)) == 2 and all(pids), result
-    assert os.path.realpath(result['shell_cwds'][0]) == os.path.realpath(vault)
-    assert os.path.realpath(result['shell_cwds'][1]) == os.path.realpath(vault)
-    assert result['switch_pids'][:2] == pids and result['dock_pids'][:2] == pids, result
-    assert result['switch_markers'] and result['dock_markers'], result
-    assert result['focus_isolated'] and result['clear_isolated'], result
-    assert result['closed_dead'] and result['other_shell_alive'] and result['agent_alive'], result
-    assert result['buffers_distinct'] and result['buffers_after_close'], result
-    agent_pid = [tab for tab in result['tabs'] if tab['kind'] == 'agent'][0]['pid']
-    assert agent_pid > 0, result['tabs']
+    first_pid = result['first_pid']
+    second_pid = result['second_pid']
+    assert first_pid > 0 and second_pid > 0 and first_pid != second_pid, result
+    assert os.path.realpath(result['first_cwd']) == os.path.realpath(vault), result
+    assert 'HORTUS_SESSION_ENV=unset' in result['first_screen'], result
+    assert 'HORTUS_GUIDE_ENV=unset' in result['first_screen'], result
+    assert result['first_alive'] is True and result['second_alive'] is False, result
+    shell_tabs = [tab for tab in result['tabs'] if tab.get('kind') == 'shell']
+    assert len(result['tabs']) == 1 and len(shell_tabs) == 1, result['tabs']
+    assert shell_tabs[0]['pid'] == first_pid, result['tabs']
     deadline = time.monotonic() + 5
-    while any(alive(pid) for pid in pids + [agent_pid, result['closed_tab_pid']]) and time.monotonic() < deadline:
+    while any(alive(pid) for pid in [first_pid, second_pid]) and time.monotonic() < deadline:
         time.sleep(0.05)
-    for pid in pids + [agent_pid, result['closed_tab_pid']]:
+    for pid in [first_pid, second_pid]:
         assert not alive(pid), (pid, result)
-    return {'shell_pids': pids, 'agent_pid': agent_pid, 'closed_pid': result['closed_tab_pid'],
-            'max_main_gap_ms': result['max_main_gap_ms']}
+    return {'first_pid': first_pid, 'second_pid': second_pid, 'remaining_tabs': len(result['tabs'])}
 
 
 def main():

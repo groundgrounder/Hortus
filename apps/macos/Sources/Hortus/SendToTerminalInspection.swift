@@ -39,7 +39,7 @@ enum SendToTerminalInspection {
     }
 
     private static func screen(_ session: TerminalSession) -> String {
-        guard let view = session.inspectionView else { return "" }
+        guard let view = session.attachedView else { return "" }
         return view.visibleRowsText(0..<view.terminalDimensions.rows).joined(separator: "\n")
     }
 
@@ -146,7 +146,7 @@ enum SendToTerminalInspection {
             workspace.showTerminal()
             try await wait("terminal starts for the recorder") {
                 workspace.currentTerminalSession?.state == .running
-                    && workspace.currentTerminalSession?.inspectionShellPid ?? 0 > 0
+                    && workspace.currentTerminalSession?.activeShellPid ?? 0 > 0
             }
             try await wait("recorder is ready") { FileManager.default.fileExists(atPath: readyPath) }
         }
@@ -157,10 +157,10 @@ enum SendToTerminalInspection {
         result["path_sent"] = workspace.sendActiveNotePathToTerminal()
         try await wait("terminal starts after sending") {
             workspace.currentTerminalSession?.state == .running
-                && workspace.currentTerminalSession?.inspectionShellPid ?? 0 > 0
+                && workspace.currentTerminalSession?.activeShellPid ?? 0 > 0
                 && workspace.currentTerminalSession?.inspectionViewAttached == true
         }
-        guard let session = workspace.currentTerminalSession, let terminalView = session.inspectionView else {
+        guard let session = workspace.currentTerminalSession, let terminalView = session.attachedView else {
             throw failure("terminal session")
         }
         try await wait("terminal focused") { window.firstResponder === terminalView }
@@ -304,7 +304,7 @@ enum SendToTerminalInspection {
             try await waitForCapture(capturePath, suffix: framed(path))
         }
 
-        result["terminal_pid"] = Int(session.inspectionShellPid)
+        result["terminal_pid"] = Int(session.activeShellPid)
         result["vault_unchanged"] = before == (try hashes(rootURL))
         result["app_pid"] = Int(getpid())
         return result

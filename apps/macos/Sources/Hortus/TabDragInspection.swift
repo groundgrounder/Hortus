@@ -253,7 +253,7 @@ enum TabDragInspection {
         return probes
     }
     private static func terminalText(_ session: TerminalSession?) -> String {
-        guard let view = session?.inspectionView else { return "" }
+        guard let view = session?.attachedView else { return "" }
         return view.visibleRowsText(0..<view.terminalDimensions.rows).joined(separator: "\n")
     }
     private static func documentState(_ document: NoteDocument) -> [String: Any] {

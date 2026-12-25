@@ -23,32 +23,6 @@ enum MacTypography {
         }
     }
 
-    /// 标题字体（统一经由 AppFonts 解析，保持浅/深配色，不改 apps/apple）。
-    static func headingFont(
-        for mask: UInt32,
-        fontSize: Double,
-        bodyFont: String? = nil,
-        codeFont: String? = nil
-    ) -> NSFont? {
-        let styleMask = SourceStyleMask(rawValue: mask)
-        let heading = styleMask.headingLevel
-        guard heading > 0 else { return nil }
-        let size = fontSize * headingScale(level: heading)
-        let code = styleMask.containsAny(.code)
-        let weight: NSFont.Weight
-        if code {
-            weight = .regular
-        } else if heading <= 2 || styleMask.contains(.strong) {
-            weight = .bold
-        } else {
-            weight = .semibold
-        }
-        let italic = styleMask.contains(.emphasis)
-        return code
-            ? AppFonts.codeFont(family: codeFont, size: size, weight: weight, italic: italic)
-            : AppFonts.bodyFont(family: bodyFont, size: size, weight: weight, italic: italic)
-    }
-
     /// 正文与列表行距：按字号自适应，15 pt 时 7 pt（约 1.55–1.6× 视觉行高）。
     static func bodyLineSpacing(fontSize: Double) -> CGFloat {
         max(4, (fontSize * 0.46).rounded())
@@ -753,11 +727,6 @@ enum MacTypography {
         }
 
         return source
-    }
-
-    /// 识别当前显示段落是否为列表项，返回正文起点的本地 UTF-16 偏移（含前导缩进、列表符/复选框/编号及紧随空白）。
-    static func listPrefixEnd(chars: [UTF16.CodeUnit], masks: [UInt32], isReading: Bool) -> Int? {
-        listPrefixInfo(chars: chars, masks: masks, isReading: isReading)?.prefixEnd
     }
 
     private static func listPrefixInfo(chars: [UTF16.CodeUnit], masks: [UInt32], isReading: Bool) -> ListPrefixInfo? {
@@ -1740,7 +1709,9 @@ final class SourceStyling {
             }
             guard let invalidationRange = targetRange, invalidationRange.length > 0 else {
                 applications += 1
+                #if DEBUG
                 view.recordMainWork(since: start)
+                #endif
                 return false
             }
             view.diagramStorage?.performEditingTransaction {
@@ -1759,7 +1730,9 @@ final class SourceStyling {
             applications += 1
             view.needsLayout = true
             view.needsDisplay = true
+            #if DEBUG
             view.recordMainWork(since: start)
+            #endif
             return true
         }
         let base = style(view.isMermaidDocument ? SourceStyleMask.codeBlock.rawValue : 0)
@@ -1814,7 +1787,9 @@ final class SourceStyling {
         }
         guard let targetRange = effectiveRange else {
             applications += 1
+            #if DEBUG
             view.recordMainWork(since: start)
+            #endif
             return false
         }
         // 若样式变更完全落在已折叠的可视化表格/媒体段落内，显示段落为不可见占位且不消费源码样式，无需触发布局失效。
@@ -1824,7 +1799,9 @@ final class SourceStyling {
            }) {
             appliedCharacters += targetRange.length
             applications += 1
+            #if DEBUG
             view.recordMainWork(since: start)
+            #endif
             return false
         }
         var invalidationRange = targetRange
@@ -1844,7 +1821,9 @@ final class SourceStyling {
         }
         appliedCharacters += targetRange.length; applications += 1
         view.needsLayout = true; view.needsDisplay = true
+        #if DEBUG
         view.recordMainWork(since: start)
+        #endif
         return true
     }
 
