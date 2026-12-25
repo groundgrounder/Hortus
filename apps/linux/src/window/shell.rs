@@ -780,18 +780,20 @@ impl WindowInner {
             folder.vault_tree.clear();
         }
         // 最后一扇窗口关闭后仍给后台会话回收、转录落盘与待写布局留出时间，窗口之间并发收尾。
-        if (crate::agent::panel::background_work_pending()
-            || crate::window::actions::layout_write_pending())
+        let pending_bg = || {
+            crate::agent::panel::background_work_pending()
+                || crate::window::actions::layout_write_pending()
+                || crate::window::session::session_write_pending()
+                || crate::services::api_secret_store::api_models_write_pending()
+        };
+        if pending_bg()
             && let Some(app) = self.window.application()
         {
             let hold = app.hold();
             let start = std::time::Instant::now();
             glib::timeout_add_local(std::time::Duration::from_millis(10), move || {
                 let _keep_alive = &hold;
-                if (crate::agent::panel::background_work_pending()
-                    || crate::window::actions::layout_write_pending())
-                    && start.elapsed() < std::time::Duration::from_secs(2)
-                {
+                if pending_bg() && start.elapsed() < std::time::Duration::from_secs(2) {
                     glib::ControlFlow::Continue
                 } else {
                     glib::ControlFlow::Break

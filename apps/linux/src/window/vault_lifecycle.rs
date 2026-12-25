@@ -265,6 +265,7 @@ impl WindowInner {
                         let mut st = win.state.borrow_mut();
                         st.math_service = Arc::clone(&services.math_service);
                         st.services = Some(Arc::clone(&services));
+                        st.last_applied_config = Some(cfg_snap.clone());
                         st.window_reg_id = Some(reg_id);
                         st.window_reg_token = reg_token;
                         st.login_path = login_env.path;

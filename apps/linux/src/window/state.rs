@@ -169,6 +169,8 @@ pub struct WindowState {
     pub degraded_baseline_left_width: f64,
     pub degraded_baseline_right_width: f64,
     pub layout_save_source: Option<glib::SourceId>,
+    pub split_session_persist_source: Option<glib::SourceId>,
+    pub last_applied_config: Option<crate::services::ConfigSnapshot>,
     /// 窗口是否运行于自动化模式（继承父窗及进程级标记，F-19）。
     pub automation_mode: bool,
     /// 用户级底部格式工具栏显隐开关（持久化于 `linux-prefs.toml`，默认 `true`）。
@@ -347,6 +349,8 @@ impl WindowState {
             degraded_baseline_left_width: default_w,
             degraded_baseline_right_width: default_w,
             layout_save_source: None,
+            split_session_persist_source: None,
+            last_applied_config: None,
             automation_mode: crate::services::ui_prefs::is_process_automation_mode(),
             show_format_toolbar: true,
             format_toolbar_pref_user_set: false,
@@ -398,6 +402,9 @@ impl WindowState {
             id.remove();
         }
         if let Some(id) = self.layout_save_source.take() {
+            id.remove();
+        }
+        if let Some(id) = self.split_session_persist_source.take() {
             id.remove();
         }
         if let Some(id) = self.resize_clamp_source.take() {

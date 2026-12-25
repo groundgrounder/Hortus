@@ -222,11 +222,18 @@ impl WindowInner {
     }
 
     pub fn refresh_all_reading_tabs(self: &Rc<Self>) {
+        self.refresh_reading_tabs_with_mode(false);
+    }
+
+    pub fn refresh_all_reading_tabs_rebuild(self: &Rc<Self>) {
+        self.refresh_reading_tabs_with_mode(true);
+    }
+
+    fn refresh_reading_tabs_with_mode(self: &Rc<Self>, force_rebuild: bool) {
         if let Some(folder) = &self.folder {
             folder.terminal_host.apply_theme();
         }
         let theme_ctx = crate::platform::style::ThemeContext::current();
-        let dark = theme_ctx.is_dark;
         let targets: Vec<(String, Option<ReadingScrollTarget>)> = {
             #[cfg(feature = "automation")]
             let st = self.state.borrow_mut();
@@ -239,19 +246,31 @@ impl WindowInner {
                 st.theme_refreshes = st.theme_refreshes.saturating_add(1);
             }
             for tab in st.tabs.values() {
-                crate::platform::style::apply_tag_table_theme(&tab.edit_buffer.tag_table(), dark);
+                crate::platform::style::apply_tag_table_theme_with(
+                    &tab.edit_buffer.tag_table(),
+                    theme_ctx.is_dark,
+                    theme_ctx.accent,
+                    theme_ctx.high_contrast,
+                );
                 tab.live_preview.queue_draw();
                 tab.live_preview_blocks.apply_theme(theme_ctx);
                 if let Some(ref reading) = tab.reading {
                     reading.apply_code_theme(theme_ctx);
-                    for (_, buf) in reading.text_views() {
-                        crate::platform::style::apply_tag_table_theme(&buf.tag_table(), dark);
-                    }
                 }
             }
             st.tabs
                 .iter()
-                .map(|(p, tab)| {
+                .filter_map(|(p, tab)| {
+                    let needs_rebuild = force_rebuild
+                        || tab.is_mmd()
+                        || tab
+                            .reading
+                            .as_ref()
+                            .is_some_and(crate::reading::ReadingSurfaceHandle::needs_theme_rebuild)
+                        || (tab.reading.is_none() && !tab.editing && !tab.source_mode);
+                    if !needs_rebuild {
+                        return None;
+                    }
                     let restore = if !tab.editing && !tab.source_mode {
                         tab.reading
                             .as_ref()
@@ -259,7 +278,7 @@ impl WindowInner {
                     } else {
                         None
                     };
-                    (p.clone(), restore)
+                    Some((p.clone(), restore))
                 })
                 .collect()
         };

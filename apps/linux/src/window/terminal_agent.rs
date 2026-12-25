@@ -388,6 +388,35 @@ impl WindowInner {
     }
 
     pub fn apply_config_update(self: &Rc<Self>, cfg: &ConfigSnapshot) {
+        let prev = {
+            let mut st = self.state.borrow_mut();
+            st.last_applied_config.replace(cfg.clone())
+        };
+        let font_size_changed = prev
+            .as_ref()
+            .is_none_or(|p| (p.font_size - cfg.font_size).abs() > f64::EPSILON);
+        let body_font_changed = prev.as_ref().is_none_or(|p| p.body_font != cfg.body_font);
+        let code_font_changed = prev.as_ref().is_none_or(|p| p.code_font != cfg.code_font);
+        let terminal_font_changed = prev
+            .as_ref()
+            .is_none_or(|p| p.terminal_font != cfg.terminal_font);
+        let agent_profiles_changed = prev.as_ref().is_none_or(|p| {
+            p.agent_profiles_full != cfg.agent_profiles_full
+                || p.api_profiles != cfg.api_profiles
+                || p.agent_default_profile != cfg.agent_default_profile
+        });
+
+        if terminal_font_changed && let Some(folder) = &self.folder {
+            folder.terminal_host.apply_font(cfg.terminal_font.clone());
+        }
+        if agent_profiles_changed {
+            self.sync_agent_profiles_menus(cfg);
+        }
+
+        if !(font_size_changed || body_font_changed || code_font_changed) {
+            return;
+        }
+
         let resolved_body = crate::platform::body_font::resolve_body_font(cfg.body_font.as_deref());
         let resolved_code = crate::platform::monospace::resolve_code_font(cfg.code_font.as_deref());
         crate::platform::style::update_editor_typography_css(
@@ -395,13 +424,14 @@ impl WindowInner {
             resolved_body.resolved_family.as_deref(),
             &resolved_code.code_family,
         );
-        if let Some(folder) = &self.folder {
-            folder.terminal_host.apply_font(cfg.terminal_font.clone());
+        if (font_size_changed || code_font_changed)
+            && let Some(folder) = &self.folder
+        {
             folder
                 .agent_panel
                 .apply_typography(cfg.font_size, &resolved_code.code_family);
         }
-        self.sync_agent_profiles_menus(cfg);
+
         let (live_previews, live_blocks, edit_tables, readings) = {
             let st = self.state.borrow();
             let lps: Vec<_> = st.tabs.values().map(|t| t.live_preview.clone()).collect();
@@ -415,27 +445,41 @@ impl WindowInner {
             for tab in st.tabs.values() {
                 tables.push(tab.edit_buffer.tag_table());
                 if let Some(ref reading) = tab.reading {
-                    readings.push(reading.clone());
+                    readings.push((reading.clone(), tab.layout_width));
                 }
             }
             (lps, lbs, tables, readings)
         };
-        for table in edit_tables {
-            crate::platform::style::apply_tag_table_monospace_family(
-                &table,
-                &resolved_code.code_family,
-            );
+        if code_font_changed {
+            for table in edit_tables {
+                crate::platform::style::apply_tag_table_monospace_family(
+                    &table,
+                    &resolved_code.code_family,
+                );
+            }
+            for (reading, _) in &readings {
+                reading.apply_code_font(&resolved_code.code_family);
+            }
         }
-        for reading in readings {
-            reading.apply_code_font(&resolved_code.code_family);
+        if font_size_changed || code_font_changed {
+            for lb in live_blocks {
+                lb.refresh_typography(cfg.font_size, &resolved_code.code_family);
+            }
         }
-        for lb in live_blocks {
-            lb.refresh_typography(cfg.font_size, &resolved_code.code_family);
+        if font_size_changed || body_font_changed {
+            for lp in live_previews {
+                lp.refresh_typography(cfg.font_size);
+            }
         }
-        for lp in live_previews {
-            lp.refresh_typography(cfg.font_size);
+        if font_size_changed {
+            self.refresh_all_reading_tabs_rebuild();
+        } else if body_font_changed {
+            for (reading, width) in readings {
+                if width > 0.0 {
+                    reading.relayout_to_width(width);
+                }
+            }
         }
-        self.refresh_all_reading_tabs();
     }
 
     fn handle_changes_rolled_back(self: &Rc<Self>, paths: &[String]) {

@@ -223,7 +223,7 @@ impl CenterSplitHost {
                     pane.weight.set(pane.weight.get() * remaining_scale);
                 }
                 if let Some(window) = weak.upgrade() {
-                    window.persist_window_session();
+                    window.schedule_split_session_persist();
                 }
             }
         });

@@ -396,15 +396,58 @@ impl ReadingSurfaceHandle {
             .collect()
     }
 
+    /// 主题变更时是否需要重建阅读表面（仅含需要按暗/亮色重绘 Mermaid 场景的图表或嵌入段时返回 `true`）。
+    pub fn needs_theme_rebuild(&self) -> bool {
+        self.segments.iter().any(|seg| {
+            matches!(
+                seg,
+                ReadingSegment::Diagram { .. } | ReadingSegment::Embed { .. }
+            )
+        })
+    }
+
     pub fn apply_code_theme(&self, ctx: crate::platform::style::ThemeContext) {
         for seg in &self.segments {
             match seg {
-                ReadingSegment::CodeBlock { card, .. } => card.apply_theme(ctx),
+                ReadingSegment::CodeBlock { card, .. } => {
+                    card.apply_theme(ctx);
+                    crate::platform::style::apply_tag_table_theme_with(
+                        &card.buffer().tag_table(),
+                        ctx.is_dark,
+                        ctx.accent,
+                        ctx.high_contrast,
+                    );
+                }
                 ReadingSegment::Text(t) => {
-                    t.view.queue_draw();
+                    crate::platform::style::apply_tag_table_theme_with(
+                        &t.buffer.tag_table(),
+                        ctx.is_dark,
+                        ctx.accent,
+                        ctx.high_contrast,
+                    );
+                    queue_draw_widget_tree(t.view.upcast_ref());
                     if let Some(parent) = t.view.parent() {
                         parent.queue_draw();
                     }
+                }
+                ReadingSegment::Table { table, .. } => {
+                    for cell in table.cells() {
+                        if let Some(tv) = cell.content.downcast_ref::<gtk4::TextView>() {
+                            crate::platform::style::apply_tag_table_theme_with(
+                                &tv.buffer().tag_table(),
+                                ctx.is_dark,
+                                ctx.accent,
+                                ctx.high_contrast,
+                            );
+                        }
+                    }
+                    queue_draw_widget_tree(table.widget());
+                }
+                ReadingSegment::DisplayMath { math, .. } => {
+                    queue_draw_widget_tree(math.widget());
+                }
+                ReadingSegment::Image { image, .. } => {
+                    image.widget().queue_draw();
                 }
                 ReadingSegment::Hr { separator, .. } => {
                     if ctx.high_contrast {
@@ -414,7 +457,9 @@ impl ReadingSurfaceHandle {
                     }
                 }
                 ReadingSegment::Embed { embed, .. } => embed.apply_theme(ctx),
-                _ => {}
+                ReadingSegment::Diagram { card, .. } => {
+                    queue_draw_widget_tree(card.widget());
+                }
             }
         }
     }

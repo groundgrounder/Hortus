@@ -12,6 +12,8 @@ use crate::window::HortusWindow;
 use crate::window::commands::WindowCommand;
 use crate::window::shell::WindowInner;
 use crate::window::state::RestoredTabsOverride;
+use gtk4::gio;
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use serde::{Deserialize, Serialize};
@@ -19,7 +21,24 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+static SESSION_PERSIST_LOCK: Mutex<()> = Mutex::new(());
+static PENDING_SESSION_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn session_write_pending() -> bool {
+    PENDING_SESSION_WRITES.load(Ordering::Acquire) > 0
+}
+
+struct SessionWriteGuard;
+
+impl Drop for SessionWriteGuard {
+    fn drop(&mut self) {
+        PENDING_SESSION_WRITES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SavedWindowEntry {
@@ -355,12 +374,89 @@ impl WindowInner {
         }
     }
 
+    /// 拖拽分栏把手期间对分栏与会话持久化做 280ms 防抖并下沉后台线程，避免逐帧阻塞 GTK 主线程。
+    pub fn schedule_split_session_persist(self: &Rc<Self>) {
+        if self.is_automation_mode() || self.is_standalone() {
+            return;
+        }
+        {
+            let mut st = self.state.borrow_mut();
+            if st.disposing || st.suppressing_session_save {
+                return;
+            }
+            if let Some(old) = st.split_session_persist_source.take() {
+                old.remove();
+            }
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(280), move || {
+            let Some(win) = weak.upgrade() else {
+                return;
+            };
+            let services = {
+                let mut st = win.state.borrow_mut();
+                st.split_session_persist_source = None;
+                if st.disposing || st.suppressing_session_save {
+                    return;
+                }
+                if st.restoring_expected_tabs.is_empty() {
+                    st.restoring_session_snapshot = None;
+                }
+                st.services.clone()
+            };
+            let Some(services) = services else {
+                return;
+            };
+            if services.windows.any_window_suppressing_session_save() {
+                return;
+            }
+            let automation = win.is_automation_mode();
+            let splits_job = if win.center_splits.transferring_pages.borrow().is_empty() {
+                let st = win.state.borrow();
+                if st.vault_switch_lock_gen.is_some() {
+                    None
+                } else {
+                    st.vault_root().map(|vault| {
+                        drop(st);
+                        (vault, win.capture_note_splits())
+                    })
+                }
+            } else {
+                None
+            };
+            let entries = services.windows.collect_session_entries();
+            let core = Arc::clone(&services.core);
+            PENDING_SESSION_WRITES.fetch_add(1, Ordering::AcqRel);
+            gio::spawn_blocking(move || {
+                let _guard = SessionWriteGuard;
+                let _lock = SESSION_PERSIST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((vault, splits)) = splits_job
+                    && let Err(err) = crate::services::ui_prefs::save_note_splits(
+                        &core,
+                        Path::new(&vault),
+                        splits,
+                        automation,
+                    )
+                {
+                    eprintln!("hortus: saving note split layout: {err}");
+                }
+                write_session_entries_to_core(&core, &entries);
+            });
+        });
+        self.state.borrow_mut().split_session_persist_source = Some(id);
+    }
+
     pub fn persist_window_session(&self) {
         if self.is_automation_mode() || self.is_standalone() {
             return;
         }
         let services = {
             let mut st = self.state.borrow_mut();
+            if let Some(old) = st.split_session_persist_source.take() {
+                old.remove();
+            }
             if st.disposing || st.suppressing_session_save {
                 return;
             }
@@ -375,6 +471,9 @@ impl WindowInner {
         if services.windows.any_window_suppressing_session_save() {
             return;
         }
+        let _lock = SESSION_PERSIST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.persist_note_splits(&services);
         let entries = services.windows.collect_session_entries();
         write_session_entries_to_core(&services.core, &entries);
@@ -403,6 +502,9 @@ impl WindowInner {
     }
 
     pub fn persist_session_before_close(&self) {
+        if let Some(old) = self.state.borrow_mut().split_session_persist_source.take() {
+            old.remove();
+        }
         if self.is_automation_mode() || self.is_standalone() {
             return;
         }
@@ -410,6 +512,9 @@ impl WindowInner {
         let Some(services) = services else {
             return;
         };
+        let _lock = SESSION_PERSIST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.persist_note_splits(&services);
         let all = services.windows.collect_session_entries();
         let my_entry = self.build_session_entry();
