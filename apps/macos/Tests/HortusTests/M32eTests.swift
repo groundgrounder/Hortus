@@ -98,8 +98,7 @@ struct M32eTests {
 
         func makeWorkspace(
             profiles: [StructuredAgentProfileInfo],
-            defaultProfile: String? = nil,
-            autoPreConnect: Bool = false
+            defaultProfile: String? = nil
         ) async throws -> (ApplicationWorkspace, Workspace) {
             let application = ApplicationWorkspace(userDefaults: userDefaults)
             application.core = core
@@ -109,7 +108,6 @@ struct M32eTests {
             application.contexts[context.root] = context
             let workspace = application.initial.workspace
             await workspace.attach(context, state: nil)
-            workspace.agentPanel.autoPreConnectEnabled = autoPreConnect
             workspace.agentPanel.hortusCLIOverride = .forced(nil)
             workspace.agentPanel.loginPathOverride = ""
             return (application, workspace)
@@ -566,12 +564,12 @@ struct M32eTests {
         """#
 
         let agy = profile(id: "agy", name: "Antigravity CLI", adapter: "acp", command: "agy", args: ["acp", "--stdio"])
-        let (app, ws) = try await fixture.makeWorkspace(profiles: [agy], defaultProfile: "agy", autoPreConnect: true)
+        let (app, ws) = try await fixture.makeWorkspace(profiles: [agy], defaultProfile: "agy")
         let panel = ws.agentPanel
         let factory = try MockFactory(scriptJSON: readyScript)
         panel.runtimeFactory = factory
         panel.setPanelVisible(true)
-        #expect(await waitUntil { panel.phase == .ready && panel.hasActiveSessionHandle })
+        #expect(panel.phase == .idle && !panel.hasActiveSessionHandle)
 
         let core = fixture.core
         let vaultPath = fixture.vault.path
@@ -637,14 +635,13 @@ struct M32eTests {
         #expect(factory.handle.mockSpawnCount() == 2)
         #expect(factory.handle.mockOutboundLines().filter { $0.contains("\"turn/start\"") }.count == 1)
 
-        // 2) 快照期间从 .autoApprove 切换至 .readOnly：必须关闭预连接旧句柄并复用同一快照以 .readOnly 重建。
+        // 2) 快照期间从 .autoApprove 切换至 .readOnly：必须以 .readOnly 启动会话并使用该快照。
         await panel.stopAndReset()
         let snapFactory = try MockFactory(scriptJSON: codexScript)
         panel.runtimeFactory = snapFactory
         panel.setPermissionMode(.autoApprove)
-        panel.autoPreConnectEnabled = true
         panel.setPanelVisible(true)
-        #expect(await waitUntil { panel.phase == .ready && panel.hasActiveSessionHandle })
+        #expect(panel.phase == .idle && !panel.hasActiveSessionHandle)
 
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
@@ -686,7 +683,6 @@ struct M32eTests {
         }
         """#
         await panel.stopAndReset()
-        panel.autoPreConnectEnabled = false
         panel.runtimeFactory = try MockFactory(scriptJSON: slowTurnScript)
         panel.setPermissionMode(.interactive)
         panel.submitPrompt("Run slowly")
@@ -695,21 +691,30 @@ struct M32eTests {
         #expect(panel.permissionMode == .interactive)
         #expect(panel.errorMessage != nil)
 
-        // 4) startPreConnectFlow 建链中途切换至 .readOnly：必须真正重建而非因 startupTask 非空空操作。
-        let slowPreConnect = #"""
+        // 4) 建链中途（snapshot 后）切换至 .readOnly：必须真正重建而非因 startupTask 非空空操作。
+        let slowConnect = #"""
         {
           "rules": [
             { "method": "initialize", "reply": { "jsonrpc": "2.0", "id": "$id", "result": {} } },
-            { "method": "thread/start", "delay_ms": 180, "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "thread": { "id": "c-pre-ro" }, "model": "gpt-5" } } }
+            { "method": "thread/start", "delay_ms": 180, "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "thread": { "id": "c-pre-ro" }, "model": "gpt-5" } } },
+            {
+              "method": "turn/start",
+              "frames": [
+                { "jsonrpc": "2.0", "id": "$id", "result": { "turn": { "id": "t-2" } } },
+                { "jsonrpc": "2.0", "method": "turn/started", "params": { "threadId": "c-pre-ro", "turn": { "id": "t-2" } } },
+                { "jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": { "threadId": "c-pre-ro", "turnId": "t-2", "itemId": "m-2", "delta": "RO rebuilt." } },
+                { "jsonrpc": "2.0", "method": "turn/completed", "params": { "threadId": "c-pre-ro", "turn": { "id": "t-2", "status": "completed" } } }
+              ]
+            }
           ]
         }
         """#
         await panel.stopAndReset()
-        let preFactory = try MockFactory(scriptJSON: slowPreConnect)
+        let preFactory = try MockFactory(scriptJSON: slowConnect)
         panel.runtimeFactory = preFactory
         panel.setPermissionMode(.autoApprove)
-        panel.autoPreConnectEnabled = true
         panel.setPanelVisible(true)
+        panel.submitPrompt("Rebuild on slow connect")
         #expect(await waitUntil {
             panel.phase == .connecting && preFactory.handle.mockSpawnCount() == 1
         })
@@ -949,9 +954,10 @@ struct M32eTests {
             command: "/bin/sh",
             args: ["-c", "echo $$ > \"$1\"; exec /bin/sleep 30", "sh", pidFile.path]
         )
-        let (app, ws) = try await fixture.makeWorkspace(profiles: [hanging], defaultProfile: "hang", autoPreConnect: true)
+        let (app, ws) = try await fixture.makeWorkspace(profiles: [hanging], defaultProfile: "hang")
         let panel = ws.agentPanel
         panel.setPanelVisible(true)
+        panel.submitPrompt("hang-handshake")
         let pidAppeared = await waitUntil(timeoutSeconds: 2.0) {
             FileManager.default.fileExists(atPath: pidFile.path)
         }
@@ -1025,21 +1031,18 @@ struct M32eTests {
         """#
         let agyV1 = profile(id: "agy", name: "Antigravity CLI", adapter: "acp", command: "agy", args: ["acp", "--stdio"], env: ["FOO": "1"])
         let agyV2 = profile(id: "agy", name: "Antigravity CLI", adapter: "acp", command: "agy", args: ["acp", "--stdio"], env: ["FOO": "2"])
-        let (app, ws) = try await fixture.makeWorkspace(profiles: [agyV1], defaultProfile: "agy", autoPreConnect: true)
+        let (app, ws) = try await fixture.makeWorkspace(profiles: [agyV1], defaultProfile: "agy")
         let panel = ws.agentPanel
         let factory = try MockFactory(scriptJSON: readyScript)
         panel.runtimeFactory = factory
         panel.setPanelVisible(true)
-        #expect(await waitUntil { panel.phase == .ready && panel.hasActiveSessionHandle })
-        let spawnsBefore = factory.handle.mockSpawnCount()
-        let shutdownsBefore = factory.handle.mockShutdownCount()
+        #expect(panel.phase == .idle && !panel.hasActiveSessionHandle)
 
+        // 未拍快照前 syncProfiles 绝不预启动真实子进程。
         panel.syncProfiles([agyV2], defaultProfile: "agy")
-        #expect(await waitUntil {
-            factory.handle.mockShutdownCount() > shutdownsBefore
-                && factory.handle.mockSpawnCount() > spawnsBefore
-                && panel.phase == .ready
-        })
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(factory.handle.mockSpawnCount() == 0)
+        #expect(panel.phase == .idle)
 
         // 4) 首轮快照失败分离活句柄 -> canRetryConnection == true。
         panel.snapshotBeginOverride = { _, _ in throw CoreError.Failure(kind: "io.permission_denied") }
@@ -1085,7 +1088,6 @@ struct M32eTests {
         await panel.stopAndReset()
         let apprFactory = try MockFactory(scriptJSON: approvalFailScript)
         panel.runtimeFactory = apprFactory
-        panel.autoPreConnectEnabled = false
         panel.submitPrompt("start-approval")
         #expect(await waitUntil { panel.phase == .awaitingApproval })
         let pendingCard = try #require(panel.timeline.compactMap { elem -> AgentApprovalItem? in
@@ -1188,16 +1190,17 @@ struct M32eTests {
         chmod(slowScript.path, 0o755)
         let slowProfile = profile(id: "slow", name: "Slow Agent", adapter: "acp", command: slowScript.path, args: [])
 
-        let (app, ws1) = try await fixture.makeWorkspace(profiles: [slowProfile], defaultProfile: "slow", autoPreConnect: true)
+        let (app, ws1) = try await fixture.makeWorkspace(profiles: [slowProfile], defaultProfile: "slow")
         let context = try #require(ws1.context)
         let ws2 = Workspace(userDefaults: fixture.userDefaults)
         ws2.configure(application: app, core: fixture.core, layout: Layout())
         await ws2.attach(context, state: nil)
-        ws2.agentPanel.autoPreConnectEnabled = true
         ws2.agentPanel.hortusCLIOverride = .forced(nil)
         ws2.agentPanel.loginPathOverride = ""
         ws1.agentPanel.setPanelVisible(true)
         ws2.agentPanel.setPanelVisible(true)
+        ws1.agentPanel.submitPrompt("hold-1")
+        ws2.agentPanel.submitPrompt("hold-2")
         #expect(await waitUntil(timeoutSeconds: 2.0) {
             ws1.agentPanel.phase == .connecting && ws2.agentPanel.phase == .connecting
         })
@@ -1223,7 +1226,8 @@ struct M32eTests {
         {
           "rules": [
             { "method": "initialize", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "protocolVersion": 1, "agentCapabilities": {} } } },
-            { "method": "session/new", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "sessionId": "acp-cancel" } } }
+            { "method": "session/new", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "sessionId": "acp-cancel" } } },
+            { "method": "session/prompt", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "stopReason": "end_turn" } } }
           ]
         }
         """#
@@ -1232,8 +1236,8 @@ struct M32eTests {
         let panel = ws3.agentPanel
         let factory = try MockFactory(scriptJSON: idleScript)
         panel.runtimeFactory = factory
-        panel.autoPreConnectEnabled = true
         panel.setPanelVisible(true)
+        panel.submitPrompt("prepare-handle")
         #expect(await waitUntil { panel.phase == .ready && panel.hasActiveSessionHandle })
         let tempHandle = try factory.handle.startSession(config: panel.lastBuiltStartConfig!)
         defer { try? tempHandle.closeSession() }

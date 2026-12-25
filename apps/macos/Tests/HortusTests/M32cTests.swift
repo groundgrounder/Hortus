@@ -631,6 +631,8 @@ struct M32cTests {
         let factory1 = try MockFactory(scriptJSON: Self.agyFullScript)
         panel1.runtimeFactory = factory1
         panel1.setPanelVisible(true)
+        #expect(panel1.phase == .idle && !panel1.hasActiveSessionHandle)
+        panel1.submitPrompt("init-agy-1")
 
         let connected1 = await waitUntil {
             panel1.phase == .ready && panel1.sessionControls.currentModelId == "gemini-4-neon"
@@ -655,17 +657,27 @@ struct M32cTests {
         {
           "rules": [
             { "method": "initialize", "reply": { "jsonrpc": "2.0", "id": "$id", "result": {} } },
-            { "method": "thread/start", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "thread": { "id": "c-1" }, "model": "gpt-5.3-codex", "reasoningEffort": "high" } } }
+            { "method": "thread/start", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "thread": { "id": "c-1" }, "model": "gpt-5.3-codex", "reasoningEffort": "high" } } },
+            { "method": "turn/start", "frames": [
+              { "jsonrpc": "2.0", "id": "$id", "result": { "turn": { "id": "t-c1" } } },
+              { "jsonrpc": "2.0", "method": "turn/completed", "params": { "threadId": "c-1", "turn": { "id": "t-c1", "status": "completed" } } }
+            ] }
           ]
         }
         """#
         panel1.runtimeFactory = try MockFactory(scriptJSON: codexSimpleScript)
+        panel1.newSession()
+        #expect(await waitUntil { panel1.phase == .idle && !panel1.hasActiveSessionHandle })
         panel1.selectProfile("codex")
+        panel1.submitPrompt("init-codex-1")
         #expect(await waitUntil { panel1.phase == .ready && panel1.currentExternalSessionID == "c-1" })
 
         let agyReturnFactory = try MockFactory(scriptJSON: Self.agyFullScript)
         panel1.runtimeFactory = agyReturnFactory
+        panel1.newSession()
+        #expect(await waitUntil { panel1.phase == .idle && !panel1.hasActiveSessionHandle })
         panel1.selectProfile("agy")
+        panel1.submitPrompt("init-agy-return")
         let returnedAgy = await waitUntil {
             panel1.phase == .ready
                 && panel1.currentExternalSessionID == "agy-sess-1"
@@ -700,6 +712,8 @@ struct M32cTests {
         let relaunchFactory = try MockFactory(scriptJSON: Self.agyFullScript)
         panel2.runtimeFactory = relaunchFactory
         panel2.setPanelVisible(true)
+        #expect(panel2.phase == .idle && !panel2.hasActiveSessionHandle)
+        panel2.submitPrompt("relaunch-init")
         let relaunched = await waitUntil {
             panel2.phase == .ready
                 && panel2.sessionControls.currentModelId == "gemini-helium"
@@ -708,9 +722,12 @@ struct M32cTests {
         #expect(relaunched)
         #expect(panel2.errorMessage == nil)
 
-        // 3) 新建对话 (newSession) 自动恢复 Helium + xhigh
+        // 3) 新建对话 (newSession) 回到空闲且保持记忆展示；首条消息拍快照启动后自动恢复 Helium + xhigh
         let spawnsBeforeNew = relaunchFactory.handle.mockSpawnCount()
         panel2.newSession()
+        #expect(await waitUntil { panel2.phase == .idle && !panel2.hasActiveSessionHandle })
+        #expect(panel2.currentModelDisplayName == "Gemini Helium")
+        panel2.submitPrompt("new-session-init")
         let afterNew = await waitUntil {
             relaunchFactory.handle.mockSpawnCount() > spawnsBeforeNew
                 && panel2.phase == .ready
@@ -741,7 +758,6 @@ struct M32cTests {
         // 5) 冷启动早发消息：必须在首条 session/prompt 之前完成 set_config_option(model & thought_level)
         let (app3, ws3) = try await fixture.makeWorkspace(profiles: [agy], defaultProfile: "agy")
         let panel3 = ws3.agentPanel
-        panel3.autoPreConnectEnabled = false
         let earlyFactory = try MockFactory(scriptJSON: Self.agyFullScript)
         panel3.runtimeFactory = earlyFactory
 
@@ -787,6 +803,7 @@ struct M32cTests {
         let factory1 = try MockFactory(scriptJSON: Self.agyFullScript)
         panel1.runtimeFactory = factory1
         panel1.setPanelVisible(true)
+        panel1.submitPrompt("stale-init")
 
         let degradedReady = await waitUntil {
             panel1.phase == .ready && panel1.sessionControls.currentModelId == "gemini-4-neon"
@@ -855,6 +872,10 @@ struct M32cTests {
                   ]
                 }
               }
+            },
+            {
+              "method": "session/prompt",
+              "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "stopReason": "end_turn" } }
             }
           ]
         }
@@ -957,6 +978,24 @@ struct M32cTests {
                 },
                 {
                   "method": "turn/start",
+                  "contains": "idle-turn-1",
+                  "once": true,
+                  "frames": [
+                    { "jsonrpc": "2.0", "id": "$id", "result": { "turn": { "id": "turn-idle-1" } } },
+                    {
+                      "jsonrpc": "2.0",
+                      "method": "item/agentMessage/delta",
+                      "params": { "threadId": "codex-t-1", "turnId": "turn-idle-1", "itemId": "m-idle-1", "delta": "Idle init done." }
+                    },
+                    {
+                      "jsonrpc": "2.0",
+                      "method": "turn/completed",
+                      "params": { "threadId": "codex-t-1", "turn": { "id": "turn-idle-1", "status": "completed" } }
+                    }
+                  ]
+                },
+                {
+                  "method": "turn/start",
                   "frames": [
                     { "jsonrpc": "2.0", "id": "$id", "result": { "turn": { "id": "turn-next" } } },
                     {
@@ -981,6 +1020,7 @@ struct M32cTests {
         let panel1 = ws1.agentPanel
         panel1.runtimeFactory = try MockFactory(scriptJSON: makeCodexScript(modelListDelayMs: 20, firstTurnDelayMs: 0))
         panel1.setPanelVisible(true)
+        panel1.submitPrompt("codex-init-1")
         #expect(await waitUntil { panel1.phase == .ready && panel1.availableModels.count == 2 })
         panel1.selectModel("gpt-5-mini")
         #expect(await waitUntil { !panel1.switchingModel && panel1.sessionControls.currentModelId == "gpt-5-mini" })
@@ -995,22 +1035,25 @@ struct M32cTests {
         let idleFactory = try MockFactory(scriptJSON: makeCodexScript(modelListDelayMs: 80, firstTurnDelayMs: 0))
         panel2.runtimeFactory = idleFactory
         panel2.setPanelVisible(true)
+        panel2.submitPrompt("idle-turn-1")
         let idleRestored = await waitUntil {
             panel2.phase == .ready
+                && !panel2.switchingModel
+                && !panel2.switchingThoughtLevel
                 && panel2.sessionControls.currentModelId == "gpt-5-mini"
                 && panel2.sessionControls.currentThoughtLevelId == "low"
         }
         #expect(idleRestored)
         #expect(panel2.errorMessage == nil)
 
-        panel2.submitPrompt("idle-turn")
+        panel2.submitPrompt("idle-turn-2")
         #expect(await waitUntil {
             panel2.phase == .ready && panel2.timeline.contains { item in
                 if case let .assistant(seg) = item { return seg.text == "Next done." }
                 return false
             }
         })
-        let idleTurnLine = try #require(idleFactory.handle.mockOutboundLines().first { $0.contains("turn/start") })
+        let idleTurnLine = try #require(idleFactory.handle.mockOutboundLines().filter { $0.contains("turn/start") }.last)
         #expect(idleTurnLine.contains("\"model\":\"gpt-5-mini\""))
         #expect(idleTurnLine.contains("\"effort\":\"low\""))
         await fixture.shutdown(app2)
@@ -1018,7 +1061,6 @@ struct M32cTests {
         // 3) 忙态延后补齐：首回合运行中异步 model/list 到达 -> 不报 TurnBusy，回合结束后补齐 gpt-5-mini + low
         let (app3, ws3) = try await fixture.makeWorkspace(profiles: [codex], defaultProfile: "codex")
         let panel3 = ws3.agentPanel
-        panel3.autoPreConnectEnabled = false
         let busyFactory = try MockFactory(scriptJSON: makeCodexScript(modelListDelayMs: 120, firstTurnDelayMs: 320))
         panel3.runtimeFactory = busyFactory
         panel3.submitPrompt("busy-turn")
@@ -1268,6 +1310,7 @@ struct M32cTests {
         let factory = try MockFactory(scriptJSON: approvalAndExitScript)
         panel.runtimeFactory = factory
         panel.setPanelVisible(true)
+        panel.submitPrompt("init-perm")
 
         #expect(await waitUntil { panel.phase == .ready && panel.sessionControls.currentModelId == "gemini-4-neon" })
 
@@ -1489,6 +1532,10 @@ struct M32cTests {
                   ]
                 }
               }
+            },
+            {
+              "method": "session/prompt",
+              "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "stopReason": "end_turn" } }
             }
           ]
         }
@@ -1498,6 +1545,7 @@ struct M32cTests {
         let slowFactory = try MockFactory(scriptJSON: slowPreConnectScript)
         panel2.runtimeFactory = slowFactory
         panel2.setPanelVisible(true)
+        panel2.submitPrompt("init-slow")
         #expect(await waitUntil { panel2.phase == .connecting })
         panel2.setPermissionMode(.autoApprove)
         let slowReady = await waitUntil {

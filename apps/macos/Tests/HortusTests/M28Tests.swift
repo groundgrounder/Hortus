@@ -735,10 +735,8 @@ struct M28Tests {
     @Test func sidebarUsesUnifiedMaterialNoTabDividerAndLightTerminalPadding() throws {
         _ = NSApplication.shared
 
-        let layout = Layout()
-        let controller = VaultSplitViewController(
-            left: AnyView(Color.clear), detail: AnyView(Color.clear), right: AnyView(Color.clear), layout: layout
-        )
+        let app = ApplicationWorkspace()
+        let controller = VaultSplitViewController(application: app, record: app.initial)
         #expect(controller.splitViewItems.count == 3)
         #expect(controller.splitViewItems[0].behavior == .sidebar)
         #expect(controller.splitViewItems[2].behavior == .inspector)

@@ -850,9 +850,9 @@ struct M27bV2ControlsAndResumeTests {
         #expect(panel.currentThoughtLevelDisplayName == nil)
     }
 
-    // MARK: - M27b v3 A3: Auto pre-connect (zero snapshot), switches, approval guardrail, hard gate & retry
+    // MARK: - M27b v3 A3: Snapshot-before-spawn boundary, approval guardrail, hard gate & retry
 
-    @Test func autoPreConnectRespectsVisibilityPopulatesControlsAndLeavesZeroSnapshotsAcrossSwitches() async throws {
+    @Test func cliPanelNeverSpawnsBeforeSnapshotAndSwitchesStayIdle() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
 
@@ -891,29 +891,6 @@ struct M27bV2ControlsAndResumeTests {
                   "reasoningEffort": "high"
                 }
               }
-            },
-            {
-              "method": "model/list",
-              "reply": {
-                "jsonrpc": "2.0",
-                "id": "$id",
-                "result": {
-                  "data": [
-                    {
-                      "id": "gpt-5.3-codex",
-                      "model": "gpt-5.3-codex",
-                      "displayName": "gpt-5.3-codex",
-                      "defaultReasoningEffort": "high",
-                      "supportedReasoningEfforts": [
-                        { "reasoningEffort": "low" },
-                        { "reasoningEffort": "medium" },
-                        { "reasoningEffort": "high" },
-                        { "reasoningEffort": "xhigh" }
-                      ]
-                    }
-                  ]
-                }
-              }
             }
           ]
         }
@@ -921,38 +898,20 @@ struct M27bV2ControlsAndResumeTests {
         let codexFactory = try MockFactory(scriptJSON: codexPreConnectScript)
         panel.runtimeFactory = codexFactory
 
-        // 面板不可见时绝不触发预连接。
+        // 面板不可见或可见时，未拍快照前绝不启动 CLI 子进程。
         #expect(!panel.isPanelVisible)
+        panel.preConnectIfNeeded()
+        panel.setPanelVisible(true)
         panel.preConnectIfNeeded()
         try? await Task.sleep(for: .milliseconds(80))
         #expect(codexFactory.makeCount == 0)
         #expect(panel.phase == .idle)
-        #expect(fixture.snapshotDirectoryCount() == 0)
-
-        // 面板可见后自动预连接并填充真实模型与原始思考档位，零快照、零历史记录。
-        panel.setPanelVisible(true)
-        let preConnected = await waitUntil {
-            panel.phase == .ready
-                && panel.hasActiveSessionHandle
-                && panel.availableModels.count == 1
-                && panel.availableThoughtLevels.count == 4
-        }
-        #expect(preConnected)
+        #expect(!panel.hasActiveSessionHandle)
         #expect(panel.currentSessionID == nil)
-        #expect(panel.currentModelDisplayName == "gpt-5.3-codex")
-        #expect(panel.currentThoughtLevelDisplayName == "high")
         #expect(fixture.snapshotDirectoryCount() == 0)
         #expect(try fixture.core.listAgentSessionsDetail(vault: fixture.vault.path).isEmpty)
 
-        // 预连接态无快照期间可直接切换思考强度，仍零快照。
-        panel.selectThoughtLevel("xhigh")
-        let switchedEffort = await waitUntil {
-            !panel.switchingThoughtLevel && panel.currentThoughtLevelDisplayName == "xhigh"
-        }
-        #expect(switchedEffort)
-        #expect(fixture.snapshotDirectoryCount() == 0)
-
-        // 预连接安全护栏：无快照期间收到意外审批请求必须自动拒绝且绝不进入 awaitingApproval。
+        // 安全护栏：无快照期间收到意外审批请求必须自动拒绝且绝不进入 awaitingApproval。
         var deniedIDs: [UInt64] = []
         panel.onPreConnectApprovalDenied = { deniedIDs.append($0) }
         let dummyHandle = try codexFactory.handle.startSession(config: AgentSessionStartConfig(
@@ -983,76 +942,20 @@ struct M27bV2ControlsAndResumeTests {
             handle: dummyHandle
         )
         #expect(deniedIDs == [999])
-        #expect(panel.phase == .ready)
+        #expect(panel.phase == .idle)
         #expect(panel.timeline.isEmpty)
         try? dummyHandle.closeSession()
 
-        // 预连接态切换配置档、切换权限模式、点新对话均干净关闭旧句柄、零空快照，并在可见时自动重连。
-        let acpScript = #"""
-        {
-          "rules": [
-            {
-              "method": "initialize",
-              "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "protocolVersion": 1, "agentCapabilities": {} } }
-            },
-            {
-              "method": "session/new",
-              "reply": {
-                "jsonrpc": "2.0",
-                "id": "$id",
-                "result": {
-                  "sessionId": "preconnect-acp-1",
-                  "configOptions": [
-                    {
-                      "id": "model",
-                      "category": "model",
-                      "currentValue": "gemini-3-pro",
-                      "options": [{ "value": "gemini-3-pro", "name": "Gemini 3 Pro" }]
-                    },
-                    {
-                      "id": "thought_level",
-                      "category": "thought_level",
-                      "currentValue": "High",
-                      "options": [{ "value": "High", "name": "High" }, { "value": "Max", "name": "Max" }]
-                    }
-                  ]
-                }
-              }
-            }
-          ]
-        }
-        """#
-        let acpFactory = try MockFactory(scriptJSON: acpScript)
+        // 未拍快照期间切换配置档、切换权限模式、点新对话均保持 .idle、零子进程、零空快照。
+        let acpFactory = try MockFactory(scriptJSON: #"{"rules":[]}"#)
         panel.runtimeFactory = acpFactory
         panel.selectProfile("agy")
-        let switchedProfileReady = await waitUntil {
-            panel.phase == .ready
-                && panel.currentExternalSessionID == "preconnect-acp-1"
-                && panel.availableThoughtLevels.count == 2
-        }
-        #expect(switchedProfileReady)
-        #expect(codexFactory.handle.mockShutdownCount() >= 1)
-        #expect(panel.currentSessionID == nil)
-        #expect(panel.currentThoughtLevelDisplayName == "High")
-        #expect(fixture.snapshotDirectoryCount() == 0)
-
-        // 预连接态下 询问 <-> 自动允许 就地热切：零重连、零空快照、保留会话与控制状态。
-        let spawnsBeforePerm = acpFactory.handle.mockSpawnCount()
         panel.setPermissionMode(.autoApprove)
-        try? await Task.sleep(for: .milliseconds(80))
-        #expect(panel.phase == .ready)
-        #expect(panel.permissionMode == .autoApprove)
-        #expect(acpFactory.handle.mockSpawnCount() == spawnsBeforePerm)
-        #expect(panel.currentExternalSessionID == "preconnect-acp-1")
-        #expect(panel.currentSessionID == nil)
-        #expect(fixture.snapshotDirectoryCount() == 0)
-
-        let spawnsBeforeNew = acpFactory.handle.mockSpawnCount()
         panel.newSession()
-        let newSessionReady = await waitUntil {
-            panel.phase == .ready && acpFactory.handle.mockSpawnCount() > spawnsBeforeNew
-        }
-        #expect(newSessionReady)
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(panel.phase == .idle)
+        #expect(panel.permissionMode == .autoApprove)
+        #expect(acpFactory.makeCount == 0)
         #expect(panel.currentSessionID == nil)
         #expect(fixture.snapshotDirectoryCount() == 0)
         #expect(try fixture.core.listAgentSessionsDetail(vault: fixture.vault.path).isEmpty)
@@ -1061,7 +964,7 @@ struct M27bV2ControlsAndResumeTests {
         #expect(fixture.snapshotDirectoryCount() == 0)
     }
 
-    @Test func preConnectedFirstMessageSnapshotHardGateAndQueuedEarlySendAndFailureRetry() async throws {
+    @Test func firstMessageSnapshotHardGateAndQueuedEarlySendAndFailureRetry() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
 
@@ -1116,24 +1019,21 @@ struct M27bV2ControlsAndResumeTests {
         let factory = try MockFactory(scriptJSON: script)
         panel.runtimeFactory = factory
         panel.setPanelVisible(true)
-        let preReady = await waitUntil {
-            panel.phase == .ready && panel.hasActiveSessionHandle && panel.currentSessionID == nil
-        }
-        #expect(preReady)
+        #expect(panel.phase == .idle)
         #expect(fixture.snapshotDirectoryCount() == 0)
 
-        // 1) 预连接态发送首条消息但快照取消 -> 中止发送，submitTurn 严格为 0，保持预连接句柄可用。
+        // 1) 发送首条消息但快照取消 -> 中止发送，子进程启动为 0，快照数为 0。
         panel.snapshotBeginOverride = { _, cancellation in
             cancellation.cancel()
             throw CoreError.Failure(kind: "history.cancelled")
         }
         panel.submitPrompt("Cancelled before turn")
-        let backToReady = await waitUntil { panel.phase == .ready && panel.currentSessionID == nil }
-        #expect(backToReady)
-        #expect(factory.handle.mockOutboundLines().filter { $0.contains("\"turn/start\"") }.isEmpty)
+        let backToIdle = await waitUntil { panel.phase == .idle && panel.currentSessionID == nil }
+        #expect(backToIdle)
+        #expect(factory.makeCount == 0)
         #expect(fixture.snapshotDirectoryCount() == 0)
 
-        // 2) 预连接态发送首条消息但快照失败 -> phase == .failed，submitTurn 严格为 0。
+        // 2) 发送首条消息但快照失败 -> phase == .failed，子进程启动为 0，快照数为 0。
         panel.snapshotBeginOverride = { _, _ in
             throw CoreError.Failure(kind: "io.permission_denied")
         }
@@ -1141,23 +1041,14 @@ struct M27bV2ControlsAndResumeTests {
         let failedSnap = await waitUntil { panel.phase == .failed && panel.errorMessage != nil }
         #expect(failedSnap)
         #expect(panel.currentSessionID == nil)
-        #expect(factory.handle.mockOutboundLines().filter { $0.contains("\"turn/start\"") }.isEmpty)
+        #expect(factory.makeCount == 0)
         #expect(fixture.snapshotDirectoryCount() == 0)
 
-        // 3) 恢复正常快照并在新预连接态下提交首条消息：必须先建快照、绑定元信息、落盘 transcript，再在同一句柄上 submitTurn。
+        // 3) 恢复正常快照后提交首条消息：必须先建快照、再启动进程、绑定元信息、完成回合。
         panel.snapshotBeginOverride = nil
         await panel.stopAndReset()
         let freshFactory = try MockFactory(scriptJSON: script)
         panel.runtimeFactory = freshFactory
-        panel.preConnectIfNeeded()
-        let readyAgain = await waitUntil {
-            panel.phase == .ready && panel.hasActiveSessionHandle && panel.currentSessionID == nil
-        }
-        #expect(readyAgain)
-        let spawnsAfterPreConnect = freshFactory.handle.mockSpawnCount()
-        #expect(spawnsAfterPreConnect == 1)
-        #expect(fixture.snapshotDirectoryCount() == 0)
-
         panel.submitPrompt("First real message")
         let turnCompleted = await waitUntil {
             panel.phase == .ready && panel.timeline.contains { item in
@@ -1178,7 +1069,7 @@ struct M27bV2ControlsAndResumeTests {
         #expect(detail.title == "First real message")
         #expect(detail.base.state == "running")
 
-        // 4) 预连接尚未完成（connecting 且 currentSessionID == nil）提前点击发送：入队待握手后过同一快照硬闸门再 submitTurn。
+        // 4) 慢握手建链期间 UI 处于可取消的 connecting 状态并顺利完成回合。
         await panel.stopAndReset()
         let slowConnectScript = #"""
         {
@@ -1217,15 +1108,9 @@ struct M27bV2ControlsAndResumeTests {
         """#
         let slowFactory = try MockFactory(scriptJSON: slowConnectScript)
         panel.runtimeFactory = slowFactory
-        panel.preConnectIfNeeded()
-        let enteredConnecting = await waitUntil { panel.phase == .connecting && panel.currentSessionID == nil }
+        panel.submitPrompt("Queued while connecting")
+        let enteredConnecting = await waitUntil { panel.phase == .connecting && panel.isStopAction }
         #expect(enteredConnecting)
-        #expect(panel.isPreConnectingWithoutPendingPrompt)
-        #expect(!panel.isStopAction)
-        panel.composerText = "Queued while connecting"
-        #expect(panel.canSend)
-        panel.submitPrompt()
-        #expect(panel.isStopAction)
 
         let queuedDone = await waitUntil {
             panel.phase == .ready && panel.timeline.contains { item in
@@ -1237,29 +1122,24 @@ struct M27bV2ControlsAndResumeTests {
         #expect(panel.currentSessionID != nil)
         #expect(fixture.snapshotDirectoryCount() == 2)
 
-        // 5) 预连接失败绝不死循环重试，且支持显式 retryConnection() 恢复。
+        // 5) 启动失败绝不死循环重试；未绑定会话下显式 retryConnection() 仅回到 idle，不绕过快照预启动 CLI。
         await panel.stopAndReset()
         let failFactory = try MockFactory(scriptJSON: #"{"spawn_error":true,"rules":[]}"#)
         panel.runtimeFactory = failFactory
-        panel.preConnectIfNeeded()
+        panel.submitPrompt("Trigger spawn failure")
         let failedConnect = await waitUntil {
             panel.phase == .failed && panel.errorMessage != nil && panel.canRetryConnection
         }
         #expect(failedConnect)
         #expect(failFactory.makeCount == 1)
-        panel.preConnectIfNeeded()
-        try? await Task.sleep(for: .milliseconds(80))
-        #expect(failFactory.makeCount == 1)
 
         let recoverFactory = try MockFactory(scriptJSON: script)
         panel.runtimeFactory = recoverFactory
         panel.retryConnection()
-        let recovered = await waitUntil {
-            panel.phase == .ready && panel.hasActiveSessionHandle && panel.errorMessage == nil
-        }
-        #expect(recovered)
-        #expect(panel.currentSessionID == nil)
-        #expect(fixture.snapshotDirectoryCount() == 2)
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(panel.phase == .idle)
+        #expect(panel.errorMessage == nil)
+        #expect(recoverFactory.makeCount == 0)
 
         await fixture.shutdown(application)
     }
@@ -1444,7 +1324,11 @@ struct M27bV2ControlsAndResumeTests {
         {
           "rules": [
             { "method": "initialize", "reply": { "jsonrpc": "2.0", "id": "$id", "result": {} } },
-            { "method": "thread/start", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "thread": { "id": "proxy-t1" } } } }
+            { "method": "thread/start", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "thread": { "id": "proxy-t1" } } } },
+            { "method": "turn/start", "frames": [
+              { "jsonrpc": "2.0", "id": "$id", "result": { "turn": { "id": "t1" } } },
+              { "jsonrpc": "2.0", "method": "turn/completed", "params": { "threadId": "proxy-t1", "turn": { "id": "t1", "status": "completed" } } }
+            ] }
           ]
         }
         """#
@@ -1453,13 +1337,16 @@ struct M27bV2ControlsAndResumeTests {
         panel.loginProxyEnvironmentOverride = [:]
         panel.systemProxyOverride = { parsedFull }
         panel.setPanelVisible(true)
+        panel.submitPrompt("proxy-check-1")
         #expect(await waitUntil { panel.phase == .ready && panel.lastBuiltStartConfig != nil })
         #expect(panel.lastBuiltStartConfig?.envSet["HTTP_PROXY"] == "http://127.0.0.1:7890")
         #expect(panel.lastBuiltStartConfig?.envSet["HTTPS_PROXY"] == "http://127.0.0.1:7891")
 
-        // 切换系统代理后点新对话：无需重启 App 即刻切换至新系统代理
+        // 切换系统代理后点新对话并发送：无需重启 App 即刻切换至新系统代理
         panel.systemProxyOverride = { parsedSocks }
         panel.newSession()
+        #expect(await waitUntil { panel.phase == .idle && !panel.hasActiveSessionHandle })
+        panel.submitPrompt("proxy-check-2")
         #expect(await waitUntil {
             panel.phase == .ready && panel.lastBuiltStartConfig?.envSet["ALL_PROXY"] == "socks5://[::1]:1080"
         })

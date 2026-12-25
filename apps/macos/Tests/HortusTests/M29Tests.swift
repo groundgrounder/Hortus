@@ -103,7 +103,6 @@ struct M29Tests {
             window.contentView?.addSubview(panel)
             router = AgentPanelEscapeRouter(workspace: workspace, popupPresented: { false })
             router.install(in: panel)
-            workspace.agentPanel.autoPreConnectEnabled = false
             workspace.agentPanel.setPanelVisible(true)
         }
 
@@ -164,7 +163,6 @@ struct M29Tests {
         let workspace = application.initial.workspace
         await attach(document, to: workspace, application: application)
         let agent = workspace.agentPanel
-        agent.autoPreConnectEnabled = false
         agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
         let window = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 480),
                                styleMask: [.titled], backing: .buffered, defer: false)
@@ -204,7 +202,6 @@ struct M29Tests {
         let workspace = application.initial.workspace
         await attach(document, to: workspace, application: application)
         let agent = workspace.agentPanel
-        agent.autoPreConnectEnabled = false
         agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
         agent.timeline = [
             .user(AgentUserMessage(id: UUID(), text: "Explain the native focus boundary.")),
@@ -387,7 +384,6 @@ struct M29Tests {
         let workspace = application.initial.workspace
         await attach(document, to: workspace, application: application)
         let agent = workspace.agentPanel
-        agent.autoPreConnectEnabled = false
         agent.hortusCLIOverride = .forced(nil)
         agent.loginPathOverride = ""
         agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
@@ -682,7 +678,6 @@ struct M29Tests {
         let workspace = application.initial.workspace
         await attach(document, to: workspace, application: application)
         let agent = workspace.agentPanel
-        agent.autoPreConnectEnabled = false
         agent.hortusCLIOverride = .forced(nil)
         agent.loginPathOverride = ""
         agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
@@ -1012,20 +1007,11 @@ struct M29Tests {
         agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
 
         if phase == .running {
-            agent.autoPreConnectEnabled = true
             agent.preConnectIfNeeded()
-            try #require(agent.isPreConnectingWithoutPendingPrompt)
+            #expect(agent.phase == .idle)
             try #require(fixture.window.makeFirstResponder(fixture.window))
             let escape = try fixture.event()
             #expect(!fixture.router.route(escape))
-            agent.submitPrompt("Queued during pre-connect")
-            #expect(agent.phase == .connecting)
-            #expect(agent.hasActiveTurn)
-            #expect(fixture.router.route(escape))
-            #expect(agent.phase == .cancelling)
-            #expect(!fixture.router.route(escape))
-            try #require(await waitUntil { agent.phase == .idle })
-            agent.autoPreConnectEnabled = false
         }
         agent.submitPrompt("Run task")
         try #require(await waitUntil { agent.phase == phase && agent.activeTurnID != nil })
@@ -1058,7 +1044,7 @@ struct M29Tests {
         session.setInitialRoot(directory.path)
         #expect(!session.hasForegroundTask)
         let view = startTestShell(session, in: directory)
-        let shellPid = session.inspectionShellPid
+        let shellPid = session.activeShellPid
         try #require(shellPid > 0)
         defer { if kill(shellPid, 0) == 0 { view.terminate() } }
         func marker(_ name: String) -> Bool {
@@ -1104,7 +1090,7 @@ struct M29Tests {
         let tab = try #require(workspace.addShell(in: .right))
         let session = tab.session
         let view = startTestShell(session, in: document.vault)
-        let shellPid = session.inspectionShellPid
+        let shellPid = session.activeShellPid
         try #require(shellPid > 0)
         defer { if view.process.running { view.terminate() } }
         let pidFile = document.vault.appendingPathComponent("foreground-pid")
@@ -1308,7 +1294,12 @@ struct M29Tests {
         let document = try CloseTests.Fixture()
         defer { document.cleanup() }
         let application = ApplicationWorkspace()
+        // 普通 `--empty` / `--vault=` 启动不应跳过活跃任务确认；仅 DEBUG 自检/测试宿主免确认（测试宿主自带 HORTUS_TEST_BACKGROUND=1）。
         await application.start(arguments: ["Hortus", "--empty"], core: document.core)
+        #expect(!ApplicationWorkspace.isAutomatedInspectionLaunch(arguments: ["Hortus", "--empty"], environment: [:]))
+        #expect(!ApplicationWorkspace.isAutomatedInspectionLaunch(arguments: ["Hortus", "--vault=/tmp/v"], environment: [:]))
+        #expect(ApplicationWorkspace.isAutomatedInspectionLaunch(arguments: ["Hortus", "--settings-inspection=out.json"], environment: [:]))
+        application.inspectionInProgress = true
         #expect(application.skipsActiveTaskPrompts)
         let record = application.initial
         let workspace = record.workspace

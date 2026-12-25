@@ -144,7 +144,6 @@ struct AgentApi01bTests {
             let record = try #require(await app.openFolderReturningRecord(vault.path))
             if let key { secrets.saveKey(key, profileID: profile.id) }
             let panel = record.workspace.agentPanel
-            panel.autoPreConnectEnabled = false
             panel.apiRuntimeFactory = factory
             panel.syncProfiles([], apiProfiles: [profile], defaultProfile: profile.id)
             return panel
@@ -334,7 +333,7 @@ struct AgentApi01bTests {
 
         fixture.secrets.saveKey("stored-key", profileID: id)
         model.api.refreshKeyStatus(id)
-        #expect(model.api.hasStoredKey(id))
+        try await Self.wait { model.api.hasStoredKey(id) }
         #expect(!model.api.hasKeyDraft(id))
 
         model.fetchApiModels()
@@ -497,7 +496,6 @@ struct AgentApi01bTests {
         _ = fixture.configureProfile()
         let profile = try #require(fixture.model.selectedApiProfile?.info)
         let panel = try await fixture.panel(profile: profile)
-        panel.silentApiModelsRefreshEnabled = false
         panel.setPermissionMode(.readOnly)
         panel.submitPrompt("Read the note")
         try await Self.wait { panel.phase == .ready && Self.text(panel).contains("Read-only reply") }
@@ -598,8 +596,6 @@ struct AgentApi01bTests {
         let siblingURL = fixture.root.appendingPathComponent("sibling", isDirectory: true)
         try FileManager.default.createDirectory(at: siblingURL, withIntermediateDirectories: false)
         let second = try #require(await app.openFolderReturningRecord(siblingURL.path))
-        first.workspace.agentPanel.autoPreConnectEnabled = false
-        second.workspace.agentPanel.autoPreConnectEnabled = false
 
         let settings = SettingsModel(application: app, apiRuntimeFactory: fixture.factory)
         settings.loginPathOverride = fixture.root.path
@@ -675,8 +671,6 @@ struct AgentApi01bTests {
 
         let fixture = try Fixture([
             ["body": Self.reply("Hello from chosen model")],
-            ["body": #"{"data":[{"id":"deepseek-flash"},{"id":"deepseek-v4-pro"},{"id":"deepseek-reasoner-max"},{"id":"deepseek-live-added"}]}"#,
-             "expect_path": "/v1/models"],
             ["body": Self.reply("Reply after live switch")],
         ])
         defer { fixture.cleanup() }
@@ -688,7 +682,6 @@ struct AgentApi01bTests {
         await app.bootstrapCoreIfNeeded(core: fixture.core)
         let record = try #require(await app.openFolderReturningRecord(fixture.vault.path))
         let panel = record.workspace.agentPanel
-        panel.autoPreConnectEnabled = false
         panel.apiRuntimeFactory = fixture.factory
 
         let profile = ApiAgentProfileInfo(
@@ -727,19 +720,18 @@ struct AgentApi01bTests {
         #expect(start.model == "deepseek-v4-pro")
         #expect(start.reasoningEffort == "high")
 
-        // Silent background listApiModels refreshes controls.models and shared cache without blocking chat.
-        try await Self.wait {
-            panel.availableModels.map(\.id).contains("deepseek-live-added")
-        }
-        let expectedLive = ["deepseek-flash", "deepseek-live-added", "deepseek-reasoner-max", "deepseek-v4-pro"]
-        #expect(panel.availableModels.map(\.id) == expectedLive)
-        #expect(app.apiModelsByProfile[profile.id] == expectedLive)
+        // After turn completion, no silent background listApiModels request should fire.
+        try await Task.sleep(for: .milliseconds(200))
+        let expectedCached = ["deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner-max"]
+        #expect(panel.availableModels.map(\.id) == expectedCached)
+        #expect(!panel.availableModels.map(\.id).contains("deepseek-live-added"))
+        #expect(app.apiModelsByProfile[profile.id] == expectedCached)
         #expect(panel.sessionControls.currentModelId == "deepseek-v4-pro")
         #expect(panel.sessionControls.currentThoughtLevelId == "high")
 
         panel.selectModel("deepseek-reasoner-max")
         try await Self.wait { !panel.switchingModel && panel.sessionControls.currentModelId == "deepseek-reasoner-max" }
-        #expect(panel.availableModels.count == 4)
+        #expect(panel.availableModels.count == 3)
         panel.submitPrompt("Follow-up after switch")
         try await Self.wait {
             panel.phase == .ready && Self.text(panel).contains("Reply after live switch")
@@ -748,7 +740,7 @@ struct AgentApi01bTests {
         await Self.stop(panel)
         panel.newSession()
         try await Self.wait { panel.phase == .idle }
-        #expect(panel.availableModels.map(\.id) == expectedLive)
+        #expect(panel.availableModels.map(\.id) == expectedCached)
         #expect(panel.sessionControls.currentModelId == "deepseek-reasoner-max")
     }
 
@@ -778,8 +770,6 @@ struct AgentApi01bTests {
         let record2 = try #require(await app.openFolderReturningRecord(siblingURL.path))
         let panel1 = record1.workspace.agentPanel
         let panel2 = record2.workspace.agentPanel
-        panel1.autoPreConnectEnabled = false
-        panel2.autoPreConnectEnabled = false
         panel1.apiRuntimeFactory = fixture.factory
 
         let profile = ApiAgentProfileInfo(

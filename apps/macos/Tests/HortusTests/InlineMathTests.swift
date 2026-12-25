@@ -511,7 +511,7 @@ struct InlineMathTests {
         #expect(legacy !== attachment)
         #expect(legacy.bounds.height >= legacy.naturalSize.height + thickness)
         let block = try #require(f.view.mathViews.first)
-        #expect(block !== oldBlock)
+        #expect(block === oldBlock)
         #expect(block.preferredSize.height >= block.item.prepared.math!.size.height + 2 * MathTypography.padding + thickness)
         let table = try #require(f.view.mediaBlocks.first)
         #expect(abs(legacy.naturalSize.width - (table.prepared.block.columns[0] - 20)) < 0.001)

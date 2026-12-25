@@ -334,15 +334,17 @@ struct Fix11BTests {
         #expect(!f.document.marked)
         #expect(!f.view.string.contains("pinyin"))
 
-        // 3) 格内 IME 组合期间切换类 Typora 源码模式：结束组合不写脏拼音且 marked 归零
+        // 3) 格内 IME 组合期间触发源码切换（⌘/）：必须保留会话与未确认拼音，不强行丢弃输入法组合态
         editor.setMarkedText("zang", selectedRange: NSRange(location: 4, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         #expect(editor.hasMarkedText())
         #expect(f.document.marked)
         f.view.setSourceMode(true)
-        #expect(!f.view.tableEditor.isActive)
-        #expect(!editor.hasMarkedText())
-        #expect(!f.document.marked)
+        #expect(!f.view.sourceMode)
+        #expect(f.view.tableEditor.isActive)
+        #expect(editor.hasMarkedText())
+        #expect(f.document.marked)
         #expect(!f.view.string.contains("zang"))
+        editor.unmarkText()
 
         await f.close()
     }

@@ -115,9 +115,11 @@ struct M17Tests {
         #expect(f.view.undoManager?.canUndo == false)
         #expect(f.view.undoManager?.canRedo == true)
 
-        // 切回实时预览：重新恢复折叠与卡片
+        // 切回实时预览：重新恢复折叠与卡片（先滚回文首使顶部代码块进入可见视口，验证按需挂载的复制按钮）
         f.view.setSourceMode(false)
         try await ready(f)
+        f.scroll.contentView.scroll(to: NSPoint(x: 0, y: f.view.minScrollY))
+        f.scroll.reflectScrolledClipView(f.scroll.contentView)
         f.layoutHost()
         #expect(!f.view.sourceMode)
         #expect(f.view.isLivePreviewDocument)

@@ -251,7 +251,7 @@ struct M10_2Tests {
     // MARK: - 3.3 scene_svg Screen-Consistent Export
 
     @Test func sceneSvgMatchesEngineRenderSvgByteForByte() throws {
-        let engine = try PlatformGraphics.makeDiagramEngine()
+        let engine = try DiagramEngine()
         let source = "flowchart TB\nsubgraph Group\nA[Start] --> B{Check}\nB -->|yes| C([Done])\nend\n"
         let identity = DiagramIdentity(
             document: "scene-svg-test",

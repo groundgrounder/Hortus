@@ -45,10 +45,8 @@ struct M22Tests {
     // MARK: - A2.2 原生分栏与正文贴边布局
 
     @Test func editorUsesNativeSplitPanesWithoutSyntheticInsets() throws {
-        let layout = Layout()
-        let controller = VaultSplitViewController(
-            left: AnyView(Color.clear), detail: AnyView(Color.clear), right: AnyView(Color.clear), layout: layout
-        )
+        let app = ApplicationWorkspace()
+        let controller = VaultSplitViewController(application: app, record: app.initial)
         #expect(controller.splitViewItems.count == 3)
         #expect(controller.hostingSizingOptions == [[], [], []])
         let sourceURL = URL(fileURLWithPath: #filePath)
@@ -240,10 +238,8 @@ struct M22Tests {
     }
 
     @Test func shellUsesNativeSidebarAndInspectorSplitItems() throws {
-        let layout = Layout()
-        let controller = VaultSplitViewController(
-            left: AnyView(Color.clear), detail: AnyView(Color.clear), right: AnyView(Color.clear), layout: layout
-        )
+        let app = ApplicationWorkspace()
+        let controller = VaultSplitViewController(application: app, record: app.initial)
         #expect(controller.splitViewItems.count == 3)
         #expect(controller.splitViewItems[0].behavior == .sidebar)
         #expect(controller.splitViewItems[2].behavior == .inspector)

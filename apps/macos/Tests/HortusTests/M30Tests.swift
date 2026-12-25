@@ -570,7 +570,6 @@ struct M30Tests {
         let context = VaultContext(handle: handle)
         await workspace.attach(context, state: nil)
         let model = AgentPanelModel()
-        model.autoPreConnectEnabled = false
         model.structuredProfiles = [
             StructuredAgentProfileInfo(
                 id: "codex-demo",

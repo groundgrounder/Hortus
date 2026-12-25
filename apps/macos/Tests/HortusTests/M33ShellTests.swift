@@ -77,7 +77,9 @@ struct M33ShellTests {
         #expect(abs(window.frame.width - expectedFrame.width) <= 0.5)
         #expect(abs(window.frame.height - expectedFrame.height) <= 0.5)
         #expect(window.styleMask.contains(.fullSizeContentView))
-        #expect(window.toolbarStyle == .unified && window.titleVisibility == .hidden)
+        #expect(window.toolbarStyle == .unified && window.titleVisibility == .visible)
+        #expect(window.title == document.displayFileName)
+        #expect(window.subtitle == document.shortenedParentDirectory)
         #expect(!window.titlebarAppearsTransparent && window.titlebarSeparatorStyle == .none)
         #expect(shell.splitController.hostingSizingOptions.allSatisfy { $0.isEmpty })
         #expect(document.focusGuard?.mode == .mainWindow)
@@ -95,8 +97,7 @@ struct M33ShellTests {
         #expect(window.isDocumentEdited)
         let expandedOutlineMaxX = outlineButton.convert(outlineButton.bounds, to: nil).maxX
         #expect(abs(expandedOutlineMaxX - collapsedOutlineMaxX) <= 1)
-        let title = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == "standalone-title" }?.view)
-        #expect(descendants(title).contains { $0.identifier?.rawValue == "standalone-title-dirty-dot" })
+        #expect(toolbar.items.first { $0.itemIdentifier.rawValue == "standalone-title" } == nil)
         let edge = split.arrangedSubviews[1].frame.minX
         #expect(split.dividerIndex(at: NSPoint(x: edge, y: split.bounds.midY)) == 0)
         let event = try #require(NSEvent.mouseEvent(
@@ -145,7 +146,7 @@ struct M33ShellTests {
         let recollapsedOutlineMaxX = outlineButton.convert(outlineButton.bounds, to: nil).maxX
         #expect(abs(recollapsedOutlineMaxX - collapsedOutlineMaxX) <= 1)
         #expect(toolbar.items.first { $0.itemIdentifier == .inspectorTrackingSeparator } === separator)
-        #expect(toolbar.items.first { $0.itemIdentifier.rawValue == "standalone-title" }?.view === title)
+        #expect(toolbar.items.first { $0.itemIdentifier.rawValue == "standalone-title" } == nil)
         document.document.dirty = false
         await app.closeStandaloneAfterPromotion(document)
         #expect(app.standaloneWindowControllers.isEmpty)

@@ -101,7 +101,6 @@ struct AgentHistoryTests {
             let context = VaultContext(handle: try core.openVault(path: vault.path))
             application.contexts[context.root] = context
             let workspace = application.initial.workspace
-            workspace.agentPanel.autoPreConnectEnabled = false
             await workspace.attach(context, state: nil)
             return (application, workspace)
         }

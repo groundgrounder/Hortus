@@ -498,8 +498,8 @@ struct M33aTests {
         #expect(!shellSource.contains("titlebarAppearsTransparent = true"), "ShellView 不得将 titlebarAppearsTransparent 设为 true 压灭原生顶栏模糊")
         #expect(shellSource.contains("window.titlebarAppearsTransparent = false"))
         #expect(shellSource.contains("leftHost.sizingOptions = []"))
-        #expect(shellSource.contains("detailHost.sizingOptions = []"))
         #expect(shellSource.contains("rightHost.sizingOptions = []"))
+        #expect(shellSource.contains("hostingSizingOptions"))
         #expect(shellSource.contains("final class NoteSplitViewController: NSSplitViewController"))
         #expect(VaultSplitViewController.minimumDetailWidth == 260)
         #expect(shellSource.contains("final class ShellToolbarController: NSObject, NSToolbarDelegate"))
@@ -836,60 +836,7 @@ struct M33aTests {
                     "生产标签关闭 × 在失焦态必须独立变暗 (\(appearance.rawValue): active=\(activeTab.closeContrast), inactive=\(inactiveTab.closeContrast))")
         }
 
-        // 4. 生产 StandaloneToolbarTitleView（主标题 + 未保存圆点 + 副标题路径）分区域独立活跃 vs 失焦像素断言
-        let standaloneTitleProbes: [(id: String, minActiveContrast: Double, label: String)] = [
-            ("standalone-title-main", 0.15, "主标题"),
-            ("standalone-title-dirty-dot", 0.04, "未保存圆点"),
-            ("standalone-title-subtitle", 0.08, "副标题路径"),
-        ]
-        let standaloneTitleProbeIDs = standaloneTitleProbes.map(\.id)
-        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            let titleSize = CGSize(width: 272, height: 44)
-            let activeTitle = try await renderHostedRegions(
-                AnyView(
-                    StandaloneToolbarTitleView(
-                        fileName: "StandaloneNote.md",
-                        parentDirectory: "~/Documents/Notes",
-                        dirty: true,
-                        maxWidth: 260
-                    )
-                    .environment(\.toolbarWindowActiveOverride, true)
-                    .padding(6)
-                ),
-                size: titleSize,
-                appearance: appearance,
-                probeIDs: standaloneTitleProbeIDs,
-                useCanvasBackground: true
-            )
-            let inactiveTitle = try await renderHostedRegions(
-                AnyView(
-                    StandaloneToolbarTitleView(
-                        fileName: "StandaloneNote.md",
-                        parentDirectory: "~/Documents/Notes",
-                        dirty: true,
-                        maxWidth: 260
-                    )
-                    .environment(\.toolbarWindowActiveOverride, false)
-                    .padding(6)
-                ),
-                size: titleSize,
-                appearance: appearance,
-                probeIDs: standaloneTitleProbeIDs,
-                useCanvasBackground: true
-            )
-            #expect(activeTitle.overall > 0.15)
-            #expect(inactiveTitle.overall < activeTitle.overall * 0.65,
-                    "StandaloneToolbarTitleView 整体失焦态对比度必须显著低于活跃态 (\(appearance.rawValue): active=\(activeTitle.overall), inactive=\(inactiveTitle.overall))")
-            for probe in standaloneTitleProbes {
-                let activeC = try #require(activeTitle.byProbe[probe.id])
-                let inactiveC = try #require(inactiveTitle.byProbe[probe.id])
-                #expect(activeC > probe.minActiveContrast,
-                        "StandaloneToolbarTitleView \(probe.label) (\(probe.id)) 在活跃态必须清晰可见 (\(appearance.rawValue): active=\(activeC))")
-                #expect(inactiveC < activeC * 0.65,
-                        "StandaloneToolbarTitleView \(probe.label) (\(probe.id)) 在失焦态必须显著变暗 (\(appearance.rawValue): active=\(activeC), inactive=\(inactiveC))")
-            }
-        }
-
+        // 4. 独立窗现已恢复原生 window.title / subtitle / isDocumentEdited，不再渲染自定义 StandaloneToolbarTitleView。
         // 5. 真实窗口观测器（ToolbarWindowActivityObserverModifier）验证非 key -> key -> 非 key 双态切换
         var observedWindowActive: Bool?
         struct ActivityCaptureView: View {
@@ -960,7 +907,8 @@ struct M33aTests {
         let liveWindow = SimulatedKeyWindow(contentViewController: liveSplit)
         liveWindow.styleMask.insert(.fullSizeContentView)
         liveWindow.toolbarStyle = .unified
-        liveWindow.titleVisibility = .hidden
+        liveWindow.titleVisibility = .visible
+        liveWindow.title = ""
         liveSplit.toolbarController?.attach(to: liveWindow)
         liveSplit.requestSync()
         liveWindow.isReleasedWhenClosed = false

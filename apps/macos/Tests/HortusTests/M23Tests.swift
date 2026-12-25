@@ -506,10 +506,6 @@ struct M23Tests {
         #expect(application.standaloneRecords.map(\.id) == [tomlStandalone.id])
         #expect(folderRecord.workspace.tabs.map(\.path) == ["a.md"])
 
-        // 窄窗 620 pt 标题安全宽度不溢出
-        let narrowTitle = StandaloneToolbarLayout.maxTitleWidth(for: 620)
-        #expect(narrowTitle >= 120 && narrowTitle <= 620 - 360)
-
         await fixture.shutdown(application)
     }
 

@@ -63,8 +63,6 @@ struct M31Tests {
             "--agent-inspection=m30-demo-snapshots",
             "--agent-launch-inspection=/tmp/agent.json",
             "--settings-inspection=/tmp/settings.json",
-            "--tool-tabs-inspection=/tmp/tool-tabs.json",
-            "--tool-label-inspection=/tmp/tool-label.json",
             "--file-ops-inspection=/tmp/file-ops.json",
             "--embeds-inspection=/tmp/embeds.json",
             "--knowledge-ui-inspection=/tmp/knowledge.json",
@@ -138,11 +136,10 @@ struct M31Tests {
     }
 
     @Test func nativeSplitControllerIsIndependentOfInspectionActivationMode() throws {
+        let app = ApplicationWorkspace()
         for mode in [InspectionWindowMode.interactive, .background] {
             InspectionWindowPolicy.modeOverrideForTesting = mode
-            let controller = VaultSplitViewController(
-                left: AnyView(Color.clear), detail: AnyView(Color.clear), right: AnyView(Color.clear), layout: Layout()
-            )
+            let controller = VaultSplitViewController(application: app, record: app.initial)
             #expect(controller.splitViewItems.count == 3)
         }
         InspectionWindowPolicy.modeOverrideForTesting = nil
