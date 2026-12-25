@@ -43,7 +43,7 @@ flowchart TD
   core --> config
   mac[macOS：AppKit、SwiftUI、TextKit 2、SwiftTerm]
   linux[Linux：GTK4、libadwaita、VTE4、Cairo/Pango]
-  android[Android：Jetpack Compose、Canvas、UniFFI]
+  android[Android：Jetpack Compose、Material 3、Canvas、UniFFI]
   clients --> mac
   clients --> linux
   clients --> android
@@ -60,7 +60,7 @@ flowchart TD
 - **`hortus-math`**：封装 RaTeX 排版逻辑，使用随包分发的 KaTeX 字体（SIL OFL 1.1）。
 - **`hortus-search`**：增量全文搜索和快速打开索引。
 - **`hortus-history`**：全文件夹写时复制快照、行级差异比对以及摘要校验恢复。
-- **`hortus-agent`**：桌面端共享 ACP 和 Codex 运行时、回合状态、审批控制以及会话记录存储。
+- **`hortus-agent`**：跨端共享的直连 API Agent 运行时（桌面端另含 ACP 和 Codex 运行时）、回合状态、审批控制以及会话记录存储。
 - **`hortus-config`**：XDG 配置目录、分文件夹布局保存、Agent 配置档以及指南加载。
 - **`hortus-cli`**：离线 JSON 查询 CLI 和 stdio `hortus mcp` 服务。
 - **`hortus-ffi`**：向 Swift, Kotlin 和桌面端导出 Rust 内核接口的 UniFFI 绑定层。
@@ -69,7 +69,7 @@ flowchart TD
 
 - **macOS**（`apps/macos/`）：基于 AppKit, SwiftUI, TextKit 2 和 SwiftTerm，采用原生液态玻璃分栏侧栏和工具栏分隔结构。
 - **Linux**（`apps/linux/`）：基于 GTK4, libadwaita, VTE4 和 Cairo/Pango，采用 44 px 单行三栏贯通顶栏、Portal 对话框并支持 `fcitx5` 输入法。
-- **Android**（`apps/android/`）：基于 Jetpack Compose, Canvas 和 UniFFI 绑定，不申请 `INTERNET` 权限。
+- **Android**（`apps/android/`）：基于 Jetpack Compose, Material 3, Canvas 和 UniFFI 绑定，声明 `INTERNET` 权限仅用于用户自行配置的 API Agent 端点。
 
 ## CI 检查
 

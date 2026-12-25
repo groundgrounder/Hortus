@@ -43,7 +43,7 @@ flowchart TD
   core --> config
   mac[macOS: AppKit, SwiftUI, TextKit 2, SwiftTerm]
   linux[Linux: GTK4, libadwaita, VTE4, Cairo/Pango]
-  android[Android: Jetpack Compose, Canvas, UniFFI]
+  android[Android: Jetpack Compose, Material 3, Canvas, UniFFI]
   clients --> mac
   clients --> linux
   clients --> android
@@ -60,7 +60,7 @@ flowchart TD
 - **`hortus-math`**: Encapsulated RaTeX layout with bundled KaTeX fonts (SIL OFL 1.1).
 - **`hortus-search`**: Incremental full-text search and Quick Open indexing.
 - **`hortus-history`**: Full-folder copy-on-write snapshots, line-level comparisons, and digest-verified restores.
-- **`hortus-agent`**: Shared desktop ACP and Codex runtime, turn state, approvals, and transcript storage.
+- **`hortus-agent`**: Cross-platform direct API Agent runtime (plus desktop ACP and Codex runtimes), turn state, approvals, and transcript storage.
 - **`hortus-config`**: XDG configuration, per-folder layout persistence, Agent profiles, and effective guide loading.
 - **`hortus-cli`**: Offline JSON query CLI and stdio `hortus mcp` server.
 - **`hortus-ffi`**: UniFFI bindings exposing the Rust core to Swift, Kotlin, and desktop integrations.
@@ -69,7 +69,7 @@ flowchart TD
 
 - **macOS** (`apps/macos/`): AppKit, SwiftUI, TextKit 2, and SwiftTerm with native Liquid Glass split-view sidebars and toolbar separators.
 - **Linux** (`apps/linux/`): GTK4, libadwaita, VTE4, and Cairo/Pango with a single-row three-column title bar, Portal dialogs, and `fcitx5` support.
-- **Android** (`apps/android/`): Jetpack Compose, Canvas, and UniFFI bindings with no `INTERNET` permission.
+- **Android** (`apps/android/`): Jetpack Compose, Material 3, Canvas, and UniFFI bindings; declares `INTERNET` permission only for user-configured API Agent endpoints.
 
 ## CI checks
 

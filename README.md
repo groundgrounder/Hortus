@@ -37,7 +37,7 @@
   <sub>macOS native workspace (AppKit + SwiftUI Liquid Glass)</sub>
 </p>
 
-Hortus is an offline Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **Android**. All three clients share one Rust core for reading, editing, and 22 native Mermaid diagram types without a WebView. Desktop workspaces combine folder editing, single-file windows, readable large diagrams, and a native Agent panel backed by full-folder snapshots.
+Hortus is an offline Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **Android**. All three clients share one Rust core for folder reading and writing, in-place Live Preview, 22 native Mermaid diagram types, and a built-in direct API Agent backed by full-folder snapshots without a WebView. Desktop apps also add standalone single-file windows, local CLI Agents, and a built-in terminal.
 
 ## Workspace
 
@@ -50,8 +50,8 @@ Hortus is an offline Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **A
   <sub>Linux native workspace (GTK4 + libadwaita, Live Preview editing and dynamic splits)</sub>
 </p>
 
-- **Reading view**: Opens notes in a centered column with headings, callouts, aligned tables, highlighted code blocks, local images, YAML frontmatter strips, and RaTeX math (`$…$`, `$$…$$`). Double-click or press `⌘E` / `Ctrl+E` for in-place Live Preview, press `⌘/` / `Ctrl+/` for read-only Source Mode, and external edits refresh automatically without losing scroll position.
-- **Dynamic splits**: On macOS and Linux, both sidebars split vertically into tool groups that preserve running terminal sessions across moves. The note area splits horizontally into multiple panes with independent tab strips, drag-and-drop tab transfer, and a single window-level Source Mode and Reading/Editing toggle that follows focus.
+- **Reading view**: Opens notes in a centered column with headings, callouts, aligned tables, highlighted code blocks, local images, YAML frontmatter strips, and RaTeX math (`$…$`, `$$…$$`). Double-click or press `⌘E` / `Ctrl+E` (or double-tap / tap Edit on Android) for in-place Live Preview, toggle Source Mode with `⌘/` / `Ctrl+/` or the toolbar button, and large documents keep full Live Preview active through bounded transparent windowing in the background. External edits refresh automatically without losing scroll position.
+- **Dynamic splits**: On macOS, Linux, and Android tablets, a single-row three-column title bar frames sidebars that split vertically into tool groups, preserving running desktop terminal sessions across moves. The note area splits horizontally into multiple panes with independent tab strips, drag-and-drop tab transfer, and a single window-level Source Mode and Reading/Editing toggle that follows focus.
 - **Standalone windows**: Opens individual Markdown (`.md`, `.markdown`, `.mkd`, `.mdown`, `.mkdn`), Mermaid (`.mmd`), and 7 companion plain-text formats (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`) directly in editing view without a sidebar or tab bar. Files belonging to an open folder route straight to a tab there, and **Open Containing Folder** enters the full workspace.
 - **Link navigation**: Supports `[[wikilinks]]`, `![[embeds]]`, backlinks, `#tags`, outline, Quick Open (`⌘P` / `Ctrl+P`), and full-text search (`⇧⌘F` / `Ctrl+Shift+F`). Source anchors such as `#L42` and `:42:10` jump straight to the target line inside Hortus, or open non-note source files in a configured external editor (VS Code, Cursor, Zed, Sublime Text, Xcode, or custom command).
 
@@ -62,6 +62,15 @@ Hortus is an offline Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **A
   </picture>
   <br>
   <sub>macOS standalone single-file window with Live Preview and a native Mermaid flowchart</sub>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-android-dark.png">
+    <img alt="Hortus Android native workspace showing a tablet three-column layout with Live Preview editing, Outline, and Backlinks beside a phone reading view with a native Mermaid mindmap and callout" src="docs/images/workspace-android-light.png" width="860">
+  </picture>
+  <br>
+  <sub>Android native workspace (Jetpack Compose + Material 3: tablet three-column split and phone reading view)</sub>
 </p>
 
 ## Mermaid diagrams
@@ -90,9 +99,9 @@ See [Mermaid diagrams](docs/mermaid.md) for the full 22-type list, layout rules,
   <sub>macOS native Agent panel (demo session)</sub>
 </p>
 
-- **Agent panel**: Press `⌘⇧A` / `Ctrl+Shift+A` to run a locally installed CLI from 13 built-in presets over ACP or Codex inside the right sidebar, or use the built-in direct API Agent (OpenAI-compatible and Anthropic protocols, 7 provider presets, 13 folder-scoped tools, local `0600` private API key storage, and read-only root `AGENTS.md` context), with on-demand connection testing in Settings. Replies stream as native Markdown, highlighted code, LaTeX math, and Mermaid diagrams with approval prompts, model controls, context chips, `0600` local transcripts, and session history search, rename, and cleanup.
-- **Snapshot restore**: Before sending the first Agent message, Hortus creates a full-folder copy-on-write snapshot in app data (APFS or reflink where supported, skipping `.git` and symlinks). Review line-level changes in the **Changes** panel and restore by block, file, or session after digest verification.
-- **Local tooling**: The built-in terminal (`` ⌃` `` / `Ctrl+J`) starts at the folder root with `HORTUS_VAULT` and the bundled `hortus` CLI on `PATH`. Both `hortus` CLI and stdio `hortus mcp` stay strictly offline and read-only.
+- **Agent panel**: Available on macOS, Linux, and Android, the native panel includes a built-in direct API Agent (OpenAI-compatible and Anthropic protocols, 7 provider presets, 13 folder-scoped tools, read-only root `AGENTS.md` context, and on-demand connection testing in Settings), storing API keys in local `0600` `api-keys.json` on desktop or `AndroidKeyStore` AES-256-GCM encrypted app-private storage on Android (never in `config.toml`). On macOS and Linux, press `⌘⇧A` / `Ctrl+Shift+A` to also run locally installed CLIs from 13 built-in presets over ACP or Codex. Replies stream as native Markdown, highlighted code, LaTeX math, and Mermaid diagrams with approval prompts, model controls, context chips, local transcripts, and session history search, rename, and cleanup.
+- **Snapshot restore**: Before sending the first Agent message on macOS, Linux, or Android, Hortus creates a full-folder snapshot in app data (APFS or reflink copy-on-write on desktop where supported, skipping `.git` and symlinks). Review line-level changes in the **Changes** panel and restore by block, file, or session after digest verification.
+- **Local tooling**: On macOS and Linux, the built-in terminal (`` ⌃` `` / `Ctrl+J`) starts at the folder root with `HORTUS_VAULT` and the bundled `hortus` CLI on `PATH`. Both `hortus` CLI and stdio `hortus mcp` stay strictly offline and read-only.
 
 See [Agent workflows](docs/agent.md) for CLI subcommands, MCP configuration, and all 9 read-only tools.
 
@@ -104,7 +113,7 @@ Download `v1.5.4` packages and native SHA-256 digests from [GitHub Releases](htt
 | --- | --- | --- | --- |
 | **macOS** | AppKit, SwiftUI, TextKit 2, SwiftTerm | macOS 26.0+, Apple Silicon | [`Hortus-1.5.4-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.5.4-arm64.tar.gz`][dl-mac-cli] |
 | **Linux** | GTK4, libadwaita, VTE4, Cairo/Pango | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.5.4_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.5.4-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.5.4-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.5.4-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Jetpack Compose, Canvas, UniFFI | Android 10+ (API 29+), `arm64-v8a`, no `INTERNET` permission | [`Hortus-1.5.4-android-arm64.apk`][dl-android] |
+| **Android** | Jetpack Compose, Material 3, Canvas, UniFFI | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.5.4-android-arm64.apk`][dl-android] |
 
 [dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/Hortus-1.5.4-arm64.dmg
 [dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-cli-1.5.4-arm64.tar.gz
@@ -137,7 +146,7 @@ nix profile add github:groundgrounder/Hortus
 
 ### Android
 
-Install the signed APK and grant folder access to open a local synced folder.
+Install the signed APK and grant folder access to open a local synced folder. Phones use a navigation drawer and bottom toolbar while tablets switch to a three-column split workspace; `INTERNET` permission is used only for user-configured API Agent endpoints, with no telemetry or background networking.
 
 ## Documentation
 
