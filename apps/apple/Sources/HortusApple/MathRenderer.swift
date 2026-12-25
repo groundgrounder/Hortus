@@ -1,27 +1,24 @@
+import AppKit
 import CoreGraphics
 import CoreText
 import Foundation
 import HortusCore
-#if canImport(AppKit)
-import AppKit
-#endif
 
 public enum MathTypography {
     public static let scale = mathTypographyScale()
-    #if canImport(AppKit)
     @MainActor public static func scrollbarHeight(style: NSScroller.Style = NSScroller.preferredScrollerStyle) -> Double {
         style == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: style) : 0
     }
-    #else
-    @MainActor public static func scrollbarHeight() -> Double { 0 }
-    #endif
     public static let padding = 8.0
     public static func bodySize(_ size: Double, mask: UInt32) -> Double {
         size * ([1: 1.6, 2: 1.35, 3: 1.15][Int(mask >> 24)] ?? 1)
     }
 
     public static func prefixWidth(in text: NSString, range: NSRange, size: Double) -> Double {
-        PlatformGraphics.measurePrefixWidth(in: text, range: range, size: size)
+        guard range.location <= text.length, range.length <= text.length - range.location else { return 0 }
+        let paragraph = text.paragraphRange(for: range)
+        let prefix = text.substring(with: NSRange(location: paragraph.location, length: range.location - paragraph.location))
+        return Double((prefix as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size)]).width)
     }
 }
 
@@ -220,6 +217,7 @@ public actor MathService {
     public private(set) var layoutCount = 0
     public private(set) var registrationCount = 0
     public private(set) var measurementCount = 0
+    public private(set) var prepareCallCount = 0
     public var measuredFallbackCodepoints: [UInt32] { metrics.keys.sorted() }
 
     private static let fontFiles: Set<String> = [
@@ -433,6 +431,7 @@ public actor MathService {
 
     public func prepare(_ blocks: [MathBlock], source: String, size: Double, width: Double, displayText: String,
                         previous: [PreparedMathBlock] = [], cell: Bool = false) -> [PreparedMathBlock] {
+        prepareCallCount += 1
         let source = source as NSString
         let display = displayText as NSString
         var retained: [String: PreparedMathBlock] = [:]
@@ -489,9 +488,9 @@ public actor MathService {
                     return lines
                 }
                 // Rust 与原生错误源码共用系统随附的 Menlo，避免私有系统等宽字体的可变字宽不一致。
-                let sourceFont = PlatformGraphics.namedFont("Menlo-Regular", size: size)
-                    ?? PlatformGraphics.monospacedFont(ofSize: size, weight: .regular)
-                let reasonFont = PlatformGraphics.systemFont(ofSize: 12)
+                let sourceFont = NSFont(name: "Menlo-Regular", size: size)
+                    ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+                let reasonFont = NSFont.systemFont(ofSize: 12)
                 let contextColor = NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String)
                 let reasonLines = wrap(message, attributes: [.font: reasonFont, contextColor: true])
                 let lines = block.block ? wrap(block.displaySource, attributes: [.font: sourceFont, contextColor: true])

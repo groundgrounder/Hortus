@@ -16,11 +16,13 @@ struct DiagramFocusSession {
     let initial: DiagramFocus?
 }
 
+#if DEBUG
 /// 只有显式自检参数下才收集逐帧耗时。
 @MainActor
 enum FocusMeasurement {
     static var active = false
 }
+#endif
 
 /// 专注模式快捷键；只接受精确的设备无关修饰键组合。
 enum FocusKeyCommand: Equatable {
@@ -906,9 +908,11 @@ final class FocusCanvasView: NSView {
     }
 
     // 自检数据；常规使用时只保留第一个计数。
+    #if DEBUG
     private(set) var rustLayoutCalls = 0
     private(set) var drawDurations: [Double] = []
     private(set) var firstFrameMilliseconds: Double?
+    #endif
     private(set) var layoutMilliseconds = 0.0
     private(set) var searchSceneRequests = 0
 
@@ -968,6 +972,7 @@ final class FocusCanvasView: NSView {
     }
     func reload(preserve: CGPoint? = nil, anchorNode: String? = nil) {
         guard bounds.width > 1 else { return }
+        invalidateSearchScene()
         generation += 1
         let token = generation
         loadTask?.cancel()
@@ -985,7 +990,9 @@ final class FocusCanvasView: NSView {
         let service = service
         let core = core
         let fontGeneration = fontSize.bitPattern
+        #if DEBUG
         rustLayoutCalls += 1
+        #endif
         let started = ProcessInfo.processInfo.systemUptime
         loadTask = Task { [weak self] in
             do {
@@ -1044,10 +1051,14 @@ final class FocusCanvasView: NSView {
         needsDisplay = true
         window?.invalidateCursorRects(for: self)
         displayIfNeeded()
+        #if DEBUG
         if firstFrameMilliseconds == nil {
             firstFrameMilliseconds = (ProcessInfo.processInfo.systemUptime - enteredAt) * 1000
             onReady?()
         }
+        #else
+        onReady?()
+        #endif
     }
     private var anchorScreen: CGPoint?
     private func setInitialTransform() {
@@ -1125,11 +1136,13 @@ final class FocusCanvasView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        #if DEBUG
         let started = ProcessInfo.processInfo.systemUptime
         defer {
             let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
             if FocusMeasurement.active { drawDurations.append(elapsed) }
         }
+        #endif
         NSColor.textBackgroundColor.setFill()
         dirtyRect.fill()
         guard let prepared, let context = NSGraphicsContext.current?.cgContext else {
@@ -1153,10 +1166,12 @@ final class FocusCanvasView: NSView {
         SceneRenderer.draw(prepared, in: context, matches: matches, currentMatch: current)
         context.restoreGState()
         drawMinimap(prepared, in: context)
+        #if DEBUG
         if firstFrameMilliseconds == nil {
             firstFrameMilliseconds = (ProcessInfo.processInfo.systemUptime - enteredAt) * 1000
             onReady?()
         }
+        #endif
     }
     private func drawPlaceholder() {
         let text = L10n.string("Diagram could not be laid out; showing source")
@@ -1376,7 +1391,7 @@ final class FocusCanvasView: NSView {
         matchQuery = query
         currentMatch = 0
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            visibleMatches = []; hiddenMatches = []; allPrepared = nil; publishMatches(); needsDisplay = true
+            visibleMatches = []; hiddenMatches = []; invalidateSearchScene(); publishMatches(); needsDisplay = true
             return
         }
         computeMatches()
@@ -1453,8 +1468,10 @@ final class FocusCanvasView: NSView {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let service = service, core = core, mmd = mmd
         let fontGeneration = fontSize.bitPattern
+        #if DEBUG
         searchSceneRequests += 1
         rustLayoutCalls += 1
+        #endif
         let collapsedSnapshot = collapsed
         searchTask = Task { [weak self] in
             do {
@@ -1479,12 +1496,16 @@ final class FocusCanvasView: NSView {
     }
     private func collapsedAncestors(of hit: SceneHit, all: PreparedScene, visible: PreparedScene) -> Set<String> {
         let source = self.source as NSString
-        guard let hitRange = all.sourceRanges[hit.nodeId] else { return [] }
+        guard let hitRange = all.sourceRanges[hit.nodeId],
+              hitRange.location >= 0,
+              hitRange.location <= source.length else { return [] }
         let line = source.lineRange(for: NSRange(location: hitRange.location, length: 0))
         let indent = indentation(in: source, lineStart: line.location)
         var candidates: [(id: String, indent: Int, span: Int)] = []
         for collapsedHit in visible.scene.hitRegions where collapsedHit.collapsed {
-            guard let range = visible.sourceRanges[collapsedHit.nodeId] else { continue }
+            guard let range = visible.sourceRanges[collapsedHit.nodeId],
+                  range.location >= 0,
+                  range.location <= source.length else { continue }
             let collapsedLine = source.lineRange(for: NSRange(location: range.location, length: 0))
             if NSLocationInRange(hitRange.location, range) { return [collapsedHit.nodeId] }
             guard collapsedLine.location < line.location else { continue }
@@ -1520,6 +1541,7 @@ final class FocusCanvasView: NSView {
         return source.length
     }
 
+    #if DEBUG
     // MARK: 自检
     func measureFrames(_ count: Int) -> [Double] {
         FocusMeasurement.active = true
@@ -1545,6 +1567,7 @@ final class FocusCanvasView: NSView {
          "search_current": currentMatch, "scene_width": prepared?.scene.width ?? 0,
          "scene_height": prepared?.scene.height ?? 0, "draw_frames": drawDurations.count]
     }
+    #endif
 }
 
 #if DEBUG

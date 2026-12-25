@@ -89,13 +89,22 @@ final class TableCanvas: NSView {
     private var rawSources: [String] = []
     private var baseHeights: [CGFloat] = []
     private(set) var heights: [CGFloat] = []
+    private var rowOffsets: [CGFloat] = [0]
+    private var colOffsets: [CGFloat] = [0]
     private var fontSize: Double = 15
     private(set) var bodyFont: String?
     private(set) var codeFont: String?
     private var increasedContrast: Bool = false
     private var cellLinks: [[TableCellLink]] = []
     private var cellTags: [[TableCellTag]] = []
-    private var cellElements: [TableCellAccessibilityElement] = []
+    private var interactiveCellIndices: [Int] = []
+    private var cellLabels: [String] = []
+    private var cellElementCache: [Int: TableCellAccessibilityElement] = [:]
+    private var allCellElementsCache: [TableCellAccessibilityElement]?
+    #if DEBUG
+    private(set) var lastDrawnRowRange: Range<Int> = 0..<0
+    private(set) var lastDrawnCellCount: Int = 0
+    #endif
     private var layoutCache: [Int: (storage: NSTextStorage, layout: NSLayoutManager, container: NSTextContainer)] = [:]
     private(set) var activeEditingCell: TableCellCoord?
     private var activeRowMinHeight: CGFloat?
@@ -206,6 +215,12 @@ final class TableCanvas: NSView {
         self.rawSources = sources
         self.cellLinks = allLinks
         self.cellTags = allTags
+        self.interactiveCellIndices = texts.indices.filter {
+            !allLinks[$0].isEmpty || !allTags[$0].isEmpty
+        }
+        self.cellLabels = cellLabels
+        self.cellElementCache.removeAll(keepingCapacity: true)
+        self.allCellElementsCache = nil
         let minRowHeight = Self.minimumRowHeight(fontSize: size, bodyFont: bodyFont)
         self.baseHeights = (0..<Int(block.rows)).map { row in
             (0..<block.columns.count).map { column in
@@ -220,14 +235,6 @@ final class TableCanvas: NSView {
         setAccessibilityLabel(cellLabels.joined(separator: ", "))
         toolTip = math.flatMap { $0 }.compactMap(\.reason).joined(separator: "\n")
         setAccessibilityHelp(toolTip)
-        if !columns.isEmpty {
-            cellElements = cellLabels.enumerated().map { index, label in
-                TableCellAccessibilityElement(owner: self, row: index / columns.count,
-                                              column: index % columns.count, label: label)
-            }
-        } else {
-            cellElements = []
-        }
         needsDisplay = true
     }
 
@@ -324,6 +331,76 @@ final class TableCanvas: NSView {
         needsDisplay = true
     }
 
+    private static func rebuildOffsets(for sizes: [CGFloat]) -> [CGFloat] {
+        var offsets: [CGFloat] = []
+        offsets.reserveCapacity(sizes.count + 1)
+        var cursor: CGFloat = 0
+        offsets.append(0)
+        for size in sizes {
+            cursor += size
+            offsets.append(cursor)
+        }
+        return offsets
+    }
+
+    private static func index(containing value: CGFloat, in offsets: [CGFloat]) -> Int? {
+        let count = offsets.count - 1
+        guard count > 0, value >= offsets[0], value < offsets[count] else { return nil }
+        var low = 0
+        var high = count - 1
+        while low <= high {
+            let mid = low + (high - low) / 2
+            if value < offsets[mid] {
+                high = mid - 1
+            } else if value >= offsets[mid + 1] {
+                low = mid + 1
+            } else {
+                return mid
+            }
+        }
+        return nil
+    }
+
+    private static func visibleIndexRange(minValue: CGFloat, maxValue: CGFloat, in offsets: [CGFloat]) -> Range<Int> {
+        let count = offsets.count - 1
+        guard count > 0, maxValue > minValue else { return 0..<0 }
+        // 第一个满足 offsets[i + 1] > minValue 的索引
+        var low = 0
+        var high = count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if offsets[mid + 1] <= minValue {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let first = low
+        guard first < count, offsets[first] < maxValue else { return 0..<0 }
+        // 第一个满足 offsets[i] >= maxValue 的索引
+        low = first + 1
+        high = count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if offsets[mid] < maxValue {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return first..<low
+    }
+
+    private func cellElement(row: Int, column: Int) -> TableCellAccessibilityElement? {
+        guard !columns.isEmpty, row >= 0, row < heights.count, column >= 0, column < columns.count else { return nil }
+        let index = row * columns.count + column
+        guard index < cellLabels.count else { return nil }
+        if let existing = cellElementCache[index] { return existing }
+        let element = TableCellAccessibilityElement(owner: self, row: row, column: column, label: cellLabels[index])
+        cellElementCache[index] = element
+        return element
+    }
+
     private func recomputeHeightsAndFrame() {
         var computed = baseHeights
         if let active = activeEditingCell, let minH = activeRowMinHeight,
@@ -331,28 +408,18 @@ final class TableCanvas: NSView {
             computed[active.row] = max(computed[active.row], minH)
         }
         heights = computed
-        let totalWidth = columns.reduce(0, +)
-        let totalHeight = heights.reduce(0, +)
+        rowOffsets = Self.rebuildOffsets(for: computed)
+        colOffsets = Self.rebuildOffsets(for: columns.map { CGFloat($0) })
+        let totalWidth = colOffsets.last ?? 0
+        let totalHeight = rowOffsets.last ?? 0
         if abs(frame.width - totalWidth) > 0.25 || abs(frame.height - totalHeight) > 0.25 {
             frame.size = CGSize(width: totalWidth, height: totalHeight)
         }
     }
 
     func cellCoordinate(at point: CGPoint) -> TableCellCoord? {
-        guard !columns.isEmpty, !heights.isEmpty else { return nil }
-        var y: CGFloat = 0
-        var matchedRow: Int?
-        for (row, height) in heights.enumerated() {
-            if point.y >= y && point.y < y + height { matchedRow = row; break }
-            y += height
-        }
-        var x: CGFloat = 0
-        var matchedCol: Int?
-        for (col, width) in columns.enumerated() {
-            if point.x >= x && point.x < x + width { matchedCol = col; break }
-            x += width
-        }
-        guard let row = matchedRow, let col = matchedCol else { return nil }
+        guard let row = Self.index(containing: point.y, in: rowOffsets),
+              let col = Self.index(containing: point.x, in: colOffsets) else { return nil }
         return TableCellCoord(row: row, column: col)
     }
 
@@ -409,6 +476,7 @@ final class TableCanvas: NSView {
         return result
     }
 
+    #if DEBUG
     var inspectionCells: [[String: Any]] {
         texts.enumerated().map { index, text in
             var sizes: [Double] = [], bold: [Bool] = []
@@ -424,26 +492,39 @@ final class TableCanvas: NSView {
             return ["text": text.string, "font_sizes": sizes, "bold": bold, "links": links]
         }
     }
+    #endif
 
     func cellFrame(row: Int, column: Int) -> NSRect {
-        guard row >= 0, row < heights.count, column >= 0, column < columns.count else { return .zero }
-        let x = columns.prefix(column).reduce(0, +)
-        let y = heights.prefix(row).reduce(0, +)
-        return NSRect(x: x, y: y, width: columns[column], height: heights[row])
+        guard row >= 0, row + 1 < rowOffsets.count, column >= 0, column + 1 < colOffsets.count else { return .zero }
+        let x = colOffsets[column]
+        let y = rowOffsets[row]
+        return NSRect(x: x, y: y, width: colOffsets[column + 1] - x, height: rowOffsets[row + 1] - y)
     }
 
-    override func accessibilityChildren() -> [Any]? { cellElements }
+    override func accessibilityChildren() -> [Any]? {
+        if let cached = allCellElementsCache { return cached }
+        guard !columns.isEmpty else { return [] }
+        let elements = cellLabels.indices.compactMap { index -> TableCellAccessibilityElement? in
+            cellElement(row: index / columns.count, column: index % columns.count)
+        }
+        allCellElementsCache = elements
+        return elements
+    }
 
     override func accessibilityHitTest(_ point: NSPoint) -> Any? {
         let hit = MainActor.assumeIsolated { () -> AccessibilityHitResult in
             if let formula = cachedFormulaAccessibility(at: point) {
                 return AccessibilityHitResult(value: formula)
             }
-            for cell in cellElements {
-                let frame = cell.accessibilityFrame()
-                if !frame.isEmpty && frame.contains(point) {
-                    return AccessibilityHitResult(value: cell)
-                }
+            let local: NSPoint
+            if let window {
+                local = convert(window.convertPoint(fromScreen: point), from: nil)
+            } else {
+                local = point
+            }
+            if let coord = cellCoordinate(at: local),
+               let element = cellElement(row: coord.row, column: coord.column) {
+                return AccessibilityHitResult(value: element)
             }
             return AccessibilityHitResult(value: nil)
         }
@@ -451,7 +532,7 @@ final class TableCanvas: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        // 8 pt 连续圆角外框 + 0.5 pt 细腻描边；表头淡底与偶数行极弱斑马纹裁剪在圆角路径内，杜绝尖角透出。
+        // 8 pt 连续圆角外框 + 0.5 pt 细腻描边；按 dirtyRect 二分定位可见行列裁剪绘制，杜绝全表重绘。
         let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let highContrast = MacTextUtilities.increasedContrast(for: self, override: increasedContrast)
         let cornerRadius = min(TableVisualStyle.cornerRadius, bounds.width * 0.5, bounds.height * 0.5)
@@ -460,10 +541,18 @@ final class TableCanvas: NSView {
         NSGraphicsContext.saveGraphicsState()
         clipPath.addClip()
 
-        var y: CGFloat = 0
+        let visibleRows = Self.visibleIndexRange(minValue: dirtyRect.minY - 1, maxValue: dirtyRect.maxY + 1, in: rowOffsets)
+        let visibleCols = Self.visibleIndexRange(minValue: dirtyRect.minX - 1, maxValue: dirtyRect.maxX + 1, in: colOffsets)
+        #if DEBUG
+        lastDrawnRowRange = visibleRows
+        var drawnCells = 0
+        #endif
         let bodyLines = NSBezierPath()
         bodyLines.lineWidth = TableVisualStyle.bodyDividerWidth
-        for (row, height) in heights.enumerated() {
+        let colCount = columns.count
+        for row in visibleRows {
+            let y = rowOffsets[row]
+            let height = heights[row]
             let rowRect = CGRect(x: 0, y: y, width: bounds.width, height: height)
             if row == 0 {
                 TableVisualStyle.headerFillColor(dark: isDark, increasedContrast: highContrast).setFill()
@@ -472,33 +561,39 @@ final class TableCanvas: NSView {
                 TableVisualStyle.evenRowFillColor(dark: isDark, increasedContrast: highContrast).setFill()
                 rowRect.fill()
             }
-            var x: CGFloat = 0
-            for (column, width) in columns.enumerated() {
-                if activeEditingCell != TableCellCoord(row: row, column: column) {
-                    let index = row * columns.count + column
-                    if index < texts.count {
-                        texts[index].draw(with: CGRect(x: x + 10, y: y + 8, width: width - 20, height: height - 8),
-                            options: [.usesLineFragmentOrigin, .usesFontLeading])
-                    }
+            for column in visibleCols where activeEditingCell != TableCellCoord(row: row, column: column) {
+                let index = row * colCount + column
+                if index < texts.count {
+                    let x = colOffsets[column]
+                    let width = colOffsets[column + 1] - x
+                    texts[index].draw(with: CGRect(x: x + 10, y: y + 8, width: width - 20, height: height - 8),
+                        options: [.usesLineFragmentOrigin, .usesFontLeading])
+                    #if DEBUG
+                    drawnCells += 1
+                    #endif
                 }
-                x += width
             }
-            y += height
+            let bottomY = rowOffsets[row + 1]
             if row == 0 && heights.count > 1 {
                 TableVisualStyle.headerDividerColor(dark: isDark, increasedContrast: highContrast).setFill()
-                CGRect(x: 0, y: y - TableVisualStyle.headerDividerWidth, width: bounds.width, height: TableVisualStyle.headerDividerWidth).fill()
+                CGRect(x: 0, y: bottomY - TableVisualStyle.headerDividerWidth, width: bounds.width, height: TableVisualStyle.headerDividerWidth).fill()
             } else if row < heights.count - 1 {
-                bodyLines.move(to: CGPoint(x: 0, y: y))
-                bodyLines.line(to: CGPoint(x: bounds.width, y: y))
+                bodyLines.move(to: CGPoint(x: 0, y: bottomY))
+                bodyLines.line(to: CGPoint(x: bounds.width, y: bottomY))
             }
         }
-        TableVisualStyle.bodyDividerColor(dark: isDark, increasedContrast: highContrast).setStroke()
-        bodyLines.stroke()
+        #if DEBUG
+        lastDrawnCellCount = drawnCells
+        #endif
+        if !bodyLines.isEmpty {
+            TableVisualStyle.bodyDividerColor(dark: isDark, increasedContrast: highContrast).setStroke()
+            bodyLines.stroke()
+        }
 
         // 高亮当前活动编辑格：克制的语义淡底 + 1.5 pt controlAccentColor 细框（随圆角外框柔和裁剪）。
         if let active = activeEditingCell {
             let rect = cellFrame(row: active.row, column: active.column)
-            if !rect.isEmpty {
+            if !rect.isEmpty && rect.intersects(dirtyRect) {
                 let inset = rect.insetBy(dx: 0.75, dy: 0.75)
                 let path = NSBezierPath(roundedRect: inset, xRadius: 3, yRadius: 3)
                 NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.11 : 0.06).setFill()
@@ -528,14 +623,16 @@ final class TableCanvas: NSView {
     override func resetCursorRects() {
         super.resetCursorRects()
         guard onOpenLink != nil || onShowTag != nil, !columns.isEmpty else { return }
-        for cellIndex in texts.indices {
+        let colCount = columns.count
+        for cellIndex in interactiveCellIndices {
             let links = cellLinks[cellIndex]
             let tags = cellTags[cellIndex]
-            guard !links.isEmpty || !tags.isEmpty, let cached = layout(for: cellIndex) else { continue }
-            let row = cellIndex / columns.count
-            let column = cellIndex % columns.count
-            let originX = columns.prefix(column).reduce(0, +) + 10
-            let originY = heights.prefix(row).reduce(0, +) + 8
+            guard let cached = layout(for: cellIndex) else { continue }
+            let row = cellIndex / colCount
+            let column = cellIndex % colCount
+            guard row < rowOffsets.count, column < colOffsets.count else { continue }
+            let originX = colOffsets[column] + 10
+            let originY = rowOffsets[row] + 8
             for range in links.map(\.range) + tags.map(\.range) {
                 let glyphs = cached.layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
                 let rect = cached.layout.boundingRect(forGlyphRange: glyphs, in: cached.container)
@@ -546,23 +643,11 @@ final class TableCanvas: NSView {
     }
 
     private func hitTestCell(at point: CGPoint) -> (cell: Int, character: Int)? {
-        guard !columns.isEmpty, !heights.isEmpty else { return nil }
-        var y: CGFloat = 0
-        var matchedRow: Int?
-        for (row, height) in heights.enumerated() {
-            if point.y >= y && point.y < y + height { matchedRow = row; break }
-            y += height
-        }
-        var x: CGFloat = 0
-        var matchedCol: Int?
-        for (col, width) in columns.enumerated() {
-            if point.x >= x && point.x < x + width { matchedCol = col; break }
-            x += width
-        }
-        guard let row = matchedRow, let col = matchedCol else { return nil }
+        guard let row = Self.index(containing: point.y, in: rowOffsets),
+              let col = Self.index(containing: point.x, in: colOffsets) else { return nil }
         let cell = row * columns.count + col
         guard let cached = layout(for: cell) else { return nil }
-        let local = CGPoint(x: point.x - (x + 10), y: point.y - (y + 8))
+        let local = CGPoint(x: point.x - (colOffsets[col] + 10), y: point.y - (rowOffsets[row] + 8))
         guard local.x >= 0, local.y >= 0 else { return nil }
         var fraction: CGFloat = 0
         let index = cached.layout.characterIndex(for: local, in: cached.container,
@@ -787,7 +872,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
                   knowledgeVersion: Int, dark: Bool = false, increasedContrast: Bool = false,
                   scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle,
                   bodyFont: String? = nil, codeFont: String? = nil) -> Bool {
-        guard self.vault == vault, abs(renderWidth - width) < 0.25, renderSize == size,
+        guard self.vault == vault, renderSize == size,
               renderBodyFont == bodyFont, renderCodeFont == codeFont else { return false }
         guard prepared.reason == next.reason, prepared.version == next.version,
               prepared.imageSize == next.imageSize else { return false }
@@ -796,7 +881,8 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
               a.imageWidth == b.imageWidth, a.imageWiki == b.imageWiki,
               a.columns == b.columns, a.rows == b.rows else { return false }
         if !a.columns.isEmpty {
-            guard self.knowledgeVersion == knowledgeVersion,
+            guard abs(renderWidth - width) < 0.25,
+                  self.knowledgeVersion == knowledgeVersion,
                   renderDark == dark,
                   renderIncreasedContrast == increasedContrast,
                   renderScrollerStyle == scrollerStyle,
@@ -804,8 +890,14 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
                   prepared.math.map({ $0.map(\.block.latex) }) == next.math.map({ $0.map(\.block.latex) }) else {
                 return false
             }
+            return true
         }
-        return true
+        if abs(renderWidth - width) < 0.25 { return true }
+        // 宽度变化不影响未溢出的静态图片缩放尺寸时直接复用，避免重开关文件监听器。
+        guard !a.imagePath.isEmpty, prepared.reason.isEmpty, prepared.imageSize.width > 0 else { return false }
+        let explicitWidth = a.imageWidth ?? 0
+        let targetWidth = explicitWidth > 0 ? Double(explicitWidth) : prepared.imageSize.width
+        return targetWidth <= min(renderWidth, width)
     }
 
     /// 原地更新可视化表格：保留 `TableCanvas` 实例、既有 `activeRowMinHeight` 与已挂载格内编辑器，
@@ -928,7 +1020,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
             self.onReadingDoubleClick?(self.measuredReadingViewportOffset())
         }
         if embeddedCard === card { return }
-        embeddedCard?.cancel()
+        embeddedCard?.tearDown()
         embeddedCard?.removeFromSuperview()
         embeddedCard = card
         card.onHeightChange = { [weak self] in self?.resizeEmbed() }
@@ -952,7 +1044,8 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
 
     func detach() {
         decoding?.cancel(); decoding = nil
-        embeddedCard?.cancel()
+        embeddedCard?.tearDown()
+        embeddedCard = nil
         watchers.forEach { $0.cancel() }; watchers = []
         onEdit = nil
         onSelectTableCell = nil
@@ -998,7 +1091,9 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     #endif
 
     var tableCanvasView: NSView? { tableCanvas }
+    #if DEBUG
     var tableInspectionCells: [[String: Any]] { tableCanvas?.inspectionCells ?? [] }
+    #endif
     func formulaFrame(row: Int, column: Int, formulaIndex: Int) -> NSRect? {
         tableCanvas?.formulaFrame(row: row, column: column, formulaIndex: formulaIndex)
     }
@@ -1223,6 +1318,16 @@ extension DiagramTextView {
                             scrollerStyle: scrollerStyle, bodyFont: bodyFont, codeFont: codeFont)
             }) {
                 media = reusable.remove(at: matchIndex)
+            } else if !item.prepared.block.columns.isEmpty,
+                      let tableIndex = reusable.firstIndex(where: {
+                          $0 !== activeTableView && $0.tableCanvas != nil && $0.prepared.block.blockId == item.prepared.block.blockId
+                              && $0.vault == vault && $0.renderSize == size && $0.renderBodyFont == bodyFont && $0.renderCodeFont == codeFont
+                      }) {
+                media = reusable.remove(at: tableIndex)
+                media.updateTable(item.prepared, width: width, size: size,
+                                  knowledge: knowledge, knowledgeVersion: knowledgeVersion,
+                                  dark: dark, increasedContrast: contrast, scrollerStyle: scrollerStyle,
+                                  bodyFont: bodyFont, codeFont: codeFont)
             } else {
                 media = MediaView(item.prepared, width: width, size: size, vault: vault,
                                   knowledge: knowledge, knowledgeVersion: knowledgeVersion,

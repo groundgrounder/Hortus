@@ -62,11 +62,11 @@ private final class MathCanvas: NSView {
 @MainActor
 final class MathBlockView: NSView {
     var item: NoteMath
-    let preferredSize: CGSize
+    private(set) var preferredSize: CGSize
     let scroll = FormulaScrollView()
     let bodySize: Double
     let reservedPrefixWidth: Double
-    let scrollbarHeight: Double
+    private(set) var scrollbarHeight: Double
     private let canvas: MathCanvas
     var containerPrefix: NSAttributedString?
     var quote = false
@@ -115,6 +115,30 @@ final class MathBlockView: NSView {
         let prefixX: CGFloat = 12 + (quote ? MacTypography.quoteIndent(fontSize: bodySize) : 0)
         containerPrefix?.draw(at: CGPoint(x: prefixX, y: max(0, (bounds.height - (containerPrefix?.size().height ?? 0)) / 2)))
     }
+    func updateWidth(_ width: Double, scrollerStyle: NSScroller.Style) {
+        let availableWidth = max(80, width - reservedPrefixWidth)
+        let mathWidth = item.prepared.math?.size.width ?? 0
+        let wide = mathWidth > availableWidth
+        let nextScrollbar = wide ? MathTypography.scrollbarHeight(style: scrollerStyle) : 0
+        let nextHeight = (item.prepared.math.map { Double($0.size.height) } ?? item.prepared.fallbackHeight)
+            + 2 * MathTypography.padding + nextScrollbar
+        let nextSize = CGSize(width: width, height: nextHeight)
+        let changed = abs(preferredSize.width - nextSize.width) > 0.25
+            || abs(preferredSize.height - nextSize.height) > 0.25
+            || scrollbarHeight != nextScrollbar
+        guard changed || scroll.scrollerStyle != scrollerStyle else { return }
+        scrollbarHeight = nextScrollbar
+        preferredSize = nextSize
+        frame.size = CGSize(width: width + 12, height: nextSize.height)
+        scroll.scrollerStyle = scrollerStyle
+        scroll.hasHorizontalScroller = wide
+        scroll.horizontalScrollElasticity = wide ? .automatic : .none
+        scroll.frame = CGRect(x: 12 + reservedPrefixWidth, y: 0, width: availableWidth, height: nextSize.height)
+        canvas.frame = CGRect(x: 0, y: 0, width: max(availableWidth, mathWidth), height: nextSize.height - nextScrollbar)
+        needsDisplay = true
+        canvas.needsDisplay = true
+    }
+
     func redrawCanvas() {
         needsDisplay = true
         canvas.needsDisplay = true
@@ -316,30 +340,31 @@ extension DiagramTextView {
 
         var unused = oldViews
         let scrollerStyle = formulaScrollerStyle
-        let scrollbarHeight = MathTypography.scrollbarHeight(style: scrollerStyle)
         var changedRanges: [NSRange] = []
 
         let nextViews: [MathBlockView] = nextBlocks.map { block in
             let item = block.item
             let prefixWidth = block.prefixWidth
-            let wide = (item.prepared.math?.size.width ?? 0) > max(80, width - prefixWidth)
-            let expectedScrollbar = wide ? scrollbarHeight : 0
             let oldIndex = unused.firstIndex {
                 $0.item.prepared.block.blockId == item.prepared.block.blockId
                     && $0.item.prepared.block.latex == item.prepared.block.latex
                     && ($0.item.prepared.math != nil) == (item.prepared.math != nil)
                     && $0.item.prepared.reason == item.prepared.reason
-                    && $0.preferredSize.width == width
                     && $0.bodySize == size
                     && abs($0.reservedPrefixWidth - prefixWidth) < 0.25
-                    && $0.scrollbarHeight == expectedScrollbar
             }
             let reused = oldIndex.map { unused.remove(at: $0) }
             let math = reused ?? MathBlockView(item, width: width, size: size, prefixWidth: prefixWidth, scrollerStyle: scrollerStyle)
-            if reused == nil || math.item.range != item.range {
+            let oldPreferred = math.preferredSize
+            math.item = item
+            if reused != nil {
+                math.updateWidth(width, scrollerStyle: scrollerStyle)
+            }
+            if reused == nil || math.item.range != item.range
+                || abs(oldPreferred.height - math.preferredSize.height) > 0.25
+                || abs(oldPreferred.width - math.preferredSize.width) > 0.25 {
                 changedRanges.append(block.paragraphRange)
             }
-            math.item = item
             math.onDoubleClick = nil
             math.onSelect = { [weak self, weak math] in
                 guard let self, let math, !self.compositionActive else { return }
@@ -518,7 +543,6 @@ extension DiagramTextView {
         var unused = old
         var changed: [NSRange] = []
         let scrollerStyle = formulaScrollerStyle
-        let scrollbarHeight = MathTypography.scrollbarHeight(style: scrollerStyle)
         let storage = textStorage?.string as NSString?
         mathViews = items.filter { $0.prepared.block.block }.map { item in
             let prefixWidth: Double
@@ -536,13 +560,22 @@ extension DiagramTextView {
             }
             let oldIndex = unused.firstIndex { $0.item.prepared.block.blockId == item.prepared.block.blockId
                 && $0.item.prepared.block.latex == item.prepared.block.latex
-                && $0.preferredSize.width == width && $0.bodySize == size
-                && $0.reservedPrefixWidth == prefixWidth
-                && $0.scrollbarHeight == (($0.item.prepared.math?.size.width ?? 0) > max(80, width - prefixWidth) ? scrollbarHeight : 0) }
+                && ($0.item.prepared.math != nil) == (item.prepared.math != nil)
+                && $0.item.prepared.reason == item.prepared.reason
+                && $0.bodySize == size
+                && abs($0.reservedPrefixWidth - prefixWidth) < 0.25 }
             let reused = oldIndex.map { unused.remove(at: $0) }
             let math = reused ?? MathBlockView(item, width: width, size: size, prefixWidth: prefixWidth, scrollerStyle: scrollerStyle)
-            if reused == nil || math.item.range != item.range { changed.append(item.range) }
+            let oldPreferred = math.preferredSize
             math.item = item
+            if reused != nil {
+                math.updateWidth(width, scrollerStyle: scrollerStyle)
+            }
+            if reused == nil || math.item.range != item.range
+                || abs(oldPreferred.height - math.preferredSize.height) > 0.25
+                || abs(oldPreferred.width - math.preferredSize.width) > 0.25 {
+                changed.append(item.range)
+            }
             math.onSelect = { [weak self] in self?.setSelectedRange(item.range) }
             math.onDoubleClick = { [weak self, weak math] viewportOffset in
                 guard let self, let math else { return }

@@ -5,7 +5,7 @@ import CoreText
 @MainActor
 final class InlineMathAttachment: NSTextAttachment {
     var item: NoteMath
-    let availableWidth: Double
+    var availableWidth: Double
     let bodySize: Double
     let foreground: NSColor
     let naturalSize: CGSize
@@ -197,16 +197,19 @@ extension DiagramTextView {
                old.item.prepared.block.mask == item.prepared.block.mask,
                (old.item.prepared.math != nil) == (item.prepared.math != nil),
                old.item.prepared.reason == item.prepared.reason,
-               old.availableWidth == width, old.bodySize == size,
+               old.bodySize == size,
                abs(old.bodyAscent - expectedAscent) <= 0.01,
                old.foreground == color,
-               old.scrollbarHeight == (old.wide ? scrollbarHeight : 0) {
+               old.scrollbarHeight == (old.wide ? scrollbarHeight : 0),
+               (old.availableWidth == width
+                || (!old.wide && (old.item.prepared.math?.size.width ?? 0) + 2 * MathTypography.padding <= min(old.availableWidth, width))) {
                 removed.removeValue(forKey: item.identity)
                 let moved = old.item.range != item.range
                 if moved && !isReading {
                     changed.append(old.item.range)
                     changed.append(item.range)
                 }
+                old.availableWidth = width
                 old.item = item; next[item.range.location] = old
             } else {
                 next[item.range.location] = InlineMathAttachment(item, width: width, size: size, foreground: color,
@@ -262,10 +265,6 @@ extension DiagramTextView {
             index += 1
         }
         return result
-    }
-
-    func editingInlineMathRanges(in paragraphRange: NSRange) -> [NSRange] {
-        editingInlineMathAttachments(in: paragraphRange).map(\.item.range)
     }
 
     /// 将非活动段落内的行内公式投影为严格等长 UTF-16：首字符 `\u{FFFC}` 挂附件，其余 `L-1` 个 `\u{2060}` 透明隐藏。

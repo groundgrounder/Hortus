@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import HortusCore
@@ -148,6 +149,19 @@ public actor LocalImageCache {
               let date = values.contentModificationDate, let size = values.fileSize else { return nil }
         return "\(date.timeIntervalSince1970):\(size):\(String(describing: values.fileResourceIdentifier))"
     }
+    private static func rasterizeSVG(url: URL, maxPixelSize: CGFloat) -> CGImage? {
+        guard let native = NSImage(contentsOf: url),
+              native.size.width > 0, native.size.height > 0 else { return nil }
+        let maxSide = max(native.size.width, native.size.height)
+        let scale = maxSide > maxPixelSize ? (maxPixelSize / maxSide) : 1
+        let targetSize = CGSize(
+            width: max(1, floor(native.size.width * scale)),
+            height: max(1, floor(native.size.height * scale))
+        )
+        var rect = CGRect(origin: .zero, size: targetSize)
+        return native.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    }
+
     private func inspect(_ path: String, vault: String) -> Entry {
         guard let url = checkedURL(path, vault: vault) else { return Entry(stamp: "", size: .zero, reason: "image.outside") }
         guard let stamp = stamp(url) else { return Entry(stamp: "", size: .zero, reason: "image.missing") }
@@ -160,8 +174,10 @@ public actor LocalImageCache {
            let height = properties[kCGImagePropertyPixelHeight] as? Double, width > 0, height > 0 {
             let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
             entry = Entry(stamp: stamp, size: orientation >= 5 ? CGSize(width: height, height: width) : CGSize(width: width, height: height), reason: "")
-        } else if url.pathExtension.lowercased() == "svg", let size = PlatformGraphics.svgImageSize(url: url) {
-            entry = Entry(stamp: stamp, size: size, reason: "")
+        } else if url.pathExtension.lowercased() == "svg",
+                  let image = NSImage(contentsOf: url),
+                  image.size.width > 0, image.size.height > 0 {
+            entry = Entry(stamp: stamp, size: image.size, reason: "")
         } else {
             entry = Entry(stamp: stamp, size: .zero, reason: url.pathExtension.lowercased() == "svg" ? "image.svg_unsupported" : "image.decode_failed")
         }
@@ -173,13 +189,19 @@ public actor LocalImageCache {
                         previousMath: [PreparedMathBlock] = []) async -> [PreparedMedia] {
         var result: [PreparedMedia] = []
         for block in blocks {
+            guard !Task.isCancelled else { return result }
             guard block.columns.isEmpty, block.imageReason.isEmpty else {
                 var item = PreparedMedia(block: block, imageSize: .zero, reason: block.imageReason, version: "")
                 if let mathService {
                     for (index, cell) in block.cells.enumerated() {
-                        item.math.append(await mathService.prepare(cell.math, source: cell.source, size: size,
-                            width: block.columns[index % block.columns.count] - 20, displayText: cell.text,
-                            previous: previousMath, cell: true))
+                        guard !Task.isCancelled else { return result }
+                        if cell.math.isEmpty {
+                            item.math.append([])
+                        } else {
+                            item.math.append(await mathService.prepare(cell.math, source: cell.source, size: size,
+                                width: block.columns[index % block.columns.count] - 20, displayText: cell.text,
+                                previous: previousMath, cell: true))
+                        }
                     }
                 }
                 result.append(item)
@@ -208,7 +230,7 @@ public actor LocalImageCache {
             ] as CFDictionary)
         }
         if image == nil, url.pathExtension.lowercased() == "svg" {
-            image = PlatformGraphics.svgCGImage(url: url)
+            image = Self.rasterizeSVG(url: url, maxPixelSize: 4096)
         }
         guard let image else { return nil }
         decodes += 1

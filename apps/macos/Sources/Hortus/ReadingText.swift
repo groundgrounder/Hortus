@@ -176,19 +176,20 @@ struct ReadingText: NSViewRepresentable {
                 let contrast = view.increasedContrast
                 let widthChanged = abs(width - view.layoutContentWidth) > 0.25
                 let themeOrScrollerChanged = self.dark != dark || self.increasedContrast != contrast || scrollerStyle != view.formulaScrollerStyle
-                let hasEmbeds = view.mediaBlocks.contains { $0.prepared.reason.hasPrefix("embed.") }
-                if themeOrScrollerChanged || (widthChanged && (model == nil || !hasEmbeds)) {
+                if themeOrScrollerChanged || (widthChanged && model == nil) {
                     refresh()
                 } else if widthChanged {
-                    scheduleDebouncedRefresh()
+                    scheduleDebouncedRefresh(delay: .milliseconds(75))
                 }
             }
+            #if DEBUG
             view.onFreshRender = { [weak self] in
                 guard let self else { return }
                 await self.input?.service.discardPrevious()
                 for index in self.rendered.indices { self.rendered[index].previous = nil }
                 self.refresh(force: true)
             }
+            #endif
             view.onSourceRange = { [weak self, weak view] ordinal, range in
                 guard let self, let view, !view.compositionActive, let input = self.input,
                       let block = self.rendered.first(where: { $0.ordinal == ordinal }),
@@ -357,8 +358,8 @@ struct ReadingText: NSViewRepresentable {
             let io = input.document.io
             let queuedAt = ProcessInfo.processInfo.systemUptime
             submittedRequests += 1
-            view.layoutRefreshCount += 1
             #if DEBUG
+            view.layoutRefreshCount += 1
             DiagramInspection.recordScrollStability(event: "reading_refresh", view: view,
                                                      details: ["content_width": width])
             #endif
@@ -529,8 +530,8 @@ struct ReadingText: NSViewRepresentable {
             phaseMilliseconds = result.phases
             phaseMilliseconds["install_ms"] = (ProcessInfo.processInfo.systemUptime - installStart) * 1000
             rendered = diagrams; pending = false; view.diagramPending = false
-            view.layoutRenderCount += 1
             #if DEBUG
+            view.layoutRenderCount += 1
             DiagramInspection.recordScrollStability(event: "reading_render", view: view)
             #endif
             let layoutStart = ProcessInfo.processInfo.systemUptime
@@ -623,6 +624,42 @@ struct ReadingText: NSViewRepresentable {
                 if diagrams.first(where: { $0.ordinal == ordinal })?.prepared == nil {
                     fallback[index] = true
                 }
+            }
+            // 仅宽度变化且文档修订、外观与图表回退集合未变时，跳过全量文本/runs/codeBlocks/callouts 重装。
+            if !themeChanged, let old, old.revision == next.revision,
+               old.blocks.count == next.blocks.count, fallback == self.fallbacks,
+               ranges.count == next.blocks.count, !ranges.isEmpty {
+                var nextDiagrams: [NoteDiagram] = []
+                var nextOrd: UInt32 = 0
+                for (index, block) in next.blocks.enumerated() where block.diagram {
+                    nextOrd += 1
+                    if var diagram = diagrams.first(where: { $0.ordinal == nextOrd }), diagram.prepared != nil {
+                        diagram.range = ranges[index]
+                        diagram.tailStart = ranges[index].location
+                        nextDiagrams.append(diagram)
+                    }
+                }
+                let indices = Dictionary(uniqueKeysWithValues: next.blocks.enumerated().map { ($0.element.id, $0.offset) })
+                let formulas = math.compactMap { item -> NoteMath? in
+                    guard let index = indices[item.block.blockId] else { return nil }
+                    let rawLocal = Int(item.block.displayStart - next.blocks[index].displayStart)
+                    let removed = omittedOffsets[index]?.filter { $0 < rawLocal }.count ?? 0
+                    let added = insertedPlaceholders[index]?.filter { $0.rawLocal <= rawLocal }.reduce(0) { $0 + $1.length } ?? 0
+                    let local = rawLocal - removed + added
+                    return NoteMath(range: NSRange(location: ranges[index].location + local, length: Int(item.block.displayLength)),
+                                    prepared: item, offset: local)
+                }
+                changedCharacters = 0
+                view.installInlineMath(formulas.filter { !$0.prepared.block.block }, width: width, size: input.fontSize, replacing: nil)
+                view.invalidateInlineMath()
+                model = next
+                view.install(nextDiagrams)
+                input.document.hasPreparedDiagrams = view.blocks.contains { $0.prepared != nil }
+                view.needsLayout = true
+                if let anchor {
+                    pendingAnchor = anchor
+                }
+                return formulas
             }
             var mutableDisplayText: NSMutableString?
             var blockLengths = [Int](repeating: 0, count: next.blocks.count)
@@ -1691,6 +1728,51 @@ struct ReadingText: NSViewRepresentable {
             return false
         }
 
+        /// 二分筛选点击偏移邻近（±1 块）与当前可见视口相交的代码块索引，避免双击扫描全文触发离屏排布。
+        private static func nearbyCodeBlockIndices(
+            in blocks: [ReadingCodeSourceRange],
+            clickOffset: Int,
+            visibleRange: NSRange?
+        ) -> [Int] {
+            guard !blocks.isEmpty else { return [] }
+            var indices: Set<Int> = []
+            if let visibleRange {
+                let minLoc = max(0, visibleRange.location - 256)
+                let maxLoc = NSMaxRange(visibleRange) + 256
+                var low = 0
+                var high = blocks.count
+                while low < high {
+                    let mid = low + (high - low) / 2
+                    if NSMaxRange(blocks[mid].displayBody) < minLoc {
+                        low = mid + 1
+                    } else {
+                        high = mid
+                    }
+                }
+                var idx = low
+                while idx < blocks.count && blocks[idx].displayBody.location <= maxLoc {
+                    indices.insert(idx)
+                    idx += 1
+                }
+            }
+            if clickOffset != NSNotFound && clickOffset >= 0 {
+                var low = 0
+                var high = blocks.count
+                while low < high {
+                    let mid = low + (high - low) / 2
+                    if blocks[mid].displayBody.location < clickOffset {
+                        low = mid + 1
+                    } else {
+                        high = mid
+                    }
+                }
+                for candidate in max(0, low - 1)...min(blocks.count - 1, low + 1) {
+                    indices.insert(candidate)
+                }
+            }
+            return indices.sorted()
+        }
+
         /// 阅读态统一切入编辑入口：严格校验同版快照且非异步刷新中，再携带实测视口偏移与结构化目标切换。
         @discardableResult
         func requestEditingEntry(
@@ -1831,22 +1913,40 @@ struct ReadingText: NSViewRepresentable {
                 }
             }
 
-            // 3. 代码块顶栏非按钮区：落到代码正文首行，并保持围栏折叠与零跳动。
+            // 3. 代码块顶栏非按钮区：仅检测可见视口内或点击位置邻近的已排布代码块，严禁遍历全文触发 ensureLayout。
             let headerHeight = MacTypography.codeBlockHeaderHeight(fontSize: view.bodyFontSize)
-            for code in readingCodeSourceRanges where code.isFenced && code.displayBody.length > 0 {
-                guard let headerRect = view.codeBlockHeaderRect(
-                    at: code.displayBody.location,
-                    headerHeight: headerHeight
-                ) else { continue }
-                if headerRect.contains(point) {
-                    let offset = view.viewportOffsetForCharacter(at: code.displayBody.location)
-                        ?? view.viewportOffsetForRect(headerRect)
-                    return requestEditingEntry(
-                        sourceStart: code.sourceBody.location,
-                        selectionLength: 0,
-                        viewportOffset: offset,
-                        entryTarget: .prose
-                    )
+            if !readingCodeSourceRanges.isEmpty,
+               let manager = view.textLayoutManager,
+               let content = manager.textContentManager {
+                let candidateIndices = Self.nearbyCodeBlockIndices(
+                    in: readingCodeSourceRanges,
+                    clickOffset: view.characterIndexForInsertion(at: point),
+                    visibleRange: {
+                        guard let vp = manager.textViewportLayoutController.viewportRange else { return nil }
+                        let start = content.offset(from: content.documentRange.location, to: vp.location)
+                        let end = content.offset(from: content.documentRange.location, to: vp.endLocation)
+                        return start <= end ? NSRange(location: max(0, start), length: end - max(0, start)) : nil
+                    }()
+                )
+                for idx in candidateIndices {
+                    let code = readingCodeSourceRanges[idx]
+                    guard code.isFenced && code.displayBody.length > 0,
+                          let loc = content.location(content.documentRange.location, offsetBy: code.displayBody.location),
+                          manager.textLayoutFragment(for: loc) != nil,
+                          let headerRect = view.codeBlockHeaderRect(
+                              at: code.displayBody.location,
+                              headerHeight: headerHeight
+                          ) else { continue }
+                    if headerRect.contains(point) {
+                        let offset = view.viewportOffsetForCharacter(at: code.displayBody.location)
+                            ?? view.viewportOffsetForRect(headerRect)
+                        return requestEditingEntry(
+                            sourceStart: code.sourceBody.location,
+                            selectionLength: 0,
+                            viewportOffset: offset,
+                            entryTarget: .prose
+                        )
+                    }
                 }
             }
 

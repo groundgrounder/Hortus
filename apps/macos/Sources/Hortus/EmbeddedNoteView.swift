@@ -262,6 +262,7 @@ final class EmbeddedNoteView: NSView {
     var onHeightChange: (() -> Void)?
     var onOpen: ((String, String?) -> Void)?
     var onOpenLink: ((String, String?) -> Void)?
+    var onOpenExternalURL: ((URL) -> Void)?
     var onShowTag: ((String) -> Void)?
     var onDoubleClickCard: (() -> Void)?
 
@@ -321,8 +322,16 @@ final class EmbeddedNoteView: NSView {
     func cancel() {
         task?.cancel(); task = nil
         diagramTask?.cancel(); diagramTask = nil
-        onDoubleClickCard = nil
         (body as? EmbeddedReadingView)?.cancel()
+    }
+
+    func tearDown() {
+        task?.cancel(); task = nil
+        diagramTask?.cancel(); diagramTask = nil
+        onDoubleClickCard = nil
+        diagramView?.detach()
+        diagramView = nil
+        (body as? EmbeddedReadingView)?.tearDown()
     }
 
     var hasMissingImageMedia: Bool {
@@ -498,7 +507,7 @@ final class EmbeddedNoteView: NSView {
 
     private func setBody(_ view: NSView?, height: CGFloat) {
         if body !== view {
-            (body as? EmbeddedReadingView)?.cancel()
+            (body as? EmbeddedReadingView)?.tearDown()
             body?.removeFromSuperview()
             body = view
             if let view, view.superview !== self {
@@ -608,6 +617,7 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     private let prepared: PreparedEmbed
     private let request: EmbedRequest
     var onOpenLink: ((String, String?) -> Void)?
+    var onOpenExternalURL: ((URL) -> Void)?
     var onShowTag: ((String) -> Void)?
     var onDoubleClickCard: (() -> Void)?
     var onSizeChange: ((CGFloat) -> Void)?
@@ -727,7 +737,14 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     func cancel() {
         diagramTasks.values.forEach { $0.cancel() }
         diagramTasks.removeAll()
+    }
+
+    func tearDown() {
+        cancel()
         onDoubleClickCard = nil
+        onOpenLink = nil
+        onOpenExternalURL = nil
+        onShowTag = nil
         textView.tearDownForRemoval()
     }
 
@@ -796,12 +813,13 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     }
 
     private func installEmbedCard(_ item: NoteMedia, media: MediaView) {
+        // MediaBlock.sourceStart 已是 UTF-16 偏移，切勿再按 UTF-8 字节二次转换。
+        let offset = UInt64(item.prepared.block.sourceStart)
         guard item.prepared.block.imageWiki, item.prepared.reason.hasPrefix("embed."),
               let path = prepared.info.resolvedPath,
-              let offset = MacTextUtilities.utf16Offset(byte: Int(item.prepared.block.sourceStart), in: prepared.info.content),
               let link = prepared.info.links.first(where: {
                   $0.embed && !$0.attachment && !$0.inDiagram
-                      && UInt64(offset) >= $0.startUtf16 && UInt64(offset) < $0.startUtf16 + $0.lengthUtf16
+                      && offset >= $0.startUtf16 && offset < $0.startUtf16 + $0.lengthUtf16
               }) else { return }
         var ancestors = request.ancestors
         ancestors.append(path)
@@ -889,6 +907,17 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
         }), let path = link.resolvedPath {
             onOpenLink?(path, link.heading)
             return
+        }
+        if mask.contains(.link) {
+            if let hit = extractMarkdownLinkAtUtf16(text: prepared.info.content, utf16Offset: UInt64(source)),
+               let url = AgentMarkdownLinks.validatedExternalURL(hit.destination) {
+                if let onOpenExternalURL {
+                    onOpenExternalURL(url)
+                } else {
+                    NSWorkspace.shared.open(url)
+                }
+                return
+            }
         }
         if mask.contains(.tag), let tag = prepared.info.tags.first(where: {
             UInt64(source) >= $0.startUtf16 && UInt64(source) < $0.startUtf16 + $0.lengthUtf16
