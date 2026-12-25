@@ -2848,15 +2848,19 @@ fn l27b_v4_a2_spacing_left_alignment_welcome_state_and_180px_narrow_floor() {
                 assert!(welcome.vexpands(), "welcome_box must set vexpand(true)");
                 assert_eq!(welcome.valign(), gtk4::Align::Center);
                 assert_eq!(welcome.halign(), gtk4::Align::Center);
-                let first_welcome_child = welcome
+                let welcome_status = welcome
                     .first_child()
-                    .and_downcast::<gtk4::Image>()
-                    .expect("welcome_box should start with symbolic icon");
+                    .and_downcast::<adw::StatusPage>()
+                    .expect("welcome_box should contain shared adw::StatusPage empty state");
+                assert!(
+                    welcome_status.has_css_class("hortus-empty-state")
+                        && welcome_status.has_css_class("hortus-agent-welcome"),
+                    "welcome status page should carry shared empty state classes"
+                );
                 assert_eq!(
-                    first_welcome_child.icon_name().as_deref(),
+                    welcome_status.icon_name().as_deref(),
                     Some("system-run-symbolic")
                 );
-                assert_eq!(first_welcome_child.pixel_size(), 28);
 
                 // 2. 输入框最小高度收敛在 28..=32（保持 max_content_height == 140 自动增高）、
                 //    保持 inline && !view 零黑框、占位文字与首行光标垂直重合，且权限选择器稳居右下紧邻发送按钮。

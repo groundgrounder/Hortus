@@ -170,6 +170,7 @@ pub struct WindowState {
     pub degraded_baseline_right_width: f64,
     pub layout_save_source: Option<glib::SourceId>,
     /// 窗口是否运行于自动化模式（继承父窗及进程级标记，F-19）。
+    #[cfg(any(test, feature = "automation"))]
     pub automation_mode: bool,
     /// 用户级底部格式工具栏显隐开关（持久化于 `linux-prefs.toml`，默认 `true`）。
     pub show_format_toolbar: bool,
@@ -220,6 +221,7 @@ pub struct WindowState {
     pub force_close: HashSet<String>,
     /// 按精确 `tab_id` 放行的强关集合，避免同名新页误中路径级放行。
     pub force_close_tab_ids: HashSet<u64>,
+    #[cfg(any(test, feature = "automation"))]
     pub last_file_op: Option<serde_json::Value>,
 }
 
@@ -347,6 +349,7 @@ impl WindowState {
             degraded_baseline_left_width: default_w,
             degraded_baseline_right_width: default_w,
             layout_save_source: None,
+            #[cfg(any(test, feature = "automation"))]
             automation_mode: crate::services::ui_prefs::is_process_automation_mode(),
             show_format_toolbar: true,
             format_toolbar_pref_user_set: false,
@@ -386,6 +389,7 @@ impl WindowState {
             close_unsaved: 0,
             force_close: HashSet::new(),
             force_close_tab_ids: HashSet::new(),
+            #[cfg(any(test, feature = "automation"))]
             last_file_op: None,
         }
     }

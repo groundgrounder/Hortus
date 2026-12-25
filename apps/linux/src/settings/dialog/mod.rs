@@ -33,7 +33,9 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{ProbeOutcome, RuntimeError};
 use hortus_config::{AgentProfile, ApiAgentProfile, EditableConfigInput, ExternalEditorConfig};
-use hortus_ffi::{AgentProbeInfo, ApiRequestCancellation, DiscoveredProtocolAgentInfo};
+#[cfg(any(test, feature = "automation"))]
+use hortus_ffi::AgentProbeInfo;
+use hortus_ffi::{ApiRequestCancellation, DiscoveredProtocolAgentInfo};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::RefCell;
@@ -153,6 +155,7 @@ struct SettingsState {
     legacy_agent_args: Vec<String>,
     default_profile: Option<String>,
     selected_profile: Option<usize>,
+    #[cfg(any(test, feature = "automation"))]
     last_probe: Option<Arc<AgentProbeInfo>>,
     conflict_dialog: glib::WeakRef<adw::AlertDialog>,
 }
@@ -255,11 +258,12 @@ impl SettingsDialog {
         on_scheme: Rc<dyn Fn(ColorSchemeChoice) -> Option<(String, String)>>,
         current_vault_root: Rc<dyn Fn() -> Option<String>>,
     ) -> Self {
-        Self::new_with_runtime_factory(
+        Self::build_dialog(
             services,
             login_path,
             login_proxy_env,
             Arc::new(ProcessRuntimeFactory),
+            Arc::new(LiveApiRuntimeFactory),
             initial_scheme,
             on_toast,
             on_scheme,
@@ -267,6 +271,7 @@ impl SettingsDialog {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_runtime_factory(
         services: Arc<AppServices>,
@@ -278,7 +283,7 @@ impl SettingsDialog {
         on_scheme: Rc<dyn Fn(ColorSchemeChoice) -> Option<(String, String)>>,
         current_vault_root: Rc<dyn Fn() -> Option<String>>,
     ) -> Self {
-        Self::new_with_factories(
+        Self::build_dialog(
             services,
             login_path,
             login_proxy_env,
@@ -291,8 +296,34 @@ impl SettingsDialog {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_factories(
+        services: Arc<AppServices>,
+        login_path: Option<String>,
+        login_proxy_env: BTreeMap<String, String>,
+        runtime_factory: Arc<dyn RuntimeFactory>,
+        api_runtime_factory: Arc<dyn ApiRuntimeFactory>,
+        initial_scheme: ColorSchemeChoice,
+        on_toast: Rc<dyn Fn(String)>,
+        on_scheme: Rc<dyn Fn(ColorSchemeChoice) -> Option<(String, String)>>,
+        current_vault_root: Rc<dyn Fn() -> Option<String>>,
+    ) -> Self {
+        Self::build_dialog(
+            services,
+            login_path,
+            login_proxy_env,
+            runtime_factory,
+            api_runtime_factory,
+            initial_scheme,
+            on_toast,
+            on_scheme,
+            current_vault_root,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_dialog(
         services: Arc<AppServices>,
         login_path: Option<String>,
         login_proxy_env: BTreeMap<String, String>,
@@ -481,6 +512,7 @@ impl SettingsDialog {
                 legacy_agent_args: Vec::new(),
                 default_profile: None,
                 selected_profile: None,
+                #[cfg(any(test, feature = "automation"))]
                 last_probe: None,
                 conflict_dialog: glib::WeakRef::new(),
             }),

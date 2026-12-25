@@ -151,51 +151,46 @@ impl AgentPanel {
 
         let error_revealer = gtk4::Revealer::new();
         error_revealer.set_reveal_child(false);
-        let error_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        error_box.add_css_class("hortus-agent-error-banner");
-        let error_label = gtk4::Label::new(None);
-        error_label.set_xalign(0.0);
-        error_label.set_hexpand(true);
-        error_label.set_wrap(true);
-        error_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        let error_banner = crate::ui::InlineBanner::new(
+            "hortus-agent-error-banner",
+            None,
+            crate::ui::BannerTone::Error,
+            false,
+            Some(tr(Key::AgentDismissTooltip)),
+        );
+        let error_box = error_banner.root;
+        let error_label = error_banner.label;
         let retry_err_btn = gtk4::Button::builder()
             .label(tr(Key::AgentRetryConnectionBtn))
             .valign(gtk4::Align::Center)
             .visible(false)
             .build();
         retry_err_btn.add_css_class("hortus-agent-retry-btn");
-        let dismiss_err_btn = gtk4::Button::builder()
-            .icon_name("window-close-symbolic")
-            .tooltip_text(tr(Key::AgentDismissTooltip))
-            .valign(gtk4::Align::Center)
-            .build();
-        dismiss_err_btn.add_css_class("flat");
-        error_box.append(&error_label);
-        error_box.append(&retry_err_btn);
+        error_banner.actions.append(&retry_err_btn);
         let start_new_btn = gtk4::Button::with_label(tr(Key::AgentPanelNewSessionTooltip));
         start_new_btn.set_visible(false);
-        error_box.append(&start_new_btn);
-        let truncated_banner = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        let hint = gtk4::Label::new(Some(tr(Key::AgentTranscriptTruncated)));
-        hint.set_wrap(true);
-        hint.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        hint.set_hexpand(true);
-        hint.add_css_class("caption");
-        let dismiss = gtk4::Button::builder()
-            .icon_name("window-close-symbolic")
-            .tooltip_text(tr(Key::AgentDismissTooltip))
-            .build();
-        dismiss.add_css_class("flat");
-        truncated_banner.append(&hint);
-        truncated_banner.append(&dismiss);
+        error_banner.actions.append(&start_new_btn);
+        let dismiss_err_btn = error_banner
+            .dismiss_button
+            .expect("error banner includes dismiss button");
+        let truncated_ui = crate::ui::InlineBanner::new(
+            "",
+            Some(tr(Key::AgentTranscriptTruncated)),
+            crate::ui::BannerTone::Warning,
+            false,
+            Some(tr(Key::AgentDismissTooltip)),
+        );
+        truncated_ui.label.add_css_class("caption");
+        let truncated_banner = truncated_ui.root;
         truncated_banner.set_visible(false);
-        let weak_banner = truncated_banner.downgrade();
-        dismiss.connect_clicked(move |_| {
-            if let Some(b) = weak_banner.upgrade() {
-                b.set_visible(false);
-            }
-        });
-        error_box.append(&dismiss_err_btn);
+        if let Some(dismiss) = truncated_ui.dismiss_button {
+            let weak_banner = truncated_banner.downgrade();
+            dismiss.connect_clicked(move |_| {
+                if let Some(b) = weak_banner.upgrade() {
+                    b.set_visible(false);
+                }
+            });
+        }
         error_revealer.set_child(Some(&error_box));
 
         let scroll = gtk4::ScrolledWindow::builder()
@@ -212,26 +207,18 @@ impl AgentPanel {
         messages_box.set_vexpand(true);
         messages_box.set_valign(gtk4::Align::Fill);
 
-        let welcome_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        welcome_box.add_css_class("hortus-agent-welcome");
+        let welcome_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         welcome_box.set_vexpand(true);
         welcome_box.set_valign(gtk4::Align::Center);
         welcome_box.set_halign(gtk4::Align::Center);
-
-        let welcome_icon = gtk4::Image::from_icon_name("system-run-symbolic");
-        welcome_icon.set_pixel_size(28);
-        welcome_icon.set_opacity(0.34);
-
-        let welcome_label = gtk4::Label::new(Some(tr(Key::AgentPanelWelcomeHint)));
-        welcome_label.add_css_class("dim-label");
-        welcome_label.set_wrap(true);
-        welcome_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        welcome_label.set_justify(gtk4::Justification::Center);
-        welcome_label.set_max_width_chars(28);
-        welcome_label.set_halign(gtk4::Align::Center);
-
-        welcome_box.append(&welcome_icon);
-        welcome_box.append(&welcome_label);
+        let welcome_status = crate::ui::build_empty_status_page(
+            Some("system-run-symbolic"),
+            "",
+            Some(tr(Key::AgentPanelWelcomeHint)),
+            None::<&gtk4::Widget>,
+            Some("hortus-agent-welcome"),
+        );
+        welcome_box.append(&welcome_status);
         messages_box.append(&welcome_box);
         scroll.set_child(Some(&messages_box));
 
@@ -512,10 +499,14 @@ impl AgentPanel {
             status_box,
             status_dot,
             phase_hint,
+            #[cfg(test)]
             topbar_actions,
+            #[cfg(test)]
             more_btn,
             more_popover: more_popover.clone(),
+            #[cfg(test)]
             menu_changes_btn: menu_changes_btn.clone(),
+            #[cfg(test)]
             menu_settings_btn: menu_settings_btn.clone(),
             error_revealer,
             error_label,
@@ -546,12 +537,14 @@ impl AgentPanel {
             combined_mt_menu_box,
             combined_mt_refresh_sep: combined_mt_refresh_sep.clone(),
             combined_mt_refresh_btn: combined_mt_refresh_btn.clone(),
+            #[cfg(test)]
             attach_btn,
             attach_popover: attach_popover.clone(),
             add_note_btn,
             add_note_tag,
             add_selection_btn,
             context_chips_flow,
+            #[cfg(test)]
             input_scroll,
             input_view,
             placeholder_label,
@@ -568,6 +561,7 @@ impl AgentPanel {
             perm_readonly_btn,
             perm_readonly_check,
             send_stop_btn,
+            #[cfg(test)]
             history_btn,
             history_popover,
             auto_scroll: Cell::new(true),

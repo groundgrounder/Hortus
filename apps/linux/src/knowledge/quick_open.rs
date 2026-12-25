@@ -63,13 +63,15 @@ impl Default for QuickOpen {
 impl QuickOpen {
     pub fn new() -> Self {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        let entry = gtk4::SearchEntry::builder()
-            .placeholder_text(crate::i18n::tr(crate::i18n::Key::QuickOpenPlaceholder))
-            .margin_top(10)
-            .margin_bottom(8)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
+        let entry = crate::ui::build_filter_entry(
+            crate::i18n::tr(crate::i18n::Key::QuickOpenPlaceholder),
+            crate::i18n::tr(crate::i18n::Key::QuickOpenPlaceholder),
+            None,
+        );
+        entry.set_margin_top(10);
+        entry.set_margin_bottom(8);
+        entry.set_margin_start(12);
+        entry.set_margin_end(12);
         let list = gtk4::ListBox::new();
         list.add_css_class("hortus-quick-open-list");
         list.set_selection_mode(gtk4::SelectionMode::Single);

@@ -239,9 +239,16 @@ impl WindowBridge for WindowInnerBridge {
 
 impl WindowInner {
     pub fn is_automation_mode(&self) -> bool {
-        self.options.has_automation_mode()
-            || self.state.borrow().automation_mode
-            || crate::services::ui_prefs::is_process_automation_mode()
+        #[cfg(any(test, feature = "automation"))]
+        {
+            self.options.has_automation_mode()
+                || self.state.borrow().automation_mode
+                || crate::services::ui_prefs::is_process_automation_mode()
+        }
+        #[cfg(not(any(test, feature = "automation")))]
+        {
+            false
+        }
     }
 
     pub fn build_session_entry(&self) -> Option<WindowSessionEntry> {
@@ -351,9 +358,12 @@ impl WindowInner {
             ..Default::default()
         };
         let win = HortusWindow::new_with_services(&app, opts, services);
+        #[cfg(any(test, feature = "automation"))]
         if parent_automation {
             win.inner.state.borrow_mut().automation_mode = true;
         }
+        #[cfg(not(any(test, feature = "automation")))]
+        let _ = parent_automation;
         win.present();
         self.persist_window_session();
         Some(win)

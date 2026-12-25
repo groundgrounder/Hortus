@@ -33,6 +33,7 @@ struct SearchState {
     pending: bool,
     dirty: bool,
     on_open: Option<OpenNoteCallback>,
+    #[cfg(feature = "automation")]
     group_buttons: Vec<gtk4::Button>,
 }
 
@@ -72,10 +73,12 @@ impl SearchPanel {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         header.add_css_class("hortus-panel-header");
-        let entry = gtk4::SearchEntry::builder()
-            .placeholder_text(tr(Key::SearchPlaceholder))
-            .hexpand(true)
-            .build();
+        let entry = crate::ui::build_filter_entry(
+            tr(Key::SearchPlaceholder),
+            tr(Key::SearchPlaceholder),
+            None,
+        );
+        entry.set_hexpand(true);
         header.append(&entry);
 
         let status = gtk4::Label::new(Some(tr(Key::SearchPrompt)));
@@ -128,6 +131,7 @@ impl SearchPanel {
             st.handle = Some(handle);
             st.pending = false;
             st.dirty = false;
+            #[cfg(feature = "automation")]
             st.group_buttons.clear();
             st.last_results = Rc::new(Vec::new());
             st.groups = 0;
@@ -261,6 +265,7 @@ impl SearchPanel {
             clear_box(&inner.list);
             inner.status.set_label(tr(Key::SearchPrompt));
             let mut st = inner.state.borrow_mut();
+            #[cfg(feature = "automation")]
             st.group_buttons.clear();
             st.last_results = Rc::new(Vec::new());
             st.groups = 0;
@@ -333,6 +338,7 @@ impl SearchPanel {
 
     fn render_search_results(inner: &Rc<SearchPanelInner>, query: &str, results: &[SearchResult]) {
         clear_box(&inner.list);
+        #[cfg(feature = "automation")]
         inner.state.borrow_mut().group_buttons.clear();
         let total: usize = results.iter().map(|r| r.matches.len()).sum();
         let total_count: u64 = results.iter().map(|r| u64::from(r.count)).sum();
@@ -373,6 +379,7 @@ impl SearchPanel {
                     cb(path.clone(), Some(start));
                 }
             });
+            #[cfg(feature = "automation")]
             inner
                 .state
                 .borrow_mut()

@@ -116,10 +116,14 @@ impl WindowInner {
             .services
             .as_ref()
             .map(|s| Arc::clone(&s.core));
-        let digests = if crate::services::ui_prefs::should_block_automation_config_write(
+        #[cfg(any(test, feature = "automation"))]
+        let block_write = crate::services::ui_prefs::should_block_automation_config_write(
             self.is_automation_mode(),
             core.as_deref(),
-        ) {
+        );
+        #[cfg(not(any(test, feature = "automation")))]
+        let block_write = false;
+        let digests = if block_write {
             None
         } else if let Some(core) = core {
             crate::services::ui_prefs::save_color_scheme_with_digests(&core, choice).ok()

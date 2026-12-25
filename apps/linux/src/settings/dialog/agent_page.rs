@@ -1721,7 +1721,10 @@ impl SettingsDialog {
             st.suppress_probe = true;
             st.suppress_profile_sync = true;
             st.suppress_api_provider = true;
-            st.last_probe = None;
+            #[cfg(any(test, feature = "automation"))]
+            {
+                st.last_probe = None;
+            }
         }
         inner.profile_name_entry.set_text("");
         Self::set_selected_protocol_index(inner, 0);

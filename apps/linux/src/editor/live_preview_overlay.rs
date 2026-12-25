@@ -393,10 +393,10 @@ pub(crate) fn sample_live_preview_overlay_cache(
                         cache.callout_cards.push(prev);
                     }
                     let prev_is_same =
-                        line_idx > 0 && line_matches_quote_kind(buffer, runs, line_idx - 1, false);
+                        line_idx > 0 && line_is_plain_quote(buffer, runs, line_idx - 1);
                     let next_is_same = line_idx + 1 < total_lines
                         && !line_has_callout_header(buffer, runs, line_idx + 1)
-                        && line_matches_quote_kind(buffer, runs, line_idx + 1, false);
+                        && line_is_plain_quote(buffer, runs, line_idx + 1);
                     cache.quotes.push(CachedQuoteBar {
                         y_top_buf,
                         line_h,
@@ -774,11 +774,10 @@ pub(crate) fn draw_live_preview_overlay_cached(
     true
 }
 
-fn line_matches_quote_kind(
+fn line_is_plain_quote(
     buffer: &gtk4::TextBuffer,
     runs: &[(usize, usize, u32)],
     line_idx: usize,
-    want_callout: bool,
 ) -> bool {
     let Some(start_iter) = buffer.iter_at_line(line_idx as i32) else {
         return false;
@@ -792,11 +791,7 @@ fn line_matches_quote_kind(
     let is_callout = line_runs
         .iter()
         .any(|&(_, _, m)| (m & (MASK_CALLOUT | MASK_CALLOUT_BLOCK)) != 0);
-    if want_callout {
-        is_callout
-    } else {
-        !is_callout && line_is_quote_like(buffer, runs, line_idx)
-    }
+    !is_callout && line_is_quote_like(buffer, runs, line_idx)
 }
 
 /// 判断两个 `cursor_locations` 矩形是否位于同一视觉行（容忍行内代码 `scale=0.94` 与自定义正文字体之间 1-4px 的基线/顶边高度差）。

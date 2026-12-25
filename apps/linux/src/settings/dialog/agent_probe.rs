@@ -37,7 +37,10 @@ impl SettingsDialog {
             st.probe_gen = st.probe_gen.wrapping_add(1);
             st.conn_testing = false;
             st.conn_result = None;
-            st.last_probe = None;
+            #[cfg(any(test, feature = "automation"))]
+            {
+                st.last_probe = None;
+            }
         }
         Self::sync_conn_test_ui(inner);
     }
@@ -433,7 +436,10 @@ impl SettingsDialog {
         };
         let Some(target_profile_id) = target_profile_id else {
             inner.probe_row.set_visible(false);
-            inner.state.borrow_mut().last_probe = None;
+            #[cfg(any(test, feature = "automation"))]
+            {
+                inner.state.borrow_mut().last_probe = None;
+            }
             return;
         };
         let command = inner.command_entry.text().to_string();
@@ -465,7 +471,10 @@ impl SettingsDialog {
                 executable: status.executable,
                 error: status.error,
             });
-            this.state.borrow_mut().last_probe = Some(Arc::clone(&status_arc));
+            #[cfg(any(test, feature = "automation"))]
+            {
+                this.state.borrow_mut().last_probe = Some(Arc::clone(&status_arc));
+            }
             this.probe_row.set_visible(true);
             if status_arc.available {
                 this.probe_icon

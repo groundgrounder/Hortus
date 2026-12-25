@@ -99,8 +99,19 @@ impl EditOffsets {
             Self::extend_points(&mut self.points, text, TextOffset::default());
             self.byte_len = text.len();
         }
-        let idx = self.points.partition_point(|at| at.chars <= chars) - 1;
-        let mut offset = self.points[idx];
+        self.at_existing(text, chars)
+    }
+
+    pub(crate) fn at_existing(&self, text: &str, chars: usize) -> Option<TextOffset> {
+        let idx = if !self.points.is_empty() && self.byte_len == text.len() {
+            self.points.partition_point(|at| at.chars <= chars)
+        } else {
+            return None;
+        };
+        if idx == 0 {
+            return None;
+        }
+        let mut offset = self.points[idx - 1];
         for ch in text[offset.byte..].chars().take(chars - offset.chars) {
             offset.byte += ch.len_utf8();
             offset.utf16 += ch.len_utf16();
@@ -179,13 +190,6 @@ impl Utf16Mapper {
 
     pub fn char_len(&self) -> usize {
         self.utf16_offsets.len().saturating_sub(1)
-    }
-
-    pub fn utf16_at(&self, char_index: usize) -> usize {
-        self.utf16_offsets
-            .get(char_index)
-            .copied()
-            .unwrap_or_else(|| *self.utf16_offsets.last().unwrap_or(&0))
     }
 
     pub fn char_to_utf16(&self, char_index: usize) -> usize {

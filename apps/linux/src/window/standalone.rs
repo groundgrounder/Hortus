@@ -868,6 +868,7 @@ impl WindowInner {
                 ..Default::default()
             };
             let win = HortusWindow::new_with_services(&app, opts, Some(services));
+            #[cfg(any(test, feature = "automation"))]
             if self.is_automation_mode() {
                 win.inner.state.borrow_mut().automation_mode = true;
             }

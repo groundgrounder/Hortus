@@ -335,14 +335,14 @@ pub(super) struct AgentPanelInner {
     status_box: gtk4::Box,
     status_dot: gtk4::Box,
     phase_hint: gtk4::Label,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     topbar_actions: gtk4::Box,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     more_btn: gtk4::MenuButton,
     more_popover: gtk4::Popover,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     menu_changes_btn: gtk4::Button,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     menu_settings_btn: gtk4::Button,
     error_revealer: gtk4::Revealer,
     error_label: gtk4::Label,
@@ -373,14 +373,14 @@ pub(super) struct AgentPanelInner {
     combined_mt_menu_box: gtk4::Box,
     combined_mt_refresh_sep: gtk4::Separator,
     combined_mt_refresh_btn: gtk4::Button,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     attach_btn: gtk4::MenuButton,
     attach_popover: gtk4::Popover,
     add_note_btn: gtk4::Button,
     add_note_tag: gtk4::Label,
     add_selection_btn: gtk4::Button,
     context_chips_flow: gtk4::FlowBox,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     input_scroll: gtk4::ScrolledWindow,
     input_view: gtk4::TextView,
     placeholder_label: gtk4::Label,
@@ -397,7 +397,7 @@ pub(super) struct AgentPanelInner {
     perm_readonly_btn: gtk4::Button,
     perm_readonly_check: gtk4::Image,
     send_stop_btn: gtk4::Button,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     history_btn: gtk4::MenuButton,
     history_popover: HistoryPopover,
     auto_scroll: Cell<bool>,

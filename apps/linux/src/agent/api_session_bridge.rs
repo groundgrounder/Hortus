@@ -83,14 +83,6 @@ impl PanelProfile {
             Self::Api(_) => None,
         }
     }
-
-    #[allow(dead_code)]
-    pub fn as_api(&self) -> Option<&ApiAgentProfile> {
-        match self {
-            Self::Cli(_) => None,
-            Self::Api(p) => Some(p),
-        }
-    }
 }
 
 pub fn api_adapter_str(format: &str) -> &'static str {
@@ -117,11 +109,6 @@ pub fn normalize_panel_adapter(raw: Option<&str>) -> Option<&'static str> {
         Some("anthropic") => Some("anthropic"),
         _ => None,
     }
-}
-
-#[allow(dead_code)]
-pub fn is_api_adapter(raw: Option<&str>) -> bool {
-    matches!(normalize_panel_adapter(raw), Some("openai" | "anthropic"))
 }
 
 /// 比较同 ID API 配置档的连接字段变化，返回 `(any_conn_changed, endpoint_changed)`。

@@ -5,7 +5,7 @@
 //! 反向链接面板：`handle.backlinks()` 移至 `gio::spawn_blocking` 异步执行，弱引用解环（C-06）。
 
 use crate::i18n::{Key, fmt1, fmt2, tr};
-use crate::knowledge::widgets::{OpenNoteCallback, clear_box, dim_label, panel_scroll};
+use crate::knowledge::widgets::{OpenNoteCallback, clear_box, panel_scroll};
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -24,6 +24,7 @@ struct BacklinksState {
     loading: bool,
     dirty: bool,
     on_open: Option<OpenNoteCallback>,
+    #[cfg(feature = "automation")]
     row_buttons: Vec<(String, u64, gtk4::Button)>,
 }
 
@@ -107,6 +108,7 @@ impl BacklinksPanel {
             st.dirty = true;
             st.loading = false;
             st.rows = 0;
+            #[cfg(feature = "automation")]
             st.row_buttons.clear();
         }
         clear_box(&self.inner.list);
@@ -165,6 +167,7 @@ impl BacklinksPanel {
             st.updates += 1;
             st.generation = st.generation.wrapping_add(1);
             if !same_path {
+                #[cfg(feature = "automation")]
                 st.row_buttons.clear();
                 st.rows = 0;
             }
@@ -203,6 +206,7 @@ impl BacklinksPanel {
                 }
                 st.loading = false;
                 st.rows = links.len();
+                #[cfg(feature = "automation")]
                 st.row_buttons.clear();
             }
             clear_box(&inner.list);
@@ -210,11 +214,14 @@ impl BacklinksPanel {
                 .title
                 .set_label(&fmt2(Key::BacklinksCount, &path, links.len()));
             if links.is_empty() {
-                inner.list.append(&dim_label(tr(Key::BacklinksEmpty)));
+                inner.list.append(&crate::ui::build_compact_empty_hint(tr(
+                    Key::BacklinksEmpty,
+                )));
                 return;
             }
             for link in &links {
                 let button = Self::render_row(&inner, link);
+                #[cfg(feature = "automation")]
                 inner.state.borrow_mut().row_buttons.push((
                     link.source.clone(),
                     link.start_utf16,

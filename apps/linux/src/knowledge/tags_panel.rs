@@ -5,7 +5,7 @@
 //! 层级标签浏览面板：`handle.tags()` 与 `notes_with_tag()` 均移至 `gio::spawn_blocking` 异步执行，弱引用解环（C-06）。
 
 use crate::i18n::{Key, fmt1, fmt2, tr};
-use crate::knowledge::widgets::{OpenNoteCallback, clear_box, dim_label, entry_row, panel_scroll};
+use crate::knowledge::widgets::{OpenNoteCallback, clear_box, entry_row, panel_scroll};
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -31,7 +31,9 @@ struct TagsState {
     loading_tags: bool,
     loading_notes: bool,
     dirty: bool,
+    #[cfg(any(test, feature = "automation"))]
     tag_buttons: Vec<(String, gtk4::Button)>,
+    #[cfg(feature = "automation")]
     note_buttons: Vec<(String, gtk4::Button)>,
 }
 
@@ -124,7 +126,9 @@ impl TagsPanel {
             st.loading_tags = false;
             st.loading_notes = false;
             st.dirty = false;
+            #[cfg(any(test, feature = "automation"))]
             st.tag_buttons.clear();
+            #[cfg(feature = "automation")]
             st.note_buttons.clear();
             st.visible_tags = 0;
             st.visible_notes = 0;
@@ -344,9 +348,11 @@ impl TagsPanel {
             )
         };
         clear_box(&inner.list);
+        #[cfg(any(test, feature = "automation"))]
         {
             let mut st = inner.state.borrow_mut();
             st.tag_buttons.clear();
+            #[cfg(feature = "automation")]
             st.note_buttons.clear();
         }
         let filter_lower = filter.trim().trim_start_matches('#').to_lowercase();
@@ -364,7 +370,9 @@ impl TagsPanel {
             } else {
                 tr(Key::TagsNoMatch)
             };
-            inner.list.append(&dim_label(text));
+            inner
+                .list
+                .append(&crate::ui::build_compact_empty_hint(text));
             let mut st = inner.state.borrow_mut();
             st.visible_tags = 0;
             st.visible_notes = 0;
@@ -395,6 +403,7 @@ impl TagsPanel {
                     btn.add_css_class("hortus-tag-chip-selected-hc");
                 }
             }
+            #[cfg(any(test, feature = "automation"))]
             let selected_tag = tag.0.clone();
             let selected_tag_cb = tag.0.clone();
             let weak = Rc::downgrade(inner);
@@ -420,6 +429,7 @@ impl TagsPanel {
                     Self::render(&inner);
                 }
             });
+            #[cfg(any(test, feature = "automation"))]
             inner
                 .state
                 .borrow_mut()
@@ -449,6 +459,7 @@ impl TagsPanel {
                                 cb(path.clone(), None);
                             }
                         });
+                        #[cfg(feature = "automation")]
                         inner
                             .state
                             .borrow_mut()
@@ -457,10 +468,14 @@ impl TagsPanel {
                         inner.list.append(&open_btn);
                     }
                     if visible_notes == 0 {
-                        inner.list.append(&dim_label(tr(Key::TagsNoNotes)));
+                        inner
+                            .list
+                            .append(&crate::ui::build_compact_empty_hint(tr(Key::TagsNoNotes)));
                     }
                 } else if loading_notes {
-                    inner.list.append(&dim_label(tr(Key::TagsLoadingNotes)));
+                    inner.list.append(&crate::ui::build_compact_empty_hint(tr(
+                        Key::TagsLoadingNotes,
+                    )));
                 }
             }
         }

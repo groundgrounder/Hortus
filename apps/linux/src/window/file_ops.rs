@@ -520,10 +520,13 @@ impl WindowInner {
             let msg = crate::i18n::tr(crate::i18n::Key::ToastRenameTargetOpen);
             {
                 let mut st = self.state.borrow_mut();
-                st.last_file_op = Some(serde_json::json!({
-                    "op": "rename",
-                    "error": "rename.target_open",
-                }));
+                #[cfg(any(test, feature = "automation"))]
+                {
+                    st.last_file_op = Some(serde_json::json!({
+                        "op": "rename",
+                        "error": "rename.target_open",
+                    }));
+                }
                 st.last_alert = Some(msg.into());
             }
             self.show_toast(msg);
@@ -726,17 +729,20 @@ impl WindowInner {
                     win.sync_prepared_close_updates(&saved_updates, open_gen, &vault_root);
                     win.unlock_file_op_tabs(&frozen_tab_ids);
                     let moved_tabs = win.apply_renamed_tab_mappings(&moved);
-                    win.state.borrow_mut().last_file_op = Some(serde_json::json!({
-                        "op": "rename",
-                        "old": old_path,
-                        "new": entry.path,
-                        "is_dir": is_dir,
-                        "update_links": update_links,
-                        "updated_notes": updated_notes,
-                        "rewrites": rewrites,
-                        "link_error": link_error,
-                        "moved_tabs": moved_tabs.iter().map(|(_, new)| new.clone()).collect::<Vec<_>>(),
-                    }));
+                    #[cfg(any(test, feature = "automation"))]
+                    {
+                        win.state.borrow_mut().last_file_op = Some(serde_json::json!({
+                            "op": "rename",
+                            "old": old_path,
+                            "new": entry.path,
+                            "is_dir": is_dir,
+                            "update_links": update_links,
+                            "updated_notes": updated_notes,
+                            "rewrites": rewrites,
+                            "link_error": link_error,
+                            "moved_tabs": moved_tabs.iter().map(|(_, new)| new.clone()).collect::<Vec<_>>(),
+                        }));
+                    }
                     if let Some(ref err) = link_error {
                         win.show_toast(&short_error(
                             crate::i18n::tr(crate::i18n::Key::ErrRenameLinksFailed),
@@ -773,10 +779,13 @@ impl WindowInner {
                 Ok(Err((err, saved_updates))) => {
                     win.sync_prepared_close_updates(&saved_updates, open_gen, &vault_root);
                     win.unlock_file_op_tabs(&frozen_tab_ids);
-                    win.state.borrow_mut().last_file_op = Some(serde_json::json!({
-                        "op": "rename",
-                        "error": err,
-                    }));
+                    #[cfg(any(test, feature = "automation"))]
+                    {
+                        win.state.borrow_mut().last_file_op = Some(serde_json::json!({
+                            "op": "rename",
+                            "error": err,
+                        }));
+                    }
                     if err.starts_with("rename.unsaved:") {
                         let msg = crate::i18n::tr(crate::i18n::Key::ToastRenameCancelledUnsaved);
                         win.show_toast(msg);
@@ -1047,10 +1056,13 @@ impl WindowInner {
                 Ok(Err((err, saved_updates))) => {
                     win.sync_prepared_close_updates(&saved_updates, open_gen, &vault_root);
                     win.unlock_file_op_tabs(&frozen_tab_ids);
-                    win.state.borrow_mut().last_file_op = Some(serde_json::json!({
-                        "op": "trash",
-                        "error": err,
-                    }));
+                    #[cfg(any(test, feature = "automation"))]
+                    {
+                        win.state.borrow_mut().last_file_op = Some(serde_json::json!({
+                            "op": "trash",
+                            "error": err,
+                        }));
+                    }
                     if err.starts_with("trash.unsaved:") {
                         let msg = crate::i18n::tr(crate::i18n::Key::ToastTrashCancelledUnsaved);
                         win.show_toast(msg);
