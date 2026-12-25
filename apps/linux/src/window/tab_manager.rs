@@ -471,16 +471,16 @@ impl WindowInner {
         content_stack.add_named(&edit_pane, Some("edit"));
         content_stack.set_visible_child_name("reading");
 
-        let notice_label = gtk4::Label::new(None);
-        notice_label.set_wrap(true);
-        notice_label.set_xalign(0.0);
-        notice_label.set_hexpand(true);
-        let notice_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        notice_actions.set_halign(gtk4::Align::Start);
-        let notice_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        notice_row.add_css_class("hortus-notice");
-        notice_row.append(&notice_label);
-        notice_row.append(&notice_actions);
+        let notice_banner = crate::ui::InlineBanner::new(
+            "hortus-notice",
+            None,
+            crate::ui::BannerTone::Neutral,
+            false,
+            None,
+        );
+        let notice_row = notice_banner.root;
+        let notice_label = notice_banner.label;
+        let notice_actions = notice_banner.actions;
         let notice = gtk4::Revealer::builder()
             .transition_type(gtk4::RevealerTransitionType::SlideDown)
             .reveal_child(false)

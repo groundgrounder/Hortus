@@ -19,6 +19,7 @@ mod settings;
 mod terminal;
 #[cfg(test)]
 mod test_support;
+mod ui;
 mod window;
 
 use crate::core::{APP_ID, CliOptions};
@@ -53,6 +54,7 @@ fn main() -> std::process::ExitCode {
         eprintln!("hortus-gtk: {err}");
         return std::process::ExitCode::from(2);
     }
+    #[cfg(any(test, feature = "automation"))]
     if options.has_automation_mode() {
         services::ui_prefs::mark_process_automation_mode();
     }

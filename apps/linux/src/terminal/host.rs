@@ -729,11 +729,15 @@ impl TerminalHost {
         }
         vte.add_controller(focus_ctrl);
 
-        let status_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        status_bar.add_css_class("hortus-terminal-status");
-        let status_label = gtk4::Label::new(Some(""));
-        status_label.set_xalign(0.0);
-        status_label.set_hexpand(true);
+        let status_banner = crate::ui::InlineBanner::new(
+            "hortus-terminal-status",
+            Some(""),
+            crate::ui::BannerTone::Neutral,
+            false,
+            None,
+        );
+        let status_bar = status_banner.root;
+        let status_label = status_banner.label;
         status_label.add_css_class("caption");
         let restart_btn =
             gtk4::Button::with_label(crate::i18n::tr(crate::i18n::Key::TermRestartBtn));
@@ -742,9 +746,8 @@ impl TerminalHost {
         let close_btn = gtk4::Button::with_label(crate::i18n::tr(crate::i18n::Key::BtnCloseTab));
         close_btn.add_css_class("flat");
         close_btn.add_css_class("caption");
-        status_bar.append(&status_label);
-        status_bar.append(&restart_btn);
-        status_bar.append(&close_btn);
+        status_banner.actions.append(&restart_btn);
+        status_banner.actions.append(&close_btn);
         status_bar.set_visible(false);
 
         let viewport = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);

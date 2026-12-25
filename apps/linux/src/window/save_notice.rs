@@ -36,20 +36,31 @@ impl WindowInner {
                 .to_string();
             (tab.page.clone(), base, edit.dirty, edit.issue)
         };
-        let mut title = base;
-        if dirty {
-            title = format!("● {title}");
-        }
-        if matches!(
+        let has_issue = matches!(
             issue,
             Some(DocumentIssue::Conflict | DocumentIssue::Missing | DocumentIssue::SaveFailed)
-        ) {
-            title = format!("{title} !");
+        );
+        page.set_title(&base);
+        page.set_needs_attention(has_issue);
+        if has_issue {
+            let icon = gio::ThemedIcon::new("dialog-warning-symbolic");
+            page.set_indicator_icon(Some(&icon));
+        } else if dirty {
+            let icon = gio::ThemedIcon::new("media-record-symbolic");
+            page.set_indicator_icon(Some(&icon));
+        } else {
+            page.set_indicator_icon(None::<&gio::Icon>);
         }
-        page.set_title(&title);
         if self.is_standalone() {
-            self.window_title.set_title(&title);
-            self.window.set_title(Some(&title));
+            let mut win_title = base;
+            if dirty {
+                win_title = format!("● {win_title}");
+            }
+            if has_issue {
+                win_title = format!("{win_title} !");
+            }
+            self.window_title.set_title(&win_title);
+            self.window.set_title(Some(&win_title));
         }
     }
 

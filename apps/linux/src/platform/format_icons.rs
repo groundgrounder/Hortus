@@ -2,13 +2,18 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! 底部格式工具栏专属 16×16 原生 `SymbolicPaintable` 矢量符号（与 `platform/icons.rs` 同族）。
-//! 全部图标以 Cairo 矢量绘制，自动跟随浅色、深色、高对比度、激活态与禁用态主题前景色。
+//! 底部格式工具栏专属 16×16 原生 GSK `SymbolicPaintable` 矢量符号（与 `platform/icons.rs` 同源）。
+//! 全部图标通过 `gsk::PathBuilder` / `gtk4::Snapshot` 矢量绘制并复用主题失效监听，
+//! 自动跟随浅色、深色、高对比度、激活态与禁用态主题前景色。
 
-use gtk4::cairo::{LineCap, LineJoin};
+use crate::platform::icons::{
+    bind_paintable_theme_invalidation, fallback_symbolic_fg, resolve_symbolic_fg,
+};
+use crate::platform::style::with_alpha;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::graphene;
+use gtk4::gsk;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use hortus_ffi::MarkdownFormatAction;
@@ -73,24 +78,57 @@ impl FormatIconKind {
     }
 }
 
-fn draw_rounded_rect(cr: &gtk4::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    let r = r.min(w * 0.5).min(h * 0.5);
-    let pi = std::f64::consts::PI;
-    cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -pi * 0.5, 0.0);
-    cr.arc(x + w - r, y + h - r, r, 0.0, pi * 0.5);
-    cr.arc(x + r, y + h - r, r, pi * 0.5, pi);
-    cr.arc(x + r, y + r, r, pi, pi * 1.5);
-    cr.close_path();
+fn make_stroke(width: f32) -> gsk::Stroke {
+    let stroke = gsk::Stroke::new(width);
+    stroke.set_line_cap(gsk::LineCap::Round);
+    stroke.set_line_join(gsk::LineJoin::Round);
+    stroke
 }
 
-fn set_rgba(cr: &gtk4::cairo::Context, fg: gdk::RGBA, alpha_mul: f64) {
-    cr.set_source_rgba(
-        f64::from(fg.red()),
-        f64::from(fg.green()),
-        f64::from(fg.blue()),
-        f64::from(fg.alpha()) * alpha_mul,
-    );
+fn add_rounded_rect(builder: &gsk::PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let rr =
+        gsk::RoundedRect::from_rect(graphene::Rect::new(x, y, w, h), r.min(w * 0.5).min(h * 0.5));
+    builder.add_rounded_rect(&rr);
+}
+
+fn stroke_path(snapshot: &gtk4::Snapshot, builder: gsk::PathBuilder, width: f32, fg: &gdk::RGBA) {
+    let path = builder.to_path();
+    snapshot.append_stroke(&path, &make_stroke(width), fg);
+}
+
+fn fill_path(snapshot: &gtk4::Snapshot, builder: gsk::PathBuilder, fg: &gdk::RGBA) {
+    let path = builder.to_path();
+    snapshot.append_fill(&path, gsk::FillRule::Winding, fg);
+}
+
+fn fill_rounded_rect(
+    snapshot: &gtk4::Snapshot,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    color: &gdk::RGBA,
+) {
+    let b = gsk::PathBuilder::new();
+    add_rounded_rect(&b, x, y, w, h, r);
+    fill_path(snapshot, b, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rounded_rect(
+    snapshot: &gtk4::Snapshot,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    stroke_w: f32,
+    color: &gdk::RGBA,
+) {
+    let b = gsk::PathBuilder::new();
+    add_rounded_rect(&b, x, y, w, h, r);
+    stroke_path(snapshot, b, stroke_w, color);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -107,404 +145,308 @@ fn draw_format_icon(
     let Some(snapshot) = snapshot.downcast_ref::<gtk4::Snapshot>() else {
         return;
     };
-    let cr = snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, width as f32, height as f32));
-    let _ = cr.save();
-    cr.scale(width / 16.0, height / 16.0);
-    set_rgba(&cr, fg, 1.0);
-    cr.set_line_cap(LineCap::Round);
-    cr.set_line_join(LineJoin::Round);
+    snapshot.save();
+    snapshot.scale((width / 16.0) as f32, (height / 16.0) as f32);
 
     match kind {
         FormatIconKind::Paragraph => {
-            // Crisp T body-text glyph
-            cr.set_line_width(1.65);
-            cr.move_to(3.2, 3.4);
-            cr.line_to(12.8, 3.4);
-            let _ = cr.stroke();
-            cr.move_to(8.0, 3.4);
-            cr.line_to(8.0, 12.8);
-            let _ = cr.stroke();
-            cr.set_line_width(1.4);
-            cr.move_to(5.8, 12.8);
-            cr.line_to(10.2, 12.8);
-            let _ = cr.stroke();
+            let top = gsk::PathBuilder::new();
+            top.move_to(3.2, 3.4);
+            top.line_to(12.8, 3.4);
+            top.move_to(8.0, 3.4);
+            top.line_to(8.0, 12.8);
+            stroke_path(snapshot, top, 1.65, &fg);
+
+            let base = gsk::PathBuilder::new();
+            base.move_to(5.8, 12.8);
+            base.line_to(10.2, 12.8);
+            stroke_path(snapshot, base, 1.4, &fg);
         }
         FormatIconKind::Bold => {
-            // Geometric bold B
-            cr.set_line_width(2.0);
-            cr.move_to(4.2, 2.8);
-            cr.line_to(4.2, 13.2);
-            let _ = cr.stroke();
-
-            cr.move_to(4.2, 2.8);
-            cr.line_to(8.6, 2.8);
-            cr.curve_to(11.4, 2.8, 11.4, 7.6, 8.6, 7.6);
-            cr.line_to(4.2, 7.6);
-            let _ = cr.stroke();
-
-            cr.move_to(4.2, 7.6);
-            cr.line_to(9.2, 7.6);
-            cr.curve_to(12.2, 7.6, 12.2, 13.2, 9.2, 13.2);
-            cr.line_to(4.2, 13.2);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            b.move_to(4.2, 2.8);
+            b.line_to(4.2, 13.2);
+            b.move_to(4.2, 2.8);
+            b.line_to(8.6, 2.8);
+            b.cubic_to(11.4, 2.8, 11.4, 7.6, 8.6, 7.6);
+            b.line_to(4.2, 7.6);
+            b.line_to(9.2, 7.6);
+            b.cubic_to(12.2, 7.6, 12.2, 13.2, 9.2, 13.2);
+            b.line_to(4.2, 13.2);
+            stroke_path(snapshot, b, 2.0, &fg);
         }
         FormatIconKind::Italic => {
-            // Slanted I with clean top and bottom serifs
-            cr.set_line_width(1.65);
-            cr.move_to(6.2, 3.0);
-            cr.line_to(11.6, 3.0);
-            let _ = cr.stroke();
-
-            cr.move_to(9.0, 3.0);
-            cr.line_to(6.8, 13.0);
-            let _ = cr.stroke();
-
-            cr.move_to(4.4, 13.0);
-            cr.line_to(9.8, 13.0);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            b.move_to(6.2, 3.0);
+            b.line_to(11.6, 3.0);
+            b.move_to(9.0, 3.0);
+            b.line_to(6.8, 13.0);
+            b.move_to(4.4, 13.0);
+            b.line_to(9.8, 13.0);
+            stroke_path(snapshot, b, 1.65, &fg);
         }
         FormatIconKind::Strikethrough => {
-            // S glyph crossed by crisp horizontal strike bar
-            cr.set_line_width(1.55);
-            cr.move_to(11.2, 4.6);
-            cr.curve_to(10.8, 3.0, 9.2, 2.5, 7.6, 2.6);
-            cr.curve_to(5.5, 2.7, 4.6, 4.0, 5.0, 5.5);
-            cr.curve_to(5.2, 6.2, 5.9, 6.8, 7.0, 7.2);
-            let _ = cr.stroke();
+            let s = gsk::PathBuilder::new();
+            s.move_to(11.2, 4.6);
+            s.cubic_to(10.8, 3.0, 9.2, 2.5, 7.6, 2.6);
+            s.cubic_to(5.5, 2.7, 4.6, 4.0, 5.0, 5.5);
+            s.cubic_to(5.2, 6.2, 5.9, 6.8, 7.0, 7.2);
+            s.move_to(9.3, 8.6);
+            s.cubic_to(10.8, 9.2, 11.4, 10.3, 11.0, 11.6);
+            s.cubic_to(10.5, 13.0, 8.9, 13.6, 7.2, 13.4);
+            s.cubic_to(5.6, 13.2, 4.7, 12.3, 4.6, 11.2);
+            stroke_path(snapshot, s, 1.55, &fg);
 
-            cr.move_to(9.3, 8.6);
-            cr.curve_to(10.8, 9.2, 11.4, 10.3, 11.0, 11.6);
-            cr.curve_to(10.5, 13.0, 8.9, 13.6, 7.2, 13.4);
-            cr.curve_to(5.6, 13.2, 4.7, 12.3, 4.6, 11.2);
-            let _ = cr.stroke();
-
-            cr.set_line_width(1.65);
-            cr.move_to(2.2, 8.0);
-            cr.line_to(13.8, 8.0);
-            let _ = cr.stroke();
+            let bar = gsk::PathBuilder::new();
+            bar.move_to(2.2, 8.0);
+            bar.line_to(13.8, 8.0);
+            stroke_path(snapshot, bar, 1.65, &fg);
         }
         FormatIconKind::Highlight => {
-            // Highlighter chisel marker + highlighted text strip
-            set_rgba(&cr, fg, 0.28);
-            draw_rounded_rect(&cr, 2.0, 11.4, 12.0, 2.8, 1.0);
-            let _ = cr.fill();
+            let soft = with_alpha(&fg, fg.alpha() * 0.28);
+            fill_rounded_rect(snapshot, 2.0, 11.4, 12.0, 2.8, 1.0, &soft);
 
-            set_rgba(&cr, fg, 1.0);
-            cr.set_line_width(1.45);
-            cr.move_to(4.2, 11.6);
-            cr.line_to(6.4, 9.4);
-            cr.line_to(11.6, 4.2);
-            cr.line_to(9.4, 2.0);
-            cr.line_to(4.2, 7.2);
-            cr.line_to(3.0, 10.4);
-            cr.close_path();
-            let _ = cr.stroke();
-
-            cr.move_to(6.0, 5.4);
-            cr.line_to(8.2, 7.6);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            b.move_to(4.2, 11.6);
+            b.line_to(6.4, 9.4);
+            b.line_to(11.6, 4.2);
+            b.line_to(9.4, 2.0);
+            b.line_to(4.2, 7.2);
+            b.line_to(3.0, 10.4);
+            b.close();
+            b.move_to(6.0, 5.4);
+            b.line_to(8.2, 7.6);
+            stroke_path(snapshot, b, 1.45, &fg);
         }
         FormatIconKind::InlineCode => {
-            // Compact < > chevrons
-            cr.set_line_width(1.6);
-            cr.move_to(6.0, 4.0);
-            cr.line_to(2.0, 8.0);
-            cr.line_to(6.0, 12.0);
-            let _ = cr.stroke();
-
-            cr.move_to(10.0, 4.0);
-            cr.line_to(14.0, 8.0);
-            cr.line_to(10.0, 12.0);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            b.move_to(6.0, 4.0);
+            b.line_to(2.0, 8.0);
+            b.line_to(6.0, 12.0);
+            b.move_to(10.0, 4.0);
+            b.line_to(14.0, 8.0);
+            b.line_to(10.0, 12.0);
+            stroke_path(snapshot, b, 1.6, &fg);
         }
         FormatIconKind::InlineMath => {
-            // Crisp `$x$` representation: `$` on left + italic `x` on right
-            cr.set_line_width(1.35);
-            // Vertical bar of `$`
-            cr.move_to(4.6, 2.3);
-            cr.line_to(4.6, 13.7);
-            let _ = cr.stroke();
-            // S curve of `$`
-            cr.move_to(6.6, 4.5);
-            cr.curve_to(6.2, 3.4, 4.8, 3.2, 3.7, 3.7);
-            cr.curve_to(2.5, 4.2, 2.5, 6.2, 4.0, 6.9);
-            cr.line_to(5.4, 7.6);
-            cr.curve_to(6.9, 8.3, 6.8, 10.7, 5.4, 11.4);
-            cr.curve_to(4.2, 12.0, 2.8, 11.5, 2.4, 10.4);
-            let _ = cr.stroke();
+            let dollar = gsk::PathBuilder::new();
+            dollar.move_to(4.6, 2.3);
+            dollar.line_to(4.6, 13.7);
+            dollar.move_to(6.6, 4.5);
+            dollar.cubic_to(6.2, 3.4, 4.8, 3.2, 3.7, 3.7);
+            dollar.cubic_to(2.5, 4.2, 2.5, 6.2, 4.0, 6.9);
+            dollar.line_to(5.4, 7.6);
+            dollar.cubic_to(6.9, 8.3, 6.8, 10.7, 5.4, 11.4);
+            dollar.cubic_to(4.2, 12.0, 2.8, 11.5, 2.4, 10.4);
+            stroke_path(snapshot, dollar, 1.35, &fg);
 
-            // Slanted `x`
-            cr.set_line_width(1.55);
-            cr.move_to(9.2, 6.0);
-            cr.line_to(13.6, 11.8);
-            let _ = cr.stroke();
-            cr.move_to(13.6, 6.0);
-            cr.line_to(9.2, 11.8);
-            let _ = cr.stroke();
+            let x = gsk::PathBuilder::new();
+            x.move_to(9.2, 6.0);
+            x.line_to(13.6, 11.8);
+            x.move_to(13.6, 6.0);
+            x.line_to(9.2, 11.8);
+            stroke_path(snapshot, x, 1.55, &fg);
         }
         FormatIconKind::Link => {
-            // Interlocking diagonal chain link
-            cr.set_line_width(1.55);
-            let _ = cr.save();
-            cr.translate(8.0, 8.0);
-            cr.rotate(-std::f64::consts::FRAC_PI_4);
-            draw_rounded_rect(&cr, -6.4, -2.5, 6.0, 5.0, 2.4);
-            let _ = cr.stroke();
-            draw_rounded_rect(&cr, 0.4, -2.5, 6.0, 5.0, 2.4);
-            let _ = cr.stroke();
-            cr.move_to(-2.2, 0.0);
-            cr.line_to(2.2, 0.0);
-            let _ = cr.stroke();
-            let _ = cr.restore();
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(8.0, 8.0));
+            snapshot.rotate(-45.0);
+            let b = gsk::PathBuilder::new();
+            add_rounded_rect(&b, -6.4, -2.5, 6.0, 5.0, 2.4);
+            add_rounded_rect(&b, 0.4, -2.5, 6.0, 5.0, 2.4);
+            b.move_to(-2.2, 0.0);
+            b.line_to(2.2, 0.0);
+            stroke_path(snapshot, b, 1.55, &fg);
+            snapshot.restore();
         }
         FormatIconKind::Wikilink => {
-            // Crisp `[[ ]]` double square brackets
-            cr.set_line_width(1.45);
-            // Outer left `[`
-            cr.move_to(4.2, 3.0);
-            cr.line_to(1.8, 3.0);
-            cr.line_to(1.8, 13.0);
-            cr.line_to(4.2, 13.0);
-            let _ = cr.stroke();
-            // Inner left `[`
-            cr.move_to(7.0, 3.0);
-            cr.line_to(4.8, 3.0);
-            cr.line_to(4.8, 13.0);
-            cr.line_to(7.0, 13.0);
-            let _ = cr.stroke();
-            // Inner right `]`
-            cr.move_to(9.0, 3.0);
-            cr.line_to(11.2, 3.0);
-            cr.line_to(11.2, 13.0);
-            cr.line_to(9.0, 13.0);
-            let _ = cr.stroke();
-            // Outer right `]`
-            cr.move_to(11.8, 3.0);
-            cr.line_to(14.2, 3.0);
-            cr.line_to(14.2, 13.0);
-            cr.line_to(11.8, 13.0);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            b.move_to(4.2, 3.0);
+            b.line_to(1.8, 3.0);
+            b.line_to(1.8, 13.0);
+            b.line_to(4.2, 13.0);
+            b.move_to(7.0, 3.0);
+            b.line_to(4.8, 3.0);
+            b.line_to(4.8, 13.0);
+            b.line_to(7.0, 13.0);
+            b.move_to(9.0, 3.0);
+            b.line_to(11.2, 3.0);
+            b.line_to(11.2, 13.0);
+            b.line_to(9.0, 13.0);
+            b.move_to(11.8, 3.0);
+            b.line_to(14.2, 3.0);
+            b.line_to(14.2, 13.0);
+            b.line_to(11.8, 13.0);
+            stroke_path(snapshot, b, 1.45, &fg);
         }
         FormatIconKind::UnorderedList => {
-            cr.set_line_width(1.55);
-            for y in [3.8, 8.0, 12.2] {
-                cr.arc(2.8, y, 1.15, 0.0, std::f64::consts::TAU);
-                let _ = cr.fill();
-                cr.move_to(6.2, y);
-                cr.line_to(14.0, y);
-                let _ = cr.stroke();
+            let dots = gsk::PathBuilder::new();
+            let lines = gsk::PathBuilder::new();
+            for y in [3.8f32, 8.0, 12.2] {
+                dots.add_circle(&graphene::Point::new(2.8, y), 1.15);
+                lines.move_to(6.2, y);
+                lines.line_to(14.0, y);
             }
+            fill_path(snapshot, dots, &fg);
+            stroke_path(snapshot, lines, 1.55, &fg);
         }
         FormatIconKind::OrderedList => {
-            cr.set_line_width(1.4);
-            // 1
-            cr.move_to(2.8, 2.5);
-            cr.line_to(2.8, 5.2);
-            let _ = cr.stroke();
-            // 2
-            cr.move_to(1.9, 7.2);
-            cr.line_to(3.8, 7.2);
-            cr.line_to(1.9, 9.1);
-            cr.line_to(3.8, 9.1);
-            let _ = cr.stroke();
-            // 3
-            cr.move_to(1.9, 11.3);
-            cr.line_to(3.7, 11.3);
-            cr.line_to(2.6, 12.4);
-            cr.line_to(3.8, 13.5);
-            cr.line_to(1.9, 13.5);
-            let _ = cr.stroke();
-            // Lines
-            cr.set_line_width(1.55);
-            for y in [3.8, 8.0, 12.2] {
-                cr.move_to(6.4, y);
-                cr.line_to(14.0, y);
-                let _ = cr.stroke();
+            let nums = gsk::PathBuilder::new();
+            nums.move_to(2.8, 2.5);
+            nums.line_to(2.8, 5.2);
+            nums.move_to(1.9, 7.2);
+            nums.line_to(3.8, 7.2);
+            nums.line_to(1.9, 9.1);
+            nums.line_to(3.8, 9.1);
+            nums.move_to(1.9, 11.3);
+            nums.line_to(3.7, 11.3);
+            nums.line_to(2.6, 12.4);
+            nums.line_to(3.8, 13.5);
+            nums.line_to(1.9, 13.5);
+            stroke_path(snapshot, nums, 1.4, &fg);
+
+            let lines = gsk::PathBuilder::new();
+            for y in [3.8f32, 8.0, 12.2] {
+                lines.move_to(6.4, y);
+                lines.line_to(14.0, y);
             }
+            stroke_path(snapshot, lines, 1.55, &fg);
         }
         FormatIconKind::TaskList => {
-            // Checked box on top row + unchecked box on bottom row + lines
-            cr.set_line_width(1.4);
-            draw_rounded_rect(&cr, 1.6, 2.2, 4.6, 4.6, 1.0);
-            let _ = cr.stroke();
-            cr.move_to(2.7, 4.6);
-            cr.line_to(3.7, 5.6);
-            cr.line_to(5.4, 3.4);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            add_rounded_rect(&b, 1.6, 2.2, 4.6, 4.6, 1.0);
+            b.move_to(2.7, 4.6);
+            b.line_to(3.7, 5.6);
+            b.line_to(5.4, 3.4);
+            add_rounded_rect(&b, 1.6, 9.2, 4.6, 4.6, 1.0);
+            stroke_path(snapshot, b, 1.4, &fg);
 
-            draw_rounded_rect(&cr, 1.6, 9.2, 4.6, 4.6, 1.0);
-            let _ = cr.stroke();
-
-            cr.set_line_width(1.55);
-            cr.move_to(8.4, 4.5);
-            cr.line_to(14.2, 4.5);
-            let _ = cr.stroke();
-            cr.move_to(8.4, 11.5);
-            cr.line_to(14.2, 11.5);
-            let _ = cr.stroke();
+            let lines = gsk::PathBuilder::new();
+            lines.move_to(8.4, 4.5);
+            lines.line_to(14.2, 4.5);
+            lines.move_to(8.4, 11.5);
+            lines.line_to(14.2, 11.5);
+            stroke_path(snapshot, lines, 1.55, &fg);
         }
         FormatIconKind::Blockquote => {
-            // Vertical bar on left + three quote lines
-            draw_rounded_rect(&cr, 2.0, 2.6, 2.2, 10.8, 1.0);
-            let _ = cr.fill();
-
-            cr.set_line_width(1.55);
-            cr.move_to(6.6, 4.2);
-            cr.line_to(13.8, 4.2);
-            let _ = cr.stroke();
-            cr.move_to(6.6, 8.0);
-            cr.line_to(13.8, 8.0);
-            let _ = cr.stroke();
-            cr.move_to(6.6, 11.8);
-            cr.line_to(11.4, 11.8);
-            let _ = cr.stroke();
+            fill_rounded_rect(snapshot, 2.0, 2.6, 2.2, 10.8, 1.0, &fg);
+            let lines = gsk::PathBuilder::new();
+            lines.move_to(6.6, 4.2);
+            lines.line_to(13.8, 4.2);
+            lines.move_to(6.6, 8.0);
+            lines.line_to(13.8, 8.0);
+            lines.move_to(6.6, 11.8);
+            lines.line_to(11.4, 11.8);
+            stroke_path(snapshot, lines, 1.55, &fg);
         }
         FormatIconKind::Callout => {
-            // Rounded card with stronger left accent bar and info dot/lines
-            set_rgba(&cr, fg, 0.14);
-            draw_rounded_rect(&cr, 2.0, 2.4, 12.0, 11.2, 2.2);
-            let _ = cr.fill();
+            let soft = with_alpha(&fg, fg.alpha() * 0.14);
+            fill_rounded_rect(snapshot, 2.0, 2.4, 12.0, 11.2, 2.2, &soft);
+            stroke_rounded_rect(snapshot, 2.0, 2.4, 12.0, 11.2, 2.2, 1.35, &fg);
+            fill_rounded_rect(snapshot, 2.0, 2.4, 2.4, 11.2, 1.2, &fg);
 
-            set_rgba(&cr, fg, 1.0);
-            cr.set_line_width(1.35);
-            draw_rounded_rect(&cr, 2.0, 2.4, 12.0, 11.2, 2.2);
-            let _ = cr.stroke();
+            let dot = gsk::PathBuilder::new();
+            dot.add_circle(&graphene::Point::new(6.8, 5.6), 0.9);
+            fill_path(snapshot, dot, &fg);
 
-            draw_rounded_rect(&cr, 2.0, 2.4, 2.4, 11.2, 1.2);
-            let _ = cr.fill();
-
-            // Info dot + line
-            cr.arc(6.8, 5.6, 0.9, 0.0, std::f64::consts::TAU);
-            let _ = cr.fill();
-            cr.set_line_width(1.4);
-            cr.move_to(6.8, 7.6);
-            cr.line_to(6.8, 10.8);
-            let _ = cr.stroke();
-            cr.move_to(9.4, 6.2);
-            cr.line_to(12.2, 6.2);
-            let _ = cr.stroke();
-            cr.move_to(9.4, 9.8);
-            cr.line_to(11.6, 9.8);
-            let _ = cr.stroke();
+            let lines = gsk::PathBuilder::new();
+            lines.move_to(6.8, 7.6);
+            lines.line_to(6.8, 10.8);
+            lines.move_to(9.4, 6.2);
+            lines.line_to(12.2, 6.2);
+            lines.move_to(9.4, 9.8);
+            lines.line_to(11.6, 9.8);
+            stroke_path(snapshot, lines, 1.4, &fg);
         }
         FormatIconKind::CodeBlock => {
-            // Rounded code frame with subtle `</>` inside
-            set_rgba(&cr, fg, 0.12);
-            draw_rounded_rect(&cr, 1.6, 2.2, 12.8, 11.6, 2.2);
-            let _ = cr.fill();
+            let soft = with_alpha(&fg, fg.alpha() * 0.12);
+            fill_rounded_rect(snapshot, 1.6, 2.2, 12.8, 11.6, 2.2, &soft);
+            stroke_rounded_rect(snapshot, 1.6, 2.2, 12.8, 11.6, 2.2, 1.35, &fg);
 
-            set_rgba(&cr, fg, 1.0);
-            cr.set_line_width(1.35);
-            draw_rounded_rect(&cr, 1.6, 2.2, 12.8, 11.6, 2.2);
-            let _ = cr.stroke();
-
-            cr.set_line_width(1.35);
-            cr.move_to(5.8, 5.8);
-            cr.line_to(3.8, 8.0);
-            cr.line_to(5.8, 10.2);
-            let _ = cr.stroke();
-
-            cr.move_to(10.2, 5.8);
-            cr.line_to(12.2, 8.0);
-            cr.line_to(10.2, 10.2);
-            let _ = cr.stroke();
-
-            cr.move_to(8.8, 5.0);
-            cr.line_to(7.2, 11.0);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            b.move_to(5.8, 5.8);
+            b.line_to(3.8, 8.0);
+            b.line_to(5.8, 10.2);
+            b.move_to(10.2, 5.8);
+            b.line_to(12.2, 8.0);
+            b.line_to(10.2, 10.2);
+            b.move_to(8.8, 5.0);
+            b.line_to(7.2, 11.0);
+            stroke_path(snapshot, b, 1.35, &fg);
         }
         FormatIconKind::BlockMath => {
-            // Crisp mathematical Sigma `∑`
-            cr.set_line_width(1.65);
-            cr.move_to(12.4, 3.8);
-            cr.line_to(12.4, 2.8);
-            cr.line_to(3.6, 2.8);
-            cr.line_to(8.6, 8.0);
-            cr.line_to(3.6, 13.2);
-            cr.line_to(12.4, 13.2);
-            cr.line_to(12.4, 12.2);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            b.move_to(12.4, 3.8);
+            b.line_to(12.4, 2.8);
+            b.line_to(3.6, 2.8);
+            b.line_to(8.6, 8.0);
+            b.line_to(3.6, 13.2);
+            b.line_to(12.4, 13.2);
+            b.line_to(12.4, 12.2);
+            stroke_path(snapshot, b, 1.65, &fg);
         }
         FormatIconKind::Table => {
-            // Rounded 3×3 table grid with shaded header row
-            set_rgba(&cr, fg, 0.22);
-            draw_rounded_rect(&cr, 1.8, 2.4, 12.4, 3.6, 1.4);
-            let _ = cr.fill();
+            let soft = with_alpha(&fg, fg.alpha() * 0.22);
+            fill_rounded_rect(snapshot, 1.8, 2.4, 12.4, 3.6, 1.4, &soft);
 
-            set_rgba(&cr, fg, 1.0);
-            cr.set_line_width(1.35);
-            draw_rounded_rect(&cr, 1.8, 2.4, 12.4, 11.2, 1.8);
-            let _ = cr.stroke();
-
-            cr.move_to(1.8, 6.0);
-            cr.line_to(14.2, 6.0);
-            let _ = cr.stroke();
-            cr.move_to(1.8, 9.8);
-            cr.line_to(14.2, 9.8);
-            let _ = cr.stroke();
-            cr.move_to(6.0, 2.4);
-            cr.line_to(6.0, 13.6);
-            let _ = cr.stroke();
-            cr.move_to(10.2, 2.4);
-            cr.line_to(10.2, 13.6);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            add_rounded_rect(&b, 1.8, 2.4, 12.4, 11.2, 1.8);
+            b.move_to(1.8, 6.0);
+            b.line_to(14.2, 6.0);
+            b.move_to(1.8, 9.8);
+            b.line_to(14.2, 9.8);
+            b.move_to(6.0, 2.4);
+            b.line_to(6.0, 13.6);
+            b.move_to(10.2, 2.4);
+            b.line_to(10.2, 13.6);
+            stroke_path(snapshot, b, 1.35, &fg);
         }
         FormatIconKind::Diagram => {
-            // Clean 3-node flowchart: top root node branching to two bottom nodes
-            cr.set_line_width(1.35);
-            draw_rounded_rect(&cr, 5.2, 1.8, 5.6, 3.6, 1.0);
-            let _ = cr.stroke();
-            draw_rounded_rect(&cr, 1.6, 10.6, 5.0, 3.6, 1.0);
-            let _ = cr.stroke();
-            draw_rounded_rect(&cr, 9.4, 10.6, 5.0, 3.6, 1.0);
-            let _ = cr.stroke();
-
-            cr.move_to(8.0, 5.4);
-            cr.line_to(8.0, 8.0);
-            let _ = cr.stroke();
-            cr.move_to(4.1, 8.0);
-            cr.line_to(11.9, 8.0);
-            let _ = cr.stroke();
-            cr.move_to(4.1, 8.0);
-            cr.line_to(4.1, 10.6);
-            let _ = cr.stroke();
-            cr.move_to(11.9, 8.0);
-            cr.line_to(11.9, 10.6);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            add_rounded_rect(&b, 5.2, 1.8, 5.6, 3.6, 1.0);
+            add_rounded_rect(&b, 1.6, 10.6, 5.0, 3.6, 1.0);
+            add_rounded_rect(&b, 9.4, 10.6, 5.0, 3.6, 1.0);
+            b.move_to(8.0, 5.4);
+            b.line_to(8.0, 8.0);
+            b.move_to(4.1, 8.0);
+            b.line_to(11.9, 8.0);
+            b.move_to(4.1, 8.0);
+            b.line_to(4.1, 10.6);
+            b.move_to(11.9, 8.0);
+            b.line_to(11.9, 10.6);
+            stroke_path(snapshot, b, 1.35, &fg);
         }
         FormatIconKind::HorizontalRule => {
-            // Strong centered divider line with subtle paragraph context bars above and below
-            set_rgba(&cr, fg, 0.36);
-            cr.set_line_width(1.35);
-            cr.move_to(4.0, 4.0);
-            cr.line_to(12.0, 4.0);
-            let _ = cr.stroke();
-            cr.move_to(4.0, 12.0);
-            cr.line_to(10.0, 12.0);
-            let _ = cr.stroke();
+            let soft = with_alpha(&fg, fg.alpha() * 0.36);
+            let ctx = gsk::PathBuilder::new();
+            ctx.move_to(4.0, 4.0);
+            ctx.line_to(12.0, 4.0);
+            ctx.move_to(4.0, 12.0);
+            ctx.line_to(10.0, 12.0);
+            stroke_path(snapshot, ctx, 1.35, &soft);
 
-            set_rgba(&cr, fg, 1.0);
-            cr.set_line_width(1.9);
-            cr.move_to(1.8, 8.0);
-            cr.line_to(14.2, 8.0);
-            let _ = cr.stroke();
+            let bar = gsk::PathBuilder::new();
+            bar.move_to(1.8, 8.0);
+            bar.line_to(14.2, 8.0);
+            stroke_path(snapshot, bar, 1.9, &fg);
         }
         FormatIconKind::More => {
-            for x in [3.4, 8.0, 12.6] {
-                cr.arc(x, 8.0, 1.35, 0.0, std::f64::consts::TAU);
-                let _ = cr.fill();
+            let dots = gsk::PathBuilder::new();
+            for x in [3.4f32, 8.0, 12.6] {
+                dots.add_circle(&graphene::Point::new(x, 8.0), 1.35);
             }
+            fill_path(snapshot, dots, &fg);
         }
         FormatIconKind::ChevronDown => {
-            cr.set_line_width(1.65);
-            cr.move_to(4.2, 6.2);
-            cr.line_to(8.0, 10.2);
-            cr.line_to(11.8, 6.2);
-            let _ = cr.stroke();
+            let b = gsk::PathBuilder::new();
+            b.move_to(4.2, 6.2);
+            b.line_to(8.0, 10.2);
+            b.line_to(11.8, 6.2);
+            stroke_path(snapshot, b, 1.65, &fg);
         }
     }
 
-    let _ = cr.restore();
+    snapshot.restore();
 }
 
 mod imp {
@@ -547,7 +489,13 @@ mod imp {
         }
 
         fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
-            draw_format_icon(self.kind.get(), snapshot, width, height, gdk::RGBA::BLACK);
+            draw_format_icon(
+                self.kind.get(),
+                snapshot,
+                width,
+                height,
+                fallback_symbolic_fg(),
+            );
         }
     }
 
@@ -559,7 +507,7 @@ mod imp {
             height: f64,
             colors: &[gdk::RGBA],
         ) {
-            let fg = colors.first().copied().unwrap_or(gdk::RGBA::BLACK);
+            let fg = resolve_symbolic_fg(colors);
             draw_format_icon(self.kind.get(), snapshot, width, height, fg);
         }
     }
@@ -591,6 +539,7 @@ pub fn create_format_icon_image_sized(kind: FormatIconKind, pixel_size: i32) -> 
     let paintable = FormatActionSymbolicIcon::with_size(kind, pixel_size);
     let image = gtk4::Image::from_paintable(Some(&paintable));
     image.set_pixel_size(pixel_size);
+    bind_paintable_theme_invalidation(&image, &paintable);
     image
 }
 

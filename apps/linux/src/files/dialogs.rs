@@ -196,17 +196,17 @@ pub fn prompt_rename(
     body.append(&entry);
 
     let supports_links = is_dir || !crate::core::is_plain_text_path(&path);
-    let update_switch = gtk4::Switch::new();
-    update_switch.set_active(supports_links);
-    update_switch.set_valign(gtk4::Align::Center);
-    let switch_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let switch_label = gtk4::Label::new(Some(tr(Key::RenameUpdateLinksSwitch)));
-    switch_label.set_xalign(0.0);
-    switch_label.set_hexpand(true);
-    switch_row.append(&switch_label);
-    switch_row.append(&update_switch);
-    switch_row.set_visible(supports_links);
-    body.append(&switch_row);
+    let update_switch = adw::SwitchRow::builder()
+        .title(tr(Key::RenameUpdateLinksSwitch))
+        .active(supports_links)
+        .visible(supports_links)
+        .build();
+    let switch_list = gtk4::ListBox::new();
+    switch_list.set_selection_mode(gtk4::SelectionMode::None);
+    switch_list.add_css_class("boxed-list");
+    switch_list.set_visible(supports_links);
+    switch_list.append(&update_switch);
+    body.append(&switch_list);
 
     let preview = gtk4::Label::new(Some(tr(Key::RenameCalculatingLinks)));
     preview.add_css_class("dim-label");

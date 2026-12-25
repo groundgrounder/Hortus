@@ -18,26 +18,15 @@ const ICON_SIZE: i32 = 16;
 const SHIELD_ICON_SIZE: i32 = 13;
 
 /// 当 `Paintable::snapshot` 非符号回退或 `colors` 缺失/异常时，按当前主题返回高对比前景色。
-fn fallback_symbolic_fg() -> gdk::RGBA {
-    let ctx = crate::platform::style::ThemeContext::current();
-    if ctx.is_dark {
-        if ctx.high_contrast {
-            gdk::RGBA::WHITE
-        } else {
-            gdk::RGBA::new(0.95, 0.96, 0.98, 1.0)
-        }
-    } else if ctx.high_contrast {
-        gdk::RGBA::BLACK
-    } else {
-        gdk::RGBA::new(0.12, 0.13, 0.16, 0.92)
-    }
+pub(crate) fn fallback_symbolic_fg() -> gdk::RGBA {
+    crate::platform::style::symbolic_fallback_fg(crate::platform::style::ThemeContext::current())
 }
 
 /// 解析 GTK 传入的符号前景色：
 /// - 若 `colors` 为空或全透明，回退到当前主题清晰前景色；
 /// - 若处于深色模式（`StyleManager::is_dark()`）且外部用户 `gtk.css` 将未选中态按钮前景色压成近黑色
 ///   （相对亮度 `< 0.10`，在深色顶栏上会与背景融为一体），自动兜底回深色主题亮前景色并保留原透明度。
-fn resolve_symbolic_fg(colors: &[gdk::RGBA]) -> gdk::RGBA {
+pub(crate) fn resolve_symbolic_fg(colors: &[gdk::RGBA]) -> gdk::RGBA {
     let Some(fg) = colors.first().copied() else {
         return fallback_symbolic_fg();
     };
@@ -46,20 +35,15 @@ fn resolve_symbolic_fg(colors: &[gdk::RGBA]) -> gdk::RGBA {
     }
     let ctx = crate::platform::style::ThemeContext::current();
     if ctx.is_dark && crate::platform::style::relative_luminance(&fg) < 0.10 {
-        let fallback = fallback_symbolic_fg();
-        return gdk::RGBA::new(
-            fallback.red(),
-            fallback.green(),
-            fallback.blue(),
-            fg.alpha(),
-        );
+        let fallback = crate::platform::style::symbolic_fallback_fg(ctx);
+        return crate::platform::style::with_alpha(&fallback, fg.alpha());
     }
     fg
 }
 
 /// 在控件映射期间订阅 `adw::StyleManager` 深浅色、高对比度与强调色变更，
 /// 及时通知自定义 `SymbolicPaintable` 失效重绘；解映射时立即断开全部全局监听，避免泄漏。
-fn bind_paintable_theme_invalidation<P: IsA<gdk::Paintable>>(
+pub(crate) fn bind_paintable_theme_invalidation<P: IsA<gdk::Paintable>>(
     widget: &impl IsA<gtk4::Widget>,
     paintable: &P,
 ) {
@@ -368,7 +352,7 @@ fn draw_table_action_icon(
     let Some(snapshot) = snapshot.downcast_ref::<gtk4::Snapshot>() else {
         return;
     };
-    let soft = gdk::RGBA::new(fg.red(), fg.green(), fg.blue(), fg.alpha() * 0.35);
+    let soft = crate::platform::style::with_alpha(&fg, fg.alpha() * 0.35);
 
     snapshot.save();
     snapshot.scale((width / 16.0) as f32, (height / 16.0) as f32);
@@ -520,6 +504,7 @@ pub fn create_table_icon_image(kind: TableIconKind) -> gtk4::Image {
     let paintable = TableActionSymbolicIcon::new(kind);
     let image = gtk4::Image::from_paintable(Some(&paintable));
     image.set_pixel_size(ICON_SIZE);
+    bind_paintable_theme_invalidation(&image, &paintable);
     image
 }
 

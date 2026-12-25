@@ -278,36 +278,6 @@ pub(super) fn build_empty_state_page(
     title: &str,
     hint: &str,
     actions: Option<&gtk4::Box>,
-) -> gtk4::Box {
-    let page = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    page.set_valign(gtk4::Align::Center);
-    page.set_halign(gtk4::Align::Center);
-    page.set_margin_start(12);
-    page.set_margin_end(12);
-    page.set_vexpand(true);
-
-    let icon = gtk4::Image::from_icon_name(icon_name);
-    icon.set_pixel_size(36);
-    icon.add_css_class("dim-label");
-
-    let title_lbl = gtk4::Label::new(Some(title));
-    title_lbl.add_css_class("heading");
-    title_lbl.set_wrap(true);
-    title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    title_lbl.set_justify(gtk4::Justification::Center);
-
-    let hint_lbl = gtk4::Label::new(Some(hint));
-    hint_lbl.add_css_class("dim-label");
-    hint_lbl.set_wrap(true);
-    hint_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    hint_lbl.set_justify(gtk4::Justification::Center);
-
-    page.append(&icon);
-    page.append(&title_lbl);
-    page.append(&hint_lbl);
-    if let Some(actions) = actions {
-        actions.set_margin_top(4);
-        page.append(actions);
-    }
-    page
+) -> libadwaita::StatusPage {
+    crate::ui::build_empty_status_page(Some(icon_name), title, Some(hint), actions, None)
 }

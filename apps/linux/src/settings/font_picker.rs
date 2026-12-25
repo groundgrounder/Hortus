@@ -43,22 +43,16 @@ impl FontPickerRows {
             .expression(&search_expr)
             .build();
 
-        let fallback_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let fallback_banner =
+            crate::ui::InlineBanner::new("", Some(""), crate::ui::BannerTone::Warning, true, None);
+        let fallback_box = fallback_banner.root;
         fallback_box.set_margin_top(8);
         fallback_box.set_margin_bottom(8);
         fallback_box.set_margin_start(12);
         fallback_box.set_margin_end(12);
-        let fallback_icon = gtk4::Image::from_icon_name("dialog-warning-symbolic");
-        fallback_icon.add_css_class("warning");
-        fallback_icon.set_valign(gtk4::Align::Center);
-        let fallback_label = gtk4::Label::new(Some(""));
+        let fallback_label = fallback_banner.label;
         fallback_label.add_css_class("caption");
         fallback_label.add_css_class("warning");
-        fallback_label.set_xalign(0.0);
-        fallback_label.set_wrap(true);
-        fallback_label.set_hexpand(true);
-        fallback_box.append(&fallback_icon);
-        fallback_box.append(&fallback_label);
         let fallback_row = adw::PreferencesRow::new();
         fallback_row.set_child(Some(&fallback_box));
         fallback_row.set_activatable(false);
