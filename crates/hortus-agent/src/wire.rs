@@ -100,18 +100,34 @@ pub(crate) fn parse(adapter: Adapter, line: &[u8]) -> RuntimeResult<Message> {
             _ => Err(invalid()),
         };
     }
-    let id = id
-        .filter(|id| id.is_null() || valid_id(id))
-        .ok_or_else(invalid)?;
+    let id = match id {
+        Some(id) => response_id(&id)?,
+        None => return Err(invalid()),
+    };
     let result = match (result, error) {
-        (Some(result), None) if !id.is_null() => Ok(result),
+        (Some(result), None) if id.is_some() => Ok(result),
         (None, Some(error)) => Err(error["code"].as_i64().ok_or_else(invalid)?),
         _ => return Err(invalid()),
     };
-    Ok(Message::Response {
-        id: id.as_u64(),
-        result,
-    })
+    Ok(Message::Response { id, result })
+}
+
+fn response_id(value: &Value) -> RuntimeResult<Option<u64>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Number(number) => number.as_u64().map(Some).ok_or_else(invalid),
+        Value::String(text) => {
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let parsed = text.parse::<u64>().map_err(|_| invalid())?;
+            if parsed == 0 {
+                return Err(invalid());
+            }
+            Ok(Some(parsed))
+        }
+        _ => Err(invalid()),
+    }
 }
 
 fn valid_id(value: &Value) -> bool {
@@ -132,4 +148,25 @@ pub(crate) fn send(
     }
     frame.push(b'\n');
     transport.send(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_id_matches_positive_decimal_string_and_rejects_negative_or_invalid() {
+        let ok = parse(Adapter::Acp, br#"{"jsonrpc":"2.0","id":"1","result":{}}"#).unwrap();
+        assert!(matches!(
+            ok,
+            Message::Response {
+                id: Some(1),
+                result: Ok(_)
+            }
+        ));
+        assert!(parse(Adapter::Acp, br#"{"jsonrpc":"2.0","id":-1,"result":{}}"#).is_err());
+        assert!(parse(Adapter::Acp, br#"{"jsonrpc":"2.0","id":"-1","result":{}}"#).is_err());
+        assert!(parse(Adapter::Acp, br#"{"jsonrpc":"2.0","id":"abc","result":{}}"#).is_err());
+        assert!(parse(Adapter::Acp, br#"{"jsonrpc":"2.0","id":"0","result":{}}"#).is_err());
+    }
 }

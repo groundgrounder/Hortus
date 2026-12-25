@@ -327,16 +327,26 @@ fn list_api_models_supports_data_models_top_level_and_empty_shapes() {
 #[test]
 fn http_sse_failures_and_timeouts_use_stable_safe_keys() {
     let root = tempfile::tempdir().unwrap();
-    for (status, expected) in [
-        (401, ApiError::AuthRequired),
-        (403, ApiError::AuthRequired),
-        (429, ApiError::RateLimited),
-        (400, ApiError::ToolsUnsupported),
-        (404, ApiError::ToolsUnsupported),
-        (422, ApiError::ToolsUnsupported),
-        (500, ApiError::NetworkError),
+    for (status, body, expected) in [
+        (401, KEY, ApiError::AuthRequired),
+        (403, KEY, ApiError::AuthRequired),
+        (429, KEY, ApiError::RateLimited),
+        (400, KEY, ApiError::InvalidConfig),
+        (404, KEY, ApiError::InvalidConfig),
+        (422, KEY, ApiError::InvalidConfig),
+        (
+            400,
+            r#"{"error":{"message":"tools are not supported for this model"}}"#,
+            ApiError::ToolsUnsupported,
+        ),
+        (
+            422,
+            r#"{"error":{"message":"function calling unsupported"}}"#,
+            ApiError::ToolsUnsupported,
+        ),
+        (500, KEY, ApiError::NetworkError),
     ] {
-        let runtime = mock(vec![json!({"status":status,"body":KEY})]);
+        let runtime = mock(vec![json!({"status":status,"body":body})]);
         let session = ready(
             &runtime,
             config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi),
@@ -932,5 +942,182 @@ fn sse_buffer_rejects_invalid_utf8_and_oversized_streams() {
     assert_eq!(
         decoder.feed(&vec![b'a'; MAX_BYTES + 1], |_, _| unreachable!()),
         Err(ApiError::ProtocolError)
+    );
+}
+
+#[test]
+fn write_tools_protect_root_agents_md_case_insensitively_while_reads_stay_allowed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("AGENTS.md"), "keep me intact").unwrap();
+    fs::write(dir.join("note.md"), "hello").unwrap();
+    let vault = VaultTools::new(dir.into(), None).unwrap();
+    let cancel = ApiCancellation::new();
+    let run = |tool, args| vault.execute(tool, &args, PermissionMode::AutoApprove, &cancel);
+
+    assert_eq!(
+        run(Tool::ReadNote, json!({"path":"AGENTS.md"})).unwrap(),
+        "keep me intact"
+    );
+    for variant in ["AGENTS.md", "agents.md", "AGENTS.MD", "Agents.Md"] {
+        for (tool, args) in [
+            (Tool::CreateNote, json!({"path":variant, "content":"bad"})),
+            (Tool::WriteNote, json!({"path":variant, "content":"bad"})),
+            (
+                Tool::EditNote,
+                json!({"path":variant, "old_text":"keep", "new_text":"drop"}),
+            ),
+            (
+                Tool::MoveNote,
+                json!({"path":variant, "new_path":"moved.md"}),
+            ),
+            (
+                Tool::MoveNote,
+                json!({"path":"note.md", "new_path":variant}),
+            ),
+            (Tool::DeleteNote, json!({"path":variant})),
+        ] {
+            assert_eq!(
+                run(tool, args).unwrap_err().to_string(),
+                "tool.protected_path",
+                "{tool:?} {variant}"
+            );
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("AGENTS.md")).unwrap(),
+        "keep me intact"
+    );
+    assert_eq!(fs::read_to_string(dir.join("note.md")).unwrap(), "hello");
+    assert!(!dir.join("moved.md").exists());
+}
+
+#[test]
+fn remote_plaintext_http_with_api_key_is_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = mock(vec![]);
+    let mut remote = config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi);
+    remote.connection.base_url = "http://api.example.com/v1".into();
+    assert!(matches!(
+        runtime.start(remote),
+        Err(ApiError::InvalidConfig)
+    ));
+
+    let mut local = config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi);
+    local.connection.base_url = "http://127.0.0.1:11434/v1".into();
+    assert!(runtime.start(local).is_ok());
+
+    let mut localhost = config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi);
+    localhost.connection.base_url = "http://localhost:11434/v1".into();
+    assert!(runtime.start(localhost).is_ok());
+
+    let mut ipv6 = config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi);
+    ipv6.connection.base_url = "http://[::1]:11434/v1".into();
+    assert!(runtime.start(ipv6).is_ok());
+}
+
+#[test]
+fn sse_eof_flush_duplicate_tool_identity_stop_with_calls_and_reasoning_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("doc.md"), "ok").unwrap();
+    let first = format!(
+        "data: {}\n\n",
+        json!({"choices":[{"delta":{
+            "reasoning_content":"",
+            "reasoning":"fallback thought",
+            "tool_calls":[{"index":0,"id":"c1","function":{"name":"read_note","arguments":"{\"path\":"}}]
+        }}]})
+    ) + &format!(
+        "data: {}\n\n",
+        json!({"choices":[{"delta":{
+            "tool_calls":[{"index":0,"id":"c1","function":{"name":"read_note","arguments":"\"doc.md\"}"}}]
+        },"finish_reason":"stop"}]})
+    ) + "data: [DONE]"; // No trailing blank line at EOF.
+    let runtime = mock(vec![
+        json!({"body":first}),
+        json!({"body":format!("data: {}", json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}))}),
+    ]);
+    let session = ready(
+        &runtime,
+        config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi),
+    );
+    session.send_turn("go".into()).unwrap();
+    let events = complete(&session);
+    assert_status(&events, TurnStatus::Completed);
+    assert!(events.iter().any(
+        |event| matches!(event, Event::ThoughtDelta { delta, .. } if delta == "fallback thought")
+    ));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::ToolUpdated(update)
+            if update.kind.as_deref() == Some("read_note")
+                && update.status.as_deref() == Some("completed")
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::TextDelta { delta, .. } if delta == "done"))
+    );
+}
+
+#[test]
+fn redact_delta_flush_redacts_api_key_prefix_without_leaking() {
+    let key = "sk-live-1234567890";
+    let mut pending = String::new();
+    let out = model::redact_delta(&mut pending, "token: sk-live-", key, false);
+    assert_eq!(out, "token: ");
+    let flushed = model::redact_delta(&mut pending, "", key, true);
+    assert_eq!(flushed, "[REDACTED]");
+    assert!(!flushed.contains("sk-live-"));
+
+    let mut short_pending = String::new();
+    let short_out = model::redact_delta(&mut short_pending, "word sk", key, false);
+    assert_eq!(short_out, "word ");
+    assert_eq!(model::redact_delta(&mut short_pending, "", key, true), "sk");
+}
+
+#[test]
+fn concurrent_close_waits_for_worker_exit_and_mode_switch_does_not_block() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = mock(vec![json!({"body":openai("ok"),"delay_ms":120})]);
+    let session = ready(
+        &runtime,
+        config(root.path(), PermissionMode::AutoApprove, ApiFormat::OpenAi),
+    );
+    session.send_turn("slow".into()).unwrap();
+    assert!(matches!(next(&session), Event::TurnStarted { .. }));
+    let start = Instant::now();
+    session
+        .set_permission_mode(PermissionMode::ReadOnly)
+        .unwrap();
+    assert!(start.elapsed() < Duration::from_millis(80));
+
+    let c1 = session.control();
+    let c2 = session.control();
+    let t1 = thread::spawn(move || c1.close());
+    let t2 = thread::spawn(move || c2.close());
+    t1.join().unwrap().unwrap();
+    t2.join().unwrap().unwrap();
+    assert_eq!(session.state(), SessionState::Exited);
+}
+
+#[test]
+fn move_note_rewrites_multiline_crlf_links_without_false_conflict() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("old.md"), "body").unwrap();
+    fs::write(dir.join("ref.md"), "start\r\n[line1\r\nline2](old.md)\r\n").unwrap();
+    let vault = VaultTools::new(dir.into(), None).unwrap();
+    vault
+        .execute(
+            Tool::MoveNote,
+            &json!({"path":"old.md","new_path":"moved.md"}),
+            PermissionMode::AutoApprove,
+            &ApiCancellation::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("ref.md")).unwrap(),
+        "start\r\n[line1\r\nline2](moved.md)\r\n"
     );
 }

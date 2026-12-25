@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(10);
@@ -88,7 +88,7 @@ impl AgentRuntime {
     ) -> RuntimeResult<ProbeOutcome> {
         check_open_cancel(cancel)?;
         let protocol = Protocol::new(&config)?;
-        let transport = self.factory.lock().unwrap().spawn(&config)?;
+        let transport = lock(&self.factory).spawn(&config)?;
         let (mut worker, _events) =
             Worker::new(protocol, transport, self.clock.clone(), self.timeouts);
         let result = worker.probe(cancel);
@@ -101,7 +101,7 @@ impl AgentRuntime {
             worker.timeouts.term_grace = Duration::from_millis(60);
         }
         worker.terminate(true, None);
-        worker.shared.info.lock().unwrap().close_result.clone()?;
+        lock(&worker.shared.info).close_result.clone()?;
         result
     }
 
@@ -156,7 +156,7 @@ impl AgentRuntime {
     ) -> RuntimeResult<SessionHandle> {
         check_open_cancel(cancel)?;
         let protocol = Protocol::new(&config)?;
-        let transport = self.factory.lock().unwrap().spawn(&config)?;
+        let transport = lock(&self.factory).spawn(&config)?;
         let (mut worker, events) =
             Worker::new(protocol, transport, self.clock.clone(), self.timeouts);
         let shared = worker.shared.clone();
@@ -172,15 +172,41 @@ impl AgentRuntime {
             }
             return Err(error);
         }
+        let join_state = Arc::new((
+            Mutex::new(WorkerJoin {
+                handle: None,
+                thread_id: None,
+                exited: false,
+            }),
+            Condvar::new(),
+        ));
+        let exiting = join_state.clone();
         let join = thread::Builder::new()
             .name("agent-session".into())
-            .spawn(move || worker.run(&receive_command))
+            .spawn(move || {
+                struct ExitSignal(Arc<(Mutex<WorkerJoin>, Condvar)>);
+                impl Drop for ExitSignal {
+                    fn drop(&mut self) {
+                        let mut state = lock(&self.0.0);
+                        state.exited = true;
+                        self.0.1.notify_all();
+                    }
+                }
+                let _exit_signal = ExitSignal(exiting);
+                worker.run(&receive_command);
+            })
             .map_err(|_| RuntimeError::new(ErrorCode::SpawnFailed, "session_worker"))?;
+        let thread_id = join.thread().id();
+        {
+            let mut state = lock(&join_state.0);
+            state.thread_id = Some(thread_id);
+            state.handle = Some(join);
+        }
         Ok(SessionHandle {
             control: SessionControl {
                 commands,
                 shared,
-                join: Mutex::new(Some(join)),
+                join: join_state,
             },
             events,
         })
@@ -205,11 +231,21 @@ pub struct SessionHandle {
     events: Receiver<AgentEvent>,
 }
 
+struct WorkerJoin {
+    handle: Option<JoinHandle<()>>,
+    thread_id: Option<ThreadId>,
+    exited: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 /// Command and lifecycle access independent of the session's event receiver.
 pub struct SessionControl {
     commands: SyncSender<Command>,
     shared: Arc<Shared>,
-    join: Mutex<Option<JoinHandle<()>>>,
+    join: Arc<(Mutex<WorkerJoin>, Condvar)>,
 }
 
 type Reply<T> = SyncSender<RuntimeResult<T>>;
@@ -295,25 +331,39 @@ impl SessionControl {
 
     pub fn close(&self) -> RuntimeResult<()> {
         self.request_close();
-        let mut join = self.join.lock().unwrap();
-        if let Some(join) = join.take() {
-            join.join().map_err(|_| closed("session_worker"))?;
+        let current = thread::current().id();
+        let (lock_state, done) = &*self.join;
+        let handle = {
+            let mut state = lock(lock_state);
+            if state.thread_id == Some(current) {
+                return lock(&self.shared.info).close_result.clone();
+            }
+            state.handle.take()
+        };
+        if let Some(join) = handle {
+            let joined = join.join();
+            let mut state = lock(lock_state);
+            state.exited = true;
+            done.notify_all();
+            joined.map_err(|_| closed("session_worker"))?;
+        } else {
+            let mut state = lock(lock_state);
+            while !state.exited {
+                state = done.wait(state).unwrap_or_else(|error| error.into_inner());
+            }
         }
-        self.shared.info.lock().unwrap().close_result.clone()
+        lock(&self.shared.info).close_result.clone()
     }
 
     fn identity(&self) -> SessionIdentity {
-        self.shared
-            .info
-            .lock()
-            .unwrap()
+        lock(&self.shared.info)
             .identity
             .clone()
             .expect("opened session")
     }
 
     pub fn controls(&self) -> SessionControls {
-        self.shared.info.lock().unwrap().controls.clone()
+        lock(&self.shared.info).controls.clone()
     }
 
     pub fn set_model(&self, model_id: impl Into<String>) -> RuntimeResult<()> {
@@ -329,11 +379,11 @@ impl SessionControl {
     }
 
     pub fn replayed_entries(&self) -> Vec<ReplayedEntry> {
-        self.shared.info.lock().unwrap().replay.clone()
+        lock(&self.shared.info).replay.clone()
     }
 
     fn state(&self) -> SessionState {
-        self.shared.info.lock().unwrap().state
+        lock(&self.shared.info).state
     }
 
     fn call<T>(&self, build: impl FnOnce(Reply<T>) -> Command) -> RuntimeResult<T> {
@@ -629,7 +679,7 @@ impl Worker {
         }
         check_open_cancel(cancel)?;
         {
-            let mut info = self.shared.info.lock().unwrap();
+            let mut info = lock(&self.shared.info);
             info.identity = Some(identity.clone());
             info.controls = self.controls.clone();
             info.replay = replay.entries;
@@ -840,7 +890,7 @@ impl Worker {
         }
         self.controls = controls.clone();
         {
-            let mut info = self.shared.info.lock().unwrap();
+            let mut info = lock(&self.shared.info);
             info.controls = controls.clone();
             if self.protocol.adapter == Adapter::Acp {
                 let identity = self.identity.as_mut().unwrap();
@@ -1506,7 +1556,7 @@ impl Worker {
         }
         outcome.requested = requested;
         {
-            let mut info = self.shared.info.lock().unwrap();
+            let mut info = lock(&self.shared.info);
             info.state = SessionState::Exited;
             info.close_result = close_result;
         }
@@ -1660,17 +1710,17 @@ impl Worker {
     }
 
     fn state(&self) -> SessionState {
-        self.shared.info.lock().unwrap().state
+        lock(&self.shared.info).state
     }
 
     fn set_state(&self, state: SessionState) {
-        self.shared.info.lock().unwrap().state = state;
+        lock(&self.shared.info).state = state;
     }
 
     fn turn_model(&mut self, model: Option<ModelId>) {
         if let Some(identity) = self.identity.as_mut() {
             identity.model.turn_confirmed = model;
-            self.shared.info.lock().unwrap().identity = Some(identity.clone());
+            lock(&self.shared.info).identity = Some(identity.clone());
         }
     }
 }

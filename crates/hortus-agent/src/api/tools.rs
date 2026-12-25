@@ -6,15 +6,21 @@ use hortus_search::SearchIndex;
 use hortus_vault::{FileKind, PLAIN_TEXT_MAX_BYTES, PLAIN_TEXT_SEARCH_MAX_BYTES, file_kind, note};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
 };
 mod markdown_links;
 mod paths;
 
-use paths::{NotePath, Paths, Staging};
+use paths::{FileStamp, MAX_DIR_DEPTH, NotePath, Paths, Staging};
 
 const MAX_OUTPUT: usize = 64 * 1024;
+const MAX_FILES: usize = 20_000;
+const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+const STAMP_STABILITY_WINDOW: Duration = Duration::from_secs(2);
 const TRUNCATED: &str = "\n[Tool output truncated at 64 KB]";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -207,9 +213,33 @@ pub(super) fn limit_output(mut text: String) -> String {
     text
 }
 
+struct CachedNote {
+    stamp: FileStamp,
+    text: Arc<str>,
+    valid_utf8: bool,
+    bytes_len: u64,
+    checked_at: SystemTime,
+}
+
+#[derive(Default)]
+struct ReadCache {
+    notes: BTreeMap<String, CachedNote>,
+}
+
+impl ReadCache {
+    fn invalidate(&mut self, path: &str) {
+        self.notes.remove(path);
+    }
+
+    fn invalidate_all(&mut self) {
+        self.notes.clear();
+    }
+}
+
 pub(super) struct VaultTools {
     paths: Paths,
     temporary: Option<PathBuf>,
+    cache: Mutex<ReadCache>,
 }
 
 impl VaultTools {
@@ -217,6 +247,7 @@ impl VaultTools {
         Ok(Self {
             paths: Paths::new(root)?,
             temporary,
+            cache: Mutex::new(ReadCache::default()),
         })
     }
 
@@ -224,6 +255,7 @@ impl VaultTools {
         self.paths.root()
     }
 
+    #[cfg(test)]
     pub(super) fn execute(
         &self,
         tool: Tool,
@@ -231,7 +263,19 @@ impl VaultTools {
         mode: PermissionMode,
         cancel: &ApiCancellation,
     ) -> io::Result<String> {
-        if tool.writes() && mode == PermissionMode::ReadOnly {
+        self.execute_with_gate(tool, input, mode, cancel, None)
+    }
+
+    pub(super) fn execute_with_gate(
+        &self,
+        tool: Tool,
+        input: &Value,
+        mode: PermissionMode,
+        cancel: &ApiCancellation,
+        allow_write: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<String> {
+        if tool.writes() && (mode == PermissionMode::ReadOnly || allow_write.is_some_and(|f| !f()))
+        {
             return Err(failure("tool.read_only"));
         }
         check_cancel(cancel)?;
@@ -315,8 +359,15 @@ impl VaultTools {
             }
             Tool::MermaidCheck => self.mermaid(input)?,
             Tool::CreateNote => {
-                let target = self.note_path(path, true)?;
-                self.save(&target, string("content").as_bytes(), None, cancel)?;
+                let target = self.note_path_for_write(path, true)?;
+                self.save_gated(
+                    &target,
+                    string("content").as_bytes(),
+                    None,
+                    cancel,
+                    allow_write,
+                )?;
+                self.cache_guard().invalidate(path);
                 json!({"created": path}).to_string()
             }
             Tool::EditNote => self.edit(
@@ -325,28 +376,37 @@ impl VaultTools {
                 string("new_text"),
                 input["replace_all"].as_bool().unwrap_or(false),
                 cancel,
+                allow_write,
             )?,
             Tool::WriteNote => {
-                let target = self.note_path(path, false)?;
+                let target = self.note_path_for_write(path, false)?;
                 let baseline = target.read()?;
                 let (format, _, _) = note::Format::decode(&baseline.bytes);
-                self.save(
+                self.save_gated(
                     &target,
                     &format.encode(string("content")),
                     Some(&baseline),
                     cancel,
+                    allow_write,
                 )?;
+                self.cache_guard().invalidate(path);
                 json!({"written": path}).to_string()
             }
-            Tool::MoveNote => self.move_note(path, string("new_path"), cancel)?,
+            Tool::MoveNote => self.move_note(path, string("new_path"), cancel, allow_write)?,
             Tool::DeleteNote => {
-                let target = self.note_path(path, false)?;
+                let target = self.note_path_for_write(path, false)?;
                 check_cancel(cancel)?;
+                check_write_gate(allow_write)?;
                 target.remove()?;
+                self.cache_guard().invalidate(path);
                 json!({"deleted": path}).to_string()
             }
         };
         Ok(limit_output(output))
+    }
+
+    fn cache_guard(&self) -> std::sync::MutexGuard<'_, ReadCache> {
+        self.cache.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn note_path(&self, path: &str, missing: bool) -> io::Result<NotePath> {
@@ -355,17 +415,33 @@ impl VaultTools {
         Ok(target)
     }
 
+    fn note_path_for_write(&self, path: &str, missing: bool) -> io::Result<NotePath> {
+        let target = self.paths.note(path)?;
+        target.ensure_writable_path()?;
+        target.check(missing)?;
+        Ok(target)
+    }
+
     fn files(&self, base: PathBuf, cancel: &ApiCancellation) -> io::Result<Vec<String>> {
-        let mut queue = vec![base];
+        let mut queue = vec![(base, 0usize)];
         let mut files = Vec::new();
-        while let Some(directory) = queue.pop() {
+        while let Some((directory, depth)) = queue.pop() {
             check_cancel(cancel)?;
+            if depth > MAX_DIR_DEPTH {
+                return Err(failure("tool.directory_depth_limit"));
+            }
             for (name, is_directory) in self.paths.directory_entries(&directory, cancel)? {
                 check_cancel(cancel)?;
                 let path = directory.join(name);
                 if is_directory {
-                    queue.push(path);
+                    if depth == MAX_DIR_DEPTH {
+                        return Err(failure("tool.directory_depth_limit"));
+                    }
+                    queue.push((path, depth + 1));
                 } else if let Some(relative) = path.to_str() {
+                    if files.len() >= MAX_FILES {
+                        return Err(failure("tool.vault_too_large"));
+                    }
                     files.push(relative.to_owned());
                 }
             }
@@ -378,15 +454,78 @@ impl VaultTools {
         self.paths.note(path)?.read()
     }
 
-    fn knowledge(&self, cancel: &ApiCancellation) -> io::Result<KnowledgeIndex> {
-        let mut index = KnowledgeIndex::new();
-        for path in self.files(PathBuf::new(), cancel)? {
-            check_cancel(cancel)?;
-            if hortus_vault::is_knowledge_note(&path) {
-                let (_, text, _) = note::Format::decode(&self.read(&path)?.bytes);
-                index.upsert(path, text);
+    fn read_cached(
+        &self,
+        path: &str,
+        now: SystemTime,
+        remaining_budget: &mut u64,
+    ) -> io::Result<(Arc<str>, bool, u64)> {
+        let note_path = self.paths.note(path)?;
+        let stamp = note_path.stamp()?;
+        {
+            let cache = self.cache_guard();
+            if let Some(entry) = cache.notes.get(path)
+                && entry.stamp == stamp
+                && now
+                    .duration_since(entry.checked_at)
+                    .is_ok_and(|elapsed| elapsed >= STAMP_STABILITY_WINDOW)
+            {
+                if entry.bytes_len > *remaining_budget {
+                    return Err(failure("tool.vault_too_large"));
+                }
+                *remaining_budget -= entry.bytes_len;
+                return Ok((entry.text.clone(), entry.valid_utf8, entry.bytes_len));
             }
         }
+        let version = note_path.read()?;
+        let bytes_len = version.bytes.len() as u64;
+        if bytes_len > *remaining_budget {
+            return Err(failure("tool.vault_too_large"));
+        }
+        *remaining_budget -= bytes_len;
+        let (_, text, valid_utf8) = note::Format::decode(&version.bytes);
+        let text: Arc<str> = Arc::from(text);
+        self.cache_guard().notes.insert(
+            path.to_owned(),
+            CachedNote {
+                stamp,
+                text: text.clone(),
+                valid_utf8,
+                bytes_len,
+                checked_at: now,
+            },
+        );
+        Ok((text, valid_utf8, bytes_len))
+    }
+
+    fn knowledge(&self, cancel: &ApiCancellation) -> io::Result<KnowledgeIndex> {
+        self.knowledge_gated(cancel, None)
+    }
+
+    fn knowledge_gated(
+        &self,
+        cancel: &ApiCancellation,
+        allow_write: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<KnowledgeIndex> {
+        let files = self.files(PathBuf::new(), cancel)?;
+        let now = SystemTime::now();
+        let mut remaining = MAX_INDEX_BYTES;
+        let mut index = KnowledgeIndex::new();
+        let mut live_paths = std::collections::BTreeSet::new();
+        for path in files {
+            check_cancel(cancel)?;
+            if allow_write.is_some_and(|allow| !allow()) {
+                return Err(failure("tool.read_only"));
+            }
+            if hortus_vault::is_knowledge_note(&path) {
+                let (text, _, _) = self.read_cached(&path, now, &mut remaining)?;
+                live_paths.insert(path.clone());
+                index.upsert(path, text.as_ref().to_owned());
+            }
+        }
+        self.cache_guard()
+            .notes
+            .retain(|path, _| !hortus_vault::is_knowledge_note(path) || live_paths.contains(path));
         Ok(index)
     }
 
@@ -394,19 +533,26 @@ impl VaultTools {
         if query.trim().is_empty() {
             return Err(failure("tool.invalid_arguments"));
         }
+        let files = self.files(PathBuf::new(), cancel)?;
+        let now = SystemTime::now();
+        let mut remaining = MAX_INDEX_BYTES;
         let mut index = SearchIndex::new();
-        for path in self.files(PathBuf::new(), cancel)? {
+        let mut live_paths = std::collections::BTreeSet::new();
+        for path in files {
             check_cancel(cancel)?;
-            let bytes = self.read(&path)?.bytes;
-            let (_, text, valid) = note::Format::decode(&bytes);
+            let (text, valid, bytes_len) = self.read_cached(&path, now, &mut remaining)?;
+            live_paths.insert(path.clone());
             if file_kind(&path) == Some(FileKind::PlainText) {
-                if valid && bytes.len() as u64 <= PLAIN_TEXT_SEARCH_MAX_BYTES {
-                    index.upsert_plain_text(path, text);
+                if valid && bytes_len <= PLAIN_TEXT_SEARCH_MAX_BYTES {
+                    index.upsert_plain_text(path, text.as_ref().to_owned());
                 }
             } else {
-                index.upsert(path, text);
+                index.upsert(path, text.as_ref().to_owned());
             }
         }
+        self.cache_guard()
+            .notes
+            .retain(|path, _| live_paths.contains(path));
         let hits: Vec<_> = index.search_cancelled(query, 5, Some(cancel.flag())).ok_or_else(|| failure("tool.cancelled"))?.into_iter()
             .map(|item| json!({"path": item.path, "count": item.count, "snippets": item.matches.into_iter().map(|item| item.snippet).collect::<Vec<_>>() })).collect();
         check_cancel(cancel)?;
@@ -444,14 +590,16 @@ impl VaultTools {
         Staging::new(&base, self.root())
     }
 
-    fn save(
+    fn save_gated(
         &self,
         path: &NotePath,
         bytes: &[u8],
         baseline: Option<&note::DiskVersion>,
         cancel: &ApiCancellation,
+        allow_write: Option<&dyn Fn() -> bool>,
     ) -> io::Result<note::DiskVersion> {
         check_cancel(cancel)?;
+        check_write_gate(allow_write)?;
         path.save(bytes, baseline, &self.staging()?)
     }
 
@@ -462,8 +610,9 @@ impl VaultTools {
         new: &str,
         all: bool,
         cancel: &ApiCancellation,
+        allow_write: Option<&dyn Fn() -> bool>,
     ) -> io::Result<String> {
-        let target = self.note_path(path, false)?;
+        let target = self.note_path_for_write(path, false)?;
         if old.is_empty() {
             return Err(failure("tool.invalid_arguments"));
         }
@@ -487,12 +636,14 @@ impl VaultTools {
         } else {
             text.replacen(old, new, 1)
         };
-        self.save(
+        self.save_gated(
             &target,
             &format.encode(&replacement),
             Some(&baseline),
             cancel,
+            allow_write,
         )?;
+        self.cache_guard().invalidate(path);
         Ok(json!({"edited": path, "start_line": line_number(&text, first), "end_line": line_number(&text, last + old.len() - 1)}).to_string())
     }
 
@@ -501,25 +652,29 @@ impl VaultTools {
         path: &str,
         new_path: &str,
         cancel: &ApiCancellation,
+        allow_write: Option<&dyn Fn() -> bool>,
     ) -> io::Result<String> {
-        let source = self.note_path(path, false)?;
-        let target = self.note_path(new_path, true)?;
+        let source = self.note_path_for_write(path, false)?;
+        let target = self.note_path_for_write(new_path, true)?;
         if target.exists()? {
             return Err(failure("tool.already_exists"));
         }
         let baseline = source.read()?;
         check_size(Path::new(new_path), baseline.bytes.len() as u64)?;
-        let (moved_bytes, rewrites) = self.plan_move(path, new_path, &baseline, cancel)?;
+        let (moved_bytes, rewrites) =
+            self.plan_move(path, new_path, &baseline, cancel, allow_write)?;
         let temporary = self.staging()?;
         let mut applied: Vec<(Rewrite, note::DiskVersion)> = Vec::new();
         let mut modified_source = None;
         let result = (|| {
             check_cancel(cancel)?;
+            check_write_gate(allow_write)?;
             if !baseline.matches(&source.read()?) {
                 return Err(failure("tool.changed_on_disk"));
             }
             for rewrite in rewrites {
                 check_cancel(cancel)?;
+                check_write_gate(allow_write)?;
                 let saved =
                     rewrite
                         .path
@@ -528,15 +683,18 @@ impl VaultTools {
             }
             if moved_bytes != baseline.bytes {
                 check_cancel(cancel)?;
+                check_write_gate(allow_write)?;
                 modified_source = Some(source.save(&moved_bytes, Some(&baseline), &temporary)?);
             }
             check_cancel(cancel)?;
+            check_write_gate(allow_write)?;
             let expected = modified_source.as_ref().unwrap_or(&baseline);
             if !expected.matches(&source.read()?) {
                 return Err(failure("tool.changed_on_disk"));
             }
             source.move_to(&target)
         })();
+        self.cache_guard().invalidate_all();
         if let Err(error) = result {
             let mut restored = true;
             if let Some(current) = &modified_source {
@@ -565,8 +723,9 @@ impl VaultTools {
         new_path: &str,
         baseline: &note::DiskVersion,
         cancel: &ApiCancellation,
+        allow_write: Option<&dyn Fn() -> bool>,
     ) -> io::Result<(Vec<u8>, Vec<Rewrite>)> {
-        let index = self.knowledge(cancel)?;
+        let index = self.knowledge_gated(cancel, allow_write)?;
         let mut by_note = std::collections::BTreeMap::<String, Vec<Replacement>>::new();
         for edit in index.plan_rename_links(path, new_path) {
             by_note.entry(edit.source).or_default().push(Replacement {
@@ -579,6 +738,7 @@ impl VaultTools {
         let mut moved = None;
         for name in self.files(PathBuf::new(), cancel)? {
             check_cancel(cancel)?;
+            check_write_gate(allow_write)?;
             let mut edits = by_note.remove(&name).unwrap_or_default();
             if file_kind(&name) != Some(FileKind::Markdown) && edits.is_empty() {
                 continue;
@@ -588,7 +748,7 @@ impl VaultTools {
             } else {
                 self.read(&name)?
             };
-            let (_, text, valid) = note::Format::decode(&base.bytes);
+            let (format, text, valid) = note::Format::decode(&base.bytes);
             if let Some(indexed) = index.text(&name)
                 && text != indexed
             {
@@ -609,7 +769,7 @@ impl VaultTools {
             if !valid {
                 return Err(failure("tool.invalid_utf8"));
             }
-            let updated = apply_replacements(&base.bytes, edits)?;
+            let updated = apply_replacements(&base.bytes, format.crlf, edits)?;
             let target = self.note_path(&name, false)?;
             check_size(Path::new(&name), updated.len() as u64)?;
             if name == path {
@@ -638,7 +798,11 @@ struct Rewrite {
     updated: Vec<u8>,
 }
 
-fn apply_replacements(bytes: &[u8], mut edits: Vec<Replacement>) -> io::Result<Vec<u8>> {
+fn apply_replacements(
+    bytes: &[u8],
+    file_crlf: bool,
+    mut edits: Vec<Replacement>,
+) -> io::Result<Vec<u8>> {
     edits.sort_by_key(|edit| edit.range.start);
     let mut output = Vec::with_capacity(bytes.len());
     let bom = usize::from(bytes.starts_with(&[0xef, 0xbb, 0xbf])) * 3;
@@ -665,15 +829,39 @@ fn apply_replacements(bytes: &[u8], mut edits: Vec<Replacement>) -> io::Result<V
             raw += 1;
             normalized += 1;
         }
-        if bytes.get(raw..raw + edit.before.len()) != Some(edit.before.as_bytes()) {
-            return Err(failure("tool.changed_on_disk"));
+        let (next_raw, saw_crlf) = match_raw_before(bytes, raw, &edit.before)
+            .ok_or_else(|| failure("tool.changed_on_disk"))?;
+        if saw_crlf || file_crlf {
+            let normalized_after = edit.after.replace("\r\n", "\n");
+            output.extend_from_slice(normalized_after.replace('\n', "\r\n").as_bytes());
+        } else {
+            output.extend_from_slice(edit.after.as_bytes());
         }
-        output.extend_from_slice(edit.after.as_bytes());
         normalized = edit.range.end;
-        raw += edit.before.len();
+        raw = next_raw;
     }
     output.extend_from_slice(&bytes[raw..]);
     Ok(output)
+}
+
+fn match_raw_before(bytes: &[u8], start: usize, before: &str) -> Option<(usize, bool)> {
+    let mut raw = start;
+    let mut saw_crlf = false;
+    for &expected in before.as_bytes() {
+        if expected == b'\n'
+            && bytes
+                .get(raw..)
+                .is_some_and(|rest| rest.starts_with(b"\r\n"))
+        {
+            saw_crlf = true;
+            raw += 2;
+        } else if bytes.get(raw) == Some(&expected) {
+            raw += 1;
+        } else {
+            return None;
+        }
+    }
+    Some((raw, saw_crlf))
 }
 
 const MAX_NOTE_BYTES: u64 = 16 * 1024 * 1024;
@@ -762,6 +950,14 @@ fn failure(key: &'static str) -> io::Error {
 fn check_cancel(cancel: &ApiCancellation) -> io::Result<()> {
     if cancel.is_cancelled() {
         Err(failure("tool.cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_write_gate(allow_write: Option<&dyn Fn() -> bool>) -> io::Result<()> {
+    if allow_write.is_some_and(|allow| !allow()) {
+        Err(failure("tool.read_only"))
     } else {
         Ok(())
     }

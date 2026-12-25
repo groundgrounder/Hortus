@@ -14,6 +14,10 @@ use std::{
 
 #[cfg(unix)]
 use rustix::fs::{self as fd, AtFlags, Mode, OFlags};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+pub(super) const MAX_DIR_DEPTH: usize = 64;
 
 pub(super) struct Paths {
     root: PathBuf,
@@ -62,10 +66,16 @@ impl Paths {
             .file_name()
             .ok_or_else(|| failure("tool.invalid_path"))?
             .to_owned();
+        let parent_rel = path.parent().ok_or_else(|| failure("tool.invalid_path"))?;
+        let protected = is_protected_root_note(parent_rel, &name);
         #[cfg(unix)]
         {
-            let parent = self.dir(path.parent().ok_or_else(|| failure("tool.invalid_path"))?)?;
-            Ok(NotePath { name, parent })
+            let parent = self.dir(parent_rel)?;
+            Ok(NotePath {
+                name,
+                protected,
+                parent,
+            })
         }
         #[cfg(not(unix))]
         {
@@ -75,7 +85,11 @@ impl Paths {
             }) {
                 return Err(failure("tool.invalid_path"));
             }
-            Ok(NotePath { name, target })
+            Ok(NotePath {
+                name,
+                protected,
+                target,
+            })
         }
     }
 
@@ -151,6 +165,13 @@ impl Paths {
     }
 }
 
+pub(super) fn is_protected_root_note(parent: &Path, name: &std::ffi::OsStr) -> bool {
+    parent.as_os_str().is_empty()
+        && name
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("AGENTS.md"))
+}
+
 pub(super) fn validate(path: &str) -> io::Result<()> {
     if path.contains('\\') || !path.split('/').all(allowed_component) {
         return Err(failure("tool.invalid_path"));
@@ -169,13 +190,67 @@ fn allowed_component(name: &str) -> bool {
 
 pub(super) struct NotePath {
     name: std::ffi::OsString,
+    protected: bool,
     #[cfg(unix)]
     parent: File,
     #[cfg(not(unix))]
     target: PathBuf,
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FileStamp {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
 impl NotePath {
+    pub(super) fn ensure_writable_path(&self) -> io::Result<()> {
+        if self.protected {
+            Err(failure("tool.protected_path"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn stamp(&self) -> io::Result<FileStamp> {
+        #[cfg(unix)]
+        {
+            let stat = fd::statat(&self.parent, &self.name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if fd::FileType::from_raw_mode(stat.st_mode) != fd::FileType::RegularFile {
+                return Err(failure("tool.not_file"));
+            }
+            Ok(FileStamp {
+                dev: stat.st_dev,
+                ino: stat.st_ino,
+                len: stat.st_size as u64,
+                mtime_sec: stat.st_mtime as i64,
+                mtime_nsec: stat.st_mtime_nsec as i64,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = fs::symlink_metadata(&self.target)?;
+            if !meta.is_file() {
+                return Err(failure("tool.not_file"));
+            }
+            Ok(FileStamp {
+                len: meta.len(),
+                mtime: meta.modified().ok(),
+            })
+        }
+    }
+
     fn open(&self) -> io::Result<File> {
         #[cfg(unix)]
         let file = File::from(fd::openat(
@@ -236,6 +311,7 @@ impl NotePath {
     }
 
     pub(super) fn remove(&self) -> io::Result<()> {
+        self.ensure_writable_path()?;
         self.check(false)?;
         #[cfg(unix)]
         {
@@ -253,6 +329,7 @@ impl NotePath {
         baseline: Option<&DiskVersion>,
         staging: &Staging,
     ) -> io::Result<DiskVersion> {
+        self.ensure_writable_path()?;
         check_size(Path::new(&self.name), bytes.len() as u64)?;
         self.check(baseline.is_none())?;
         #[cfg(unix)]
@@ -273,10 +350,7 @@ impl NotePath {
                 if !baseline.matches(&self.read()?) {
                     return Err(failure("tool.changed_on_disk"));
                 }
-                #[cfg(target_os = "android")]
-                self.replace_android(staging, &name, baseline, staged.as_file())?;
-                #[cfg(not(target_os = "android"))]
-                fd::renameat(&staging.directory, &name, &self.parent, &self.name)?;
+                self.replace_staged(staging, &name, baseline, staged.as_file())?;
             } else {
                 publish_new(&staging.directory, &name, &self.parent, &self.name)?;
             }
@@ -304,24 +378,42 @@ impl NotePath {
         Ok(DiskVersion::new(bytes.to_vec()))
     }
 
-    #[cfg(target_os = "android")]
-    fn replace_android(
+    #[cfg(unix)]
+    fn replace_staged(
         &self,
         staging: &Staging,
         name: &std::ffi::OsStr,
         baseline: &DiskVersion,
         staged: &File,
     ) -> io::Result<()> {
-        match fd::renameat(&staging.directory, name, &self.parent, &self.name) {
+        self.replace_with_rename(staging, baseline, staged, || {
+            fd::renameat(&staging.directory, name, &self.parent, &self.name)
+        })
+    }
+
+    #[cfg(unix)]
+    fn replace_with_rename(
+        &self,
+        staging: &Staging,
+        baseline: &DiskVersion,
+        staged: &File,
+        rename: impl FnOnce() -> rustix::io::Result<()>,
+    ) -> io::Result<()> {
+        match rename() {
             Ok(()) => Ok(()),
+            #[cfg(target_os = "android")]
             Err(error) if android_replace_needs_sibling(error, &staging.base, &staging.root) => {
+                self.replace_from_sibling(&staging.root, baseline, staged)
+            }
+            #[cfg(not(target_os = "android"))]
+            Err(rustix::io::Errno::XDEV) => {
                 self.replace_from_sibling(&staging.root, baseline, staged)
             }
             Err(error) => Err(error.into()),
         }
     }
 
-    #[cfg(all(unix, any(target_os = "android", test)))]
+    #[cfg(unix)]
     fn replace_from_sibling(
         &self,
         root: &Path,
@@ -330,26 +422,104 @@ impl NotePath {
     ) -> io::Result<()> {
         use std::io::{Seek, SeekFrom};
 
-        let parent = root.parent().ok_or_else(|| failure("tool.invalid_path"))?;
-        let sibling = Staging::new(parent, root)?;
-        let mut replacement = tempfile::NamedTempFile::new_in(sibling.temporary.path())?;
-        let mut staged = staged;
-        staged.seek(SeekFrom::Start(0))?;
-        io::copy(&mut staged, replacement.as_file_mut())?;
-        preserve_permissions(staged, replacement.as_file())?;
-        replacement.as_file().sync_all()?;
-        if !baseline.matches(&self.read()?) {
+        let attempt_sibling = (|| -> rustix::io::Result<io::Result<()>> {
+            let parent = match root.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => return Err(rustix::io::Errno::XDEV),
+            };
+            let sibling = match Staging::new(parent, root) {
+                Ok(sibling) => sibling,
+                Err(_) => return Err(rustix::io::Errno::XDEV),
+            };
+            let mut replacement = match tempfile::NamedTempFile::new_in(sibling.temporary.path()) {
+                Ok(file) => file,
+                Err(_) => return Err(rustix::io::Errno::XDEV),
+            };
+            let mut staged = staged;
+            if let Err(error) = staged
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| io::copy(&mut staged, replacement.as_file_mut()))
+                .and_then(|_| preserve_permissions(staged, replacement.as_file()))
+                .and_then(|_| replacement.as_file().sync_all())
+            {
+                return Ok(Err(error));
+            }
+            let current = match self.read() {
+                Ok(current) => current,
+                Err(error) => return Ok(Err(error)),
+            };
+            if !baseline.matches(&current) {
+                return Ok(Err(failure("tool.changed_on_disk")));
+            }
+            let name = match replacement.path().file_name() {
+                Some(name) => name,
+                None => return Ok(Err(failure("tool.invalid_path"))),
+            };
+            fd::renameat(&sibling.directory, name, &self.parent, &self.name)?;
+            Ok(Ok(()))
+        })();
+
+        match attempt_sibling {
+            Ok(result) => result,
+            Err(rustix::io::Errno::XDEV) => self.replace_in_place(baseline, staged),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn replace_in_place(&self, baseline: &DiskVersion, staged: &File) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+
+        let mut target = File::from(fd::openat(
+            &self.parent,
+            &self.name,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let expected = fd::fstat(&target)?;
+        if fd::FileType::from_raw_mode(expected.st_mode) != fd::FileType::RegularFile {
+            return Err(failure("tool.not_file"));
+        }
+        if target.metadata()?.permissions().mode() & 0o222 == 0 {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let matches_target = || {
+            fd::statat(&self.parent, &self.name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|current| {
+                current.st_dev == expected.st_dev && current.st_ino == expected.st_ino
+            })
+        };
+        if !matches_target() {
             return Err(failure("tool.changed_on_disk"));
         }
-        let name = replacement
-            .path()
-            .file_name()
-            .ok_or_else(|| failure("tool.invalid_path"))?;
-        fd::renameat(&sibling.directory, name, &self.parent, &self.name)?;
+        let name = Path::new(&self.name);
+        check_size(name, expected.st_size as u64)?;
+        let mut current = Vec::new();
+        target
+            .try_clone()?
+            .take(super::size_limit(name) + 1)
+            .read_to_end(&mut current)?;
+        if !baseline.matches(&DiskVersion::new(current)) || !matches_target() {
+            return Err(failure("tool.changed_on_disk"));
+        }
+        let mut staged = staged;
+        staged.seek(SeekFrom::Start(0))?;
+        target.seek(SeekFrom::Start(0))?;
+        target.set_len(0)?;
+        let copy = io::copy(&mut staged, &mut target).and_then(|_| target.sync_all());
+        if let Err(error) = copy {
+            // Best-effort restore on the exact same open descriptor.
+            let _ = target.seek(SeekFrom::Start(0));
+            let _ = target.set_len(0);
+            let _ = target.write_all(&baseline.bytes);
+            let _ = target.sync_all();
+            return Err(error);
+        }
         Ok(())
     }
 
     pub(super) fn move_to(&self, target: &NotePath) -> io::Result<()> {
+        self.ensure_writable_path()?;
+        target.ensure_writable_path()?;
         self.check(false)?;
         if target.exists()? {
             return Err(failure("tool.already_exists"));
@@ -378,7 +548,6 @@ pub(super) struct Staging {
     directory: File,
     #[cfg(target_os = "android")]
     base: PathBuf,
-    #[cfg(any(target_os = "android", not(unix)))]
     root: PathBuf,
 }
 
@@ -399,7 +568,6 @@ impl Staging {
             directory,
             #[cfg(target_os = "android")]
             base,
-            #[cfg(any(target_os = "android", not(unix)))]
             root: root.to_owned(),
         })
     }
@@ -416,7 +584,6 @@ fn publish_new(
     match fd::renameat_with(from, source, to, target, fd::RenameFlags::NOREPLACE) {
         Ok(()) => return Ok(()),
         Err(rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL) => {}
-        #[cfg(target_os = "android")]
         Err(rustix::io::Errno::XDEV) => return publish_new_exclusive(from, source, to, target),
         Err(error) => return Err(error.into()),
     }
@@ -430,6 +597,10 @@ fn publish_new(
             | rustix::io::Errno::XDEV
             | rustix::io::Errno::NOTSUP,
         ) => {
+            return publish_new_exclusive(from, source, to, target);
+        }
+        #[cfg(not(target_os = "android"))]
+        Err(rustix::io::Errno::XDEV) => {
             return publish_new_exclusive(from, source, to, target);
         }
         Err(error) => return Err(error.into()),
@@ -465,7 +636,7 @@ fn android_replace_needs_sibling(error: rustix::io::Errno, base: &Path, root: &P
         && !root.starts_with(android)
 }
 
-#[cfg(all(unix, any(target_os = "android", test)))]
+#[cfg(unix)]
 fn publish_new_exclusive(
     from: &File,
     source_name: &std::ffi::OsStr,
@@ -522,7 +693,6 @@ fn open_dir(path: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 fn preserve_permissions(source: &File, staged: &File) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let permissions = source.metadata()?.permissions();
     if permissions.mode() & 0o222 == 0 {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
@@ -651,5 +821,41 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn xdev_replace_falls_back_to_sibling_and_in_place_without_losing_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let staging_dir = temp.path().join("staging");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&staging_dir).unwrap();
+        let path = root.join("note.md");
+        std::fs::write(&path, b"old-content").unwrap();
+        let paths = Paths::new(root.canonicalize().unwrap()).unwrap();
+        let note = paths.note("note.md").unwrap();
+        let staging = Staging::new(&staging_dir, paths.root()).unwrap();
+        let mut staged = tempfile::tempfile().unwrap();
+        staged.write_all(b"updated-content").unwrap();
+        note.replace_with_rename(
+            &staging,
+            &DiskVersion::new(b"old-content".to_vec()),
+            &staged,
+            || Err(rustix::io::Errno::XDEV),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"updated-content");
+        // Verify in-place fallback directly (e.g., when vault parent is also cross-device or unwritable).
+        note.replace_in_place(&DiskVersion::new(b"stale".to_vec()), &staged)
+            .unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"updated-content");
+        staged.set_len(0).unwrap();
+        use std::io::{Seek, SeekFrom};
+        staged.seek(SeekFrom::Start(0)).unwrap();
+        staged.write_all(b"in-place-ok").unwrap();
+        note.replace_in_place(&DiskVersion::new(b"updated-content".to_vec()), &staged)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"in-place-ok");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     }
 }

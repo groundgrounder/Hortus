@@ -17,8 +17,8 @@ use std::{
     collections::HashSet,
     ops::Deref,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, mpsc},
-    thread::{self, JoinHandle},
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
+    thread::{self, JoinHandle, ThreadId},
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
@@ -38,6 +38,7 @@ impl ApiAgentRuntime {
 
     /// Script is an array of HTTP replies with status, body, and optional chunk/delay and request
     /// expectations. The mock has no network fallback.
+    #[cfg(any(test, feature = "test-mocks"))]
     pub fn new_mock(script: &str) -> ApiResult<Self> {
         Ok(Self {
             transport: TransportFactory::mock(script)?,
@@ -98,15 +99,32 @@ impl ApiAgentRuntime {
                 approval: None,
                 next_turn: 1,
             }),
-            write_gate: Mutex::new(()),
             guide: guide_status,
         });
         let (started, initialized) = mpsc::sync_channel(1);
         let worker_core = core.clone();
         let self_transport = self.transport.clone();
+        let worker_state = Arc::new((
+            Mutex::new(WorkerState {
+                handle: None,
+                thread_id: None,
+                exited: false,
+            }),
+            Condvar::new(),
+        ));
+        let exiting_state = worker_state.clone();
         let worker = thread::Builder::new()
             .name("hortus-api-agent".into())
             .spawn(move || {
+                struct ExitSignal(Arc<(Mutex<WorkerState>, Condvar)>);
+                impl Drop for ExitSignal {
+                    fn drop(&mut self) {
+                        let mut state = lock(&self.0.0);
+                        state.exited = true;
+                        self.0.1.notify_all();
+                    }
+                }
+                let _exit_signal = ExitSignal(exiting_state);
                 let setup = runtime().and_then(|runtime| {
                     let client = Client::new(config.connection.clone(), &self_transport)?;
                     Ok((runtime, client))
@@ -155,6 +173,12 @@ impl ApiAgentRuntime {
                 worker.emit(ApiAgentEvent::Exited);
             })
             .map_err(|_| ApiError::NetworkError)?;
+        let thread_id = worker.thread().id();
+        {
+            let mut state = lock(&worker_state.0);
+            state.thread_id = Some(thread_id);
+            state.handle = Some(worker);
+        }
         initialized.recv().map_err(|_| ApiError::NetworkError)??;
         Ok(ApiSessionHandle {
             control: ApiSessionControl {
@@ -162,7 +186,7 @@ impl ApiAgentRuntime {
                     core,
                     commands,
                     events: Mutex::new(event_rx),
-                    worker: Mutex::new(Some(worker)),
+                    worker: worker_state,
                 }),
             },
         })
@@ -250,8 +274,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct Core {
     live: Mutex<Live>,
-    write_gate: Mutex<()>,
     guide: ApiGuideStatus,
+}
+
+struct WorkerState {
+    handle: Option<JoinHandle<()>>,
+    thread_id: Option<ThreadId>,
+    exited: bool,
 }
 
 #[derive(Clone)]
@@ -282,7 +311,7 @@ struct Owner {
     core: Arc<Core>,
     commands: mpsc::Sender<Command>,
     events: Mutex<mpsc::Receiver<ApiAgentEvent>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Arc<(Mutex<WorkerState>, Condvar)>,
 }
 
 impl Owner {
@@ -296,11 +325,36 @@ impl Owner {
             let _ = self.commands.send(Command::Close);
         }
     }
+
+    fn wait_closed(&self) -> ApiResult<()> {
+        self.request_close();
+        let current = thread::current().id();
+        let (lock_state, done) = &*self.worker;
+        let handle = {
+            let mut state = lock(lock_state);
+            if state.thread_id == Some(current) {
+                return Ok(());
+            }
+            state.handle.take()
+        };
+        if let Some(worker) = handle {
+            let joined = worker.join();
+            let mut state = lock(lock_state);
+            state.exited = true;
+            done.notify_all();
+            return joined.map_err(|_| ApiError::NetworkError);
+        }
+        let mut state = lock(lock_state);
+        while !state.exited {
+            state = done.wait(state).unwrap_or_else(|error| error.into_inner());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.request_close();
+        let _ = self.wait_closed();
     }
 }
 
@@ -388,7 +442,6 @@ impl ApiSessionControl {
     }
 
     pub fn set_permission_mode(&self, mode: PermissionMode) -> ApiResult<()> {
-        let _gate = lock(&self.owner.core.write_gate);
         let mut live = lock(&self.owner.core.live);
         live.ensure_open()?;
         live.settings.mode = mode;
@@ -423,11 +476,7 @@ impl ApiSessionControl {
     }
 
     pub fn close(&self) -> ApiResult<()> {
-        self.owner.request_close();
-        if let Some(worker) = lock(&self.owner.worker).take() {
-            worker.join().map_err(|_| ApiError::NetworkError)?;
-        }
-        Ok(())
+        self.owner.wait_closed()
     }
 
     pub fn state(&self) -> SessionState {
@@ -669,10 +718,17 @@ impl Worker {
                     };
                 if allowed {
                     self.emit(update("in_progress", summary));
-                    let _gate = tool.writes().then(|| lock(&self.core.write_gate));
                     let mode = lock(&self.core.live).settings.mode;
+                    let core = &self.core;
+                    let allow_write = || lock(&core.live).settings.mode != PermissionMode::ReadOnly;
                     self.tools
-                        .execute(tool, &input, mode, cancel)
+                        .execute_with_gate(
+                            tool,
+                            &input,
+                            mode,
+                            cancel,
+                            tool.writes().then_some(&allow_write as &dyn Fn() -> bool),
+                        )
                         .map_err(tools::error_text)
                 } else {
                     Err(if request_mode == PermissionMode::ReadOnly

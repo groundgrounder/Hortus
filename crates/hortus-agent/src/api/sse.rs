@@ -36,37 +36,68 @@ impl SseDecoder {
                 continue;
             }
             self.after_cr = byte == b'\r';
-            let mut line = std::str::from_utf8(&self.line).map_err(|_| ApiError::ProtocolError)?;
-            if !self.first_line {
-                self.first_line = true;
-                line = line.trim_start_matches('\u{feff}');
-            }
-            if line.is_empty() {
-                if self.has_data || self.event == "error" {
-                    let keep_going = dispatch(&self.event, &self.data)?;
-                    self.data.clear();
-                    self.has_data = false;
-                    if !keep_going {
-                        return Ok(false);
-                    }
-                }
-                self.event.clear();
-            } else {
-                let (field, value) = line.split_once(':').unwrap_or((line, ""));
-                let value = value.strip_prefix(' ').unwrap_or(value);
-                match field {
-                    "event" => self.event = value.to_owned(),
-                    "data" => {
-                        if self.has_data {
-                            self.data.push('\n');
-                        }
-                        self.data.push_str(value);
-                        self.has_data = true;
-                    }
-                    _ => {}
-                }
+            if !self.process_line(&mut dispatch)? {
+                self.line.clear();
+                return Ok(false);
             }
             self.line.clear();
+        }
+        Ok(true)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        mut dispatch: impl FnMut(&str, &str) -> ApiResult<bool>,
+    ) -> ApiResult<()> {
+        if !self.line.is_empty() {
+            let keep_going = self.process_line(&mut dispatch)?;
+            self.line.clear();
+            if !keep_going {
+                return Ok(());
+            }
+        }
+        if self.has_data || self.event == "error" {
+            let _ = dispatch(&self.event, &self.data)?;
+            self.data.clear();
+            self.has_data = false;
+            self.event.clear();
+        }
+        Ok(())
+    }
+
+    fn process_line(
+        &mut self,
+        dispatch: &mut impl FnMut(&str, &str) -> ApiResult<bool>,
+    ) -> ApiResult<bool> {
+        let mut line = std::str::from_utf8(&self.line).map_err(|_| ApiError::ProtocolError)?;
+        if !self.first_line {
+            self.first_line = true;
+            line = line.trim_start_matches('\u{feff}');
+        }
+        if line.is_empty() {
+            if self.has_data || self.event == "error" {
+                let keep_going = dispatch(&self.event, &self.data)?;
+                self.data.clear();
+                self.has_data = false;
+                if !keep_going {
+                    return Ok(false);
+                }
+            }
+            self.event.clear();
+        } else {
+            let (field, value) = line.split_once(':').unwrap_or((line, ""));
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match field {
+                "event" => self.event = value.to_owned(),
+                "data" => {
+                    if self.has_data {
+                        self.data.push('\n');
+                    }
+                    self.data.push_str(value);
+                    self.has_data = true;
+                }
+                _ => {}
+            }
         }
         Ok(true)
     }
@@ -176,6 +207,7 @@ impl Reply {
         let ended = self.done || (format == ApiFormat::OpenAi && self.stop_reason.is_some());
         let expected_calls = match self.stop_reason.as_deref() {
             Some("tool_calls" | "tool_use") => !calls.is_empty(),
+            Some("stop") if format == ApiFormat::OpenAi => true,
             Some(_) => calls.is_empty(),
             None => true,
         };
@@ -209,7 +241,7 @@ impl Reply {
                     emit(Delta::Text(text));
                 }
                 for key in ["reasoning_content", "reasoning"] {
-                    if let Some(thought) = delta[key].as_str() {
+                    if let Some(thought) = delta[key].as_str().filter(|text| !text.is_empty()) {
                         self.thought.push_str(thought);
                         self.reasoning_field.get_or_insert(key);
                         emit(Delta::Thought(thought));
@@ -220,8 +252,8 @@ impl Reply {
                     for call in calls {
                         let index = call["index"].as_u64().ok_or(ApiError::ProtocolError)?;
                         let entry = self.open_calls.entry(index).or_default();
-                        append(&mut entry.id, &call["id"]);
-                        append(&mut entry.name, &call["function"]["name"]);
+                        append_call_identity(&mut entry.id, &call["id"]);
+                        append_call_identity(&mut entry.name, &call["function"]["name"]);
                         append(&mut entry.arguments, &call["function"]["arguments"]);
                     }
                 }
@@ -384,6 +416,16 @@ fn append(text: &mut String, value: &Value) {
     if let Some(part) = value.as_str() {
         text.push_str(part);
     }
+}
+
+fn append_call_identity(text: &mut String, value: &Value) {
+    let Some(part) = value.as_str() else {
+        return;
+    };
+    if part.is_empty() || (!text.is_empty() && text == part) {
+        return;
+    }
+    text.push_str(part);
 }
 
 fn format_usage_openai(value: &Value) -> TurnUsage {

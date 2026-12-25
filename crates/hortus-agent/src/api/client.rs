@@ -1,19 +1,25 @@
 use super::sse::{Delta, MAX_BYTES, Reply, SseDecoder};
 use super::{ApiConnectionConfig, ApiError, ApiFormat, ApiResult, model::redact};
 use crate::ProxyPolicy;
-use futures_util::{Stream, StreamExt, stream};
+#[cfg(any(test, feature = "test-mocks"))]
+use futures_util::stream;
+use futures_util::{Stream, StreamExt};
 use reqwest::{
     Url,
     header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue},
 };
+#[cfg(any(test, feature = "test-mocks"))]
 use serde::Deserialize;
 use serde_json::Value;
+#[cfg(any(test, feature = "test-mocks"))]
+use std::collections::VecDeque;
+#[cfg(any(test, feature = "test-mocks"))]
+use std::sync::Mutex;
 use std::{
-    collections::VecDeque,
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -132,9 +138,11 @@ fn network_error(error: reqwest::Error) -> ApiError {
 
 #[derive(Clone, Default)]
 pub(super) struct TransportFactory {
+    #[cfg(any(test, feature = "test-mocks"))]
     mock: Option<Arc<MockApiTransport>>,
 }
 
+#[cfg(any(test, feature = "test-mocks"))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MockReply {
@@ -156,14 +164,17 @@ struct MockReply {
     expect_json: Option<Value>,
 }
 
+#[cfg(any(test, feature = "test-mocks"))]
 fn success() -> u16 {
     200
 }
 
+#[cfg(any(test, feature = "test-mocks"))]
 struct MockApiTransport {
     responses: Mutex<VecDeque<MockReply>>,
 }
 
+#[cfg(any(test, feature = "test-mocks"))]
 impl ApiHttpTransport for MockApiTransport {
     fn send(&self, request: Request) -> ResponseFuture<'_> {
         let reply = self
@@ -218,6 +229,7 @@ impl ApiHttpTransport for MockApiTransport {
 }
 
 impl TransportFactory {
+    #[cfg(any(test, feature = "test-mocks"))]
     pub(super) fn mock(script: &str) -> ApiResult<Self> {
         if script.len() > 32 * 1024 * 1024 {
             return Err(ApiError::InvalidConfig);
@@ -231,6 +243,7 @@ impl TransportFactory {
     }
 
     fn build(&self, config: &ApiConnectionConfig) -> ApiResult<Arc<dyn ApiHttpTransport>> {
+        #[cfg(any(test, feature = "test-mocks"))]
         if let Some(mock) = &self.mock {
             return Ok(mock.clone());
         }
@@ -258,6 +271,9 @@ pub(super) struct Client {
     transport: Arc<dyn ApiHttpTransport>,
 }
 
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const FIRST_CHUNK_TIMEOUT_FLOOR: Duration = Duration::from_secs(1);
+
 impl Client {
     pub(super) fn new(config: ApiConnectionConfig, factory: &TransportFactory) -> ApiResult<Self> {
         let url = config.base_url.trim();
@@ -280,9 +296,12 @@ impl Client {
         let local = match base.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            Some(url::Host::Domain(domain)) => domain == "localhost",
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
             None => false,
         };
+        if !config.api_key.trim().is_empty() && base.scheme() == "http" && !local {
+            return Err(ApiError::InvalidConfig);
+        }
         let mut headers = HeaderMap::new();
         if config.api_key.is_empty() {
             if config.format != ApiFormat::OpenAi || !local {
@@ -359,10 +378,42 @@ impl Client {
             200..=299 => Ok(response),
             401 | 403 => Err(ApiError::AuthRequired),
             429 => Err(ApiError::RateLimited),
-            400 | 404 | 422 if tools => Err(ApiError::ToolsUnsupported),
+            400 | 422 if tools => {
+                if self
+                    .error_indicates_tools_unsupported(response, cancel)
+                    .await?
+                {
+                    Err(ApiError::ToolsUnsupported)
+                } else {
+                    Err(ApiError::InvalidConfig)
+                }
+            }
             400 | 404 | 422 => Err(ApiError::InvalidConfig),
             _ => Err(ApiError::NetworkError),
         }
+    }
+
+    async fn error_indicates_tools_unsupported(
+        &self,
+        mut response: Response,
+        cancel: &ApiCancellation,
+    ) -> ApiResult<bool> {
+        let mut body = Vec::new();
+        let timeout_budget = self.config.timeouts.idle.min(Duration::from_secs(2));
+        while body.len() < MAX_ERROR_BODY_BYTES {
+            match next(&mut response, cancel, timeout_budget).await {
+                Ok(Some(chunk)) => {
+                    let remaining = MAX_ERROR_BODY_BYTES - body.len();
+                    let take = chunk.len().min(remaining);
+                    body.extend_from_slice(&chunk[..take]);
+                }
+                Ok(None) => break,
+                Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
+                Err(_) => break,
+            }
+        }
+        // Only inspect bounded bytes in memory; never echo raw response text.
+        Ok(error_body_indicates_tools_unsupported(&body))
     }
 
     pub(super) async fn complete(
@@ -384,11 +435,13 @@ impl Client {
             .config
             .timeouts
             .first_byte
-            .saturating_sub(start.elapsed());
+            .saturating_sub(start.elapsed())
+            .max(FIRST_CHUNK_TIMEOUT_FLOOR);
+        let mut continued = true;
         while let Some(chunk) = next(&mut response, cancel, duration).await? {
             duration = self.config.timeouts.idle;
             let mut usage = false;
-            let continued = decoder.feed(&chunk, |event, data| {
+            continued = decoder.feed(&chunk, |event, data| {
                 let continued = reply.apply(format, event, data, &mut |delta| match delta {
                     Delta::Usage => usage = true,
                     _ => emit(delta, &crate::TurnUsage::empty(crate::UsageScope::Turn)),
@@ -402,6 +455,19 @@ impl Client {
                 break;
             }
         }
+        if continued {
+            let mut usage = false;
+            decoder.finish(|event, data| {
+                let keep_going = reply.apply(format, event, data, &mut |delta| match delta {
+                    Delta::Usage => usage = true,
+                    _ => emit(delta, &crate::TurnUsage::empty(crate::UsageScope::Turn)),
+                })?;
+                if std::mem::take(&mut usage) {
+                    emit(Delta::Usage, &reply.usage);
+                }
+                Ok(keep_going)
+            })?;
+        }
         reply.finish(format)?;
         Ok(reply)
     }
@@ -414,7 +480,8 @@ impl Client {
             .config
             .timeouts
             .first_byte
-            .saturating_sub(start.elapsed());
+            .saturating_sub(start.elapsed())
+            .max(FIRST_CHUNK_TIMEOUT_FLOOR);
         while let Some(chunk) = next(&mut response, cancel, duration).await? {
             duration = self.config.timeouts.idle;
             if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
@@ -443,6 +510,18 @@ impl Client {
         models.dedup();
         Ok(models)
     }
+}
+
+fn error_body_indicates_tools_unsupported(body: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let mentions_tool = lower.contains("tool") || lower.contains("function");
+    let mentions_unsupported = lower.contains("unsupported")
+        || lower.contains("not support")
+        || lower.contains("not_support")
+        || lower.contains("unknown")
+        || lower.contains("unrecognized")
+        || lower.contains("not allowed");
+    mentions_tool && mentions_unsupported
 }
 
 async fn next(

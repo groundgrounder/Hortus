@@ -229,14 +229,25 @@ pub(super) fn redact_delta(pending: &mut String, delta: &str, key: &str, flush: 
         safe.push_str("<redacted>");
         pending.drain(..start + key.len());
     }
-    let tail = if flush {
-        0
-    } else {
-        pending
-            .char_indices()
-            .find(|(start, _)| key.starts_with(&pending[*start..]))
-            .map_or(0, |(start, _)| pending.len() - start)
-    };
+    if flush {
+        let min_prefix = key.len().min(4);
+        if let Some((start, _)) = pending.char_indices().find(|(start, _)| {
+            let suffix = &pending[*start..];
+            suffix.len() < key.len() && suffix.len() >= min_prefix && key.starts_with(suffix)
+        }) {
+            safe.push_str(&pending[..start]);
+            safe.push_str("[REDACTED]");
+            pending.clear();
+        } else {
+            safe.push_str(pending);
+            pending.clear();
+        }
+        return safe;
+    }
+    let tail = pending
+        .char_indices()
+        .find(|(start, _)| key.starts_with(&pending[*start..]))
+        .map_or(0, |(start, _)| pending.len() - start);
     safe.extend(pending.drain(..pending.len() - tail));
     safe
 }

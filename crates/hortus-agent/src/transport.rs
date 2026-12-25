@@ -240,13 +240,13 @@ mod unix {
     }
 
     fn write_frames(
-        mut stdin: impl Write,
+        mut stdin: impl Write + AsRawFd,
         writes: Receiver<Vec<u8>>,
         stop: &AtomicBool,
         failed: &AtomicBool,
     ) {
         while !stop.load(Ordering::Acquire) {
-            match writes.recv_timeout(POLL) {
+            match writes.recv() {
                 Ok(frame) => {
                     let mut remaining = frame.as_slice();
                     while !remaining.is_empty() && !stop.load(Ordering::Acquire) {
@@ -254,7 +254,22 @@ mod unix {
                             Ok(n) if n != 0 => remaining = &remaining[n..],
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                thread::sleep(POLL)
+                                let mut pipe = libc::pollfd {
+                                    fd: stdin.as_raw_fd(),
+                                    events: libc::POLLOUT,
+                                    revents: 0,
+                                };
+                                // SAFETY: pipe describes one live, owned fd for the duration of poll.
+                                let result = unsafe {
+                                    libc::poll(&mut pipe, 1, POLL.as_millis() as libc::c_int)
+                                };
+                                if result < 0
+                                    && io::Error::last_os_error().kind()
+                                        != io::ErrorKind::Interrupted
+                                {
+                                    failed.store(true, Ordering::Release);
+                                    return;
+                                }
                             }
                             _ => {
                                 failed.store(true, Ordering::Release);
@@ -263,8 +278,7 @@ mod unix {
                         }
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(_) => return,
             }
         }
     }
@@ -310,14 +324,27 @@ mod unix {
         }
     }
 
-    fn drain_stderr(mut stderr: impl Read, stop: &AtomicBool) {
+    fn drain_stderr(mut stderr: impl Read + AsRawFd, stop: &AtomicBool) {
+        const STDERR_POLL_MS: libc::c_int = 250;
         let mut buffer = [0; CHUNK];
         while !stop.load(Ordering::Acquire) {
             match stderr.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let mut pipe = libc::pollfd {
+                        fd: stderr.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: pipe describes one live, owned fd for the duration of poll.
+                    let result = unsafe { libc::poll(&mut pipe, 1, STDERR_POLL_MS) };
+                    if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         }
