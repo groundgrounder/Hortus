@@ -106,6 +106,68 @@ struct Mac160ARegressionTests {
         func makeRuntime() throws -> ApiAgentRuntimeHandle { runtime }
     }
 
+    @MainActor
+    private final class TwoDocumentFixture {
+        let directory: URL
+        let vault: URL
+        let cache: URL
+        let recovery: URL
+        let core: WorkspaceCore
+        let workspace: Workspace
+        let docA: NoteDocument
+        let docB: NoteDocument
+        let urlA: URL
+        let urlB: URL
+
+        init() throws {
+            directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("hortus-mac160a-close-\(UUID().uuidString)", isDirectory: true)
+            vault = directory.appendingPathComponent("vault", isDirectory: true)
+            cache = directory.appendingPathComponent("cache", isDirectory: true)
+            recovery = cache.appendingPathComponent("recovery", isDirectory: true)
+            try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: recovery, withIntermediateDirectories: true)
+            urlA = vault.appendingPathComponent("a.md")
+            urlB = vault.appendingPathComponent("b.md")
+            try Data("原文A\n".utf8).write(to: urlA)
+            try Data("原文B\n".utf8).write(to: urlB)
+            core = try WorkspaceCore.inDirectories(
+                config: directory.appendingPathComponent("config").path,
+                cache: cache.path
+            )
+            let sessionA = try core.openDocument(vault: vault.path, path: "a.md")
+            let sessionB = try core.openDocument(vault: vault.path, path: "b.md")
+            docA = NoteDocument(io: DocumentIO(session: sessionA, url: urlA), initial: try sessionA.initial())
+            docB = NoteDocument(io: DocumentIO(session: sessionB, url: urlB), initial: try sessionB.initial())
+            workspace = Workspace()
+            workspace.tabs = [
+                NoteTab(path: "a.md", document: docA, loading: false),
+                NoteTab(path: "b.md", document: docB, loading: false),
+            ]
+            workspace.selected = "a.md"
+        }
+
+        func makeUnwritable() {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: recovery.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: urlA.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: urlB.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: vault.path)
+        }
+
+        func makeWritable() {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vault.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cache.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: recovery.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: urlA.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: urlB.path)
+        }
+
+        func cleanup() {
+            makeWritable()
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
     // MARK: - A1(1): 150 ms zero-jitter, local ensureLayout, live-scroll guard
 
     @Test func a1EditorIdlePauseLocalEnsureLayoutAndLiveScrollGuard() async throws {
@@ -255,6 +317,122 @@ struct Mac160ARegressionTests {
         #expect(f.view.tableEditor.isActive, "shouldChangeText 拒绝时 endSession(commit: true) 不得拆毁表格会话")
         f.view.delegate = prevDelegate
         f.view.tableEditor.endSession(commit: false, moveCaretTo: nil, restoreFocus: false)
+
+        // 4. 顶层命令入口（workspace.toggleSourceMode / standaloneCtrl.toggleSourceMode）在正文与表格单元格 IME 组合态同样阻止切换并保留未确认拼音。
+        f.document.reading = false
+        f.document.sourceMode = false
+        f.view.setSourceMode(false)
+        let workspace = Workspace()
+        workspace.tabs = [NoteTab(path: "note.md", document: f.document, loading: false)]
+        workspace.selected = "note.md"
+        #expect(workspace.canToggleSourceMode)
+
+        f.view.setSelectedRange(NSRange(location: f.view.sourceUTF16Length, length: 0))
+        f.view.setMarkedText("pinyin", selectedRange: NSRange(location: 6, length: 0),
+                              replacementRange: NSRange(location: NSNotFound, length: 0))
+        try #require(f.view.hasMarkedText())
+        workspace.toggleSourceMode()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(!f.view.sourceMode)
+        #expect(!f.document.sourceMode)
+        #expect(f.view.hasMarkedText())
+        f.view.unmarkText()
+        workspace.toggleSourceMode()
+        #expect(await Self.waitUntil { f.view.sourceMode && f.document.sourceMode })
+        workspace.toggleSourceMode()
+        #expect(await Self.waitUntil { !f.view.sourceMode && !f.document.sourceMode })
+        try await Task.sleep(for: .milliseconds(80))
+        f.layoutHost()
+
+        f.scroll.contentView.scroll(to: NSPoint(x: 0, y: f.view.minScrollY))
+        f.scroll.reflectScrolledClipView(f.scroll.contentView)
+        f.view.setSelectedRange(NSRange(location: 0, length: 0))
+        f.view.moveDown(nil)
+        try #require(f.view.tableEditor.isActive)
+        let workspaceCell = f.view.tableEditor.cellEditor
+        workspaceCell.setMarkedText("hanzi", selectedRange: NSRange(location: 5, length: 0),
+                                    replacementRange: NSRange(location: NSNotFound, length: 0))
+        try #require(workspaceCell.hasMarkedText())
+        workspace.toggleSourceMode()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(!f.view.sourceMode)
+        #expect(!f.document.sourceMode)
+        #expect(workspaceCell.hasMarkedText())
+        workspaceCell.unmarkText()
+        f.view.tableEditor.endSession(commit: false, moveCaretTo: nil, restoreFocus: false)
+
+        let standaloneTemp = try Self.makeTempDir()
+        let standaloneFile = standaloneTemp.appendingPathComponent("standalone.md")
+        try topSource.write(to: standaloneFile, atomically: true, encoding: .utf8)
+        let standaloneSession = try f.core.openStandaloneDocument(path: standaloneFile.path)
+        let standaloneDoc = NoteDocument(
+            io: DocumentIO(session: standaloneSession, url: standaloneFile),
+            initial: try standaloneSession.initial(),
+            prepareSourceStyles: true,
+            standaloneDisplayPath: standaloneFile.path
+        )
+        standaloneDoc.reading = false
+        let standaloneCtrl = StandaloneDocumentController(
+            application: nil, core: f.core,
+            displayPath: standaloneFile.path, canonicalPath: standaloneFile.path,
+            parentDir: standaloneTemp.path, document: standaloneDoc,
+            fontSize: 15, bodyFont: nil, codeFont: nil
+        )
+        let standaloneHostWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 780, height: 560),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        standaloneHostWindow.isReleasedWhenClosed = false
+        let standaloneContainer = NSView(frame: NSRect(x: 0, y: 0, width: 780, height: 560))
+        standaloneHostWindow.contentView?.addSubview(standaloneContainer)
+        let standaloneHost = NoteText.Host()
+        standaloneHost.container = standaloneContainer
+        standaloneHost.update(NoteText(
+            text: standaloneDoc.text, path: standaloneFile.path, vault: standaloneTemp.path,
+            fontSize: 15, service: f.service, core: f.core,
+            document: standaloneDoc, remember: { _, _ in }
+        ))
+        let standaloneEditor = try #require(standaloneHost.surface?.editor.view)
+        TestWindowSupport.present(standaloneHostWindow, firstResponder: standaloneEditor)
+        #expect(await Self.waitUntil { standaloneEditor.isEditable })
+        standaloneHostWindow.contentView?.layoutSubtreeIfNeeded()
+        standaloneContainer.layoutSubtreeIfNeeded()
+
+        standaloneEditor.setSelectedRange(NSRange(location: standaloneEditor.sourceUTF16Length, length: 0))
+        standaloneEditor.setMarkedText("pinyin", selectedRange: NSRange(location: 6, length: 0),
+                                       replacementRange: NSRange(location: NSNotFound, length: 0))
+        try #require(standaloneEditor.hasMarkedText())
+        standaloneCtrl.toggleSourceMode()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(!standaloneEditor.sourceMode)
+        #expect(!standaloneDoc.sourceMode)
+        #expect(standaloneEditor.hasMarkedText())
+        standaloneEditor.unmarkText()
+        standaloneCtrl.toggleSourceMode()
+        #expect(await Self.waitUntil { standaloneEditor.sourceMode && standaloneDoc.sourceMode })
+        standaloneCtrl.toggleSourceMode()
+        #expect(await Self.waitUntil { !standaloneEditor.sourceMode && !standaloneDoc.sourceMode })
+        try await Task.sleep(for: .milliseconds(80))
+        standaloneHostWindow.contentView?.layoutSubtreeIfNeeded()
+
+        standaloneEditor.setSelectedRange(NSRange(location: 0, length: 0))
+        standaloneEditor.moveDown(nil)
+        try #require(standaloneEditor.tableEditor.isActive)
+        let standaloneCell = standaloneEditor.tableEditor.cellEditor
+        standaloneCell.setMarkedText("hanzi", selectedRange: NSRange(location: 5, length: 0),
+                                     replacementRange: NSRange(location: NSNotFound, length: 0))
+        try #require(standaloneCell.hasMarkedText())
+        standaloneCtrl.toggleSourceMode()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(!standaloneEditor.sourceMode)
+        #expect(!standaloneDoc.sourceMode)
+        #expect(standaloneCell.hasMarkedText())
+        standaloneCell.unmarkText()
+        standaloneEditor.tableEditor.endSession(commit: false, moveCaretTo: nil, restoreFocus: false)
+        standaloneHost.destroy()
+        standaloneHostWindow.close()
+        await standaloneCtrl.stopWatchingAndWait()
+        try? FileManager.default.removeItem(at: standaloneTemp)
         await f.close()
     }
 
@@ -533,6 +711,116 @@ struct Mac160ARegressionTests {
         #expect(values.isExcludedFromBackup == true)
     }
 
+    @Test func a1CloseRecoveryDraftSinglePassAndDiscardBranches() async throws {
+        // 1. 只读笔记 + 可写恢复稿：dirty 合法保持 true，多标签关闭一轮保存内返回 .ready，零弹窗零死循环。
+        let recoveryFixture = try TwoDocumentFixture()
+        defer { recoveryFixture.cleanup() }
+        recoveryFixture.docA.edited(range: NSRange(location: 0, length: 0), replacement: "A")
+        recoveryFixture.docB.edited(range: NSRange(location: 0, length: 0), replacement: "B")
+        #expect(await Self.waitUntil { recoveryFixture.docA.dirty && recoveryFixture.docB.dirty })
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: recoveryFixture.urlA.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: recoveryFixture.urlB.path)
+        var savesA = 0
+        var savesB = 0
+        recoveryFixture.docA.afterCloseIO = { savesA += 1 }
+        recoveryFixture.docB.afterCloseIO = { savesB += 1 }
+        var prompts = 0
+        recoveryFixture.workspace.promptUnsaved = { _, _ in
+            prompts += 1
+            return .cancel
+        }
+        var recoveryResult: Workspace.DocumentsCloseResult?
+        let recoveryTask = Task { @MainActor in
+            recoveryResult = await recoveryFixture.workspace.prepareDocumentsForClose()
+        }
+        #expect(await Self.waitUntil(timeoutSeconds: 3) { recoveryResult != nil },
+                "只读原文件 + 可写恢复稿下多标签关闭不得死循环")
+        recoveryTask.cancel()
+        #expect(recoveryResult == .ready)
+        #expect(prompts == 0)
+        #expect(savesA == 1 && savesB == 1, "一轮保存应各调用一次 afterCloseIO，实际 A=\(savesA) B=\(savesB)")
+        #expect(recoveryFixture.docA.persistence == .recoveryDraft)
+        #expect(recoveryFixture.docB.persistence == .recoveryDraft)
+        #expect(recoveryFixture.docA.dirty && recoveryFixture.docB.dirty)
+        #expect(!recoveryFixture.workspace.preparingClose)
+        #expect(!recoveryFixture.docA.isClosingTab && !recoveryFixture.docB.isClosingTab)
+
+        // 2. 原文件与缓存均不可写触发 .unsaved；注入 .discard 后关闭返回 .ready。
+        let discardFixture = try TwoDocumentFixture()
+        defer { discardFixture.cleanup() }
+        discardFixture.docA.edited(range: NSRange(location: 0, length: 0), replacement: "A")
+        discardFixture.docB.edited(range: NSRange(location: 0, length: 0), replacement: "B")
+        #expect(await Self.waitUntil { discardFixture.docA.dirty && discardFixture.docB.dirty })
+        discardFixture.makeUnwritable()
+        var discardPrompts = 0
+        discardFixture.workspace.promptUnsaved = { notes, quitting in
+            discardPrompts += 1
+            #expect(notes.count == 2)
+            #expect(!quitting)
+            return .discard
+        }
+        var discardResult: Workspace.DocumentsCloseResult?
+        let discardTask = Task { @MainActor in
+            discardResult = await discardFixture.workspace.prepareDocumentsForClose()
+        }
+        #expect(await Self.waitUntil(timeoutSeconds: 3) { discardResult != nil })
+        discardTask.cancel()
+        #expect(discardResult == .ready)
+        #expect(discardPrompts >= 1)
+    }
+
+    @Test func a1CloseSlowDiskFreezesCheckedTabAndRerunsNewRevision() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let fixture = try TwoDocumentFixture()
+        defer { fixture.cleanup() }
+        let host = NoteText.Host()
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
+        host.container = container
+        defer { host.destroy() }
+        host.update(NoteText(text: fixture.docA.text, path: "a.md", vault: fixture.vault.path,
+                             fontSize: 15, service: fixture.workspace.diagrams, core: fixture.core,
+                             document: fixture.docA, remember: { _, _ in }))
+        let editor = try #require(host.surface?.editor.view)
+        #expect(await Self.waitUntil { editor.isEditable })
+        fixture.docA.edited(range: NSRange(location: 0, length: 0), replacement: "A")
+        fixture.docB.edited(range: NSRange(location: 0, length: 0), replacement: "B")
+        #expect(await Self.waitUntil { fixture.docA.dirty && fixture.docB.dirty })
+
+        var savesA = 0
+        var savesB = 0
+        var barrier: CheckedContinuation<Void, Never>?
+        fixture.docA.afterCloseIO = { savesA += 1 }
+        fixture.docB.afterCloseIO = {
+            savesB += 1
+            if savesB == 1 {
+                // 慢盘挂起前已通过首轮检查的 docA 收到排队编辑，推进 revision 要求第二轮落盘。
+                fixture.docA.edited(range: NSRange(location: 1, length: 0), replacement: "B")
+                await withCheckedContinuation { barrier = $0 }
+            }
+        }
+        var closeResult: Workspace.DocumentsCloseResult?
+        let closeTask = Task { @MainActor in
+            closeResult = await fixture.workspace.prepareDocumentsForClose()
+        }
+        #expect(await Self.waitUntil(timeoutSeconds: 3) { barrier != nil })
+        let pending = try #require(barrier)
+        #expect(fixture.docA.isClosingTab, "首轮已检查标签在慢盘等待期间必须保持关闭冻结")
+        #expect(fixture.docB.isClosingTab)
+        #expect(fixture.docA.mountedTextView === editor)
+        #expect(!editor.isEditable, "冻结标签的挂载编辑器必须不可编辑以防漏存")
+        #expect(savesA == 1 && savesB == 1)
+        #expect(closeResult == nil)
+        pending.resume()
+        #expect(await Self.waitUntil(timeoutSeconds: 3) { closeResult != nil })
+        closeTask.cancel()
+        #expect(closeResult == .ready)
+        #expect(savesA == 2 && savesB == 2, "修订推进后应自动补跑第二轮落盘，实际 A=\(savesA) B=\(savesB)")
+        #expect(try String(contentsOf: fixture.urlA, encoding: .utf8) == "AB原文A\n")
+        #expect(try String(contentsOf: fixture.urlB, encoding: .utf8) == "B原文B\n")
+        #expect(!fixture.docA.isClosingTab && !fixture.docB.isClosingTab)
+        #expect(!fixture.workspace.preparingClose)
+    }
+
     // MARK: - A1(5): Native titleVisibility = .visible, ScrollPocket blur, 180 pt left sidebar + hysteresis
 
     @Test func a1NativeTitleVisibilityAndNarrowLeftSidebar180() async throws {
@@ -620,23 +908,31 @@ struct Mac160ARegressionTests {
         #expect(!toolbarIDs.contains("standalone-title"))
         try await Task.sleep(for: .milliseconds(250))
         standaloneWin.layoutIfNeeded()
-        if let content = standaloneWin.contentView,
-           let scroll = Self.walkViews(content).compactMap({ $0 as? NSScrollView }).first {
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: 260))
-            scroll.reflectScrolledClipView(scroll.contentView)
-            try await Task.sleep(for: .milliseconds(120))
-            standaloneWin.layoutIfNeeded()
-        }
+        let standaloneEditor = try #require(standaloneDoc.mountedTextView)
+        let standaloneScroll = try #require(standaloneEditor.enclosingScrollView)
+        standaloneScroll.contentView.scroll(to: NSPoint(x: 0, y: 260))
+        standaloneScroll.reflectScrolledClipView(standaloneScroll.contentView)
+        try await Task.sleep(for: .milliseconds(120))
+        standaloneWin.layoutIfNeeded()
+        #expect(standaloneScroll.contentView.bounds.origin.y > 100, "独立窗正文滚动应真实生效")
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: standaloneWin)
         try await Task.sleep(for: .milliseconds(120))
         standaloneWin.layoutIfNeeded()
-        if let rootView = standaloneWin.contentView?.superview {
-            let pockets = Self.walkViews(rootView).filter {
-                String(describing: type(of: $0)).contains("ScrollPocket")
-            }
-            for pocket in pockets where !pocket.isHidden {
-                #expect((pocket.layer?.opacity ?? Float(pocket.alphaValue)) > 0.01)
-            }
+        let themeRoot = standaloneWin.contentView?.superview ?? standaloneWin.contentView
+        let themeViews = themeRoot.map(Self.walkViews) ?? []
+        let pockets = themeViews.filter {
+            String(describing: type(of: $0)).contains("ScrollPocket") && !$0.isHiddenOrHasHiddenAncestor
+        }
+        let titlebarBackgrounds = themeViews.filter {
+            String(describing: type(of: $0)).contains("NSTitlebarBackgroundView") && !$0.isHiddenOrHasHiddenAncestor
+        }
+        #expect(!pockets.isEmpty || !titlebarBackgrounds.isEmpty,
+                "独立窗真实窗口层级滚动后应命中 ScrollPocket 或可见标题栏背景")
+        for pocket in pockets {
+            #expect((pocket.layer?.opacity ?? Float(pocket.alphaValue)) > 0.01)
+        }
+        for background in titlebarBackgrounds {
+            #expect((background.layer?.opacity ?? Float(background.alphaValue)) > 0.01)
         }
         standaloneDoc.edited(range: NSRange(location: 0, length: 0), replacement: "Edit ")
         #expect(await Self.waitUntil { standaloneDoc.dirty })

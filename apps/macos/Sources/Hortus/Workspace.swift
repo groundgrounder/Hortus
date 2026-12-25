@@ -1843,7 +1843,7 @@ final class Workspace {
                     guard let doc = tab.document else { return false }
                     let id = ObjectIdentifier(doc)
                     guard let checked = checkedRevisions[id] else { return true }
-                    return doc.revision != checked || doc.dirty || doc.mountedTextView?.tableEditor.hasUncommittedDraft == true
+                    return doc.revision != checked || doc.mountedTextView?.tableEditor.hasUncommittedDraft == true
                 }
                 if needsAnotherPass {
                     for tab in tabs {
