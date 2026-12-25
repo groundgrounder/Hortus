@@ -237,33 +237,22 @@ struct SearchPanel: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            ChromeInputSlot(focused: inputFocused) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    SearchInput(
-                        placeholder: "Search notes",
-                        text: workspace.searchQuery,
-                        fontSize: 13.5,
-                        focusRequest: workspace.searchFocusRequest,
-                        onFocusChange: { inputFocused = $0 }
-                    ) { query, marked in
-                        workspace.updateSearch(query: query, marked: marked)
-                    } onMove: { _ in } onSubmit: {} onDismiss: {}
-                    if !workspace.searchQuery.isEmpty {
-                        Button {
-                            workspace.updateSearch(query: "", marked: false)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L10n.string("Clear search"))
-                        .accessibilityLabel(L10n.string("Clear search"))
-                    }
-                }
+            ChromeSearchField(
+                focused: inputFocused,
+                isEmpty: workspace.searchQuery.isEmpty,
+                iconSize: 12.5,
+                clearHelp: L10n.string("Clear search"),
+                onClear: { workspace.updateSearch(query: "", marked: false) }
+            ) {
+                SearchInput(
+                    placeholder: "Search notes",
+                    text: workspace.searchQuery,
+                    fontSize: 13.5,
+                    focusRequest: workspace.searchFocusRequest,
+                    onFocusChange: { inputFocused = $0 }
+                ) { query, marked in
+                    workspace.updateSearch(query: query, marked: marked)
+                } onMove: { _ in } onSubmit: {} onDismiss: {}
             }
             .padding(.horizontal, 10)
             .padding(.top, 6)
@@ -294,7 +283,7 @@ struct QuickOpenOverlay: View {
                 measuredContentHeight: measuredContentHeight > 0 ? measuredContentHeight : nil
             )
             ZStack(alignment: .top) {
-                Color.black.opacity(dark ? 0.24 : 0.11)
+                ChromePalette.quickOpenScrim(dark: dark)
                     .ignoresSafeArea()
                     .onTapGesture { workspace.dismissQuickOpen() }
                 quickOpenCard(
@@ -431,31 +420,8 @@ struct QuickOpenOverlay: View {
         }
         .frame(width: QuickOpenLayout.panelWidth)
 
-        if increased {
-            cardContent
-                .background(.thickMaterial, in: surfaceShape)
-                .overlay {
-                    surfaceShape.strokeBorder(
-                        ChromePalette.floatingSurfaceBorder(dark: dark, increasedContrast: true),
-                        lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
-                    )
-                }
-                .shadow(color: .black.opacity(dark ? 0.42 : 0.18), radius: 24, y: 12)
-                .shadow(color: .black.opacity(dark ? 0.24 : 0.08), radius: 4, y: 1)
-        } else {
-            cardContent
-                .background(
-                    Color(nsColor: .windowBackgroundColor).opacity(dark ? 0.56 : 0.62),
-                    in: surfaceShape
-                )
-                .glassEffect(.regular, in: .rect(cornerRadius: ChromeMetrics.floatingSurfaceRadius, style: .continuous))
-                .overlay {
-                    surfaceShape.strokeBorder(
-                        ChromePalette.floatingSurfaceBorder(dark: dark, increasedContrast: false),
-                        lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: false)
-                    )
-                }
-        }
+        cardContent
+            .chromeGlassSurface(in: surfaceShape, interactive: false, drawsBorder: true)
     }
 
     private func highlighted(_ value: String, ranges: [SearchMatchRange], isTitle: Bool) -> AttributedString {

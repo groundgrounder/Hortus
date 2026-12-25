@@ -568,26 +568,12 @@ final class FileTreeCellView: NSTableCellView {
 
     var iconKind: IconKind = .document
 
-    private static let diagramTint = NSColor(name: nil) { appearance in
-        let match = appearance.bestMatch(from: [.accessibilityHighContrastDarkAqua, .accessibilityHighContrastAqua, .darkAqua, .aqua])
-        switch match {
-        case .accessibilityHighContrastAqua:
-            return NSColor(srgbRed: 0.02, green: 0.37, blue: 0.34, alpha: 1)
-        case .accessibilityHighContrastDarkAqua:
-            return NSColor(srgbRed: 0.44, green: 0.94, blue: 0.85, alpha: 1)
-        case .darkAqua:
-            return NSColor(srgbRed: 45.0 / 255, green: 212.0 / 255, blue: 191.0 / 255, alpha: 1)
-        default:
-            return NSColor(srgbRed: 13.0 / 255, green: 148.0 / 255, blue: 136.0 / 255, alpha: 1)
-        }
-    }
-
     func syncAppearance(selected: Bool) {
         textField?.font = .systemFont(ofSize: 13, weight: selected ? .medium : .regular)
         textField?.textColor = .labelColor
         imageView?.contentTintColor = switch iconKind {
         case .folder: .controlAccentColor
-        case .diagram: Self.diagramTint
+        case .diagram: ChromePalette.nsFileTreeDiagramTint
         case .document: selected ? .labelColor : .secondaryLabelColor
         }
     }

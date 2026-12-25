@@ -105,6 +105,7 @@ enum FocusMenuState {
 struct FocusOverlay: NSViewRepresentable {
     let session: DiagramFocusSession
     let core: WorkspaceCore?
+    var service: DiagramService? = nil
     let fontSize: Double
     let revision: UInt64
     let refreshToken: Int
@@ -115,7 +116,7 @@ struct FocusOverlay: NSViewRepresentable {
     let onOpenLink: (String, String?) -> Void
 
     func makeNSView(context: Context) -> FocusModeView {
-        FocusModeView(session: session, core: core, fontSize: fontSize,
+        FocusModeView(session: session, core: core, service: service, fontSize: fontSize,
                       onExit: onExit, onJump: onJump, onCollapse: onCollapse, onPersist: onPersist,
                       onOpenLink: onOpenLink,
                       revision: revision, refreshToken: refreshToken)
@@ -125,7 +126,7 @@ struct FocusOverlay: NSViewRepresentable {
     }
 }
 
-/// 悬浮玻璃控制条外层容器：承载轻阴影，隐藏或淡出期间直接透传命中事件给底层画布。
+/// 悬浮玻璃控制条外层容器：隐藏或淡出期间直接透传命中事件给底层画布。
 private final class FloatingFocusBarContainer: NSView {
     var passThroughHitTest = false
     override var isFlipped: Bool { true }
@@ -135,13 +136,13 @@ private final class FloatingFocusBarContainer: NSView {
     }
 }
 
-/// 专注模式：全屏铺满矢量画布 + 顶部悬浮可隐藏玻璃控制条。
+/// 专注模式：全屏铺满矢量画布 + 顶部悬浮可隐藏原生液态玻璃控制条。
 @MainActor
 final class FocusModeView: NSView {
     let session: DiagramFocusSession
     let canvas: FocusCanvasView
     private let barContainer = FloatingFocusBarContainer()
-    private let bar = NSVisualEffectView()
+    private let bar = ChromeGlassFloatingBar(cornerRadius: FocusModeView.barHeight / 2)
     private let divider = NSView()
     private let percentLabel = NSTextField(labelWithString: "100%")
     private let fitButton = NSButton(title: L10n.string("Fit"), target: nil, action: nil)
@@ -171,7 +172,7 @@ final class FocusModeView: NSView {
     private var revisionTask: Task<Void, Never>?
     private var fullExportWidth: CGFloat = 62
 
-    init(session: DiagramFocusSession, core: WorkspaceCore?, fontSize: Double,
+    init(session: DiagramFocusSession, core: WorkspaceCore?, service: DiagramService? = nil, fontSize: Double,
          onExit: @escaping () -> Void, onJump: @escaping (NSRange) -> Void,
          onCollapse: @escaping ([String]) -> Void, onPersist: @escaping (Double, Double, Double) -> Void,
          onOpenLink: @escaping (String, String?) -> Void = { _, _ in },
@@ -181,7 +182,7 @@ final class FocusModeView: NSView {
         self.onOpenLink = onOpenLink
         documentRevision = revision ?? session.document.revision
         documentRefreshToken = refreshToken
-        canvas = FocusCanvasView(session: session, core: core, fontSize: fontSize)
+        canvas = FocusCanvasView(session: session, core: core, service: service, fontSize: fontSize)
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
@@ -189,13 +190,6 @@ final class FocusModeView: NSView {
         barContainer.wantsLayer = true
         barContainer.layer?.masksToBounds = false
         barContainer.layer?.zPosition = 1
-        bar.material = .popover
-        bar.blendingMode = .withinWindow
-        bar.state = .active
-        bar.wantsLayer = true
-        bar.layer?.cornerRadius = Self.barHeight / 2
-        bar.layer?.masksToBounds = true
-        bar.layer?.borderWidth = 0.5
         barContainer.addSubview(bar)
         divider.wantsLayer = true
 
@@ -270,7 +264,7 @@ final class FocusModeView: NSView {
         updateChromeAppearance()
         for view in [percentLabel, fitButton, actualButton, searchField, matchLabel, hiddenButton,
                      divider, exportButton, pinButton, hideButton, closeButton] {
-            bar.addSubview(view)
+            bar.barContentView.addSubview(view)
         }
         canvas.onScale = { [weak self] value in self?.percentLabel.stringValue = "\(Int((value * 100).rounded()))%" }
         canvas.onSearchUpdate = { [weak self] index, count, hidden in self?.updateMatches(index, count, hidden) }
@@ -325,11 +319,7 @@ final class FocusModeView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
-            bar.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(dark ? 0.52 : 0.34).cgColor
-            barContainer.layer?.shadowColor = NSColor.black.cgColor
-            barContainer.layer?.shadowOpacity = dark ? 0.42 : 0.16
-            barContainer.layer?.shadowRadius = 14
-            barContainer.layer?.shadowOffset = CGSize(width: 0, height: -4)
+            bar.updateSurfaceStyle()
             divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(dark ? 0.45 : 0.32).cgColor
         }
     }
@@ -790,7 +780,7 @@ extension FocusModeView {
     var inspectionBarVisible: Bool { barVisible && !barContainer.isHidden && barContainer.alphaValue > 0.5 }
     var inspectionBarPinned: Bool { barPinned }
     var inspectionBarFrame: NSRect { barContainer.frame }
-    var inspectionBarVisualEffectView: NSVisualEffectView { bar }
+    var inspectionBarFloatingView: ChromeGlassFloatingBar { bar }
     var inspectionPinButton: NSButton { pinButton }
     var inspectionHideButton: NSButton { hideButton }
     var inspectionTopInset: CGFloat { topInset }
@@ -852,15 +842,24 @@ enum DiagramFocusLimits {
 /// 直接对 CoreGraphics 施加矢量变换；缩放与平移不触发 Rust 重排。
 @MainActor
 final class FocusCanvasView: NSView {
+    private struct MinimapCacheKey: Equatable {
+        let sceneID: ObjectIdentifier
+        let dark: Bool
+        let width: Int
+        let height: Int
+        let backingScale: CGFloat
+    }
+
     private let session: DiagramFocusSession
     private let core: WorkspaceCore?
     private let fontSize: Double
-    private let service = DiagramService()
+    let service: DiagramService
     private let enteredAt = ProcessInfo.processInfo.systemUptime
     private var prepared: PreparedScene?
     private var source = ""
     private var collapsed: Set<String>
     private var generation = 0
+    private var lastRenderedDark: Bool?
     private var loadWidth: CGFloat = 0
     private var loadTask: Task<Void, Never>?
     private var widthTask: Task<Void, Never>?
@@ -869,6 +868,14 @@ final class FocusCanvasView: NSView {
     private var pendingSearchUpdate = false
     private var persistenceSuspended = false
     private var persistTask: Task<Void, Never>?
+    private var persistDirty = false
+    private var hoverTrackingArea: NSTrackingArea?
+    private var cachedMinimapKey: MinimapCacheKey?
+    private var cachedMinimapImage: CGImage?
+    private var searchGeneration: UInt64 = 0
+
+    /// 离散物理鼠标滚轮单格平移步长倍数（精细触控板保持 1:1）。
+    nonisolated static let discreteWheelPanMultiplier: CGFloat = 12.0
 
     private(set) var scale: CGFloat = 1
     private var offset = CGPoint.zero
@@ -916,9 +923,10 @@ final class FocusCanvasView: NSView {
     private(set) var layoutMilliseconds = 0.0
     private(set) var searchSceneRequests = 0
 
-    init(session: DiagramFocusSession, core: WorkspaceCore?, fontSize: Double) {
+    init(session: DiagramFocusSession, core: WorkspaceCore?, service: DiagramService? = nil, fontSize: Double) {
         self.session = session
         self.core = core
+        self.service = service ?? DiagramService()
         self.fontSize = fontSize
         if let core, !session.document.isStandalone, !session.vault.isEmpty {
             collapsed = Set((try? core.collapsedNodes(vault: session.vault, note: session.note, block: session.ordinal)) ?? [])
@@ -934,6 +942,29 @@ final class FocusCanvasView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        cachedMinimapKey = nil
+        cachedMinimapImage = nil
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        guard didLoad, lastRenderedDark != dark else {
+            needsDisplay = true
+            return
+        }
+        reload(preserve: centerScenePoint())
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
@@ -987,6 +1018,7 @@ final class FocusCanvasView: NSView {
         let mmd = mmd
         let collapsed = collapsed
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        lastRenderedDark = dark
         let service = service
         let core = core
         let fontGeneration = fontSize.bitPattern
@@ -1095,6 +1127,7 @@ final class FocusCanvasView: NSView {
         updateMinimapVisibility()
         onScale?(scale)
         needsDisplay = true
+        refreshCursorAtCurrentPointer()
         schedulePersist()
     }
     private func clampOffset() {
@@ -1122,16 +1155,25 @@ final class FocusCanvasView: NSView {
     }
     private func schedulePersist() {
         guard !persistenceSuspended, window != nil else { return }
-        persistTask?.cancel()
+        persistDirty = true
+        guard persistTask == nil else { return }
         persistTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled, let self, self.window != nil else { return }
-            self.onPersist?(self.scale, self.offset)
+            while let self, !Task.isCancelled {
+                self.persistDirty = false
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled, self.window != nil else { break }
+                if self.persistDirty { continue }
+                self.onPersist?(self.scale, self.offset)
+                break
+            }
+            self?.persistTask = nil
         }
     }
     func persistNow() {
         guard prepared != nil else { return }
+        persistDirty = false
         persistTask?.cancel()
+        persistTask = nil
         onPersist?(scale, offset)
     }
 
@@ -1186,7 +1228,11 @@ final class FocusCanvasView: NSView {
     private func drawMinimap(_ prepared: PreparedScene, in context: CGContext) {
         guard !minimapHidden else { return }
         let box = minimapRect
-        let background = NSBezierPath(roundedRect: box, xRadius: 8, yRadius: 8)
+        let background = NSBezierPath(
+            roundedRect: box,
+            xRadius: ChromeMetrics.cardCornerRadius,
+            yRadius: ChromeMetrics.cardCornerRadius
+        )
         NSColor.windowBackgroundColor.withAlphaComponent(0.82).setFill()
         background.fill()
         NSColor.separatorColor.withAlphaComponent(0.8).setStroke()
@@ -1196,12 +1242,21 @@ final class FocusCanvasView: NSView {
         let scene = prepared.scene
         let s = min(inset.width / scene.width, inset.height / scene.height)
         let origin = CGPoint(x: inset.midX - scene.width * s / 2, y: inset.midY - scene.height * s / 2)
-        context.saveGState()
-        context.clip(to: inset)
-        context.translateBy(x: origin.x, y: origin.y)
-        context.scaleBy(x: s, y: s)
-        SceneRenderer.draw(prepared, in: context, includeText: false)
-        context.restoreGState()
+        if let bitmap = minimapBackdropImage(for: prepared, insetSize: inset.size, scaleFactor: s, originOffset: CGPoint(x: origin.x - inset.minX, y: origin.y - inset.minY)) {
+            context.saveGState()
+            context.clip(to: inset)
+            context.translateBy(x: inset.minX, y: inset.maxY)
+            context.scaleBy(x: 1, y: -1)
+            context.draw(bitmap, in: CGRect(origin: .zero, size: inset.size))
+            context.restoreGState()
+        } else {
+            context.saveGState()
+            context.clip(to: inset)
+            context.translateBy(x: origin.x, y: origin.y)
+            context.scaleBy(x: s, y: s)
+            SceneRenderer.draw(prepared, in: context, includeText: false)
+            context.restoreGState()
+        }
         let visible = CGRect(x: -offset.x / scale, y: -offset.y / scale,
                              width: bounds.width / scale, height: bounds.height / scale)
             .intersection(CGRect(x: 0, y: 0, width: scene.width, height: scene.height))
@@ -1212,6 +1267,49 @@ final class FocusCanvasView: NSView {
         viewport.fill()
         NSColor.controlAccentColor.withAlphaComponent(0.7).setStroke()
         NSBezierPath(rect: viewport).stroke()
+    }
+
+    private func minimapBackdropImage(
+        for prepared: PreparedScene,
+        insetSize: CGSize,
+        scaleFactor: CGFloat,
+        originOffset: CGPoint
+    ) -> CGImage? {
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let backing = max(1, window?.backingScaleFactor ?? 2)
+        let pixelW = max(1, Int((insetSize.width * backing).rounded()))
+        let pixelH = max(1, Int((insetSize.height * backing).rounded()))
+        let key = MinimapCacheKey(
+            sceneID: ObjectIdentifier(prepared),
+            dark: dark,
+            width: pixelW,
+            height: pixelH,
+            backingScale: backing
+        )
+        if cachedMinimapKey == key, let cachedMinimapImage {
+            return cachedMinimapImage
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelW,
+            height: pixelH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.translateBy(x: 0, y: CGFloat(pixelH))
+        ctx.scaleBy(x: backing, y: -backing)
+        ctx.translateBy(x: originOffset.x, y: originOffset.y)
+        ctx.scaleBy(x: scaleFactor, y: scaleFactor)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            SceneRenderer.draw(prepared, in: ctx, includeText: false)
+        }
+        let image = ctx.makeImage()
+        cachedMinimapKey = key
+        cachedMinimapImage = image
+        return image
     }
 
     // MARK: 输入
@@ -1252,39 +1350,69 @@ final class FocusCanvasView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         setScale(scale * (1 + event.magnification), anchor: point)
     }
+    /// 区分触控板精细滚动与离散物理滚轮：离散滚轮按步长系数放大，避免单格仅平移 1–3 px。
+    nonisolated static func panDelta(for event: NSEvent) -> CGPoint {
+        let multiplier: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : discreteWheelPanMultiplier
+        return CGPoint(
+            x: event.scrollingDeltaX * multiplier,
+            y: event.scrollingDeltaY * multiplier
+        )
+    }
+
     override func scrollWheel(with event: NSEvent) {
         guard prepared != nil else { return }
-        offset.x += event.scrollingDeltaX
-        offset.y += event.scrollingDeltaY
+        let delta = Self.panDelta(for: event)
+        offset.x += delta.x
+        offset.y += delta.y
         finishTransformChange()
     }
+
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: spaceHeld ? .openHand : .arrow)
-        if !minimapHidden { addCursorRect(minimapRect, cursor: .pointingHand) }
-        guard let prepared, !spaceHeld else { return }
-        for primitive in prepared.scene.primitives {
-            if case let .labelBackground(id, rect, _) = primitive, prepared.edgeRanges[id] != nil {
-                let r = rect.cgRect
-                addCursorRect(CGRect(x: r.minX * scale + offset.x, y: r.minY * scale + offset.y,
-                                     width: r.width * scale, height: r.height * scale),
-                              cursor: .pointingHand)
-            } else if case let .graphPath(id, _, points, _, _, _, _, _, _, _, _, _) = primitive,
-                      prepared.edgeRanges[id] != nil {
-                for (a, b) in zip(points, points.dropFirst()) {
-                    let minX = min(a.x, b.x) * scale + offset.x - 4
-                    let minY = min(a.y, b.y) * scale + offset.y - 4
-                    let width = abs(b.x - a.x) * scale + 8
-                    let height = abs(b.y - a.y) * scale + 8
-                    addCursorRect(CGRect(x: minX, y: minY, width: width, height: height), cursor: .pointingHand)
-                }
-            }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateCursor(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if !dragging { NSCursor.arrow.set() }
+    }
+
+    private func refreshCursorAtCurrentPointer() {
+        guard let window, window.isKeyWindow else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(point) else { return }
+        updateCursor(at: point)
+    }
+
+    private func updateCursor(at point: CGPoint) {
+        if dragging {
+            NSCursor.closedHand.set()
+            return
         }
-        for hit in prepared.scene.hitRegions where hit.canCollapse || hit.linkTarget != nil {
-            let rect = hit.rect.cgRect
-            addCursorRect(CGRect(x: rect.minX * scale + offset.x, y: rect.minY * scale + offset.y,
-                                 width: rect.width * scale, height: rect.height * scale),
-                          cursor: .pointingHand)
+        if spaceHeld {
+            NSCursor.openHand.set()
+            return
         }
+        if !minimapHidden && minimapRect.contains(point) {
+            NSCursor.pointingHand.set()
+            return
+        }
+        guard let prepared else {
+            NSCursor.arrow.set()
+            return
+        }
+        let scenePoint = CGPoint(x: (point.x - offset.x) / scale, y: (point.y - offset.y) / scale)
+        if let hit = prepared.topHit(at: scenePoint), hit.canCollapse || hit.linkTarget != nil {
+            NSCursor.pointingHand.set()
+            return
+        }
+        if prepared.edgeRange(at: scenePoint) != nil {
+            NSCursor.pointingHand.set()
+            return
+        }
+        NSCursor.arrow.set()
     }
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let prepared else { return nil }
@@ -1458,10 +1586,13 @@ final class FocusCanvasView: NSView {
         publishMatches()
     }
     private func invalidateSearchScene() {
+        searchGeneration &+= 1
         searchTask?.cancel(); searchTask = nil; allPrepared = nil
     }
     private func requestAllHits() {
         guard !collapsed.isEmpty, searchTask == nil, !matchQuery.isEmpty else { return }
+        searchGeneration &+= 1
+        let searchToken = searchGeneration
         let document = session.document
         let width = max(120, bounds.width - 64)
         let vault = session.vault, note = session.note, ordinal = session.ordinal
@@ -1479,18 +1610,23 @@ final class FocusCanvasView: NSView {
                 let cacheCore = (document.isStandalone || vault.isEmpty) ? nil : core
                 var blocks = try await service.blocks(snapshot: snapshot, vault: vault, note: note,
                                                       core: cacheCore, documentIdentity: document.diagramIdentity)
-                guard let index = blocks.firstIndex(where: { $0.ordinal == ordinal }) else { return }
+                guard let index = blocks.firstIndex(where: { $0.ordinal == ordinal }) else {
+                    if let self, self.searchGeneration == searchToken { self.searchTask = nil }
+                    return
+                }
                 blocks[index].collapsed = []
                 let rendered = await service.render(source: snapshot.text, mmd: mmd, blocks: [blocks[index]],
                                                     width: Double(width), dark: dark,
                                                     fontGeneration: fontGeneration)
-                guard let self, !Task.isCancelled, self.collapsed == collapsedSnapshot,
+                guard let self, !Task.isCancelled, self.searchGeneration == searchToken else { return }
+                self.searchTask = nil
+                guard self.collapsed == collapsedSnapshot,
                       let all = rendered.first?.prepared else { return }
                 self.allPrepared = all
-                self.searchTask = nil
                 self.computeMatches()
             } catch {
-                self?.searchTask = nil
+                guard let self, self.searchGeneration == searchToken else { return }
+                self.searchTask = nil
             }
         }
     }

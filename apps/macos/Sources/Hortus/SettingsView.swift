@@ -20,10 +20,10 @@ enum SettingsSaveAction {
     }
 }
 
-/// 捕获设置窗口引用并挂接设置窗专用 `ToolbarFocusGuard`，根治打开设置或切页时默认按钮蓝框。
+/// 捕获设置窗口引用并复用进程唯一 `ToolbarFocusGuard`（杜绝与 `AppDelegate` 双守卫互抢焦点）。
 private struct SettingsWindowAccessor: NSViewRepresentable {
     let tab: SettingsModel.Tab
-    let onAttach: (NSWindow, ToolbarFocusGuard) -> Void
+    let onAttach: (NSWindow) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onAttach: onAttach)
@@ -42,7 +42,7 @@ private struct SettingsWindowAccessor: NSViewRepresentable {
         context.coordinator.attachIfNeeded(window: nsView.window)
         if context.coordinator.lastTab != tab {
             context.coordinator.lastTab = tab
-            context.coordinator.focusGuard?.sweepIfNeeded()
+            ToolbarFocusGuard.sweepSettingsGuard(for: nsView.window ?? context.coordinator.window)
         }
     }
 
@@ -57,22 +57,23 @@ private struct SettingsWindowAccessor: NSViewRepresentable {
 
     @MainActor
     final class Coordinator {
-        var onAttach: (NSWindow, ToolbarFocusGuard) -> Void
+        var onAttach: (NSWindow) -> Void
         weak var window: NSWindow?
-        var focusGuard: ToolbarFocusGuard?
         var lastTab: SettingsModel.Tab?
 
-        init(onAttach: @escaping (NSWindow, ToolbarFocusGuard) -> Void) {
+        init(onAttach: @escaping (NSWindow) -> Void) {
             self.onAttach = onAttach
         }
 
         func attachIfNeeded(window: NSWindow?) {
             guard let window else { return }
-            if self.window !== window || focusGuard == nil {
+            if window.identifier != ToolbarFocusGuard.settingsIdentifier {
+                window.identifier = ToolbarFocusGuard.settingsIdentifier
+            }
+            if self.window !== window {
                 self.window = window
-                let guardObj = ToolbarFocusGuard(window: window, mode: .settings)
-                self.focusGuard = guardObj
-                onAttach(window, guardObj)
+                ToolbarFocusGuard.attachSettingsGuard(to: window, sweep: true)
+                onAttach(window)
             }
         }
     }
@@ -83,7 +84,6 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var model: SettingsModel
     @State private var hostingWindow: NSWindow?
-    @State private var focusGuard: ToolbarFocusGuard?
     var onClose: (() -> Void)?
 
     init(application: ApplicationWorkspace, onClose: (() -> Void)? = nil) {
@@ -114,9 +114,8 @@ struct SettingsView: View {
         }
         .frame(width: 680, height: 600)
         .background(
-            SettingsWindowAccessor(tab: model.tab) { window, guardObj in
+            SettingsWindowAccessor(tab: model.tab) { window in
                 hostingWindow = window
-                focusGuard = guardObj
             }
         )
         .onAppear {
@@ -124,7 +123,7 @@ struct SettingsView: View {
                 model.tab = preferred
                 model.application.preferredSettingsTab = nil
             }
-            focusGuard?.sweepIfNeeded()
+            ToolbarFocusGuard.sweepSettingsGuard(for: hostingWindow)
             #if DEBUG
             SettingsInspectionBridge.current = model
             #endif
@@ -146,7 +145,7 @@ struct SettingsView: View {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             await model.load()
-            focusGuard?.sweepIfNeeded()
+            ToolbarFocusGuard.sweepSettingsGuard(for: hostingWindow)
         }
         .alert(L10n.string("config.toml was changed on disk"), isPresented: $model.conflict) {
             Button(L10n.string("Reload from Disk")) { Task { await model.load() } }
@@ -451,7 +450,6 @@ private struct AgentSettingsView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var model: SettingsModel
     @State private var envExpanded = false
-    @State private var addMenuHovered = false
     @State private var keyVisible = false
     @State private var revealedStoredKey = ""
     @State private var keyRevealTask: Task<Void, Never>?
@@ -477,18 +475,8 @@ private struct AgentSettingsView: View {
         )
     }
 
-    private var cardBackground: Color {
-        if dark {
-            return Color.white.opacity(increasedContrast ? 0.08 : 0.055)
-        }
-        return Color(nsColor: .controlBackgroundColor)
-    }
-
     private var cardBorder: Color {
-        if dark {
-            return Color.white.opacity(increasedContrast ? 0.24 : 0.09)
-        }
-        return Color.black.opacity(increasedContrast ? 0.24 : 0.08)
+        ChromePalette.settingsCardBorder(dark: dark, increasedContrast: increasedContrast)
     }
 
     var body: some View {
@@ -566,58 +554,56 @@ private struct AgentSettingsView: View {
     // MARK: - Left Inset Master Card (204 pt, Plan A)
 
     private var masterSidebar: some View {
-        let cardShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        return VStack(spacing: 0) {
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 2) {
-                    sectionHeader(L10n.string("Configured"))
-                    if model.profileIDs.isEmpty {
-                        Text(L10n.string("None"))
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                    } else {
-                        ForEach(model.agentProfiles) { profile in
-                            let command = profile.command.trimmingCharacters(in: .whitespacesAndNewlines)
-                            masterProfileRow(id: profile.id, name: profile.name, subtitle: command.isEmpty ? ""
-                                : URL(fileURLWithPath: command).lastPathComponent)
+        SettingsCard {
+            VStack(spacing: 0) {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        sectionHeader(L10n.string("Configured"))
+                        if model.profileIDs.isEmpty {
+                            Text(L10n.string("None"))
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                        } else {
+                            ForEach(model.agentProfiles) { profile in
+                                let command = profile.command.trimmingCharacters(in: .whitespacesAndNewlines)
+                                masterProfileRow(id: profile.id, name: profile.name, subtitle: command.isEmpty ? ""
+                                    : URL(fileURLWithPath: command).lastPathComponent)
+                            }
+                            ForEach(model.api.profiles) { profile in
+                                let info = profile.info
+                                let host = URLComponents(string: info.baseUrl)?.host
+                                masterProfileRow(id: info.id, name: info.name,
+                                    subtitle: info.model.isEmpty ? (host ?? info.format.displayName) : info.model)
+                            }
                         }
-                        ForEach(model.api.profiles) { profile in
-                            let info = profile.info
-                            let host = URLComponents(string: info.baseUrl)?.host
-                            masterProfileRow(id: info.id, name: info.name,
-                                subtitle: info.model.isEmpty ? (host ?? info.format.displayName) : info.model)
+
+                        if !model.unaddedDetectedAgents.isEmpty {
+                            Rectangle()
+                                .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
+                                .frame(height: hairline)
+                                .padding(.horizontal, 4)
+                                .padding(.top, 8)
+                                .padding(.bottom, 4)
+
+                            sectionHeader(L10n.string("Installed on This Mac"))
+                            ForEach(model.unaddedDetectedAgents) { agent in
+                                detectedQuickAddRow(agent)
+                            }
                         }
                     }
-
-                    if !model.unaddedDetectedAgents.isEmpty {
-                        Rectangle()
-                            .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
-                            .frame(height: hairline)
-                            .padding(.horizontal, 4)
-                            .padding(.top, 8)
-                            .padding(.bottom, 4)
-
-                        sectionHeader(L10n.string("Installed on This Mac"))
-                        ForEach(model.unaddedDetectedAgents) { agent in
-                            detectedQuickAddRow(agent)
-                        }
-                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 10)
+
+                Rectangle()
+                    .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
+                    .frame(height: hairline)
+
+                masterBottomBar
             }
-
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
-                .frame(height: hairline)
-
-            masterBottomBar
         }
-        .background(cardShape.fill(cardBackground))
-        .clipShape(cardShape)
-        .overlay(cardShape.strokeBorder(cardBorder, lineWidth: hairline))
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -639,7 +625,7 @@ private struct AgentSettingsView: View {
         return Button {
             model.selectProfile(id)
         } label: {
-            ChromeInteractiveRow(selected: isSelected, cornerRadius: 8) { _ in
+            ChromeInteractiveRow(selected: isSelected, cornerRadius: ChromeMetrics.cardCornerRadius) { _ in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(displayName)
@@ -684,7 +670,7 @@ private struct AgentSettingsView: View {
         Button {
             _ = model.addDetectedAgent(agent)
         } label: {
-            ChromeInteractiveRow(selected: false, cornerRadius: 8) { hovered in
+            ChromeInteractiveRow(selected: false, cornerRadius: ChromeMetrics.cardCornerRadius) { hovered in
                 HStack(spacing: 6) {
                     Text(agent.displayName)
                         .font(.system(size: 12))
@@ -731,23 +717,20 @@ private struct AgentSettingsView: View {
                 }
             } label: {
                 let shape = RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
-                Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(addMenuHovered ? .primary : .secondary)
-                    .frame(width: 24, height: 24)
-                    .background(
-                        addMenuHovered
-                            ? ChromePalette.controlHoverFill(increasedContrast: increasedContrast)
-                            : .clear,
-                        in: shape
-                    )
-                    .contentShape(shape)
+                ChromeHoverPill(
+                    in: shape,
+                    activeFill: ChromePalette.controlHoverFill(increasedContrast: increasedContrast)
+                ) { hovered in
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(hovered ? .primary : .secondary)
+                        .frame(width: 24, height: 24)
+                }
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
-            .onHover { addMenuHovered = $0 }
             .help(L10n.string("Add Agent"))
             .accessibilityLabel(L10n.string("Add Agent"))
 
@@ -815,25 +798,18 @@ private struct AgentSettingsView: View {
             }
             .id(id)
         } else {
-            VStack(spacing: 10) {
-                Image(systemName: "sparkles")
-                    .font(.title2)
-                    .foregroundStyle(.tertiary)
-                Text(L10n.string("No Agent Configured"))
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
-                Text(L10n.string("Add an installed tool or create a custom Agent to start."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+            ChromeEmptyState(
+                symbol: "sparkles",
+                title: L10n.string("No Agent Configured"),
+                hint: L10n.string("Add an installed tool or create a custom Agent to start."),
+                emphasized: true
+            ) {
                 Button(L10n.string("Add Agent")) {
                     _ = model.addCustomProfile()
                 }
                 .controlSize(.small)
                 .padding(.top, 2)
             }
-            .padding(24)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -867,41 +843,37 @@ private struct AgentSettingsView: View {
     }
 
     private var mainFormCard: some View {
-        VStack(spacing: 0) {
-            formRow(label: L10n.string("Name")) {
-                TextField("", text: $model.selectedProfileName, prompt: Text("Codex"))
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel(L10n.string("Name"))
-            }
-
-            rowDivider
-
-            formRow(label: L10n.string("Protocol")) {
-                Picker(L10n.string("Protocol"), selection: adapterBinding) {
-                    Text("ACP").tag("acp")
-                    Text("Codex").tag("codex")
-                    Text("API").tag("api")
+        SettingsCard {
+            VStack(spacing: 0) {
+                formRow(label: L10n.string("Name")) {
+                    TextField("", text: $model.selectedProfileName, prompt: Text("Codex"))
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel(L10n.string("Name"))
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
-                .accessibilityLabel(L10n.string("Protocol"))
-            }
 
-            rowDivider
+                rowDivider
 
-            if let profile = model.selectedApiProfile {
-                apiFormRows(profile)
-            } else {
-                cliFormRows
+                formRow(label: L10n.string("Protocol")) {
+                    Picker(L10n.string("Protocol"), selection: adapterBinding) {
+                        Text("ACP").tag("acp")
+                        Text("Codex").tag("codex")
+                        Text("API").tag("api")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    .accessibilityLabel(L10n.string("Protocol"))
+                }
+
+                rowDivider
+
+                if let profile = model.selectedApiProfile {
+                    apiFormRows(profile)
+                } else {
+                    cliFormRows
+                }
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous).fill(cardBackground)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(cardBorder, lineWidth: hairline)
-        )
     }
 
     @ViewBuilder
@@ -1150,253 +1122,240 @@ private struct AgentSettingsView: View {
     }
 
     private var advancedCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.14)) { advancedExpanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: advancedExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 10)
-                    Text(L10n.string("Advanced"))
-                        .font(.system(size: 12.5, weight: .medium))
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            if advancedExpanded {
-                rowDivider
-                formRow(label: L10n.string("Reasoning")) {
-                    Picker(L10n.string("Reasoning"), selection: apiBinding(\.info.reasoningEffort, default: nil)) {
-                        Text(L10n.string("Default")).tag(nil as String?)
-                        Text(L10n.string("Low")).tag("low" as String?)
-                        Text(L10n.string("Medium")).tag("medium" as String?)
-                        Text(L10n.string("High")).tag("high" as String?)
+        SettingsCard {
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) { advancedExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: advancedExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 10)
+                        Text(L10n.string("Advanced"))
+                            .font(.system(size: 12.5, weight: .medium))
+                        Spacer()
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
-                }
-                rowDivider
-                formRow(label: L10n.string("Temperature")) {
-                    apiTextField(L10n.string("Temperature"), text: apiBinding(\.temperature, default: ""),
-                        prompt: L10n.string("Optional")).frame(maxWidth: 120)
-                }
-                rowDivider
-                formRow(label: L10n.string("Max Output")) {
-                    apiTextField(L10n.string("Max Output"), text: apiBinding(\.maxTokens, default: ""),
-                        prompt: L10n.string("Optional")).frame(maxWidth: 120)
-                }
-                rowDivider
-                formRow(label: L10n.string("Max Steps")) {
-                    apiTextField(L10n.string("Max Steps"), text: apiBinding(\.maxSteps, default: "16"))
-                        .frame(maxWidth: 120)
-                }
-                rowDivider
-                Text(L10n.string("If AGENTS.md is in the folder root, the Agent reads it when you send a message. The app never creates or edits that file."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                if advancedExpanded {
+                    rowDivider
+                    formRow(label: L10n.string("Reasoning")) {
+                        Picker(L10n.string("Reasoning"), selection: apiBinding(\.info.reasoningEffort, default: nil)) {
+                            Text(L10n.string("Default")).tag(nil as String?)
+                            Text(L10n.string("Low")).tag("low" as String?)
+                            Text(L10n.string("Medium")).tag("medium" as String?)
+                            Text(L10n.string("High")).tag("high" as String?)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .fixedSize()
+                    }
+                    rowDivider
+                    formRow(label: L10n.string("Temperature")) {
+                        apiTextField(L10n.string("Temperature"), text: apiBinding(\.temperature, default: ""),
+                            prompt: L10n.string("Optional")).frame(maxWidth: 120)
+                    }
+                    rowDivider
+                    formRow(label: L10n.string("Max Output")) {
+                        apiTextField(L10n.string("Max Output"), text: apiBinding(\.maxTokens, default: ""),
+                            prompt: L10n.string("Optional")).frame(maxWidth: 120)
+                    }
+                    rowDivider
+                    formRow(label: L10n.string("Max Steps")) {
+                        apiTextField(L10n.string("Max Steps"), text: apiBinding(\.maxSteps, default: "16"))
+                            .frame(maxWidth: 120)
+                    }
+                    rowDivider
+                    Text(L10n.string("If AGENTS.md is in the folder root, the Agent reads it when you send a message. The app never creates or edits that file."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                }
             }
         }
-        .background(cardBackground, in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(cardBorder, lineWidth: hairline))
     }
 
     private func apiConnectionCard(_ profile: EditableApiAgentProfile) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button(L10n.string("Test Connection")) { model.testApiConnection() }
-                    .disabled(model.api.request != nil || profile.info.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                if model.api.request == .probe {
-                    ProgressView().controlSize(.small)
-                    Button(L10n.string("Cancel")) { model.api.cancelRequest() }
-                }
-                Spacer()
-            }
-            if let error = model.api.validation ?? model.api.requestError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let result = model.api.probe {
-                Label(L10n.string("%@ · %.2f s", result.model, Double(result.elapsedMs) / 1000),
-                      systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                HStack(spacing: 5) {
-                    capability(L10n.string("Streaming"))
-                    if result.capabilities.loadSession || result.capabilities.resumeSession { capability(L10n.string("Resume")) }
-                    if result.capabilities.interactiveApproval { capability(L10n.string("Approval")) }
-                    if result.capabilities.readOnly { capability(L10n.string("Read-Only")) }
-                }
-            }
-        }
-        .padding(12)
-        .background(cardBackground, in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(cardBorder, lineWidth: hairline))
-    }
-
-    private var environmentCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.14)) {
-                    envExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: envExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 10)
-                    Text(L10n.string("Environment Variables"))
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.primary)
+        SettingsCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Button(L10n.string("Test Connection")) { model.testApiConnection() }
+                        .disabled(model.api.request != nil || profile.info.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if model.api.request == .probe {
+                        ProgressView().controlSize(.small)
+                        Button(L10n.string("Cancel")) { model.api.cancelRequest() }
+                    }
                     Spacer()
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L10n.string("Environment Variables"))
-
-            if envExpanded {
-                rowDivider
-                VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(L10n.string("Additional"))
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.primary)
-                            Text(L10n.string("One KEY=VALUE per line, e.g. NO_COLOR=1"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                        TextEditor(text: $model.agentEnvText)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .frame(minHeight: 54, maxHeight: 88)
-                            .padding(4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(Color(nsColor: .textBackgroundColor))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(cardBorder, lineWidth: hairline)
-                            )
-                            .accessibilityLabel(L10n.string("Additional"))
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(L10n.string("Remove"))
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.primary)
-                            Text(L10n.string("One variable name per line, e.g. HTTP_PROXY"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                        TextEditor(text: $model.agentEnvUnsetText)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .frame(minHeight: 46, maxHeight: 76)
-                            .padding(4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(Color(nsColor: .textBackgroundColor))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(cardBorder, lineWidth: hairline)
-                            )
-                            .accessibilityLabel(L10n.string("Remove"))
-                    }
-
-                    if let validationError = model.envValidationError {
-                        Label(validationError, systemImage: "exclamationmark.triangle")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(cardBackground)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: hairline)
-        )
-    }
-
-    private var connectionTestCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    model.testAgentConnection()
-                } label: {
-                    if model.agentConnectionTesting {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text(L10n.string("Test Connection"))
-                    }
-                }
-                .disabled(model.agentConnectionTesting || model.agentCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                if model.agentConnectionTesting {
-                    Button(L10n.string("Cancel")) { model.cancelAgentConnectionTest() }
-                }
-                Spacer()
-            }
-            if case let .success(result) = model.agentConnectionResult {
-                VStack(alignment: .leading, spacing: 5) {
-                    let name = result.serverName ?? (result.adapter == .acp ? "ACP" : "Codex")
-                    Label([name, result.serverVersion].compactMap { $0 }.joined(separator: " · "),
+                if let error = model.api.validation ?? model.api.requestError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let result = model.api.probe {
+                    Label(L10n.string("%@ · %.2f s", result.model, Double(result.elapsedMs) / 1000),
                           systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                     HStack(spacing: 5) {
+                        capability(L10n.string("Streaming"))
                         if result.capabilities.loadSession || result.capabilities.resumeSession { capability(L10n.string("Resume")) }
-                        if result.capabilities.mcpStdio { capability("MCP") }
                         if result.capabilities.interactiveApproval { capability(L10n.string("Approval")) }
                         if result.capabilities.readOnly { capability(L10n.string("Read-Only")) }
                     }
                 }
-                .font(.caption)
-            } else if model.agentConnectionTesting {
-                Label(L10n.string("Testing connection…"), systemImage: "arrow.trianglehead.2.clockwise")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            } else if case let .failure(error) = model.agentConnectionResult {
-                Label(AgentProtocolBridge.localizeError(error), systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
-            } else if let error = model.envValidationError {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .font(.callout)
-                    .foregroundStyle(.red)
             }
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous).fill(cardBackground)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: hairline)
-        )
+    }
+
+    private var environmentCard: some View {
+        SettingsCard {
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        envExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: envExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 10)
+                        Text(L10n.string("Environment Variables"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.string("Environment Variables"))
+
+                if envExpanded {
+                    rowDivider
+                    VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(L10n.string("Additional"))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                Text(L10n.string("One KEY=VALUE per line, e.g. NO_COLOR=1"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
+                            TextEditor(text: $model.agentEnvText)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .frame(minHeight: 54, maxHeight: 88)
+                                .padding(4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+                                        .fill(Color(nsColor: .textBackgroundColor))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+                                        .strokeBorder(cardBorder, lineWidth: hairline)
+                                )
+                                .accessibilityLabel(L10n.string("Additional"))
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(L10n.string("Remove"))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                Text(L10n.string("One variable name per line, e.g. HTTP_PROXY"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
+                            TextEditor(text: $model.agentEnvUnsetText)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .frame(minHeight: 46, maxHeight: 76)
+                                .padding(4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+                                        .fill(Color(nsColor: .textBackgroundColor))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+                                        .strokeBorder(cardBorder, lineWidth: hairline)
+                                )
+                                .accessibilityLabel(L10n.string("Remove"))
+                        }
+
+                        if let validationError = model.envValidationError {
+                            Label(validationError, systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                }
+            }
+        }
+    }
+
+    private var connectionTestCard: some View {
+        SettingsCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        model.testAgentConnection()
+                    } label: {
+                        if model.agentConnectionTesting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text(L10n.string("Test Connection"))
+                        }
+                    }
+                    .disabled(model.agentConnectionTesting || model.agentCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if model.agentConnectionTesting {
+                        Button(L10n.string("Cancel")) { model.cancelAgentConnectionTest() }
+                    }
+                    Spacer()
+                }
+                if case let .success(result) = model.agentConnectionResult {
+                    VStack(alignment: .leading, spacing: 5) {
+                        let name = result.serverName ?? (result.adapter == .acp ? "ACP" : "Codex")
+                        Label([name, result.serverVersion].compactMap { $0 }.joined(separator: " · "),
+                              systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        HStack(spacing: 5) {
+                            if result.capabilities.loadSession || result.capabilities.resumeSession { capability(L10n.string("Resume")) }
+                            if result.capabilities.mcpStdio { capability("MCP") }
+                            if result.capabilities.interactiveApproval { capability(L10n.string("Approval")) }
+                            if result.capabilities.readOnly { capability(L10n.string("Read-Only")) }
+                        }
+                    }
+                    .font(.caption)
+                } else if model.agentConnectionTesting {
+                    Label(L10n.string("Testing connection…"), systemImage: "arrow.trianglehead.2.clockwise")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else if case let .failure(error) = model.agentConnectionResult {
+                    Label(AgentProtocolBridge.localizeError(error), systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                } else if let error = model.envValidationError {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
+            }
+        }
     }
 
     private func capability(_ title: String) -> some View {
         Text(title).font(.caption2).padding(.horizontal, 7).padding(.vertical, 3)
-            .background(Color.secondary.opacity(0.1), in: Capsule())
+            .background(ChromePalette.badgeFill(increasedContrast: increasedContrast), in: Capsule())
     }
 
     private func formRow<Content: View>(

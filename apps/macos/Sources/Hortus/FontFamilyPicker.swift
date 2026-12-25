@@ -34,9 +34,9 @@ struct FontFamilyPicker: View {
     var accessibilityIdentifier: String = "font-family-picker"
     var externalPresented: Binding<Bool>? = nil
 
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var internalPresented = false
     @State private var query = ""
-    @State private var triggerHovered = false
     @FocusState private var searchFocused: Bool
 
     private var isPresentedBinding: Binding<Bool> {
@@ -80,37 +80,40 @@ struct FontFamilyPicker: View {
     }
 
     var body: some View {
-        LabeledContent(label) {
+        let increased = contrast == .increased
+        let triggerShape = RoundedRectangle(cornerRadius: ChromeMetrics.compactRowRadius, style: .continuous)
+        return LabeledContent(label) {
             Button {
                 isPresentedBinding.wrappedValue.toggle()
             } label: {
-                HStack(spacing: 6) {
-                    Text(currentTitle)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .foregroundStyle(.primary)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                ChromeHoverPill(
+                    in: triggerShape,
+                    activeFill: ChromePalette.controlHoverFill(increasedContrast: increased)
+                ) { _ in
+                    HStack(spacing: 6) {
+                        Text(currentTitle)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.primary)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .frame(minWidth: 220, maxWidth: 280, alignment: .leading)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .frame(minWidth: 220, maxWidth: 280, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(triggerHovered
-                              ? Color.primary.opacity(0.06)
-                              : Color(nsColor: .controlBackgroundColor))
-                )
+                .background(Color(nsColor: .controlBackgroundColor), in: triggerShape)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.5)
+                    triggerShape.strokeBorder(
+                        ChromePalette.inputFieldBorder(focused: false, increasedContrast: increased),
+                        lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased)
+                    )
                 )
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .onHover { triggerHovered = $0 }
             .accessibilityLabel(label)
             .accessibilityValue(currentTitle)
             .accessibilityIdentifier(accessibilityIdentifier)
@@ -139,10 +142,13 @@ struct FontFamilyPicker: View {
         }()
 
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            ChromeSearchField(
+                focused: searchFocused,
+                isEmpty: query.isEmpty,
+                iconSize: 11.5,
+                clearHelp: L10n.string("Clear search"),
+                onClear: { query = "" }
+            ) {
                 TextField("", text: $query, prompt: Text(L10n.string("Search fonts")))
                     .labelsHidden()
                     .multilineTextAlignment(.leading)
@@ -151,23 +157,7 @@ struct FontFamilyPicker: View {
                     .focused($searchFocused)
                     .accessibilityLabel(L10n.string("Search fonts"))
                     .accessibilityIdentifier("\(accessibilityIdentifier)-search")
-                if !query.isEmpty {
-                    Button {
-                        query = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(0.06))
-            )
             .padding(10)
 
             Divider()
@@ -181,10 +171,7 @@ struct FontFamilyPicker: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !showDefault && retainedInvalid == nil && filtered.isEmpty {
-                Text(L10n.string("No matching fonts"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ChromeEmptyState(title: L10n.string("No matching fonts"))
                     .accessibilityIdentifier("\(accessibilityIdentifier)-empty")
             } else {
                 ScrollView {
@@ -250,54 +237,49 @@ private struct FontPickerRow: View {
     var muted: Bool = false
     let action: () -> Void
 
-    @State private var hovered = false
-
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 12)
-                    .opacity(selected ? 1 : 0)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.body)
-                        .foregroundStyle(muted ? .secondary : .primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    if let subtitle {
-                        Text(subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            ChromeInteractiveRow(selected: selected, cornerRadius: ChromeMetrics.compactRowRadius) { _ in
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 12)
+                        .opacity(selected ? 1 : 0)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title)
+                            .font(.body)
+                            .foregroundStyle(muted ? .secondary : .primary)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        if let subtitle {
+                            Text(subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
+                    Spacer(minLength: 4)
                 }
-                Spacer(minLength: 4)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(hovered
-                          ? Color.accentColor.opacity(0.14)
-                          : (selected ? Color.primary.opacity(0.05) : .clear))
-            )
-            .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .onHover { hovered = $0 }
     }
 }
 
 /// 克制的单行字体实时样本预览，直接以当前实际解析字体渲染。
 struct FontSamplePreview: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     let text: String
     let font: Font
 
     var body: some View {
+        let increased = contrast == .increased
+        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.compactRowRadius, style: .continuous)
         Text(text)
             .font(font)
             .foregroundStyle(.primary)
@@ -306,13 +288,12 @@ struct FontSamplePreview: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(0.035))
-            )
+            .background(shape.fill(ChromePalette.badgeFill(increasedContrast: increased)))
             .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                shape.strokeBorder(
+                    ChromePalette.subtleDivider(increasedContrast: increased),
+                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased)
+                )
             )
     }
 }

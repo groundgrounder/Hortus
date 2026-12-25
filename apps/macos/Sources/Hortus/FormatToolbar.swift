@@ -573,16 +573,9 @@ struct FormatToolbarView: View {
         }
     }
 
-    /// 与编辑正文和底部终端面板协调的克制浅/深底色（拒绝厚重边框或花哨彩带）。
+    /// 与编辑正文和底部终端面板协调的克制浅/深底色（统一消费 `ChromePalette` 语义令牌）。
     private static func barSurface(dark: Bool, increasedContrast: Bool) -> Color {
-        if dark {
-            return increasedContrast
-                ? Color(red: 0.141, green: 0.149, blue: 0.169)
-                : Color(red: 0.125, green: 0.133, blue: 0.149)
-        }
-        return increasedContrast
-            ? Color(red: 0.961, green: 0.965, blue: 0.976)
-            : Color(red: 0.980, green: 0.982, blue: 0.988)
+        ChromePalette.formatToolbarSurface(dark: dark, increasedContrast: increasedContrast)
     }
 }
 

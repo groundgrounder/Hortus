@@ -71,15 +71,7 @@ final class VaultWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func updateMinimumFrameSize() {
-        guard let window else { return }
-        let target = NSSize(width: 900, height: 560)
-        guard window.minSize != target else { return }
-        window.minSize = target
-        // 统一工具栏可能会把额外行高计入 minSize。按 AppKit 实际回读的差值校正。
-        let extraHeight = window.minSize.height - target.height
-        if extraHeight > 0 {
-            window.minSize = NSSize(width: target.width, height: target.height - extraHeight)
-        }
+        window?.applyUnifiedToolbarMinSize(NSSize(width: 900, height: 560))
     }
 
     private func refreshWindow() {

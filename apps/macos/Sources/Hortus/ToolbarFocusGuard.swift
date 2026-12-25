@@ -13,11 +13,36 @@ final class ToolbarFocusGuard {
 
     private weak var window: NSWindow?
     static let settingsIdentifier = NSUserInterfaceItemIdentifier("hortus-settings")
+    /// 设置窗单一守卫注册表：确保同一设置窗口全进程仅存在唯一 `ToolbarFocusGuard` 所有者。
+    private static let settingsGuards = NSMapTable<NSWindow, ToolbarFocusGuard>.weakToStrongObjects()
+    #if DEBUG
+    private static var liveGuards: [ObjectIdentifier: NSHashTable<ToolbarFocusGuard>] = [:]
+    static func activeGuardCount(for window: NSWindow) -> Int {
+        liveGuards[ObjectIdentifier(window)]?.allObjects.count ?? 0
+    }
+    #endif
+
     let mode: Mode
     private var observation: NSKeyValueObservation?
     private nonisolated(unsafe) var keyObserver: NSObjectProtocol?
     private var pending = false
     private let currentEventProvider: () -> NSEvent?
+
+    @discardableResult
+    static func attachSettingsGuard(to window: NSWindow, sweep: Bool = true) -> ToolbarFocusGuard {
+        if let existing = settingsGuards.object(forKey: window) {
+            if sweep { existing.sweepIfNeeded() }
+            return existing
+        }
+        let created = ToolbarFocusGuard(window: window, mode: .settings)
+        settingsGuards.setObject(created, forKey: window)
+        return created
+    }
+
+    static func sweepSettingsGuard(for window: NSWindow?) {
+        guard let window else { return }
+        settingsGuards.object(forKey: window)?.sweepIfNeeded()
+    }
 
     init(
         window: NSWindow,
@@ -27,6 +52,12 @@ final class ToolbarFocusGuard {
         self.window = window
         self.mode = mode
         self.currentEventProvider = currentEventProvider
+        #if DEBUG
+        let windowKey = ObjectIdentifier(window)
+        let table = Self.liveGuards[windowKey] ?? NSHashTable<ToolbarFocusGuard>.weakObjects()
+        table.add(self)
+        Self.liveGuards[windowKey] = table
+        #endif
         observation = window.observe(\.firstResponder, options: [.old, .new]) { [weak self] _, change in
             // 焦点只在主线程变化。
             let old = change.oldValue ?? nil
@@ -107,24 +138,21 @@ final class ToolbarFocusGuard {
         }
     }
 
+    /// 基于已注册工具栏项、标题栏附属视图控制器与非 `contentView` 窗口视图树归属判定，不使用脆弱私有类名字符串嗅探。
     func isInToolbar(_ responder: NSResponder?, of window: NSWindow) -> Bool {
         guard let view = responder as? NSView, !Self.isTextInputView(view) else { return false }
         if window.toolbar?.items.contains(where: { item in
-            item.view.map { view.isDescendant(of: $0) } ?? false
+            item.view.map { view === $0 || view.isDescendant(of: $0) } ?? false
         }) == true {
             return true
         }
-        // macOS 27 标题栏/工具栏控件常驻于 NSTitlebarContainerView / NSToolbarView 等系统祖先链下，
-        // 不一定挂在 toolbar.items[].view 子树内。
-        var ancestor: NSView? = view
-        while let current = ancestor {
-            let className = NSStringFromClass(type(of: current))
-            if Self.isToolbarOrTitlebarClassName(className) {
-                return true
-            }
-            ancestor = current.superview
+        if window.titlebarAccessoryViewControllers.contains(where: {
+            view === $0.view || view.isDescendant(of: $0.view)
+        }) {
+            return true
         }
-        if let contentView = window.contentView,
+        if view.window === window,
+           let contentView = window.contentView,
            view !== contentView,
            !view.isDescendant(of: contentView) {
             return true
@@ -138,10 +166,6 @@ final class ToolbarFocusGuard {
             return true
         }
         if let control = view as? NSControl, !(control is NSTextField) {
-            return true
-        }
-        let className = NSStringFromClass(type(of: view))
-        if className.contains("Button") || className.contains("Segmented") || className.contains("PopUp") {
             return true
         }
         return false
@@ -159,14 +183,6 @@ final class ToolbarFocusGuard {
             current = node.superview
         }
         return false
-    }
-
-    private static func isToolbarOrTitlebarClassName(_ className: String) -> Bool {
-        className.contains("NSToolbar")
-            || className.contains("NSTitlebar")
-            || className.contains("ToolbarItem")
-            || className.contains("ToolbarButton")
-            || className.contains("TitlebarAccessory")
     }
 
     private func isTabStripAddButton(_ responder: NSResponder?, of window: NSWindow) -> Bool {

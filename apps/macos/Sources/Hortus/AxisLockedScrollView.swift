@@ -145,24 +145,34 @@ class AxisLockedScrollView: NSScrollView {
     }
 
     private func decideRoute(absPrimary: CGFloat, absCross: CGFloat, signedPrimary: CGFloat, terminal: Bool) -> GestureRoute? {
+        guard absPrimary > 0 || absCross > 0 else {
+            return terminal ? .outer : nil
+        }
+        if !terminal && max(absPrimary, absCross) < Self.axisLockThreshold {
+            return nil
+        }
+        if absCross >= absPrimary {
+            return .outer
+        }
         switch lockAxis {
         case .horizontal:
-            guard absPrimary > 0 || absCross > 0 else { return nil }
-            if !terminal && max(absPrimary, absCross) < Self.axisLockThreshold {
-                return nil
-            }
-            if absCross >= absPrimary {
-                return .outer
-            }
             if absCross > 0 && isAtAxisEdge(for: signedPrimary) {
                 return .outer
             }
             return .inner
         case .vertical:
-            guard absPrimary > 0 else {
-                return terminal ? .outer : nil
-            }
             return isAtAxisEdge(for: signedPrimary) ? .outer : .inner
+        }
+    }
+
+    private func flushUndecidedToOuter(including event: NSEvent? = nil) {
+        let buffered = pendingEvents
+        clearPending()
+        for bufferedEvent in buffered {
+            nextResponder?.scrollWheel(with: bufferedEvent)
+        }
+        if let event {
+            nextResponder?.scrollWheel(with: event)
         }
     }
 
@@ -234,6 +244,11 @@ class AxisLockedScrollView: NSScrollView {
                     return
                 }
             }
+            if activeGesture == .undecided && !pendingEvents.isEmpty {
+                flushUndecidedToOuter(including: event)
+                resetAllGestureState()
+                return
+            }
             resetAllGestureState()
             nextResponder?.scrollWheel(with: event)
             return
@@ -274,7 +289,13 @@ class AxisLockedScrollView: NSScrollView {
                 pendingAbsPrimary += absPrimary
                 pendingAbsCross += absCross
                 pendingSignedPrimary += signedPrimary
-                resolveUndecidedIfReady(terminal: false, timestamp: event.timestamp)
+                let isCombinedTerminal = phase.contains(.ended) || phase.contains(.cancelled)
+                if phase.contains(.cancelled) {
+                    flushUndecidedToOuter()
+                    resetAllGestureState()
+                } else {
+                    resolveUndecidedIfReady(terminal: isCombinedTerminal, timestamp: event.timestamp)
+                }
                 return
             }
             if phase.contains(.ended) || phase.contains(.cancelled) {
@@ -282,6 +303,7 @@ class AxisLockedScrollView: NSScrollView {
                 switch activeGesture {
                 case .undecided:
                     if isCancelled {
+                        flushUndecidedToOuter(including: event)
                         resetAllGestureState()
                     } else {
                         pendingEvents.append(event)

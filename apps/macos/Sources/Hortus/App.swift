@@ -663,8 +663,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var formatShortcutMonitor: Any?
     private var focusObserver: NSObjectProtocol?
     private var toolbarFocusObserver: NSObjectProtocol?
-    private var settingsFocusGuard: ToolbarFocusGuard?
-    private weak var settingsGuardedWindow: NSWindow?
     private var commandAvailabilityObservers: [NSObjectProtocol] = []
     #if DEBUG
     private var agentInspectionRequested: Bool {
@@ -795,18 +793,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        toolbarFocusObserver = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
+        toolbarFocusObserver = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { note in
             // 观察者在主队列上回调；窗口对象只在主线程使用。
             nonisolated(unsafe) let object = note.object
             MainActor.assumeIsolated {
-                guard let self, let window = object as? NSWindow,
+                guard let window = object as? NSWindow,
                       window.identifier == ToolbarFocusGuard.settingsIdentifier else { return }
-                if self.settingsGuardedWindow !== window || self.settingsFocusGuard == nil {
-                    self.settingsGuardedWindow = window
-                    self.settingsFocusGuard = ToolbarFocusGuard(window: window, mode: .settings)
-                } else {
-                    self.settingsFocusGuard?.sweepIfNeeded()
-                }
+                ToolbarFocusGuard.attachSettingsGuard(to: window, sweep: true)
             }
         }
         menuObservation.request()

@@ -9,8 +9,7 @@ struct OutlineHeadingList: View {
 
     var body: some View {
         if document.headings.isEmpty {
-            Text("No headings").font(.callout).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ChromeEmptyState(title: L10n.string("No headings"))
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -66,8 +65,7 @@ struct OutlinePanel: View {
                 workspace.revealHeading(heading, path: workspace.current?.path)
             }
         } else {
-            Text("No note open").font(.callout).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ChromeEmptyState(title: L10n.string("No note open"))
         }
     }
 }

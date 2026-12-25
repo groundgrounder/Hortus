@@ -102,52 +102,42 @@ struct AgentHistoryPopoverView: View {
 
     private var searchAndFilterSection: some View {
         VStack(alignment: .leading, spacing: 7) {
-            ChromeInputSlot(focused: searchFocused) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    SearchInput(
-                        placeholder: "Search history",
-                        text: model.historyQuery,
-                        fontSize: 12.5,
-                        focusOnAppear: false,
-                        onFocusChange: { searchFocused = $0 },
-                        onChange: { newValue, marked in
-                            model.historyQuery = newValue
-                            if !marked {
-                                model.scheduleHistorySearch()
-                            }
-                        },
-                        onMove: { _ in },
-                        onSubmit: {
-                            model.scheduleHistorySearch(debounceMilliseconds: 0)
-                        },
-                        onDismiss: {
-                            if !model.historyQuery.isEmpty {
-                                model.historyQuery = ""
-                                model.scheduleHistorySearch(debounceMilliseconds: 0)
-                            } else {
-                                isPresented = false
-                            }
+            ChromeSearchField(
+                focused: searchFocused,
+                isEmpty: model.historyQuery.isEmpty,
+                iconSize: 11.5,
+                clearHelp: L10n.string("Clear Filters"),
+                onClear: {
+                    model.historyQuery = ""
+                    model.scheduleHistorySearch(debounceMilliseconds: 0)
+                }
+            ) {
+                SearchInput(
+                    placeholder: "Search history",
+                    text: model.historyQuery,
+                    fontSize: 12.5,
+                    focusOnAppear: false,
+                    onFocusChange: { searchFocused = $0 },
+                    onChange: { newValue, marked in
+                        model.historyQuery = newValue
+                        if !marked {
+                            model.scheduleHistorySearch()
                         }
-                    )
-                    .frame(height: 18)
-                    if !model.historyQuery.isEmpty {
-                        Button {
+                    },
+                    onMove: { _ in },
+                    onSubmit: {
+                        model.scheduleHistorySearch(debounceMilliseconds: 0)
+                    },
+                    onDismiss: {
+                        if !model.historyQuery.isEmpty {
                             model.historyQuery = ""
                             model.scheduleHistorySearch(debounceMilliseconds: 0)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.tertiary)
+                        } else {
+                            isPresented = false
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.string("Clear Filters"))
                     }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                )
+                .frame(height: 18)
             }
 
             HStack(spacing: 6) {
@@ -257,34 +247,10 @@ struct AgentHistoryPopoverView: View {
         isError: Bool,
         onDismiss: @escaping () -> Void
     ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            if isError {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-            }
-            Text(message)
-                .font(.caption2)
-                .foregroundStyle(isError ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L10n.string("Dismiss"))
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: ChromeMetrics.compactRowRadius, style: .continuous)
-                .fill(
-                    isError
-                        ? Color.red.opacity(dark ? 0.16 : 0.08)
-                        : ChromePalette.badgeFill(increasedContrast: increasedContrast)
-                )
+        ChromeNoticeBanner(
+            message: message,
+            tone: isError ? .error : .info,
+            onDismiss: onDismiss
         )
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
@@ -301,14 +267,11 @@ struct AgentHistoryPopoverView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 110)
         } else if model.historyItems.isEmpty {
-            VStack(spacing: 8) {
-                Text(
-                    model.hasActiveHistoryFilters
-                        ? L10n.string("No matching sessions")
-                        : L10n.string("No session history")
-                )
-                .font(.callout)
-                .foregroundStyle(.secondary)
+            ChromeEmptyState(
+                title: model.hasActiveHistoryFilters
+                    ? L10n.string("No matching sessions")
+                    : L10n.string("No session history")
+            ) {
                 if model.hasActiveHistoryFilters {
                     Button(L10n.string("Clear Filters")) {
                         model.resetHistoryFilters()
@@ -316,8 +279,7 @@ struct AgentHistoryPopoverView: View {
                     .controlSize(.small)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 110)
-            .padding(.horizontal, 16)
+            .frame(minHeight: 110)
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {

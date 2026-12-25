@@ -177,6 +177,7 @@ final class LinkCompletion {
             rowsHost.rootView = rows
         } else {
             let host = NSHostingView(rootView: rows)
+            host.sizingOptions = []
             rowsHost = host
             popup.contentView = host
         }
@@ -186,15 +187,11 @@ final class LinkCompletion {
 }
 
 private struct LinkCompletionRows: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
     let hits: [LinkCompletionInfo]
     let selected: Int
     let choose: (Int) -> Void
 
     var body: some View {
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased
         let popoverShape = RoundedRectangle(cornerRadius: ChromeMetrics.popoverRadius, style: .continuous)
         VStack(spacing: 2) {
             ForEach(hits.indices, id: \.self) { index in
@@ -233,13 +230,7 @@ private struct LinkCompletionRows: View {
             }
         }
         .padding(5)
-        .background(increased ? AnyShapeStyle(.thickMaterial) : AnyShapeStyle(.regularMaterial), in: popoverShape)
-        .overlay {
-            popoverShape.strokeBorder(
-                ChromePalette.floatingSurfaceBorder(dark: dark, increasedContrast: increased),
-                lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased)
-            )
-        }
+        .chromeGlassSurface(in: popoverShape, interactive: false, drawsBorder: true)
         .accessibilityLabel(L10n.string("Link suggestions"))
     }
 }

@@ -1,15 +1,26 @@
 import AppKit
+import HortusCore
 import SwiftUI
 
 /// 正文视图渲染模式单一真源（文件夹窗与单文件轻量窗共用）：
-/// 保持 `reading` 与 `sourceMode` 两个正交维度独立切换，阅读态开启源码模式时走只读 `NoteText`。
+/// - 7 种伴随纯文本（`FileKind.plainText`）在阅读态与编辑态统一路由至单一 `NoteText` 宿主（阅读态为只读模式）；
+/// - Markdown 在阅读态且开启源码模式时走只读 `NoteText`，其余阅读态走 `ReadingText`；
+/// - 独立 Mermaid（`.mmd`）阅读态继续走 `ReadingText` 渲染图表。
 enum EditorSurfacePolicy {
-    nonisolated static func usesReadOnlySource(isReading: Bool, isMarkdown: Bool, sourceMode: Bool) -> Bool {
-        isReading && isMarkdown && sourceMode
+    nonisolated static func usesReadOnlySource(isReading: Bool, fileKind: FileKind, sourceMode: Bool) -> Bool {
+        guard isReading else { return false }
+        switch fileKind {
+        case .plainText:
+            return true
+        case .markdown:
+            return sourceMode
+        case .mermaid:
+            return false
+        }
     }
 
-    nonisolated static func usesRenderedReadingView(isReading: Bool, isMarkdown: Bool, sourceMode: Bool) -> Bool {
-        isReading && !usesReadOnlySource(isReading: isReading, isMarkdown: isMarkdown, sourceMode: sourceMode)
+    nonisolated static func usesRenderedReadingView(isReading: Bool, fileKind: FileKind, sourceMode: Bool) -> Bool {
+        isReading && !usesReadOnlySource(isReading: isReading, fileKind: fileKind, sourceMode: sourceMode)
     }
 }
 
@@ -188,23 +199,25 @@ private struct EditorTabsContent: View {
         let increased = contrast == .increased || contrastOverride
         if workspace.isMultiPane, !tabs.isEmpty {
             let slots = resolvedPaneSlots()
-            ZStack(alignment: .leading) {
-                ForEach(slots) { slot in
-                    if let pane = workspace.pane(id: slot.paneID) {
-                        let paneTabs = workspace.tabs(in: pane.id)
-                        if !paneTabs.isEmpty, slot.localWidth > 1 {
-                            PaneEditorTabsRail(
-                                pane: pane,
-                                tabs: paneTabs,
-                                isFocused: pane.id == workspace.focusedPaneID,
-                                isDropTargeted: workspace.activeTabDropTarget == .mergeIntoPane(paneID: pane.id),
-                                slotWidth: slot.localWidth,
-                                dark: dark,
-                                increasedContrast: increased,
-                                windowActive: windowActive
-                            )
-                            .frame(width: slot.localWidth, height: ChromeMetrics.topbarTabHeight, alignment: .center)
-                            .offset(x: slot.localMinX)
+            GlassEffectContainer(spacing: 8) {
+                ZStack(alignment: .leading) {
+                    ForEach(slots) { slot in
+                        if let pane = workspace.pane(id: slot.paneID) {
+                            let paneTabs = workspace.tabs(in: pane.id)
+                            if !paneTabs.isEmpty, slot.localWidth > 1 {
+                                PaneEditorTabsRail(
+                                    pane: pane,
+                                    tabs: paneTabs,
+                                    isFocused: pane.id == workspace.focusedPaneID,
+                                    isDropTargeted: workspace.activeTabDropTarget == .mergeIntoPane(paneID: pane.id),
+                                    slotWidth: slot.localWidth,
+                                    dark: dark,
+                                    increasedContrast: increased,
+                                    windowActive: windowActive
+                                )
+                                .frame(width: slot.localWidth, height: ChromeMetrics.topbarTabHeight, alignment: .center)
+                                .offset(x: slot.localMinX)
+                            }
                         }
                     }
                 }
@@ -270,7 +283,7 @@ private struct EditorTabsContent: View {
                                 EditorTabPicker(
                                     workspace: workspace,
                                     paneID: nil,
-                                    opacity: ChromePalette.toolbarTextOpacity(
+                                    opacity: ChromePalette.toolbarIconOpacity(
                                         windowActive: windowActive, dark: dark, increasedContrast: increased
                                     )
                                 )
@@ -405,7 +418,7 @@ private struct PaneEditorTabsRail: View {
                         EditorTabPicker(
                             workspace: workspace,
                             paneID: pane.id,
-                            opacity: ChromePalette.toolbarTextOpacity(
+                            opacity: ChromePalette.toolbarIconOpacity(
                                 windowActive: windowActive, dark: dark, increasedContrast: increasedContrast
                             )
                         )
@@ -767,12 +780,6 @@ private struct EditorRailTabItem: View {
                                 lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast)
                             )
                     }
-                    .shadow(
-                        color: increasedContrast ? .clear : ChromePalette.topbarRailActiveTabShadow(dark: dark),
-                        radius: dark ? 1.5 : 2,
-                        x: 0,
-                        y: 0.5
-                    )
                     .opacity(pillOpacity)
             }
         } else if state.isHovered {
@@ -839,7 +846,7 @@ struct EditorView: View {
                 if let document = readable?.document,
                    EditorSurfacePolicy.usesRenderedReadingView(
                        isReading: document.reading,
-                       isMarkdown: document.isMarkdown,
+                       fileKind: document.fileKind,
                        sourceMode: document.sourceMode
                    ) {
                     ReadingText(document: document, path: readable?.path ?? "", vault: workspace.root ?? "",
@@ -895,7 +902,7 @@ struct EditorView: View {
                          readOnlySource: readable?.document.map {
                              EditorSurfacePolicy.usesReadOnlySource(
                                  isReading: $0.reading,
-                                 isMarkdown: $0.isMarkdown,
+                                 fileKind: $0.fileKind,
                                  sourceMode: $0.sourceMode
                              )
                          } ?? false,
@@ -959,7 +966,7 @@ struct EditorView: View {
                         .simultaneousGesture(TapGesture().onEnded(activatePane))
                 }
                 if let session = paneFocusSession {
-                    FocusOverlay(session: session, core: workspace.diagramCore, fontSize: workspace.fontSize,
+                    FocusOverlay(session: session, core: workspace.diagramCore, service: workspace.diagrams, fontSize: workspace.fontSize,
                                  revision: session.document.revision,
                                  refreshToken: workspace.diagramRefreshToken,
                                  onExit: { workspace.exitFocus() },
@@ -1024,7 +1031,7 @@ private struct PaneRightEdgeSplitDropOverlay: View {
     var body: some View {
         GeometryReader { proxy in
             let overlayWidth = max(120, proxy.size.width * TabDragGeometry.rightEdgeZoneRatio)
-            let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: ChromeMetrics.floatingPillRadius, style: .continuous)
             ZStack {
                 shape
                     .fill(Color.accentColor.opacity(0.14))
@@ -1038,7 +1045,7 @@ private struct PaneRightEdgeSplitDropOverlay: View {
                     .foregroundStyle(.tint)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 6)
-                    .background(.regularMaterial, in: .capsule)
+                    .chromeGlassSurface(in: Capsule(), interactive: false, drawsBorder: true)
             }
             .frame(width: overlayWidth)
             .padding(.top, 56)

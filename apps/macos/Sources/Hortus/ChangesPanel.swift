@@ -156,21 +156,11 @@ struct ChangesPanel: View {
                     .truncationMode(.tail)
             }
             if let notice = model.notice {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(notice)
-                        .font(.caption2)
-                        .foregroundStyle(model.noticeIsError ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button {
-                        model.notice = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.string("Dismiss"))
-                }
+                ChromeNoticeBanner(
+                    message: notice,
+                    tone: model.noticeIsError ? .error : .info,
+                    onDismiss: { model.notice = nil }
+                )
             }
         }
         .padding(.horizontal, 14)
@@ -257,12 +247,7 @@ struct ChangesPanel: View {
     }
 
     private func empty(_ text: String) -> some View {
-        Text(text)
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.horizontal, 18)
+        ChromeEmptyState(title: text)
     }
 
     private func stats(_ summary: SessionReviewSummary) -> some View {
@@ -421,7 +406,7 @@ struct ChangesPanel: View {
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .sidebarScrollEdges(isTopGroup: isTopGroup)
+            .sidebarScrollEdges(isTopGroup: false)
             .frame(maxHeight: .infinity)
         } else {
             Text(L10n.string("Select an entry to view details"))

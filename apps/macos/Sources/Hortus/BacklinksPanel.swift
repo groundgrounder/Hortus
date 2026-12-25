@@ -15,9 +15,9 @@ struct BacklinksPanel: View {
         let version = workspace.context?.knowledgeVersion
         Group {
             if entries.isEmpty {
-                Text(L10n.string(path == nil ? "Open a note to see its backlinks" : "No backlinks"))
-                    .font(.callout).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ChromeEmptyState(
+                    title: L10n.string(path == nil ? "Open a note to see its backlinks" : "No backlinks")
+                )
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
@@ -56,7 +56,7 @@ struct BacklinksPanel: View {
                                                     .padding(.horizontal, 5).padding(.vertical, 1)
                                                     .frame(minWidth: 24)
                                                     .background(ChromePalette.badgeFill(increasedContrast: increased),
-                                                                in: .rect(cornerRadius: 4, style: .continuous))
+                                                                in: .rect(cornerRadius: ChromeMetrics.tableBarButtonRadius, style: .continuous))
                                                 if entry.inDiagram {
                                                     Image(systemName: "point.3.connected.trianglepath.dotted")
                                                         .font(.caption2)

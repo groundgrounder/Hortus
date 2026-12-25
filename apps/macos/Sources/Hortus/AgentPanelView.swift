@@ -46,11 +46,18 @@ final class AgentPanelEscapeRouter: NSObject {
     private weak var anchor: NSView?
     private var popupPresentedProvider: (() -> Bool)?
     private var popupPresentedFlag = false
-    private var eventMonitor: Any?
+    private nonisolated(unsafe) var eventMonitor: Any?
     private var trackingMenus: Set<ObjectIdentifier> = []
 
     override init() {
         super.init()
+    }
+
+    deinit {
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+        }
+        NotificationCenter.default.removeObserver(self)
     }
 
     init(workspace: Workspace, popupPresented: @escaping () -> Bool) {
@@ -233,11 +240,6 @@ struct AgentPanelView: View {
     @State private var lastHandledForceScrollRequest = 0
     @State private var leftBottomDuringForceScroll = false
     @State private var panelWidth: CGFloat = 368
-    @State private var modelButtonHovered = false
-    @State private var thoughtButtonHovered = false
-    @State private var mergedModelThoughtHovered = false
-    @State private var attachButtonHovered = false
-    @State private var permissionButtonHovered = false
 
     init(model: AgentPanelModel, historyPresented: Binding<Bool>? = nil, isTopGroup: Bool = true) {
         self.model = model
@@ -504,58 +506,23 @@ struct AgentPanelView: View {
     // MARK: - Error & Truncation Banners
 
     private var truncationBanner: some View {
-        HStack(alignment: .center, spacing: 6) {
-            Image(systemName: "info.circle")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Text(L10n.string("Older process details were trimmed to keep recent messages."))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button {
-                model.transcriptTruncated = false
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help(L10n.string("Dismiss"))
-            .accessibilityLabel(L10n.string("Dismiss"))
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                .fill(ChromePalette.badgeFill(increasedContrast: increasedContrast))
+        ChromeNoticeBanner(
+            message: L10n.string("Older process details were trimmed to keep recent messages."),
+            tone: .info,
+            symbol: "info.circle",
+            onDismiss: { model.transcriptTruncated = false }
         )
         .padding(.horizontal, 10)
         .padding(.top, 6)
     }
 
     private func errorBanner(_ message: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(.top, 1)
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    model.errorMessage = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help(L10n.string("Dismiss"))
-                .accessibilityLabel(L10n.string("Dismiss"))
-            }
+        ChromeNoticeBanner(
+            message: message,
+            tone: .error,
+            textSelectable: true,
+            onDismiss: { model.errorMessage = nil }
+        ) {
             if model.needsNewSessionAction || model.canRetryConnection {
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
@@ -576,12 +543,6 @@ struct AgentPanelView: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                .fill(Color.red.opacity(dark ? 0.16 : 0.08))
-        )
         .padding(.horizontal, 10)
         .padding(.top, 8)
     }
@@ -701,22 +662,7 @@ struct AgentPanelView: View {
         hint: String,
         @ViewBuilder actions: () -> Actions
     ) -> some View {
-        VStack(spacing: 8) {
-            Image(systemName: symbol)
-                .font(.title2)
-                .foregroundStyle(.tertiary)
-            Text(title)
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.center)
-            Text(hint)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            actions()
-        }
-        .padding(.horizontal, 20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ChromeEmptyState(symbol: symbol, title: title, hint: hint, emphasized: true, actions: actions)
     }
 
     @ViewBuilder
@@ -856,43 +802,42 @@ struct AgentPanelView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 3) {
-                        Text(model.currentModelDisplayName)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        if !hideEffort {
-                            Text("·")
+                    ChromeHoverPill(in: Capsule(), activeFill: hoverFill) { _ in
+                        HStack(spacing: 3) {
+                            Text(model.currentModelDisplayName)
                                 .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.tertiary)
-                                .fixedSize()
-                            Text(effortLabel)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
-                                .fixedSize()
+                                .truncationMode(.tail)
+                            if !hideEffort {
+                                Text("·")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.tertiary)
+                                    .fixedSize()
+                                Text(effortLabel)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            if model.refreshingApiModels {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .fixedSize()
+                            } else {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                                    .foregroundStyle(.secondary.opacity(0.75))
+                                    .fixedSize()
+                            }
                         }
-                        if model.refreshingApiModels {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .fixedSize()
-                        } else {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .semibold))
-                                .foregroundStyle(.secondary.opacity(0.75))
-                                .fixedSize()
-                        }
+                        .padding(.horizontal, horizontalPad)
+                        .frame(height: 24)
                     }
-                    .padding(.horizontal, horizontalPad)
-                    .frame(height: 24)
-                    .background(mergedModelThoughtHovered ? hoverFill : .clear, in: Capsule())
-                    .contentShape(.capsule)
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
-                .onHover { mergedModelThoughtHovered = $0 }
                 .disabled(model.switchingModel || model.switchingThoughtLevel)
                 .help(tooltip)
                 .accessibilityLabel(tooltip)
@@ -912,30 +857,29 @@ struct AgentPanelView: View {
                             refreshApiModelsMenuButton
                         }
                     } label: {
-                        HStack(spacing: 3) {
-                            Text(model.currentModelDisplayName)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            if model.refreshingApiModels {
-                                ProgressView()
-                                    .controlSize(.mini)
-                            } else {
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 8, weight: .semibold))
-                                    .foregroundStyle(.secondary.opacity(0.75))
+                        ChromeHoverPill(in: Capsule(), activeFill: hoverFill) { _ in
+                            HStack(spacing: 3) {
+                                Text(model.currentModelDisplayName)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                if model.refreshingApiModels {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 8, weight: .semibold))
+                                        .foregroundStyle(.secondary.opacity(0.75))
+                                }
                             }
+                            .padding(.horizontal, horizontalPad)
+                            .frame(height: 24)
                         }
-                        .padding(.horizontal, horizontalPad)
-                        .frame(height: 24)
-                        .background(modelButtonHovered ? hoverFill : .clear, in: Capsule())
-                        .contentShape(.capsule)
                     }
                     .menuStyle(.button)
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
-                    .onHover { modelButtonHovered = $0 }
                     .disabled(model.switchingModel || model.switchingThoughtLevel)
                     .help(L10n.string("Model"))
                     .accessibilityLabel(L10n.string("Model"))
@@ -956,25 +900,24 @@ struct AgentPanelView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 3) {
-                            Text(effortLabel)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(thoughtButtonHovered ? .primary : .secondary)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .semibold))
-                                .foregroundStyle(.secondary.opacity(0.75))
+                        ChromeHoverPill(in: Capsule(), activeFill: hoverFill) { hovered in
+                            HStack(spacing: 3) {
+                                Text(effortLabel)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(hovered ? .primary : .secondary)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                                    .foregroundStyle(.secondary.opacity(0.75))
+                            }
+                            .padding(.horizontal, horizontalPad)
+                            .frame(height: 24)
                         }
-                        .padding(.horizontal, horizontalPad)
-                        .frame(height: 24)
-                        .background(thoughtButtonHovered ? hoverFill : .clear, in: Capsule())
-                        .contentShape(.capsule)
                     }
                     .menuStyle(.button)
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .onHover { thoughtButtonHovered = $0 }
                     .disabled(model.switchingModel || model.switchingThoughtLevel)
                     .help(L10n.string("Thought Level"))
                     .accessibilityLabel(L10n.string("Thought Level"))
@@ -1045,18 +988,17 @@ struct AgentPanelView: View {
             }
             .disabled(workspace.current?.document == nil)
         } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(attachButtonHovered ? .primary : .secondary)
-                .frame(width: 24, height: 24)
-                .background(attachButtonHovered ? hoverFill : .clear, in: Circle())
-                .contentShape(.circle)
+            ChromeHoverPill(in: Circle(), activeFill: hoverFill) { hovered in
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(hovered ? .primary : .secondary)
+                    .frame(width: 24, height: 24)
+            }
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .onHover { attachButtonHovered = $0 }
         .help(L10n.string("Attach Context"))
         .accessibilityLabel(L10n.string("Attach Context"))
     }
@@ -1093,30 +1035,29 @@ struct AgentPanelView: View {
                 permissionMenuItem(title: L10n.string("Read-Only"), selected: model.permissionMode == .readOnly)
             }
         } label: {
-            HStack(spacing: isCompactWidth ? 0 : 3.5) {
-                Image(systemName: permissionSymbol(model.permissionMode))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(permissionTintColor(model.permissionMode))
-                if !isCompactWidth {
-                    Text(permissionLabel(model.permissionMode))
-                        .font(.system(size: 11.5))
+            ChromeHoverPill(in: Capsule(), activeFill: hoverFill) { _ in
+                HStack(spacing: isCompactWidth ? 0 : 3.5) {
+                    Image(systemName: permissionSymbol(model.permissionMode))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(permissionTintColor(model.permissionMode))
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(permissionTintColor(model.permissionMode).opacity(0.65))
+                    if !isCompactWidth {
+                        Text(permissionLabel(model.permissionMode))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(permissionTintColor(model.permissionMode))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(permissionTintColor(model.permissionMode).opacity(0.65))
+                    }
                 }
+                .padding(.horizontal, isCompactWidth ? 0 : 7)
+                .frame(minWidth: 24, minHeight: 24)
             }
-            .padding(.horizontal, isCompactWidth ? 0 : 7)
-            .frame(minWidth: 24, minHeight: 24)
-            .background(permissionButtonHovered ? hoverFill : .clear, in: Capsule())
-            .contentShape(.capsule)
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .onHover { permissionButtonHovered = $0 }
         .help(L10n.string("Permission mode: %@", permissionLabel(model.permissionMode)))
         .accessibilityLabel(L10n.string("Permission mode: %@", permissionLabel(model.permissionMode)))
     }
@@ -1522,21 +1463,20 @@ private struct AgentTraceGroupView: View {
     }
 
     private func traceDetailBlock(text: String, monospaced: Bool) -> some View {
+        // 避免在外层对话竖向 ScrollView 内再嵌套竖向 ScrollView 吞噬滚轮与惯性。
         HStack(alignment: .top, spacing: 8) {
             Rectangle()
                 .fill(Color.primary.opacity(0.14))
                 .frame(width: 1.5)
                 .padding(.leading, 4)
-            ScrollView(.vertical) {
-                Text(text)
-                    .font(monospaced ? .system(.caption2, design: .monospaced) : .caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(maxHeight: 200)
+            Text(text)
+                .font(monospaced ? .system(.caption2, design: .monospaced) : .caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 2)
+        .accessibilityIdentifier("agent-trace-detail-block")
     }
 }
 

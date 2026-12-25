@@ -19,10 +19,18 @@ enum ChromeMetrics {
     nonisolated static let popoverRadius: CGFloat = 12.0
     /// 搜索分组卡片等内嵌次级分组容器圆角。
     nonisolated static let groupCardRadius: CGFloat = 10.0
+    /// 设置页分组卡片连续圆角。
+    nonisolated static let settingsCardRadius: CGFloat = 11.0
+    /// 悬浮提示胶囊 / 状态遮罩圆角。
+    nonisolated static let floatingPillRadius: CGFloat = 14.0
+    /// 内容卡片连续圆角（嵌入卡片、小地图等）。
+    nonisolated static let cardCornerRadius: CGFloat = 8.0
     /// 列表项 / 菜单行 / 胶囊按钮统一连续圆角（6–8 pt 区间）。
     nonisolated static let rowRadius: CGFloat = 7.0
-    /// 紧凑气泡内列表行圆角（`[[` 双链补全项）。
+    /// 紧凑气泡内列表行与轻量输入按钮圆角。
     nonisolated static let compactRowRadius: CGFloat = 6.0
+    /// 表格悬浮操作条按钮圆角。
+    nonisolated static let tableBarButtonRadius: CGFloat = 4.0
     /// 紧凑搜索输入槽与工具图标按钮圆角。
     nonisolated static let controlRadius: CGFloat = 7.0
     /// 侧栏标签与紧凑按钮视觉高度基准。
@@ -105,6 +113,82 @@ enum ChromePalette {
             return Color.white.opacity(increasedContrast ? 0.38 : 0.15)
         }
         return Color.black.opacity(increasedContrast ? 0.32 : 0.09)
+    }
+
+    nonisolated static func nsFloatingSurfaceBorder(dark: Bool, increasedContrast: Bool) -> NSColor {
+        if dark {
+            return NSColor.white.withAlphaComponent(increasedContrast ? 0.42 : 0.16)
+        }
+        return NSColor.black.withAlphaComponent(increasedContrast ? 0.34 : 0.10)
+    }
+
+    /// 降低透明度或增强对比度下的不透明语义悬浮表面底色（Liquid Glass 无障碍回退与侧栏内不透明浮层共用）。
+    nonisolated static func nsOpaqueFloatingSurface(dark: Bool, increasedContrast: Bool) -> NSColor {
+        nsSidebarSurface(dark: dark, increasedContrast: increasedContrast)
+    }
+
+    nonisolated static func opaqueFloatingSurface(dark: Bool, increasedContrast: Bool) -> Color {
+        Color(nsColor: nsOpaqueFloatingSurface(dark: dark, increasedContrast: increasedContrast))
+    }
+
+    /// 设置页分组卡片语义底色与描边。
+    nonisolated static func settingsCardFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.08 : 0.055)
+        }
+        return Color(nsColor: .controlBackgroundColor)
+    }
+
+    nonisolated static func settingsCardBorder(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.24 : 0.09)
+        }
+        return Color.black.opacity(increasedContrast ? 0.24 : 0.08)
+    }
+
+    /// 提示与错误横幅语义底色。
+    nonisolated static func noticeInfoFill(increasedContrast: Bool) -> Color {
+        badgeFill(increasedContrast: increasedContrast)
+    }
+
+    nonisolated static func noticeWarningFill(dark: Bool) -> Color {
+        Color.orange.opacity(dark ? 0.16 : 0.10)
+    }
+
+    nonisolated static func noticeErrorFill(dark: Bool) -> Color {
+        Color.red.opacity(dark ? 0.16 : 0.08)
+    }
+
+    /// Quick Open 全窗背景压暗遮罩。
+    nonisolated static func quickOpenScrim(dark: Bool) -> Color {
+        Color.black.opacity(dark ? 0.24 : 0.11)
+    }
+
+    /// 底部格式栏浅/深语义底色（与编辑正文及侧栏协调）。
+    nonisolated static func formatToolbarSurface(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return increasedContrast
+                ? Color(red: 0.141, green: 0.149, blue: 0.169)
+                : Color(red: 0.125, green: 0.133, blue: 0.149)
+        }
+        return increasedContrast
+            ? Color(red: 0.961, green: 0.965, blue: 0.976)
+            : Color(red: 0.980, green: 0.982, blue: 0.988)
+    }
+
+    /// 文件树独立 Mermaid 图标克制语义青色（浅/深/高对比度自适应）。
+    nonisolated static let nsFileTreeDiagramTint = NSColor(name: nil) { appearance in
+        let match = appearance.bestMatch(from: [.accessibilityHighContrastDarkAqua, .accessibilityHighContrastAqua, .darkAqua, .aqua])
+        switch match {
+        case .accessibilityHighContrastAqua:
+            return NSColor(srgbRed: 0.02, green: 0.37, blue: 0.34, alpha: 1)
+        case .accessibilityHighContrastDarkAqua:
+            return NSColor(srgbRed: 0.44, green: 0.94, blue: 0.85, alpha: 1)
+        case .darkAqua:
+            return NSColor(srgbRed: 45.0 / 255, green: 212.0 / 255, blue: 191.0 / 255, alpha: 1)
+        default:
+            return NSColor(srgbRed: 13.0 / 255, green: 148.0 / 255, blue: 136.0 / 255, alpha: 1)
+        }
     }
 
     /// 极淡呼吸分隔线。

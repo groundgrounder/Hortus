@@ -32,7 +32,7 @@ struct StandaloneEditorPane: View {
             ZStack {
                 if EditorSurfacePolicy.usesRenderedReadingView(
                     isReading: document.reading,
-                    isMarkdown: document.isMarkdown,
+                    fileKind: document.fileKind,
                     sourceMode: document.sourceMode
                 ) {
                     ReadingText(
@@ -82,7 +82,7 @@ struct StandaloneEditorPane: View {
                         sourceMode: document.sourceMode,
                         readOnlySource: EditorSurfacePolicy.usesReadOnlySource(
                             isReading: document.reading,
-                            isMarkdown: document.isMarkdown,
+                            fileKind: document.fileKind,
                             sourceMode: document.sourceMode
                         ),
                         remember: { _, _ in },
@@ -116,6 +116,7 @@ struct StandaloneEditorPane: View {
                     FocusOverlay(
                         session: session,
                         core: nil,
+                        service: controller.diagrams,
                         fontSize: controller.fontSize,
                         revision: document.revision,
                         refreshToken: controller.diagramRefreshToken,

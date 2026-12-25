@@ -618,3 +618,56 @@ struct FrontmatterSummary: Equatable, Sendable {
         return s
     }
 }
+
+/// 内联 Mermaid 图右上角专注模式按钮色板（浅/深/高对比度三态语义令牌）。
+enum DiagramFocusButtonTheme {
+    struct VisualStyle {
+        let fill: NSColor
+        let border: NSColor
+        let borderWidth: CGFloat
+        let foreground: NSColor
+    }
+
+    nonisolated static func style(
+        dark: Bool,
+        increasedContrast: Bool,
+        hovered: Bool,
+        highlighted: Bool
+    ) -> VisualStyle {
+        if dark {
+            if increasedContrast {
+                return VisualStyle(
+                    fill: ColorMath.oklch(l: highlighted ? 0.34 : (hovered ? 0.27 : 0.20), c: 0.010, h: 260, alpha: 0.97),
+                    border: NSColor.white.withAlphaComponent(hovered || highlighted ? 0.78 : 0.56),
+                    borderWidth: 1.0,
+                    foreground: NSColor.white
+                )
+            }
+            return VisualStyle(
+                fill: ColorMath.oklch(l: highlighted ? 0.34 : (hovered ? 0.29 : 0.23), c: highlighted ? 0.020 : 0.010, h: 258, alpha: hovered || highlighted ? 0.94 : 0.84),
+                border: NSColor.white.withAlphaComponent(highlighted ? 0.38 : (hovered ? 0.28 : 0.16)),
+                borderWidth: 0.5,
+                foreground: ColorMath.oklch(l: hovered || highlighted ? 0.96 : 0.87, c: 0.008, h: 260)
+            )
+        } else {
+            if increasedContrast {
+                return VisualStyle(
+                    fill: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: highlighted ? 0.92 : 0.97),
+                    border: NSColor.black.withAlphaComponent(hovered || highlighted ? 0.68 : 0.48),
+                    borderWidth: 1.0,
+                    foreground: NSColor(srgbRed: 0.10, green: 0.10, blue: 0.12, alpha: 1.0)
+                )
+            }
+            return VisualStyle(
+                fill: highlighted
+                    ? ColorMath.oklch(l: 0.935, c: 0.016, h: 252, alpha: 0.96)
+                    : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: hovered ? 0.96 : 0.86),
+                border: hovered || highlighted
+                    ? NSColor.controlAccentColor.withAlphaComponent(highlighted ? 0.48 : 0.34)
+                    : NSColor.black.withAlphaComponent(0.11),
+                borderWidth: 0.5,
+                foreground: ColorMath.oklch(l: hovered || highlighted ? 0.20 : 0.34, c: 0.012, h: 255)
+            )
+        }
+    }
+}

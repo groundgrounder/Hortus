@@ -18,11 +18,11 @@ struct RegionView: View {
             let minimum = CGFloat(groups.count) * SidebarSplitPolicy.minGroupHeight
             if totalHeight < minimum {
                 ScrollView {
-                    groupStack(groups, totalHeight: minimum)
+                    groupStack(groups, totalHeight: minimum, overflowScrolling: true)
                 }
                 .scrollEdgeEffectStyle(.soft, for: .vertical)
             } else {
-                groupStack(groups, totalHeight: totalHeight)
+                groupStack(groups, totalHeight: totalHeight, overflowScrolling: false)
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
@@ -30,11 +30,11 @@ struct RegionView: View {
         }
     }
 
-    private func groupStack(_ groups: [PanelGroup], totalHeight: CGFloat) -> some View {
+    private func groupStack(_ groups: [PanelGroup], totalHeight: CGFloat, overflowScrolling: Bool) -> some View {
         let groupHeights = heights(for: groups, totalHeight: totalHeight)
         return VStack(spacing: 0) {
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                GroupView(region: region, group: group, isTopGroup: index == 0, groupCount: groups.count)
+                GroupView(region: region, group: group, isTopGroup: !overflowScrolling && index == 0, groupCount: groups.count)
                     .frame(height: groupHeights[index])
                 if index < groups.count - 1 {
                     divider(after: index, totalHeight: totalHeight)
@@ -220,28 +220,21 @@ struct DropZone<S: Shape>: ViewModifier {
     }
 }
 
-/// 顶栏工具胶囊与笔记标签轨道共用的 macOS 27 原生液态玻璃表面（增强对比度平滑回退清晰描边实底）。
+/// 顶栏工具胶囊与笔记标签轨道共用的 macOS 27 原生液态玻璃表面（统一委托 `ChromeGlassSurfaceModifier`）。
 struct ToolbarGlassCapsuleModifier: ViewModifier {
     let dark: Bool
     let increasedContrast: Bool
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
         content.background {
-            if increasedContrast || reduceTransparency {
-                Capsule()
-                    .fill(ChromePalette.sidebarSurface(dark: dark, increasedContrast: true))
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(
-                                ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: true),
-                                lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
-                            )
-                    }
-            } else {
-                Color.clear
-                    .glassEffect(.regular.interactive(), in: .capsule)
-            }
+            Color.clear
+                .chromeGlassSurface(
+                    in: Capsule(),
+                    interactive: true,
+                    drawsBorder: false,
+                    darkOverride: dark,
+                    increasedContrastOverride: increasedContrast
+                )
         }
     }
 }
@@ -473,55 +466,32 @@ struct ToolbarToolContextMenuBridge: NSViewRepresentable {
 }
 
 @MainActor
-final class ToolbarToolContextMenuView: NSView {
-    private static let registeredViews = NSHashTable<ToolbarToolContextMenuView>.weakObjects()
-    private static let rightClickMonitor: Any? = NSEvent.addLocalMonitorForEvents(
-        matching: [.rightMouseDown, .leftMouseDown]
-    ) { event in
-        guard let eventWindow = event.window, isSecondaryClickEvent(event),
-              let matched = targetView(for: event) ?? registeredViews.allObjects.first(where: {
-                  !$0.isToolbarItem && $0.matchesSecondaryClick(at: event.locationInWindow, in: eventWindow)
-              }) else { return event }
-        matched.rightMouseDown(with: event)
-        return nil
-    }
+final class ToolbarToolContextMenuView: NSView, ToolbarSecondaryClickTarget {
+    var secondaryClickPriority: Int { isToolbarItem ? 20 : 10 }
+    var acceptsControlLeftClick: Bool { true }
 
     static func isSecondaryClickEvent(_ event: NSEvent) -> Bool {
-        event.type == .rightMouseDown
-            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+        ToolbarSecondaryClickRouter.isSecondaryClickEvent(event, allowControlLeft: true)
     }
 
-    /// 查找真正被右键或 Control+左键命中的顶栏工具按钮：严格限定同窗口、可见、落在 `bounds ∩ visibleRect` 内，
-    /// 并核验窗口根视图 `hitTest` 属于当前工具栏项而非侧栏/正文区或其它窗口。
+    /// 查找真正被右键或 Control+左键命中的顶栏工具按钮（统一走共享 `ToolbarSecondaryClickRouter`）。
     static func targetView(for event: NSEvent) -> ToolbarToolContextMenuView? {
-        guard isSecondaryClickEvent(event), let eventWindow = event.window else { return nil }
-        return registeredViews.allObjects.first {
-            $0.isToolbarItem && $0.matchesSecondaryClick(at: event.locationInWindow, in: eventWindow)
-        }
+        ToolbarSecondaryClickRouter.target(of: ToolbarToolContextMenuView.self, for: event) { $0.isToolbarItem }
     }
 
     func matchesSecondaryClick(at locationInWindow: NSPoint, in eventWindow: NSWindow) -> Bool {
-        guard workspace?.quickOpenVisible != true, let viewWindow = window,
-              viewWindow === eventWindow,
-              !isHiddenOrHasHiddenAncestor,
-              alphaValue > 0.001,
-              !bounds.isEmpty else { return false }
-        let visible = visibleRect
-        guard !visible.isEmpty else { return false }
-        let hitRect = bounds.intersection(visible)
-        guard !hitRect.isEmpty else { return false }
-        let localPoint = convert(locationInWindow, from: nil)
-        guard hitRect.contains(localPoint) else { return false }
-        var rootView: NSView = self
-        while let parent = rootView.superview { rootView = parent }
-        guard let hit = rootView.hitTest(locationInWindow) else { return false }
-        if hit === self || hit.isDescendant(of: self) {
-            return true
-        }
-        if let host = enclosingToolbarHostView() {
-            return hit === host || hit.isDescendant(of: host)
-        }
-        return self.isDescendant(of: hit) && hit !== rootView
+        ToolbarSecondaryClickRouter.matchesGeometry(
+            of: self,
+            at: locationInWindow,
+            in: eventWindow,
+            quickOpenBlocked: workspace?.quickOpenVisible == true,
+            enclosingHost: enclosingToolbarHostView(),
+            allowAncestorHit: true
+        )
+    }
+
+    func handleSecondaryClick(_ event: NSEvent) {
+        rightMouseDown(with: event)
     }
 
     private func enclosingToolbarHostView() -> NSView? {
@@ -565,17 +535,16 @@ final class ToolbarToolContextMenuView: NSView {
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         if newWindow == nil {
-            Self.registeredViews.remove(self)
+            ToolbarSecondaryClickRouter.unregister(self)
         }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
-            Self.registeredViews.add(self)
-            _ = Self.rightClickMonitor
+            ToolbarSecondaryClickRouter.register(self)
         } else {
-            Self.registeredViews.remove(self)
+            ToolbarSecondaryClickRouter.unregister(self)
         }
     }
 

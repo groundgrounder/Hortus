@@ -63,16 +63,10 @@ final class StandaloneWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     func updateMinimumFrameSize() {
-        guard let window else { return }
-        let target = NSSize(width: StandaloneToolbarLayout.minimumWindowWidth,
-                            height: StandaloneToolbarLayout.minimumWindowHeight)
-        guard window.minSize != target else { return }
-        window.minSize = target
-        // 统一工具栏可能会把额外行高计入 minSize。按 AppKit 实际回读的差值校正。
-        let extraHeight = window.minSize.height - target.height
-        if extraHeight > 0 {
-            window.minSize = NSSize(width: target.width, height: target.height - extraHeight)
-        }
+        window?.applyUnifiedToolbarMinSize(NSSize(
+            width: StandaloneToolbarLayout.minimumWindowWidth,
+            height: StandaloneToolbarLayout.minimumWindowHeight
+        ))
     }
 
     func show() {

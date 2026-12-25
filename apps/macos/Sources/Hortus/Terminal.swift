@@ -511,6 +511,8 @@ struct TerminalPanel: View {
     nonisolated static let topPaddingInPrimarySidebar: CGFloat = 6
 
     @Environment(Workspace.self) private var workspace
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let tab: TerminalTab
     let fontSize: Double
     var isInPrimarySidebar: Bool = false
@@ -531,13 +533,25 @@ struct TerminalPanel: View {
 
     @ViewBuilder private var statusOverlay: some View {
         if tab.session.showsStatusOverlay {
+            let dark = colorScheme == .dark
+            let increased = contrast == .increased
+            let shape = RoundedRectangle(cornerRadius: ChromeMetrics.floatingPillRadius, style: .continuous)
             VStack(spacing: 10) {
                 Text(tab.session.statusText).font(.callout).foregroundStyle(.secondary)
                 Button(L10n.string("Restart")) { tab.session.restart() }
                     .buttonStyle(.borderedProminent)
             }
             .padding(18)
-            .glassEffect(.regular, in: .rect(cornerRadius: 14, style: .continuous))
+            .background(
+                ChromePalette.opaqueFloatingSurface(dark: dark, increasedContrast: increased),
+                in: shape
+            )
+            .overlay {
+                shape.strokeBorder(
+                    ChromePalette.floatingSurfaceBorder(dark: dark, increasedContrast: increased),
+                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased)
+                )
+            }
         }
     }
 }

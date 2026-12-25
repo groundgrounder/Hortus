@@ -179,6 +179,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
     #endif
 
     private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var appearanceObservation: NSKeyValueObservation?
     private var displayModeObservation: NSKeyValueObservation?
     private var lastDisplayMode: NSToolbar.DisplayMode?
     private nonisolated(unsafe) var contrastObserver: NSObjectProtocol?
@@ -255,12 +256,18 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
     }
 
     func refreshContrast() {
-        contrastOverride = forcedContrast || systemContrast()
+        let windowHC: Bool = {
+            guard let appearance = observedWindow?.effectiveAppearance else { return false }
+            let match = appearance.bestMatch(from: [.accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua, .aqua, .darkAqua])
+            return match == .accessibilityHighContrastAqua || match == .accessibilityHighContrastDarkAqua
+        }()
+        contrastOverride = forcedContrast || systemContrast() || windowHC
         splitViewController?.appearance.increasedContrast = contrastOverride
         updateSourceModeButtonAppearance()
     }
 
     deinit {
+        appearanceObservation?.invalidate()
         if let contrastObserver { NSWorkspace.shared.notificationCenter.removeObserver(contrastObserver) }
         for observer in windowObservers {
             NotificationCenter.default.removeObserver(observer)
@@ -285,6 +292,10 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
             lastDisplayMode = toolbar.displayMode
             viewerPaddingSampleRetries = 0
             updateWindowActiveState(window.isKeyWindow)
+            appearanceObservation = window.observe(\.effectiveAppearance, options: [.old, .new]) { [weak self] _, _ in
+                MainActor.assumeIsolated { self?.refreshContrast() }
+            }
+            refreshContrast()
             let names: [Notification.Name] = [
                 NSWindow.didBecomeKeyNotification,
                 NSWindow.didResignKeyNotification,
@@ -319,6 +330,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
     }
 
     private func removeWindowObservers() {
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
         for observer in windowObservers {
             NotificationCenter.default.removeObserver(observer)
         }

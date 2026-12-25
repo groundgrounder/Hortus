@@ -861,10 +861,9 @@ final class TableCellEditorTextView: NSTextView {
 
 // MARK: - 紧凑原生悬浮操作条
 
-/// 表格格内编辑期间显示的紧凑原生悬浮操作条（浅/深双主题自适应，不抢焦点）。
+/// 表格格内编辑期间显示的紧凑原生悬浮操作条（原生 `NSGlassEffectView` + 无障碍不透明回退，不抢焦点）。
 @MainActor
-final class TableActionBar: NSVisualEffectView {
-    override var isFlipped: Bool { true }
+final class TableActionBar: ChromeGlassFloatingBar {
     var onAction: ((TableAction) -> Void)?
 
     private final class BarButton: NSButton {
@@ -886,7 +885,7 @@ final class TableActionBar: NSVisualEffectView {
             refusesFirstResponder = true
             focusRingType = .none
             wantsLayer = true
-            layer?.cornerRadius = 4
+            layer?.cornerRadius = ChromeMetrics.tableBarButtonRadius
             setAccessibilityIdentifier("table-action-\(action.rawValue)")
         }
 
@@ -913,10 +912,14 @@ final class TableActionBar: NSVisualEffectView {
         override func draw(_ dirtyRect: NSRect) {
             if isSelectedState && isEnabled {
                 NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
-                NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4).fill()
+                NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                             xRadius: ChromeMetrics.tableBarButtonRadius,
+                             yRadius: ChromeMetrics.tableBarButtonRadius).fill()
             } else if hovering && isEnabled {
                 NSColor.labelColor.withAlphaComponent(0.08).setFill()
-                NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4).fill()
+                NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                             xRadius: ChromeMetrics.tableBarButtonRadius,
+                             yRadius: ChromeMetrics.tableBarButtonRadius).fill()
             }
             contentTintColor = !isEnabled
                 ? NSColor.tertiaryLabelColor
@@ -929,18 +932,8 @@ final class TableActionBar: NSVisualEffectView {
     private var separators: [NSView] = []
     private(set) var barSize: CGSize = .zero
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        material = .popover
-        blendingMode = .withinWindow
-        state = .active
-        wantsLayer = true
-        layer?.cornerRadius = 6
-        layer?.masksToBounds = false
-        layer?.borderWidth = 0.5
-        layer?.shadowOpacity = 0.14
-        layer?.shadowRadius = 6
-        layer?.shadowOffset = CGSize(width: 0, height: -2)
+    init(frame frameRect: NSRect = .zero) {
+        super.init(cornerRadius: ChromeMetrics.compactRowRadius, frame: frameRect)
         setAccessibilityElement(false)
         setAccessibilityRole(.toolbar)
         setAccessibilityIdentifier("table-action-bar")
@@ -950,15 +943,13 @@ final class TableActionBar: NSVisualEffectView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
+    override func updateSurfaceStyle() {
+        super.updateSurfaceStyle()
         updateAppearanceColors()
     }
 
     private func updateAppearanceColors() {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(dark ? 0.55 : 0.70).cgColor
-        layer?.shadowColor = NSColor.black.withAlphaComponent(dark ? 0.45 : 0.18).cgColor
         for sep in separators {
             sep.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(dark ? 0.35 : 0.45).cgColor
         }
@@ -1006,7 +997,7 @@ final class TableActionBar: NSVisualEffectView {
                 width = 21
             }
             button.frame = NSRect(x: x, y: buttonY, width: width, height: buttonHeight)
-            addSubview(button)
+            barContentView.addSubview(button)
             buttons[action] = button
             x += width + 2
 
@@ -1014,7 +1005,7 @@ final class TableActionBar: NSVisualEffectView {
                 x += 2
                 let sep = NSView(frame: NSRect(x: x, y: 5, width: 1, height: height - 10))
                 sep.wantsLayer = true
-                addSubview(sep)
+                barContentView.addSubview(sep)
                 separators.append(sep)
                 x += 5
             }

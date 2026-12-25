@@ -19,9 +19,7 @@ struct TagsPanel: View {
         let selected = workspace.selectedTag
         VStack(alignment: .leading, spacing: 8) {
             if visible.isEmpty {
-                Text(L10n.string("No matching tags"))
-                    .font(.callout).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ChromeEmptyState(title: L10n.string("No matching tags"))
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
@@ -106,35 +104,24 @@ struct TagsPanel: View {
                         .padding(.horizontal, 8)
                         .padding(.bottom, 8)
                     }
-                    .sidebarScrollEdges(isTopGroup: isTopGroup)
+                    .sidebarScrollEdges(isTopGroup: false)
                     .frame(minHeight: 30)
                 }
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            ChromeInputSlot(focused: filterFocused) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    TextField(L10n.string("Filter tags"), text: $workspace.tagFilter)
-                        .textFieldStyle(.plain)
-                        .focusEffectDisabled()
-                        .focused($filterFocused)
-                        .font(.callout)
-                    if !workspace.tagFilter.isEmpty {
-                        Button {
-                            workspace.tagFilter = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L10n.string("Clear filter"))
-                        .accessibilityLabel(L10n.string("Clear filter"))
-                    }
-                }
+            ChromeSearchField(
+                focused: filterFocused,
+                isEmpty: workspace.tagFilter.isEmpty,
+                iconSize: 12,
+                clearHelp: L10n.string("Clear filter"),
+                onClear: { workspace.tagFilter = "" }
+            ) {
+                TextField(L10n.string("Filter tags"), text: $workspace.tagFilter)
+                    .textFieldStyle(.plain)
+                    .focusEffectDisabled()
+                    .focused($filterFocused)
+                    .font(.callout)
             }
             .padding(.horizontal, 10)
             .padding(.top, 6)
