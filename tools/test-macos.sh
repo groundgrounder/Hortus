@@ -76,9 +76,27 @@ def smoke(mode):
 for scenario in ("empty", "vault", "standalone"):
     smoke(scenario)
 PYSMOKE
+# Build test-mocks into an isolated target dir and restore pure Release bindings on exit.
+generated_backup="$(mktemp -d "${TMPDIR:-/tmp}/hortus-generated-release.XXXXXX")"
+cp -R apps/apple/Generated "$generated_backup/Generated"
+restore_generated() {
+  rm -rf apps/apple/Generated
+  cp -R "$generated_backup/Generated" apps/apple/Generated
+  rm -rf "$generated_backup"
+}
+trap restore_generated EXIT
+MACOSX_DEPLOYMENT_TARGET=26.0 CARGO_PROFILE_RELEASE_STRIP=none \
+  CARGO_TARGET_DIR="$PWD/target/test-mocks" cargo build --release -p hortus-ffi --features test-mocks
+MACOSX_DEPLOYMENT_TARGET=26.0 CARGO_PROFILE_RELEASE_STRIP=none \
+  CARGO_TARGET_DIR="$PWD/target/test-mocks" cargo run --release -p hortus-ffi --features bindgen,test-mocks --bin hortus-bindgen -- generate \
+    --library "$PWD/target/test-mocks/release/libhortus_ffi.dylib" --language swift \
+    --config crates/hortus-ffi/uniffi.toml --out-dir apps/apple/Generated/bindings
+cp apps/apple/Generated/bindings/HortusCore.swift apps/apple/Generated/HortusCore/
+cp apps/apple/Generated/bindings/HortusFFI.h apps/apple/Generated/HortusFFI/
+cp apps/apple/Generated/bindings/HortusFFI.modulemap apps/apple/Generated/HortusFFI/module.modulemap
 test_cmd=(
   swift test --package-path apps/macos -Xswiftc -warnings-as-errors
-  -Xlinker "$PWD/target/release/libhortus_ffi.a"
+  -Xlinker "$PWD/target/test-mocks/release/libhortus_ffi.a"
   -Xlinker -framework -Xlinker CoreFoundation -Xlinker -framework -Xlinker CoreServices
   -Xlinker -framework -Xlinker Security -Xlinker -liconv --no-parallel
 )

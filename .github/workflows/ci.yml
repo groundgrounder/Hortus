@@ -36,10 +36,14 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Check Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo clippy --workspace --locked --all-targets --features hortus-ffi/test-mocks -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace --locked
+          cargo test --workspace --locked --features hortus-ffi/test-mocks
 
       - name: Test math checkers
         run: python3 -B tools/test-math-checks.py

@@ -223,12 +223,14 @@ impl UTF16Offset {
         }
         let mut characters = text[self.bytes..].chars();
         while self.units < units {
-            let character = characters.next().expect("UTF-16 offset within source");
+            let Some(character) = characters.next() else {
+                self.bytes = text.len();
+                return self.bytes;
+            };
             self.units += character.len_utf16() as u64;
             self.bytes += character.len_utf8();
         }
-        debug_assert_eq!(self.units, units);
-        self.bytes
+        self.bytes.min(text.len())
     }
 }
 
@@ -357,7 +359,7 @@ fn embed_math(model: &hortus_document::reading::Model) -> Vec<crate::math::MathB
             result.push(crate::math::MathBlock {
                 mask: item.mask,
                 block_id: block.id,
-                source_start: item.source.start as u64,
+                source_start: (block.source.start + item.source.start) as u64,
                 source_length: item.source.len() as u64,
                 display_start: (display + item.display.start) as u64,
                 display_length: item.display.len() as u64,
@@ -858,15 +860,6 @@ impl VaultHandle {
         }
     }
 
-    pub fn apply_rename_links(
-        &self,
-        old_path: String,
-        new_path: String,
-        skip_paths: Vec<String>,
-    ) -> Result<RenameLinksResultInfo, CoreError> {
-        self.rewrite_rename(old_path, new_path, skip_paths, &std::env::temp_dir())
-    }
-
     /// macOS 为外接卷提供与笔记同卷的系统替换目录。
     pub fn apply_rename_links_in(
         &self,
@@ -1122,15 +1115,6 @@ impl VaultHandle {
         }
     }
 
-    pub fn apply_folder_rename_links(
-        &self,
-        old_dir: String,
-        new_dir: String,
-        skip_paths: Vec<String>,
-    ) -> Result<RenameLinksResultInfo, CoreError> {
-        self.rewrite_folder_rename(old_dir, new_dir, skip_paths, &std::env::temp_dir())
-    }
-
     pub fn apply_folder_rename_links_in(
         &self,
         old_dir: String,
@@ -1311,7 +1295,12 @@ mod tests {
         assert_eq!(plan.total_rewrites, 1);
         handle.rename_entry("b.md".into(), "c.md".into()).unwrap();
         let result = handle
-            .apply_rename_links("b.md".into(), "c.md".into(), vec![])
+            .apply_rename_links_in(
+                "b.md".into(),
+                "c.md".into(),
+                vec![],
+                root.parent().unwrap().to_string_lossy().into_owned(),
+            )
             .unwrap();
         assert_eq!(result.updated, vec!["a.md"]);
         assert_eq!(result.total_rewrites, 1);

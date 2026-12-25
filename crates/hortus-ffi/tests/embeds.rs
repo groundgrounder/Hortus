@@ -269,7 +269,7 @@ fn mmd_alias_cycle_depth_and_broken_states_are_distinct() {
 #[test]
 fn folder_rename_plan_and_apply_update_inside_and_outside_notes() {
     let outside = "\u{feff}Links\r\n[[docs/intro]] [[docs/sub/api#Auth|API]]\r\n![[docs/arch.mmd]] [[intro]] [[docs-extra/keep]]\r\n";
-    let (_temporary, root, handle) = fixture(&[
+    let (temporary, root, handle) = fixture(&[
         ("docs/intro.md", b"[[docs/sub/api]]\n[[intro]]\n"),
         ("docs/sub/api.md", b"[[docs/intro]]\n"),
         ("docs/arch.mmd", b"flowchart LR\nA --> B\n"),
@@ -305,14 +305,20 @@ fn folder_rename_plan_and_apply_update_inside_and_outside_notes() {
             .any(|file| file.source_path == "docs-extra/keep.md"
                 || file.source_path == "unrelated.md")
     );
+    let temp = temporary.path().to_string_lossy().into_owned();
     assert!(
         handle
-            .apply_folder_rename_links("docs".into(), "papers".into(), vec![])
+            .apply_folder_rename_links_in("docs".into(), "papers".into(), vec![], temp.clone())
             .is_err()
     );
     handle.rename_entry("docs".into(), "papers".into()).unwrap();
     let result = handle
-        .apply_folder_rename_links("docs".into(), "papers".into(), vec!["dirty.md".into()])
+        .apply_folder_rename_links_in(
+            "docs".into(),
+            "papers".into(),
+            vec!["dirty.md".into()],
+            temp.clone(),
+        )
         .unwrap();
     assert_eq!(result.total_rewrites, 5);
     assert_eq!(result.skipped.len(), 1);
@@ -356,15 +362,17 @@ fn folder_rename_plan_and_apply_update_inside_and_outside_notes() {
             .as_deref(),
         Some("papers/intro.md")
     );
-    assert_eq!(handle.backlinks("papers/intro.md".into()).len(), 5);
+    // dirty.md was skipped and keeps `[[docs/intro]]`, which explicitly names a missing directory
+    // and must not cross-directory fall back to `papers/intro.md`.
+    assert_eq!(handle.backlinks("papers/intro.md".into()).len(), 4);
     assert!(
         handle
-            .apply_folder_rename_links("docs".into(), "papers".into(), vec![])
+            .apply_folder_rename_links_in("docs".into(), "papers".into(), vec![], temp.clone())
             .is_err()
     );
     assert!(
         handle
-            .apply_folder_rename_links("../outside".into(), "papers".into(), vec![])
+            .apply_folder_rename_links_in("../outside".into(), "papers".into(), vec![], temp)
             .is_err()
     );
     handle.close();
@@ -509,7 +517,7 @@ fn embed_block_and_run_utf16_offsets_match_nested_multiblock_content() {
 
 #[test]
 fn folder_rename_rewrites_attachment_links_without_moving_any_notes() {
-    let (_temporary, root, handle) = fixture(&[(
+    let (temporary, root, handle) = fixture(&[(
         "base.md",
         b"![[./media/picture.png]] [[/media/nested/spec.pdf#page|Spec]]",
     )]);
@@ -520,7 +528,12 @@ fn folder_rename_rewrites_attachment_links_without_moving_any_notes() {
     assert_eq!(plan.total_rewrites, 2);
     fs::rename(root.join("media"), root.join("assets")).unwrap();
     let result = handle
-        .apply_folder_rename_links("media".into(), "assets".into(), vec![])
+        .apply_folder_rename_links_in(
+            "media".into(),
+            "assets".into(),
+            vec![],
+            temporary.path().to_string_lossy().into_owned(),
+        )
         .unwrap();
     assert!(result.failed.is_empty());
     assert_eq!(result.total_rewrites, 2);

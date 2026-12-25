@@ -336,15 +336,6 @@ pub struct AgentProbeInfo {
 }
 
 #[derive(Debug, uniffi::Record)]
-pub struct DiscoveredAgentInfo {
-    pub id: String,
-    pub display_name: String,
-    pub binary_name: String,
-    pub executable: String,
-    pub suggested_args: Vec<String>,
-}
-
-#[derive(Debug, uniffi::Record)]
 pub struct DiscoveredProtocolAgentInfo {
     pub id: String,
     pub display_name: String,
@@ -352,14 +343,6 @@ pub struct DiscoveredProtocolAgentInfo {
     pub executable: String,
     pub adapter: String,
     pub suggested_args: Vec<String>,
-}
-
-#[derive(Debug, uniffi::Record)]
-pub struct AgentGuideInfo {
-    pub text: String,
-    pub overridden: bool,
-    pub path: String,
-    pub default_text: String,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -605,7 +588,8 @@ struct RollbackTemporary {
 
 impl Drop for RollbackTemporary {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        // Only remove if empty; retain user originals preserved inside on rollback failure.
+        let _ = std::fs::remove_dir(&self.path);
     }
 }
 
@@ -993,15 +977,6 @@ fn editable_config_info(config: hortus_config::EditableConfig) -> EditableConfig
     }
 }
 
-fn agent_guide_info(state: hortus_config::GuideState) -> AgentGuideInfo {
-    AgentGuideInfo {
-        text: state.text,
-        overridden: state.overridden,
-        path: state.path,
-        default_text: state.default_text,
-    }
-}
-
 #[uniffi::export]
 impl WorkspaceCore {
     #[uniffi::constructor]
@@ -1081,35 +1056,6 @@ impl WorkspaceCore {
             hortus_config::ViewMode::Editing => "editing",
         }
         .into())
-    }
-    pub fn remember_views(
-        &self,
-        vault: String,
-        views: std::collections::HashMap<String, String>,
-    ) -> Result<(), CoreError> {
-        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(mut state) = store
-            .session()?
-            .recent
-            .into_iter()
-            .find(|s| s.path == vault)
-        {
-            state.views = views
-                .into_iter()
-                .map(|(k, v)| {
-                    (
-                        k,
-                        if v == "editing" {
-                            hortus_config::ViewMode::Editing
-                        } else {
-                            hortus_config::ViewMode::Reading
-                        },
-                    )
-                })
-                .collect();
-            store.remember(state)?;
-        }
-        Ok(())
     }
 
     pub fn font_size(&self) -> Result<f64, CoreError> {
@@ -1252,46 +1198,6 @@ impl WorkspaceCore {
         Ok(editable_config_full_info(config))
     }
 
-    /// 原地保存已知键与全量结构化配置档；按 `adapter` 写入或清空结构化扩展字段，保留注释与未知键。
-    pub fn save_editable_config_structured(
-        &self,
-        input: EditableConfigInputInfo,
-        agent_profiles: Vec<StructuredAgentProfileInfo>,
-        agent_default_profile: Option<String>,
-        expected_digest: Option<String>,
-    ) -> Result<EditableConfigFullInfo, CoreError> {
-        let default_view = match input.default_view.as_str() {
-            "reading" => hortus_config::ViewMode::Reading,
-            "editing" => hortus_config::ViewMode::Editing,
-            _ => return Err(CoreError::failure("config.default_view_invalid")),
-        };
-        let profiles = agent_profiles
-            .into_iter()
-            .map(convert_structured_profile)
-            .collect::<Result<Vec<_>, _>>()?;
-        let saved = self
-            .store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .save_config_with_profiles(
-                &hortus_config::EditableConfigInput {
-                    settings: hortus_config::Settings {
-                        font_size: input.font_size,
-                        default_view,
-                        body_font: input.body_font,
-                        code_font: input.code_font,
-                        terminal_font: input.terminal_font,
-                    },
-                    agent_command: input.agent_command,
-                    agent_args: input.agent_args,
-                },
-                &profiles,
-                agent_default_profile.as_deref(),
-                expected_digest.as_deref(),
-            )?;
-        Ok(editable_config_full_info(saved))
-    }
-
     /// 静态探测终端或结构化 Agent 配置档：`adapter` 为 `Some("acp" | "codex")` 时不要求 `{guide}`。
     pub fn probe_agent_profile(
         &self,
@@ -1317,11 +1223,6 @@ impl WorkspaceCore {
         }
     }
 
-    /// 只解析模板与可执行文件；不启动进程、不建立快照、不创建会话目录。
-    pub fn probe_agent_launch(&self, command: String, args: Vec<String>) -> AgentProbeInfo {
-        self.probe_agent_launch_with_path(command, args, None)
-    }
-
     /// 探测追加后台登录 shell 得到的 PATH；仍只做静态解析。
     pub fn probe_agent_launch_with_path(
         &self,
@@ -1343,23 +1244,6 @@ impl WorkspaceCore {
             executable: status.executable,
             error: status.error,
         }
-    }
-
-    /// 只读扫描内置预设；绝不执行目标二进制。
-    pub fn discover_agents(&self, login_path: Option<String>) -> Vec<DiscoveredAgentInfo> {
-        self.store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .discover_agents_in(login_path.as_deref().map(std::ffi::OsStr::new))
-            .into_iter()
-            .map(|agent| DiscoveredAgentInfo {
-                id: agent.id,
-                display_name: agent.display_name,
-                binary_name: agent.binary_name,
-                executable: agent.executable,
-                suggested_args: agent.suggested_args,
-            })
-            .collect()
     }
 
     pub fn discover_protocol_agents(
@@ -1394,33 +1278,6 @@ impl WorkspaceCore {
             .into_owned()
     }
 
-    pub fn agent_guide_state(&self) -> Result<AgentGuideInfo, CoreError> {
-        Ok(agent_guide_info(
-            self.store
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .guide_state()?,
-        ))
-    }
-
-    pub fn save_agent_guide(&self, content: String) -> Result<AgentGuideInfo, CoreError> {
-        Ok(agent_guide_info(
-            self.store
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .save_agent_guide(&content)?,
-        ))
-    }
-
-    pub fn reset_agent_guide(&self) -> Result<AgentGuideInfo, CoreError> {
-        Ok(agent_guide_info(
-            self.store
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .reset_agent_guide()?,
-        ))
-    }
-
     pub fn remember(
         &self,
         path: String,
@@ -1443,38 +1300,6 @@ impl WorkspaceCore {
             selected,
             views,
             visible: None,
-        })?;
-        Ok(())
-    }
-
-    /// 标签、选择与视图模式一次完整写入；常规会话保存和退出共用这个入口。
-    pub fn remember_session(
-        &self,
-        path: String,
-        tabs: Vec<String>,
-        selected: Option<String>,
-        views: std::collections::HashMap<String, String>,
-    ) -> Result<(), CoreError> {
-        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-        store.validate_vault(std::path::Path::new(&path))?;
-        store.remember(VaultState {
-            path,
-            tabs,
-            selected,
-            visible: None,
-            views: views
-                .into_iter()
-                .map(|(note, mode)| {
-                    (
-                        note,
-                        if mode == "editing" {
-                            hortus_config::ViewMode::Editing
-                        } else {
-                            hortus_config::ViewMode::Reading
-                        },
-                    )
-                })
-                .collect(),
         })?;
         Ok(())
     }
@@ -1605,12 +1430,6 @@ impl WorkspaceCore {
         }))
     }
 
-    /// 读取并校验全局 [agent] 模板；返回已解析的命令与 `{guide}` 已替换的 argv。
-    /// 不创建目录、不建立快照、不启动进程。
-    pub fn agent_spec(&self) -> Result<AgentSpec, CoreError> {
-        self.agent_spec_with_path(None)
-    }
-
     /// 启动解析追加后台登录 shell 得到的 PATH；不执行模板里的命令。
     pub fn agent_spec_with_path(&self, login_path: Option<String>) -> Result<AgentSpec, CoreError> {
         self.agent_spec_for_profile(None, login_path)
@@ -1656,15 +1475,6 @@ impl WorkspaceCore {
             guide_file: launch.guide_file,
             path: launch.path,
         })
-    }
-
-    /// 读取系统缓存中的最近自定义命令历史。
-    pub fn custom_agent_history(&self) -> Result<Vec<String>, CoreError> {
-        Ok(self
-            .store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .custom_agent_history()?)
     }
 
     /// 记录一条自定义命令到系统缓存历史（去重、上限 12 条）。
@@ -1781,27 +1591,6 @@ impl WorkspaceCore {
         let history = history::HistoryStore::new(data.clone());
         let record = history.begin(std::path::Path::new(&vault), Some(cancellation.flag()))?;
         session_info(&data, &record)
-    }
-
-    /// 绑定协议侧外部会话标识到本地快照记录。
-    pub fn bind_agent_session_external_id(
-        &self,
-        id: String,
-        adapter: String,
-        external_session_id: String,
-    ) -> Result<StructuredAgentSessionInfo, CoreError> {
-        let data = self
-            .store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .data_root()
-            .to_path_buf();
-        let record = history::HistoryStore::new(data.clone()).bind_external_session(
-            &id,
-            &adapter,
-            &external_session_id,
-        )?;
-        structured_session_info(&data, &record)
     }
 
     /// 列出包含 `adapter` 与 `external_session_id` 的结构化会话历史。
@@ -2716,5 +2505,33 @@ mod rust_only_workspace_core_tests {
             .delete_agent_session_checked(running.id.clone())
             .unwrap();
         assert!(reclaimed > 0);
+    }
+
+    #[test]
+    fn rollback_temporary_drop_preserves_non_empty_backup_and_cleans_empty_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = root.path().join("empty-rollback");
+        std::fs::create_dir(&empty).unwrap();
+        drop(RollbackTemporary {
+            path: empty.clone(),
+        });
+        assert!(
+            !empty.exists(),
+            "empty rollback temporary dir should be removed"
+        );
+
+        let retained = root.path().join("retained-rollback");
+        let backup = retained.join("backup-123");
+        std::fs::create_dir_all(&backup).unwrap();
+        let original = backup.join("original");
+        std::fs::write(&original, b"precious user content").unwrap();
+        drop(RollbackTemporary {
+            path: retained.clone(),
+        });
+        assert!(
+            original.exists(),
+            "RollbackTemporary::drop must never wipe retained user backups"
+        );
+        assert_eq!(std::fs::read(&original).unwrap(), b"precious user content");
     }
 }

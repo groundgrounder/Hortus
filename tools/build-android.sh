@@ -116,6 +116,12 @@ PY
 )"
 
 # 3. 交叉编译 aarch64-linux-android cdylib (API 29+, 16KB 页对齐)
+ffi_features=()
+bindgen_features="bindgen"
+if [[ "$mode" == "debug" ]]; then
+  ffi_features=(--features test-mocks)
+  bindgen_features="bindgen,test-mocks"
+fi
 android_rust_flags="${base_rust_flags}"$'\x1f-C\x1flink-arg=-Wl,-z,max-page-size=16384'
 printf '%s\n' '交叉编译 hortus-ffi (aarch64-linux-android, API 29)...'
 env \
@@ -124,7 +130,7 @@ env \
   CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android29-clang++" \
   AR_aarch64_linux_android="$ndk_bin/llvm-ar" \
   CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android29-clang" \
-  cargo build --locked --release --target aarch64-linux-android -p hortus-ffi --lib
+  cargo build --locked --release --target aarch64-linux-android -p hortus-ffi --lib "${ffi_features[@]}"
 
 jni_dir="apps/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$jni_dir"
@@ -138,12 +144,12 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   host_ext="so"
 fi
 env CARGO_ENCODED_RUSTFLAGS="$base_rust_flags" \
-  cargo build --locked --release -p hortus-ffi --lib
+  cargo build --locked --release -p hortus-ffi --lib "${ffi_features[@]}"
 kotlin_out="apps/android/app/build/generated/uniffi/kotlin"
 rm -rf "$kotlin_out"
 mkdir -p "$kotlin_out"
 env CARGO_ENCODED_RUSTFLAGS="$base_rust_flags" \
-  cargo run --locked --release -p hortus-ffi --features bindgen --bin hortus-bindgen -- generate \
+  cargo run --locked --release -p hortus-ffi --features "$bindgen_features" --bin hortus-bindgen -- generate \
     --library "$target_dir/release/libhortus_ffi.${host_ext}" \
     --language kotlin \
     --config crates/hortus-ffi/uniffi.toml \

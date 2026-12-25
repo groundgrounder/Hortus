@@ -39,6 +39,8 @@ hortus-math = { path = "../../crates/hortus-math" }
 hortus-vault = { path = "../../crates/hortus-vault" }
 
 [dev-dependencies]
+hortus-agent = { path = "../../crates/hortus-agent", features = ["test-mocks"] }
+hortus-ffi = { path = "../../crates/hortus-ffi", features = ["test-mocks"] }
 tempfile = "=3.27.0"
 
 [package.metadata.deb]

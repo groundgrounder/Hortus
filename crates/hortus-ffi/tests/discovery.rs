@@ -48,35 +48,18 @@ fn discovery_and_path_augmented_resolution_never_run_a_preset() {
     write_executable(&login.join("aider"), "not executable\n", 0o644);
     let login_path = login.to_string_lossy().into_owned();
 
-    let agents = core.discover_agents(Some(login_path.clone()));
-    let ids: Vec<_> = agents.iter().map(|agent| agent.id.as_str()).collect();
-    // 组合路径仍会包含本机常见安装目录；只断言注入目录里的条目。
-    for expected in ["omp", "codex", "gemini"] {
-        assert!(ids.contains(&expected), "{ids:?}");
-    }
+    let agents = core.discover_protocol_agents(Some(login_path.clone()));
     let canonical_omp = fs::canonicalize(login.join("omp"))
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let omp = agents.iter().find(|agent| agent.id == "omp").unwrap();
-    assert_eq!(omp.executable, canonical_omp);
+    assert!(agents.iter().any(|agent| agent.id == "codex"));
     // 不可执行的同名文件不能被当作可用的 Agent。
     let aider = fs::canonicalize(login.join("aider"))
         .unwrap()
         .to_string_lossy()
         .into_owned();
     assert!(agents.iter().all(|agent| agent.executable != aider));
-    assert_eq!(agents[0].display_name, "OMP");
-    assert_eq!(
-        agents[0].suggested_args,
-        vec!["--append-system-prompt={guide}".to_string()]
-    );
-    assert!(agents.iter().all(|agent| {
-        agent
-            .suggested_args
-            .iter()
-            .any(|arg| arg.contains("{guide}"))
-    }));
     assert!(
         !marker.exists(),
         "discovery must never execute a discovered preset"
@@ -90,9 +73,10 @@ fn discovery_and_path_augmented_resolution_never_run_a_preset() {
     assert!(probe.available, "{probe:?}");
     assert_eq!(probe.executable.as_deref(), Some(canonical_omp.as_str()));
 
-    let missing = core.probe_agent_launch(
+    let missing = core.probe_agent_launch_with_path(
         "hortus-definitely-missing-agent".into(),
         vec!["{guide}".into()],
+        None,
     );
     assert!(!missing.available);
     assert_eq!(missing.error.as_deref(), Some("agent.not_found"));

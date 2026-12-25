@@ -183,10 +183,12 @@ fn structured_config_roundtrip_comment_preservation_and_probe() {
     ];
 
     let saved = core
-        .save_editable_config_structured(
+        .save_editable_config_with_all_profiles(
             base_input(),
             profiles,
+            vec![],
             Some("acp-1".into()),
+            None,
             Some(before.digest.clone()),
         )
         .unwrap();
@@ -221,7 +223,14 @@ fn structured_config_roundtrip_comment_preservation_and_probe() {
 
     // 外部修改冲突保护。
     let err = core
-        .save_editable_config_structured(base_input(), vec![], None, Some(before.digest))
+        .save_editable_config_with_all_profiles(
+            base_input(),
+            vec![],
+            vec![],
+            None,
+            None,
+            Some(before.digest),
+        )
         .unwrap_err();
     assert_eq!(err.to_string(), "config.externally_modified");
 
@@ -240,9 +249,11 @@ fn structured_config_roundtrip_comment_preservation_and_probe() {
         proxy_profile: None,
     };
     assert_eq!(
-        core.save_editable_config_structured(
+        core.save_editable_config_with_all_profiles(
             base_input(),
             vec![bad_adapter],
+            vec![],
+            None,
             None,
             Some(saved.digest.clone()),
         )
@@ -265,9 +276,11 @@ fn structured_config_roundtrip_comment_preservation_and_probe() {
         proxy_profile: None,
     };
     assert_eq!(
-        core.save_editable_config_structured(
+        core.save_editable_config_with_all_profiles(
             base_input(),
             vec![missing_proxy],
+            vec![],
+            None,
             None,
             Some(saved.digest),
         )
@@ -328,7 +341,13 @@ fn cancellable_snapshot_binding_and_structured_session_list() {
     assert!(session.usable);
 
     let bound = core
-        .bind_agent_session_external_id(session.id.clone(), "acp".into(), "acp-ext-99".into())
+        .bind_agent_session_meta(
+            session.id.clone(),
+            "acp".into(),
+            "acp-ext-99".into(),
+            None,
+            None,
+        )
         .unwrap();
     assert_eq!(bound.base.id, session.id);
     assert_eq!(bound.adapter.as_deref(), Some("acp"));

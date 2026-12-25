@@ -121,7 +121,7 @@ fn editable_config_round_trip_and_guide_management() {
         );
     }
 
-    let probe = core.probe_agent_launch("/bin/sh".into(), vec!["{guide}".into()]);
+    let probe = core.probe_agent_launch_with_path("/bin/sh".into(), vec!["{guide}".into()], None);
     assert!(probe.available);
     assert_eq!(
         probe.executable.unwrap(),
@@ -131,31 +131,19 @@ fn editable_config_round_trip_and_guide_management() {
             .into_owned()
     );
     assert_eq!(probe.error, None);
-    let missing = core.probe_agent_launch("/definitely/missing".into(), vec!["{guide}".into()]);
+    let missing = core.probe_agent_launch_with_path(
+        "/definitely/missing".into(),
+        vec!["{guide}".into()],
+        None,
+    );
     assert!(!missing.available);
     assert_eq!(missing.error.as_deref(), Some("agent.not_found"));
-    let relative = core.probe_agent_launch("relative/tool".into(), vec!["{guide}".into()]);
+    let relative =
+        core.probe_agent_launch_with_path("relative/tool".into(), vec!["{guide}".into()], None);
     assert_eq!(
         relative.error.as_deref(),
         Some("agent.command_not_absolute")
     );
-
-    let guide = core.agent_guide_state().unwrap();
-    assert!(!guide.overridden);
-    assert_eq!(guide.text, guide.default_text);
-    let custom = "custom guide\nsecond\n";
-    let saved_guide = core.save_agent_guide(custom.into()).unwrap();
-    assert!(saved_guide.overridden);
-    assert_eq!(saved_guide.text, custom);
-    assert_eq!(
-        core.save_agent_guide(" \n".into()).unwrap_err().to_string(),
-        "guide.empty"
-    );
-    let reset = core.reset_agent_guide().unwrap();
-    assert!(!reset.overridden);
-    assert_eq!(reset.text, reset.default_text);
-    assert!(!config.join("agent-guide.md").exists());
-    assert!(!core.reset_agent_guide().unwrap().overridden);
 
     assert_eq!(core.color_scheme().unwrap(), "system");
     assert_eq!(core.explicit_color_scheme().unwrap(), None);

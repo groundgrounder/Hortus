@@ -4,19 +4,26 @@
 use crate::CoreError;
 use hortus_agent::{
     Adapter, AgentEvent, AgentRuntime, ApprovalDecision, ApprovalDisposition, ApprovalId,
-    ApprovalOptionKind, Capabilities, EngineSessionId, ErrorCode, ExitOutcome, HomeMode, ItemId,
-    McpServer, PermissionMode, ProxyEndpoint, ProxyPolicy, ReplayedEntry, ReplayedEntryKind,
-    RuntimeError, RuntimeResult, SessionConfig, SessionControl, SessionControls, SessionHandle,
-    ThoughtLevelOption, Timeouts, Transport, TransportEvent, TurnId, TurnInput, TurnStatus,
-    TurnUsage, UsageScope,
+    ApprovalOptionKind, Capabilities, EngineSessionId, ErrorCode, HomeMode, ItemId, McpServer,
+    PermissionMode, ProxyEndpoint, ProxyPolicy, ReplayedEntry, ReplayedEntryKind, RuntimeError,
+    SessionConfig, SessionControl, SessionControls, SessionHandle, ThoughtLevelOption, Timeouts,
+    TurnId, TurnInput, TurnStatus, TurnUsage, UsageScope,
 };
+#[cfg(any(test, feature = "test-mocks"))]
+use hortus_agent::{ExitOutcome, RuntimeResult, Transport, TransportEvent};
+#[cfg(any(test, feature = "test-mocks"))]
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(any(test, feature = "test-mocks"))]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(any(test, feature = "test-mocks"))]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+#[cfg(any(test, feature = "test-mocks"))]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -821,381 +828,410 @@ impl AgentSessionHandle {
 
 // MARK: - 离线确定性 Mock 剧本传输
 
-#[derive(Clone, Debug)]
-struct MockEmission {
-    payload: MockPayload,
-    delay_ms: u64,
-}
+#[cfg(any(test, feature = "test-mocks"))]
+mod mock {
+    use super::*;
 
-#[derive(Clone, Debug)]
-enum MockPayload {
-    Json(Value),
-    Raw(String),
-    Eof,
-}
-
-#[derive(Clone, Debug)]
-struct MockRule {
-    method: Option<String>,
-    response_id: Option<Value>,
-    contains: Option<String>,
-    session_index: Option<u32>,
-    max_matches: Option<u32>,
-    emissions: Vec<MockEmission>,
-}
-
-#[derive(Clone, Debug)]
-struct MockScript {
-    rules: Vec<MockRule>,
-    initial_emissions: Vec<MockEmission>,
-    exit_code: Option<i32>,
-    exit_signal: Option<i32>,
-    group_reaped: bool,
-    spawn_error: bool,
-}
-
-struct MockRecorder {
-    outbound_lines: Mutex<Vec<String>>,
-    spawn_count: AtomicU32,
-    shutdown_count: AtomicU32,
-}
-
-impl MockRecorder {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            outbound_lines: Mutex::new(Vec::new()),
-            spawn_count: AtomicU32::new(0),
-            shutdown_count: AtomicU32::new(0),
-        })
-    }
-}
-
-struct MockTransport {
-    session_index: u32,
-    script: MockScript,
-    rule_hits: Vec<u32>,
-    method_ids: HashMap<String, Value>,
-    queue: VecDeque<(Instant, TransportEvent)>,
-    recorder: Arc<MockRecorder>,
-}
-
-impl MockTransport {
-    fn new(session_index: u32, script: MockScript, recorder: Arc<MockRecorder>) -> Self {
-        let rule_hits = vec![0; script.rules.len()];
-        let mut transport = Self {
-            session_index,
-            script: script.clone(),
-            rule_hits,
-            method_ids: HashMap::new(),
-            queue: VecDeque::new(),
-            recorder,
-        };
-        let now = Instant::now();
-        transport.enqueue_emissions(&script.initial_emissions, &Value::Null, now);
-        transport
+    #[derive(Clone, Debug)]
+    pub(super) struct MockEmission {
+        payload: MockPayload,
+        delay_ms: u64,
     }
 
-    fn enqueue_emissions(&mut self, emissions: &[MockEmission], outbound: &Value, base: Instant) {
-        let mut cursor = base;
-        for emission in emissions {
-            cursor += Duration::from_millis(emission.delay_ms);
-            match &emission.payload {
-                MockPayload::Json(template) => {
-                    let resolved = self.resolve_placeholders(template, outbound);
-                    if let Ok(mut bytes) = serde_json::to_vec(&resolved) {
-                        bytes.push(b'\n');
-                        self.queue.push_back((cursor, TransportEvent::Bytes(bytes)));
+    #[derive(Clone, Debug)]
+    enum MockPayload {
+        Json(Value),
+        Raw(String),
+        Eof,
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockRule {
+        method: Option<String>,
+        response_id: Option<Value>,
+        contains: Option<String>,
+        session_index: Option<u32>,
+        max_matches: Option<u32>,
+        emissions: Vec<MockEmission>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct MockScript {
+        rules: Vec<MockRule>,
+        initial_emissions: Vec<MockEmission>,
+        exit_code: Option<i32>,
+        exit_signal: Option<i32>,
+        group_reaped: bool,
+        spawn_error: bool,
+    }
+
+    pub(super) struct MockRecorder {
+        pub(super) outbound_lines: Mutex<Vec<String>>,
+        pub(super) spawn_count: AtomicU32,
+        pub(super) shutdown_count: AtomicU32,
+    }
+
+    impl MockRecorder {
+        pub(super) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                outbound_lines: Mutex::new(Vec::new()),
+                spawn_count: AtomicU32::new(0),
+                shutdown_count: AtomicU32::new(0),
+            })
+        }
+    }
+
+    struct MockTransport {
+        session_index: u32,
+        script: MockScript,
+        rule_hits: Vec<u32>,
+        method_ids: HashMap<String, Value>,
+        queue: VecDeque<(Instant, TransportEvent)>,
+        recorder: Arc<MockRecorder>,
+    }
+
+    impl MockTransport {
+        fn new(session_index: u32, script: MockScript, recorder: Arc<MockRecorder>) -> Self {
+            let rule_hits = vec![0; script.rules.len()];
+            let mut transport = Self {
+                session_index,
+                script: script.clone(),
+                rule_hits,
+                method_ids: HashMap::new(),
+                queue: VecDeque::new(),
+                recorder,
+            };
+            let now = Instant::now();
+            transport.enqueue_emissions(&script.initial_emissions, &Value::Null, now);
+            transport
+        }
+
+        fn enqueue_emissions(
+            &mut self,
+            emissions: &[MockEmission],
+            outbound: &Value,
+            base: Instant,
+        ) {
+            let mut cursor = base;
+            for emission in emissions {
+                cursor += Duration::from_millis(emission.delay_ms);
+                match &emission.payload {
+                    MockPayload::Json(template) => {
+                        let resolved = self.resolve_placeholders(template, outbound);
+                        if let Ok(mut bytes) = serde_json::to_vec(&resolved) {
+                            bytes.push(b'\n');
+                            self.queue.push_back((cursor, TransportEvent::Bytes(bytes)));
+                        }
+                    }
+                    MockPayload::Raw(raw) => {
+                        self.queue
+                            .push_back((cursor, TransportEvent::Bytes(raw.as_bytes().to_vec())));
+                    }
+                    MockPayload::Eof => {
+                        self.queue.push_back((cursor, TransportEvent::Eof));
                     }
                 }
-                MockPayload::Raw(raw) => {
-                    self.queue
-                        .push_back((cursor, TransportEvent::Bytes(raw.as_bytes().to_vec())));
+            }
+        }
+
+        fn resolve_placeholders(&self, value: &Value, outbound: &Value) -> Value {
+            match value {
+                Value::String(s) if s == "$id" => {
+                    outbound.get("id").cloned().unwrap_or(Value::Null)
                 }
-                MockPayload::Eof => {
-                    self.queue.push_back((cursor, TransportEvent::Eof));
+                Value::String(s) if s == "$param_session_id" => outbound
+                    .get("params")
+                    .and_then(|p| p.get("sessionId"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                Value::String(s) if s == "$param_thread_id" => outbound
+                    .get("params")
+                    .and_then(|p| p.get("threadId"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                Value::String(s) if s.starts_with("$method_id:") => {
+                    let key = &s["$method_id:".len()..];
+                    self.method_ids.get(key).cloned().unwrap_or(Value::Null)
                 }
+                Value::Array(items) => Value::Array(
+                    items
+                        .iter()
+                        .map(|item| self.resolve_placeholders(item, outbound))
+                        .collect(),
+                ),
+                Value::Object(map) => Value::Object(
+                    map.iter()
+                        .map(|(k, v)| (k.clone(), self.resolve_placeholders(v, outbound)))
+                        .collect(),
+                ),
+                other => other.clone(),
             }
         }
     }
 
-    fn resolve_placeholders(&self, value: &Value, outbound: &Value) -> Value {
-        match value {
-            Value::String(s) if s == "$id" => outbound.get("id").cloned().unwrap_or(Value::Null),
-            Value::String(s) if s == "$param_session_id" => outbound
-                .get("params")
-                .and_then(|p| p.get("sessionId"))
-                .cloned()
-                .unwrap_or(Value::Null),
-            Value::String(s) if s == "$param_thread_id" => outbound
-                .get("params")
-                .and_then(|p| p.get("threadId"))
-                .cloned()
-                .unwrap_or(Value::Null),
-            Value::String(s) if s.starts_with("$method_id:") => {
-                let key = &s["$method_id:".len()..];
-                self.method_ids.get(key).cloned().unwrap_or(Value::Null)
-            }
-            Value::Array(items) => Value::Array(
-                items
-                    .iter()
-                    .map(|item| self.resolve_placeholders(item, outbound))
-                    .collect(),
-            ),
-            Value::Object(map) => Value::Object(
-                map.iter()
-                    .map(|(k, v)| (k.clone(), self.resolve_placeholders(v, outbound)))
-                    .collect(),
-            ),
-            other => other.clone(),
-        }
-    }
-}
+    impl Transport for MockTransport {
+        fn send(&mut self, frame: Vec<u8>) -> RuntimeResult<()> {
+            let line = String::from_utf8_lossy(&frame)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            self.recorder
+                .outbound_lines
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(line.clone());
 
-impl Transport for MockTransport {
-    fn send(&mut self, frame: Vec<u8>) -> RuntimeResult<()> {
-        let line = String::from_utf8_lossy(&frame)
-            .trim_end_matches(['\r', '\n'])
-            .to_string();
-        self.recorder
-            .outbound_lines
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(line.clone());
+            let parsed = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+            let method = parsed.get("method").and_then(Value::as_str);
+            if let (Some(method), Some(id)) = (method, parsed.get("id")) {
+                self.method_ids.insert(method.to_string(), id.clone());
+            }
 
-        let parsed = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
-        let method = parsed.get("method").and_then(Value::as_str);
-        if let (Some(method), Some(id)) = (method, parsed.get("id")) {
-            self.method_ids.insert(method.to_string(), id.clone());
-        }
-
-        let now = Instant::now();
-        let rules_len = self.script.rules.len();
-        for idx in 0..rules_len {
-            let rule = &self.script.rules[idx];
-            if let Some(target_session) = rule.session_index
-                && target_session != self.session_index
-            {
-                continue;
-            }
-            if let Some(max) = rule.max_matches
-                && self.rule_hits[idx] >= max
-            {
-                continue;
-            }
-            if let Some(expected_method) = &rule.method
-                && method != Some(expected_method.as_str())
-            {
-                continue;
-            }
-            if let Some(expected_response_id) = &rule.response_id
-                && (method.is_some() || parsed.get("id") != Some(expected_response_id))
-            {
-                continue;
-            }
-            if let Some(needle) = &rule.contains
-                && !line.contains(needle.as_str())
-            {
-                continue;
-            }
-            self.rule_hits[idx] += 1;
-            let emissions = self.script.rules[idx].emissions.clone();
-            self.enqueue_emissions(&emissions, &parsed, now);
-            break;
-        }
-        Ok(())
-    }
-
-    fn receive(&mut self, timeout: Duration) -> RuntimeResult<Option<TransportEvent>> {
-        let Some((deliver_at, _)) = self.queue.front() else {
-            if !timeout.is_zero() {
-                thread::sleep(timeout.min(Duration::from_millis(8)));
-            }
-            return Ok(None);
-        };
-        let now = Instant::now();
-        if *deliver_at <= now {
-            return Ok(self.queue.pop_front().map(|(_, event)| event));
-        }
-        let remaining = deliver_at.saturating_duration_since(now);
-        let wait = timeout.min(remaining);
-        if !wait.is_zero() {
-            thread::sleep(wait);
-        }
-        if self
-            .queue
-            .front()
-            .is_some_and(|(due, _)| *due <= Instant::now())
-        {
-            Ok(self.queue.pop_front().map(|(_, event)| event))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn shutdown(&mut self, _timeouts: &Timeouts) -> RuntimeResult<ExitOutcome> {
-        self.recorder.shutdown_count.fetch_add(1, Ordering::AcqRel);
-        Ok(ExitOutcome {
-            code: self.script.exit_code,
-            signal: self.script.exit_signal,
-            requested: false,
-            group_reaped: self.script.group_reaped,
-        })
-    }
-}
-
-fn parse_emissions(items: &[Value], default_delay_ms: u64) -> Result<Vec<MockEmission>, CoreError> {
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            Value::String(raw) => out.push(MockEmission {
-                payload: MockPayload::Raw(raw.clone()),
-                delay_ms: default_delay_ms,
-            }),
-            Value::Object(map)
-                if map.contains_key("frame")
-                    || map.contains_key("raw")
-                    || map.contains_key("eof") =>
-            {
-                let delay_ms = map
-                    .get("delay_ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(default_delay_ms);
-                if map.get("eof").and_then(Value::as_bool) == Some(true) {
-                    out.push(MockEmission {
-                        payload: MockPayload::Eof,
-                        delay_ms,
-                    });
-                } else if let Some(raw) = map.get("raw").and_then(Value::as_str) {
-                    out.push(MockEmission {
-                        payload: MockPayload::Raw(raw.to_string()),
-                        delay_ms,
-                    });
-                } else if let Some(frame) = map.get("frame") {
-                    out.push(MockEmission {
-                        payload: MockPayload::Json(frame.clone()),
-                        delay_ms,
-                    });
-                } else {
-                    return Err(CoreError::failure("agent.invalid_config"));
+            let now = Instant::now();
+            let rules_len = self.script.rules.len();
+            for idx in 0..rules_len {
+                let rule = &self.script.rules[idx];
+                if let Some(target_session) = rule.session_index
+                    && target_session != self.session_index
+                {
+                    continue;
                 }
+                if let Some(max) = rule.max_matches
+                    && self.rule_hits[idx] >= max
+                {
+                    continue;
+                }
+                if let Some(expected_method) = &rule.method
+                    && method != Some(expected_method.as_str())
+                {
+                    continue;
+                }
+                if let Some(expected_response_id) = &rule.response_id
+                    && (method.is_some() || parsed.get("id") != Some(expected_response_id))
+                {
+                    continue;
+                }
+                if let Some(needle) = &rule.contains
+                    && !line.contains(needle.as_str())
+                {
+                    continue;
+                }
+                self.rule_hits[idx] += 1;
+                let emissions = self.script.rules[idx].emissions.clone();
+                self.enqueue_emissions(&emissions, &parsed, now);
+                break;
             }
-            Value::Object(_) => out.push(MockEmission {
-                payload: MockPayload::Json(item.clone()),
-                delay_ms: default_delay_ms,
-            }),
-            _ => return Err(CoreError::failure("agent.invalid_config")),
+            Ok(())
         }
-    }
-    Ok(out)
-}
 
-fn parse_mock_script(script_json: &str) -> Result<MockScript, CoreError> {
-    let root: Value = serde_json::from_str(script_json)?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| CoreError::failure("agent.invalid_config"))?;
-
-    let exit_code = match obj.get("exit_code") {
-        Some(Value::Null) => None,
-        Some(val) => Some(
-            val.as_i64()
-                .and_then(|v| i32::try_from(v).ok())
-                .ok_or_else(|| CoreError::failure("agent.invalid_config"))?,
-        ),
-        None => Some(0),
-    };
-    let exit_signal = match obj.get("exit_signal") {
-        Some(Value::Null) | None => None,
-        Some(val) => Some(
-            val.as_i64()
-                .and_then(|v| i32::try_from(v).ok())
-                .ok_or_else(|| CoreError::failure("agent.invalid_config"))?,
-        ),
-    };
-    let group_reaped = obj
-        .get("group_reaped")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let spawn_error = obj
-        .get("spawn_error")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let initial_emissions = match obj.get("initial_frames") {
-        Some(Value::Array(items)) => parse_emissions(items, 0)?,
-        None => Vec::new(),
-        _ => return Err(CoreError::failure("agent.invalid_config")),
-    };
-
-    let mut rules = Vec::new();
-    if let Some(raw_rules) = obj.get("rules") {
-        let array = raw_rules
-            .as_array()
-            .ok_or_else(|| CoreError::failure("agent.invalid_config"))?;
-        for raw_rule in array {
-            let map = raw_rule
-                .as_object()
-                .ok_or_else(|| CoreError::failure("agent.invalid_config"))?;
-            let method = map
-                .get("method")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let response_id = map.get("response_id").cloned();
-            let contains = map
-                .get("contains")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let session_index = map
-                .get("session_index")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok());
-            let max_matches = if let Some(max) = map
-                .get("max_matches")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-            {
-                Some(max)
-            } else if map.get("once").and_then(Value::as_bool) == Some(true) {
-                Some(1)
-            } else {
-                None
+        fn receive(&mut self, timeout: Duration) -> RuntimeResult<Option<TransportEvent>> {
+            let Some((deliver_at, _)) = self.queue.front() else {
+                if !timeout.is_zero() {
+                    thread::sleep(timeout.min(Duration::from_millis(8)));
+                }
+                return Ok(None);
             };
-            let default_delay_ms = map.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
-            let mut emissions = Vec::new();
-            if let Some(single) = map.get("reply") {
-                emissions.extend(parse_emissions(
-                    std::slice::from_ref(single),
-                    default_delay_ms,
-                )?);
+            let now = Instant::now();
+            if *deliver_at <= now {
+                return Ok(self.queue.pop_front().map(|(_, event)| event));
             }
-            if let Some(frames) = map.get("frames").and_then(Value::as_array) {
-                emissions.extend(parse_emissions(frames, default_delay_ms)?);
+            let remaining = deliver_at.saturating_duration_since(now);
+            let wait = timeout.min(remaining);
+            if !wait.is_zero() {
+                thread::sleep(wait);
             }
-            if map.get("eof").and_then(Value::as_bool) == Some(true) {
-                emissions.push(MockEmission {
-                    payload: MockPayload::Eof,
+            if self
+                .queue
+                .front()
+                .is_some_and(|(due, _)| *due <= Instant::now())
+            {
+                Ok(self.queue.pop_front().map(|(_, event)| event))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn shutdown(&mut self, _timeouts: &Timeouts) -> RuntimeResult<ExitOutcome> {
+            self.recorder.shutdown_count.fetch_add(1, Ordering::AcqRel);
+            Ok(ExitOutcome {
+                code: self.script.exit_code,
+                signal: self.script.exit_signal,
+                requested: false,
+                group_reaped: self.script.group_reaped,
+            })
+        }
+    }
+
+    fn parse_emissions(
+        items: &[Value],
+        default_delay_ms: u64,
+    ) -> Result<Vec<MockEmission>, CoreError> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Value::String(raw) => out.push(MockEmission {
+                    payload: MockPayload::Raw(raw.clone()),
                     delay_ms: default_delay_ms,
+                }),
+                Value::Object(map)
+                    if map.contains_key("frame")
+                        || map.contains_key("raw")
+                        || map.contains_key("eof") =>
+                {
+                    let delay_ms = map
+                        .get("delay_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(default_delay_ms);
+                    if map.get("eof").and_then(Value::as_bool) == Some(true) {
+                        out.push(MockEmission {
+                            payload: MockPayload::Eof,
+                            delay_ms,
+                        });
+                    } else if let Some(raw) = map.get("raw").and_then(Value::as_str) {
+                        out.push(MockEmission {
+                            payload: MockPayload::Raw(raw.to_string()),
+                            delay_ms,
+                        });
+                    } else if let Some(frame) = map.get("frame") {
+                        out.push(MockEmission {
+                            payload: MockPayload::Json(frame.clone()),
+                            delay_ms,
+                        });
+                    } else {
+                        return Err(CoreError::failure("agent.invalid_config"));
+                    }
+                }
+                Value::Object(_) => out.push(MockEmission {
+                    payload: MockPayload::Json(item.clone()),
+                    delay_ms: default_delay_ms,
+                }),
+                _ => return Err(CoreError::failure("agent.invalid_config")),
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn parse_mock_script(script_json: &str) -> Result<MockScript, CoreError> {
+        let root: Value = serde_json::from_str(script_json)?;
+        let obj = root
+            .as_object()
+            .ok_or_else(|| CoreError::failure("agent.invalid_config"))?;
+
+        let exit_code = match obj.get("exit_code") {
+            Some(Value::Null) => None,
+            Some(val) => Some(
+                val.as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| CoreError::failure("agent.invalid_config"))?,
+            ),
+            None => Some(0),
+        };
+        let exit_signal = match obj.get("exit_signal") {
+            Some(Value::Null) | None => None,
+            Some(val) => Some(
+                val.as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| CoreError::failure("agent.invalid_config"))?,
+            ),
+        };
+        let group_reaped = obj
+            .get("group_reaped")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let spawn_error = obj
+            .get("spawn_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let initial_emissions = match obj.get("initial_frames") {
+            Some(Value::Array(items)) => parse_emissions(items, 0)?,
+            None => Vec::new(),
+            _ => return Err(CoreError::failure("agent.invalid_config")),
+        };
+
+        let mut rules = Vec::new();
+        if let Some(raw_rules) = obj.get("rules") {
+            let array = raw_rules
+                .as_array()
+                .ok_or_else(|| CoreError::failure("agent.invalid_config"))?;
+            for raw_rule in array {
+                let map = raw_rule
+                    .as_object()
+                    .ok_or_else(|| CoreError::failure("agent.invalid_config"))?;
+                let method = map
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let response_id = map.get("response_id").cloned();
+                let contains = map
+                    .get("contains")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let session_index = map
+                    .get("session_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let max_matches = if let Some(max) = map
+                    .get("max_matches")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                {
+                    Some(max)
+                } else if map.get("once").and_then(Value::as_bool) == Some(true) {
+                    Some(1)
+                } else {
+                    None
+                };
+                let default_delay_ms = map.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
+                let mut emissions = Vec::new();
+                if let Some(single) = map.get("reply") {
+                    emissions.extend(parse_emissions(
+                        std::slice::from_ref(single),
+                        default_delay_ms,
+                    )?);
+                }
+                if let Some(frames) = map.get("frames").and_then(Value::as_array) {
+                    emissions.extend(parse_emissions(frames, default_delay_ms)?);
+                }
+                if map.get("eof").and_then(Value::as_bool) == Some(true) {
+                    emissions.push(MockEmission {
+                        payload: MockPayload::Eof,
+                        delay_ms: default_delay_ms,
+                    });
+                }
+                rules.push(MockRule {
+                    method,
+                    response_id,
+                    contains,
+                    session_index,
+                    max_matches,
+                    emissions,
                 });
             }
-            rules.push(MockRule {
-                method,
-                response_id,
-                contains,
-                session_index,
-                max_matches,
-                emissions,
-            });
         }
+
+        Ok(MockScript {
+            rules,
+            initial_emissions,
+            exit_code,
+            exit_signal,
+            group_reaped,
+            spawn_error,
+        })
     }
 
-    Ok(MockScript {
-        rules,
-        initial_emissions,
-        exit_code,
-        exit_signal,
-        group_reaped,
-        spawn_error,
-    })
+    pub(super) fn mock_runtime(script: MockScript, recorder: Arc<MockRecorder>) -> AgentRuntime {
+        AgentRuntime::with_transport_factory(move |_config: &SessionConfig| {
+            let idx = recorder.spawn_count.fetch_add(1, Ordering::AcqRel);
+            if script.spawn_error {
+                return Err(RuntimeError::new(ErrorCode::SpawnFailed, "mock_spawn"));
+            }
+            Ok(Box::new(MockTransport::new(
+                idx,
+                script.clone(),
+                Arc::clone(&recorder),
+            )) as Box<dyn Transport>)
+        })
+    }
 }
 
 #[derive(uniffi::Object)]
@@ -1221,25 +1257,13 @@ impl AgentOpenCancellation {
     }
 }
 
-fn mock_runtime(script: MockScript, recorder: Arc<MockRecorder>) -> AgentRuntime {
-    AgentRuntime::with_transport_factory(move |_config: &SessionConfig| {
-        let idx = recorder.spawn_count.fetch_add(1, Ordering::AcqRel);
-        if script.spawn_error {
-            return Err(RuntimeError::new(ErrorCode::SpawnFailed, "mock_spawn"));
-        }
-        Ok(Box::new(MockTransport::new(
-            idx,
-            script.clone(),
-            Arc::clone(&recorder),
-        )) as Box<dyn Transport>)
-    })
-}
-
 #[derive(uniffi::Object)]
 pub struct AgentRuntimeHandle {
     runtime: AgentRuntime,
-    recorder: Option<Arc<MockRecorder>>,
-    mock_script: Option<MockScript>,
+    #[cfg(any(test, feature = "test-mocks"))]
+    recorder: Option<Arc<mock::MockRecorder>>,
+    #[cfg(any(test, feature = "test-mocks"))]
+    mock_script: Option<mock::MockScript>,
 }
 
 #[uniffi::export]
@@ -1248,47 +1272,11 @@ impl AgentRuntimeHandle {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             runtime: AgentRuntime::new(),
+            #[cfg(any(test, feature = "test-mocks"))]
             recorder: None,
+            #[cfg(any(test, feature = "test-mocks"))]
             mock_script: None,
         })
-    }
-
-    #[uniffi::constructor]
-    pub fn new_mock(script_json: String) -> Result<Arc<Self>, CoreError> {
-        let script = parse_mock_script(&script_json)?;
-        let recorder = MockRecorder::new();
-        let runtime = mock_runtime(script.clone(), Arc::clone(&recorder));
-        Ok(Arc::new(Self {
-            runtime,
-            recorder: Some(recorder),
-            mock_script: Some(script),
-        }))
-    }
-
-    pub fn mock_outbound_lines(&self) -> Vec<String> {
-        self.recorder
-            .as_ref()
-            .map(|r| {
-                r.outbound_lines
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone()
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn mock_spawn_count(&self) -> u32 {
-        self.recorder
-            .as_ref()
-            .map(|r| r.spawn_count.load(Ordering::Acquire))
-            .unwrap_or(0)
-    }
-
-    pub fn mock_shutdown_count(&self) -> u32 {
-        self.recorder
-            .as_ref()
-            .map(|r| r.shutdown_count.load(Ordering::Acquire))
-            .unwrap_or(0)
     }
 
     pub fn start_session(
@@ -1353,15 +1341,74 @@ impl AgentRuntimeHandle {
     ) -> Result<AgentProtocolProbeInfo, CoreError> {
         let duration = Duration::from_millis(timeout_ms.unwrap_or(8_000).clamp(500, 30_000) as u64);
         let config = build_session_config(config)?;
-        let runtime = match (&self.mock_script, &self.recorder) {
-            (Some(script), Some(recorder)) => mock_runtime(script.clone(), Arc::clone(recorder)),
+        #[cfg(any(test, feature = "test-mocks"))]
+        let base_runtime = match (&self.mock_script, &self.recorder) {
+            (Some(script), Some(recorder)) => {
+                mock::mock_runtime(script.clone(), Arc::clone(recorder))
+            }
             _ => AgentRuntime::new(),
-        }
-        .with_timeouts(Timeouts {
+        };
+        #[cfg(not(any(test, feature = "test-mocks")))]
+        let base_runtime = AgentRuntime::new();
+        let runtime = base_runtime.with_timeouts(Timeouts {
             handshake: duration,
             ..Timeouts::default()
         });
         run_probe(runtime, config, cancellation)
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+#[uniffi::export]
+impl AgentRuntimeHandle {
+    #[uniffi::constructor]
+    pub fn new_mock(script_json: String) -> Result<Arc<Self>, CoreError> {
+        Self::new_mock_inner(script_json)
+    }
+
+    pub fn mock_outbound_lines(&self) -> Vec<String> {
+        self.recorder
+            .as_ref()
+            .map(|r| {
+                r.outbound_lines
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn mock_spawn_count(&self) -> u32 {
+        self.recorder
+            .as_ref()
+            .map(|r| r.spawn_count.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    pub fn mock_shutdown_count(&self) -> u32 {
+        self.recorder
+            .as_ref()
+            .map(|r| r.shutdown_count.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(any(test, feature = "test-mocks"))]
+impl AgentRuntimeHandle {
+    fn new_mock_inner(script_json: String) -> Result<Arc<Self>, CoreError> {
+        let script = mock::parse_mock_script(&script_json)?;
+        let recorder = mock::MockRecorder::new();
+        let runtime = mock::mock_runtime(script.clone(), Arc::clone(&recorder));
+        Ok(Arc::new(Self {
+            runtime,
+            recorder: Some(recorder),
+            mock_script: Some(script),
+        }))
+    }
+
+    #[cfg(all(test, not(feature = "test-mocks")))]
+    pub(crate) fn new_mock(script_json: String) -> Result<Arc<Self>, CoreError> {
+        Self::new_mock_inner(script_json)
     }
 }
 

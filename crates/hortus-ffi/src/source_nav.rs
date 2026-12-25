@@ -1,10 +1,7 @@
 //! Unified source-link resolution, 10-format boundary classification,
 //! executable-file security guardrails, and external editor UniFFI exports.
 
-use crate::{
-    CoreError, EditableConfigFullInfo, EditableConfigInputInfo, StructuredAgentProfileInfo,
-    VaultHandle, WorkspaceCore, convert_structured_profile, editable_config_full_info,
-};
+use crate::{CoreError, VaultHandle, WorkspaceCore};
 use hortus_links::{
     LinkResolution, MarkdownLinkKind, SourceAnchor, SourceLinkKind,
     extract_markdown_link_at_utf16 as links_extract_markdown_link,
@@ -309,48 +306,6 @@ impl WorkspaceCore {
             .unwrap_or_else(|error| error.into_inner())
             .external_editor()?;
         Ok(external_editor_config_info(config))
-    }
-
-    pub fn save_editable_config_with_editor(
-        &self,
-        input: EditableConfigInputInfo,
-        agent_profiles: Vec<StructuredAgentProfileInfo>,
-        agent_default_profile: Option<String>,
-        external_editor: ExternalEditorConfigInfo,
-        expected_digest: Option<String>,
-    ) -> Result<EditableConfigFullInfo, CoreError> {
-        let default_view = match input.default_view.as_str() {
-            "reading" => hortus_config::ViewMode::Reading,
-            "editing" => hortus_config::ViewMode::Editing,
-            _ => return Err(CoreError::failure("config.default_view_invalid")),
-        };
-        let profiles = agent_profiles
-            .into_iter()
-            .map(convert_structured_profile)
-            .collect::<Result<Vec<_>, _>>()?;
-        let editor = convert_external_editor_config(external_editor);
-        let saved = self
-            .store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .save_config_with_profiles_and_editor(
-                &hortus_config::EditableConfigInput {
-                    settings: hortus_config::Settings {
-                        font_size: input.font_size,
-                        default_view,
-                        body_font: input.body_font,
-                        code_font: input.code_font,
-                        terminal_font: input.terminal_font,
-                    },
-                    agent_command: input.agent_command,
-                    agent_args: input.agent_args,
-                },
-                &profiles,
-                agent_default_profile.as_deref(),
-                &editor,
-                expected_digest.as_deref(),
-            )?;
-        Ok(editable_config_full_info(saved))
     }
 
     pub fn probe_external_editor(
@@ -1128,8 +1083,8 @@ mod tests {
 
         let before = core.editable_config_structured().unwrap();
         let saved = core
-            .save_editable_config_with_editor(
-                EditableConfigInputInfo {
+            .save_editable_config_with_all_profiles(
+                crate::EditableConfigInputInfo {
                     font_size: before.font_size,
                     default_view: before.default_view,
                     body_font: before.body_font,
@@ -1139,13 +1094,14 @@ mod tests {
                     agent_args: vec![],
                 },
                 vec![],
+                vec![],
                 None,
-                ExternalEditorConfigInfo {
+                Some(ExternalEditorConfigInfo {
                     preset: Some("vscode".into()),
                     command: Some("code".into()),
                     args: vec!["--goto".into(), "{file}:{line}:{col}".into()],
                     configured: true,
-                },
+                }),
                 Some(before.digest),
             )
             .unwrap();

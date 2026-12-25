@@ -731,7 +731,6 @@ dependencies = [
  "libc",
  "pulldown-cmark",
  "reqwest",
- "ring",
  "rustix",
  "serde",
  "serde_json",
@@ -744,6 +743,7 @@ dependencies = [
 name = "hortus-config"
 version = "1.5.4"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -856,6 +856,7 @@ name = "hortus-vault"
 version = "1.5.4"
 dependencies = [
  "core-foundation 0.10.1",
+ "libc",
  "notify",
  "serde",
  "serde_json",

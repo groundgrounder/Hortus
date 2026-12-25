@@ -101,17 +101,21 @@ fn complete_session_snapshot_keeps_views_across_exit_and_restart() {
         temporary.path().join("cache").to_string_lossy().into(),
     )
     .unwrap();
-    let views = std::collections::HashMap::from([
-        ("a.md".to_string(), "editing".to_string()),
-        ("b.md".to_string(), "reading".to_string()),
-    ]);
-    core.remember_session(
-        root.clone(),
-        vec!["a.md".into(), "b.md".into()],
-        Some("b.md".into()),
-        views,
-    )
-    .unwrap();
+    let snapshot = serde_json::json!({
+        "last_vault": root,
+        "recent": [{
+            "path": root,
+            "tabs": ["a.md", "b.md"],
+            "selected": "b.md",
+            "views": {
+                "a.md": "editing",
+                "b.md": "reading"
+            }
+        }],
+        "windows": [],
+        "diagrams": []
+    });
+    core.save_window_session(snapshot.to_string()).unwrap();
 
     // 退出时使用同一入口，重启读取到的视图模式保持不变。
     let session: serde_json::Value = serde_json::from_str(&core.session_json().unwrap()).unwrap();

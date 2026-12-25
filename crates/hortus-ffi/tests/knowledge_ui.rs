@@ -222,9 +222,15 @@ fn confirmed_rename_rewrites_exact_bytes_and_reports_skips() {
     assert_eq!(edit.start_utf16, 5);
     assert_eq!(edit.before, "![[ design # Section Two | Index ]]");
     assert_eq!(edit.after, "![[ layout # Section Two | Index ]]");
+    let temp = temporary.path().to_string_lossy().into_owned();
     assert!(
         handle
-            .apply_rename_links("design.md".into(), "layout.markdown".into(), vec![])
+            .apply_rename_links_in(
+                "design.md".into(),
+                "layout.markdown".into(),
+                vec![],
+                temp.clone(),
+            )
             .is_err()
     );
     assert_eq!(fs::read(root.join("probe.md")).unwrap(), source.as_bytes());
@@ -241,19 +247,25 @@ fn confirmed_rename_rewrites_exact_bytes_and_reports_skips() {
     }
     assert!(
         handle
-            .apply_rename_links("../outside.md".into(), "layout.markdown".into(), vec![])
+            .apply_rename_links_in(
+                "../outside.md".into(),
+                "layout.markdown".into(),
+                vec![],
+                temp.clone(),
+            )
             .is_err()
     );
     assert!(
         handle
-            .apply_rename_links("design.md".into(), "link.md".into(), vec![])
+            .apply_rename_links_in("design.md".into(), "link.md".into(), vec![], temp.clone())
             .is_err()
     );
     let result = handle
-        .apply_rename_links(
+        .apply_rename_links_in(
             "design.md".into(),
             "layout.markdown".into(),
             vec!["dirty.md".into()],
+            temp.clone(),
         )
         .unwrap();
     assert_eq!(result.updated, vec!["probe.md"]);
@@ -277,7 +289,7 @@ fn confirmed_rename_rewrites_exact_bytes_and_reports_skips() {
     assert_eq!(handle.backlinks("layout.markdown".into()).len(), 4);
     assert!(
         handle
-            .apply_rename_links("design.md".into(), "layout.markdown".into(), vec![])
+            .apply_rename_links_in("design.md".into(), "layout.markdown".into(), vec![], temp)
             .is_err()
     );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 6);
@@ -331,7 +343,7 @@ fn markdown_extension_aliases_resolve_and_strip_embed_titles() {
 fn standalone_mermaid_markup_backlinks_and_rename_share_one_projection() {
     let graph =
         "stateDiagram-v2\r\nstate check [[choice]]\r\nstate \"[[Target|跳转]] #fake\" as T\r\n";
-    let (_temporary, root, handle) = fixture(&[
+    let (temporary, root, handle) = fixture(&[
         ("graph.mmd", graph.as_bytes()),
         ("Target.md", b"Target"),
         ("choice.md", b"Choice"),
@@ -348,7 +360,12 @@ fn standalone_mermaid_markup_backlinks_and_rename_share_one_projection() {
     assert_eq!(plan.total_rewrites, 1);
     fs::rename(root.join("Target.md"), root.join("Renamed.md")).unwrap();
     let result = handle
-        .apply_rename_links("Target.md".into(), "Renamed.md".into(), vec![])
+        .apply_rename_links_in(
+            "Target.md".into(),
+            "Renamed.md".into(),
+            vec![],
+            temporary.path().to_string_lossy().into_owned(),
+        )
         .unwrap();
     assert!(result.failed.is_empty());
     assert_eq!(result.total_rewrites, 1);

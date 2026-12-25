@@ -27,9 +27,15 @@ if [[ "${cargo_home:A}" != "${cargo_home:a}" ]]; then
 fi
 export CARGO_ENCODED_RUSTFLAGS="${(pj:\x1f:)rust_flags}"
 unset RUSTFLAGS
-cargo build --release -p hortus-ffi
+ffi_features=()
+bindgen_features=(bindgen)
+if (( debug_inspection )); then
+  ffi_features=(--features test-mocks)
+  bindgen_features=(bindgen test-mocks)
+fi
+cargo build --release -p hortus-ffi "${ffi_features[@]}"
 cargo build --release -p hortus-cli
-cargo run --release -p hortus-ffi --features bindgen --bin hortus-bindgen -- generate \
+cargo run --release -p hortus-ffi --features "${(j:,:)bindgen_features}" --bin hortus-bindgen -- generate \
   --library target/release/libhortus_ffi.dylib --language swift \
   --config crates/hortus-ffi/uniffi.toml --out-dir apps/apple/Generated/bindings
 mkdir -p apps/apple/Generated/HortusCore apps/apple/Generated/HortusFFI

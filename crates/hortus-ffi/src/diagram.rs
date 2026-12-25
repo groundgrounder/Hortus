@@ -148,23 +148,6 @@ impl DiagramEngine {
         )
     }
 
-    /// 仅验收使用：与 render_request 同一布局路径，额外返回完整 Scene JSON。
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_request_inspection(
-        &self,
-        source: String,
-        mmd: bool,
-        width: f64,
-        collapsed: Vec<String>,
-        identity: crate::DiagramIdentity,
-        previous: Option<crate::DiagramPrevious>,
-        viewport: Vec<crate::DiagramViewportAnchor>,
-    ) -> Result<crate::SceneData, DiagramFailure> {
-        self.render_request_impl(
-            source, mmd, width, collapsed, identity, previous, viewport, true,
-        )
-    }
-
     /// 直接导出与 `Scene::to_svg()` 相同的自包含矢量图；只做一次布局。
     #[allow(clippy::too_many_arguments)]
     pub fn render_svg(
@@ -187,7 +170,45 @@ impl DiagramEngine {
     }
 }
 
+#[cfg(feature = "test-mocks")]
+#[uniffi::export]
 impl DiagramEngine {
+    /// 仅验收使用：与 render_request 同一布局路径，额外返回完整 Scene JSON。
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_request_inspection(
+        &self,
+        source: String,
+        mmd: bool,
+        width: f64,
+        collapsed: Vec<String>,
+        identity: crate::DiagramIdentity,
+        previous: Option<crate::DiagramPrevious>,
+        viewport: Vec<crate::DiagramViewportAnchor>,
+    ) -> Result<crate::SceneData, DiagramFailure> {
+        self.render_request_impl(
+            source, mmd, width, collapsed, identity, previous, viewport, true,
+        )
+    }
+}
+
+impl DiagramEngine {
+    #[cfg(all(test, not(feature = "test-mocks")))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_request_inspection(
+        &self,
+        source: String,
+        mmd: bool,
+        width: f64,
+        collapsed: Vec<String>,
+        identity: crate::DiagramIdentity,
+        previous: Option<crate::DiagramPrevious>,
+        viewport: Vec<crate::DiagramViewportAnchor>,
+    ) -> Result<crate::SceneData, DiagramFailure> {
+        self.render_request_impl(
+            source, mmd, width, collapsed, identity, previous, viewport, true,
+        )
+    }
+
     fn from_fonts(mut fonts: SystemFonts) -> Arc<Self> {
         // 覆盖首张图要用的字体和字重，文件读取与整形均在后台预热。
         for weight in [400, 500, 600, 650] {

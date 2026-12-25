@@ -501,13 +501,6 @@ impl ApiAgentRuntimeHandle {
         })
     }
 
-    #[uniffi::constructor]
-    pub fn new_mock(script_json: String) -> Result<Arc<Self>, CoreError> {
-        Ok(Arc::new(Self {
-            runtime: ApiAgentRuntime::new_mock(&script_json).map_err(api_error)?,
-        }))
-    }
-
     pub fn start(
         &self,
         config: ApiSessionStartConfig,
@@ -572,6 +565,29 @@ impl ApiAgentRuntimeHandle {
         Ok(ApiModelListResultInfo {
             models: result.models,
         })
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+#[uniffi::export]
+impl ApiAgentRuntimeHandle {
+    #[uniffi::constructor]
+    pub fn new_mock(script_json: String) -> Result<Arc<Self>, CoreError> {
+        Self::new_mock_inner(script_json)
+    }
+}
+
+#[cfg(any(test, feature = "test-mocks"))]
+impl ApiAgentRuntimeHandle {
+    fn new_mock_inner(script_json: String) -> Result<Arc<Self>, CoreError> {
+        Ok(Arc::new(Self {
+            runtime: ApiAgentRuntime::new_mock(&script_json).map_err(api_error)?,
+        }))
+    }
+
+    #[cfg(all(test, not(feature = "test-mocks")))]
+    pub(crate) fn new_mock(script_json: String) -> Result<Arc<Self>, CoreError> {
+        Self::new_mock_inner(script_json)
     }
 }
 

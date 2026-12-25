@@ -21,7 +21,7 @@ fn agent_spec_sessions_and_recovery_round_trip() {
     }
     let core = WorkspaceCore::new().unwrap();
 
-    let missing = core.agent_spec().unwrap_err();
+    let missing = core.agent_spec_for_profile(None, None).unwrap_err();
     assert!(format!("{missing}").contains("agent.not_configured"));
 
     fs::create_dir_all(&config).unwrap();
@@ -30,7 +30,7 @@ fn agent_spec_sessions_and_recovery_round_trip() {
         "font_size = 15.0\ndefault_view = \"reading\"\n[agent]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"printf '%s' {guide}\"]\n",
     )
     .unwrap();
-    let spec = core.agent_spec().unwrap();
+    let spec = core.agent_spec_for_profile(None, None).unwrap();
     assert_eq!(
         spec.executable,
         fs::canonicalize("/bin/sh")
