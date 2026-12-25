@@ -186,6 +186,11 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
     var systemContrast: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
     private var isSynchronizing = false
     private var deferredSyncScheduled = false
+    nonisolated private static let modeExpandHysteresis: CGFloat = 7
+    nonisolated private static let compactPickerMinWidth: CGFloat = 28
+    private var lastCompactLeft = false
+    private var lastLeftMode: ToolbarToolSwitcherLayout.Mode?
+    private var lastRightMode: ToolbarToolSwitcherLayout.Mode?
     private var cachedCustomItemViewerPadding: CGFloat?
     private static let maxViewerPaddingSampleRetries = 8
     private var viewerPaddingSampleRetries = 0
@@ -531,8 +536,11 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
     }
 
     private func leftFixedChromeWidth(compactLeft: Bool = false) -> CGFloat {
+        // compactLeft 刚切换标签文案时跳过旧固定容器宽度采样，消除两帧回弹。
+        let useMeasured = compactLeft == lastCompactLeft
         let anchor: CGFloat? = {
-            guard observedWindow != nil,
+            guard useMeasured,
+                  observedWindow != nil,
                   let panelButton = buttons[ItemID.leftPanel],
                   panelButton.window != nil else { return nil }
             let container = panelButton.superview ?? panelButton
@@ -607,24 +615,44 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         let leftGroups = leftShown ? (layout?.availableGroups(in: .left) ?? []) : []
         let rightGroups = rightShown ? (layout?.availableGroups(in: .right) ?? []) : []
         let addReservation = addButtonReservation()
-        let compactLeft = leftShown && leftWidth < 200 && toolbar.displayMode == .iconAndLabel
-        // 标签模式下工具宿主容器宽度至少等于本地化 "Tools" 标签宽度，避免窄栏挂载短胶囊后被系统裁入 » 溢出。
+        // compactLeft 滞回：缩窄至 <200 pt 切换短标签，扩宽需达 >=208 pt 才恢复长标签。
+        let compactLeft: Bool = {
+            guard leftShown, toolbar.displayMode == .iconAndLabel else { return false }
+            return lastCompactLeft ? leftWidth < 208 : leftWidth < 200
+        }()
+        let leftChrome = leftFixedChromeWidth(compactLeft: compactLeft)
+        // 标签模式下工具宿主容器宽度至少等于本地化 "Tools" 标签宽度，避免 180 pt 窄栏挂载后将 left-panel 挤入 » 溢出。
         let minToolsSlot = max(Self.buttonSize, estimatedLabelWidth(L10n.string("Tools")))
 
         let leftResolution: ToolbarToolSwitcherLayout.Resolution? = leftGroups.isEmpty ? nil : {
             let budget = ToolbarToolSwitcherLayout.availableWidth(
                 for: .left,
                 sidebarWidth: leftWidth,
-                fixedChromeWidth: leftFixedChromeWidth(compactLeft: compactLeft)
+                fixedChromeWidth: leftChrome
             )
-            guard budget >= minToolsSlot else { return nil }
-            return ToolbarToolSwitcherLayout.resolve(
+            if toolbar.displayMode == .iconAndLabel, budget < minToolsSlot { return nil }
+            let resolved = ToolbarToolSwitcherLayout.resolve(
                 availableWidth: budget,
                 groupedTools: leftGroups.map(\.tabs),
                 selections: leftGroups.map(\.selected),
                 active: layout?.lastSelectedTool,
-                addReservation: addReservation
+                addReservation: addReservation,
+                previousMode: lastLeftMode,
+                hysteresis: Self.modeExpandHysteresis
             )
+            if resolved.mode == .compactPicker, resolved.capsuleWidth < Self.compactPickerMinWidth, !resolved.visibleTools.isEmpty {
+                let compactWidth = min(ToolbarToolSwitcherLayout.compactPickerPreferredWidth, max(Self.compactPickerMinWidth, floor(budget)))
+                return ToolbarToolSwitcherLayout.Resolution(
+                    mode: .compactPicker,
+                    visibleTools: resolved.visibleTools,
+                    overflowTools: resolved.overflowTools,
+                    selectedTool: resolved.selectedTool,
+                    capsuleWidth: compactWidth,
+                    requiredWidth: compactWidth,
+                    budget: budget
+                )
+            }
+            return resolved
         }()
 
         let rightResolution: ToolbarToolSwitcherLayout.Resolution? = rightGroups.isEmpty ? nil : {
@@ -633,15 +661,33 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
                 sidebarWidth: rightWidth,
                 fixedChromeWidth: rightFixedChromeWidth()
             )
-            guard budget >= minToolsSlot else { return nil }
-            return ToolbarToolSwitcherLayout.resolve(
+            if toolbar.displayMode == .iconAndLabel, budget < minToolsSlot { return nil }
+            let resolved = ToolbarToolSwitcherLayout.resolve(
                 availableWidth: budget,
                 groupedTools: rightGroups.map(\.tabs),
                 selections: rightGroups.map(\.selected),
                 active: layout?.lastSelectedTool,
-                addReservation: addReservation
+                addReservation: addReservation,
+                previousMode: lastRightMode,
+                hysteresis: Self.modeExpandHysteresis
             )
+            if resolved.mode == .compactPicker, resolved.capsuleWidth < Self.compactPickerMinWidth, !resolved.visibleTools.isEmpty {
+                let compactWidth = min(ToolbarToolSwitcherLayout.compactPickerPreferredWidth, max(Self.compactPickerMinWidth, floor(budget)))
+                return ToolbarToolSwitcherLayout.Resolution(
+                    mode: .compactPicker,
+                    visibleTools: resolved.visibleTools,
+                    overflowTools: resolved.overflowTools,
+                    selectedTool: resolved.selectedTool,
+                    capsuleWidth: compactWidth,
+                    requiredWidth: compactWidth,
+                    budget: budget
+                )
+            }
+            return resolved
         }()
+        lastCompactLeft = compactLeft
+        lastLeftMode = leftResolution?.mode
+        lastRightMode = rightResolution?.mode
 
         let tabs = workspace?.tabs ?? []
         let panes = workspace?.panes ?? []
@@ -950,10 +996,10 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
     @discardableResult
     private func updateHostWidths(_ desired: DesiredState) -> Bool {
         if let leftRes = desired.leftResolution {
-            _ = updateHostWidth(for: ItemID.leftTools, width: max(Self.buttonSize, leftRes.capsuleWidth))
+            _ = updateHostWidth(for: ItemID.leftTools, width: max(Self.compactPickerMinWidth, leftRes.capsuleWidth))
         }
         if let rightRes = desired.rightResolution {
-            _ = updateHostWidth(for: ItemID.rightTools, width: max(Self.buttonSize, rightRes.capsuleWidth))
+            _ = updateHostWidth(for: ItemID.rightTools, width: max(Self.compactPickerMinWidth, rightRes.capsuleWidth))
         }
         if desired.showsEditorTabs {
             return updateHostWidth(for: ItemID.editorTabs, width: max(1, desired.editorTabsWidth))
@@ -1360,7 +1406,7 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         )
         host.sizingOptions = []
         host.translatesAutoresizingMaskIntoConstraints = false
-        let widthConstraint = host.widthAnchor.constraint(equalToConstant: max(Self.buttonSize, model.resolution.capsuleWidth))
+        let widthConstraint = host.widthAnchor.constraint(equalToConstant: max(Self.compactPickerMinWidth, model.resolution.capsuleWidth))
         let heightConstraint = host.heightAnchor.constraint(equalToConstant: Self.buttonSize)
         NSLayoutConstraint.activate([widthConstraint, heightConstraint])
         item.view = host

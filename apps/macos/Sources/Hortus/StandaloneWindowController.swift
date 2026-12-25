@@ -41,8 +41,9 @@ final class StandaloneWindowController: NSWindowController, NSWindowDelegate {
         window.titlebarAppearsTransparent = false
         window.titlebarSeparatorStyle = .none
         window.toolbarStyle = .unified
-        window.titleVisibility = .hidden
+        window.titleVisibility = .visible
         window.title = documentController.displayFileName
+        window.subtitle = documentController.shortenedParentDirectory
         InspectionWindowPolicy.prepareWindow(window)
         window.center()
         let initialFrame = window.frame

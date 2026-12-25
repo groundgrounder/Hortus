@@ -2,41 +2,10 @@ import AppKit
 import SwiftUI
 
 @MainActor
-@Observable
-private final class StandaloneTitleLayout {
-    var width: CGFloat = 420
-    var highContrast = false
-}
-
-@MainActor
-private struct StandaloneToolbarTitle: View {
-    let controller: StandaloneDocumentController
-    let activity: ToolbarWindowActivityState
-    let layout: StandaloneTitleLayout
-
-    var body: some View {
-        StandaloneToolbarTitleView(
-            fileName: controller.displayFileName,
-            parentDirectory: controller.shortenedParentDirectory,
-            dirty: controller.document.dirty,
-            maxWidth: layout.width
-        )
-        .environment(\.toolbarWindowActivityState, activity)
-        .environment(\.sidebarContrastOverride, layout.highContrast)
-        .frame(width: layout.width, height: StandaloneToolbarLayout.titleHeight)
-        .inspectionFrameProbe("standalone-title")
-        .help(controller.displayPath)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("standalone-title")
-    }
-}
-
-@MainActor
 final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
     private enum ID {
         static let openFolder = NSToolbarItem.Identifier("standalone-open-folder")
         static let source = NSToolbarItem.Identifier("standalone-source-mode")
-        static let title = NSToolbarItem.Identifier("standalone-title")
         static let view = NSToolbarItem.Identifier("standalone-toggle-view")
         static let outline = NSToolbarItem.Identifier("standalone-toggle-outline")
     }
@@ -46,8 +15,7 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
     private weak var observedWindow: NSWindow?
     let toolbar: NSToolbar
     let activityState = ToolbarWindowActivityState()
-    private let titleHost: NSHostingView<StandaloneToolbarTitle>
-    private let titleLayout = StandaloneTitleLayout()
+    private var highContrast = false
     private var buttons: [NSToolbarItem.Identifier: NSButton] = [:]
     private var items: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
     private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
@@ -56,17 +24,11 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
     private var displayModeObservation: NSKeyValueObservation?
     private var lastDisplayMode: NSToolbar.DisplayMode?
     private var deferredSyncScheduled = false
-    private var titleWidthConstraint: NSLayoutConstraint?
 
     init(controller: StandaloneDocumentController, splitController: StandaloneSplitViewController) {
         self.controller = controller
         self.splitController = splitController
         toolbar = NSToolbar(identifier: "app.hortus.standalone.toolbar.\(controller.id)")
-        titleHost = NSHostingView(rootView: StandaloneToolbarTitle(
-            controller: controller, activity: activityState, layout: titleLayout
-        ))
-        titleHost.sizingOptions = []
-        titleHost.translatesAutoresizingMaskIntoConstraints = false
         super.init()
         toolbar.allowsUserCustomization = false
         toolbar.autosavesConfiguration = false
@@ -146,17 +108,10 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
             items[ID.view]?.toolTip = help
         }
         for (id, button) in buttons { update(button, identifier: id) }
-        let available = (observedWindow?.frame.width ?? StandaloneToolbarLayout.defaultWindowWidth)
-            - (controller.outlineVisible ? controller.outlineWidth : 0)
-        let width = StandaloneToolbarLayout.maxTitleWidth(for: available)
-        if titleLayout.width != width {
-            titleLayout.width = width
-            titleWidthConstraint?.constant = width
-        }
     }
 
     private func refreshContrast() {
-        titleLayout.highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
             || observedWindow?.effectiveAppearance.name == .accessibilityHighContrastAqua
             || observedWindow?.effectiveAppearance.name == .accessibilityHighContrastDarkAqua
         for (id, button) in buttons { update(button, identifier: id) }
@@ -168,7 +123,7 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
         let outline = identifier == ID.outline
         let active = (source && controller.document.sourceMode) || (outline && controller.outlineVisible)
         button.contentTintColor = ChromePalette.nsToolbarActiveAccentTint(
-            active: active, windowActive: activityState.isActive, increasedContrast: titleLayout.highContrast
+            active: active, windowActive: activityState.isActive, increasedContrast: highContrast
         )
         button.isEnabled = !controller.preparingClose && !controller.closing
             && (!source || controller.canToggleSourceMode)
@@ -214,13 +169,13 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         var ids = [ID.openFolder]
         if controller?.canToggleSourceMode == true { ids += [.space, ID.source] }
-        ids += [.flexibleSpace, ID.title, .flexibleSpace, ID.view, .inspectorTrackingSeparator]
+        ids += [.flexibleSpace, ID.view, .inspectorTrackingSeparator]
         if controller?.canToggleOutline == true { ids += [.flexibleSpace, ID.outline] }
         return ids
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.space, .flexibleSpace, ID.openFolder, ID.source, ID.title, ID.view, ID.outline, .inspectorTrackingSeparator]
+        [.space, .flexibleSpace, ID.openFolder, ID.source, ID.view, ID.outline, .inspectorTrackingSeparator]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
@@ -245,17 +200,6 @@ final class StandaloneToolbarController: NSObject, NSToolbarDelegate {
         case ID.outline:
             return makeButton(id, symbol: "sidebar.right", title: L10n.string("Outline"),
                               action: #selector(toggleOutline))
-        case ID.title:
-            let item = NSToolbarItem(itemIdentifier: id)
-            item.label = ""
-            item.view = titleHost
-            item.isBordered = false
-            let width = titleHost.widthAnchor.constraint(equalToConstant: titleLayout.width)
-            let height = titleHost.heightAnchor.constraint(equalToConstant: StandaloneToolbarLayout.titleHeight)
-            NSLayoutConstraint.activate([width, height])
-            titleWidthConstraint = width
-            items[id] = item
-            return item
         default:
             return nil
         }

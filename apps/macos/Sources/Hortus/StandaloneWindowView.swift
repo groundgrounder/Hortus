@@ -2,7 +2,7 @@ import AppKit
 import HortusCore
 import SwiftUI
 
-/// 轻量窗窄宽居中标题宽度计算纯函数（620 pt 最小窗宽下与左右顶栏按钮零重叠裁切）。
+/// 轻量单文件窗口与大纲尺寸常量。
 enum StandaloneToolbarLayout {
     nonisolated static let minimumWindowWidth: CGFloat = 620
     nonisolated static let minimumWindowHeight: CGFloat = 440
@@ -10,77 +10,6 @@ enum StandaloneToolbarLayout {
     nonisolated static let defaultWindowHeight: CGFloat = 760
     nonisolated static let minOutlineWidth: CGFloat = 180
     nonisolated static let maxOutlineWidth: CGFloat = 380
-    nonisolated static let titleHeight: CGFloat = 34
-
-    /// 预留左侧交通灯 + 文件夹按钮与右侧最多 3 枚工具按钮的对称安全区。
-    nonisolated static func maxTitleWidth(for windowWidth: CGFloat) -> CGFloat {
-        max(120, min(420, windowWidth - 360))
-    }
-}
-
-/// 单文件轻量窗居中标题：随窗口活跃/失焦状态与相邻原生按钮同步柔和变暗。
-struct StandaloneToolbarTitleView: View {
-    let fileName: String
-    let parentDirectory: String
-    let dirty: Bool
-    let maxWidth: CGFloat
-
-    var body: some View {
-        StandaloneToolbarTitleContent(
-            fileName: fileName,
-            parentDirectory: parentDirectory,
-            dirty: dirty,
-            maxWidth: maxWidth
-        )
-        .modifier(ToolbarWindowActivityObserverModifier())
-    }
-}
-
-private struct StandaloneToolbarTitleContent: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.sidebarContrastOverride) private var contrastOverride
-    @Environment(\.toolbarWindowActive) private var windowActive
-    let fileName: String
-    let parentDirectory: String
-    let dirty: Bool
-    let maxWidth: CGFloat
-
-    var body: some View {
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased || contrastOverride
-        let opacity = ChromePalette.toolbarTextOpacity(
-            windowActive: windowActive,
-            dark: dark,
-            increasedContrast: increased
-        )
-        VStack(spacing: 1) {
-            HStack(spacing: 5) {
-                Text(verbatim: fileName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .opacity(opacity)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .inspectionFrameProbe("standalone-title-main")
-                if dirty {
-                    Circle()
-                        .fill(Color.secondary.opacity(0.65 * opacity))
-                        .frame(width: 6, height: 6)
-                        .inspectionFrameProbe("standalone-title-dirty-dot")
-                        .accessibilityHidden(true)
-                }
-            }
-            Text(verbatim: parentDirectory)
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(.secondary)
-                .opacity(opacity)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .inspectionFrameProbe("standalone-title-subtitle")
-        }
-        .frame(maxWidth: maxWidth)
-    }
 }
 
 @MainActor

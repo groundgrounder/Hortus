@@ -57,13 +57,18 @@ enum ToolbarToolSwitcherLayout {
 
     nonisolated static func resolve(
         availableWidth: CGFloat, groupedTools: [[ToolID]], selections: [ToolID], active: ToolID?,
-        addReservation: CGFloat = addButtonWidth + capsuleToAddSpacing
+        addReservation: CGFloat = addButtonWidth + capsuleToAddSpacing,
+        previousMode: Mode? = nil,
+        hysteresis: CGFloat = 0
     ) -> Resolution {
         let budget = max(0, availableWidth)
         let tools = groupedTools.flatMap { $0 }
         let active = active.flatMap { selections.contains($0) ? $0 : nil } ?? selections.first ?? tools.first
+        let expandMargin = max(0, hysteresis)
+        let fullMargin: CGFloat = (previousMode == .overflow || previousMode == .compactPicker) ? expandMargin : 0
+        let overflowMargin: CGFloat = (previousMode == .compactPicker) ? expandMargin : 0
         let allCapsule = capsuleWidth(segmentCount: tools.count, groupCount: groupedTools.count)
-        if !tools.isEmpty, allCapsule + addReservation <= budget {
+        if !tools.isEmpty, allCapsule + addReservation + fullMargin <= budget {
             return Resolution(mode: .full, visibleTools: tools, overflowTools: [], selectedTool: active,
                               capsuleWidth: allCapsule, requiredWidth: allCapsule + addReservation, budget: budget)
         }
@@ -77,11 +82,12 @@ enum ToolbarToolSwitcherLayout {
         var visible = Set<ToolID>()
         var visibleGroups = Set<Int>()
         var width: CGFloat = 0
+        let overflowBudget = max(0, budget - overflowMargin)
         for tool in priorities {
             guard let group = groupByTool[tool] else { continue }
             let groupCount = visibleGroups.count + (visibleGroups.contains(group) ? 0 : 1)
             let nextWidth = overflowWidth(visibleCount: visible.count + 1, groupCount: groupCount)
-            if nextWidth <= budget {
+            if nextWidth <= overflowBudget {
                 visible.insert(tool)
                 visibleGroups.insert(group)
                 width = nextWidth
