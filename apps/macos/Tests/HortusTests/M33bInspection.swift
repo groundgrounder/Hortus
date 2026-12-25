@@ -15,7 +15,7 @@ enum M33bInspection {
     static func measureMultiPane(
         window: NSWindow,
         workspace: Workspace,
-        layout: Layout,
+        layout: Hortus.Layout,
         noteSplit: NoteSplitViewController
     ) -> [String: Any] {
         func descendants(_ view: NSView) -> [NSView] {

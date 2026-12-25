@@ -401,14 +401,18 @@ struct M30Tests {
     @Test func a3ReadingModeSourceToggleEntersReadOnlySourceAndBlocksMutations() async throws {
         _ = NSApplication.shared
 
-        // 1. EditorSurfacePolicy 四态真值表
-        #expect(EditorSurfacePolicy.usesRenderedReadingView(isReading: true, isMarkdown: true, sourceMode: false))
-        #expect(!EditorSurfacePolicy.usesReadOnlySource(isReading: true, isMarkdown: true, sourceMode: false))
-        #expect(!EditorSurfacePolicy.usesRenderedReadingView(isReading: true, isMarkdown: true, sourceMode: true))
-        #expect(EditorSurfacePolicy.usesReadOnlySource(isReading: true, isMarkdown: true, sourceMode: true))
-        #expect(!EditorSurfacePolicy.usesRenderedReadingView(isReading: false, isMarkdown: true, sourceMode: true))
-        #expect(!EditorSurfacePolicy.usesReadOnlySource(isReading: false, isMarkdown: true, sourceMode: true))
-        #expect(!EditorSurfacePolicy.usesReadOnlySource(isReading: true, isMarkdown: false, sourceMode: true))
+        // 1. EditorSurfacePolicy 文件类别 × 四态真值表
+        #expect(EditorSurfacePolicy.usesRenderedReadingView(isReading: true, fileKind: .markdown, sourceMode: false))
+        #expect(!EditorSurfacePolicy.usesReadOnlySource(isReading: true, fileKind: .markdown, sourceMode: false))
+        #expect(!EditorSurfacePolicy.usesRenderedReadingView(isReading: true, fileKind: .markdown, sourceMode: true))
+        #expect(EditorSurfacePolicy.usesReadOnlySource(isReading: true, fileKind: .markdown, sourceMode: true))
+        #expect(!EditorSurfacePolicy.usesRenderedReadingView(isReading: false, fileKind: .markdown, sourceMode: true))
+        #expect(!EditorSurfacePolicy.usesReadOnlySource(isReading: false, fileKind: .markdown, sourceMode: true))
+        #expect(!EditorSurfacePolicy.usesRenderedReadingView(isReading: true, fileKind: .plainText, sourceMode: false))
+        #expect(EditorSurfacePolicy.usesReadOnlySource(isReading: true, fileKind: .plainText, sourceMode: false))
+        #expect(!EditorSurfacePolicy.usesReadOnlySource(isReading: false, fileKind: .plainText, sourceMode: false))
+        #expect(EditorSurfacePolicy.usesRenderedReadingView(isReading: true, fileKind: .mermaid, sourceMode: false))
+        #expect(!EditorSurfacePolicy.usesReadOnlySource(isReading: true, fileKind: .mermaid, sourceMode: true))
 
         // 2. 文件夹窗阅读态切只读源码 + 真实 DiagramTextView 拦截所有编辑与格式化修改
         let temp = FileManager.default.temporaryDirectory
@@ -447,7 +451,7 @@ struct M30Tests {
         await workspace.toggleCurrentSourceMode()
         #expect(doc.reading == true)
         #expect(doc.sourceMode == true)
-        #expect(EditorSurfacePolicy.usesReadOnlySource(isReading: doc.reading, isMarkdown: doc.isMarkdown, sourceMode: doc.sourceMode))
+        #expect(EditorSurfacePolicy.usesReadOnlySource(isReading: doc.reading, fileKind: doc.fileKind, sourceMode: doc.sourceMode))
         #expect(!FormatToolbarPolicy.isVisible(hasDocument: true, isReading: doc.reading, isMarkdown: doc.isMarkdown, inFocusMode: false, isUserEnabled: true))
 
         // 挂载只读源码 NoteText 视图

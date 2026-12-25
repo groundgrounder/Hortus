@@ -201,7 +201,7 @@ struct M33ShellTests {
         #expect(ShellToolbarController.ItemID.panels.map(\.rawValue) == ["left-panel", "right-panel"])
         #expect(ShellToolbarController.ItemID.panels.allSatisfy { allowed.contains($0) })
         let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Sources/Hortus")
+            .deletingLastPathComponent().appendingPathComponent("Sources/Hortus/Inspection")
         for file in ["MultiWindowInspection", "WorkspaceInspection"] {
             let code = try String(contentsOf: sources.appendingPathComponent(file + ".swift"), encoding: .utf8)
             #expect(!code.contains("bottom-panel"))

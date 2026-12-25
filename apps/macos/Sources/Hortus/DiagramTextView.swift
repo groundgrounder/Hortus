@@ -240,6 +240,19 @@ struct NoteText: NSViewRepresentable {
         #if DEBUG
         private(set) var formatContextQueryCount = 0
         private(set) var lastFormatContextWindowUTF16Length = 0
+        func setDocumentForFormatContextTesting(_ document: NoteDocument) {
+            self.input = NoteText(
+                text: "",
+                path: view?.representedPath ?? "",
+                vault: "",
+                fontSize: 15,
+                service: DiagramService(),
+                core: nil,
+                document: document,
+                remember: { _, _ in }
+            )
+            self.loading = false
+        }
         #endif
         private struct PendingInitialAnchor {
             let location: Int

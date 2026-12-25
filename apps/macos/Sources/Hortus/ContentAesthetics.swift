@@ -621,7 +621,7 @@ struct FrontmatterSummary: Equatable, Sendable {
 
 /// 内联 Mermaid 图右上角专注模式按钮色板（浅/深/高对比度三态语义令牌）。
 enum DiagramFocusButtonTheme {
-    struct VisualStyle {
+    struct VisualStyle: Equatable, Sendable {
         let fill: NSColor
         let border: NSColor
         let borderWidth: CGFloat

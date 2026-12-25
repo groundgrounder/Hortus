@@ -620,10 +620,33 @@ struct M24Tests {
         while editingCoord.styling.applications <= appsBefore, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(15))
         }
-        let updatedBody = try #require(editingCoord.styling.style(0)[.font] as? NSFont)
+        let updatedSourceBody = try #require(editingCoord.styling.style(0)[.font] as? NSFont)
         let updatedCode = try #require(editingCoord.styling.style(SourceStyleMask.inlineCode.rawValue)[.font] as? NSFont)
-        #expect((updatedBody.familyName ?? "").caseInsensitiveCompare("Baskerville") == .orderedSame)
+        // M1 契约：源码模式统一使用单字号等宽代码字体，切回实时预览立即恢复正文比例字体。
+        #expect((updatedSourceBody.familyName ?? "").caseInsensitiveCompare("Monaco") == .orderedSame)
         #expect((updatedCode.familyName ?? "").caseInsensitiveCompare("Monaco") == .orderedSame)
+        #expect((editingView.font?.familyName ?? "").caseInsensitiveCompare("Monaco") == .orderedSame)
+
+        let liveAppsBefore = editingCoord.styling.applications
+        editingCoord.update(NoteText(
+            text: noteContent,
+            path: "sample.md",
+            vault: vault.path,
+            fontSize: 15,
+            service: service,
+            core: core,
+            document: document,
+            sourceMode: false,
+            remember: { _, _ in },
+            bodyFont: "Baskerville",
+            codeFont: "Monaco"
+        ))
+        let liveDeadline = ContinuousClock.now + .seconds(5)
+        while editingCoord.styling.applications <= liveAppsBefore, ContinuousClock.now < liveDeadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let updatedBody = try #require(editingCoord.styling.style(0)[.font] as? NSFont)
+        #expect((updatedBody.familyName ?? "").caseInsensitiveCompare("Baskerville") == .orderedSame)
         #expect((editingView.font?.familyName ?? "").caseInsensitiveCompare("Baskerville") == .orderedSame)
 
         // 切回阅读态并热更新字体
@@ -876,51 +899,55 @@ struct M24Tests {
         // 5. 阅读态伴随纯文本随 codeFont 热生效，且内嵌失败图源码回退使用 codeFont
         let plainReadScroll = DiagramScrollView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
         let plainReadView = DiagramTextView(diagramLayout: true)
-        plainReadView.isReading = true
+        plainReadView.isReading = false
         plainReadView.isEditable = false
-        plainReadView.isRichText = true
+        plainReadView.isRichText = false
         plainReadView.frame = plainReadScroll.bounds
         plainReadScroll.documentView = plainReadView
-        let plainReadCoord = ReadingText.Coordinator()
+        let plainReadCoord = NoteText.EditorCoordinator()
         plainReadCoord.view = plainReadView
-        plainReadView.readingCoordinator = plainReadCoord
+        plainReadView.editingCoordinator = plainReadCoord
         window.contentView = plainReadScroll
         window.layoutIfNeeded()
 
-        plainReadCoord.update(ReadingText(
-            document: tomlDoc,
+        plainReadCoord.update(NoteText(
+            text: tomlDoc.text,
             path: tomlURL.path,
             vault: root.path,
             fontSize: 15,
             service: service,
             core: nil,
-            openSource: { _, _ in },
+            document: tomlDoc,
+            sourceMode: false,
+            readOnlySource: true,
             remember: { _, _ in },
             bodyFont: "Georgia",
             codeFont: "Menlo"
         ))
         let plainReadDeadline1 = ContinuousClock.now + .seconds(5)
-        while (plainReadCoord.pending || plainReadCoord.model == nil), ContinuousClock.now < plainReadDeadline1 {
+        while plainReadCoord.styling.appliedRevision != tomlDoc.revision, ContinuousClock.now < plainReadDeadline1 {
             try await Task.sleep(for: .milliseconds(15))
         }
         let readPlainFont1 = try #require(plainReadView.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
         #expect((readPlainFont1.familyName ?? "").caseInsensitiveCompare("Menlo") == .orderedSame)
 
-        let plainReadRendersBefore = plainReadView.layoutRenderCount
-        plainReadCoord.update(ReadingText(
-            document: tomlDoc,
+        let plainReadAppsBefore = plainReadCoord.styling.applications
+        plainReadCoord.update(NoteText(
+            text: tomlDoc.text,
             path: tomlURL.path,
             vault: root.path,
             fontSize: 15,
             service: service,
             core: nil,
-            openSource: { _, _ in },
+            document: tomlDoc,
+            sourceMode: false,
+            readOnlySource: true,
             remember: { _, _ in },
             bodyFont: "Georgia",
             codeFont: "Monaco"
         ))
         let plainReadDeadline2 = ContinuousClock.now + .seconds(5)
-        while plainReadView.layoutRenderCount <= plainReadRendersBefore, ContinuousClock.now < plainReadDeadline2 {
+        while plainReadCoord.styling.applications <= plainReadAppsBefore, ContinuousClock.now < plainReadDeadline2 {
             try await Task.sleep(for: .milliseconds(15))
         }
         let readPlainFont2 = try #require(plainReadView.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)

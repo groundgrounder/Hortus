@@ -178,24 +178,38 @@ struct M19bTests {
         await fixture.close()
     }
 
-    // 模拟 macOS 27 标题栏 / 工具栏祖先容器，用于验证 ToolbarFocusGuard 祖先链识别。
-    private final class MockNSTitlebarContainerView: NSView {}
-    private final class MockNSToolbarView: NSView {}
+    // 轻量真实 NSToolbar 代理，供验证 ToolbarFocusGuard 基于已注册工具栏项的归属判定（无私有类名嗅探）。
+    @MainActor
+    private final class MockToolbarDelegate: NSObject, NSToolbarDelegate {
+        let itemID = NSToolbarItem.Identifier("mock-sidebar-toggle")
+        let button: NSButton
+        init(button: NSButton) {
+            self.button = button
+            super.init()
+        }
+        func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [itemID] }
+        func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [itemID] }
+        func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+            guard itemIdentifier == itemID else { return nil }
+            let item = NSToolbarItem(itemIdentifier: itemID)
+            item.view = button
+            return item
+        }
+    }
 
     @Test func toolbarFocusGuardClearsMacOS27TitlebarToolbarAndSettingsDefaultRingsWhilePreservingKeyboardNav() async throws {
-        // 1. macOS 27 标题栏/工具栏祖先链与鼠标点击防滞留
+        // 1. 真实 NSToolbar 注册项与鼠标点击防滞留
         let fixture = try EditingTests.Fixture("# Focus\n\nBody.\n")
         try await fixture.ready()
         let window = fixture.window
-        let contentView = try #require(window.contentView)
 
-        let titlebarContainer = MockNSTitlebarContainerView(frame: NSRect(x: 0, y: 0, width: 120, height: 32))
-        let toolbarView = MockNSToolbarView(frame: NSRect(x: 0, y: 0, width: 120, height: 32))
         let sidebarToggle = NSButton(title: "", target: nil, action: nil)
         sidebarToggle.frame = NSRect(x: 8, y: 4, width: 28, height: 24)
-        toolbarView.addSubview(sidebarToggle)
-        titlebarContainer.addSubview(toolbarView)
-        contentView.addSubview(titlebarContainer)
+        let toolbarDelegate = MockToolbarDelegate(button: sidebarToggle)
+        let toolbar = NSToolbar(identifier: "mock-focus-guard-toolbar")
+        toolbar.delegate = toolbarDelegate
+        window.toolbar = toolbar
+        window.layoutIfNeeded()
 
         var simulatedEvent: NSEvent? = nil
         let mainGuard = ToolbarFocusGuard(window: window, mode: .mainWindow, currentEventProvider: { simulatedEvent })

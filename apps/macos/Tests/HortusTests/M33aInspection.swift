@@ -73,7 +73,7 @@ enum M33aInspection {
         return false
     }
 
-    static func measure(_ window: NSWindow, layout: Layout) -> [String: Any] {
+    static func measure(_ window: NSWindow, layout: Hortus.Layout) -> [String: Any] {
         measureWindow(window, layout: layout, standalone: nil)
     }
 
@@ -83,7 +83,7 @@ enum M33aInspection {
 
     private static func measureWindow(
         _ window: NSWindow,
-        layout: Layout?,
+        layout: Hortus.Layout?,
         standalone: StandaloneDocumentController?
     ) -> [String: Any] {
         func descendants(_ view: NSView) -> [NSView] {

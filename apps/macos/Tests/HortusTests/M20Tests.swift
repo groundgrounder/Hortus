@@ -22,7 +22,7 @@ struct M20Tests {
         let window: NSWindow
         let readingScroll: DiagramScrollView
         let readingView: DiagramTextView
-        let readingCoordinator = ReadingText.Coordinator()
+        let readingCoordinator = NoteText.EditorCoordinator()
         var editingScroll: DiagramScrollView?
         var editingView: DiagramTextView?
         var editingCoordinator: NoteText.EditorCoordinator?
@@ -87,11 +87,11 @@ struct M20Tests {
             readingScroll.contentView.postsBoundsChangedNotifications = true
 
             readingView = DiagramTextView(diagramLayout: true)
-            readingView.isReading = true
+            readingView.isReading = false
             readingView.suppressSuperMouseDownForTesting = true
             readingView.isEditable = false
             readingView.isSelectable = true
-            readingView.isRichText = true
+            readingView.isRichText = false
             readingView.drawsBackground = false
             readingView.usesFindBar = true
             readingView.allowsUndo = false
@@ -104,23 +104,24 @@ struct M20Tests {
             readingView.frame = NSRect(origin: .zero, size: windowSize)
             readingScroll.documentView = readingView
             readingCoordinator.view = readingView
-            readingView.readingCoordinator = readingCoordinator
+            readingView.editingCoordinator = readingCoordinator
             window.contentView = readingScroll
             window.layoutIfNeeded()
         }
 
         func startReading() async throws {
-            let input = ReadingText(
-                document: document,
+            let input = NoteText(
+                text: document.text,
                 path: path,
                 vault: vault.path,
                 fontSize: 15,
                 service: service,
                 core: core,
-                openSource: { [weak self] start, length in
-                    guard let self else { return }
-                    self.workspace.switchToEditing(document: self.document, anchor: start, selectionLength: length)
-                },
+                document: document,
+                sourceMode: false,
+                readOnlySource: true,
+                remember: { _, _ in },
+                knowledgeHandle: context.handle,
                 openSourceEntry: { [weak self] start, length, viewportOffset, entryTarget in
                     guard let self else { return }
                     self.workspace.switchToEditing(
@@ -130,9 +131,7 @@ struct M20Tests {
                         viewportOffset: viewportOffset,
                         entryTarget: entryTarget
                     )
-                },
-                remember: { _, _ in },
-                knowledgeHandle: context.handle
+                }
             )
             readingCoordinator.update(input)
             for _ in 0..<400 {
@@ -140,9 +139,8 @@ struct M20Tests {
                 readingScroll.layoutSubtreeIfNeeded()
                 readingView.layoutSubtreeIfNeeded()
                 readingView.displayIfNeeded()
-                if !readingCoordinator.pending
-                    && readingCoordinator.model?.revision == document.revision
-                    && readingView.hasSettledContentWidth
+                if readingCoordinator.styling.appliedRevision == document.revision
+                    && !readingCoordinator.hasPendingInitialAnchor
                     && !readingView.diagramPending {
                     return
                 }
@@ -513,7 +511,7 @@ struct M20Tests {
             clickCount: 2,
             pressure: 1.0
         ))
-        #expect(harness.readingCoordinator.handleDoubleClick(dblClick))
+        #expect(harness.readingCoordinator.handleReadOnlySourceDoubleClick(dblClick))
 
         let editView = try await harness.mountEditing()
         let editCoordinator = try #require(harness.editingCoordinator)

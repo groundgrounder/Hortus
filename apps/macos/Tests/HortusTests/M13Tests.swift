@@ -939,9 +939,9 @@ struct M13Tests {
         let (editing, window, focus) = try await makeFocusHost()
         defer { window.close() }
 
-        // 1. 画布全屏铺满，悬浮控制条为居中玻璃胶囊（非全宽黑条）。
+        // 1. 画布全屏铺满，悬浮控制条为居中原生液态玻璃胶囊（非全宽黑条）。
         #expect(focus.canvas.frame == focus.bounds)
-        #expect(focus.inspectionBarVisualEffectView.material == .popover)
+        #expect(focus.inspectionBarFloatingView.glassView.style == .regular)
         #expect(focus.inspectionBarFrame.width < focus.bounds.width - 100)
         #expect(focus.inspectionBarFrame.minY >= focus.inspectionTopInset)
         #expect(!(focus.inspectionPinButton.accessibilityLabel() ?? "").isEmpty)
