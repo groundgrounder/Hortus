@@ -34,8 +34,10 @@ impl SettingsDialog {
                 flag.store(true, Ordering::Release);
             }
             st.conn_test_gen = st.conn_test_gen.wrapping_add(1);
+            st.probe_gen = st.probe_gen.wrapping_add(1);
             st.conn_testing = false;
             st.conn_result = None;
+            st.last_probe = None;
         }
         Self::sync_conn_test_ui(inner);
     }
@@ -341,15 +343,23 @@ impl SettingsDialog {
 
     pub(super) fn discover_protocol_agents_async(inner: &Rc<SettingsInner>) {
         let weak = Rc::downgrade(inner);
-        let (core, login_path) = {
-            let st = inner.state.borrow();
-            (Arc::clone(&st.services.core), st.login_path.clone())
+        let (core, login_path, discover_gen) = {
+            let mut st = inner.state.borrow_mut();
+            st.discover_gen = st.discover_gen.wrapping_add(1);
+            (
+                Arc::clone(&st.services.core),
+                st.login_path.clone(),
+                st.discover_gen,
+            )
         };
         glib::MainContext::default().spawn_local(async move {
             let agents = gio::spawn_blocking(move || core.discover_protocol_agents(login_path))
                 .await
                 .unwrap_or_default();
             let Some(this) = weak.upgrade() else { return };
+            if this.state.borrow().discover_gen != discover_gen {
+                return;
+            }
             this.state.borrow_mut().discovered = agents.into_iter().map(Arc::new).collect();
             Self::render_discovered_agents_current(&this);
         });
@@ -403,28 +413,29 @@ impl SettingsDialog {
     }
 
     pub(super) fn probe_agent_async(inner: &Rc<SettingsInner>) {
-        let (core, login_path, p_gen, is_cli_selected) = {
+        let (core, login_path, p_gen, target_profile_id) = {
             let mut st = inner.state.borrow_mut();
             if st.suppress_probe {
                 return;
             }
             st.probe_gen = st.probe_gen.wrapping_add(1);
-            let is_cli = st
+            let cli_id = st
                 .selected_profile
                 .and_then(|idx| st.profiles.get(idx))
-                .is_some_and(|p| !p.is_api());
+                .filter(|p| !p.is_api())
+                .map(|p| p.id().to_string());
             (
                 Arc::clone(&st.services.core),
                 st.login_path.clone(),
                 st.probe_gen,
-                is_cli,
+                cli_id,
             )
         };
-        if !is_cli_selected {
+        let Some(target_profile_id) = target_profile_id else {
             inner.probe_row.set_visible(false);
             inner.state.borrow_mut().last_probe = None;
             return;
-        }
+        };
         let command = inner.command_entry.text().to_string();
         let args = parse_arguments(&inner.args_entry.text());
         let adapter =
@@ -439,8 +450,15 @@ impl SettingsDialog {
             let (Some(this), Some(status)) = (weak.upgrade(), status) else {
                 return;
             };
-            if this.state.borrow().probe_gen != p_gen {
-                return;
+            {
+                let st = this.state.borrow();
+                let still_matching_cli = st
+                    .selected_profile
+                    .and_then(|idx| st.profiles.get(idx))
+                    .is_some_and(|p| !p.is_api() && p.id() == target_profile_id);
+                if st.probe_gen != p_gen || !still_matching_cli {
+                    return;
+                }
             }
             let status_arc = Arc::new(AgentProbeInfo {
                 available: status.available,

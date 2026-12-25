@@ -7,7 +7,7 @@ use super::widgets::{
 };
 use super::{
     AgentPanel, COMPACT_PERMISSION_WIDTH, MODEL_SEARCH_THRESHOLD, ModelMenuEntry,
-    NARROW_MERGE_CONTROLS_WIDTH, model_option_label, model_provider_prefix,
+    NARROW_MERGE_CONTROLS_WIDTH, RetryAction, model_option_label, model_provider_prefix,
     raw_thought_level_label,
 };
 use crate::agent::api_session_bridge::{
@@ -28,8 +28,7 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{PermissionMode, SessionControls};
-use hortus_config::ApiAgentProfile;
-use hortus_ffi::{ApiRequestCancellation, CoreError};
+use hortus_ffi::ApiRequestCancellation;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -125,8 +124,6 @@ impl AgentPanel {
             self.resume_bound(profile, false);
         } else if let Some(local_id) = prepared {
             self.start_panel_session_actor(profile, SessionStartMode::Start { local_id, title });
-        } else if let PanelProfile::Cli(cli) = profile {
-            self.start_session_actor(cli, SessionStartMode::Preconnect);
         }
     }
 
@@ -280,10 +277,12 @@ impl AgentPanel {
                 saved_choices.model.as_deref(),
                 saved_choices.thought.as_deref(),
             );
-            if let (Some(core), Some(h)) = (&st.core, &st.persistence) {
-                h.save_preferences(core.clone(), api.id.clone(), saved_choices);
-            }
+            let core_opt = st.core.clone();
             drop(st);
+            if let Some(core) = core_opt {
+                let persistence = self.ensure_persistence();
+                persistence.save_preferences(core, api.id.clone(), saved_choices);
+            }
             self.sync_controls_ui();
             return;
         }
@@ -322,14 +321,24 @@ impl AgentPanel {
             let mut st = self.inner.state.borrow_mut();
             let cached = st.api_models_cache.as_ref().and_then(|c| c.models(&api.id));
             let idle_choice = st.api_idle_choices.get(&api.id).cloned();
+            let same_live_profile = st.active_client.is_some()
+                && st.active_session_profile_id.as_deref() == Some(api.id.as_str());
             let cur_model = idle_choice
                 .as_ref()
                 .and_then(|c| c.model.clone())
-                .or_else(|| st.session_controls.current_model_id.clone());
+                .or_else(|| {
+                    same_live_profile
+                        .then(|| st.session_controls.current_model_id.clone())
+                        .flatten()
+                });
             let cur_effort = idle_choice
                 .as_ref()
                 .and_then(|c| c.thought.clone())
-                .or_else(|| st.session_controls.current_thought_level_id.clone());
+                .or_else(|| {
+                    same_live_profile
+                        .then(|| st.session_controls.current_thought_level_id.clone())
+                        .flatten()
+                });
             st.session_controls = build_api_session_controls(
                 &api,
                 cached.as_deref(),
@@ -340,6 +349,77 @@ impl AgentPanel {
         self.sync_controls_ui();
     }
 
+    /// 后台回读 `ui_prefs` 中已持久化的 API 配置档模型与思考强度偏好，回填至空闲控件。
+    pub(super) fn load_api_idle_preferences_async(&self) {
+        let (core, api_ids, persistence, load_gen) = {
+            let mut st = self.inner.state.borrow_mut();
+            let Some(core) = st.core.clone() else {
+                return;
+            };
+            let api_ids: Vec<String> = st
+                .profiles
+                .iter()
+                .filter_map(|p| match p {
+                    PanelProfile::Api(api) => Some(api.id.clone()),
+                    PanelProfile::Cli(_) => None,
+                })
+                .collect();
+            if api_ids.is_empty() {
+                return;
+            }
+            st.api_prefs_load_gen = st.api_prefs_load_gen.wrapping_add(1);
+            (core, api_ids, st.persistence.clone(), st.api_prefs_load_gen)
+        };
+        let weak = Rc::downgrade(&self.inner);
+        glib::MainContext::default().spawn_local(async move {
+            let loaded = gio::spawn_blocking(move || {
+                if let Some(p) = persistence {
+                    p.flush_sync();
+                }
+                let Some(path) = crate::services::ui_prefs::linux_prefs_path_with_core(&core)
+                else {
+                    return HashMap::new();
+                };
+                let mut map = HashMap::new();
+                for id in api_ids {
+                    let choices = crate::services::ui_prefs::load_agent_choices(&path, &id);
+                    if choices.model.is_some() || choices.thought.is_some() {
+                        map.insert(id, choices);
+                    }
+                }
+                map
+            })
+            .await
+            .unwrap_or_default();
+
+            if loaded.is_empty() {
+                return;
+            }
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let this = AgentPanel { inner };
+            let should_refresh = {
+                let mut st = this.inner.state.borrow_mut();
+                if st.api_prefs_load_gen != load_gen {
+                    return;
+                }
+                for (id, choices) in loaded {
+                    st.api_idle_choices.entry(id).or_insert(choices);
+                }
+                st.active_client.is_none()
+                    && st
+                        .selected_profile_id
+                        .as_deref()
+                        .and_then(|id| st.profiles.iter().find(|p| p.id() == id))
+                        .is_some_and(PanelProfile::is_api)
+            };
+            if should_refresh {
+                this.refresh_api_models_controls();
+            }
+        });
+    }
+
     pub(super) fn cancel_api_models_refreshes(&self, clear_cache_for: Option<&str>) {
         let (refresh_changed, cache_to_clear) = {
             let mut st = self.inner.state.borrow_mut();
@@ -348,11 +428,6 @@ impl AgentPanel {
             }
             st.api_models_refresh_gen = st.api_models_refresh_gen.wrapping_add(1);
             let was_refreshing = std::mem::replace(&mut st.api_models_refreshing, false);
-
-            if let Some(cancel) = st.silent_api_models_cancel.take() {
-                cancel.cancel();
-            }
-            st.silent_api_models_gen = st.silent_api_models_gen.wrapping_add(1);
 
             let cache = if let Some(pid) = clear_cache_for {
                 st.api_models_cache.clone().map(|c| (c, pid.to_string()))
@@ -445,20 +520,6 @@ impl AgentPanel {
             self.show_error_banner(tr(Key::SettingsApiKeyReadFailed));
             return;
         };
-        let api_key = match resolve_api_key_for_request(&api, secrets.as_ref()) {
-            Ok(k) => k,
-            Err(key) => {
-                self.show_error_banner(tr(key));
-                return;
-            }
-        };
-        let config = match build_api_connection_config(&api, api_key, &login_proxy_env) {
-            Ok(cfg) => cfg,
-            Err(key) => {
-                self.show_error_banner(tr(key));
-                return;
-            }
-        };
 
         let cancel = ApiRequestCancellation::new();
         let (gen_id, profile_id) = {
@@ -473,16 +534,29 @@ impl AgentPanel {
         let weak = Rc::downgrade(&self.inner);
         glib::MainContext::default().spawn_local(async move {
             let cancel_bg = Arc::clone(&cancel);
-            let outcome = gio::spawn_blocking(move || {
-                let runtime = factory.build()?;
-                runtime.list_api_models(config, cancel_bg)
+            let outcome: Result<Vec<String>, (Key, bool)> = gio::spawn_blocking(move || {
+                let api_key =
+                    resolve_api_key_for_request(&api, secrets.as_ref()).map_err(|k| (k, false))?;
+                let config = build_api_connection_config(&api, api_key, &login_proxy_env)
+                    .map_err(|k| (k, false))?;
+                let runtime = factory.build().map_err(|err| {
+                    let code = err.to_string();
+                    (
+                        localize_api_error_key(&code),
+                        is_retryable_api_error_code(&code),
+                    )
+                })?;
+                let res = runtime.list_api_models(config, cancel_bg).map_err(|err| {
+                    let code = err.to_string();
+                    (
+                        localize_api_error_key(&code),
+                        is_retryable_api_error_code(&code),
+                    )
+                })?;
+                Ok(res.models)
             })
             .await
-            .unwrap_or_else(|_| {
-                Err(CoreError::Failure {
-                    kind: "agent.network_error".into(),
-                })
-            });
+            .unwrap_or_else(|_| Err((Key::AgentApiErrNetworkError, true)));
 
             let Some(inner) = weak.upgrade() else {
                 return;
@@ -502,96 +576,22 @@ impl AgentPanel {
                 return;
             }
             match outcome {
-                Ok(res) if !res.models.is_empty() => {
-                    this.apply_fetched_api_models(&profile_id, res.models);
+                Ok(models) if !models.is_empty() => {
+                    this.clear_error_banner();
+                    this.apply_fetched_api_models(&profile_id, models);
                 }
                 Ok(_) => {
                     this.sync_controls_ui();
                 }
-                Err(err) => {
-                    let code = err.to_string();
-                    this.show_error_banner_with_retry(
-                        tr(localize_api_error_key(&code)),
-                        is_retryable_api_error_code(&code),
-                    );
+                Err((err_key, retryable)) => {
+                    let action = if retryable {
+                        RetryAction::RefreshApiModels
+                    } else {
+                        RetryAction::None
+                    };
+                    this.show_error_banner_with_action(tr(err_key), action);
                     this.sync_controls_ui();
                 }
-            }
-        });
-    }
-
-    /// API 会话首轮完成后静默拉取一次模型列表，失败静默忽略，仅非空更新缓存与控件。
-    pub(super) fn maybe_start_silent_api_models_refresh(
-        &self,
-        api: &ApiAgentProfile,
-        session_id: &str,
-    ) {
-        let (secrets, login_proxy_env, factory, cancel, gen_id) = {
-            let mut st = self.inner.state.borrow_mut();
-            if !st.silent_api_models_refresh_enabled
-                || st.api_models_refresh_cancel.is_some()
-                || st.silent_api_models_cancel.is_some()
-                || st.silent_refreshed_session_ids.contains(session_id)
-            {
-                return;
-            }
-            let Some(secrets) = st.api_secrets.clone() else {
-                return;
-            };
-            st.silent_refreshed_session_ids
-                .insert(session_id.to_string());
-            let cancel = ApiRequestCancellation::new();
-            st.silent_api_models_gen = st.silent_api_models_gen.wrapping_add(1);
-            st.silent_api_models_cancel = Some(Arc::clone(&cancel));
-            (
-                secrets,
-                st.login_proxy_env.clone(),
-                Arc::clone(&st.api_runtime_factory),
-                cancel,
-                st.silent_api_models_gen,
-            )
-        };
-        let Ok(api_key) = resolve_api_key_for_request(api, secrets.as_ref()) else {
-            let mut st = self.inner.state.borrow_mut();
-            if st.silent_api_models_gen == gen_id {
-                st.silent_api_models_cancel = None;
-            }
-            return;
-        };
-        let Ok(config) = build_api_connection_config(api, api_key, &login_proxy_env) else {
-            let mut st = self.inner.state.borrow_mut();
-            if st.silent_api_models_gen == gen_id {
-                st.silent_api_models_cancel = None;
-            }
-            return;
-        };
-        let profile_id = api.id.clone();
-        let weak = Rc::downgrade(&self.inner);
-        glib::MainContext::default().spawn_local(async move {
-            let cancel_bg = Arc::clone(&cancel);
-            let outcome = gio::spawn_blocking(move || {
-                let runtime = factory.build()?;
-                runtime.list_api_models(config, cancel_bg)
-            })
-            .await;
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            let this = AgentPanel { inner };
-            let is_current = {
-                let mut st = this.inner.state.borrow_mut();
-                if st.silent_api_models_gen != gen_id {
-                    false
-                } else {
-                    st.silent_api_models_cancel = None;
-                    true
-                }
-            };
-            if is_current
-                && let Ok(Ok(res)) = outcome
-                && !res.models.is_empty()
-            {
-                this.apply_fetched_api_models(&profile_id, res.models);
             }
         });
     }
@@ -695,9 +695,7 @@ impl AgentPanel {
         };
         let is_connecting = matches!(
             phase,
-            PanelSessionPhase::Preconnecting
-                | PanelSessionPhase::Connecting
-                | PanelSessionPhase::Snapshotting
+            PanelSessionPhase::Connecting | PanelSessionPhase::Snapshotting
         );
 
         let (model_text, model_muted, model_tip) = if let Some(ref name) = model_display {

@@ -330,15 +330,6 @@ impl MockPeer {
         panic!("timed out waiting for outbound response id={expected_id}");
     }
 
-    fn method_count(&self, method: &str) -> usize {
-        self.received_methods
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|m| m.as_str() == method)
-            .count()
-    }
-
     fn drain_outbound(&self) {
         while let Ok(msg) = self.outbound.try_recv() {
             if let Some(m) = msg["method"].as_str() {
@@ -637,12 +628,12 @@ fn close_window_zero_leaks(win: HortusWindow) {
     );
 }
 
-// ── A1：面板可见自动预连接（0 快照）、预连接意外审批自动拒绝、首条消息快照硬闸门与代理兜底 ──
+// ── A1：首条消息快照硬闸门（快照前零子进程启动）、失败还原草稿与代理兜底 ──
 
 #[test]
-fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy_fallback() {
+fn l29b_a1_snapshot_hard_gate_zero_idle_spawns_and_proxy_fallback() {
     run_on_gtk_test_thread(
-        "l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy_fallback",
+        "l29b_a1_snapshot_hard_gate_zero_idle_spawns_and_proxy_fallback",
         || {
             run_app("org.hortus.test.L29bA1", |app| {
                 let tmp = tempfile::tempdir().unwrap();
@@ -652,26 +643,13 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                 std::fs::create_dir_all(&vault_dir).unwrap();
                 std::fs::write(vault_dir.join("Note.md"), "# Note\nInitial content\n").unwrap();
 
-                let (codex_t, codex_peer) = make_mock(MockSpec::Codex {
-                    thread_id: "codex-pre-1".into(),
-                    initial_model: "gpt-5.3-codex".into(),
-                    initial_effort: Some("high".into()),
-                    models_payload: sample_codex_models_payload(),
-                    fail_init: false,
-                });
-                let (acp_t1, acp_peer1) = make_mock(MockSpec::Acp {
-                    session_id: "acp-pre-1".into(),
+                let (acp_t, acp_peer) = make_mock(MockSpec::Acp {
+                    session_id: "acp-gate-1".into(),
                     config_options: sample_acp_config_options(),
                     replay_updates: Vec::new(),
                     fail_init: false,
                 });
-                let (acp_t2, acp_peer2) = make_mock(MockSpec::Acp {
-                    session_id: "acp-pre-2".into(),
-                    config_options: sample_acp_config_options(),
-                    replay_updates: Vec::new(),
-                    fail_init: false,
-                });
-                let factory = ScriptedRuntimeFactory::new([codex_t, acp_t1, acp_t2]);
+                let factory = ScriptedRuntimeFactory::new([acp_t]);
 
                 let mut proxy_env = BTreeMap::new();
                 proxy_env.insert("HTTPS_PROXY".into(), "http://127.0.0.1:17890".into());
@@ -681,7 +659,6 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                 let (core, win) = open_agent_test_window(
                     app,
                     AgentWindowConfig {
-                        auto_preconnect: true,
                         factory: Some(factory.clone()),
                         login_proxy_env: proxy_env.clone(),
                         ..AgentWindowConfig::new(
@@ -697,16 +674,14 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                     },
                 );
 
-                // 1. 显示 Agent 面板自动触发后台预连接，拉取模型与思考档位，且 0 快照。
+                // 1. 打开面板、切配置档与新建会话在未拍快照前严格 0 次启动外部 CLI 进程、0 快照。
                 win.inner.activate_static_tool(StaticToolKind::Agent);
-                assert!(
-                    pump_until(4000, || {
-                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
-                            && win.inner.panels().agent_panel.model_label_text() == "gpt-5.3-codex"
-                            && win.inner.panels().agent_panel.thought_label_text() == "high"
-                    }),
-                    "auto-preconnect must converge to Ready and populate model + thought controls"
+                pump_ms(120);
+                assert_eq!(
+                    win.inner.panels().agent_panel.phase(),
+                    PanelSessionPhase::Idle
                 );
+                assert_eq!(factory.spawn_count(), 0);
                 assert!(!win.inner.panels().agent_panel.has_active_turn());
                 assert!(!win.inner.panels().agent_panel.can_cancel_with_escape());
                 assert!(
@@ -717,22 +692,65 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                         .has_css_class("destructive-action")
                 );
 
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .profile_combo()
+                    .set_selected(1);
+                pump_ms(80);
+                win.inner.panels().agent_panel.new_session();
+                pump_ms(80);
+                assert_eq!(factory.spawn_count(), 0);
                 let vault_str = vault_dir.to_string_lossy().into_owned();
                 assert_eq!(
                     core.list_agent_sessions_full(Some(vault_str.clone()))
                         .unwrap()
                         .len(),
-                    0,
-                    "auto-preconnect must create 0 snapshots"
-                );
-                assert_eq!(
-                    core.list_agent_sessions_detail(Some(vault_str.clone()))
-                        .unwrap()
-                        .len(),
                     0
                 );
 
-                // 校验 ProxyPolicy::Follow 下 login_proxy_env 兜底注入（不覆盖当前进程已有变量，补齐进程缺失变量）。
+                // 2. 首条消息发送前快照硬闸门：快照失败时 0 次启动进程且保留输入草稿。
+                let sessions_blocker = data_dir.join("agent-sessions");
+                std::fs::write(&sessions_blocker, "block-directory-creation").unwrap();
+
+                win.inner
+                    .panels()
+                    .agent_panel
+                    .input_view()
+                    .buffer()
+                    .set_text("First prompt under hard gate");
+                win.inner.panels().agent_panel.submit_from_composer();
+
+                assert!(
+                    pump_until(3000, || {
+                        win.inner.panels().agent_panel.error_banner_visible()
+                            && win.inner.panels().agent_panel.phase() == PanelSessionPhase::Failed
+                    }),
+                    "snapshot failure must show error and converge to Failed"
+                );
+                pump_ms(120);
+                assert_eq!(
+                    factory.spawn_count(),
+                    0,
+                    "CLI process must NEVER spawn when snapshot hard gate fails"
+                );
+                let buf = win.inner.panels().agent_panel.input_view().buffer();
+                let (s, e) = buf.bounds();
+                assert_eq!(
+                    buf.text(&s, &e, true).as_str(),
+                    "First prompt under hard gate",
+                    "composer draft must be restored on snapshot failure"
+                );
+                assert!(
+                    win.inner.panels().agent_panel.user_card_texts().is_empty(),
+                    "optimistic user card must be rolled back on snapshot failure"
+                );
+
+                // 3. 解除快照阻塞后重发：先落盘快照并绑定 profile_id+title，再启动 CLI 并校验 ProxyPolicy::Follow 兜底。
+                std::fs::remove_file(&sessions_blocker).unwrap();
+                win.inner.panels().agent_panel.submit_from_composer();
+                let prompt_req = acp_peer.expect_call("session/prompt");
+                assert_eq!(factory.spawn_count(), 1);
                 let cfgs = factory.captured_configs();
                 assert_eq!(cfgs.len(), 1);
                 assert!(matches!(cfgs[0].proxy, ProxyPolicy::Follow));
@@ -754,118 +772,6 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                         );
                     }
                 }
-
-                // 2. 纯预连接期收到意外审批请求：自动拒绝、绝不渲染审批卡片、不进入 AwaitingApproval。
-                codex_peer.drain_outbound();
-                codex_peer.send(json!({
-                    "id": "pre-appr-1",
-                    "method": "item/commandExecution/requestApproval",
-                    "params": {
-                        "threadId": "codex-pre-1",
-                        "turnId": "t-pre",
-                        "itemId": "i-pre",
-                        "reason": "Unexpected preconnect command"
-                    }
-                }));
-                let auto_reply = codex_peer.expect_response_id(&json!("pre-appr-1"), 3000);
-                assert_eq!(auto_reply["result"]["decision"], json!("decline"));
-                pump_ms(120);
-                assert!(
-                    win.inner.panels().agent_panel.approval_cards().is_empty(),
-                    "unexpected approval during preconnect must not render any approval card"
-                );
-                assert_eq!(
-                    win.inner.panels().agent_panel.phase(),
-                    PanelSessionPhase::Ready
-                );
-
-                // 3. 切配置档与点新建会话：自动预连接新配置档，仍维持 0 快照。
-                win.inner
-                    .panels()
-                    .agent_panel
-                    .profile_combo()
-                    .set_selected(1);
-                assert!(
-                    pump_until(4000, || {
-                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
-                            && win.inner.panels().agent_panel.model_label_text()
-                                == "Claude Opus 4.6"
-                            && win.inner.panels().agent_panel.thought_label_text() == "High"
-                    }),
-                    "switching profile while idle must auto-preconnect the new profile"
-                );
-                assert_eq!(
-                    core.list_agent_sessions_full(Some(vault_str.clone()))
-                        .unwrap()
-                        .len(),
-                    0
-                );
-                assert!(pump_until(2000, || codex_peer.shutdown_count() >= 1));
-
-                win.inner.panels().agent_panel.new_session();
-                assert!(
-                    pump_until(4000, || {
-                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
-                            && factory.spawn_count() == 3
-                    }),
-                    "new_session must preconnect cleanly with 0 snapshots"
-                );
-                assert!(pump_until(2000, || acp_peer1.shutdown_count() >= 1));
-                assert_eq!(
-                    core.list_agent_sessions_full(Some(vault_str.clone()))
-                        .unwrap()
-                        .len(),
-                    0
-                );
-
-                // 4. 首条消息发送前快照硬闸门：快照失败时 0 条 prompt 发往远端且保留输入草稿。
-                let sessions_blocker = data_dir.join("agent-sessions");
-                std::fs::write(&sessions_blocker, "block-directory-creation").unwrap();
-                acp_peer2.drain_outbound();
-
-                win.inner
-                    .panels()
-                    .agent_panel
-                    .input_view()
-                    .buffer()
-                    .set_text("First prompt under hard gate");
-                win.inner.panels().agent_panel.submit_from_composer();
-
-                assert!(
-                    pump_until(3000, || {
-                        win.inner.panels().agent_panel.error_banner_visible()
-                            && win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
-                    }),
-                    "snapshot failure on preconnected handle must show error and stay Ready"
-                );
-                pump_ms(120);
-                acp_peer2.drain_outbound();
-                assert_eq!(
-                    acp_peer2.method_count("session/prompt"),
-                    0,
-                    "session/prompt must NEVER be sent when snapshot hard gate fails"
-                );
-                let buf = win.inner.panels().agent_panel.input_view().buffer();
-                let (s, e) = buf.bounds();
-                assert_eq!(
-                    buf.text(&s, &e, true).as_str(),
-                    "First prompt under hard gate",
-                    "composer draft must be restored on snapshot failure"
-                );
-                assert!(
-                    win.inner.panels().agent_panel.user_card_texts().is_empty(),
-                    "optimistic user card must be rolled back on snapshot failure"
-                );
-
-                // 解除快照阻塞后重发：同一预连接句柄先落盘快照并绑定 profile_id+title，再发 session/prompt。
-                std::fs::remove_file(&sessions_blocker).unwrap();
-                win.inner.panels().agent_panel.submit_from_composer();
-                let prompt_req = acp_peer2.expect_call("session/prompt");
-                assert_eq!(
-                    factory.spawn_count(),
-                    3,
-                    "must reuse existing preconnected handle without respawning"
-                );
                 let details = core
                     .list_agent_sessions_detail(Some(vault_str.clone()))
                     .unwrap();
@@ -876,8 +782,8 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                     Some("First prompt under hard gate")
                 );
 
-                acp_peer2.acp_text("Hard gate passed cleanly.");
-                acp_peer2.acp_finish(&prompt_req, "claude-opus-4-6", 120, 40);
+                acp_peer.acp_text("Hard gate passed cleanly.");
+                acp_peer.acp_finish(&prompt_req, "claude-opus-4-6", 120, 40);
                 assert!(pump_until(3000, || {
                     win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
                         && win
@@ -918,7 +824,7 @@ fn l29b_a2_frameless_model_thought_controls_attach_menu_and_narrow_breakpoints()
                     models_payload: sample_codex_models_payload(),
                     fail_init: false,
                 });
-                let (acp_t, _acp_peer) = make_mock(MockSpec::Acp {
+                let (acp_t, acp_peer) = make_mock(MockSpec::Acp {
                     session_id: "acp-a2".into(),
                     config_options: sample_acp_config_options(),
                     replay_updates: Vec::new(),
@@ -940,7 +846,6 @@ fn l29b_a2_frameless_model_thought_controls_attach_menu_and_narrow_breakpoints()
                 let (_core, win) = open_agent_test_window(
                     app,
                     AgentWindowConfig {
-                        auto_preconnect: true,
                         factory: Some(factory),
                         ..AgentWindowConfig::new(
                             &cfg_dir,
@@ -965,21 +870,21 @@ fn l29b_a2_frameless_model_thought_controls_attach_menu_and_narrow_breakpoints()
                         .is_some_and(|t| t.source_loaded)
                 }));
                 win.inner.activate_static_tool(StaticToolKind::Agent);
+                let panel = &win.inner.panels().agent_panel;
+
+                // 先完成一轮真实快照建链，再验证 Codex 控件列表与窄栏断点。
+                assert!(panel.submit_prompt_text("Warmup codex controls".into()));
+                let warm_req = codex_peer.expect_call("turn/start");
+                codex_peer.codex_ack_turn(&warm_req, "t-warm");
+                codex_peer.codex_finish("t-warm", "completed");
 
                 assert!(
                     pump_until(4000, || {
-                        win.inner.panels().agent_panel.phase() == PanelSessionPhase::Ready
-                            && !win
-                                .inner
-                                .panels()
-                                .agent_panel
-                                .session_controls()
-                                .models
-                                .is_empty()
+                        panel.phase() == PanelSessionPhase::Ready
+                            && !panel.session_controls().models.is_empty()
                     }),
                     "Codex model/list must populate session_controls"
                 );
-                let panel = &win.inner.panels().agent_panel;
 
                 // 1. 引擎原名 100% 透传，绝不翻译。
                 assert_eq!(panel.model_label_text(), "gpt-5.3-codex");
@@ -1094,11 +999,12 @@ fn l29b_a2_frameless_model_thought_controls_attach_menu_and_narrow_breakpoints()
                 assert!(combined_items.contains(&"gpt-5.3-codex".to_string()));
                 assert!(combined_items.contains(&"xhigh".to_string()));
 
-                // 5. 切 ACP 配置档并验证 ACP 原名档位（Low/Medium/High/Max）与实测侧栏缩放无 Gtk-WARNING。
-                panel.set_auto_preconnect_enabled(false);
+                // 5. 切 ACP 配置档并发起真实会话验证 ACP 原名档位（Low/Medium/High/Max）与实测侧栏缩放无 Gtk-WARNING。
                 panel.new_session();
-                panel.set_auto_preconnect_enabled(true);
                 panel.profile_combo().set_selected(1);
+                assert!(panel.submit_prompt_text("Warmup ACP controls".into()));
+                let acp_req = acp_peer.expect_call("session/prompt");
+                acp_peer.acp_finish(&acp_req, "claude-opus-4-6", 10, 5);
                 assert!(pump_until(4000, || {
                     panel.phase() == PanelSessionPhase::Ready
                         && panel.combined_mt_label_text() == "Claude Opus 4.6 · High"
@@ -1163,7 +1069,6 @@ fn l29b_a3_codex_network_error_localization_and_inline_retry() {
                 let (_core, win) = open_agent_test_window(
                     app,
                     AgentWindowConfig {
-                        auto_preconnect: true,
                         factory: Some(factory.clone()),
                         ..AgentWindowConfig::new(
                             &cfg_dir,
@@ -1177,35 +1082,26 @@ fn l29b_a3_codex_network_error_localization_and_inline_retry() {
                 let panel = &win.inner.panels().agent_panel;
                 win.inner.activate_static_tool(StaticToolKind::Agent);
 
-                // 1. 预连接失败展示错误横幅与「重试连接」按钮，且绝不自动死循环重试。
+                // 1. 首次提交建链失败展示错误横幅并还原草稿，绝不自动死循环重试。
+                assert!(panel.submit_prompt_text("Test codex network error".into()));
                 assert!(pump_until(4000, || {
-                    panel.phase() == PanelSessionPhase::Failed
-                        && panel.error_banner_visible()
-                        && panel.retry_connection_button().is_visible()
+                    panel.phase() == PanelSessionPhase::Failed && panel.error_banner_visible()
                 }));
                 pump_ms(350);
                 assert_eq!(
                     factory.spawn_count(),
                     1,
-                    "failed preconnect must NEVER trigger automatic retry loop"
+                    "failed connect must NEVER trigger automatic retry loop"
                 );
 
-                // 2. 点击「重试连接」主动发起一次重连，清横幅并成功达 Ready。
-                panel.retry_connection_button().emit_clicked();
-                assert!(pump_until(4000, || {
-                    panel.phase() == PanelSessionPhase::Ready
-                        && !panel.error_banner_visible()
-                        && factory.spawn_count() == 2
-                }));
-
-                // 3. 模拟 Codex 轮次中远端返回带代理凭据/URL 的网络错误通知：
+                // 2. 再次提交建链成功并模拟 Codex 轮次中远端返回带代理凭据/URL 的网络错误通知：
                 // 横幅必须本地化引导且零凭据/URL 泄漏，同时展示内联「重试连接」。
                 good_peer1.drain_outbound();
-                assert!(panel.submit_prompt_text("Test codex network error".into()));
+                panel.submit_from_composer();
                 let turn_req = good_peer1.expect_call("turn/start");
                 good_peer1.codex_ack_turn(&turn_req, "codex-net-t1");
                 assert!(pump_until(3000, || {
-                    panel.phase() == PanelSessionPhase::Running
+                    panel.phase() == PanelSessionPhase::Running && factory.spawn_count() == 2
                 }));
                 good_peer1.send(json!({
                     "method": "error",
@@ -1613,8 +1509,8 @@ fn l29b_a5_l29a_guard_and_escape_compatibility() {
             win.inner.activate_static_tool(StaticToolKind::Agent);
             let panel = &win.inner.panels().agent_panel;
 
-            // 1. 纯 Preconnecting 阶段：非活跃任务，不触发 Esc 中止，不触发防误关弹窗。
-            panel.set_phase_for_test(PanelSessionPhase::Preconnecting);
+            // 1. 空闲阶段：非活跃任务，不触发 Esc 中止，不触发防误关弹窗。
+            panel.set_phase_for_test(PanelSessionPhase::Idle);
             assert!(!panel.has_active_turn());
             assert!(!panel.can_cancel_with_escape());
             assert_eq!(
@@ -1626,7 +1522,6 @@ fn l29b_a5_l29a_guard_and_escape_compatibility() {
             assert!(summary_pre.is_empty());
 
             // 2. 真实 Running 轮次：触发防误关检测，且无修饰 Esc 精准中止当前轮次。
-            panel.set_phase_for_test(PanelSessionPhase::Idle);
             assert!(panel.submit_prompt_text("Active turn for A5".into()));
             let prompt_req = peer1.expect_call("session/prompt");
             assert!(pump_until(3000, || {
@@ -1734,7 +1629,6 @@ fn l29b_a6_capture_public_demo_visual_evidence() {
             let (_core, win) = open_agent_test_window(
                 app,
                 AgentWindowConfig {
-                    auto_preconnect: true,
                     factory: Some(factory),
                     ..AgentWindowConfig::new(
                         &tmp.path().join("cfg"),
@@ -1763,11 +1657,6 @@ fn l29b_a6_capture_public_demo_visual_evidence() {
             }));
 
             let panel = &win.inner.panels().agent_panel;
-            assert!(pump_until(4000, || {
-                panel.phase() == PanelSessionPhase::Ready
-                    && panel.model_label_text() == "gpt-5.3-codex"
-                    && panel.thought_label_text() == "high"
-            }));
 
             // 发送一轮带上下文芯片的公开示例对话，展示完整底栏（无框模型 + 原名思考档位 + [+][询问][发送]）。
             panel.add_note_button().emit_clicked();
@@ -1850,10 +1739,6 @@ fn l29b_a6_capture_public_demo_visual_evidence() {
 
             // 图 3：深色窄栏（236px <= 250px）+ 合并模型/思考入口 + 纯盾牌图标 + 极简审批条
             panel.new_session();
-            assert!(pump_until(4000, || {
-                panel.phase() == PanelSessionPhase::Ready
-                    && panel.model_label_text() == "gpt-5.3-codex"
-            }));
             win.inner.apply_sidebar_widths(220.0, 236.0);
             pump_ms(220);
             assert!(panel.combined_mt_button().is_visible());
@@ -2123,7 +2008,7 @@ fn l29b_v2_large_model_list_popover_bounded_scrollable_searchable_and_disambigua
                     replay_updates: Vec::new(),
                     fail_init: false,
                 });
-                let (short_t, _short_peer) = make_mock(MockSpec::Acp {
+                let (short_t, short_peer) = make_mock(MockSpec::Acp {
                     session_id: "short-3-sess".into(),
                     config_options: sample_short_3_model_config_options(),
                     replay_updates: Vec::new(),
@@ -2134,7 +2019,6 @@ fn l29b_v2_large_model_list_popover_bounded_scrollable_searchable_and_disambigua
                 let (_core, win) = open_agent_test_window(
                     app,
                     AgentWindowConfig {
-                        auto_preconnect: true,
                         factory: Some(factory),
                         ..AgentWindowConfig::new(
                             &cfg_dir,
@@ -2151,6 +2035,10 @@ fn l29b_v2_large_model_list_popover_bounded_scrollable_searchable_and_disambigua
                 win.inner.apply_sidebar_widths(220.0, 380.0);
                 win.inner.activate_static_tool(StaticToolKind::Agent);
                 let panel = &win.inner.panels().agent_panel;
+
+                assert!(panel.submit_prompt_text("Warmup 120-model OMP".into()));
+                let omp_warm = omp_peer.expect_call("session/prompt");
+                omp_peer.acp_finish(&omp_warm, "commandcode/model-085", 10, 5);
 
                 assert!(
                     pump_until(4000, || {
@@ -2429,8 +2317,12 @@ fn l29b_v2_large_model_list_popover_bounded_scrollable_searchable_and_disambigua
                     vec!["low", "medium", "high"]
                 );
 
-                // 7. 切至短列表（3 项）配置档：搜索框自动隐藏、紧凑贴合内容、同名模型仍展示提供方标签。
+                // 7. 切至短列表（3 项）配置档并发起新会话：搜索框自动隐藏、紧凑贴合内容、同名模型仍展示提供方标签。
+                panel.new_session();
                 panel.profile_combo().set_selected(1);
+                assert!(panel.submit_prompt_text("Warmup short 3-model profile".into()));
+                let short_warm = short_peer.expect_call("session/prompt");
+                short_peer.acp_finish(&short_warm, "openai/alpha", 10, 5);
                 assert!(
                     pump_until(4000, || {
                         panel.phase() == PanelSessionPhase::Ready

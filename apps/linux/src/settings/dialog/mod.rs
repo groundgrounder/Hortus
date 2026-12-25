@@ -94,8 +94,13 @@ struct SettingsState {
     api_key_drafts: BTreeMap<String, String>,
     api_key_removals: BTreeSet<String>,
     pending_api_key_deletes: BTreeSet<String>,
+    api_key_status_gen: u64,
+    api_key_stored_cache: BTreeMap<String, Result<bool, ()>>,
     suppress_api_provider: bool,
     digest: String,
+    saving: bool,
+    reload_gen: u64,
+    discover_gen: u64,
     probe_gen: u64,
     presented: bool,
     last_conflict: bool,
@@ -412,8 +417,13 @@ impl SettingsDialog {
                 api_key_drafts: BTreeMap::new(),
                 api_key_removals: BTreeSet::new(),
                 pending_api_key_deletes: BTreeSet::new(),
+                api_key_status_gen: 0,
+                api_key_stored_cache: BTreeMap::new(),
                 suppress_api_provider: false,
                 digest: String::new(),
+                saving: false,
+                reload_gen: 0,
+                discover_gen: 0,
                 probe_gen: 0,
                 presented: false,
                 last_conflict: false,
@@ -473,12 +483,25 @@ impl SettingsDialog {
         let weak = Rc::downgrade(&inner);
         inner.dialog.connect_closed(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.state.borrow_mut().presented = false;
+                {
+                    let mut st = this.state.borrow_mut();
+                    st.presented = false;
+                    st.api_key_drafts.clear();
+                    st.api_key_removals.clear();
+                    st.pending_api_key_deletes.clear();
+                    st.api_key_stored_cache.clear();
+                    st.api_key_status_gen = st.api_key_status_gen.wrapping_add(1);
+                }
                 Self::cancel_connection_test(&this);
                 Self::cancel_all_api_requests(&this, None);
             }
         });
         Self { inner }
+    }
+
+    fn emit_toast(inner: &Rc<SettingsInner>, msg: String) {
+        let on_toast = Rc::clone(&inner.state.borrow().on_toast);
+        on_toast(msg);
     }
 
     fn build_save_row() -> (adw::ActionRow, gtk4::Button) {
@@ -543,6 +566,14 @@ impl SettingsDialog {
     #[cfg(feature = "automation")]
     pub fn close(&self) {
         self.dismiss_conflict_dialog();
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.api_key_drafts.clear();
+            st.api_key_removals.clear();
+            st.pending_api_key_deletes.clear();
+            st.api_key_stored_cache.clear();
+            st.api_key_status_gen = st.api_key_status_gen.wrapping_add(1);
+        }
         Self::cancel_connection_test(&self.inner);
         Self::cancel_all_api_requests(&self.inner, None);
         if self.inner.state.borrow().presented {
@@ -552,6 +583,14 @@ impl SettingsDialog {
 
     pub fn force_close(&self) {
         self.dismiss_conflict_dialog();
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.api_key_drafts.clear();
+            st.api_key_removals.clear();
+            st.pending_api_key_deletes.clear();
+            st.api_key_stored_cache.clear();
+            st.api_key_status_gen = st.api_key_status_gen.wrapping_add(1);
+        }
         Self::cancel_connection_test(&self.inner);
         Self::cancel_all_api_requests(&self.inner, None);
         if self.inner.state.borrow().presented {

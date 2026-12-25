@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{
-    AgentPanel, CHANGES_DIRTY_THROTTLE, SegmentKey, TimelineItemRef, TraceStepRef,
+    AgentPanel, CHANGES_DIRTY_THROTTLE, RetryAction, SegmentKey, TimelineItemRef, TraceStepRef,
     derive_session_title,
 };
 use crate::agent::cards::{
@@ -53,7 +53,6 @@ impl AgentPanel {
                     let bound = st.active_local_session_id.is_some();
                     st.protocol_ready = true;
                     st.needs_resume = false;
-                    st.preconnected_handle_live = !bound;
                     st.resume_blocked = !(capabilities.load_session || capabilities.resume_session);
                     st.phase = if st.pending_first_turn_draft.is_some() {
                         PanelSessionPhase::Connecting
@@ -340,7 +339,19 @@ impl AgentPanel {
                         })
                         .collect();
                     st.active_turn = None;
-                    st.needs_resume |= status == TurnStatus::Failed;
+                    let is_live_api = st.active_client.is_some()
+                        && st.protocol_ready
+                        && st
+                            .selected_profile_id
+                            .as_deref()
+                            .and_then(|id| st.profiles.iter().find(|p| p.id() == id))
+                            .is_some_and(crate::agent::api_session_bridge::PanelProfile::is_api);
+                    if status == TurnStatus::Completed {
+                        st.last_api_turn_prompt = None;
+                    }
+                    if !is_live_api {
+                        st.needs_resume |= status == TurnStatus::Failed;
+                    }
                     st.phase = PanelSessionPhase::Ready;
                     (model, merged_usage, card, keys)
                 };
@@ -372,15 +383,6 @@ impl AgentPanel {
                 self.scroll_to_bottom_if_sticky();
                 self.persist_active_transcript();
                 self.emit_turn_settled();
-                if status == TurnStatus::Completed
-                    && let Some(crate::agent::api_session_bridge::PanelProfile::Api(api)) =
-                        self.selected_profile()
-                {
-                    let sid = self.inner.state.borrow().active_local_session_id.clone();
-                    if let Some(sid) = sid {
-                        self.maybe_start_silent_api_models_refresh(&api, &sid);
-                    }
-                }
             }
             AgentEvent::ControlsUpdated(controls) => {
                 {
@@ -396,11 +398,16 @@ impl AgentPanel {
                 self.sync_phase_ui();
             }
             AgentEvent::Error(err) => {
-                self.inner.state.borrow_mut().needs_resume = true;
-                self.show_error_banner_with_retry(
-                    &localize_runtime_error(&err),
-                    is_retryable_runtime_error(&err),
-                );
+                let action = {
+                    let mut st = self.inner.state.borrow_mut();
+                    st.needs_resume = true;
+                    if is_retryable_runtime_error(&err) && st.active_local_session_id.is_some() {
+                        RetryAction::ReconnectSession
+                    } else {
+                        RetryAction::None
+                    }
+                };
+                self.show_error_banner_with_action(&localize_runtime_error(&err), action);
             }
             AgentEvent::Exited(_) => {
                 self.restore_pending_first_turn_draft();
@@ -417,7 +424,6 @@ impl AgentPanel {
                     st.active_text_seg = None;
                     st.active_client = None;
                     st.active_turn = None;
-                    st.preconnected_handle_live = false;
                     let bound = st.active_local_session_id.is_some();
                     st.phase = PanelSessionPhase::Exited;
                     let pending_approvals = st

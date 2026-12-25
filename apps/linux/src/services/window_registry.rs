@@ -4,7 +4,7 @@
 
 use crate::services::config_service::ConfigSnapshot;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,6 +62,10 @@ pub trait WindowBridge {
 
     fn is_suppressing_session_save(&self) -> bool {
         false
+    }
+
+    fn live_agent_session_ids(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -258,6 +262,17 @@ impl WindowRegistry {
         self.live_bridges()
             .into_iter()
             .any(|bridge| bridge.is_suppressing_session_save())
+    }
+
+    /// 汇总同进程所有存活窗口当前绑定的活跃本地 Agent 会话 ID（含 `Ready` 存活会话）。
+    pub fn live_agent_session_ids(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        for bridge in self.live_bridges() {
+            if bridge.is_alive() {
+                ids.extend(bridge.live_agent_session_ids());
+            }
+        }
+        ids
     }
 
     pub fn collect_session_entries(&self) -> Vec<WindowSessionEntry> {

@@ -7,6 +7,7 @@
 use super::{SettingsDialog, SettingsInner};
 use crate::agent::protocol_bridge::current_process_proxy_env;
 use crate::i18n::{Key, fmt1, tr};
+use crate::services::api_secret_store::ApiSecretStore;
 use crate::settings::agent_profile_form::{
     EditableProfile, format_api_probe_elapsed, is_local_api_base_url, localize_api_error_key,
     parse_optional_max_steps, parse_optional_max_tokens, parse_optional_temperature,
@@ -39,6 +40,45 @@ impl ApiRuntimeFactory for LiveApiRuntimeFactory {
 pub(super) enum ApiProbeFeedback {
     Success(ApiProbeResultInfo),
     Error(String),
+}
+
+enum ApiKeySource {
+    Inline(String),
+    Store {
+        store: Arc<dyn ApiSecretStore>,
+        profile_id: String,
+    },
+}
+
+struct ApiConnectionPrep {
+    format: ApiProviderFormat,
+    base_url: String,
+    proxy_mode: hortus_ffi::AgentProxyMode,
+    proxy_url: Option<String>,
+    key_source: ApiKeySource,
+}
+
+fn resolve_api_connection_config(
+    prep: ApiConnectionPrep,
+) -> Result<ApiConnectionConfigInfo, String> {
+    let api_key = match prep.key_source {
+        ApiKeySource::Inline(k) => k,
+        ApiKeySource::Store { store, profile_id } => match store.read_key(&profile_id) {
+            Ok(Some(k)) => k,
+            Ok(None) => String::new(),
+            Err(_) => return Err(tr(Key::SettingsApiKeyReadFailed).to_string()),
+        },
+    };
+    Ok(ApiConnectionConfigInfo {
+        format: prep.format,
+        base_url: prep.base_url,
+        api_key,
+        proxy_mode: prep.proxy_mode,
+        proxy_url: prep.proxy_url,
+        connect_timeout_ms: None,
+        first_byte_timeout_ms: None,
+        idle_timeout_ms: None,
+    })
 }
 
 impl SettingsDialog {
@@ -115,31 +155,12 @@ impl SettingsDialog {
         }
     }
 
-    pub(super) fn refresh_api_key_status_for_selected(inner: &Rc<SettingsInner>) {
-        let Some((_, api)) = Self::selected_api_profile(inner) else {
-            inner.api_key_status_row.set_visible(false);
-            return;
-        };
-        inner.api_key_status_row.set_visible(true);
-        let (store, removed, draft_non_empty) = {
-            let st = inner.state.borrow();
-            let draft_non_empty = st
-                .api_key_drafts
-                .get(&api.id)
-                .is_some_and(|s| !s.is_empty());
-            (
-                Arc::clone(&st.services.api_secrets),
-                st.api_key_removals.contains(&api.id),
-                draft_non_empty,
-            )
-        };
-        let saved_res = if removed {
-            Ok(false)
-        } else {
-            store.read_key(&api.id).map(|opt| opt.is_some())
-        };
-        let is_local = is_local_api_base_url(&api.base_url);
-
+    fn apply_api_key_status_ui(
+        inner: &SettingsInner,
+        saved_res: Result<bool, ()>,
+        draft_non_empty: bool,
+        is_local: bool,
+    ) {
         inner
             .api_key_status_label
             .remove_css_class("hortus-settings-probe-err");
@@ -149,7 +170,7 @@ impl SettingsDialog {
         inner.api_key_status_label.add_css_class("dim-label");
 
         let (label_text, show_clear) = match saved_res {
-            Err(_) => {
+            Err(()) => {
                 inner.api_key_status_label.remove_css_class("dim-label");
                 inner
                     .api_key_status_label
@@ -170,6 +191,96 @@ impl SettingsDialog {
         };
         inner.api_key_status_label.set_label(label_text);
         inner.api_key_clear_btn.set_visible(show_clear);
+    }
+
+    pub(super) fn refresh_api_key_status_for_selected(inner: &Rc<SettingsInner>) {
+        let Some((_, api)) = Self::selected_api_profile(inner) else {
+            inner.api_key_status_row.set_visible(false);
+            return;
+        };
+        inner.api_key_status_row.set_visible(true);
+        let is_local = is_local_api_base_url(&api.base_url);
+        let (store, removed, draft_non_empty, cached_status, status_gen) = {
+            let mut st = inner.state.borrow_mut();
+            let draft_non_empty = st
+                .api_key_drafts
+                .get(&api.id)
+                .is_some_and(|s| !s.is_empty());
+            let removed = st.api_key_removals.contains(&api.id);
+            let cached_status = st.api_key_stored_cache.get(&api.id).copied();
+            if draft_non_empty || removed || cached_status.is_some() {
+                (
+                    None,
+                    removed,
+                    draft_non_empty,
+                    cached_status,
+                    st.api_key_status_gen,
+                )
+            } else {
+                st.api_key_status_gen = st.api_key_status_gen.wrapping_add(1);
+                (
+                    Some(Arc::clone(&st.services.api_secrets)),
+                    false,
+                    false,
+                    None,
+                    st.api_key_status_gen,
+                )
+            }
+        };
+
+        // 有非空草稿、已标记清除或已有内存缓存时，严格零磁盘 I/O 直接刷新 UI。
+        if draft_non_empty {
+            Self::apply_api_key_status_ui(inner, Ok(false), true, is_local);
+            return;
+        }
+        if removed {
+            Self::apply_api_key_status_ui(inner, Ok(false), false, is_local);
+            return;
+        }
+        if let Some(cached) = cached_status {
+            Self::apply_api_key_status_ui(inner, cached, false, is_local);
+            return;
+        }
+
+        // 首次查询该配置档的磁盘密钥存在性：先展示非阻塞占位态，再在后台线程池读盘并按代次校验回填。
+        Self::apply_api_key_status_ui(inner, Ok(false), false, is_local);
+        let Some(store) = store else { return };
+        let profile_id = api.id.clone();
+        let weak = Rc::downgrade(inner);
+        glib::MainContext::default().spawn_local(async move {
+            let pid_bg = profile_id.clone();
+            let res = gio::spawn_blocking(move || {
+                store
+                    .read_key(&pid_bg)
+                    .map(|opt| opt.is_some())
+                    .map_err(|_| ())
+            })
+            .await
+            .unwrap_or(Err(()));
+
+            let Some(this) = weak.upgrade() else { return };
+            let should_apply = {
+                let mut st = this.state.borrow_mut();
+                if st.api_key_status_gen != status_gen {
+                    return;
+                }
+                st.api_key_stored_cache.insert(profile_id.clone(), res);
+                let draft_now = st
+                    .api_key_drafts
+                    .get(&profile_id)
+                    .is_some_and(|s| !s.is_empty());
+                let removed_now = st.api_key_removals.contains(&profile_id);
+                st.selected_profile
+                    .and_then(|idx| st.profiles.get(idx))
+                    .and_then(EditableProfile::as_api)
+                    .filter(|cur| cur.id == profile_id)
+                    .map(|cur| (draft_now, removed_now, is_local_api_base_url(&cur.base_url)))
+            };
+            if let Some((draft_now, removed_now, is_local_now)) = should_apply {
+                let effective = if removed_now { Ok(false) } else { res };
+                Self::apply_api_key_status_ui(&this, effective, draft_now, is_local_now);
+            }
+        });
     }
 
     pub(super) fn sync_api_models_ui(inner: &Rc<SettingsInner>) {
@@ -288,10 +399,10 @@ impl SettingsDialog {
         }
     }
 
-    fn build_api_connection_config(
+    fn prepare_api_connection_request(
         inner: &Rc<SettingsInner>,
         api: &hortus_config::ApiAgentProfile,
-    ) -> Result<(ApiConnectionConfigInfo, bool), String> {
+    ) -> Result<ApiConnectionPrep, String> {
         let base_url = validate_api_base_url(&api.base_url)
             .map_err(|()| tr(Key::SettingsApiValidationBaseUrl).to_string())?;
         let format = if api.format == "anthropic" {
@@ -317,32 +428,25 @@ impl SettingsDialog {
                 st.api_key_removals.contains(&api.id),
             )
         };
-        let (api_key, key_read_failed) = if let Some(d) = draft
+        let key_source = if let Some(d) = draft
             && !d.trim().is_empty()
         {
-            (d.trim().to_string(), false)
+            ApiKeySource::Inline(d.trim().to_string())
         } else if removed {
-            (String::new(), false)
+            ApiKeySource::Inline(String::new())
         } else {
-            match store.read_key(&api.id) {
-                Ok(Some(k)) => (k, false),
-                Ok(None) => (String::new(), false),
-                Err(_) => return Err(tr(Key::SettingsApiKeyReadFailed).to_string()),
+            ApiKeySource::Store {
+                store,
+                profile_id: api.id.clone(),
             }
         };
-        Ok((
-            ApiConnectionConfigInfo {
-                format,
-                base_url,
-                api_key,
-                proxy_mode,
-                proxy_url,
-                connect_timeout_ms: None,
-                first_byte_timeout_ms: None,
-                idle_timeout_ms: None,
-            },
-            key_read_failed,
-        ))
+        Ok(ApiConnectionPrep {
+            format,
+            base_url,
+            proxy_mode,
+            proxy_url,
+            key_source,
+        })
     }
 
     pub(super) fn sync_api_conn_test_ui(inner: &Rc<SettingsInner>) {
@@ -466,8 +570,8 @@ impl SettingsDialog {
             Self::sync_conn_test_ui(inner);
             return;
         }
-        let (config, _) = match Self::build_api_connection_config(inner, &api) {
-            Ok(pair) => pair,
+        let prep = match Self::prepare_api_connection_request(inner, &api) {
+            Ok(prep) => prep,
             Err(err_msg) => {
                 inner.state.borrow_mut().api_probe_result = Some(ApiProbeFeedback::Error(err_msg));
                 Self::sync_conn_test_ui(inner);
@@ -494,6 +598,10 @@ impl SettingsDialog {
         glib::MainContext::default().spawn_local(async move {
             let cancel_bg = Arc::clone(&cancel);
             let outcome = gio::spawn_blocking(move || {
+                let config = match resolve_api_connection_config(prep) {
+                    Ok(cfg) => cfg,
+                    Err(msg) => return ApiProbeFeedback::Error(msg),
+                };
                 let runtime = match factory.build() {
                     Ok(rt) => rt,
                     Err(err) => {
@@ -549,8 +657,8 @@ impl SettingsDialog {
             st.api_models_empty.remove(&api.id);
         }
 
-        let (config, _) = match Self::build_api_connection_config(inner, &api) {
-            Ok(pair) => pair,
+        let prep = match Self::prepare_api_connection_request(inner, &api) {
+            Ok(prep) => prep,
             Err(err_msg) => {
                 inner
                     .state
@@ -579,16 +687,18 @@ impl SettingsDialog {
         let weak = Rc::downgrade(inner);
         glib::MainContext::default().spawn_local(async move {
             let cancel_bg = Arc::clone(&cancel);
-            let outcome = gio::spawn_blocking(move || {
-                let runtime = factory.build()?;
-                runtime.list_api_models(config, cancel_bg)
+            let outcome: Result<Vec<String>, String> = gio::spawn_blocking(move || {
+                let config = resolve_api_connection_config(prep)?;
+                let runtime = factory
+                    .build()
+                    .map_err(|err| tr(localize_api_error_key(&err.to_string())).to_string())?;
+                let res = runtime
+                    .list_api_models(config, cancel_bg)
+                    .map_err(|err| tr(localize_api_error_key(&err.to_string())).to_string())?;
+                Ok(res.models)
             })
             .await
-            .unwrap_or_else(|_| {
-                Err(CoreError::Failure {
-                    kind: "agent.network_error".into(),
-                })
-            });
+            .unwrap_or_else(|_| Err(tr(Key::AgentApiErrNetworkError).to_string()));
 
             let Some(this) = weak.upgrade() else { return };
             let is_current = {
@@ -603,25 +713,22 @@ impl SettingsDialog {
                 st.api_models_loading = false;
                 st.api_models_cancel = None;
                 match outcome {
-                    Ok(res) if res.models.is_empty() => {
+                    Ok(models) if models.is_empty() => {
                         st.api_models_list.remove(&profile_id);
                         st.api_models_error.remove(&profile_id);
                         st.api_models_empty.insert(profile_id.clone(), true);
                         st.services.api_models_cache.remove_profile(&profile_id);
                         false
                     }
-                    Ok(res) => {
+                    Ok(models) => {
                         st.api_models_error.remove(&profile_id);
                         st.api_models_empty.remove(&profile_id);
                         st.api_models_list
-                            .insert(profile_id.clone(), res.models.clone());
-                        st.services
-                            .api_models_cache
-                            .set_models(&profile_id, res.models);
+                            .insert(profile_id.clone(), models.clone());
+                        st.services.api_models_cache.set_models(&profile_id, models);
                         true
                     }
-                    Err(err) => {
-                        let msg = tr(localize_api_error_key(&err.to_string())).to_string();
+                    Err(msg) => {
                         st.api_models_error.insert(profile_id.clone(), msg);
                         false
                     }

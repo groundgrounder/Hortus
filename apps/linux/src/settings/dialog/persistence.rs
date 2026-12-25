@@ -31,7 +31,11 @@ use std::sync::Arc;
 impl SettingsDialog {
     pub(super) fn reload_config_async(inner: &Rc<SettingsInner>) {
         let weak = Rc::downgrade(inner);
-        let core = Arc::clone(&inner.state.borrow().services.core);
+        let (core, reload_gen) = {
+            let mut st = inner.state.borrow_mut();
+            st.reload_gen = st.reload_gen.wrapping_add(1);
+            (Arc::clone(&st.services.core), st.reload_gen)
+        };
         glib::MainContext::default().spawn_local(async move {
             let res = gio::spawn_blocking(move || load_editable_config(&core))
                 .await
@@ -41,10 +45,13 @@ impl SettingsDialog {
                     })
                 });
             let Some(this) = weak.upgrade() else { return };
+            if this.state.borrow().reload_gen != reload_gen {
+                return;
+            }
             match res {
                 Ok((info, api_profiles, editor)) => {
                     this.editor.load(&editor);
-                    Self::apply_editable_config(&this, &info, &api_profiles, true);
+                    Self::apply_editable_config(&this, &info, &api_profiles, true, true);
                     ExternalEditorRows::probe(&this);
                 }
                 Err(err) => this
@@ -59,12 +66,20 @@ impl SettingsDialog {
         info: &EditableConfig,
         api_profiles: &[ApiAgentProfile],
         run_probe: bool,
+        clear_key_drafts: bool,
     ) {
         Self::cancel_connection_test(inner);
         Self::cancel_all_api_requests(inner, None);
         let selected_idx = {
             let mut st = inner.state.borrow_mut();
             st.digest = info.digest.clone();
+            st.api_key_stored_cache.clear();
+            st.api_key_status_gen = st.api_key_status_gen.wrapping_add(1);
+            if clear_key_drafts {
+                st.api_key_drafts.clear();
+                st.api_key_removals.clear();
+                st.pending_api_key_deletes.clear();
+            }
             st.suppress_probe = true;
             st.suppress_profile_sync = true;
             st.suppress_api_provider = true;
@@ -265,6 +280,9 @@ impl SettingsDialog {
     }
 
     pub(super) fn save_config_impl(inner: &Rc<SettingsInner>, force_overwrite: bool) {
+        if inner.state.borrow().saving {
+            return;
+        }
         #[cfg(test)]
         {
             inner.state.borrow_mut().saved_and_closed = false;
@@ -283,10 +301,10 @@ impl SettingsDialog {
                 }
                 let status = fmt1(Key::SettingsSaveFailedStatus, &validation_err.message);
                 Self::show_inline_save_error(inner, &status);
-                (inner.state.borrow().on_toast)(fmt1(
-                    Key::SettingsSaveFailedToast,
-                    validation_err.message,
-                ));
+                Self::emit_toast(
+                    inner,
+                    fmt1(Key::SettingsSaveFailedToast, validation_err.message),
+                );
                 return;
             }
         };
@@ -298,14 +316,15 @@ impl SettingsDialog {
             Err(error) => {
                 let message = tr(external_editor_error_key(error));
                 Self::show_inline_save_error(inner, &fmt1(Key::SettingsSaveFailedStatus, message));
-                (inner.state.borrow().on_toast)(fmt1(Key::SettingsSaveFailedToast, message));
+                Self::emit_toast(inner, fmt1(Key::SettingsSaveFailedToast, message));
                 return;
             }
         };
         Self::clear_inline_save_error(inner);
         let kept_api_ids: BTreeSet<String> = api_profiles.iter().map(|p| p.id.clone()).collect();
         let (services, expected_digest, deleted_api_ids, key_drafts, key_removals) = {
-            let st = inner.state.borrow();
+            let mut st = inner.state.borrow_mut();
+            st.saving = true;
             let mut deleted: BTreeSet<String> = st
                 .initial_api_profile_ids
                 .difference(&kept_api_ids)
@@ -338,8 +357,9 @@ impl SettingsDialog {
                 removals,
             )
         };
-        let attempted_draft_ids: Vec<String> = key_drafts.keys().cloned().collect();
+        let attempted_drafts = key_drafts.clone();
         let attempted_removal_ids: Vec<String> = key_removals.iter().cloned().collect();
+        let kept_for_cleanup = kept_api_ids.clone();
         let weak = Rc::downgrade(inner);
         glib::MainContext::default().spawn_local(async move {
             let svc = Arc::clone(&services);
@@ -427,6 +447,7 @@ impl SettingsDialog {
                     .apply_saved_with_editor(saved, saved_api.clone(), editor.clone());
             }
             let Some(this) = weak.upgrade() else { return };
+            this.state.borrow_mut().saving = false;
             match res {
                 Ok((
                     saved,
@@ -439,21 +460,26 @@ impl SettingsDialog {
                 )) => {
                     let alert = {
                         let mut st = this.state.borrow_mut();
+                        st.reload_gen = st.reload_gen.wrapping_add(1);
                         st.last_conflict = false;
                         st.pending_api_key_deletes = failed_deletes;
-                        if !key_sync_failed {
-                            st.api_key_drafts.clear();
-                            st.api_key_removals.clear();
-                        } else {
-                            for id in &attempted_removal_ids {
-                                if !failed_removals.contains(id) {
-                                    st.api_key_removals.remove(id);
-                                }
+                        st.api_key_drafts
+                            .retain(|id, _| kept_for_cleanup.contains(id));
+                        st.api_key_removals
+                            .retain(|id| kept_for_cleanup.contains(id));
+                        for id in &attempted_removal_ids {
+                            if !failed_removals.contains(id) {
+                                st.api_key_removals.remove(id);
                             }
-                            for id in &attempted_draft_ids {
-                                if !failed_drafts.contains(id) {
-                                    st.api_key_drafts.remove(id);
-                                }
+                        }
+                        for (id, submitted_val) in &attempted_drafts {
+                            if !failed_drafts.contains(id)
+                                && st
+                                    .api_key_drafts
+                                    .get(id)
+                                    .is_some_and(|cur| cur.trim() == submitted_val.as_str())
+                            {
+                                st.api_key_drafts.remove(id);
                             }
                         }
                         #[cfg(test)]
@@ -468,15 +494,15 @@ impl SettingsDialog {
                         alert.force_close();
                     }
                     this.editor.load(&editor);
-                    Self::apply_editable_config(&this, &saved, &saved_api, false);
+                    Self::apply_editable_config(&this, &saved, &saved_api, false, false);
                     if key_sync_failed {
                         let msg = tr(Key::SettingsApiKeySaveFailed);
                         Self::show_inline_save_error(&this, msg);
-                        (this.state.borrow().on_toast)(msg.into());
+                        Self::emit_toast(&this, msg.into());
                     } else {
                         Self::clear_inline_save_error(&this);
                         this.save_status.set_label(tr(Key::SettingsSavedStatus));
-                        (this.state.borrow().on_toast)(tr(Key::SettingsSavedToast).into());
+                        Self::emit_toast(&this, tr(Key::SettingsSavedToast).into());
                         if this.state.borrow().presented {
                             let _ = this.dialog.close();
                         }
@@ -490,7 +516,7 @@ impl SettingsDialog {
                 Err(err) => {
                     let status = fmt1(Key::SettingsSaveFailedStatus, &err);
                     Self::show_inline_save_error(&this, &status);
-                    (this.state.borrow().on_toast)(fmt1(Key::SettingsSaveFailedToast, err));
+                    Self::emit_toast(&this, fmt1(Key::SettingsSaveFailedToast, err));
                 }
             }
         });

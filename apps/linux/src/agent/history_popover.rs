@@ -122,7 +122,7 @@ pub type HistoryRenameCallback = Rc<dyn Fn(String, Option<String>)>;
 /// 历史弹层与宿主 `AgentPanel` 的轻量联动回调集合（回调内部只捕获 `Weak`）。
 #[derive(Default)]
 pub struct HistoryPopoverCallbacks {
-    pub active_busy_session_id: Option<Rc<dyn Fn() -> Option<String>>>,
+    pub active_live_session_ids: Option<Rc<dyn Fn() -> BTreeSet<String>>>,
     pub current_session_id: Option<Rc<dyn Fn() -> Option<String>>>,
     pub parent_window: Option<Rc<dyn Fn() -> Option<gtk4::Window>>>,
     pub available_adapters: Option<Rc<dyn Fn() -> Vec<String>>>,
@@ -143,6 +143,7 @@ struct HistoryPopoverState {
     profile_names: HashMap<String, String>,
     on_resume: Option<Rc<dyn Fn(AgentSessionDetailInfo)>>,
     callbacks: HistoryPopoverCallbacks,
+    context_gen: u64,
     search_gen: u64,
     search_debounce_source: Option<glib::SourceId>,
     active_search_cancel: Option<Arc<ReviewCancellation>>,
@@ -461,9 +462,11 @@ impl HistoryPopover {
     }
 
     pub fn set_context(&self, core: Arc<WorkspaceCore>, vault_root: Option<String>) {
+        self.force_close_active_dialog();
         self.cancel_in_flight_search();
         {
             let mut st = self.inner.state.borrow_mut();
+            st.context_gen = st.context_gen.wrapping_add(1);
             st.core = Some(core);
             st.vault_root = vault_root;
             st.items.clear();
@@ -473,6 +476,8 @@ impl HistoryPopover {
             st.rename_draft.clear();
             st.rename_error = None;
             st.expanded_session_id = None;
+            st.loading = false;
+            st.busy = false;
         }
         self.sync_banner_ui();
         self.sync_status_ui();
@@ -485,6 +490,7 @@ impl HistoryPopover {
         self.cancel_in_flight_search();
         {
             let mut st = self.inner.state.borrow_mut();
+            st.context_gen = st.context_gen.wrapping_add(1);
             st.vault_root = None;
             st.items.clear();
             st.available_adapters.clear();
@@ -509,6 +515,7 @@ impl HistoryPopover {
         self.inner.popover.popdown();
         {
             let mut st = self.inner.state.borrow_mut();
+            st.context_gen = st.context_gen.wrapping_add(1);
             st.core = None;
             st.vault_root = None;
             st.profile_names.clear();
@@ -864,15 +871,15 @@ impl HistoryPopover {
         self.inner.list_box.append(&row);
     }
 
-    fn active_busy_session_id(&self) -> Option<String> {
+    fn active_live_session_ids(&self) -> BTreeSet<String> {
         let cb = self
             .inner
             .state
             .borrow()
             .callbacks
-            .active_busy_session_id
+            .active_live_session_ids
             .clone();
-        cb.and_then(|f| f())
+        cb.map(|f| f()).unwrap_or_default()
     }
 
     fn current_session_id(&self) -> Option<String> {
@@ -905,7 +912,7 @@ impl HistoryPopover {
                 st.expanded_session_id.clone(),
             )
         };
-        let active_busy_id = self.active_busy_session_id();
+        let live_ids = self.active_live_session_ids();
         let current_id = self.current_session_id();
         let has_filters = self.has_active_filters();
 
@@ -945,7 +952,7 @@ impl HistoryPopover {
             let is_renaming = renaming_id.as_deref() == Some(id.as_str());
             let is_expanded = expanded_id.as_deref() == Some(id.as_str());
             let recoverable = is_history_item_recoverable(&item);
-            let can_delete = can_delete_history_item(&item, active_busy_id.as_deref());
+            let can_delete = can_delete_history_item_with_live(&item, &live_ids);
 
             let card = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
             card.add_css_class("hortus-agent-history-row-card");
@@ -1461,9 +1468,14 @@ impl HistoryPopover {
     }
 
     fn commit_rename(&self, id: &str) {
-        let (core, trimmed) = {
+        let (core, trimmed, expected_gen, expected_vault) = {
             let st = self.inner.state.borrow();
-            (st.core.clone(), st.rename_draft.trim().to_string())
+            (
+                st.core.clone(),
+                st.rename_draft.trim().to_string(),
+                st.context_gen,
+                st.vault_root.clone(),
+            )
         };
         if trimmed.is_empty() {
             self.inner.state.borrow_mut().rename_error = Some(localize_core_error_for(
@@ -1495,6 +1507,12 @@ impl HistoryPopover {
             .unwrap_or_else(|_| Err("history.session_missing".to_string()));
             let Some(inner) = weak.upgrade() else { return };
             let this = HistoryPopover { inner };
+            {
+                let st = this.inner.state.borrow();
+                if st.context_gen != expected_gen || st.vault_root != expected_vault {
+                    return;
+                }
+            }
             this.inner.state.borrow_mut().busy = false;
             match res {
                 Ok(updated) => {
@@ -1537,11 +1555,11 @@ impl HistoryPopover {
         });
     }
 
-    /// 发起单条删除：先做活动会话护栏校验，再弹出 `adw::AlertDialog` 二次确认。
+    /// 发起单条删除：先做活动会话护栏校验（覆盖本窗及兄弟窗口存活 `Ready` 会话），再弹出 `adw::AlertDialog` 二次确认。
     pub fn request_delete_item(&self, item: AgentHistoryItemInfo) -> bool {
-        let active_busy_id = self.active_busy_session_id();
+        let live_ids = self.active_live_session_ids();
         let Some(confirmation) =
-            build_delete_confirmation(&item, active_busy_id.as_deref(), current_lang())
+            build_delete_confirmation_with_live(&item, &live_ids, current_lang())
         else {
             self.set_banner(
                 BannerKind::Error,
@@ -1560,6 +1578,10 @@ impl HistoryPopover {
     }
 
     fn build_delete_dialog(&self, confirmation: HistoryDeleteConfirmation) -> adw::AlertDialog {
+        let (expected_gen, expected_vault) = {
+            let st = self.inner.state.borrow();
+            (st.context_gen, st.vault_root.clone())
+        };
         let dialog = adw::AlertDialog::builder()
             .heading(&confirmation.confirm_title)
             .body(&confirmation.message)
@@ -1573,6 +1595,12 @@ impl HistoryPopover {
         dialog.connect_response(None, move |_, resp| {
             let Some(inner) = weak.upgrade() else { return };
             inner.state.borrow_mut().active_dialog = None;
+            {
+                let st = inner.state.borrow();
+                if st.context_gen != expected_gen || st.vault_root != expected_vault {
+                    return;
+                }
+            }
             if resp == "delete" {
                 (HistoryPopover { inner }).confirm_delete_session(confirmation.clone());
             }
@@ -1581,8 +1609,8 @@ impl HistoryPopover {
     }
 
     fn confirm_delete_session(&self, confirmation: HistoryDeleteConfirmation) {
-        let active_busy_id = self.active_busy_session_id();
-        if active_busy_id.as_deref() == Some(confirmation.session_id.as_str()) {
+        let live_ids = self.active_live_session_ids();
+        if live_ids.contains(&confirmation.session_id) {
             self.set_banner(
                 BannerKind::Error,
                 localize_core_error_for(current_lang(), "history.session_active"),
@@ -1596,7 +1624,7 @@ impl HistoryPopover {
             .items
             .iter()
             .find(|it| it.detail.base.id == confirmation.session_id)
-            .is_some_and(|it| !can_delete_history_item(it, active_busy_id.as_deref()));
+            .is_some_and(|it| !can_delete_history_item_with_live(it, &live_ids));
         if blocked_by_state {
             self.set_banner(
                 BannerKind::Error,
@@ -1604,7 +1632,11 @@ impl HistoryPopover {
             );
             return;
         }
-        let Some(core) = self.inner.state.borrow().core.clone() else {
+        let (core, expected_gen, expected_vault) = {
+            let st = self.inner.state.borrow();
+            (st.core.clone(), st.context_gen, st.vault_root.clone())
+        };
+        let Some(core) = core else {
             return;
         };
         {
@@ -1627,6 +1659,12 @@ impl HistoryPopover {
             .unwrap_or_else(|_| Err("history.session_missing".to_string()));
             let Some(inner) = weak.upgrade() else { return };
             let this = HistoryPopover { inner };
+            {
+                let st = this.inner.state.borrow();
+                if st.context_gen != expected_gen || st.vault_root != expected_vault {
+                    return;
+                }
+            }
             this.inner.state.borrow_mut().busy = false;
             match res {
                 Ok(_) => {
@@ -1653,14 +1691,14 @@ impl HistoryPopover {
     }
 
     fn active_cleanup_exclude_ids(&self) -> Vec<String> {
-        self.active_busy_session_id().into_iter().collect()
+        self.active_live_session_ids().into_iter().collect()
     }
 
     /// 发起批量清理：先后台只读预览；若 0 条可清理则仅展示提示不弹窗。
     pub fn request_cleanup_ended(&self) {
-        let (core, vault_root) = {
+        let (core, vault_root, expected_gen) = {
             let st = self.inner.state.borrow();
-            (st.core.clone(), st.vault_root.clone())
+            (st.core.clone(), st.vault_root.clone(), st.context_gen)
         };
         let (Some(core), Some(vault_root)) = (core, vault_root) else {
             return;
@@ -1674,6 +1712,7 @@ impl HistoryPopover {
         self.sync_banner_ui();
         self.sync_status_ui();
 
+        let expected_vault = Some(vault_root.clone());
         let weak = Rc::downgrade(&self.inner);
         glib::MainContext::default().spawn_local(async move {
             let res = gio::spawn_blocking(move || {
@@ -1684,6 +1723,12 @@ impl HistoryPopover {
             .unwrap_or_else(|_| Err("history.session_missing".to_string()));
             let Some(inner) = weak.upgrade() else { return };
             let this = HistoryPopover { inner };
+            {
+                let st = this.inner.state.borrow();
+                if st.context_gen != expected_gen || st.vault_root != expected_vault {
+                    return;
+                }
+            }
             this.inner.state.borrow_mut().busy = false;
             this.sync_status_ui();
             match res {
@@ -1714,6 +1759,10 @@ impl HistoryPopover {
     }
 
     fn build_cleanup_dialog(&self, confirmation: HistoryCleanupConfirmation) -> adw::AlertDialog {
+        let (expected_gen, expected_vault) = {
+            let st = self.inner.state.borrow();
+            (st.context_gen, st.vault_root.clone())
+        };
         let dialog = adw::AlertDialog::builder()
             .heading(&confirmation.confirm_title)
             .body(&confirmation.message)
@@ -1727,6 +1776,12 @@ impl HistoryPopover {
         dialog.connect_response(None, move |_, resp| {
             let Some(inner) = weak.upgrade() else { return };
             inner.state.borrow_mut().active_dialog = None;
+            {
+                let st = inner.state.borrow();
+                if st.context_gen != expected_gen || st.vault_root != expected_vault {
+                    return;
+                }
+            }
             if resp == "cleanup" {
                 (HistoryPopover { inner }).execute_cleanup_ended(confirmation.clone());
             }
@@ -1735,9 +1790,9 @@ impl HistoryPopover {
     }
 
     fn execute_cleanup_ended(&self, confirmation: HistoryCleanupConfirmation) {
-        let (core, vault_root) = {
+        let (core, vault_root, expected_gen) = {
             let st = self.inner.state.borrow();
-            (st.core.clone(), st.vault_root.clone())
+            (st.core.clone(), st.vault_root.clone(), st.context_gen)
         };
         let (Some(core), Some(vault_root)) = (core, vault_root) else {
             return;
@@ -1752,6 +1807,7 @@ impl HistoryPopover {
         self.sync_banner_ui();
         self.sync_status_ui();
 
+        let expected_vault = Some(vault_root.clone());
         let weak = Rc::downgrade(&self.inner);
         glib::MainContext::default().spawn_local(async move {
             let res = gio::spawn_blocking(move || {
@@ -1762,6 +1818,12 @@ impl HistoryPopover {
             .unwrap_or_else(|_| Err("history.session_missing".to_string()));
             let Some(inner) = weak.upgrade() else { return };
             let this = HistoryPopover { inner };
+            {
+                let st = this.inner.state.borrow();
+                if st.context_gen != expected_gen || st.vault_root != expected_vault {
+                    return;
+                }
+            }
             this.inner.state.borrow_mut().busy = false;
             match res {
                 Ok(report) => {
@@ -2021,28 +2083,41 @@ pub fn is_history_item_recoverable(item: &AgentHistoryItemInfo) -> bool {
             .is_some_and(|s| !s.is_empty())
 }
 
-/// 判断历史项是否允许删除（`running` / `preparing` 及面板当前忙碌会话一律禁删）。
-pub fn can_delete_history_item(
+/// 判断历史项是否允许删除（`running` / `preparing` 及任一窗口存活会话（含 `Ready`）一律禁删）。
+pub fn can_delete_history_item_with_live(
     item: &AgentHistoryItemInfo,
-    active_busy_session_id: Option<&str>,
+    live_session_ids: &BTreeSet<String>,
 ) -> bool {
     let state = item.detail.base.state.trim().to_ascii_lowercase();
     if state == "running" || state == "preparing" {
         return false;
     }
-    if active_busy_session_id == Some(item.detail.base.id.as_str()) {
+    if live_session_ids.contains(&item.detail.base.id) {
         return false;
     }
     true
 }
 
-/// 构造单条删除二次确认冻结数据；活动会话直接拒绝并返回 `None`。
-pub fn build_delete_confirmation(
+/// 判断历史项是否允许删除（单 ID 便捷版本）。
+#[cfg(test)]
+pub fn can_delete_history_item(
     item: &AgentHistoryItemInfo,
     active_busy_session_id: Option<&str>,
+) -> bool {
+    let live: BTreeSet<String> = active_busy_session_id
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    can_delete_history_item_with_live(item, &live)
+}
+
+/// 构造单条删除二次确认冻结数据（按全存活会话集合校验）；存活会话直接拒绝并返回 `None`。
+pub fn build_delete_confirmation_with_live(
+    item: &AgentHistoryItemInfo,
+    live_session_ids: &BTreeSet<String>,
     lang: Lang,
 ) -> Option<HistoryDeleteConfirmation> {
-    if !can_delete_history_item(item, active_busy_session_id) {
+    if !can_delete_history_item_with_live(item, live_session_ids) {
         return None;
     }
     let title = history_display_title(&item.detail);
@@ -2067,6 +2142,20 @@ pub fn build_delete_confirmation(
         message,
         destructive_label: tr_for(lang, Key::AgentHistoryDeleteConfirm).to_string(),
     })
+}
+
+/// 构造单条删除二次确认冻结数据；活动会话直接拒绝并返回 `None`。
+#[cfg(test)]
+pub fn build_delete_confirmation(
+    item: &AgentHistoryItemInfo,
+    active_busy_session_id: Option<&str>,
+    lang: Lang,
+) -> Option<HistoryDeleteConfirmation> {
+    let live: BTreeSet<String> = active_busy_session_id
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    build_delete_confirmation_with_live(item, &live, lang)
 }
 
 /// 构造批量清理已结束会话二次确认冻结数据；`session_count == 0` 返回 `None`。

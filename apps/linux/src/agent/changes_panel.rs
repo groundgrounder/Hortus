@@ -20,6 +20,7 @@ use hortus_ffi::{
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ pub struct ChangesCallbacks {
     pub on_rolled_back: Rc<dyn Fn(Vec<String>)>,
     pub on_toast: Rc<dyn Fn(String)>,
     pub parent_window: Rc<dyn Fn() -> Option<adw::ApplicationWindow>>,
+    pub active_live_session_ids: Rc<dyn Fn() -> BTreeSet<String>>,
 }
 
 #[derive(Clone)]
@@ -63,10 +65,13 @@ struct ChangesState {
     watched_edits: std::collections::HashSet<String>,
     needs_refresh_on_map: bool,
     detail: Option<Arc<ReviewEntryDetail>>,
+    context_gen: u64,
+    refresh_gen: u64,
     review_gen: u64,
     detail_gen: u64,
     rollback_gen: u64,
     active_cancel: Option<Arc<ReviewCancellation>>,
+    active_dialog: Option<glib::WeakRef<adw::AlertDialog>>,
     callbacks: Option<ChangesCallbacks>,
     suppress_combo: bool,
     last_error: Option<String>,
@@ -281,6 +286,7 @@ impl ChangesPanel {
         vault_root: Option<String>,
         temp_dir: PathBuf,
     ) {
+        Self::force_close_active_dialog(&self.inner);
         {
             let mut st = self.inner.state.borrow_mut();
             if let Some(old) = st.active_cancel.take() {
@@ -290,6 +296,8 @@ impl ChangesPanel {
             st.core = Some(core);
             st.vault_root = vault_root;
             st.temp_dir = temp_dir;
+            st.context_gen = st.context_gen.wrapping_add(1);
+            st.refresh_gen = st.refresh_gen.wrapping_add(1);
             st.review_gen = st.review_gen.wrapping_add(1);
             st.detail_gen = st.detail_gen.wrapping_add(1);
             st.rollback_gen = st.rollback_gen.wrapping_add(1);
@@ -315,11 +323,14 @@ impl ChangesPanel {
     }
 
     pub fn teardown(&self) {
+        Self::force_close_active_dialog(&self.inner);
         let mut st = self.inner.state.borrow_mut();
         if let Some(cancel) = st.active_cancel.take() {
             cancel.cancel();
         }
         *st = ChangesState {
+            context_gen: st.context_gen.wrapping_add(1),
+            refresh_gen: st.refresh_gen.wrapping_add(1),
             review_gen: st.review_gen.wrapping_add(1),
             detail_gen: st.detail_gen.wrapping_add(1),
             rollback_gen: st.rollback_gen.wrapping_add(1),
@@ -327,6 +338,54 @@ impl ChangesPanel {
         };
         drop(st);
         Self::render_no_sessions(&self.inner, tr(Key::ChangesNoFolder));
+    }
+
+    fn force_close_active_dialog(inner: &Rc<ChangesPanelInner>) {
+        let dialog = inner
+            .state
+            .borrow_mut()
+            .active_dialog
+            .take()
+            .and_then(|w| w.upgrade());
+        if let Some(dialog) = dialog {
+            dialog.force_close();
+        }
+    }
+
+    fn present_dialog(
+        inner: &Rc<ChangesPanelInner>,
+        dialog: &adw::AlertDialog,
+        parent: &adw::ApplicationWindow,
+    ) {
+        Self::force_close_active_dialog(inner);
+        let weak = glib::WeakRef::new();
+        weak.set(Some(dialog));
+        inner.state.borrow_mut().active_dialog = Some(weak);
+        dialog.present(Some(parent));
+    }
+
+    fn live_session_ids(inner: &Rc<ChangesPanelInner>) -> BTreeSet<String> {
+        let cb = inner
+            .state
+            .borrow()
+            .callbacks
+            .as_ref()
+            .map(|c| Rc::clone(&c.active_live_session_ids));
+        cb.map(|f| f()).unwrap_or_default()
+    }
+
+    fn is_session_active(inner: &Rc<ChangesPanelInner>, session_id: &str) -> bool {
+        let state_active = inner
+            .state
+            .borrow()
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .is_some_and(|s| matches!(s.state.as_str(), "preparing" | "running"));
+        if state_active {
+            return true;
+        }
+        Self::live_session_ids(inner).contains(session_id)
     }
 
     // F-41：事件驱动脏态联动，移除 500 ms 轮询定时器；保存或放弃编辑后由窗口主动通知。
@@ -422,10 +481,16 @@ impl ChangesPanel {
     }
 
     fn refresh_impl(inner: &Rc<ChangesPanelInner>) {
-        let (core, vault_root) = {
+        let (core, vault_root, expected_refresh_gen, expected_context_gen) = {
             let mut st = inner.state.borrow_mut();
             st.needs_refresh_on_map = false;
-            (st.core.clone(), st.vault_root.clone())
+            st.refresh_gen = st.refresh_gen.wrapping_add(1);
+            (
+                st.core.clone(),
+                st.vault_root.clone(),
+                st.refresh_gen,
+                st.context_gen,
+            )
         };
         let Some(core) = core else { return };
         let Some(vault) = vault_root.filter(|v| !v.is_empty()) else {
@@ -442,8 +507,14 @@ impl ChangesPanel {
                 .unwrap_or_else(|_| Ok(Vec::new()))
                 .unwrap_or_default();
             let Some(this) = weak.upgrade() else { return };
-            if this.state.borrow().vault_root.as_deref() != Some(vault.as_str()) {
-                return;
+            {
+                let st = this.state.borrow();
+                if st.refresh_gen != expected_refresh_gen
+                    || st.context_gen != expected_context_gen
+                    || st.vault_root.as_deref() != Some(vault.as_str())
+                {
+                    return;
+                }
             }
             Self::apply_session_list(&this, list);
         });
@@ -542,7 +613,7 @@ impl ChangesPanel {
         };
         let Some(core) = core else { return };
         if let Some(ref info) = session_info {
-            let active = matches!(info.state.as_str(), "preparing" | "running");
+            let active = Self::is_session_active(inner, &info.id);
             inner.delete_btn.set_sensitive(!active);
             inner.session_meta.set_text(&fmt2(
                 Key::ChangesSessionMeta,
@@ -1098,15 +1169,19 @@ impl ChangesPanel {
         dialog.set_response_appearance("rollback", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
+        let expected_context_gen = inner.state.borrow().context_gen;
         let weak = Rc::downgrade(inner);
         dialog.connect_response(None, move |_, resp| {
-            if resp == "rollback"
-                && let Some(this) = weak.upgrade()
-            {
+            let Some(this) = weak.upgrade() else { return };
+            this.state.borrow_mut().active_dialog = None;
+            if this.state.borrow().context_gen != expected_context_gen {
+                return;
+            }
+            if resp == "rollback" {
                 Self::rollback_session_impl(&this, pending.clone());
             }
         });
-        dialog.present(Some(&win));
+        Self::present_dialog(inner, &dialog, &win);
     }
 
     fn rollback_session_impl(inner: &Rc<ChangesPanelInner>, pending: PendingRollback) {
@@ -1216,7 +1291,13 @@ impl ChangesPanel {
                 .build();
             alert.add_response("ok", tr(Key::BtnOk));
             alert.set_default_response(Some("ok"));
-            alert.present(Some(&win));
+            let weak_alert = Rc::downgrade(inner);
+            alert.connect_response(None, move |_, _| {
+                if let Some(this) = weak_alert.upgrade() {
+                    this.state.borrow_mut().active_dialog = None;
+                }
+            });
+            Self::present_dialog(inner, &alert, &win);
         }
         if let Some(ref cbs) = cbs {
             (cbs.on_toast)(msg);
@@ -1228,17 +1309,17 @@ impl ChangesPanel {
     }
 
     fn prompt_delete_session(inner: &Rc<ChangesPanelInner>) {
-        let (sid, active, cbs) = {
+        let (sid, cbs, expected_context_gen) = {
             let st = inner.state.borrow();
-            let sid = st.selected_session_id.clone();
-            let active = sid.as_deref().is_some_and(|id| {
-                st.sessions
-                    .iter()
-                    .find(|s| s.id == id)
-                    .is_some_and(|s| matches!(s.state.as_str(), "preparing" | "running"))
-            });
-            (sid, active, st.callbacks.clone())
+            (
+                st.selected_session_id.clone(),
+                st.callbacks.clone(),
+                st.context_gen,
+            )
         };
+        let active = sid
+            .as_deref()
+            .is_some_and(|id| Self::is_session_active(inner, id));
         if active {
             if let Some(ref cbs) = cbs {
                 (cbs.on_toast)(tr(Key::ChangesDeleteRunningBlocked).into());
@@ -1260,22 +1341,41 @@ impl ChangesPanel {
         dialog.set_close_response("cancel");
         let weak = Rc::downgrade(inner);
         dialog.connect_response(None, move |_, resp| {
-            if resp == "delete"
-                && let Some(this) = weak.upgrade()
-            {
+            let Some(this) = weak.upgrade() else { return };
+            this.state.borrow_mut().active_dialog = None;
+            if this.state.borrow().context_gen != expected_context_gen {
+                return;
+            }
+            if resp == "delete" {
                 Self::delete_session_impl(&this, sid.clone());
             }
         });
-        dialog.present(Some(&win));
+        Self::present_dialog(inner, &dialog, &win);
     }
 
     fn delete_session_impl(inner: &Rc<ChangesPanelInner>, session_id: String) {
-        let Some(core) = inner.state.borrow().core.clone() else {
+        if Self::is_session_active(inner, &session_id) {
+            let cbs = {
+                let mut st = inner.state.borrow_mut();
+                st.last_error = Some("history.session_active".into());
+                st.callbacks.clone()
+            };
+            if let Some(ref cbs) = cbs {
+                (cbs.on_toast)(tr(Key::ChangesDeleteRunningBlocked).into());
+            }
+            return;
+        }
+        let (core, expected_context_gen, expected_vault) = {
+            let st = inner.state.borrow();
+            (st.core.clone(), st.context_gen, st.vault_root.clone())
+        };
+        let Some(core) = core else {
             return;
         };
         let weak = Rc::downgrade(inner);
+        let target_sid = session_id.clone();
         glib::MainContext::default().spawn_local(async move {
-            let res = gio::spawn_blocking(move || core.delete_agent_session(session_id))
+            let res = gio::spawn_blocking(move || core.delete_agent_session_checked(session_id))
                 .await
                 .unwrap_or_else(|_| {
                     Err(hortus_ffi::CoreError::Failure {
@@ -1283,11 +1383,19 @@ impl ChangesPanel {
                     })
                 });
             let Some(this) = weak.upgrade() else { return };
+            {
+                let st = this.state.borrow();
+                if st.context_gen != expected_context_gen || st.vault_root != expected_vault {
+                    return;
+                }
+            }
             match res {
-                Ok(()) => {
+                Ok(_) => {
                     let cbs = {
                         let mut st = this.state.borrow_mut();
-                        st.selected_session_id = None;
+                        if st.selected_session_id.as_deref() == Some(target_sid.as_str()) {
+                            st.selected_session_id = None;
+                        }
                         st.callbacks.clone()
                     };
                     if let Some(ref cbs) = cbs {
@@ -1310,6 +1418,54 @@ impl ChangesPanel {
                 }
             }
         });
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn test_delete_btn_sensitive(&self) -> bool {
+        self.inner.delete_btn.is_sensitive()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn test_selected_session_id(&self) -> Option<String> {
+        self.inner.state.borrow().selected_session_id.clone()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn test_has_active_dialog(&self) -> bool {
+        self.inner
+            .state
+            .borrow()
+            .active_dialog
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn test_apply_session_list(&self, sessions: Vec<AgentSessionInfo>) {
+        Self::apply_session_list(&self.inner, sessions);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn test_try_delete_selected(&self) {
+        Self::prompt_delete_session(&self.inner);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn test_delete_session_direct(&self, id: &str) {
+        Self::delete_session_impl(&self.inner, id.to_string());
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn test_last_error(&self) -> Option<String> {
+        self.inner.state.borrow().last_error.clone()
     }
 }
 
@@ -1467,6 +1623,7 @@ mod tests {
                         let _ = panel_re2.inner.state.borrow_mut();
                     }),
                     parent_window: Rc::new(|| None),
+                    active_live_session_ids: Rc::new(BTreeSet::new),
                 });
 
                 {

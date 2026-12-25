@@ -590,7 +590,7 @@ impl AgentPanel {
                 }
             }));
 
-        let weak_busy = Rc::downgrade(&panel.inner);
+        let weak_live = Rc::downgrade(&panel.inner);
         let weak_current = Rc::downgrade(&panel.inner);
         let weak_win = Rc::downgrade(&panel.inner);
         let weak_adapters = Rc::downgrade(&panel.inner);
@@ -600,14 +600,11 @@ impl AgentPanel {
             .inner
             .history_popover
             .set_callbacks(HistoryPopoverCallbacks {
-                active_busy_session_id: Some(Rc::new(move || {
-                    let inner = weak_busy.upgrade()?;
-                    let st = inner.state.borrow();
-                    if st.phase.is_busy() {
-                        st.active_local_session_id.clone()
-                    } else {
-                        None
-                    }
+                active_live_session_ids: Some(Rc::new(move || {
+                    let Some(inner) = weak_live.upgrade() else {
+                        return std::collections::BTreeSet::new();
+                    };
+                    (AgentPanel { inner }).all_live_session_ids()
                 })),
                 current_session_id: Some(Rc::new(move || {
                     let inner = weak_current.upgrade()?;
@@ -688,7 +685,6 @@ impl AgentPanel {
                 st.selected_profile_id = Some(next);
                 drop(st);
                 panel.profile_changed();
-                panel.preconnect_if_needed();
             });
         let weak = Rc::downgrade(&panel.inner);
         start_new_btn.connect_clicked(move |_| {

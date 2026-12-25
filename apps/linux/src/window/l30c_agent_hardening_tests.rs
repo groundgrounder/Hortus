@@ -39,7 +39,6 @@ fn panel_for(
     codex: bool,
 ) -> AgentPanel {
     let panel = AgentPanel::new();
-    panel.set_auto_preconnect_enabled(false);
     panel.set_runtime_factory(factory);
     panel.set_vault_context(
         core.clone(),
@@ -327,31 +326,23 @@ fn l30c_a1_terminal_snapshot_stops_submission_and_preserves_draft() {
 }
 
 #[test]
-fn l30c_a2_readonly_rebuilds_preconnect_snapshot_and_bound_session() {
+fn l30c_a2_readonly_rebuilds_snapshot_and_bound_session() {
     run_on_gtk_test_thread("l30c_a2_readonly", || {
         let tmp = tempfile::tempdir().unwrap();
         let (core, vault) = workspace(&tmp);
         let (first, a) = codex(false);
         let (second, b) = codex(false);
-        let (third, c) = codex(false);
-        let factory = ScriptedRuntimeFactory::new([first, second, third]);
+        let factory = ScriptedRuntimeFactory::new([first, second]);
         let panel = panel_for(&core, &vault, factory.clone(), true);
-        panel.retry_connection();
-        a.expect_call("thread/start");
-        wait_for(&panel, Phase::Ready);
         panel.set_permission_mode(PermissionMode::ReadOnly);
-        assert_eq!(
-            b.expect_call("thread/start")["params"]["sandbox"],
-            "read-only"
-        );
-        wait_for(&panel, Phase::Ready);
+        assert_eq!(panel.selected_permission_mode(), PermissionMode::ReadOnly);
         assert!(panel.submit_prompt_text("read".into()));
         assert_eq!(panel.phase(), Phase::Snapshotting);
         panel.set_permission_mode(PermissionMode::Interactive);
-        let initial = c.expect_call("thread/start");
+        let initial = a.expect_call("thread/start");
         assert_ne!(initial["params"]["sandbox"], "read-only");
-        let req = c.expect_call("turn/start");
-        c.codex_ack_turn(&req, "turn");
+        let req = a.expect_call("turn/start");
+        a.codex_ack_turn(&req, "turn");
         wait_for(&panel, Phase::Running);
         panel.set_permission_mode(PermissionMode::ReadOnly);
         assert_eq!(
@@ -362,13 +353,11 @@ fn l30c_a2_readonly_rebuilds_preconnect_snapshot_and_bound_session() {
         assert!(!panel.profile_combo().is_sensitive());
         panel.profile_combo().set_selected(0);
         assert_eq!(panel.selected_profile_id().as_deref(), Some("two"));
-        c.codex_finish("turn", "completed");
+        a.codex_finish("turn", "completed");
         wait_for(&panel, Phase::Ready);
-        let (fourth, d) = codex(false);
-        factory.push_transport(fourth);
         panel.set_permission_mode(PermissionMode::ReadOnly);
         assert_eq!(
-            d.expect_call("thread/resume")["params"]["sandbox"],
+            b.expect_call("thread/resume")["params"]["sandbox"],
             "read-only"
         );
         wait_for(&panel, Phase::Ready);
@@ -382,15 +371,13 @@ fn l30c_a2_readonly_rebuilds_preconnect_snapshot_and_bound_session() {
 }
 
 #[test]
-fn l30c_a3_preconnect_queue_snapshot_cancel_and_delayed_cancel() {
+fn l30c_a3_snapshot_cancel_and_delayed_cancel() {
     run_on_gtk_test_thread("l30c_a3_queue", || {
         let tmp = tempfile::tempdir().unwrap();
         let (core, vault) = workspace(&tmp);
         let (first, a) = acp(false);
         let factory = ScriptedRuntimeFactory::new([first]);
         let panel = panel_for(&core, &vault, factory.clone(), false);
-        panel.retry_connection();
-        assert_eq!(panel.phase(), Phase::Preconnecting);
         assert!(panel.submit_prompt_text("queued".into()));
         let prompt = a.expect_call("session/prompt");
         assert!(prompt.to_string().contains("queued"));
@@ -405,12 +392,10 @@ fn l30c_a3_preconnect_queue_snapshot_cancel_and_delayed_cancel() {
         let (second, b) = acp(false);
         let factory = ScriptedRuntimeFactory::new([second]);
         let panel = panel_for(&core, &vault, factory.clone(), false);
-        panel.retry_connection();
-        wait_for(&panel, Phase::Ready);
         assert!(panel.submit_prompt_text("save draft".into()));
         assert_eq!(panel.phase(), Phase::Snapshotting);
         panel.stop_or_cancel();
-        assert_eq!(panel.phase(), Phase::Ready);
+        assert_eq!(panel.phase(), Phase::Idle);
         assert_eq!(draft(&panel), "save draft");
         panel.submit_from_composer();
         b.expect_call("session/prompt");
@@ -526,7 +511,6 @@ fn l30c_a3_real_blocked_handshakes_are_reaped_concurrently() {
                 marker.to_string_lossy().into_owned(),
             ];
             let panel = AgentPanel::new();
-            panel.set_auto_preconnect_enabled(false);
             panel.set_vault_context(
                 core.clone(),
                 Some(vault.clone()),
@@ -535,7 +519,7 @@ fn l30c_a3_real_blocked_handshakes_are_reaped_concurrently() {
                 BTreeMap::new(),
             );
             panel.set_profiles(vec![profile], None);
-            panel.retry_connection();
+            assert!(panel.submit_prompt_text("spawn blocked child".into()));
             assert!(
                 pump_until(3000, || marker.exists()),
                 "{:?}",
@@ -637,9 +621,12 @@ fn l30c_a4_memory_across_restart_and_corruption_guard() {
         let (core, vault) = workspace(&tmp);
         let path = linux_prefs_path_with_core(&core).unwrap();
         save_show_format_toolbar_to(&path, false).unwrap();
-        let (mock, _peer) = codex(false);
+        let (mock, peer) = codex(false);
         let panel = panel_for(&core, &vault, ScriptedRuntimeFactory::new([mock]), true);
-        panel.retry_connection();
+        assert!(panel.submit_prompt_text("start memory test".into()));
+        let t1 = peer.expect_call("turn/start");
+        peer.codex_ack_turn(&t1, "mem-t1");
+        peer.codex_finish("mem-t1", "completed");
         wait_for(&panel, Phase::Ready);
         assert!(pump_until(3000, || panel.model_button().is_sensitive()));
         panel.request_set_model("o4-mini".into());
@@ -657,9 +644,12 @@ fn l30c_a4_memory_across_restart_and_corruption_guard() {
         close(&panel);
         assert_eq!(load_agent_choices(&path, "one"), AgentChoices::default());
         assert!(!load_show_format_toolbar_from(&path));
-        let (next, _peer) = codex(false);
+        let (next, next_peer) = codex(false);
         let p = panel_for(&core, &vault, ScriptedRuntimeFactory::new([next]), true);
-        p.retry_connection();
+        assert!(p.submit_prompt_text("restore memory test".into()));
+        let t2 = next_peer.expect_call("turn/start");
+        next_peer.codex_ack_turn(&t2, "mem-t2");
+        next_peer.codex_finish("mem-t2", "completed");
         assert!(pump_until(3000, || p.thought_label_text() == "xhigh"));
         close(&p);
         for broken in [
@@ -926,48 +916,28 @@ fn l30c_a1_failed_turn_resumes_and_unavailable_never_redirects() {
 }
 
 #[test]
-fn l30c_a2_readonly_during_blocked_preconnect_and_first_handshake() {
+fn l30c_a2_readonly_during_first_handshake() {
     run_on_gtk_test_thread("l30c_a2_handshake", || {
-        for preconnect in [true, false] {
-            let tmp = tempfile::tempdir().unwrap();
-            let (core, vault) = workspace(&tmp);
-            let (mut first, a) = codex(false);
-            first.defer_reply = Some("initialize");
-            let (second, b) = codex(false);
-            let factory = ScriptedRuntimeFactory::new([first, second]);
-            let panel = panel_for(&core, &vault, factory.clone(), true);
-            if preconnect {
-                panel.retry_connection();
-            } else {
-                assert!(panel.submit_prompt_text("read".into()));
-            }
-            a.expect_call("initialize");
-            assert_eq!(
-                panel.phase(),
-                if preconnect {
-                    Phase::Preconnecting
-                } else {
-                    Phase::Connecting
-                }
-            );
-            panel.set_permission_mode(PermissionMode::ReadOnly);
-            assert_eq!(
-                b.expect_call("thread/start")["params"]["sandbox"],
-                "read-only"
-            );
-            assert_eq!(a.shutdown_count(), 1);
-            if preconnect {
-                wait_for(&panel, Phase::Ready);
-            } else {
-                b.expect_call("turn/start");
-            }
-            assert_eq!(
-                core.list_agent_sessions_full(Some(vault)).unwrap().len(),
-                usize::from(!preconnect)
-            );
-            assert_eq!(factory.spawn_count(), 2);
-            close(&panel);
-        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, vault) = workspace(&tmp);
+        let (mut first, a) = codex(false);
+        first.defer_reply = Some("initialize");
+        let (second, b) = codex(false);
+        let factory = ScriptedRuntimeFactory::new([first, second]);
+        let panel = panel_for(&core, &vault, factory.clone(), true);
+        assert!(panel.submit_prompt_text("read".into()));
+        a.expect_call("initialize");
+        assert_eq!(panel.phase(), Phase::Connecting);
+        panel.set_permission_mode(PermissionMode::ReadOnly);
+        assert_eq!(
+            b.expect_call("thread/start")["params"]["sandbox"],
+            "read-only"
+        );
+        assert_eq!(a.shutdown_count(), 1);
+        b.expect_call("turn/start");
+        assert_eq!(core.list_agent_sessions_full(Some(vault)).unwrap().len(), 1);
+        assert_eq!(factory.spawn_count(), 2);
+        close(&panel);
     });
 }
 
@@ -979,7 +949,9 @@ fn l30c_a3_waiting_control_does_not_block_events_or_close() {
         let (mut mock, peer) = acp(false);
         mock.defer_reply = Some("session/set_config_option");
         let panel = panel_for(&core, &vault, ScriptedRuntimeFactory::new([mock]), false);
-        panel.retry_connection();
+        assert!(panel.submit_prompt_text("warmup split".into()));
+        let req = peer.expect_call("session/prompt");
+        peer.acp_finish(&req, "m", 1, 1);
         wait_for(&panel, Phase::Ready);
         panel.request_set_model("o4-mini".into());
         peer.expect_call("session/set_config_option");
@@ -1017,7 +989,9 @@ fn l30c_a4_delayed_thought_restore_and_manual_override() {
             });
             mock.defer_reply = Some("session/set_config_option");
             let panel = panel_for(&core, &vault, ScriptedRuntimeFactory::new([mock]), false);
-            panel.retry_connection();
+            assert!(panel.submit_prompt_text("warmup delayed".into()));
+            let req = peer.expect_call("session/prompt");
+            peer.acp_finish(&req, "m", 1, 1);
             wait_for(&panel, Phase::Ready);
             assert!(panel.session_controls().thought_levels.is_empty());
             if manual {

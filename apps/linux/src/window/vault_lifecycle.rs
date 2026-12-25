@@ -292,6 +292,9 @@ impl WindowInner {
                         Arc::clone(&services.api_secrets),
                         Arc::clone(&services.api_models_cache),
                     );
+                    win.panels()
+                        .agent_panel
+                        .set_window_registry(Arc::clone(&services.windows));
                     win.sync_agent_profiles_menus(&cfg_snap);
                     let resolved_code = crate::platform::monospace::resolve_code_font(
                         cfg_snap.code_font.as_deref(),
@@ -320,9 +323,6 @@ impl WindowInner {
                         login_proxy_env,
                     );
                     win.load_saved_layout();
-                    if win.is_static_tool_visible(crate::core::StaticToolKind::Agent) {
-                        win.panels().agent_panel.preconnect_if_needed();
-                    }
                     if let Some(warn) = font_warning {
                         win.show_toast(&crate::i18n::fmt1(
                             crate::i18n::Key::ToastKatexNotice,
@@ -783,9 +783,6 @@ impl WindowInner {
                         login_path,
                         login_proxy_env,
                     );
-                    if win.is_static_tool_visible(crate::core::StaticToolKind::Agent) {
-                        win.panels().agent_panel.preconnect_if_needed();
-                    }
 
                     let weak_ui = Rc::downgrade(&win);
                     glib::MainContext::default().spawn_local(async move {

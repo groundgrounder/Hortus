@@ -29,7 +29,7 @@ use hortus_config::{AgentProfile, ApiAgentProfile};
 use hortus_ffi::{
     AgentApprovalDecisionInput, ApiAgentEventInfo, ApiSessionStartConfig, WorkspaceCore,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -57,7 +57,6 @@ pub fn live_agent_session_threads() -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelSessionPhase {
     Idle,
-    Preconnecting,
     Snapshotting,
     Connecting,
     Ready,
@@ -70,12 +69,24 @@ pub enum PanelSessionPhase {
 
 impl PanelSessionPhase {
     /// 当前是否存在活跃中的 Agent 轮次或用户触发的建链/快照任务。
-    /// 后台无待发消息的纯预连接（`Preconnecting`）不视为活跃任务，不触发关闭确认或 `Esc` 中止。
     pub fn has_active_turn(self) -> bool {
         matches!(
             self,
             Self::Snapshotting
                 | Self::Connecting
+                | Self::Running
+                | Self::AwaitingApproval
+                | Self::Cancelling
+        )
+    }
+
+    /// 当前阶段是否对应可能仍有活跃客户端/子进程绑定的存活会话（含 `Ready`），严禁删除其本地记录与快照。
+    pub fn is_live_session(self) -> bool {
+        matches!(
+            self,
+            Self::Snapshotting
+                | Self::Connecting
+                | Self::Ready
                 | Self::Running
                 | Self::AwaitingApproval
                 | Self::Cancelling
@@ -94,8 +105,6 @@ impl PanelSessionPhase {
 
 #[derive(Clone, Debug)]
 pub enum SessionStartMode {
-    /// 面板可见后台预连接：0 快照、无待发消息、意外审批自动拒绝。
-    Preconnect,
     Start {
         title: Option<String>,
         local_id: String,
@@ -167,7 +176,6 @@ pub enum ControllerEvent {
 
 enum ActorCmd {
     Submit(TurnInput),
-    BindSnapshot(String, Option<String>),
     SetModel(String),
     SetThoughtLevel(String),
     UpdateApiModels(Vec<String>),
@@ -221,12 +229,6 @@ impl ActiveSessionClient {
     pub fn submit(&self, text: String) -> bool {
         self.cmd_tx
             .send(ActorCmd::Submit(TurnInput { text }))
-            .is_ok()
-    }
-
-    pub fn bind_snapshot(&self, local_id: String, title: Option<String>) -> bool {
-        self.cmd_tx
-            .send(ActorCmd::BindSnapshot(local_id, title))
             .is_ok()
     }
 
@@ -483,9 +485,6 @@ fn run_api_session_actor(
     }
 
     let (local_id, initial_messages) = match &req.mode {
-        SessionStartMode::Preconnect => {
-            return;
-        }
         SessionStartMode::Start { local_id, .. } => (local_id.clone(), Vec::new()),
         SessionStartMode::Resume {
             local_id,
@@ -732,7 +731,6 @@ fn run_api_session_actor(
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             let (kind, result): (CommandKind, Result<(), String>) = match cmd {
-                ActorCmd::BindSnapshot(_, _) => continue,
                 ActorCmd::UpdateApiModels(models) => {
                     let cleaned = normalized_models(&models);
                     if !cleaned.is_empty() {
@@ -888,8 +886,7 @@ fn run_session_actor(
     queue.push(ControllerEvent::Preferences { gen_id, choices });
     let mut replay = false;
     let local_id = match &req.mode {
-        SessionStartMode::Preconnect => None,
-        SessionStartMode::Start { local_id, .. } => Some(local_id),
+        SessionStartMode::Start { local_id, .. } => local_id,
         SessionStartMode::Resume {
             local_id,
             load_history,
@@ -917,7 +914,7 @@ fn run_session_actor(
                 fail(localize_core_error(&err.to_string()), false);
                 return;
             }
-            Some(local_id)
+            local_id
         }
     };
     let mark = |id: &str, state: &str, code| {
@@ -937,17 +934,15 @@ fn run_session_actor(
     };
     let fail_open = |error, retryable| {
         if !cancelled() {
-            if let Some(id) = local_id {
-                mark(
-                    id,
-                    if matches!(req.mode, SessionStartMode::Resume { .. }) {
-                        "interrupted"
-                    } else {
-                        "failed"
-                    },
-                    None,
-                );
-            }
+            mark(
+                local_id,
+                if matches!(req.mode, SessionStartMode::Resume { .. }) {
+                    "interrupted"
+                } else {
+                    "failed"
+                },
+                None,
+            );
             fail(error, retryable);
         }
     };
@@ -1010,7 +1005,6 @@ fn run_session_actor(
     };
     let identity = handle.identity();
     let (control, events) = handle.split();
-    let bound = AtomicBool::new(false);
     let bind = |id: &str, title: Option<String>| {
         req.persistence.bind_meta(
             req.core.clone(),
@@ -1021,7 +1015,6 @@ fn run_session_actor(
             Some(req.profile.id.clone()),
             title,
         )?;
-        bound.store(true, Ordering::Release);
         queue.push(ControllerEvent::SnapshotBound {
             gen_id,
             local_session_id: id.into(),
@@ -1034,15 +1027,13 @@ fn run_session_actor(
         cancelled();
         return;
     }
-    if let Some(id) = local_id
-        && let Err(err) = bind(
-            id,
-            match &req.mode {
-                SessionStartMode::Start { title, .. } => title.clone(),
-                _ => None,
-            },
-        )
-    {
+    if let Err(err) = bind(
+        local_id,
+        match &req.mode {
+            SessionStartMode::Start { title, .. } => title.clone(),
+            SessionStartMode::Resume { .. } => None,
+        },
+    ) {
         fail_open(localize_core_error(&err), false);
         let _ = control.close();
         return;
@@ -1055,12 +1046,12 @@ fn run_session_actor(
     }
     let emit = |event| queue.push(ControllerEvent::Agent { gen_id, event });
     emit(AgentEvent::ControlsUpdated(control.controls()));
-    let mut active_id = local_id.cloned();
+    let active_id = local_id.clone();
     let finished = AtomicBool::new(false);
     // 事件接收与同步 RPC 分离。即使控件请求尚未返回，仍可合流、接收退出或中断 RPC。
     thread::scope(|scope| {
         let reader = scope.spawn(|| {
-            let outcome = receive_events(events, &control, &bound, stop_flag, emit);
+            let outcome = receive_events(events, &control, stop_flag, emit);
             finished.store(true, Ordering::Release);
             control.request_close();
             outcome
@@ -1072,24 +1063,11 @@ fn run_session_actor(
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             let (kind, result) = match cmd {
-                ActorCmd::BindSnapshot(id, title) => {
-                    if let Err(err) = bind(&id, title) {
-                        mark(&id, "failed", None);
-                        fail(localize_core_error(&err), false);
-                        break;
-                    }
-                    active_id = Some(id);
-                    continue;
-                }
                 ActorCmd::Submit(input) => {
-                    let Some(id) = active_id.as_ref() else {
-                        fail(tr(Key::AgentErrResumeUnavailable).into(), false);
-                        break;
-                    };
                     // 续发前也要验证基线仍在运行，拒绝迟到的终态写入。
                     if let Err(err) =
                         req.core
-                            .mark_agent_session(id.clone(), "running".into(), None)
+                            .mark_agent_session(active_id.clone(), "running".into(), None)
                     {
                         fail(localize_core_error(&err.to_string()), false);
                         break;
@@ -1139,9 +1117,7 @@ fn run_session_actor(
         }
         let _ = control.close();
         let outcome = reader.join().unwrap_or_default();
-        if let Some(id) = active_id {
-            mark(&id, "exited", outcome.code);
-        }
+        mark(&active_id, "exited", outcome.code);
         if !is_stopped() {
             emit(AgentEvent::Exited(outcome));
         }
@@ -1151,12 +1127,10 @@ fn run_session_actor(
 fn receive_events(
     events: mpsc::Receiver<AgentEvent>,
     control: &hortus_agent::SessionControl,
-    bound: &AtomicBool,
     stop: &AtomicBool,
     mut emit: impl FnMut(AgentEvent),
 ) -> ExitOutcome {
     let mut coalescer = DeltaCoalescer::default();
-    let mut denied = HashSet::new();
     loop {
         if stop.load(Ordering::Acquire) {
             control.request_close();
@@ -1171,11 +1145,6 @@ fn receive_events(
             Ok(AgentEvent::ThoughtDelta { turn, item, text }) => {
                 coalescer.push_thought(turn, item, text, now, &mut emit)
             }
-            Ok(AgentEvent::ApprovalRequested(req)) if !bound.load(Ordering::Acquire) => {
-                denied.insert(req.id);
-                let _ = control.decide(req.id, ApprovalDecision::Deny);
-            }
-            Ok(AgentEvent::ApprovalResolved { id, .. }) if denied.remove(&id) => {}
             Ok(AgentEvent::Exited(outcome)) => {
                 coalescer.flush_all(&mut emit);
                 return outcome;

@@ -32,6 +32,7 @@ use crate::render::diagram::{DiagramExportKind, DiagramExportMeta};
 use crate::render::math::MathRenderService;
 use crate::services::api_secret_store::{ApiModelsCache, ApiSecretStore};
 use crate::services::ui_prefs::AgentChoices;
+use crate::services::window_registry::WindowRegistry;
 use crate::settings::dialog::{ApiRuntimeFactory, LiveApiRuntimeFactory};
 use gtk4::gdk;
 use gtk4::glib;
@@ -44,7 +45,7 @@ use hortus_ffi::{ApiRequestCancellation, DiagramEngine, VaultHandle, WorkspaceCo
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -103,6 +104,15 @@ pub(super) struct ModelMenuEntry {
     selected: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum RetryAction {
+    #[default]
+    None,
+    ReconnectSession,
+    RefreshApiModels,
+    RetryApiTurn,
+}
+
 #[derive(Clone)]
 pub(super) struct PendingTurnDraft {
     raw_text: String,
@@ -141,18 +151,14 @@ pub(super) struct AgentPanelState {
     api_runtime_factory: Arc<dyn ApiRuntimeFactory>,
     api_secrets: Option<Arc<dyn ApiSecretStore>>,
     api_models_cache: Option<Arc<ApiModelsCache>>,
-    silent_api_models_refresh_enabled: bool,
+    windows: Option<Arc<WindowRegistry>>,
     api_models_refreshing: bool,
     api_models_refresh_gen: u64,
     api_models_refresh_cancel: Option<Arc<ApiRequestCancellation>>,
-    silent_api_models_gen: u64,
-    silent_api_models_cancel: Option<Arc<ApiRequestCancellation>>,
-    silent_refreshed_session_ids: HashSet<String>,
-    #[cfg(test)]
-    is_process_runtime_factory: bool,
-    auto_preconnect_enabled: bool,
-    #[cfg(test)]
-    allow_process_preconnect_in_test: bool,
+    api_key_lookup_gen: u64,
+    api_prefs_load_gen: u64,
+    retry_action: RetryAction,
+    last_api_turn_prompt: Option<String>,
     profiles: Vec<PanelProfile>,
     api_idle_choices: HashMap<String, AgentChoices>,
     pending_api_key: Option<String>,
@@ -186,7 +192,6 @@ pub(super) struct AgentPanelState {
     active_local_session_id: Option<String>,
     active_external_session_id: Option<String>,
     active_session_title: Option<String>,
-    preconnected_handle_live: bool,
     active_turn: Option<TurnId>,
     session_model: Option<ModelId>,
     session_controls: SessionControls,
@@ -244,18 +249,14 @@ impl Default for AgentPanelState {
             api_runtime_factory: Arc::new(LiveApiRuntimeFactory),
             api_secrets: None,
             api_models_cache: None,
-            silent_api_models_refresh_enabled: true,
+            windows: None,
             api_models_refreshing: false,
             api_models_refresh_gen: 0,
             api_models_refresh_cancel: None,
-            silent_api_models_gen: 0,
-            silent_api_models_cancel: None,
-            silent_refreshed_session_ids: HashSet::new(),
-            #[cfg(test)]
-            is_process_runtime_factory: true,
-            auto_preconnect_enabled: true,
-            #[cfg(test)]
-            allow_process_preconnect_in_test: false,
+            api_key_lookup_gen: 0,
+            api_prefs_load_gen: 0,
+            retry_action: RetryAction::None,
+            last_api_turn_prompt: None,
             profiles: Vec::new(),
             api_idle_choices: HashMap::new(),
             pending_api_key: None,
@@ -289,7 +290,6 @@ impl Default for AgentPanelState {
             active_local_session_id: None,
             active_external_session_id: None,
             active_session_title: None,
-            preconnected_handle_live: false,
             active_turn: None,
             session_model: None,
             session_controls: SessionControls::default(),
@@ -441,9 +441,7 @@ impl AgentPanel {
 
     #[cfg(test)]
     pub fn set_runtime_factory(&self, factory: Arc<dyn RuntimeFactory>) {
-        let mut st = self.inner.state.borrow_mut();
-        st.runtime_factory = factory;
-        st.is_process_runtime_factory = false;
+        self.inner.state.borrow_mut().runtime_factory = factory;
     }
 
     #[cfg(test)]
@@ -451,12 +449,35 @@ impl AgentPanel {
         self.inner.state.borrow_mut().api_runtime_factory = factory;
     }
 
-    #[cfg(test)]
-    pub fn set_silent_api_models_refresh_enabled(&self, enabled: bool) {
-        self.inner
-            .state
-            .borrow_mut()
-            .silent_api_models_refresh_enabled = enabled;
+    pub fn set_window_registry(&self, windows: Arc<WindowRegistry>) {
+        self.inner.state.borrow_mut().windows = Some(windows);
+    }
+
+    /// 返回当前面板仍在存活期（含 `Ready` 且客户端存活、以及快照/连接/运行/等待审批/取消阶段）的本地会话 ID。
+    pub fn live_session_id(&self) -> Option<String> {
+        let st = self.inner.state.borrow();
+        if !st.phase.is_live_session() {
+            return None;
+        }
+        if st.phase == PanelSessionPhase::Ready && st.active_client.is_none() {
+            return None;
+        }
+        st.active_local_session_id
+            .clone()
+            .or_else(|| st.prepared_local_id.clone())
+    }
+
+    /// 汇总本面板与同进程兄弟窗口的所有存活本地会话 ID（禁删集合）。
+    pub fn all_live_session_ids(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        if let Some(local) = self.live_session_id() {
+            ids.insert(local);
+        }
+        let windows = self.inner.state.borrow().windows.clone();
+        if let Some(windows) = windows {
+            ids.extend(windows.live_agent_session_ids());
+        }
+        ids
     }
 
     pub fn set_api_services(
@@ -473,11 +494,6 @@ impl AgentPanel {
         if no_client && self.selected_profile().is_some_and(|p| p.is_api()) {
             self.refresh_api_models_controls();
         }
-    }
-
-    #[cfg(test)]
-    pub fn set_auto_preconnect_enabled(&self, enabled: bool) {
-        self.inner.state.borrow_mut().auto_preconnect_enabled = enabled;
     }
 
     pub fn set_render_services(
@@ -517,6 +533,7 @@ impl AgentPanel {
             st.login_proxy_env = login_proxy_env;
         }
         self.inner.history_popover.set_context(core, vault_root);
+        self.load_api_idle_preferences_async();
         self.sync_stack_page();
     }
 

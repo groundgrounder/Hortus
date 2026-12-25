@@ -107,6 +107,7 @@ impl WindowInner {
         let weak_c_toast = Rc::downgrade(self);
         let weak_win = Rc::downgrade(self);
         let weak_dirty = Rc::downgrade(self);
+        let weak_live = Rc::downgrade(self);
         self.panels().changes_panel.set_callbacks(ChangesCallbacks {
             is_dirty: Rc::new(move |path| {
                 weak_dirty.upgrade().is_some_and(|win| {
@@ -138,6 +139,12 @@ impl WindowInner {
                 }
             }),
             parent_window: Rc::new(move || weak_win.upgrade().map(|w| w.window.clone())),
+            active_live_session_ids: Rc::new(move || {
+                weak_live
+                    .upgrade()
+                    .map(|win| win.panels().agent_panel.all_live_session_ids())
+                    .unwrap_or_default()
+            }),
         });
 
         let weak_ag_settings = Rc::downgrade(self);
@@ -303,9 +310,6 @@ impl WindowInner {
             cfg.api_profiles.clone(),
             cfg.agent_default_profile.clone(),
         );
-        if self.is_static_tool_visible(StaticToolKind::Agent) {
-            self.panels().agent_panel.preconnect_if_needed();
-        }
     }
 
     pub fn build_settings_dialog(self: &Rc<Self>) -> Option<SettingsDialog> {

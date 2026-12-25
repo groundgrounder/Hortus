@@ -203,6 +203,19 @@ impl WindowBridge for WindowInnerBridge {
             !st.disposing && st.suppressing_session_save
         })
     }
+
+    fn live_agent_session_ids(&self) -> Vec<String> {
+        let Some(win) = self.weak.upgrade() else {
+            return Vec::new();
+        };
+        if win.state.borrow().disposing {
+            return Vec::new();
+        }
+        let Some(folder) = &win.folder else {
+            return Vec::new();
+        };
+        folder.agent_panel.live_session_id().into_iter().collect()
+    }
 }
 
 impl WindowInner {

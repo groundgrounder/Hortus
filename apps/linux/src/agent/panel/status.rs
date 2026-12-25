@@ -2,8 +2,8 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::AgentPanel;
-use crate::agent::session_controller::{PanelSessionPhase, SessionStartMode};
+use super::{AgentPanel, RetryAction};
+use crate::agent::session_controller::PanelSessionPhase;
 use crate::i18n::{Key, tr};
 use gtk4::prelude::*;
 
@@ -43,12 +43,6 @@ impl AgentPanel {
                 "hortus-agent-dot-idle",
                 false,
                 false,
-            ),
-            PanelSessionPhase::Preconnecting => (
-                Key::AgentPanelStatusConnecting,
-                "hortus-agent-dot-running",
-                true,
-                true,
             ),
             PanelSessionPhase::Snapshotting => (
                 Key::AgentPanelStatusSnapshotting,
@@ -182,7 +176,7 @@ impl AgentPanel {
         }
     }
 
-    /// 用户点击「重试连接」后主动发起一次重新连接（绝不自动死循环重试）。
+    /// 用户点击错误横幅「重试」后按显式记录的 `RetryAction` 执行精确动作（绝不无快照启动 CLI 或误拆活 API 会话）。
     pub fn retry_connection(&self) {
         if self.inner.stack.visible_child_name().as_deref() != Some("chat") {
             return;
@@ -194,11 +188,68 @@ impl AgentPanel {
         if self.has_active_turn() {
             return;
         }
+        let action = self.inner.state.borrow().retry_action;
         self.clear_error_banner();
-        if self.inner.state.borrow().active_local_session_id.is_some() {
-            self.resume_bound(profile, false);
-        } else if let crate::agent::api_session_bridge::PanelProfile::Cli(cli) = profile {
-            self.start_session_actor(cli, SessionStartMode::Preconnect);
+        match action {
+            RetryAction::RefreshApiModels => {
+                if profile.is_api() {
+                    self.refresh_api_models();
+                }
+            }
+            RetryAction::RetryApiTurn => {
+                let (live_ready, prompt_opt, has_bound) = {
+                    let st = self.inner.state.borrow();
+                    (
+                        st.active_client.is_some()
+                            && st.protocol_ready
+                            && st.phase == PanelSessionPhase::Ready,
+                        st.last_api_turn_prompt.clone(),
+                        st.active_local_session_id.is_some(),
+                    )
+                };
+                if live_ready {
+                    if let Some(prompt) = prompt_opt {
+                        let sent = {
+                            let mut st = self.inner.state.borrow_mut();
+                            if st.active_client.as_ref().is_some_and(|c| c.submit(prompt)) {
+                                st.phase = PanelSessionPhase::Running;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if sent {
+                            self.sync_phase_ui();
+                        } else {
+                            self.show_error_banner_with_action(
+                                tr(Key::AgentErrTransportClosed),
+                                if has_bound {
+                                    RetryAction::ReconnectSession
+                                } else {
+                                    RetryAction::None
+                                },
+                            );
+                        }
+                    }
+                } else if has_bound {
+                    self.resume_bound(profile, false);
+                }
+            }
+            RetryAction::ReconnectSession => {
+                if self.inner.state.borrow().active_local_session_id.is_some() {
+                    self.resume_bound(profile, false);
+                }
+            }
+            RetryAction::None => {
+                let can_reconnect = {
+                    let st = self.inner.state.borrow();
+                    st.active_local_session_id.is_some()
+                        && (!st.protocol_ready || st.active_client.is_none() || st.needs_resume)
+                };
+                if can_reconnect && self.can_resume() {
+                    self.resume_bound(profile, false);
+                }
+            }
         }
     }
 
@@ -208,19 +259,29 @@ impl AgentPanel {
     }
 
     pub(super) fn show_error_banner(&self, text: &str) {
-        self.show_error_banner_with_retry(text, false);
+        self.show_error_banner_with_action(text, RetryAction::None);
     }
 
-    pub(super) fn show_error_banner_with_retry(&self, text: &str, show_retry: bool) {
-        self.inner.state.borrow_mut().last_error = Some(text.to_string());
+    pub(super) fn show_error_banner_with_action(&self, text: &str, action: RetryAction) {
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.last_error = Some(text.to_string());
+            st.retry_action = action;
+        }
         self.inner.error_label.set_text(text);
         self.inner.start_new_btn.set_visible(false);
-        self.inner.retry_err_btn.set_visible(show_retry);
+        self.inner
+            .retry_err_btn
+            .set_visible(action != RetryAction::None);
         self.inner.error_revealer.set_reveal_child(true);
     }
 
     pub(super) fn clear_error_banner(&self) {
-        self.inner.state.borrow_mut().last_error = None;
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.last_error = None;
+            st.retry_action = RetryAction::None;
+        }
         self.inner.error_label.set_text("");
         self.inner.start_new_btn.set_visible(false);
         self.inner.retry_err_btn.set_visible(false);

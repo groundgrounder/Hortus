@@ -178,7 +178,6 @@ fn make_panel(
         on_query_active_selection: Rc::new(|| None),
         on_insert_reply: Rc::new(|_| {}),
     });
-    panel.set_auto_preconnect_enabled(false);
     panel.set_vault_context(core, Some(vault.to_string()), None, None, BTreeMap::new());
     panel.set_profiles(make_profiles(), Some("claude".into()));
     let diagram_engine = DiagramEngine::new().unwrap();

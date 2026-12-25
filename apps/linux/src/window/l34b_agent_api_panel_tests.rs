@@ -219,8 +219,6 @@ fn l34b_zero_key_reads_idle_controls_and_live_switching() {
             let settled = Rc::new(AtomicUsize::new(0));
             let panel = AgentPanel::new();
             panel.set_callbacks(noop_callbacks(dirty, settled));
-            panel.set_auto_preconnect_enabled(false);
-            panel.set_silent_api_models_refresh_enabled(false);
             panel.set_api_runtime_factory(factory.clone());
             panel.set_api_services(secrets.clone(), cache.clone());
             panel.set_vault_context(core, Some(vault), None, None, BTreeMap::new());
@@ -295,9 +293,8 @@ fn l34b_zero_key_reads_idle_controls_and_live_switching() {
             );
             assert_eq!(secrets.read_count(), 0);
 
-            // 发送首轮消息：必须按空闲态所选 model & reasoning_effort 发起请求。
+            // 发送首轮消息：必须按空闲态所选 model & reasoning_effort 发起请求（密钥在后台读取，不阻塞主线程）。
             assert!(panel.submit_prompt_text("Hello Wave B".into()));
-            assert_eq!(secrets.read_count(), 1);
             assert!(pump_until(4000, || {
                 panel.phase() == PanelSessionPhase::Ready
                     && panel
@@ -305,6 +302,7 @@ fn l34b_zero_key_reads_idle_controls_and_live_switching() {
                         .iter()
                         .any(|(t, _)| t.contains("First reply from reasoner"))
             }));
+            assert_eq!(secrets.read_count(), 1);
             assert_eq!(panel.confirmed_model_text(), "deepseek-reasoner");
             assert_eq!(
                 panel.session_controls().current_thought_level_id.as_deref(),
@@ -358,7 +356,6 @@ fn l34b_refresh_models_updates_cache_and_cancels_on_connection_change() {
             );
 
             let panel = AgentPanel::new();
-            panel.set_auto_preconnect_enabled(false);
             panel.set_api_runtime_factory(factory.clone());
             panel.set_api_services(secrets.clone(), cache.clone());
             panel.set_vault_context(core, Some(vault), None, None, BTreeMap::new());
@@ -437,8 +434,6 @@ fn l34b_missing_key_guard_local_empty_key_and_staging_cleanup() {
             );
 
             let panel = AgentPanel::new();
-            panel.set_auto_preconnect_enabled(false);
-            panel.set_silent_api_models_refresh_enabled(false);
             panel.set_api_runtime_factory(factory.clone());
             panel.set_api_services(secrets.clone(), cache);
             panel.set_vault_context(
@@ -469,9 +464,11 @@ fn l34b_missing_key_guard_local_empty_key_and_staging_cleanup() {
                 Some("remote".into()),
             );
 
-            // 非本地端点缺 Key：在快照和发网前直接拦截。
-            assert!(!panel.submit_prompt_text("should fail".into()));
-            assert!(panel.error_banner_visible());
+            // 非本地端点缺 Key：后台读取密钥后直接拦截，不拍快照、不发网且还原草稿。
+            assert!(panel.submit_prompt_text("should fail".into()));
+            assert!(pump_until(2000, || {
+                panel.error_banner_visible() && panel.phase() == PanelSessionPhase::Idle
+            }));
             assert_eq!(
                 panel.last_error().as_deref(),
                 Some(tr(Key::AgentApiErrKeyMissing))
@@ -554,8 +551,6 @@ fn l34b_full_turn_tool_approval_readonly_hotswitch_cancel_and_history_resume() {
 
             let panel = AgentPanel::new();
             panel.set_callbacks(noop_callbacks(Rc::clone(&dirty), Rc::clone(&settled)));
-            panel.set_auto_preconnect_enabled(false);
-            panel.set_silent_api_models_refresh_enabled(false);
             panel.set_api_runtime_factory(factory.clone());
             panel.set_api_services(secrets.clone(), cache.clone());
             panel.set_vault_context(
@@ -719,8 +714,6 @@ fn l34b_api_approval_deny_blocks_write_and_settles_ready() {
 
             let panel = AgentPanel::new();
             panel.set_callbacks(noop_callbacks(Rc::clone(&dirty), Rc::clone(&settled)));
-            panel.set_auto_preconnect_enabled(false);
-            panel.set_silent_api_models_refresh_enabled(false);
             panel.set_api_runtime_factory(factory.clone());
             panel.set_api_services(secrets.clone(), cache);
             panel.set_vault_context(
@@ -814,8 +807,6 @@ fn l34b_snapshot_failure_blocks_api_runtime_start() {
         let factory = ScriptedApiRuntimeFactory::new(json!([]).to_string());
 
         let panel = AgentPanel::new();
-        panel.set_auto_preconnect_enabled(false);
-        panel.set_silent_api_models_refresh_enabled(false);
         panel.set_api_runtime_factory(factory.clone());
         panel.set_api_services(secrets.clone(), cache);
         panel.set_vault_context(
@@ -894,8 +885,6 @@ fn l34b_snapshot_cancel_blocks_api_runtime_start() {
         let factory = ScriptedApiRuntimeFactory::new(json!([]).to_string());
 
         let panel = AgentPanel::new();
-        panel.set_auto_preconnect_enabled(false);
-        panel.set_silent_api_models_refresh_enabled(false);
         panel.set_api_runtime_factory(factory.clone());
         panel.set_api_services(secrets.clone(), cache);
         panel.set_vault_context(
@@ -919,6 +908,14 @@ fn l34b_snapshot_cancel_blocks_api_runtime_start() {
         panel.set_permission_mode_for_test(hortus_agent::PermissionMode::Interactive);
 
         assert!(panel.submit_prompt_text("Cancel during snapshot".into()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let ctx = gtk4::glib::MainContext::default();
+        while panel.phase() == PanelSessionPhase::Connecting && std::time::Instant::now() < deadline
+        {
+            if !ctx.iteration(false) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         assert_eq!(panel.phase(), PanelSessionPhase::Snapshotting);
         panel.stop_or_cancel();
         assert_eq!(panel.phase(), PanelSessionPhase::Idle);
@@ -1019,8 +1016,6 @@ fn l34b_read_write_tools_update_timeline_disk_and_changes_refresh() {
 
             let panel = AgentPanel::new();
             panel.set_callbacks(noop_callbacks(Rc::clone(&dirty), Rc::clone(&settled)));
-            panel.set_auto_preconnect_enabled(false);
-            panel.set_silent_api_models_refresh_enabled(false);
             panel.set_api_runtime_factory(factory.clone());
             panel.set_api_services(secrets.clone(), cache);
             panel.set_vault_context(
@@ -1204,8 +1199,6 @@ fn l34b_readonly_mode_blocks_write_tool_without_disk_change() {
 
             let panel = AgentPanel::new();
             panel.set_callbacks(noop_callbacks(Rc::clone(&dirty), Rc::clone(&settled)));
-            panel.set_auto_preconnect_enabled(false);
-            panel.set_silent_api_models_refresh_enabled(false);
             panel.set_api_runtime_factory(factory.clone());
             panel.set_api_services(secrets.clone(), cache);
             panel.set_vault_context(
@@ -1354,8 +1347,6 @@ fn l34b_window_lifecycle_zero_leaks_and_capture_evidence() {
                 win.inner
                     .activate_static_tool(crate::core::StaticToolKind::Agent);
                 let panel = win.inner.panels().agent_panel.clone();
-                panel.set_auto_preconnect_enabled(false);
-                panel.set_silent_api_models_refresh_enabled(false);
                 panel.set_api_runtime_factory(factory);
                 panel.set_api_services(secrets, cache);
                 panel.set_all_profiles(

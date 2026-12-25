@@ -618,7 +618,6 @@ impl WindowInner {
             StaticToolKind::Backlinks if self.panels().backlinks_panel.is_dirty() => {
                 self.refresh_backlinks(true);
             }
-            StaticToolKind::Agent => self.panels().agent_panel.preconnect_if_needed(),
             _ => {}
         }
     }

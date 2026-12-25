@@ -285,6 +285,9 @@ fn l34a_validation_save_zero_plaintext_delete_cleanup_and_conflict() {
                 Rc::new(|| None),
             );
             assert!(pump_until(2000, || dlg2.config_loaded_for_test()));
+            assert!(pump_until(2000, || {
+                dlg2.api_key_status_for_test() == (tr(Key::SettingsApiKeyStored).to_string(), true)
+            }));
             let (stored_hint, show_clear) = dlg2.api_key_status_for_test();
             assert_eq!(stored_hint, tr(Key::SettingsApiKeyStored));
             assert!(show_clear);
@@ -446,7 +449,7 @@ fn l34a_explicit_models_and_probe_cancellation_scopes_and_12_errors() {
             // Force read from secret store by saving a mock removal state reset via fresh profile
             dlg.add_custom_api_profile_for_test();
             dlg.start_connection_test_for_test();
-            assert!(dlg.api_probe_state_for_test().1);
+            assert!(pump_until(2500, || dlg.api_probe_state_for_test().1));
             assert_eq!(
                 dlg.api_probe_state_for_test().2,
                 tr(Key::SettingsApiKeyReadFailed)

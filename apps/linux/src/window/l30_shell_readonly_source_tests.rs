@@ -2333,10 +2333,6 @@ fn l30b_a2_agent_permission_pure_text_wide_and_vector_shield_narrow() {
                     },
                     Some(services),
                 );
-                win.inner
-                    .panels()
-                    .agent_panel
-                    .set_auto_preconnect_enabled(false);
                 win.present();
                 win.inner.open_vault_path(vault);
                 assert!(pump_until(4000, || {
@@ -2547,10 +2543,6 @@ fn l30b_a3_agent_attach_icon_scale_alignment_and_actions() {
                     },
                     Some(services),
                 );
-                win.inner
-                    .panels()
-                    .agent_panel
-                    .set_auto_preconnect_enabled(false);
                 win.present();
                 win.inner.open_vault_path(vault);
                 assert!(pump_until(4000, || {
@@ -2733,10 +2725,6 @@ fn l30b_a4_capture_demo_vault_screenshots() {
                 },
                 Some(services),
             );
-            win.inner
-                .panels()
-                .agent_panel
-                .set_auto_preconnect_enabled(false);
             win.present();
             win.inner.open_vault_path(demo_copy);
             assert!(pump_until(5000, || {

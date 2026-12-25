@@ -1135,12 +1135,13 @@ impl SettingsDialog {
     }
 
     pub(super) fn copy_mcp_config_impl(inner: &Rc<SettingsInner>) -> String {
-        let vault_root = (inner.state.borrow().current_vault_root)();
+        let query_vault = Rc::clone(&inner.state.borrow().current_vault_root);
+        let vault_root = query_vault();
         let json = mcp_config_json_for_vault(vault_root.as_deref());
         if let Some(display) = gdk::Display::default() {
             display.clipboard().set_text(&json);
         }
-        (inner.state.borrow().on_toast)(tr(Key::ToastCopiedMcpConfig).into());
+        Self::emit_toast(inner, tr(Key::ToastCopiedMcpConfig).into());
         json
     }
 
@@ -1847,12 +1848,17 @@ impl SettingsDialog {
 
     pub(super) fn delete_profile_impl(inner: &Rc<SettingsInner>, profile_id: &str) {
         Self::cancel_connection_test(inner);
-        Self::cancel_all_api_requests(inner, Some(profile_id));
+        // 删除配置档仅改内存草稿，磁盘 `api-models.json` 裁剪留到点击「保存」成功后的 `retain_profiles`。
+        Self::cancel_all_api_requests(inner, None);
         Self::sync_selected_profile_from_fields(inner, false);
         let next_sel = {
             let mut st = inner.state.borrow_mut();
             st.api_key_drafts.remove(profile_id);
             st.api_key_removals.remove(profile_id);
+            st.api_key_stored_cache.remove(profile_id);
+            st.api_models_list.remove(profile_id);
+            st.api_models_empty.remove(profile_id);
+            st.api_models_error.remove(profile_id);
             let removed_idx = st.profiles.iter().position(|p| p.id() == profile_id);
             st.profiles.retain(|p| p.id() != profile_id);
             if st.default_profile.as_deref() == Some(profile_id) {
