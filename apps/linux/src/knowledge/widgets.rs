@@ -22,12 +22,7 @@ pub fn escape_markup(text: &str) -> String {
 
 /// 按给定主题返回搜索命中词的 `(背景色, 前景色)` 十六进制配对（满足浅/深/高对比度 WCAG 清晰可读）。
 pub fn search_hit_markup_colors(theme: ThemeContext) -> (&'static str, &'static str) {
-    match (theme.is_dark, theme.high_contrast) {
-        (false, false) => ("#FCE8A6", "#231B04"),
-        (false, true) => ("#F7D354", "#0C0900"),
-        (true, false) => ("#5E4A16", "#FFF2C2"),
-        (true, true) => ("#7D6112", "#FFFFFF"),
-    }
+    crate::platform::style::search_hit_markup_hex(theme)
 }
 
 /// 把 `snippet` 中的匹配区间（UTF-16，相对整篇笔记）转换成随主题自适应的 Pango 高亮加粗标记。

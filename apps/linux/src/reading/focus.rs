@@ -408,12 +408,9 @@ impl FocusController {
                 let Some(st) = guard.as_ref() else { return };
 
                 let _ = area.color();
-                let is_dark = adw::StyleManager::default().is_dark();
-                if is_dark {
-                    cr.set_source_rgba(0.11, 0.12, 0.14, 1.0);
-                } else {
-                    cr.set_source_rgba(0.98, 0.98, 0.99, 1.0);
-                }
+                let theme = crate::platform::style::ThemeContext::current();
+                let bg = crate::platform::style::focus_canvas_bg(theme);
+                crate::platform::list_markers::set_source_rgba(cr, &bg);
                 cr.rectangle(0.0, 0.0, f64::from(w), f64::from(h));
                 let _ = cr.fill();
 
@@ -421,22 +418,23 @@ impl FocusController {
                 cr.translate(st.offset_x, st.offset_y);
                 cr.scale(st.scale, st.scale);
 
+                let (hl_fill, hl_border) = crate::platform::style::diagram_hover_colors(theme);
                 let hl = st.hovered.as_ref().and_then(|hit| {
                     (hit.can_collapse || hit.link_target.is_some()).then(|| DiagramHighlight {
                         rect: hit.rect.clone(),
                         fill: SceneColor {
-                            r: 0.21,
-                            g: 0.52,
-                            b: 0.89,
-                            a: 0.10,
+                            r: f64::from(hl_fill.red()),
+                            g: f64::from(hl_fill.green()),
+                            b: f64::from(hl_fill.blue()),
+                            a: f64::from(hl_fill.alpha()),
                         },
                         border: SceneColor {
-                            r: 0.21,
-                            g: 0.52,
-                            b: 0.89,
-                            a: 0.45,
+                            r: f64::from(hl_border.red()),
+                            g: f64::from(hl_border.green()),
+                            b: f64::from(hl_border.blue()),
+                            a: f64::from(hl_border.alpha()),
                         },
-                        border_width: 1.0,
+                        border_width: if theme.high_contrast { 2.0 } else { 1.0 },
                     })
                 });
                 draw_scene(cr, &st.scene, None, hl.as_ref());

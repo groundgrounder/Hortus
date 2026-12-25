@@ -94,11 +94,7 @@ pub fn apply_tag_table_theme_with(
     set_fg("task", &p.task);
     set_fg("task_done_text", &p.task_done_text);
     // Pango 将 alpha == 0 视为未设置（回退为 100% 不透明），必须给非零极小 alpha 且对齐底色 RGB 才能真正隐形占位。
-    let masked_fg = if is_dark {
-        gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 0.002)
-    } else {
-        gdk::RGBA::new(1.0, 1.0, 1.0, 0.002)
-    };
+    let masked_fg = crate::platform::style::masked_placeholder_fg(is_dark);
     for masked_name in [
         "live_masked",
         "reading_bullet_masked",
@@ -108,16 +104,8 @@ pub fn apply_tag_table_theme_with(
             tag.set_foreground_rgba(Some(&masked_fg));
         }
     }
-    let math_fallback_bg = if is_dark {
-        gdk::RGBA::new(0.95, 0.48, 0.45, if high_contrast { 0.24 } else { 0.14 })
-    } else {
-        gdk::RGBA::new(0.76, 0.18, 0.18, if high_contrast { 0.18 } else { 0.10 })
-    };
-    let math_fallback_fg = if is_dark {
-        gdk::RGBA::new(0.99, 0.72, 0.69, 1.0)
-    } else {
-        gdk::RGBA::new(0.62, 0.14, 0.14, 1.0)
-    };
+    let (math_fallback_bg, math_fallback_fg) =
+        crate::platform::style::math_fallback_colors(theme_ctx);
     set_bg("live_math_fallback", &math_fallback_bg);
     set_fg("live_math_fallback", &math_fallback_fg);
     crate::platform::plain_text::apply_plain_text_tag_theme(table, theme_ctx);

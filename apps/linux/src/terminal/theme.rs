@@ -7,17 +7,13 @@
 //! 基于 WCAG 相对亮度自动判别深/浅底并合成满足 AA 对比度（`>= 4.5:1`）的协调 16 色与光标/选区配色。
 
 use crate::platform::style::{
-    ThemeContext, adjust_for_contrast, blend_rgba, composite_over, contrast_ratio, is_dark_color,
+    ADWAITA_DARK_BG, ADWAITA_DARK_FG, ADWAITA_LIGHT_BG, ADWAITA_LIGHT_FG, ThemeContext,
+    adjust_for_contrast, blend_rgba, composite_over, contrast_ratio, is_dark_color,
 };
 use gtk4::gdk;
 use gtk4::graphene;
 use gtk4::prelude::*;
 use vte4::prelude::*;
-
-const ADWAITA_DARK_BG: gdk::RGBA = gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0);
-const ADWAITA_DARK_FG: gdk::RGBA = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-const ADWAITA_LIGHT_BG: gdk::RGBA = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-const ADWAITA_LIGHT_FG: gdk::RGBA = gdk::RGBA::new(46.0 / 255.0, 46.0 / 255.0, 50.0 / 255.0, 1.0);
 
 fn rgb(r: u8, g: u8, b: u8) -> gdk::RGBA {
     gdk::RGBA::new(

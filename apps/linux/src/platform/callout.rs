@@ -5,8 +5,8 @@
 //! Callout 语义卡片与 OKLCH 低饱和调色原语（复刻 `hortus-diagram/src/theme.rs` 现代技术文档风），
 //! 供阅读态 `reading/surface.rs` 与编辑态 `editor/live_preview_overlay.rs` 双态同源复用。
 
-use crate::platform::list_markers::{draw_rounded_rect, set_source_rgba, with_alpha};
-use crate::platform::style::{ThemeContext, adjust_for_contrast, composite_over};
+use crate::platform::list_markers::{draw_rounded_rect, set_source_rgba};
+use crate::platform::style::{ThemeContext, callout_palette_tokens};
 use gtk4::cairo;
 use gtk4::gdk;
 
@@ -14,37 +14,13 @@ use gtk4::gdk;
 pub const CALLOUT_KIND_SHIFT: u32 = 21;
 pub const CALLOUT_KIND_MASK: u32 = 0b111 << CALLOUT_KIND_SHIFT;
 
-/// 10px 圆角卡片半径与标题图标布局度量（与 `reading_callout_margins` 左边距 16px 协调对齐）。
-pub const CALLOUT_CARD_RADIUS_PX: f64 = 10.0;
+/// 12px 圆角卡片半径（五档标尺 card/popover）与标题图标布局度量（与 `reading_callout_margins` 左边距 16px 协调对齐）。
+pub const CALLOUT_CARD_RADIUS_PX: f64 = 12.0;
 pub const CALLOUT_BAR_WIDTH_PX: f64 = 3.0;
 pub const CALLOUT_ICON_SIZE_PX: f64 = 14.5;
 pub const CALLOUT_ICON_GAP_PX: f64 = 6.5;
 /// 标题首行正向缩进，预留 14.5px 矢量图标 + 6.5px 呼吸间距（对齐正文左缘 `lm + 16`）。
 pub const CALLOUT_TITLE_ICON_INDENT_PX: i32 = (CALLOUT_ICON_SIZE_PX + CALLOUT_ICON_GAP_PX) as i32;
-
-/// 将 OKLCH 色彩空间转换为 sRGB `gdk::RGBA`（算法与 `hortus-diagram/src/color.rs` 一致）。
-pub fn oklch_rgba(l: f64, c: f64, hue_deg: f64, alpha: f32) -> gdk::RGBA {
-    let rad = hue_deg.to_radians();
-    let a = c * rad.cos();
-    let b = c * rad.sin();
-    let ll = (l + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
-    let mm = (l - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
-    let ss = (l - 0.089_484_177_5 * a - 1.291_485_548_0 * b).powi(3);
-    fn gamma(v: f64) -> f32 {
-        (if v <= 0.003_130_8 {
-            12.92 * v
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        })
-        .clamp(0.0, 1.0) as f32
-    }
-    gdk::RGBA::new(
-        gamma(4.076_741_662_1 * ll - 3.307_711_591_3 * mm + 0.230_969_929_2 * ss),
-        gamma(-1.268_438_004_6 * ll + 2.609_757_401_1 * mm - 0.341_319_396_5 * ss),
-        gamma(-0.004_196_086_3 * ll - 0.703_418_614_7 * mm + 1.707_614_701_0 * ss),
-        alpha.clamp(0.0, 1.0),
-    )
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CalloutKind {
@@ -176,92 +152,19 @@ pub struct CalloutPalette {
 
 /// 生成浅色 / 深色 / 高对比度三态独立校准的 Callout 语义色板。
 pub fn callout_palette(kind: CalloutKind, theme: ThemeContext) -> CalloutPalette {
-    let page_bg = if theme.is_dark {
-        gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0)
-    } else {
-        gdk::RGBA::new(1.0, 1.0, 1.0, 1.0)
-    };
-    let min_title_contrast = if theme.high_contrast { 6.5 } else { 4.8 };
-
-    let (fill_alpha, border_alpha, bar_alpha) = match (theme.is_dark, theme.high_contrast) {
-        (false, false) => (0.062f32, 0.17f32, 0.78f32),
-        (false, true) => (0.095f32, 0.44f32, 0.96f32),
-        (true, false) => (0.105f32, 0.24f32, 0.82f32),
-        (true, true) => (0.145f32, 0.50f32, 0.96f32),
-    };
-
-    let (fill_base, border_base, bar_base, title_raw) = match kind.oklch_hue() {
-        Some(hue) => {
-            let warm = (hue - 66.0).abs() < 26.0;
-            let fill_c = if theme.is_dark { 0.095 } else { 0.11 };
-            let fill_l = if theme.is_dark { 0.62 } else { 0.56 };
-            let border_l = if theme.is_dark { 0.66 } else { 0.50 };
-            let border_c = if theme.is_dark { 0.088 } else { 0.095 };
-            let bar_l = if theme.is_dark {
-                if warm { 0.73 } else { 0.68 }
-            } else if warm {
-                0.56
-            } else {
-                0.54
-            };
-            let bar_c = if theme.is_dark { 0.105 } else { 0.118 };
-            let title_l = if theme.is_dark {
-                if warm { 0.80 } else { 0.77 }
-            } else if warm {
-                0.43
-            } else {
-                0.45
-            };
-            let title_c = if theme.is_dark { 0.098 } else { 0.115 };
-            (
-                oklch_rgba(fill_l, fill_c, hue, fill_alpha),
-                oklch_rgba(border_l, border_c, hue, border_alpha),
-                oklch_rgba(bar_l, bar_c, hue, bar_alpha),
-                oklch_rgba(title_l, title_c, hue, 1.0),
-            )
-        }
-        None => {
-            // Quote / Cite：沉静中性灰（色相 258°，极低彩度）
-            let hue = if theme.is_dark { 260.0 } else { 255.0 };
-            (
-                oklch_rgba(
-                    if theme.is_dark { 0.68 } else { 0.45 },
-                    0.012,
-                    hue,
-                    fill_alpha * 0.9,
-                ),
-                oklch_rgba(
-                    if theme.is_dark { 0.68 } else { 0.48 },
-                    0.016,
-                    hue,
-                    border_alpha,
-                ),
-                oklch_rgba(
-                    if theme.is_dark { 0.66 } else { 0.48 },
-                    0.020,
-                    hue,
-                    bar_alpha * 0.88,
-                ),
-                oklch_rgba(if theme.is_dark { 0.80 } else { 0.36 }, 0.018, hue, 1.0),
-            )
-        }
-    };
-
-    let effective_surface = composite_over(&fill_base, &page_bg);
-    let title = adjust_for_contrast(title_raw, &effective_surface, min_title_contrast);
-    let icon = with_alpha(&title, if theme.high_contrast { 1.0 } else { 0.92 });
-
+    let (fill, border, bar, title, icon, effective_surface) =
+        callout_palette_tokens(kind.oklch_hue(), theme);
     CalloutPalette {
-        fill: fill_base,
-        border: border_base,
-        bar: bar_base,
+        fill,
+        border,
+        bar,
         title,
         icon,
         effective_surface,
     }
 }
 
-/// 绘制统一 10px 圆角 Callout 语义卡片：柔和语义底色 + 左侧 3px 圆角竖条 + 1px 细腻外描边。
+/// 绘制统一 12px 圆角 Callout 语义卡片：柔和语义底色 + 左侧 3px 圆角竖条 + 1px 细腻外描边。
 pub fn draw_callout_card(
     cr: &cairo::Context,
     x: f64,

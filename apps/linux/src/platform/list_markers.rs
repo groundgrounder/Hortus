@@ -5,8 +5,10 @@
 //! 共享 Cairo 矢量列表符号（三级循环 `•`/`◦`/`▪`）与圆角任务复选框（`☐`/`☑`）绘制原语，
 //! 供阅读态 `reading/surface.rs` 与编辑态 `editor/live_preview_overlay.rs` 同源调用。
 
-use crate::platform::callout::oklch_rgba;
-use crate::platform::style::{ThemeContext, is_dark_color};
+pub use crate::platform::style::with_alpha;
+use crate::platform::style::{
+    ThemeContext, inline_code_pill_colors_for_theme, list_marker_colors_for_theme,
+};
 use gtk4::cairo;
 use gtk4::gdk;
 
@@ -20,38 +22,8 @@ pub struct ListMarkerColors {
 
 impl ListMarkerColors {
     pub fn from_theme(theme: ThemeContext, fg: &gdk::RGBA) -> Self {
-        let bullet = with_alpha(
-            fg,
-            if theme.high_contrast {
-                0.92
-            } else if theme.is_dark {
-                0.72
-            } else {
-                0.66
-            },
-        );
-        let checkbox_border = with_alpha(
-            fg,
-            if theme.high_contrast {
-                0.84
-            } else if theme.is_dark {
-                0.54
-            } else {
-                0.46
-            },
-        );
-        // 低饱和协调青绿语义色（呼应 Mermaid OKLCH 色板），保持清晰白/深勾与足额对比度。
-        let checkbox_fill = match (theme.is_dark, theme.high_contrast) {
-            (false, false) => oklch_rgba(0.47, 0.085, 176.0, 1.0),
-            (false, true) => oklch_rgba(0.38, 0.095, 176.0, 1.0),
-            (true, false) => oklch_rgba(0.52, 0.085, 176.0, 1.0),
-            (true, true) => oklch_rgba(0.68, 0.095, 176.0, 1.0),
-        };
-        let checkmark = if is_dark_color(&checkbox_fill) {
-            gdk::RGBA::new(0.98, 0.99, 1.0, 1.0)
-        } else {
-            gdk::RGBA::new(0.06, 0.09, 0.12, 1.0)
-        };
+        let (bullet, checkbox_border, checkbox_fill, checkmark) =
+            list_marker_colors_for_theme(theme, fg);
         Self {
             bullet,
             checkbox_border,
@@ -59,10 +31,6 @@ impl ListMarkerColors {
             checkmark,
         }
     }
-}
-
-pub fn with_alpha(c: &gdk::RGBA, alpha: f32) -> gdk::RGBA {
-    gdk::RGBA::new(c.red(), c.green(), c.blue(), alpha.clamp(0.0, 1.0))
 }
 
 pub fn set_source_rgba(cr: &cairo::Context, c: &gdk::RGBA) {
@@ -165,28 +133,11 @@ pub struct InlineCodePillBounds {
 /// 标准浅/深色彻底去除 1px 描边框（`border.alpha() == 0.0`），呈 GitHub/Notion 质感无框柔和底色；
 /// 高对比度模式保留清晰边界以保无障碍辨识。
 pub fn inline_code_pill_colors(theme: ThemeContext) -> (gdk::RGBA, gdk::RGBA) {
-    match (theme.is_dark, theme.high_contrast) {
-        (false, false) => (
-            gdk::RGBA::new(0.22, 0.27, 0.36, 0.075),
-            gdk::RGBA::new(0.0, 0.0, 0.0, 0.0),
-        ),
-        (false, true) => (
-            gdk::RGBA::new(0.16, 0.22, 0.32, 0.115),
-            gdk::RGBA::new(0.16, 0.22, 0.32, 0.34),
-        ),
-        (true, false) => (
-            gdk::RGBA::new(0.76, 0.82, 0.90, 0.115),
-            gdk::RGBA::new(0.0, 0.0, 0.0, 0.0),
-        ),
-        (true, true) => (
-            gdk::RGBA::new(0.82, 0.88, 0.96, 0.16),
-            gdk::RGBA::new(0.82, 0.88, 0.96, 0.38),
-        ),
-    }
+    inline_code_pill_colors_for_theme(theme)
 }
 
 /// 共享紧凑圆角行内代码淡底绘制原语（阅读态与编辑态统一）：
-/// 紧贴字形高度而非涂满整段 `line-height: 1.58`，`radius = 3.8px`，
+/// 紧贴字形高度而非涂满整段 `line-height: 1.58`，`radius = 4px`（五档 micro），
 /// 标准浅/深色仅绘无框柔和淡底，高对比度模式补绘清晰边界。
 pub fn draw_inline_code_pill(
     cr: &cairo::Context,
@@ -202,7 +153,7 @@ pub fn draw_inline_code_pill(
     let pw = (px_end - px).max(2.0);
     let pill_h = (bounds.rect_h * 0.78).clamp(15.5, (bounds.rect_h - 3.0).max(15.5));
     let py = bounds.rect_y + (bounds.rect_h - pill_h) * 0.50;
-    let radius = 3.8_f64.min(pill_h * 0.36).min(pw * 0.40);
+    let radius = 4.0_f64.min(pill_h * 0.36).min(pw * 0.40);
     let (fill, border) = inline_code_pill_colors(theme);
 
     let _ = cr.save();

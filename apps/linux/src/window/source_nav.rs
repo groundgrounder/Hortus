@@ -500,14 +500,8 @@ impl LineHighlight {
     fn show(self: &Rc<Self>, tags: Vec<(gtk4::TextBuffer, i32, i32)>, cards: Vec<gtk4::Widget>) {
         self.clear();
         let theme = crate::platform::style::ThemeContext::current();
-        let color = move |opacity| {
-            gdk::RGBA::new(
-                theme.accent.red(),
-                theme.accent.green(),
-                theme.accent.blue(),
-                opacity,
-            )
-        };
+        let color =
+            move |opacity| crate::platform::style::source_line_highlight_color(theme, opacity);
         let initial_alpha = if theme.high_contrast { 0.42 } else { 0.25 };
         let mut marks = Marks::default();
         for (buffer, start, end) in tags {

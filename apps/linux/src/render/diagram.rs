@@ -206,12 +206,7 @@ pub fn draw_scene(
     }
 
     if let Some(hl) = highlight {
-        set_color(cr, &hl.fill);
-        draw_rounded_rect(cr, hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height, 7.0);
-        let _ = cr.fill_preserve();
-        set_color(cr, &hl.border);
-        cr.set_line_width(hl.border_width);
-        let _ = cr.stroke();
+        draw_highlight(cr, hl);
     }
 
     for primitive in &scene.primitives {
@@ -219,6 +214,16 @@ pub fn draw_scene(
             draw_scene_text(cr, &pango_ctx, span);
         }
     }
+}
+
+/// 在静态图元图层之上独立叠绘悬停/键盘焦点高亮框（避免百节点图每帧重栅格化文字与路径）。
+pub fn draw_highlight(cr: &cairo::Context, hl: &DiagramHighlight) {
+    set_color(cr, &hl.fill);
+    draw_rounded_rect(cr, hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height, 6.0);
+    let _ = cr.fill_preserve();
+    set_color(cr, &hl.border);
+    cr.set_line_width(hl.border_width);
+    let _ = cr.stroke();
 }
 
 fn draw_scene_text(cr: &cairo::Context, pango_ctx: &pango::Context, span: &SceneText) {
