@@ -283,6 +283,7 @@ fn empty_override_environment_falls_back_to_default_directories() {
         .env("HOME", &home)
         .env("HORTUS_CONFIG_DIR", "")
         .env("HORTUS_CACHE_DIR", "")
+        .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_CACHE_HOME")
         .env("HORTUS_TEST_EXPECT_DEFAULTS", "1")
         .output()

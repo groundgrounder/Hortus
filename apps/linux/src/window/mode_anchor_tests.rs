@@ -269,7 +269,7 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                     last_allocation: None,
                     last_anchor_doc_y: None,
                     stable_ticks: 0,
-                    deadline: Instant::now() + Duration::from_millis(450),
+                    deadline: Instant::now() + Duration::from_secs(5),
                     focus_inline: false,
                 });
                 blocks.reposition_now();

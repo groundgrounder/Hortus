@@ -32,6 +32,9 @@ use crate::services::api_secret_store::{
 use crate::settings::dialog::{ApiRuntimeFactory, SettingsDialog};
 use crate::window::HortusWindow;
 use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
+use crate::window::l19b_reading_dblclick_tests::{
+    find_text_point_for_substring, scroll_reading_widget_into_middle,
+};
 use crate::window::source_nav::{SourceLink, bind_text_source_links, link_at_point_for_test};
 use gtk4::{gio, glib, prelude::*};
 use hortus_config::{AgentProfile, ApiAgentProfile};
@@ -233,24 +236,6 @@ fn force_close_window(win: HortusWindow) {
         gtk_win.destroy();
     }
     pump_ms(140);
-}
-
-fn find_text_view_with_substring(root: &gtk4::Widget, needle: &str) -> Option<gtk4::TextView> {
-    if let Some(tv) = root.downcast_ref::<gtk4::TextView>() {
-        let buf = tv.buffer();
-        let text = buf.text(&buf.start_iter(), &buf.end_iter(), true);
-        if text.contains(needle) {
-            return Some(tv.clone());
-        }
-    }
-    let mut child = root.first_child();
-    while let Some(widget) = child {
-        if let Some(found) = find_text_view_with_substring(&widget, needle) {
-            return Some(found);
-        }
-        child = widget.next_sibling();
-    }
-    None
 }
 
 // ============================================================================
@@ -1406,47 +1391,56 @@ fn lnx_160a_a5_heavy_doc_hotpaths_and_embedded_relative_link() {
                         .borrow()
                         .tabs
                         .get("index.md")
-                        .and_then(|t| t.reading.as_ref())
-                        .is_some_and(|r| {
-                            r.segments.iter().any(|s| match s {
-                                ReadingSegment::Embed { embed, .. } => {
-                                    find_text_view_with_substring(embed.widget(), "sib").is_some()
-                                }
-                                _ => false,
-                            })
+                        .is_some_and(|t| {
+                            t.reading_loaded
+                                && t.source_loaded
+                                && t.reading.as_ref().is_some_and(|r| {
+                                    r.segments.iter().any(|s| match s {
+                                        ReadingSegment::Embed { embed, .. } => embed
+                                            .embedded_text_views()
+                                            .into_iter()
+                                            .any(|(_, buf)| {
+                                                buf.text(&buf.start_iter(), &buf.end_iter(), true)
+                                                    .contains("sib")
+                                            }),
+                                        _ => false,
+                                    })
+                                })
                         })
                 }));
-                pump_ms(160);
+                pump_ms(200);
 
-                let embed_tv = {
+                let (embed_card, scrolled) = {
                     let st = win.inner.state.borrow();
-                    let r = st.tabs["index.md"].reading.as_ref().unwrap();
-                    r.segments
+                    let tab = st.tabs.get("index.md").unwrap();
+                    let card = tab
+                        .reading
+                        .as_ref()
+                        .unwrap()
+                        .segments
                         .iter()
                         .find_map(|s| match s {
-                            ReadingSegment::Embed { embed, .. } => {
-                                find_text_view_with_substring(embed.widget(), "sib")
-                            }
+                            ReadingSegment::Embed { embed, .. } => Some(embed.clone()),
                             _ => None,
                         })
-                        .expect("embedded TextView containing `sib`")
+                        .expect("EmbedCard");
+                    (card, tab.reading_scrolled.clone())
                 };
+                let (embed_tv, lx, ly) = embed_card
+                    .embedded_text_views()
+                    .into_iter()
+                    .find_map(|(tv, buf)| {
+                        find_text_point_for_substring(&tv, &buf, "sib").map(|(x, y)| (tv, x, y))
+                    })
+                    .expect("embedded TextView containing `sib`");
+                scroll_reading_widget_into_middle(&scrolled, embed_tv.upcast_ref(), ly);
+                pump_ms(80);
+                win.present();
                 assert!(pump_until(2000, || {
                     embed_tv.is_mapped() && embed_tv.width() > 0 && embed_tv.height() > 0
                 }));
-
-                let buf = embed_tv.buffer();
-                let txt = buf.text(&buf.start_iter(), &buf.end_iter(), true);
-                let byte_idx = txt.find("sib").expect("`sib` link text");
-                let char_idx = txt[..byte_idx].chars().count() as i32;
-                let rect = embed_tv.iter_location(&buf.iter_at_offset(char_idx));
-                let (wx, wy) = embed_tv.buffer_to_window_coords(
-                    gtk4::TextWindowType::Widget,
-                    rect.x() + rect.width().max(2) / 2,
-                    rect.y() + rect.height().max(2) / 2,
-                );
                 let mut xtest = XTestClient::connect();
-                let (rx, ry) = xtest.widget_point_to_root(&embed_tv, wx as f32, wy as f32);
+                let (rx, ry) = xtest.widget_point_to_root(&embed_tv, lx, ly);
                 xtest.click_at(rx, ry, pump_ms);
 
                 assert!(

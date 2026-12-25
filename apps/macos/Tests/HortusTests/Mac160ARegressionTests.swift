@@ -193,10 +193,26 @@ struct Mac160ARegressionTests {
         #expect(NSMaxRange(ensured) < source.utf16.count)
 
         // 2. 长文档中段纯正文编辑停顿 > 180 ms 且零图表/媒体几何变化时，滚动位置零抖动。
-        let targetY = max(f.view.minScrollY + 200, (midRect?.minY ?? 1_200))
+        // 第 1 段刚验证局部 ensureLayout；长文档（>= 65,536 UTF-16）下 layoutHost() 不强制全文排版，
+        // 这里先显式完成全文排版并将 targetY 落在真实可滚区间内，避免首次 layoutHost() 夹紧 origin.y。
+        if let manager = f.view.textLayoutManager,
+           let content = manager.textContentManager {
+            manager.ensureLayout(for: content.documentRange)
+            manager.textViewportLayoutController.layoutViewport()
+        } else if let layoutManager = f.view.layoutManager,
+                  let textContainer = f.view.textContainer {
+            layoutManager.ensureLayout(for: textContainer)
+        }
+        f.layoutHost()
+        let minScroll = f.view.minScrollY + 200
+        let maxScroll = max(minScroll, f.view.frame.height - f.scroll.contentView.bounds.height - 200)
+        let midY = f.view.characterLineRect(at: midOffset, ensureLayout: true)?.minY ?? (midRect?.minY ?? 1_200)
+        let targetY = min(max(minScroll, midY), maxScroll)
         f.scroll.contentView.scroll(to: NSPoint(x: 0, y: targetY))
         f.scroll.reflectScrolledClipView(f.scroll.contentView)
+        f.layoutHost()
         let stableYBefore = f.scroll.contentView.bounds.origin.y
+        #expect(stableYBefore > 1_000, "长文档中段滚动位置应处于真实中段而非被夹紧回顶部")
 
         let editRange = NSRange(location: midOffset, length: 0)
         if f.view.shouldChangeText(in: editRange, replacementString: "x") {
@@ -910,6 +926,17 @@ struct Mac160ARegressionTests {
         standaloneWin.layoutIfNeeded()
         let standaloneEditor = try #require(standaloneDoc.mountedTextView)
         let standaloneScroll = try #require(standaloneEditor.enclosingScrollView)
+        if let manager = standaloneEditor.textLayoutManager,
+           let content = manager.textContentManager {
+            manager.ensureLayout(for: content.documentRange)
+            manager.textViewportLayoutController.layoutViewport()
+        } else if let layoutManager = standaloneEditor.layoutManager,
+                  let textContainer = standaloneEditor.textContainer {
+            layoutManager.ensureLayout(for: textContainer)
+        }
+        standaloneEditor.needsLayout = true
+        standaloneScroll.layoutSubtreeIfNeeded()
+        standaloneWin.layoutIfNeeded()
         standaloneScroll.contentView.scroll(to: NSPoint(x: 0, y: 260))
         standaloneScroll.reflectScrolledClipView(standaloneScroll.contentView)
         try await Task.sleep(for: .milliseconds(120))

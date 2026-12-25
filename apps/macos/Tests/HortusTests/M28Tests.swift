@@ -599,8 +599,8 @@ struct M28Tests {
             }
         }
 
-        // 左栏调至 310 pt（macOS 27.0.1 +8 pt 容器内边距下 298 <= 310 - 8 = 302 可完整容纳 left-add）
-        record.layout.size[.left] = 310
+        // 左栏调至 316 pt（macOS 27.0.1 +8 pt 容器内边距与 7 pt 扩宽滞回下 298 + 8 + 7 = 313 <= 316 可稳定恢复 left-add）
+        record.layout.size[.left] = 316
         try await settle(220)
         let expandedIDs = toolbar.items.map(\.itemIdentifier)
         #expect(expandedIDs == [
