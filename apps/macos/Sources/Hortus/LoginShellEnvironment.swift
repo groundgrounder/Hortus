@@ -121,6 +121,17 @@ enum LoginShellEnvironment {
         probeSnapshot().path
     }
 
+    /// 以 `0o600` 原子权限创建仅当前用户可读写的探测临时文件，杜绝含代理凭据的输出暴露给同机其他用户。
+    nonisolated static func createPrivateProbeFile(
+        in directory: URL = FileManager.default.temporaryDirectory
+    ) -> (url: URL, handle: FileHandle)? {
+        let url = directory.appendingPathComponent("hortus-login-env-\(UUID().uuidString)")
+        let fd = Darwin.open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { return nil }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        return (url, FileHandle(fileDescriptor: fd, closeOnDealloc: true))
+    }
+
     /// 在后台线程同步运行单次 `$SHELL -lc` 探测 PATH 与代理环境变量。
     nonisolated static func probeSnapshot() -> Snapshot {
         #if DEBUG
@@ -132,12 +143,11 @@ enum LoginShellEnvironment {
         let shell = environment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
         guard FileManager.default.isExecutableFile(atPath: shell) else { return .empty }
 
-        // 输出走临时文件而不是管道：profile 留下的后台进程即使继承 stdout，
+        // 输出走仅当前用户可读写的 `0o600` 临时文件而不是管道：profile 留下的后台进程即使继承 stdout，
         // 也不会让读取端一直等到 EOF。
-        let output = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hortus-login-env-\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: output.path, contents: nil),
-              let handle = try? FileHandle(forWritingTo: output) else { return .empty }
+        guard let probeFile = createPrivateProbeFile() else { return .empty }
+        let output = probeFile.url
+        let handle = probeFile.handle
         defer { try? FileManager.default.removeItem(at: output) }
 
         let process = Process()

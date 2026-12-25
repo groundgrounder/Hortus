@@ -271,7 +271,7 @@ extension AgentPanelModel {
             historyError = AgentProtocolBridge.localizeErrorKey("history.invalid_title")
             return false
         }
-        guard let core = workspace?.core else { return false }
+        guard let root = workspace?.root, let core = workspace?.core else { return false }
 
         historyBusy = true
         historyError = nil
@@ -279,6 +279,7 @@ extension AgentPanelModel {
         let result = await Task.detached {
             Result { try core.renameAgentSession(id: id, title: trimmed) }
         }.value
+        guard workspace?.root == root else { return false }
         historyBusy = false
 
         switch result {
@@ -347,7 +348,7 @@ extension AgentPanelModel {
     /// 确认执行单条删除，并在成功后复位已删当前会话、联动刷新改动面板与历史列表。
     @discardableResult
     func confirmDeleteHistorySession(_ confirmation: AgentHistoryDeleteConfirmation) async -> Bool {
-        guard let core = workspace?.core else { return false }
+        guard let root = workspace?.root, let core = workspace?.core else { return false }
         if isSessionCurrentlyRunningInPanel(confirmation.sessionID) {
             historyError = AgentProtocolBridge.localizeErrorKey("history.session_active")
             return false
@@ -365,6 +366,7 @@ extension AgentPanelModel {
         let result = await Task.detached {
             Result { try core.deleteAgentSessionChecked(id: sessionID) }
         }.value
+        guard workspace?.root == root else { return false }
         historyBusy = false
 
         switch result {
@@ -391,6 +393,7 @@ extension AgentPanelModel {
         let result = await Task.detached {
             Result { try core.previewCleanupEndedAgentSessions(vault: root, excludeIds: excludeIDs) }
         }.value
+        guard workspace?.root == root else { return nil }
         historyBusy = false
 
         switch result {
@@ -453,6 +456,7 @@ extension AgentPanelModel {
                 )
             }
         }.value
+        guard workspace?.root == root else { return nil }
         historyBusy = false
 
         switch result {

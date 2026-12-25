@@ -72,7 +72,7 @@ enum AgentToolStatusTone: Equatable, Sendable {
     }
 }
 
-struct AgentThoughtStep: Identifiable, Equatable {
+struct AgentThoughtStep: Identifiable, Equatable, Sendable {
     let id: UUID
     let turnId: UInt64
     let itemId: UInt64
@@ -80,7 +80,7 @@ struct AgentThoughtStep: Identifiable, Equatable {
     var expanded: Bool = false
 }
 
-struct AgentToolStep: Identifiable, Equatable {
+struct AgentToolStep: Identifiable, Equatable, Sendable {
     let id: UUID
     let turnId: UInt64
     let itemId: UInt64
@@ -121,7 +121,7 @@ struct AgentToolStep: Identifiable, Equatable {
     }
 }
 
-enum AgentTraceStep: Identifiable, Equatable {
+enum AgentTraceStep: Identifiable, Equatable, Sendable {
     case thought(AgentThoughtStep)
     case tool(AgentToolStep)
 
@@ -136,7 +136,7 @@ enum AgentTraceStep: Identifiable, Equatable {
 /// 连续思考与工具步骤的轻量无卡片折叠组：
 /// - 单项时直接裸露单行披露项；
 /// - 连续 >= 2 项在正文出现或轮次完成时自动折叠为单行小字摘要，支持手动点击展开。
-struct AgentTraceGroup: Identifiable, Equatable {
+struct AgentTraceGroup: Identifiable, Equatable, Sendable {
     let id: UUID
     var steps: [AgentTraceStep] = []
     var latestTitle: String?
@@ -187,7 +187,7 @@ struct AgentApprovalControl: Identifiable, Equatable, Sendable {
 /// - 4 选项请求严格仅映射 3 枚可见控件（左 `✓`/`×` + 右 `Always Allow`，绝不渲染第 4 枚 `RejectAlways`）；
 /// - 2 选项请求仅映射 2 枚可见控件（无 `Always Allow`）；
 /// - 点击后立即禁用，收到 `ApprovalResolved` 即时隐藏动作条并坍缩为单行终态记录。
-struct AgentApprovalItem: Identifiable, Equatable {
+struct AgentApprovalItem: Identifiable, Equatable, Sendable {
     let id: UUID
     let approvalId: UInt64
     let turnId: UInt64
@@ -301,13 +301,13 @@ struct AgentApprovalItem: Identifiable, Equatable {
     }
 }
 
-struct AgentUserMessage: Identifiable, Equatable {
+struct AgentUserMessage: Identifiable, Equatable, Sendable {
     let id: UUID
     let text: String
     var contextBadges: [AgentContextBadge] = []
 }
 
-struct AgentAssistantSegment: Identifiable, Equatable {
+struct AgentAssistantSegment: Identifiable, Equatable, Sendable {
     let id: UUID
     let turnId: UInt64
     let itemId: UInt64
@@ -316,7 +316,7 @@ struct AgentAssistantSegment: Identifiable, Equatable {
     var isStreaming: Bool = false
 }
 
-enum AgentTimelineItem: Identifiable, Equatable {
+enum AgentTimelineItem: Identifiable, Equatable, Sendable {
     case user(AgentUserMessage)
     case traceGroup(AgentTraceGroup)
     case approval(AgentApprovalItem)
@@ -516,7 +516,7 @@ private final class AgentSessionPersistence: @unchecked Sendable {
     struct Transcript: Sendable {
         let core: WorkspaceCore
         let sessionID: String
-        let json: String
+        let timeline: [AgentTimelineItem]
         let version: UInt64
     }
 
@@ -526,10 +526,10 @@ private final class AgentSessionPersistence: @unchecked Sendable {
     private var savedVersions: [String: UInt64] = [:]
 
     @MainActor
-    func transcript(core: WorkspaceCore, sessionID: String, json: String) -> Transcript {
+    func transcript(core: WorkspaceCore, sessionID: String, timeline: [AgentTimelineItem]) -> Transcript {
         let version = issuedVersions[sessionID, default: 0] + 1
         issuedVersions[sessionID] = version
-        return Transcript(core: core, sessionID: sessionID, json: json, version: version)
+        return Transcript(core: core, sessionID: sessionID, timeline: timeline, version: version)
     }
 
     func enqueue(_ operation: @escaping @Sendable () -> Void) {
@@ -551,9 +551,10 @@ private final class AgentSessionPersistence: @unchecked Sendable {
     func save(_ transcript: Transcript?, onTruncated: (@Sendable (String) -> Void)? = nil) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard let transcript, transcript.version > savedVersions[transcript.sessionID, default: 0] else { return }
+        guard let json = AgentPanelModel.encodeTranscriptJSON(from: transcript.timeline) else { return }
         if let truncated = try? transcript.core.saveAgentTranscriptBounded(
             id: transcript.sessionID,
-            json: transcript.json
+            json: json
         ) {
             savedVersions[transcript.sessionID] = transcript.version
             if truncated {
@@ -2194,11 +2195,8 @@ final class AgentPanelModel {
         _ = await stopAndResetReturningGeneration()
     }
 
-    @discardableResult
-    private func stopAndResetReturningGeneration() async -> UInt64 {
-        let pendingTranscript = encodedTranscriptSnapshotForCurrentSession()
-        sessionGeneration &+= 1
-        let gen = sessionGeneration
+    /// 统一取消全部会话与面板后台在途任务，杜绝 teardown/删除路径遗漏任务。
+    private func cancelAllSessionBackgroundTasks(includeHistorySearch: Bool) {
         snapshotSerial &+= 1
         snapshotTask?.cancel()
         snapshotTask = nil
@@ -2206,17 +2204,60 @@ final class AgentPanelModel {
         startupTask = nil
         pollTask?.cancel()
         pollTask = nil
+        permissionSwitchSerial &+= 1
         permissionSwitchTask?.cancel()
         permissionSwitchTask = nil
         throttledRefreshTask?.cancel()
         throttledRefreshTask = nil
         cancelApiModelsRefresh()
+        if includeHistorySearch {
+            cancelInFlightHistorySearch()
+        }
         pendingInitialPrompt = nil
         pendingPromptSubmission = nil
         pendingSubmitToken = nil
         connectingProfileID = nil
         connectingPermissionMode = nil
         connectedProfileSnapshot = nil
+    }
+
+    #if DEBUG
+    /// 供回归测试注入全部 7 个在途后台任务，验证会话删除 teardown 完整取消。
+    func seedBackgroundTasksForDeletionTeardownTesting(sessionID: String) {
+        currentSessionID = sessionID
+        phase = .exited
+        let sleeper: @Sendable () async -> Void = {
+            try? await Task.sleep(for: .seconds(30))
+        }
+        startupTask = Task(operation: sleeper)
+        snapshotTask = Task(operation: sleeper)
+        pollTask = Task(operation: sleeper)
+        permissionSwitchTask = Task(operation: sleeper)
+        throttledRefreshTask = Task(operation: sleeper)
+        apiModelsRefreshTask = Task(operation: sleeper)
+        historySearchTask = Task(operation: sleeper)
+    }
+
+    var inspectionActiveBackgroundTaskCount: Int {
+        let tasks: [Task<Void, Never>?] = [
+            startupTask,
+            snapshotTask,
+            pollTask,
+            permissionSwitchTask,
+            throttledRefreshTask,
+            apiModelsRefreshTask,
+            historySearchTask,
+        ]
+        return tasks.compactMap { $0 }.filter { !$0.isCancelled }.count
+    }
+    #endif
+
+    @discardableResult
+    private func stopAndResetReturningGeneration() async -> UInt64 {
+        let pendingTranscript = encodedTranscriptSnapshotForCurrentSession()
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
+        cancelAllSessionBackgroundTasks(includeHistorySearch: true)
 
         let snapshot = activeBox.takeForTeardown(shutdown: false)
         currentSessionID = nil
@@ -2275,12 +2316,13 @@ final class AgentPanelModel {
         currentSessionTitle = trimmed?.isEmpty == false ? trimmed : nil
     }
 
-    /// 当用户在历史列表中删除了当前面板正在展示的已结束会话时，干净复位至空闲态防止悬空引用。
+    /// 当用户在历史列表中删除了当前面板正在展示的已结束会话时，干净复位至空闲态并取消全部 7 个后台在途任务。
     func resetDisplayedSessionAfterDeletion(deletedIDs: Set<String>) {
         guard let currentID = currentSessionID, deletedIDs.contains(currentID), !phase.isBusy else {
             return
         }
         sessionGeneration &+= 1
+        cancelAllSessionBackgroundTasks(includeHistorySearch: true)
         let snapshot = activeBox.takeForTeardown(shutdown: false)
         currentSessionID = nil
         Self.enqueueTeardown(snapshot, transcript: nil, persistence: persistence)
@@ -2314,24 +2356,7 @@ final class AgentPanelModel {
     func stopForShutdown(completion: @escaping @Sendable () -> Void) {
         let pendingTranscript = encodedTranscriptSnapshotForCurrentSession()
         sessionGeneration &+= 1
-        snapshotSerial &+= 1
-        snapshotTask?.cancel()
-        snapshotTask = nil
-        startupTask?.cancel()
-        startupTask = nil
-        pollTask?.cancel()
-        pollTask = nil
-        permissionSwitchTask?.cancel()
-        permissionSwitchTask = nil
-        throttledRefreshTask?.cancel()
-        throttledRefreshTask = nil
-        cancelApiModelsRefresh()
-        pendingInitialPrompt = nil
-        pendingPromptSubmission = nil
-        pendingSubmitToken = nil
-        connectingProfileID = nil
-        connectingPermissionMode = nil
-        connectedProfileSnapshot = nil
+        cancelAllSessionBackgroundTasks(includeHistorySearch: true)
 
         let snapshot = activeBox.takeForTeardown(shutdown: true)
         currentSessionID = nil
@@ -2369,21 +2394,7 @@ final class AgentPanelModel {
         let pendingTranscript = encodedTranscriptSnapshotForCurrentSession()
         sessionGeneration &+= 1
         let gen = sessionGeneration
-        snapshotSerial &+= 1
-        snapshotTask?.cancel()
-        snapshotTask = nil
-        startupTask?.cancel()
-        startupTask = nil
-        pollTask?.cancel()
-        pollTask = nil
-        permissionSwitchTask?.cancel()
-        permissionSwitchTask = nil
-        pendingInitialPrompt = nil
-        pendingPromptSubmission = nil
-        pendingSubmitToken = nil
-        connectingProfileID = nil
-        connectingPermissionMode = nil
-        connectedProfileSnapshot = nil
+        cancelAllSessionBackgroundTasks(includeHistorySearch: false)
         let snapshot = activeBox.takeForTeardown(shutdown: false)
         currentSessionID = nil
         Self.enqueueTeardown(snapshot, transcript: pendingTranscript, persistence: persistence)
@@ -3567,16 +3578,16 @@ final class AgentPanelModel {
         }
     }
 
+    /// 仅在主线程 O(1) 捕获不可变时间线快照，实际 JSON 序列化编码下沉至 `AgentSessionPersistence` 后台串行队列执行。
     private func encodedTranscriptSnapshotForCurrentSession(
         overrideSessionID: String? = nil
     ) -> AgentSessionPersistence.Transcript? {
         guard let core = workspace?.core,
               let localID = overrideSessionID ?? currentSessionID,
-              !timeline.isEmpty,
-              let json = Self.encodeTranscriptJSON(from: timeline) else {
+              !timeline.isEmpty else {
             return nil
         }
-        return persistence.transcript(core: core, sessionID: localID, json: json)
+        return persistence.transcript(core: core, sessionID: localID, timeline: timeline)
     }
 
     private func persistTranscriptIfPossible() {

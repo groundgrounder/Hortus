@@ -129,14 +129,14 @@ final class SettingsModel {
     var statusIsError = false
     var conflict = false
     @ObservationIgnored var loginPathOverride: String?
-    @ObservationIgnored private var probeTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var runtimeFactory: any AgentRuntimeFactory
-    @ObservationIgnored private var agentConnectionTask: Task<Void, Never>?
-    @ObservationIgnored private var agentConnectionCancellation: AgentOpenCancellation?
+    @ObservationIgnored nonisolated(unsafe) private var agentConnectionTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var agentConnectionCancellation: AgentOpenCancellation?
     var agentConnectionTesting = false
     var agentConnectionResult: Result<AgentProtocolProbeInfo, Error>?
-    @ObservationIgnored private var externalEditorProbeTask: Task<Void, Never>?
-    @ObservationIgnored private var agentScanTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var externalEditorProbeTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var agentScanTask: Task<Void, Never>?
     @ObservationIgnored private var loginPath: String?
     @ObservationIgnored private var loaded = false
     /// 保留 1.4.0 旧配置中的非协议配置档与单命令字段，确保升级加载不报错且无损兼容。
@@ -167,6 +167,14 @@ final class SettingsModel {
                 self.application.applyApiModels(normalized, for: id)
             }
         }
+    }
+
+    deinit {
+        probeTask?.cancel()
+        agentScanTask?.cancel()
+        externalEditorProbeTask?.cancel()
+        agentConnectionTask?.cancel()
+        agentConnectionCancellation?.cancel()
     }
 
     var fontSizeIsValid: Bool {

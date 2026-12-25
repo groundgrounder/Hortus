@@ -242,6 +242,7 @@ final class NoteDocument {
         mountedTextView?.tableEditor.commitDraftBeforePersistence(finishComposition: finishComposition) ?? false
     }
     func refresh() {
+        guard !closed else { return }
         if marked || refreshing { refreshAgain = true; return }
         refreshing = true; refreshAgain = false
         refreshStartedAt = ProcessInfo.processInfo.systemUptime
@@ -255,7 +256,7 @@ final class NoteDocument {
             }
             return (update, nil)
         }, completion: { [weak self] result in
-            guard let self else { return }
+            guard let self, !self.closed else { return }
             switch result {
             case .success(let (update, metadata)):
                 refreshIOMilliseconds = (ProcessInfo.processInfo.systemUptime - refreshStartedAt) * 1000
@@ -267,7 +268,7 @@ final class NoteDocument {
                 message = "document.save_failed"; issue = .saveFailed
             }
             refreshing = false
-            if refreshAgain, !marked { refresh() }
+            if refreshAgain, !marked, !closed { refresh() }
         })
     }
     func useDisk() async {

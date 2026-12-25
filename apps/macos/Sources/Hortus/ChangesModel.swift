@@ -242,7 +242,7 @@ final class ChangesModel {
     /// 按处回滚当前 hunk；成功后刷新摘要与详情。
     @discardableResult
     func rollbackHunk(_ hunk: ReviewDiffHunk, index: Int) async -> Bool {
-        guard !rollbackBusy, let core = workspace?.core, let session = selectedSession,
+        guard !rollbackBusy, let root = workspace?.root, let core = workspace?.core, let session = selectedSession,
               let entry = selectedEntry, let detail, detail.entry.id == entry.id else { return false }
         guard !sessionIsActive else {
             notice = L10n.string("Stop the agent before rolling back or deleting this snapshot")
@@ -274,6 +274,7 @@ final class ChangesModel {
                 )
             }
         }.value
+        guard workspace?.root == root else { return false }
         rollbackBusy = false
         switch result {
         case .success:
@@ -307,7 +308,7 @@ final class ChangesModel {
         expectation: RollbackExpectationInfo,
         affectedPaths: Set<String>
     ) async -> Bool {
-        guard !rollbackBusy, let core = workspace?.core else { return false }
+        guard !rollbackBusy, let root = workspace?.root, let core = workspace?.core else { return false }
         guard !isSessionActive(id: sessionID) else {
             notice = L10n.string("Stop the agent before rolling back or deleting this snapshot")
             noticeIsError = true
@@ -329,6 +330,7 @@ final class ChangesModel {
                 )
             }
         }.value
+        guard workspace?.root == root else { return false }
         rollbackBusy = false
         switch result {
         case .success:
@@ -364,7 +366,7 @@ final class ChangesModel {
         expectations: [RollbackExpectationInfo],
         affectedPaths: Set<String>
     ) async -> Bool {
-        guard !rollbackBusy, let core = workspace?.core, !expectations.isEmpty else { return false }
+        guard !rollbackBusy, let root = workspace?.root, let core = workspace?.core, !expectations.isEmpty else { return false }
         guard !isSessionActive(id: sessionID) else {
             notice = L10n.string("Stop the agent before rolling back or deleting this snapshot")
             noticeIsError = true
@@ -386,6 +388,7 @@ final class ChangesModel {
                 )
             }
         }.value
+        guard workspace?.root == root else { return false }
         rollbackBusy = false
         switch result {
         case .success(let report):
@@ -412,7 +415,7 @@ final class ChangesModel {
     /// 显式删除确认弹窗冻结的会话快照。
     @discardableResult
     func deleteSnapshot(sessionID: String) async -> Bool {
-        guard !rollbackBusy, let core = workspace?.core else { return false }
+        guard !rollbackBusy, let root = workspace?.root, let core = workspace?.core else { return false }
         guard !isSessionActive(id: sessionID) else {
             notice = L10n.string("Stop the agent before rolling back or deleting this snapshot")
             noticeIsError = true
@@ -423,6 +426,7 @@ final class ChangesModel {
         let result = await Task.detached { () async -> Result<Void, Error> in
             Result { try core.deleteAgentSession(id: sessionID) }
         }.value
+        guard workspace?.root == root else { return false }
         rollbackBusy = false
         switch result {
         case .success:

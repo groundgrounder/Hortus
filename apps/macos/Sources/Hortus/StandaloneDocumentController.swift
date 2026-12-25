@@ -760,7 +760,7 @@ final class StandaloneDocumentController: Identifiable {
         if let host = application?.terminationHost {
             return host.decideUnsaved(notes, quitting: quitting)
         }
-        return Workspace().decideUnsaved(notes, quitting: quitting)
+        return Workspace.decideUnsavedAlert(notes, quitting: quitting)
     }
 
     /// 优先显示路径父目录，不可用时回退规范父目录。

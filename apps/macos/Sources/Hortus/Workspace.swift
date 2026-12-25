@@ -1866,6 +1866,11 @@ final class Workspace {
     /// 未保存文档的原生提示。测试通过 promptUnsaved 注入决策，避免弹窗阻塞。
     func decideUnsaved(_ notes: [String], quitting: Bool) -> UnsavedDecision {
         if let promptUnsaved { return promptUnsaved(notes, quitting) }
+        return Self.decideUnsavedAlert(notes, quitting: quitting)
+    }
+
+    /// 静态未保存确认弹窗入口（供主窗与独立轻量窗共享，避免为弹框临时构造 `Workspace()`）。
+    static func decideUnsavedAlert(_ notes: [String], quitting: Bool) -> UnsavedDecision {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = L10n.string("Some notes could not be saved")

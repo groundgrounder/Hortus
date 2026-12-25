@@ -316,13 +316,32 @@ final class AgentApiSessionBridge: Sendable {
         controls.withLock { $0.currentThoughtLevelId = level }
     }
 
+    private let closedLock = Mutex(false)
+
     func close() throws {
+        let shouldClose = closedLock.withLock { closed -> Bool in
+            if closed { return false }
+            closed = true
+            return true
+        }
+        guard shouldClose else { return }
         defer { try? FileManager.default.removeItem(at: staging) }
         try handle.close()
     }
 
     deinit {
-        try? close()
+        let shouldClose = closedLock.withLock { closed -> Bool in
+            if closed { return false }
+            closed = true
+            return true
+        }
+        guard shouldClose else { return }
+        let handle = self.handle
+        let staging = self.staging
+        DispatchQueue.global(qos: .utility).async {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: staging)
+        }
     }
 
     func pollEvents() -> [AgentPanelEvent] {
