@@ -11,25 +11,32 @@ use crate::core::ColorSchemeChoice;
 use hortus_ffi::WorkspaceCore;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(test, feature = "automation"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use toml_edit::{Array, DocumentMut, Item, Value};
 
 const LEGACY_UI_PREFS_FILE: &str = "linux-ui.toml";
 const LINUX_PREFS_FILE: &str = "linux-prefs.toml";
 const SHOW_FORMAT_TOOLBAR_KEY: &str = "show_format_toolbar";
 static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(any(test, feature = "automation"))]
 static PROCESS_AUTOMATION_MODE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(test, feature = "automation"))]
 pub fn mark_process_automation_mode() {
     PROCESS_AUTOMATION_MODE.store(true, Ordering::Release);
 }
 
+#[cfg(any(test, feature = "automation"))]
 pub fn is_process_automation_mode() -> bool {
     PROCESS_AUTOMATION_MODE.load(Ordering::Acquire)
 }
 
 /// 自动化运行态配置写盘守卫（F-19）：
 /// 在自动化模式下，若未显式隔离配置目录（如未通过独立临时 `HORTUS_CONFIG_DIR` 或独立 `WorkspaceCore` 指向非默认配置目录），
-/// 禁止覆盖用户真实 `~/.config/hortus/` 下的 `layout.toml`、`config.toml`、`linux-prefs.toml`。
+/// 禁止覆盖用户真实 `~/.config/hortus/` 与 `$XDG_CONFIG_HOME/hortus/` 下的 `layout.toml`、`config.toml`、`linux-prefs.toml`。
+#[cfg(any(test, feature = "automation"))]
 pub fn should_block_automation_config_write(
     automation_mode: bool,
     core: Option<&WorkspaceCore>,
@@ -37,6 +44,7 @@ pub fn should_block_automation_config_write(
     should_block_automation_config_write_with(automation_mode, core, env_path)
 }
 
+#[cfg(any(test, feature = "automation"))]
 pub fn should_block_automation_config_write_with(
     automation_mode: bool,
     core: Option<&WorkspaceCore>,
@@ -57,10 +65,13 @@ pub fn should_block_automation_config_write_with(
         return true;
     };
     let canon_target = std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
-    if let Some(real_cfg) = lookup("HOME")
+    let real_legacy = lookup("HOME")
         .filter(|p| !p.as_os_str().is_empty())
-        .map(|h| h.join(".config").join("hortus"))
-    {
+        .map(|h| h.join(".config").join("hortus"));
+    let real_xdg = lookup("XDG_CONFIG_HOME")
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|x| x.join("hortus"));
+    for real_cfg in [real_legacy, real_xdg].into_iter().flatten() {
         let canon_real = std::fs::canonicalize(&real_cfg).unwrap_or(real_cfg);
         if canon_target == canon_real {
             return true;
@@ -88,14 +99,9 @@ fn env_path(key: &str) -> Option<PathBuf> {
 }
 
 fn config_dir_with(lookup: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
-    let get = |key: &str| lookup(key).filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = get("HORTUS_CONFIG_DIR") {
-        Some(dir)
-    } else if let Some(xdg) = get("XDG_CONFIG_HOME") {
-        Some(xdg.join("hortus"))
-    } else {
-        get("HOME").map(|home| home.join(".config").join("hortus"))
-    }
+    hortus_config::Directories::resolve_from_lookup(lookup)
+        .ok()
+        .map(|dirs| dirs.config)
 }
 
 pub fn ui_prefs_path_with(lookup: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
@@ -123,66 +129,56 @@ pub fn linux_prefs_path_with_core(core: &WorkspaceCore) -> Option<PathBuf> {
 }
 
 /// 严格解析 `linux-prefs.toml` 中的 `show_format_toolbar`（缺省为 `true`）。
-/// 若文件语法损坏或值非法则返回 `Err`，调用方回退 `true` 且绝不覆写损坏原件。
+/// 使用 `toml_edit::DocumentMut` 支持多行数组/表头/注释；若文件语法损坏或值非法则返回 `Err`，
+/// 调用方回退 `true` 且绝不覆写损坏原件。
 pub fn parse_show_format_toolbar_toml(raw: &str) -> Result<bool, String> {
-    let mut in_root = true;
-    let mut found: Option<bool> = None;
-    let mut keys = std::collections::HashSet::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = strip_unquoted_comment(line).trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            let valid_table = if trimmed.starts_with("[[") && trimmed.ends_with("]]") {
-                let inner = trimmed[2..trimmed.len() - 2].trim();
-                !inner.is_empty() && !inner.contains('[') && !inner.contains(']')
-            } else if trimmed.ends_with(']') {
-                let inner = trimmed[1..trimmed.len() - 1].trim();
-                !inner.is_empty() && !inner.contains('[') && !inner.contains(']')
-            } else {
-                false
-            };
-            if !valid_table {
-                return Err(format!("invalid table header at line {}", idx + 1));
-            }
-            in_root = false;
-            continue;
-        }
-        let Some((key, val)) = trimmed.split_once('=') else {
-            return Err(format!("invalid assignment at line {}", idx + 1));
-        };
-        let key = key.trim();
-        let val = val.trim();
-        if key.is_empty() || val.is_empty() {
-            return Err(format!("empty key or value at line {}", idx + 1));
-        }
-        if in_root {
-            let normalized = unquote_toml_string(key).unwrap_or(key);
-            if !keys.insert(normalized) {
-                return Err(format!("duplicate key at line {}", idx + 1));
-            }
-            if normalized.starts_with(AGENT_PREFIX) {
-                parse_agent_controls(val)?;
-            }
-        }
-        if in_root
-            && (key == SHOW_FORMAT_TOOLBAR_KEY
-                || unquote_toml_string(key) == Some(SHOW_FORMAT_TOOLBAR_KEY))
-        {
-            match val {
-                "true" => found = Some(true),
-                "false" => found = Some(false),
-                _ => {
-                    return Err(format!(
-                        "invalid boolean value for {SHOW_FORMAT_TOOLBAR_KEY} at line {}",
-                        idx + 1
-                    ));
-                }
-            }
+    let doc = parse_prefs_doc(raw)?;
+    match doc.get(SHOW_FORMAT_TOOLBAR_KEY) {
+        None => Ok(true),
+        Some(item) => item
+            .as_bool()
+            .ok_or_else(|| format!("invalid boolean value for {SHOW_FORMAT_TOOLBAR_KEY}")),
+    }
+}
+
+fn parse_prefs_doc(raw: &str) -> Result<DocumentMut, String> {
+    let doc: DocumentMut = raw
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+    for (key, item) in doc.iter() {
+        if key.starts_with(AGENT_PREFIX) {
+            let _ = parse_agent_controls_item(item)?;
         }
     }
-    Ok(found.unwrap_or(true))
+    if let Some(item) = doc.get(SHOW_FORMAT_TOOLBAR_KEY)
+        && item.as_bool().is_none()
+    {
+        return Err(format!(
+            "invalid boolean value for {SHOW_FORMAT_TOOLBAR_KEY}"
+        ));
+    }
+    Ok(doc)
+}
+
+fn parse_agent_controls_item(item: &Item) -> Result<AgentChoices, String> {
+    if let Some(arr) = item.as_array() {
+        if arr.len() != 2 {
+            return Err("agent controls array must have 2 elements".into());
+        }
+        let model = arr
+            .get(0)
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent model must be a string".to_string())?;
+        let thought = arr
+            .get(1)
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent thought must be a string".to_string())?;
+        return Ok(AgentChoices {
+            model: (!model.is_empty()).then(|| model.to_owned()),
+            thought: (!thought.is_empty()).then(|| thought.to_owned()),
+        });
+    }
+    Err("agent controls value must be a 2-element string array".into())
 }
 
 pub fn load_show_format_toolbar_from(path: &Path) -> bool {
@@ -212,49 +208,6 @@ pub fn load_saved_show_format_toolbar() -> bool {
     linux_prefs_path()
         .map(|p| load_show_format_toolbar_from(&p))
         .unwrap_or(true)
-}
-
-fn format_linux_prefs_with_show_format_toolbar(existing: Option<&str>, show: bool) -> String {
-    let assignment = format!("{SHOW_FORMAT_TOOLBAR_KEY} = {show}");
-    let Some(raw) = existing.filter(|s| parse_show_format_toolbar_toml(s).is_ok()) else {
-        return format!("{assignment}\n");
-    };
-    let mut in_root = true;
-    let mut replaced = false;
-    let mut out_lines: Vec<String> = Vec::new();
-    for line in raw.lines() {
-        let trimmed = strip_unquoted_comment(line).trim();
-        if trimmed.starts_with('[') {
-            if in_root && !replaced {
-                out_lines.push(assignment.clone());
-                replaced = true;
-            }
-            in_root = false;
-            out_lines.push(line.to_string());
-            continue;
-        }
-        if in_root && let Some((key, _)) = trimmed.split_once('=') {
-            let key = key.trim();
-            if key == SHOW_FORMAT_TOOLBAR_KEY
-                || unquote_toml_string(key) == Some(SHOW_FORMAT_TOOLBAR_KEY)
-            {
-                if !replaced {
-                    out_lines.push(assignment.clone());
-                    replaced = true;
-                }
-                continue;
-            }
-        }
-        out_lines.push(line.to_string());
-    }
-    if !replaced {
-        out_lines.push(assignment);
-    }
-    let mut content = out_lines.join("\n");
-    if !content.ends_with('\n') {
-        content.push('\n');
-    }
-    content
 }
 
 const AGENT_PREFIX: &str = "agent_controls_";
@@ -346,86 +299,76 @@ fn controls_key(id: &str) -> String {
     key
 }
 
-fn parse_agent_controls(value: &str) -> Result<AgentChoices, String> {
-    let [model, thought]: [String; 2] = serde_json::from_str(value).map_err(|e| e.to_string())?;
-    Ok(AgentChoices {
-        model: (!model.is_empty()).then_some(model),
-        thought: (!thought.is_empty()).then_some(thought),
-    })
-}
-
-fn read_valid_prefs(path: &Path) -> Result<String, String> {
+fn read_valid_prefs_doc(path: &Path) -> Result<DocumentMut, String> {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(err.to_string()),
     };
-    parse_show_format_toolbar_toml(&raw)?;
-    Ok(raw)
+    parse_prefs_doc(&raw)
 }
 
-fn agent_assignment(raw: &str, id: &str) -> Option<(usize, AgentChoices)> {
-    let key = controls_key(id);
-    raw.lines()
-        .map(strip_unquoted_comment)
-        .take_while(|l| !l.trim_start().starts_with('['))
-        .enumerate()
-        .find_map(|(idx, l)| {
-            let (k, val) = l.split_once('=')?;
-            if unquote_toml_string(k.trim()).unwrap_or(k.trim()) != key {
-                return None;
-            }
-            Some((idx, parse_agent_controls(val.trim()).ok()?))
-        })
+fn ensure_trailing_newline(mut content: String) -> String {
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content
 }
 
 pub fn load_agent_choices(path: &Path, id: &str) -> AgentChoices {
-    read_valid_prefs(path)
-        .ok()
-        .and_then(|raw| agent_assignment(&raw, id))
-        .map(|(_, choices)| choices)
+    let Ok(doc) = read_valid_prefs_doc(path) else {
+        return AgentChoices::default();
+    };
+    let key = controls_key(id);
+    doc.get(&key)
+        .and_then(|item| parse_agent_controls_item(item).ok())
         .unwrap_or_default()
 }
 
 pub fn save_agent_choices(path: &Path, id: &str, choices: &AgentChoices) -> Result<(), String> {
     let _guard = PrefsFileLock::acquire(path)?;
-    let raw = read_valid_prefs(path)?;
-    let values = serde_json::to_string(&[
-        choices.model.as_deref().unwrap_or_default(),
-        choices.thought.as_deref().unwrap_or_default(),
-    ])
-    .map_err(|e| e.to_string())?;
-    let line = format!("{} = {values}", controls_key(id));
-    let mut lines = raw.lines().collect::<Vec<_>>();
-    if let Some((idx, _)) = agent_assignment(&raw, id) {
-        lines[idx] = &line;
-    } else {
-        lines.insert(0, &line);
-    }
-    atomic_write_prefs(path, &(lines.join("\n") + "\n"))
+    let mut doc = read_valid_prefs_doc(path)?;
+    let mut arr = Array::new();
+    arr.push(choices.model.as_deref().unwrap_or_default());
+    arr.push(choices.thought.as_deref().unwrap_or_default());
+    doc[&controls_key(id)] = toml_edit::value(arr);
+    atomic_write_prefs(path, &ensure_trailing_newline(doc.to_string()))
 }
 
 const DOCK_WEIGHTS: &str = "dock_group_weights";
 type GroupWeights = std::collections::BTreeMap<String, f64>;
 
-fn dock_assignment(raw: &str) -> Option<(usize, &str)> {
-    raw.lines()
-        .map(strip_unquoted_comment)
-        .take_while(|line| !line.trim_start().starts_with('['))
-        .enumerate()
-        .find_map(|(i, line)| {
-            let (key, value) = line.split_once('=')?;
-            (unquote_toml_string(key.trim()).unwrap_or(key.trim()) == DOCK_WEIGHTS)
-                .then_some((i, value.trim()))
-        })
+fn decode_group_weights(item: &Item) -> Result<Vec<(String, f64)>, String> {
+    let arr = item
+        .as_array()
+        .ok_or_else(|| format!("{DOCK_WEIGHTS} must be an array"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr.iter() {
+        let pair = entry
+            .as_array()
+            .ok_or_else(|| format!("{DOCK_WEIGHTS} entry must be a [id, ratio] array"))?;
+        if pair.len() != 2 {
+            return Err(format!("{DOCK_WEIGHTS} entry must have 2 elements"));
+        }
+        let id = pair
+            .get(0)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{DOCK_WEIGHTS} id must be a string"))?;
+        let val = pair
+            .get(1)
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
+            .ok_or_else(|| format!("{DOCK_WEIGHTS} ratio must be a number"))?;
+        out.push((id.to_owned(), val));
+    }
+    Ok(out)
 }
 
 pub fn load_group_weights(path: &Path) -> GroupWeights {
-    let Ok(raw) = read_valid_prefs(path) else {
+    let Ok(doc) = read_valid_prefs_doc(path) else {
         return GroupWeights::default();
     };
-    dock_assignment(&raw)
-        .and_then(|(_, value)| serde_json::from_str::<Vec<(String, f64)>>(value).ok())
+    doc.get(DOCK_WEIGHTS)
+        .and_then(|item| decode_group_weights(item).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|(_, v)| v.is_finite() && *v > 0.0 && *v <= 1.0)
@@ -434,20 +377,19 @@ pub fn load_group_weights(path: &Path) -> GroupWeights {
 
 pub fn save_group_weights(path: &Path, weights: &GroupWeights) -> Result<(), String> {
     let _guard = PrefsFileLock::acquire(path)?;
-    let raw = read_valid_prefs(path)?;
-    // An array of [id, ratio] pairs is valid TOML and handles arbitrary group IDs.
-    let value =
-        serde_json::to_string(&weights.iter().collect::<Vec<_>>()).map_err(|e| e.to_string())?;
-    let mut lines = raw.lines().collect::<Vec<_>>();
-    let mut line = format!("{DOCK_WEIGHTS} = {value}");
-    if let Some((i, old)) = dock_assignment(&raw) {
-        serde_json::from_str::<Vec<(String, f64)>>(old).map_err(|e| e.to_string())?;
-        line.push_str(&lines[i][strip_unquoted_comment(lines[i]).trim_end().len()..]);
-        lines[i] = &line;
-    } else {
-        lines.insert(0, &line);
+    let mut doc = read_valid_prefs_doc(path)?;
+    if let Some(existing) = doc.get(DOCK_WEIGHTS) {
+        let _ = decode_group_weights(existing)?;
     }
-    atomic_write_prefs(path, &(lines.join("\n") + "\n"))
+    let mut arr = Array::new();
+    for (id, ratio) in weights {
+        let mut pair = Array::new();
+        pair.push(id.as_str());
+        pair.push(*ratio);
+        arr.push(Value::Array(pair));
+    }
+    doc[DOCK_WEIGHTS] = toml_edit::value(arr);
+    atomic_write_prefs(path, &ensure_trailing_newline(doc.to_string()))
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -495,38 +437,28 @@ impl SavedNoteSplits {
 const NOTE_SPLITS: &str = "note_split_layouts";
 type NoteSplitLayouts = std::collections::BTreeMap<String, SavedNoteSplits>;
 
-fn split_assignment(raw: &str) -> Option<(usize, &str)> {
-    raw.lines()
-        .map(strip_unquoted_comment)
-        .take_while(|line| !line.trim_start().starts_with('['))
-        .enumerate()
-        .find_map(|(index, line)| {
-            let (key, value) = line.split_once('=')?;
-            let key = key.trim();
-            (unquote_toml_string(key).unwrap_or(key) == NOTE_SPLITS)
-                .then_some((index, value.trim()))
-        })
-}
-
-fn decode_note_splits(value: &str) -> Result<NoteSplitLayouts, serde_json::Error> {
-    let data: String = serde_json::from_str(value)?;
-    serde_json::from_str(&data)
+fn decode_note_splits_item(item: &Item) -> Result<NoteSplitLayouts, String> {
+    let data = item
+        .as_str()
+        .ok_or_else(|| format!("{NOTE_SPLITS} must be a TOML string"))?;
+    serde_json::from_str(data).map_err(|err| err.to_string())
 }
 
 pub(crate) fn load_note_splits(core: &WorkspaceCore, vault_root: &Path) -> Option<SavedNoteSplits> {
     let path = linux_prefs_path_with_core(core)?;
-    let raw = read_valid_prefs(&path).ok()?;
-    let (_, value) = split_assignment(&raw)?;
+    let doc = read_valid_prefs_doc(&path).ok()?;
+    let item = doc.get(NOTE_SPLITS)?;
     let key = std::fs::canonicalize(vault_root).ok()?;
-    decode_note_splits(value).ok()?.remove(key.to_str()?)
+    decode_note_splits_item(item).ok()?.remove(key.to_str()?)
 }
 
 pub(crate) fn save_note_splits(
     core: &WorkspaceCore,
     vault_root: &Path,
     splits: Option<SavedNoteSplits>,
-    automation: bool,
+    #[cfg_attr(not(any(test, feature = "automation")), allow(unused_variables))] automation: bool,
 ) -> Result<(), String> {
+    #[cfg(any(test, feature = "automation"))]
     if should_block_automation_config_write(automation, Some(core)) {
         return Ok(());
     }
@@ -538,12 +470,11 @@ pub(crate) fn save_note_splits(
         return Ok(());
     };
     let _guard = PrefsFileLock::acquire(&path)?;
-    let raw = read_valid_prefs(&path)?;
-    let assignment = split_assignment(&raw);
-    let mut layouts = assignment
-        .map(|(_, value)| decode_note_splits(value))
-        .transpose()
-        .map_err(|err| err.to_string())?
+    let mut doc = read_valid_prefs_doc(&path)?;
+    let mut layouts = doc
+        .get(NOTE_SPLITS)
+        .map(decode_note_splits_item)
+        .transpose()?
         .unwrap_or_default();
     if layouts.get(key) == splits.as_ref() {
         return Ok(());
@@ -554,24 +485,15 @@ pub(crate) fn save_note_splits(
         layouts.remove(key);
     }
     let data = serde_json::to_string(&layouts).map_err(|err| err.to_string())?;
-    let value = serde_json::to_string(&data).map_err(|err| err.to_string())?;
-    let mut line = format!("{NOTE_SPLITS} = {value}");
-    let mut lines = raw.lines().collect::<Vec<_>>();
-    if let Some((index, _)) = assignment {
-        let original = lines[index];
-        line.push_str(&original[strip_unquoted_comment(original).trim_end().len()..]);
-        lines[index] = &line;
-    } else {
-        lines.insert(0, &line);
-    }
-    atomic_write_prefs(&path, &(lines.join("\n") + "\n"))
+    doc[NOTE_SPLITS] = toml_edit::value(data);
+    atomic_write_prefs(&path, &ensure_trailing_newline(doc.to_string()))
 }
 
 pub fn save_show_format_toolbar_to(path: &Path, show: bool) -> Result<(), String> {
     let _guard = PrefsFileLock::acquire(path)?;
-    let raw = read_valid_prefs(path)?;
-    let content = format_linux_prefs_with_show_format_toolbar(Some(&raw), show);
-    atomic_write_prefs(path, &content)
+    let mut doc = read_valid_prefs_doc(path)?;
+    doc[SHOW_FORMAT_TOOLBAR_KEY] = toml_edit::value(show);
+    atomic_write_prefs(path, &ensure_trailing_newline(doc.to_string()))
 }
 
 fn atomic_write_prefs(path: &Path, content: &str) -> Result<(), String> {
@@ -703,67 +625,13 @@ pub fn load_color_scheme_from(path: &Path) -> ColorSchemeChoice {
 }
 
 pub fn parse_color_scheme_toml(raw: &str) -> ColorSchemeChoice {
-    let mut found = ColorSchemeChoice::System;
-    for line in raw.lines() {
-        let trimmed = strip_unquoted_comment(line).trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((key, val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "color_scheme" {
-            continue;
-        }
-        if let Some(unquoted) = unquote_toml_string(val.trim())
-            && let Ok(parsed) = ColorSchemeChoice::parse(unquoted.trim())
-        {
-            found = parsed;
-        } else {
-            // 格式损坏时安全回退为 system。
-            found = ColorSchemeChoice::System;
-        }
-    }
-    found
-}
-
-fn strip_unquoted_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return &line[..idx],
-                _ => {}
-            }
-        }
-    }
-    line
-}
-
-fn unquote_toml_string(val: &str) -> Option<&str> {
-    let is_quoted = (val.starts_with('"') && val.ends_with('"'))
-        || (val.starts_with('\'') && val.ends_with('\''));
-    if val.len() >= 2 && is_quoted {
-        Some(&val[1..val.len() - 1])
-    } else {
-        None
-    }
+    let Ok(doc) = raw.parse::<DocumentMut>() else {
+        return ColorSchemeChoice::System;
+    };
+    doc.get("color_scheme")
+        .and_then(Item::as_str)
+        .and_then(|s| ColorSchemeChoice::parse(s.trim()).ok())
+        .unwrap_or(ColorSchemeChoice::System)
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub mod pangocairo;
 pub mod plain_text;
 pub mod source_styles;
 pub mod style;
+pub mod syntax_tags;
 pub mod typography;
 pub mod viewport;
 

@@ -5,8 +5,8 @@
 //! 编辑态可视化表格原位编辑会话、写回事务、悬浮操作条与右键菜单交互。
 
 use super::{
-    ActiveTableSession, CODE_IDLE_SYNC_DEBOUNCE_MS, EditBlockKind, FoldedWritebackResult,
-    LivePreviewBlocksController, LivePreviewBlocksInner, WritebackSessionKind,
+    ActiveInlineSession, CODE_IDLE_SYNC_DEBOUNCE_MS, EditBlockKind, FoldedWritebackResult,
+    InlineSessionKind, LivePreviewBlocksController, LivePreviewBlocksInner, TableSessionData,
     close_and_unparent_popover,
 };
 #[cfg(test)]
@@ -24,8 +24,8 @@ impl LivePreviewBlocksController {
         let Some(ref bar) = st.table_action_bar else {
             return;
         };
-        if let Some(ref sess) = st.table_session {
-            bar.update_state(&sess.model, sess.active_row, sess.active_col);
+        if let Some((_, data)) = st.table_session() {
+            bar.update_state(&data.model, data.active_row, data.active_col);
             bar.set_visible(true);
         } else {
             bar.set_visible(false);
@@ -56,19 +56,14 @@ impl LivePreviewBlocksController {
         if !view.is_editable() {
             return;
         }
-        if inner.state.borrow().code_session.is_some() {
+        if inner.state.borrow().code_session_id().is_some() {
             Self::close_code_editor_inner(inner, true, false);
         }
         if pin_scroll {
             Self::preserve_viewport_inner(inner);
         }
 
-        let existing_bid = inner
-            .state
-            .borrow()
-            .table_session
-            .as_ref()
-            .map(|s| s.block_id);
+        let existing_bid = inner.state.borrow().table_session_id();
         if let Some(prev_bid) = existing_bid {
             if prev_bid == block_id {
                 // 同表切格：先提交当前格改动，再乐观 0ms 切换至目标格
@@ -80,20 +75,24 @@ impl LivePreviewBlocksController {
                         .iter()
                         .find(|b| b.id == block_id)
                         .and_then(|b| b.table_card.clone());
-                    let sess = st.table_session.as_mut();
+                    let sess = st.inline_session.as_mut();
                     match (card, sess) {
                         (Some(card), Some(sess)) if sess.block_id == block_id => {
-                            let r = row.min(sess.model.row_count().saturating_sub(1));
-                            let c = col.min(sess.model.col_count().saturating_sub(1));
-                            sess.active_row = r;
-                            sess.active_col = c;
-                            Some((
-                                card,
-                                r,
-                                c,
-                                sess.model.cell(r, c).to_string(),
-                                sess.model.alignment(c),
-                            ))
+                            if let Some(data) = sess.table_data_mut() {
+                                let r = row.min(data.model.row_count().saturating_sub(1));
+                                let c = col.min(data.model.col_count().saturating_sub(1));
+                                data.active_row = r;
+                                data.active_col = c;
+                                Some((
+                                    card,
+                                    r,
+                                    c,
+                                    data.model.cell(r, c).to_string(),
+                                    data.model.alignment(c),
+                                ))
+                            } else {
+                                None
+                            }
                         }
                         _ => None,
                     }
@@ -108,6 +107,7 @@ impl LivePreviewBlocksController {
             Self::close_table_editor_inner(inner, true, false);
         }
 
+        Self::ensure_block_materialized_inner(inner, block_id);
         let target = {
             let st = inner.state.borrow();
             let same_kind_ordinal = st
@@ -153,11 +153,11 @@ impl LivePreviewBlocksController {
 
         {
             let mut st = inner.state.borrow_mut();
-            if let Some(src_id) = st.table_idle_sync_source.take() {
+            if let Some(src_id) = st.inline_idle_sync_source.take() {
                 src_id.remove();
             }
             let outer_gen = st.non_self_edit_gen;
-            st.table_session = Some(ActiveTableSession {
+            st.inline_session = Some(ActiveInlineSession {
                 block_id,
                 first_line,
                 last_line,
@@ -165,15 +165,17 @@ impl LivePreviewBlocksController {
                 source_fingerprint,
                 synced_source: raw_slice,
                 same_kind_ordinal,
-                synced_model: model.clone(),
-                model,
-                active_row: r,
-                active_col: c,
-                context_menu_open: false,
-                model_dirty: false,
                 pending_idle_sync: false,
-                outer_sync_stack: Vec::new(),
                 last_sync_outer_gen: outer_gen,
+                kind: InlineSessionKind::Table(TableSessionData {
+                    synced_model: model.clone(),
+                    model,
+                    active_row: r,
+                    active_col: c,
+                    context_menu_open: false,
+                    model_dirty: false,
+                    outer_sync_stack: Vec::new(),
+                }),
             });
         }
         if let Some(expanded_model) = model_for_expand {
@@ -192,31 +194,32 @@ impl LivePreviewBlocksController {
     ) -> Option<(u64, usize, usize)> {
         let active_info = {
             let st = inner.state.borrow();
-            let sess = st.table_session.as_ref()?;
+            let bid = st.table_session_id()?;
             let card = st
                 .blocks
                 .iter()
-                .find(|b| b.id == sess.block_id)
+                .find(|b| b.id == bid)
                 .and_then(|b| b.table_card.clone())?;
             let draft = card.current_draft();
-            Some((sess.block_id, card, draft))
+            Some((bid, card, draft))
         }?;
         let (block_id, card, draft) = active_info;
         let (r, c, text) = draft?;
         let (changed, updated_src, align) = {
             let mut st = inner.state.borrow_mut();
-            let sess = st.table_session.as_mut()?;
+            let sess = st.inline_session.as_mut()?;
             if sess.block_id != block_id {
                 return None;
             }
-            let changed = sess.model.set_cell(r, c, &text);
+            let data = sess.table_data_mut()?;
+            let changed = data.model.set_cell(r, c, &text);
             if changed {
-                sess.model_dirty = true;
+                data.model_dirty = true;
             }
             (
                 changed,
-                sess.model.cell(r, c).to_string(),
-                sess.model.alignment(c),
+                data.model.cell(r, c).to_string(),
+                data.model.alignment(c),
             )
         };
         if update_display_optimistic {
@@ -246,29 +249,33 @@ impl LivePreviewBlocksController {
         let (block_id, first_line, last_line, serialized, new_model, undo_steps) = {
             let mut st = inner.state.borrow_mut();
             let outer_gen = st.non_self_edit_gen;
-            let Some(sess) = st.table_session.as_mut() else {
+            let Some(sess) = st.inline_session.as_mut() else {
                 return false;
             };
-            if !sess.model_dirty {
+            let block_id = sess.block_id;
+            let first_line = sess.first_line;
+            let last_line = sess.last_line;
+            let last_sync_outer_gen = sess.last_sync_outer_gen;
+            let Some(data) = sess.table_data_mut() else {
+                return false;
+            };
+            if !data.model_dirty {
                 return false;
             }
-            sess.model_dirty = false;
-            sess.pending_idle_sync = false;
-            let undo_steps = if sess.last_sync_outer_gen == outer_gen && buffer.can_undo() {
-                sess.outer_sync_stack
+            data.model_dirty = false;
+            let undo_steps = if last_sync_outer_gen == outer_gen && buffer.can_undo() {
+                data.outer_sync_stack
                     .iter()
-                    .rposition(|prev| prev == &sess.model)
-                    .map(|idx| (idx, sess.outer_sync_stack.len() - idx))
+                    .rposition(|prev| prev == &data.model)
+                    .map(|idx| (idx, data.outer_sync_stack.len() - idx))
             } else {
                 None
             };
+            let serialized = data.model.serialize();
+            let new_model = data.model.clone();
+            sess.pending_idle_sync = false;
             (
-                sess.block_id,
-                sess.first_line,
-                sess.last_line,
-                sess.model.serialize(),
-                sess.model.clone(),
-                undo_steps,
+                block_id, first_line, last_line, serialized, new_model, undo_steps,
             )
         };
         if serialized.is_empty() {
@@ -283,50 +290,52 @@ impl LivePreviewBlocksController {
         let outcome = Self::writeback_folded_block_source(
             inner,
             &buffer,
-            WritebackSessionKind::Table,
+            true,
             block_id,
             first_line,
             last_line,
             &serialized,
             steps,
             |st, new_last_line, outer_gen, via_undo| {
-                if let Some(ref mut sess) = st.table_session
+                if let Some(ref mut sess) = st.inline_session
                     && sess.block_id == block_id
                     && let Some(model) = model_opt.take()
                 {
                     sess.synced_source = serialized.clone();
-                    if via_undo {
-                        sess.last_line = new_last_line;
-                        sess.synced_model = model;
-                        if let Some(idx) = truncate_idx {
-                            sess.outer_sync_stack.truncate(idx);
+                    sess.last_line = new_last_line;
+                    sess.last_sync_outer_gen = outer_gen;
+                    if let Some(data) = sess.table_data_mut() {
+                        if via_undo {
+                            data.synced_model = model;
+                            if let Some(idx) = truncate_idx {
+                                data.outer_sync_stack.truncate(idx);
+                            }
+                        } else {
+                            let prev = std::mem::replace(&mut data.synced_model, model);
+                            data.outer_sync_stack.push(prev);
                         }
-                        sess.last_sync_outer_gen = outer_gen;
-                    } else {
-                        let prev = std::mem::replace(&mut sess.synced_model, model);
-                        sess.outer_sync_stack.push(prev);
-                        sess.last_sync_outer_gen = outer_gen;
-                        sess.last_line = new_last_line;
                     }
                 }
             },
         );
         match outcome {
             FoldedWritebackResult::Unchanged => {
-                if let Some(ref mut sess) = inner.state.borrow_mut().table_session
+                if let Some(ref mut sess) = inner.state.borrow_mut().inline_session
                     && sess.block_id == block_id
                     && let Some(model) = model_opt
+                    && let Some(data) = sess.table_data_mut()
                 {
-                    sess.synced_model = model;
+                    data.synced_model = model;
                 }
                 false
             }
             FoldedWritebackResult::Committed => true,
             FoldedWritebackResult::Aborted => {
-                if let Some(sess) = inner.state.borrow_mut().table_session.as_mut()
+                if let Some(sess) = inner.state.borrow_mut().inline_session.as_mut()
                     && sess.block_id == block_id
+                    && let Some(data) = sess.table_data_mut()
                 {
-                    sess.model_dirty = true;
+                    data.model_dirty = true;
                 }
                 false
             }
@@ -336,13 +345,13 @@ impl LivePreviewBlocksController {
     fn table_has_uncommitted_draft(inner: &Rc<LivePreviewBlocksInner>, block_id: u64) -> bool {
         let info = {
             let st = inner.state.borrow();
-            let Some(sess) = st.table_session.as_ref() else {
+            let Some((sess, data)) = st.table_session() else {
                 return false;
             };
             if sess.block_id != block_id {
                 return false;
             }
-            if sess.model_dirty {
+            if data.model_dirty {
                 return true;
             }
             let card = st
@@ -350,11 +359,11 @@ impl LivePreviewBlocksController {
                 .iter()
                 .find(|b| b.id == block_id)
                 .and_then(|b| b.table_card.clone());
-            let expected = sess
+            let expected = data
                 .model
-                .cell(sess.active_row, sess.active_col)
+                .cell(data.active_row, data.active_col)
                 .to_string();
-            (card, sess.active_row, sess.active_col, expected)
+            (card, data.active_row, data.active_col, expected)
         };
         let (Some(card), r, c, expected) = info else {
             return false;
@@ -372,14 +381,14 @@ impl LivePreviewBlocksController {
     ) -> Option<(usize, usize)> {
         let sel_info = {
             let st = inner.state.borrow();
-            let sess = st.table_session.as_ref()?;
+            let (sess, data) = st.table_session()?;
             let cell_sel = st
                 .blocks
                 .iter()
                 .find(|b| b.id == sess.block_id)
                 .and_then(|b| b.table_card.as_ref())
                 .and_then(EditableTableCard::active_selection_char_offsets);
-            Some(cell_sel.unwrap_or((sess.active_row, sess.active_col, 0, 0)))
+            Some(cell_sel.unwrap_or((data.active_row, data.active_col, 0, 0)))
         };
         let Some((row, col, ins_off, bound_off)) = sel_info else {
             Self::close_table_editor_inner(inner, true, false);
@@ -391,8 +400,8 @@ impl LivePreviewBlocksController {
         let mapped_outer = {
             let st = inner.state.borrow();
             let buffer = inner.buffer.upgrade();
-            match (st.table_session.as_ref(), buffer) {
-                (Some(sess), Some(buf)) => Some(map_table_cell_cursor_to_outer(
+            match (st.table_session(), buffer) {
+                (Some((sess, _)), Some(buf)) => Some(map_table_cell_cursor_to_outer(
                     &buf,
                     sess.first_line,
                     sess.last_line,
@@ -417,9 +426,8 @@ impl LivePreviewBlocksController {
         let range = inner
             .state
             .borrow()
-            .table_session
-            .as_ref()
-            .map(|s| (s.first_line, s.last_line));
+            .table_session()
+            .map(|(s, _)| (s.first_line, s.last_line));
         let Some((first, last)) = range else { return };
         if return_focus_to_edit_view {
             Self::preserve_inline_exit(inner, first, last);
@@ -427,12 +435,7 @@ impl LivePreviewBlocksController {
 
         if commit_draft {
             Self::commit_active_cell_draft_inner(inner, false);
-            let id = inner
-                .state
-                .borrow()
-                .table_session
-                .as_ref()
-                .map(|s| s.block_id);
+            let id = inner.state.borrow().table_session_id();
             if id.is_some_and(|id| Self::table_has_uncommitted_draft(inner, id)) {
                 return;
             }
@@ -440,23 +443,13 @@ impl LivePreviewBlocksController {
         let exit_range = inner
             .state
             .borrow()
-            .table_session
-            .as_ref()
-            .map(|s| (s.first_line, s.last_line));
+            .table_session()
+            .map(|(s, _)| (s.first_line, s.last_line));
 
-        let (card, popover_to_close, anchor_mark) = {
+        let buffer = inner.buffer.upgrade();
+        let (card, popover_to_close) = {
             let mut st = inner.state.borrow_mut();
-            if let Some(src) = st.table_focus_out_source.take() {
-                src.remove();
-            }
-            if let Some(src) = st.table_idle_sync_source.take() {
-                src.remove();
-            }
-            let sess = st.table_session.take();
-            let mark = sess.as_ref().map(|s| s.anchor_mark.clone());
-            if let Some(ref bar) = st.table_action_bar {
-                bar.set_visible(false);
-            }
+            let sess = st.take_inline_session_with_cleanup(buffer.as_ref());
             let card = sess.and_then(|s| {
                 st.blocks
                     .iter()
@@ -464,11 +457,8 @@ impl LivePreviewBlocksController {
                     .and_then(|b| b.table_card.clone())
             });
             let pop = st.active_context_menu.take().and_then(|w| w.upgrade());
-            (card, pop, mark)
+            (card, pop)
         };
-        if let (Some(mark), Some(buf)) = (anchor_mark, inner.buffer.upgrade()) {
-            super::delete_mark_if_valid(&buf, &mark);
-        }
 
         if let Some(pop) = popover_to_close {
             close_and_unparent_popover(&pop);
@@ -529,14 +519,14 @@ impl LivePreviewBlocksController {
                 let _ = Self::sync_draft_into_model(inner, false);
                 let (is_last_cell, rows, cols) = {
                     let st = inner.state.borrow();
-                    let Some(sess) = st.table_session.as_ref() else {
+                    let Some((sess, data)) = st.table_session() else {
                         return false;
                     };
                     if sess.block_id != block_id {
                         return false;
                     }
-                    let rows = sess.model.row_count();
-                    let cols = sess.model.col_count();
+                    let rows = data.model.row_count();
+                    let cols = data.model.col_count();
                     (row + 1 >= rows && col + 1 >= cols, rows, cols)
                 };
                 if is_last_cell {
@@ -548,14 +538,16 @@ impl LivePreviewBlocksController {
                             .iter()
                             .find(|b| b.id == block_id)
                             .and_then(|b| b.table_card.clone());
-                        let sess = st.table_session.as_mut();
+                        let sess = st.inline_session.as_mut();
                         match (card, sess) {
                             (Some(card), Some(sess)) if sess.block_id == block_id => {
-                                if let Some((nr, _)) = sess.model.insert_row_below(row, col) {
-                                    sess.active_row = nr;
-                                    sess.active_col = 0;
-                                    sess.model_dirty = true;
-                                    Some((card, sess.model.clone(), nr))
+                                if let Some(data) = sess.table_data_mut()
+                                    && let Some((nr, _)) = data.model.insert_row_below(row, col)
+                                {
+                                    data.active_row = nr;
+                                    data.active_col = 0;
+                                    data.model_dirty = true;
+                                    Some((card, data.model.clone(), nr))
                                 } else {
                                     None
                                 }
@@ -582,13 +574,13 @@ impl LivePreviewBlocksController {
                 let _ = Self::sync_draft_into_model(inner, false);
                 let cols = {
                     let st = inner.state.borrow();
-                    let Some(sess) = st.table_session.as_ref() else {
+                    let Some((sess, data)) = st.table_session() else {
                         return false;
                     };
                     if sess.block_id != block_id {
                         return false;
                     }
-                    sess.model.col_count()
+                    data.model.col_count()
                 };
                 let (pr, pc) = if col > 0 {
                     (row, col - 1)
@@ -608,13 +600,13 @@ impl LivePreviewBlocksController {
                 let _ = Self::sync_draft_into_model(inner, false);
                 let (rows, first_line, last_line) = {
                     let st = inner.state.borrow();
-                    let Some(sess) = st.table_session.as_ref() else {
+                    let Some((sess, data)) = st.table_session() else {
                         return false;
                     };
                     if sess.block_id != block_id {
                         return false;
                     }
-                    (sess.model.row_count(), sess.first_line, sess.last_line)
+                    (data.model.row_count(), sess.first_line, sess.last_line)
                 };
                 if row + 1 < rows {
                     Self::switch_active_table_cell_after_sync(inner, block_id, row + 1, col);
@@ -631,9 +623,8 @@ impl LivePreviewBlocksController {
                     let final_last = inner
                         .state
                         .borrow()
-                        .table_session
-                        .as_ref()
-                        .map_or(last_line, |s| s.last_line);
+                        .table_session()
+                        .map_or(last_line, |(s, _)| s.last_line);
                     Self::close_table_editor_inner(inner, false, false);
                     Self::place_cursor_outside_block(inner, false, first_line, final_last);
                 }
@@ -643,7 +634,7 @@ impl LivePreviewBlocksController {
                 let _ = Self::sync_draft_into_model(inner, false);
                 let (first_line, last_line) = {
                     let st = inner.state.borrow();
-                    let Some(sess) = st.table_session.as_ref() else {
+                    let Some((sess, _)) = st.table_session() else {
                         return false;
                     };
                     if sess.block_id != block_id {
@@ -679,7 +670,7 @@ impl LivePreviewBlocksController {
     ) {
         let prev_and_next = {
             let mut st = inner.state.borrow_mut();
-            if let Some(src) = st.table_idle_sync_source.take() {
+            if let Some(src) = st.inline_idle_sync_source.take() {
                 src.remove();
             }
             let card = st
@@ -687,20 +678,23 @@ impl LivePreviewBlocksController {
                 .iter()
                 .find(|b| b.id == block_id)
                 .and_then(|b| b.table_card.clone());
-            let sess = st.table_session.as_mut();
+            let sess = st.inline_session.as_mut();
             match (card, sess) {
                 (Some(card), Some(sess)) if sess.block_id == block_id => {
-                    let pr = sess.active_row;
-                    let pc = sess.active_col;
-                    let prev_src = sess.model.cell(pr, pc).to_string();
-                    let prev_align = sess.model.alignment(pc);
-                    let nr = next_row.min(sess.model.row_count().saturating_sub(1));
-                    let nc = next_col.min(sess.model.col_count().saturating_sub(1));
-                    sess.active_row = nr;
-                    sess.active_col = nc;
                     sess.pending_idle_sync = false;
-                    let next_src = sess.model.cell(nr, nc).to_string();
-                    let next_align = sess.model.alignment(nc);
+                    let Some(data) = sess.table_data_mut() else {
+                        return;
+                    };
+                    let pr = data.active_row;
+                    let pc = data.active_col;
+                    let prev_src = data.model.cell(pr, pc).to_string();
+                    let prev_align = data.model.alignment(pc);
+                    let nr = next_row.min(data.model.row_count().saturating_sub(1));
+                    let nc = next_col.min(data.model.col_count().saturating_sub(1));
+                    data.active_row = nr;
+                    data.active_col = nc;
+                    let next_src = data.model.cell(nr, nc).to_string();
+                    let next_align = data.model.alignment(nc);
                     Some((
                         card, pr, pc, prev_src, prev_align, nr, nc, next_src, next_align,
                     ))
@@ -729,18 +723,12 @@ impl LivePreviewBlocksController {
         if !view.is_editable() {
             return;
         }
-        if inner.state.borrow().code_session.is_some() {
+        if inner.state.borrow().code_session_id().is_some() {
             Self::close_code_editor_inner(inner, true, false);
         }
         Self::preserve_viewport_inner(inner);
 
-        let Some(block_id) = inner
-            .state
-            .borrow()
-            .table_session
-            .as_ref()
-            .map(|s| s.block_id)
-        else {
+        let Some(block_id) = inner.state.borrow().table_session_id() else {
             return;
         };
 
@@ -760,27 +748,30 @@ impl LivePreviewBlocksController {
                 .iter()
                 .find(|b| b.id == block_id)
                 .and_then(|b| b.table_card.clone());
-            let sess = st.table_session.as_mut();
+            let sess = st.inline_session.as_mut();
             match (card, sess) {
                 (Some(card), Some(sess)) if sess.block_id == block_id => {
-                    let (r, c) = (sess.active_row, sess.active_col);
+                    let Some(data) = sess.table_data_mut() else {
+                        return;
+                    };
+                    let (r, c) = (data.active_row, data.active_col);
                     let next_pos = match action {
-                        TableAction::InsertRowAbove => sess.model.insert_row_above(r, c),
-                        TableAction::InsertRowBelow => sess.model.insert_row_below(r, c),
-                        TableAction::DeleteRow => sess.model.delete_row(r, c),
-                        TableAction::InsertColLeft => sess.model.insert_col_left(r, c),
-                        TableAction::InsertColRight => sess.model.insert_col_right(r, c),
-                        TableAction::DeleteCol => sess.model.delete_col(r, c),
+                        TableAction::InsertRowAbove => data.model.insert_row_above(r, c),
+                        TableAction::InsertRowBelow => data.model.insert_row_below(r, c),
+                        TableAction::DeleteRow => data.model.delete_row(r, c),
+                        TableAction::InsertColLeft => data.model.insert_col_left(r, c),
+                        TableAction::InsertColRight => data.model.insert_col_right(r, c),
+                        TableAction::DeleteCol => data.model.delete_col(r, c),
                         TableAction::Align(align) => {
-                            sess.model.set_col_alignment(c, align).then_some((r, c))
+                            data.model.set_col_alignment(c, align).then_some((r, c))
                         }
                         TableAction::EditSource => None,
                     };
                     if let Some((nr, nc)) = next_pos {
-                        sess.active_row = nr;
-                        sess.active_col = nc;
-                        sess.model_dirty = true;
-                        Some((card, sess.model.clone(), nr, nc))
+                        data.active_row = nr;
+                        data.active_col = nc;
+                        data.model_dirty = true;
+                        Some((card, data.model.clone(), nr, nc))
                     } else {
                         None
                     }
@@ -826,14 +817,18 @@ impl LivePreviewBlocksController {
             let mut st = inner.state.borrow_mut();
             st.context_menu_gen = st.context_menu_gen.wrapping_add(1);
             let menu_gen = st.context_menu_gen;
-            let Some(ref mut sess) = st.table_session else {
+            let Some(data) = st
+                .inline_session
+                .as_mut()
+                .and_then(ActiveInlineSession::table_data_mut)
+            else {
                 return;
             };
-            sess.context_menu_open = true;
+            data.context_menu_open = true;
             (
-                sess.model.clone(),
-                sess.active_row,
-                sess.active_col,
+                data.model.clone(),
+                data.active_row,
+                data.active_col,
                 menu_gen,
             )
         };
@@ -855,8 +850,12 @@ impl LivePreviewBlocksController {
                 let clear_if_matching = |inner: &Rc<LivePreviewBlocksInner>| {
                     if let Ok(mut st) = inner.state.try_borrow_mut() {
                         if st.context_menu_gen == menu_gen {
-                            if let Some(ref mut sess) = st.table_session {
-                                sess.context_menu_open = false;
+                            if let Some(data) = st
+                                .inline_session
+                                .as_mut()
+                                .and_then(ActiveInlineSession::table_data_mut)
+                            {
+                                data.context_menu_open = false;
                             }
                             st.active_context_menu = None;
                         }
@@ -872,8 +871,12 @@ impl LivePreviewBlocksController {
                         if let Some(inner) = weak_idle.upgrade() {
                             let mut st = inner.state.borrow_mut();
                             if st.context_menu_gen == menu_gen {
-                                if let Some(ref mut sess) = st.table_session {
-                                    sess.context_menu_open = false;
+                                if let Some(data) = st
+                                    .inline_session
+                                    .as_mut()
+                                    .and_then(ActiveInlineSession::table_data_mut)
+                                {
+                                    data.context_menu_open = false;
                                 }
                                 st.active_context_menu = None;
                             }
@@ -890,19 +893,24 @@ impl LivePreviewBlocksController {
         }
     }
 
+    fn matches_table_cell(
+        inner: &Rc<LivePreviewBlocksInner>,
+        block_id: u64,
+        row: usize,
+        col: usize,
+    ) -> bool {
+        inner.state.borrow().table_session().is_some_and(|(s, d)| {
+            s.block_id == block_id && d.active_row == row && d.active_col == col
+        })
+    }
+
     pub(super) fn handle_table_cell_content_changed(
         inner: &Rc<LivePreviewBlocksInner>,
         block_id: u64,
         row: usize,
         col: usize,
     ) {
-        let matches_session = {
-            let st = inner.state.borrow();
-            st.table_session.as_ref().is_some_and(|s| {
-                s.block_id == block_id && s.active_row == row && s.active_col == col
-            })
-        };
-        if matches_session {
+        if Self::matches_table_cell(inner, block_id, row, col) {
             Self::schedule_table_idle_sync(inner, block_id, row, col);
             Self::notify_format_context_changed(inner, false);
         }
@@ -914,13 +922,7 @@ impl LivePreviewBlocksController {
         row: usize,
         col: usize,
     ) {
-        let matches_session = {
-            let st = inner.state.borrow();
-            st.table_session.as_ref().is_some_and(|s| {
-                s.block_id == block_id && s.active_row == row && s.active_col == col
-            })
-        };
-        if matches_session {
+        if Self::matches_table_cell(inner, block_id, row, col) {
             Self::notify_format_context_changed(inner, false);
         }
     }
@@ -932,13 +934,7 @@ impl LivePreviewBlocksController {
         col: usize,
         _active: bool,
     ) {
-        let matches_session = {
-            let st = inner.state.borrow();
-            st.table_session.as_ref().is_some_and(|s| {
-                s.block_id == block_id && s.active_row == row && s.active_col == col
-            })
-        };
-        if matches_session {
+        if Self::matches_table_cell(inner, block_id, row, col) {
             Self::notify_format_context_changed(inner, true);
         }
     }
@@ -950,13 +946,7 @@ impl LivePreviewBlocksController {
         col: usize,
         action: hortus_ffi::MarkdownFormatAction,
     ) -> bool {
-        let matches_session = {
-            let st = inner.state.borrow();
-            st.table_session.as_ref().is_some_and(|s| {
-                s.block_id == block_id && s.active_row == row && s.active_col == col
-            })
-        };
-        if !matches_session {
+        if !Self::matches_table_cell(inner, block_id, row, col) {
             return false;
         }
         let cb = inner.on_format_shortcut.borrow().clone();
@@ -982,12 +972,12 @@ impl LivePreviewBlocksController {
         }
         let card = {
             let st = inner.state.borrow();
-            let Some(sess) = st.table_session.as_ref() else {
+            let Some(bid) = st.table_session_id() else {
                 return false;
             };
             st.blocks
                 .iter()
-                .find(|b| b.id == sess.block_id)
+                .find(|b| b.id == bid)
                 .and_then(|b| b.table_card.clone())
         };
         let Some(card) = card else {
@@ -1005,7 +995,7 @@ impl LivePreviewBlocksController {
         col: usize,
     ) {
         let mut st = inner.state.borrow_mut();
-        if let Some(old) = st.table_idle_sync_source.take() {
+        if let Some(old) = st.inline_idle_sync_source.take() {
             old.remove();
         }
         let weak = Rc::downgrade(inner);
@@ -1015,18 +1005,21 @@ impl LivePreviewBlocksController {
                 let Some(inner) = weak.upgrade() else { return };
                 let can_flush = {
                     let mut st = inner.state.borrow_mut();
-                    st.table_idle_sync_source = None;
+                    st.inline_idle_sync_source = None;
                     let preedit = st
                         .blocks
                         .iter()
                         .find(|b| b.id == block_id)
                         .and_then(|b| b.table_card.as_ref())
                         .is_some_and(EditableTableCard::is_preedit_active);
-                    let Some(sess) = st.table_session.as_mut() else {
+                    let Some(sess) = st.inline_session.as_mut() else {
                         return;
                     };
-                    if sess.block_id != block_id || sess.active_row != row || sess.active_col != col
-                    {
+                    let matches = sess.block_id == block_id
+                        && sess
+                            .table_data()
+                            .is_some_and(|d| d.active_row == row && d.active_col == col);
+                    if !matches {
                         return;
                     }
                     if preedit {
@@ -1043,7 +1036,7 @@ impl LivePreviewBlocksController {
                 }
             },
         );
-        st.table_idle_sync_source = Some(src);
+        st.inline_idle_sync_source = Some(src);
     }
 
     pub(super) fn handle_table_cell_preedit_ended(
@@ -1054,14 +1047,19 @@ impl LivePreviewBlocksController {
     ) {
         let should_reschedule = {
             let mut st = inner.state.borrow_mut();
-            let Some(sess) = st.table_session.as_mut() else {
+            let has_idle = st.inline_idle_sync_source.is_some();
+            let Some(sess) = st.inline_session.as_mut() else {
                 return;
             };
-            if sess.block_id != block_id || sess.active_row != row || sess.active_col != col {
+            let matches = sess.block_id == block_id
+                && sess
+                    .table_data()
+                    .is_some_and(|d| d.active_row == row && d.active_col == col);
+            if !matches {
                 return;
             }
             let had_pending = std::mem::take(&mut sess.pending_idle_sync);
-            had_pending || st.table_idle_sync_source.is_none()
+            had_pending || !has_idle
         };
         if should_reschedule && Self::table_has_uncommitted_draft(inner, block_id) {
             Self::schedule_table_idle_sync(inner, block_id, row, col);
@@ -1075,7 +1073,7 @@ impl LivePreviewBlocksController {
         col: usize,
     ) {
         let mut st = inner.state.borrow_mut();
-        if let Some(old) = st.table_focus_out_source.take() {
+        if let Some(old) = st.inline_focus_out_source.take() {
             old.remove();
         }
         let weak = Rc::downgrade(inner);
@@ -1083,14 +1081,14 @@ impl LivePreviewBlocksController {
             let Some(inner) = weak.upgrade() else { return };
             let should_close = {
                 let mut st = inner.state.borrow_mut();
-                st.table_focus_out_source = None;
-                let Some(sess) = st.table_session.as_ref() else {
+                st.inline_focus_out_source = None;
+                let Some((sess, data)) = st.table_session() else {
                     return;
                 };
                 if sess.block_id != block_id
-                    || sess.active_row != row
-                    || sess.active_col != col
-                    || sess.context_menu_open
+                    || data.active_row != row
+                    || data.active_col != col
+                    || data.context_menu_open
                 {
                     return;
                 }
@@ -1126,7 +1124,7 @@ impl LivePreviewBlocksController {
                 Self::close_table_editor_inner(&inner, true, false);
             }
         });
-        st.table_focus_out_source = Some(src);
+        st.inline_focus_out_source = Some(src);
     }
 
     /// 供自动化场景与测试直接按表索引进入指定单元格的格内编辑。
@@ -1164,18 +1162,17 @@ impl LivePreviewBlocksController {
         self.inner
             .state
             .borrow()
-            .table_session
-            .as_ref()
-            .map(|s| (s.active_row, s.active_col))
+            .table_session()
+            .map(|(_, d)| (d.active_row, d.active_col))
     }
 
     #[cfg(any(test, feature = "automation"))]
     pub fn active_table_text_view(&self) -> Option<gtk4::TextView> {
         let st = self.inner.state.borrow();
-        let sess = st.table_session.as_ref()?;
+        let bid = st.table_session_id()?;
         st.blocks
             .iter()
-            .find(|b| b.id == sess.block_id)
+            .find(|b| b.id == bid)
             .and_then(|b| b.table_card.as_ref())
             .and_then(EditableTableCard::active_text_view)
     }
@@ -1183,10 +1180,10 @@ impl LivePreviewBlocksController {
     #[cfg(test)]
     pub fn active_table_card(&self) -> Option<EditableTableCard> {
         let st = self.inner.state.borrow();
-        let sess = st.table_session.as_ref()?;
+        let bid = st.table_session_id()?;
         st.blocks
             .iter()
-            .find(|b| b.id == sess.block_id)
+            .find(|b| b.id == bid)
             .and_then(|b| b.table_card.clone())
     }
 
@@ -1210,7 +1207,7 @@ impl LivePreviewBlocksController {
     pub fn dispatch_table_key_for_test(&self, action: TableCellKeyAction) -> bool {
         let info = {
             let st = self.inner.state.borrow();
-            let Some(sess) = st.table_session.as_ref() else {
+            let Some((sess, data)) = st.table_session() else {
                 return false;
             };
             let preedit = st
@@ -1219,7 +1216,7 @@ impl LivePreviewBlocksController {
                 .find(|b| b.id == sess.block_id)
                 .and_then(|b| b.table_card.as_ref())
                 .is_some_and(EditableTableCard::is_preedit_active);
-            (sess.block_id, sess.active_row, sess.active_col, preedit)
+            (sess.block_id, data.active_row, data.active_col, preedit)
         };
         if info.3 {
             return false;

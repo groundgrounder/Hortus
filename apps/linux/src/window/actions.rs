@@ -58,7 +58,9 @@ impl WindowInner {
         let toggle_left = gio::SimpleAction::new("toggle-left-sidebar", None);
         toggle_left.connect_activate(move |_, _| {
             if let Some(win) = weak.upgrade() {
-                win.mark_user_layout_changed();
+                if !win.left_split.is_collapsed() {
+                    win.mark_user_layout_changed();
+                }
                 let next = !win.left_split.shows_sidebar();
                 win.left_split.set_show_sidebar(next);
             }
@@ -78,7 +80,9 @@ impl WindowInner {
                         return;
                     }
                 }
-                win.mark_user_layout_changed();
+                if !win.right_split.is_collapsed() {
+                    win.mark_user_layout_changed();
+                }
                 let next = !win.right_split.shows_sidebar();
                 win.right_split.set_show_sidebar(next);
             }
@@ -152,10 +156,14 @@ impl WindowInner {
                 .services
                 .as_ref()
                 .map(|s| Arc::clone(&s.core));
-            if !crate::services::ui_prefs::should_block_automation_config_write(
+            #[cfg(any(test, feature = "automation"))]
+            let block_write = crate::services::ui_prefs::should_block_automation_config_write(
                 win.is_automation_mode(),
                 core.as_deref(),
-            ) {
+            );
+            #[cfg(not(any(test, feature = "automation")))]
+            let block_write = false;
+            if !block_write {
                 let save_res = if let Some(core) = core {
                     crate::services::ui_prefs::save_show_format_toolbar_with_core(&core, next)
                 } else {
@@ -775,12 +783,15 @@ impl WindowInner {
             }
             st.services.as_ref().map(|s| Arc::clone(&s.core))
         };
+        #[cfg(any(test, feature = "automation"))]
         if crate::services::ui_prefs::should_block_automation_config_write(
             self.is_automation_mode(),
             core_for_guard.as_deref(),
         ) {
             return;
         }
+        #[cfg(not(any(test, feature = "automation")))]
+        let _ = core_for_guard;
         if let Some(old) = self.state.borrow_mut().layout_save_source.take() {
             old.remove();
         }
@@ -828,6 +839,7 @@ impl WindowInner {
             return;
         }
         let Some(core) = core else { return };
+        #[cfg(any(test, feature = "automation"))]
         if crate::services::ui_prefs::should_block_automation_config_write(
             self.is_automation_mode(),
             Some(core.as_ref()),

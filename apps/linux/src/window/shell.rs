@@ -438,8 +438,11 @@ impl HortusWindow {
         init_state.standalone = standalone_ctx;
         init_state.left_user_visible = !is_standalone;
         init_state.right_user_visible = !is_standalone;
-        init_state.automation_mode = options.has_automation_mode()
-            || crate::services::ui_prefs::is_process_automation_mode();
+        #[cfg(any(test, feature = "automation"))]
+        {
+            init_state.automation_mode = options.has_automation_mode()
+                || crate::services::ui_prefs::is_process_automation_mode();
+        }
         if !is_standalone && let Some(ref vault) = options.vault {
             let canon = std::fs::canonicalize(vault).unwrap_or_else(|_| vault.clone());
             init_state.pending_vault_root = Some(vault.to_string_lossy().into_owned());
@@ -498,12 +501,19 @@ impl HortusWindow {
         inner.bind_signals();
         inner.sync_chrome_slots();
         if let Some((left_toggle, right_toggle)) = folder_toggles {
-            for toggle in [left_toggle, right_toggle] {
+            for (toggle, is_left) in [(left_toggle, true), (right_toggle, false)] {
                 let weak = Rc::downgrade(&inner);
                 toggle.connect_clicked(move |_| {
                     if let Some(win) = weak.upgrade() {
-                        win.mark_user_layout_changed();
-                        win.schedule_layout_save();
+                        let collapsed = if is_left {
+                            win.left_split.is_collapsed()
+                        } else {
+                            win.right_split.is_collapsed()
+                        };
+                        if !collapsed {
+                            win.mark_user_layout_changed();
+                            win.schedule_layout_save();
+                        }
                     }
                 });
             }

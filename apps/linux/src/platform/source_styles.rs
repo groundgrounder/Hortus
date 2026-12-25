@@ -570,10 +570,10 @@ fn merge_source_runs(mapper: &Utf16Mapper, packed_runs: &[u8]) -> Vec<(usize, us
         }
         let start_u16 = run.start_utf16 as usize;
         let end_u16 = start_u16.saturating_add(run.length_utf16 as usize);
-        while cursor < total_chars && mapper.utf16_at(cursor) < start_u16 {
+        while cursor < total_chars && mapper.char_to_utf16(cursor) < start_u16 {
             cursor += 1;
         }
-        let char_start = if mapper.utf16_at(cursor) > start_u16 {
+        let char_start = if mapper.char_to_utf16(cursor) > start_u16 {
             mapper.utf16_to_char(start_u16)
         } else {
             cursor
@@ -581,7 +581,7 @@ fn merge_source_runs(mapper: &Utf16Mapper, packed_runs: &[u8]) -> Vec<(usize, us
         if char_start > cursor {
             cursor = char_start;
         }
-        while cursor < total_chars && mapper.utf16_at(cursor) < end_u16 {
+        while cursor < total_chars && mapper.char_to_utf16(cursor) < end_u16 {
             cursor += 1;
         }
         let char_end = cursor;

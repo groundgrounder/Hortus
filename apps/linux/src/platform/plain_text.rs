@@ -11,30 +11,24 @@ use crate::core::{FileKind, Utf16Mapper};
 use crate::platform::style::{
     ThemeContext, apply_source_styles_diff_timed, palette_for_theme_with,
 };
+use crate::platform::syntax_tags;
 use crate::platform::typography::unified_prose_above_px;
-use crate::render::code_block::code_syntax_palette_for;
-use crate::render::code_syntax::{SyntaxKind, SyntaxSpan, highlight_code};
-use gtk4::gdk;
-use gtk4::pango;
+#[cfg(test)]
+use crate::render::code_syntax::{SyntaxSpan, highlight_code};
 use gtk4::prelude::*;
 use std::time::Instant;
 
 /// 伴随纯文本词法高亮正文上限（128 KiB），超过则自动降级纯净等宽正文色。
-pub const PLAIN_TEXT_HIGHLIGHT_MAX_BYTES: usize = 128 * 1024;
+#[cfg(test)]
+pub const PLAIN_TEXT_HIGHLIGHT_MAX_BYTES: usize = syntax_tags::SYNTAX_HIGHLIGHT_MAX_BYTES;
 /// 伴随纯文本词法高亮单行上限（16 KiB），防止压缩单行 JSON 等场景卡顿。
-pub const PLAIN_TEXT_HIGHLIGHT_MAX_LINE_BYTES: usize = 16 * 1024;
+#[cfg(test)]
+pub const PLAIN_TEXT_HIGHLIGHT_MAX_LINE_BYTES: usize = syntax_tags::SYNTAX_HIGHLIGHT_MAX_LINE_BYTES;
 
-pub const PLAIN_TEXT_SYNTAX_TAG_NAMES: [&str; 8] = [
-    "syn_plain",
-    "syn_keyword",
-    "syn_string",
-    "syn_comment",
-    "syn_number",
-    "syn_type",
-    "syn_function",
-    "syn_attribute",
-];
+#[cfg(test)]
+pub const PLAIN_TEXT_SYNTAX_TAG_NAMES: [&str; 8] = syntax_tags::SYNTAX_TAG_NAMES;
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlainTextHighlightResult {
     pub spans: Vec<SyntaxSpan>,
@@ -43,26 +37,13 @@ pub struct PlainTextHighlightResult {
 
 /// 当正文总字节数超过 `128 KiB` 或存在任一单行字节数超过 `16 KiB` 时返回 `true`，
 /// 提示调用方跳过逐 token 扫描并降级为纯净等宽正文色。
+#[cfg(test)]
 pub fn exceeds_highlight_guardrail(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.len() > PLAIN_TEXT_HIGHLIGHT_MAX_BYTES {
-        return true;
-    }
-    let mut current_line_bytes = 0usize;
-    for &b in bytes {
-        if b == b'\n' {
-            current_line_bytes = 0;
-        } else {
-            current_line_bytes += 1;
-            if current_line_bytes > PLAIN_TEXT_HIGHLIGHT_MAX_LINE_BYTES {
-                return true;
-            }
-        }
-    }
-    false
+    syntax_tags::exceeds_syntax_highlight_guardrail(text)
 }
 
 /// 按显式语法语言标签与护栏规则计算纯文本轻量词法高亮区间。
+#[cfg(test)]
 pub fn compute_plain_text_highlights_for_lang(
     text: &str,
     lang: Option<&str>,
@@ -102,68 +83,21 @@ pub fn compute_plain_text_highlights(text: &str, path: &str) -> PlainTextHighlig
 
 /// 在共享 `GtkTextTagTable` 中幂等注册词法高亮标签（应在 `find_match`/`find_current` 之前调用）。
 pub fn register_plain_text_tags(table: &gtk4::TextTagTable) {
-    let ensure_tag = |name: &str, build: &dyn Fn() -> gtk4::TextTag| {
-        if table.lookup(name).is_none() {
-            table.add(&build());
-        }
-    };
-    ensure_tag("syn_plain", &|| {
-        gtk4::TextTag::builder().name("syn_plain").build()
-    });
-    ensure_tag("syn_keyword", &|| {
-        gtk4::TextTag::builder()
-            .name("syn_keyword")
-            .weight(600)
-            .build()
-    });
-    ensure_tag("syn_string", &|| {
-        gtk4::TextTag::builder().name("syn_string").build()
-    });
-    ensure_tag("syn_comment", &|| {
-        gtk4::TextTag::builder()
-            .name("syn_comment")
-            .style(pango::Style::Italic)
-            .build()
-    });
-    ensure_tag("syn_number", &|| {
-        gtk4::TextTag::builder().name("syn_number").build()
-    });
-    ensure_tag("syn_type", &|| {
-        gtk4::TextTag::builder().name("syn_type").build()
-    });
-    ensure_tag("syn_function", &|| {
-        gtk4::TextTag::builder().name("syn_function").build()
-    });
-    ensure_tag("syn_attribute", &|| {
-        gtk4::TextTag::builder().name("syn_attribute").build()
-    });
+    syntax_tags::register_syntax_tags(table);
 }
 
 /// 使用 `L20a` 低饱和 OKLCH 三态 WCAG 调色板同步 `syn_*` 标签颜色。
 pub fn apply_plain_text_tag_theme(table: &gtk4::TextTagTable, ctx: ThemeContext) {
-    let syn = code_syntax_palette_for(ctx);
-    let set_fg = |name: &str, rgba: &gdk::RGBA| {
-        if let Some(tag) = table.lookup(name) {
-            tag.set_foreground_rgba(Some(rgba));
-        }
-    };
-    set_fg("syn_plain", &syn.plain);
-    set_fg("syn_keyword", &syn.keyword);
-    set_fg("syn_string", &syn.string);
-    set_fg("syn_comment", &syn.comment);
-    set_fg("syn_number", &syn.number);
-    set_fg("syn_type", &syn.type_name);
-    set_fg("syn_function", &syn.function);
-    set_fg("syn_attribute", &syn.attribute);
+    syntax_tags::apply_syntax_tag_theme(table, ctx);
 }
 
 /// 为伴随纯文本阅读视图创建精简同源 `GtkTextTagTable`（仅含 `syn_*` 与最高优先级查找高亮标签）。
 pub fn create_plain_text_reading_tag_table(ctx: ThemeContext) -> gtk4::TextTagTable {
     let table = gtk4::TextTagTable::new();
-    register_plain_text_tags(&table);
+    syntax_tags::register_syntax_tags(&table);
     table.add(&gtk4::TextTag::builder().name("find_match").build());
     table.add(&gtk4::TextTag::builder().name("find_current").build());
-    apply_plain_text_tag_theme(&table, ctx);
+    syntax_tags::apply_syntax_tag_theme(&table, ctx);
     let base = palette_for_theme_with(ctx.is_dark, ctx.accent, ctx.high_contrast);
     if let Some(tag) = table.lookup("find_match") {
         tag.set_background_rgba(Some(&base.find_match_bg));
@@ -176,14 +110,7 @@ pub fn create_plain_text_reading_tag_table(ctx: ThemeContext) -> gtk4::TextTagTa
 
 /// 仅清除缓冲区内 `syn_*` 语法标签，绝不触碰 `find_match`/`find_current` 与原生 Undo/Redo 栈。
 pub fn clear_plain_text_syntax_tags(buffer: &gtk4::TextBuffer) {
-    let start = buffer.start_iter();
-    let end = buffer.end_iter();
-    let table = buffer.tag_table();
-    for name in PLAIN_TEXT_SYNTAX_TAG_NAMES {
-        if let Some(tag) = table.lookup(name) {
-            buffer.remove_tag(&tag, &start, &end);
-        }
-    }
+    syntax_tags::clear_syntax_tags(buffer);
 }
 
 /// 为阅读态或编辑态 `GtkTextBuffer` 按显式语法语言标签应用纯文本轻量词法高亮（零 Undo 污染）。
@@ -192,68 +119,7 @@ pub fn apply_plain_text_highlighting_for_lang(
     buffer: &gtk4::TextBuffer,
     lang: Option<&str>,
 ) -> bool {
-    clear_plain_text_syntax_tags(buffer);
-    if lang.is_none() {
-        return false;
-    }
-    let max_chars = buffer.char_count();
-    if max_chars <= 0 {
-        return false;
-    }
-    if (max_chars as usize) > PLAIN_TEXT_HIGHLIGHT_MAX_BYTES {
-        return true;
-    }
-    let start = buffer.start_iter();
-    let end = buffer.end_iter();
-    let text = buffer.text(&start, &end, false);
-    let result = compute_plain_text_highlights_for_lang(&text, lang);
-    if result.degraded || result.spans.is_empty() {
-        return result.degraded;
-    }
-
-    let table = buffer.tag_table();
-    let tags = [
-        table.lookup(SyntaxKind::Keyword.tag_name()),
-        table.lookup(SyntaxKind::String.tag_name()),
-        table.lookup(SyntaxKind::Comment.tag_name()),
-        table.lookup(SyntaxKind::Number.tag_name()),
-        table.lookup(SyntaxKind::Type.tag_name()),
-        table.lookup(SyntaxKind::Function.tag_name()),
-        table.lookup(SyntaxKind::Attribute.tag_name()),
-    ];
-
-    let mut cursor = buffer.start_iter();
-    let mut cursor_off = 0i32;
-    for span in result.spans {
-        let cs = span.char_start.clamp(0, max_chars);
-        let ce = span.char_end.clamp(0, max_chars);
-        if cs >= ce {
-            continue;
-        }
-        let tag_idx = match span.kind {
-            SyntaxKind::Keyword => 0,
-            SyntaxKind::String => 1,
-            SyntaxKind::Comment => 2,
-            SyntaxKind::Number => 3,
-            SyntaxKind::Type => 4,
-            SyntaxKind::Function => 5,
-            SyntaxKind::Attribute => 6,
-        };
-        let Some(ref tag) = tags[tag_idx] else {
-            continue;
-        };
-        if cs >= cursor_off {
-            cursor.forward_chars(cs - cursor_off);
-        } else {
-            cursor.set_offset(cs);
-        }
-        let mut e_it = cursor;
-        e_it.forward_chars(ce - cs);
-        buffer.apply_tag(tag, &cursor, &e_it);
-        cursor = e_it;
-        cursor_off = ce;
-    }
-    false
+    syntax_tags::apply_syntax_highlighting(buffer, lang, false)
 }
 
 /// 为阅读态或编辑态 `GtkTextBuffer` 应用伴随纯文本轻量词法高亮（零 Undo 污染）。
@@ -456,6 +322,8 @@ mod tests {
 
     #[test]
     fn l21_plain_text_oklch_palette_wcag_on_view_backgrounds() {
+        use crate::platform::style::code_syntax_palette_for;
+        use gtk4::gdk;
         let light_bg = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
         let dark_bg = gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0);
         for (is_dark, high_contrast, bg, min_main, min_comment) in [

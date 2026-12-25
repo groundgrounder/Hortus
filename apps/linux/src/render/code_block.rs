@@ -7,109 +7,20 @@
 //! 内部采用只读原生 `gtk4::TextView` + `gtk4::TextBuffer`（零 WebView），
 //! 保留自由框选、复制、`FindBar` 跨段全文查找与横向滚动（挂载纵滚透传）。
 
-use crate::platform::callout::oklch_rgba;
+use crate::platform::style::{ThemeContext, palette_for_theme_with};
 #[cfg(any(test, feature = "automation"))]
-use crate::platform::style::contrast_ratio;
-use crate::platform::style::{
-    ThemeContext, adjust_for_contrast, blend_rgba, composite_over, palette_for_theme_with,
-};
+use crate::platform::style::{code_syntax_palette_for, contrast_ratio};
+use crate::platform::syntax_tags;
 use gtk4::gdk;
 use gtk4::glib;
-use gtk4::pango;
 use gtk4::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-const CODE_CARD_DARK_BASE: gdk::RGBA =
-    gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0);
-const CODE_CARD_LIGHT_BASE: gdk::RGBA = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-const CODE_CARD_DARK_TINT_ALPHA: f32 = 0.052;
-const CODE_CARD_LIGHT_TINT_ALPHA: f32 = 0.052;
 const COPY_FEEDBACK_MS: u64 = 1600;
 
-pub use crate::render::code_syntax::{SyntaxKind, extract_fence_language, highlight_code};
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CodeSyntaxPalette {
-    pub card_bg: gdk::RGBA,
-    pub plain: gdk::RGBA,
-    pub keyword: gdk::RGBA,
-    pub string: gdk::RGBA,
-    pub comment: gdk::RGBA,
-    pub number: gdk::RGBA,
-    pub type_name: gdk::RGBA,
-    pub function: gdk::RGBA,
-    pub attribute: gdk::RGBA,
-}
-
-/// 按当前暗色/亮色/高对比度与强调色上下文合成代码卡片语法高亮调色板。
-/// 通过共享 WCAG 2.1 对比度函数保证各词法类别在代码卡片底色上清晰易读：
-/// - 标准模式：正文/关键字/字符串/数字/类型/函数/属性 `>= 4.5:1`，注释 `>= 3.5:1`；
-/// - 高对比度：主要类别 `>= 7.0:1`，注释 `>= 4.5:1`。
-pub fn code_syntax_palette_for(ctx: ThemeContext) -> CodeSyntaxPalette {
-    let card_bg = if ctx.is_dark {
-        composite_over(
-            &gdk::RGBA::new(1.0, 1.0, 1.0, CODE_CARD_DARK_TINT_ALPHA),
-            &CODE_CARD_DARK_BASE,
-        )
-    } else {
-        composite_over(
-            &gdk::RGBA::new(
-                51.0 / 255.0,
-                51.0 / 255.0,
-                56.0 / 255.0,
-                CODE_CARD_LIGHT_TINT_ALPHA,
-            ),
-            &CODE_CARD_LIGHT_BASE,
-        )
-    };
-    let min_main = if ctx.high_contrast { 7.0 } else { 4.8 };
-    let min_plain = if ctx.high_contrast { 9.0 } else { 7.0 };
-    let min_comment = if ctx.high_contrast { 4.6 } else { 3.6 };
-
-    let accent_opaque =
-        gdk::RGBA::new(ctx.accent.red(), ctx.accent.green(), ctx.accent.blue(), 1.0);
-
-    if ctx.is_dark {
-        // 复刻 Mermaid theme.rs 低饱和 OKLCH 6 色序（蓝 252° / 青绿 192° / 靛紫 286° / 琥珀 66° / 翠绿 154° / 玫红 12°）
-        let fn_seed = oklch_rgba(0.76, 0.088, 252.0, 1.0);
-        let fn_base = blend_rgba(&fn_seed, &accent_opaque, 0.16);
-        CodeSyntaxPalette {
-            card_bg,
-            plain: adjust_for_contrast(oklch_rgba(0.925, 0.010, 260.0, 1.0), &card_bg, min_plain),
-            keyword: adjust_for_contrast(oklch_rgba(0.77, 0.092, 286.0, 1.0), &card_bg, min_main),
-            string: adjust_for_contrast(oklch_rgba(0.78, 0.082, 154.0, 1.0), &card_bg, min_main),
-            comment: adjust_for_contrast(
-                oklch_rgba(0.65, 0.016, 258.0, 1.0),
-                &card_bg,
-                min_comment,
-            ),
-            number: adjust_for_contrast(oklch_rgba(0.79, 0.088, 66.0, 1.0), &card_bg, min_main),
-            type_name: adjust_for_contrast(oklch_rgba(0.78, 0.078, 192.0, 1.0), &card_bg, min_main),
-            function: adjust_for_contrast(fn_base, &card_bg, min_main),
-            attribute: adjust_for_contrast(oklch_rgba(0.76, 0.092, 12.0, 1.0), &card_bg, min_main),
-        }
-    } else {
-        let fn_seed = oklch_rgba(0.45, 0.098, 252.0, 1.0);
-        let fn_base = blend_rgba(&fn_seed, &accent_opaque, 0.16);
-        CodeSyntaxPalette {
-            card_bg,
-            plain: adjust_for_contrast(oklch_rgba(0.24, 0.014, 255.0, 1.0), &card_bg, min_plain),
-            keyword: adjust_for_contrast(oklch_rgba(0.45, 0.102, 286.0, 1.0), &card_bg, min_main),
-            string: adjust_for_contrast(oklch_rgba(0.45, 0.088, 154.0, 1.0), &card_bg, min_main),
-            comment: adjust_for_contrast(
-                oklch_rgba(0.51, 0.016, 255.0, 1.0),
-                &card_bg,
-                min_comment,
-            ),
-            number: adjust_for_contrast(oklch_rgba(0.46, 0.096, 66.0, 1.0), &card_bg, min_main),
-            type_name: adjust_for_contrast(oklch_rgba(0.45, 0.082, 192.0, 1.0), &card_bg, min_main),
-            function: adjust_for_contrast(fn_base, &card_bg, min_main),
-            attribute: adjust_for_contrast(oklch_rgba(0.46, 0.102, 12.0, 1.0), &card_bg, min_main),
-        }
-    }
-}
+pub use crate::render::code_syntax::extract_fence_language;
 
 /// 格式化代码卡片底色与各语法类别的 WCAG 2.1 对比度摘要（用于遥测与验收日志）。
 #[cfg(any(test, feature = "automation"))]
@@ -141,24 +52,7 @@ pub fn format_contrast_report(ctx: ThemeContext) -> String {
 
 pub(crate) fn create_code_tag_table(ctx: ThemeContext) -> gtk4::TextTagTable {
     let table = gtk4::TextTagTable::new();
-    table.add(&gtk4::TextTag::builder().name("syn_plain").build());
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("syn_keyword")
-            .weight(600)
-            .build(),
-    );
-    table.add(&gtk4::TextTag::builder().name("syn_string").build());
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("syn_comment")
-            .style(pango::Style::Italic)
-            .build(),
-    );
-    table.add(&gtk4::TextTag::builder().name("syn_number").build());
-    table.add(&gtk4::TextTag::builder().name("syn_type").build());
-    table.add(&gtk4::TextTag::builder().name("syn_function").build());
-    table.add(&gtk4::TextTag::builder().name("syn_attribute").build());
+    syntax_tags::register_syntax_tags(&table);
     // 查找高亮标签置于最高优先级，确保 Ctrl+F 命中覆盖语法着色。
     table.add(&gtk4::TextTag::builder().name("find_match").build());
     table.add(&gtk4::TextTag::builder().name("find_current").build());
@@ -167,123 +61,35 @@ pub(crate) fn create_code_tag_table(ctx: ThemeContext) -> gtk4::TextTagTable {
 }
 
 pub fn apply_code_tag_table_theme(table: &gtk4::TextTagTable, ctx: ThemeContext) {
-    let syn = code_syntax_palette_for(ctx);
+    syntax_tags::apply_syntax_tag_theme(table, ctx);
     let base = palette_for_theme_with(ctx.is_dark, ctx.accent, ctx.high_contrast);
-    let set_fg = |name: &str, rgba: &gdk::RGBA| {
-        if let Some(tag) = table.lookup(name) {
-            tag.set_foreground_rgba(Some(rgba));
-        }
-    };
     let set_bg = |name: &str, rgba: &gdk::RGBA| {
         if let Some(tag) = table.lookup(name) {
             tag.set_background_rgba(Some(rgba));
         }
     };
-    set_fg("syn_plain", &syn.plain);
-    set_fg("syn_keyword", &syn.keyword);
-    set_fg("syn_string", &syn.string);
-    set_fg("syn_comment", &syn.comment);
-    set_fg("syn_number", &syn.number);
-    set_fg("syn_type", &syn.type_name);
-    set_fg("syn_function", &syn.function);
-    set_fg("syn_attribute", &syn.attribute);
     set_bg("find_match", &base.find_match_bg);
     set_bg("find_current", &base.find_current_bg);
 }
 
 /// 超过 128 KiB 的超大代码块自动降级为纯文本着色，防止主线程词法扫描卡顿。
-pub const MAX_CODE_HIGHLIGHT_BYTES: usize = 128 * 1024;
-/// 任意单行超过 16 KiB（如压缩 JS/JSON/SVG 单行）也直接降级为纯文本着色，防词法器退化。
-pub const MAX_CODE_HIGHLIGHT_LINE_BYTES: usize = 16 * 1024;
+#[cfg(test)]
+pub const MAX_CODE_HIGHLIGHT_BYTES: usize = syntax_tags::SYNTAX_HIGHLIGHT_MAX_BYTES;
 
 pub fn exceeds_code_highlight_guardrail(code: &str) -> bool {
-    code.len() > MAX_CODE_HIGHLIGHT_BYTES
-        || code
-            .split('\n')
-            .any(|line| line.len() > MAX_CODE_HIGHLIGHT_LINE_BYTES)
+    syntax_tags::exceeds_syntax_highlight_guardrail(code)
 }
 
 /// 供代码卡片（初始化与编辑态实时词法刷新）共享的零副作用语法着色函数：
 /// 仅增删 `syn_*` 标签，绝不触碰 `find_match`/`find_current` 与缓冲区原生撤销栈。
 pub fn apply_code_syntax_highlighting(buffer: &gtk4::TextBuffer, language: Option<&str>) {
-    apply_code_plain_only(buffer);
-    let max_chars = buffer.char_count();
-    if max_chars <= 0 || (max_chars as usize) > MAX_CODE_HIGHLIGHT_BYTES {
-        return;
-    }
-    let full_start = buffer.start_iter();
-    let full_end = buffer.end_iter();
-    let code = buffer.text(&full_start, &full_end, false);
-    if exceeds_code_highlight_guardrail(&code) {
-        return;
-    }
-
-    let table = buffer.tag_table();
-    let tags = [
-        table.lookup(SyntaxKind::Keyword.tag_name()),
-        table.lookup(SyntaxKind::String.tag_name()),
-        table.lookup(SyntaxKind::Comment.tag_name()),
-        table.lookup(SyntaxKind::Number.tag_name()),
-        table.lookup(SyntaxKind::Type.tag_name()),
-        table.lookup(SyntaxKind::Function.tag_name()),
-        table.lookup(SyntaxKind::Attribute.tag_name()),
-    ];
-
-    let spans = highlight_code(&code, language);
-    let mut cursor = buffer.start_iter();
-    let mut cursor_off = 0i32;
-    for span in spans {
-        let cs = span.char_start.clamp(0, max_chars);
-        let ce = span.char_end.clamp(0, max_chars);
-        if cs >= ce {
-            continue;
-        }
-        let tag_idx = match span.kind {
-            SyntaxKind::Keyword => 0,
-            SyntaxKind::String => 1,
-            SyntaxKind::Comment => 2,
-            SyntaxKind::Number => 3,
-            SyntaxKind::Type => 4,
-            SyntaxKind::Function => 5,
-            SyntaxKind::Attribute => 6,
-        };
-        let Some(ref tag) = tags[tag_idx] else {
-            continue;
-        };
-        if cs >= cursor_off {
-            cursor.forward_chars(cs - cursor_off);
-        } else {
-            cursor.set_offset(cs);
-        }
-        let mut e_it = cursor;
-        e_it.forward_chars(ce - cs);
-        buffer.apply_tag(tag, &cursor, &e_it);
-        cursor = e_it;
-        cursor_off = ce;
-    }
+    let _ = syntax_tags::apply_syntax_highlighting(buffer, language, true);
 }
 
 /// 仅清空语法高亮标签并应用基础正文色（用于超大代码块防卡顿降级路径）。
 pub fn apply_code_plain_only(buffer: &gtk4::TextBuffer) {
-    const SYN_TAGS: [&str; 8] = [
-        "syn_plain",
-        "syn_keyword",
-        "syn_string",
-        "syn_comment",
-        "syn_number",
-        "syn_type",
-        "syn_function",
-        "syn_attribute",
-    ];
-    let full_start = buffer.start_iter();
-    let full_end = buffer.end_iter();
-    let table = buffer.tag_table();
-    for name in SYN_TAGS {
-        if let Some(tag) = table.lookup(name) {
-            buffer.remove_tag(&tag, &full_start, &full_end);
-        }
-    }
-    buffer.apply_tag_by_name("syn_plain", &full_start, &full_end);
+    syntax_tags::clear_syntax_tags(buffer);
+    buffer.apply_tag_by_name("syn_plain", &buffer.start_iter(), &buffer.end_iter());
 }
 
 /// 阅读态与编辑态共享原生代码块卡片句柄：保留 `GtkTextView` 交互、`FindBar` 查找与主题实时刷新。
@@ -557,6 +363,7 @@ fn build_code_block_card_inner(
 mod tests {
     use super::*;
     use crate::platform::style::DEFAULT_ACCENT_RGBA;
+    use crate::render::code_syntax::{SyntaxKind, highlight_code};
 
     #[test]
     fn extract_fence_language_handles_variants_and_indented_blocks() {
