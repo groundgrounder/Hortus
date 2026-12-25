@@ -64,11 +64,16 @@ final class VaultSplitViewController: NSSplitViewController {
         toolbarController?.synchronize()
     })
 
+    #if DEBUG
+    /// 调试高对比度覆写开关，彻底解除生产代码对 `*Inspection` 类型的反向引用。
+    static var debugIncreasedContrastOverride = false
+    #endif
+
     convenience init(application: ApplicationWorkspace, record: WindowRecord) {
         let layout = record.layout, workspace = record.workspace
         let appearance = ShellAppearance()
         #if DEBUG
-        let contrast = M33aInspection.requestsIncreasedContrast || M33bInspection.requestsIncreasedContrast
+        let contrast = Self.debugIncreasedContrastOverride
         #else
         let contrast = false
         #endif

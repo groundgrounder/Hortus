@@ -47,7 +47,7 @@ struct TagsPanel: View {
                             .accessibilityIdentifier("tag-" + row.id)
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                             .help("#" + row.name)
-                            #if DEBUG
+                            #if DEBUG && HORTUS_DEBUG_INSPECTION
                             .inspectionFrameProbe(KnowledgeUIInspection.requested ? "tag-" + row.id : nil)
                             #endif
                         }
@@ -96,7 +96,7 @@ struct TagsPanel: View {
                                 }
                                 .buttonStyle(.plain).help(path)
                                 .accessibilityIdentifier("tag-note-" + path)
-                                #if DEBUG
+                                #if DEBUG && HORTUS_DEBUG_INSPECTION
                                 .inspectionFrameProbe(KnowledgeUIInspection.requested ? "tag-note-" + path : nil)
                                 #endif
                             }

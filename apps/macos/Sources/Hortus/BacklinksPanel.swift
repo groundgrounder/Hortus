@@ -83,7 +83,7 @@ struct BacklinksPanel: View {
                                     .buttonStyle(.plain)
                                     .accessibilityIdentifier("backlink-\(entry.source)-\(entry.line)")
                                     .help(L10n.string("Line %lld", Int64(entry.line)) + " · " + entry.context)
-                                    #if DEBUG
+                                    #if DEBUG && HORTUS_DEBUG_INSPECTION
                                     .inspectionFrameProbe(KnowledgeUIInspection.requested ? "backlink-\(entry.source)-\(entry.line)" : nil)
                                     #endif
                                 }

@@ -195,12 +195,12 @@ struct DropZone<S: Shape>: ViewModifier {
             }
             .dropDestination(for: String.self, isEnabled: enabled) { items, _ in
                 guard let raw = items.first, let tool = ToolID(dragPayload: raw), layout.locateTool(tool) != nil else {
-                    #if DEBUG
+                    #if DEBUG && HORTUS_DEBUG_INSPECTION
                     DragInspection.recordDropRejected(zone: name)
                     #endif
                     return
                 }
-                #if DEBUG
+                #if DEBUG && HORTUS_DEBUG_INSPECTION
                 DragInspection.recordDropAccepted(zone: name, tool: tool)
                 #endif
                 action(tool)
@@ -211,7 +211,7 @@ struct DropZone<S: Shape>: ViewModifier {
                 case .entering, .active: targeted = true
                 default: targeted = false
                 }
-                #if DEBUG
+                #if DEBUG && HORTUS_DEBUG_INSPECTION
                 DragInspection.recordDrop(zone: name, session: session, enabled: enabled, targeted: targeted,
                                           dragging: layout.dragging)
                 #endif
@@ -761,7 +761,7 @@ private struct ToolbarToolDrag: ViewModifier {
                 case .initial, .active: layout.dragging = tool
                 default: layout.dragging = nil
                 }
-                #if DEBUG
+                #if DEBUG && HORTUS_DEBUG_INSPECTION
                 if let group = layout.group(containing: tool) {
                     DragInspection.recordDrag(session, tool: tool, groupID: group.id, before: before, after: layout.dragging)
                 }

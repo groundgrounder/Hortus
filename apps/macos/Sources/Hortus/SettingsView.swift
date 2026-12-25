@@ -124,7 +124,7 @@ struct SettingsView: View {
                 model.application.preferredSettingsTab = nil
             }
             ToolbarFocusGuard.sweepSettingsGuard(for: hostingWindow)
-            #if DEBUG
+            #if DEBUG && HORTUS_DEBUG_INSPECTION
             SettingsInspectionBridge.current = model
             #endif
         }
@@ -134,7 +134,7 @@ struct SettingsView: View {
             model.application.preferredSettingsTab = nil
         }
         .task {
-            #if DEBUG
+            #if DEBUG && HORTUS_DEBUG_INSPECTION
             if let path = SettingsInspectionBridge.loginPathOverride {
                 model.loginPathOverride = path
             }

@@ -1574,8 +1574,10 @@ struct NoteText: NSViewRepresentable {
             let oldTableMath = lastFontSize == fontSize ? view.mediaBlocks.flatMap { $0.prepared.math.flatMap { $0 } } : []
             #if DEBUG
             view.layoutRefreshCount += 1
+            #if HORTUS_DEBUG_INSPECTION
             DiagramInspection.recordScrollStability(event: "editing_refresh", view: view,
                                                      details: ["content_width": width])
+            #endif
             #endif
             lastWidth = width; lastDark = dark; lastIncreasedContrast = contrast
             lastFontSize = fontSize; lastBodyFont = bodyFont; lastCodeFont = codeFont; lastScrollerStyle = scrollerStyle
@@ -1584,7 +1586,9 @@ struct NoteText: NSViewRepresentable {
             task?.cancel(); view.diagramPending = true
             #if DEBUG
             view.layoutCancellationCount += 1
+            #if HORTUS_DEBUG_INSPECTION
             DiagramInspection.recordScrollStability(event: "editing_cancel", view: view)
+            #endif
             #endif
             let expected = document?.revision
             task = Task { [weak self] in
@@ -1764,8 +1768,10 @@ struct NoteText: NSViewRepresentable {
                     view.diagramPending = false
                     #if DEBUG
                     view.layoutRenderCount += 1
+                    #if HORTUS_DEBUG_INSPECTION
                     DiagramInspection.recordScrollStability(event: "editing_render", view: view)
                     (NSApp.delegate as? AppDelegate)?.inspectWhenReady()
+                    #endif
                     #endif
                 } catch {
                     guard !Task.isCancelled, token == generation else { return }
@@ -3453,7 +3459,7 @@ final class DiagramTextView: NSTextView {
         usesAdaptiveColorMappingForDarkAppearance = true
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(contrastChanged), name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(contrastChanged), name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
-        #if DEBUG
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
         EditorCommandInspection.track(self)
         #endif
     }
@@ -4195,12 +4201,12 @@ final class DiagramTextView: NSTextView {
     override func setFrameSize(_ newSize: NSSize) {
         let stableWidth = hostScroll?.stableContentWidth ?? newSize.width
         let changed = abs(stableWidth - lastStableContentWidth) > 0.25
-        #if DEBUG
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
         let frameChanged = abs(frame.width - newSize.width) > 0.25
         #endif
         super.setFrameSize(newSize)
         updateColumnInset(availableWidth: stableWidth)
-        #if DEBUG
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
         if frameChanged {
             DiagramInspection.recordScrollStability(event: "frame_width", view: self,
                                                      details: ["new_width": newSize.width,
@@ -4209,7 +4215,7 @@ final class DiagramTextView: NSTextView {
         #endif
         if changed {
             lastStableContentWidth = stableWidth
-            #if DEBUG
+            #if DEBUG && HORTUS_DEBUG_INSPECTION
             DiagramInspection.recordScrollStability(event: "stable_width", view: self,
                                                      details: ["stable_width": stableWidth])
             #endif
@@ -4643,7 +4649,7 @@ final class DiagramTextView: NSTextView {
         #else
         let height = max(isEmbedded ? 0 : enclosingScrollView?.contentView.bounds.height ?? 0, contentHeight)
         #endif
-        #if DEBUG
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
         if abs(frame.height - height) > 0.5 {
             DiagramInspection.recordScrollStability(event: "document_resize", view: self,
                                                      details: ["content_height": contentHeight,

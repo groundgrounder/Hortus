@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+@testable import Hortus
 import SwiftUI
 
 @MainActor

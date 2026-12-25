@@ -343,8 +343,10 @@ struct ReadingText: NSViewRepresentable {
             submittedRequests += 1
             #if DEBUG
             view.layoutRefreshCount += 1
+            #if HORTUS_DEBUG_INSPECTION
             DiagramInspection.recordScrollStability(event: "reading_refresh", view: view,
                                                      details: ["content_width": width])
+            #endif
             #endif
             io.submit({ session in
                     let modelStart = ProcessInfo.processInfo.systemUptime
@@ -515,7 +517,9 @@ struct ReadingText: NSViewRepresentable {
             rendered = diagrams; pending = false; view.diagramPending = false
             #if DEBUG
             view.layoutRenderCount += 1
+            #if HORTUS_DEBUG_INSPECTION
             DiagramInspection.recordScrollStability(event: "reading_render", view: view)
+            #endif
             #endif
             let layoutStart = ProcessInfo.processInfo.systemUptime
             if let pendingLine = pendingLineReveal ?? input.document.pendingLineReveal {
@@ -547,7 +551,7 @@ struct ReadingText: NSViewRepresentable {
                 if source != 0 || length > 0 || preservedOffset != nil || view.effectiveVisibleRect.minY > 0.5 {
                     reveal(source: source, length: length, viewportOffset: preservedOffset)
                 }
-                #if DEBUG
+                #if DEBUG && HORTUS_DEBUG_INSPECTION
                 if AnchorInspection.isActive {
                     var details = AnchorInspection.snapshot(view, document: input.document)
                     details["source"] = source
@@ -571,7 +575,7 @@ struct ReadingText: NSViewRepresentable {
             displayedAt = ProcessInfo.processInfo.systemUptime
             latencyMilliseconds = (displayedAt - began) * 1000
             syncActiveHeading()
-            #if DEBUG
+            #if DEBUG && HORTUS_DEBUG_INSPECTION
             (NSApp.delegate as? AppDelegate)?.inspectWhenReady()
             #endif
             finishRefresh(token)
@@ -998,7 +1002,7 @@ struct ReadingText: NSViewRepresentable {
                 clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: clampedY))
                 view.enclosingScrollView?.reflectScrolledClipView(clip)
             }
-            #if DEBUG
+            #if DEBUG && HORTUS_DEBUG_INSPECTION
             if AnchorInspection.isActive {
                 var details = AnchorInspection.snapshot(view, document: input?.document)
                 details["restore_block"] = String(describing: anchor.id)
@@ -1151,7 +1155,7 @@ struct ReadingText: NSViewRepresentable {
         func reveal(source: Int, length: Int = 0, viewportOffset: CGFloat? = nil) {
             guard let view else { return }
             revealGeneration += 1
-            #if DEBUG
+            #if DEBUG && HORTUS_DEBUG_INSPECTION
             let request = revealGeneration
             let inspect = AnchorInspection.isActive
             let before = inspect ? AnchorInspection.snapshot(view, document: input?.document) : [:]
@@ -1160,7 +1164,7 @@ struct ReadingText: NSViewRepresentable {
                 pendingRevealSource = source
                 pendingRevealLength = length
                 pendingRevealViewportOffset = viewportOffset
-                #if DEBUG
+                #if DEBUG && HORTUS_DEBUG_INSPECTION
                 if inspect {
                     var details = before
                     details["source"] = source
@@ -1174,7 +1178,7 @@ struct ReadingText: NSViewRepresentable {
                 pendingRevealSource = source
                 pendingRevealLength = length
                 pendingRevealViewportOffset = viewportOffset
-                #if DEBUG
+                #if DEBUG && HORTUS_DEBUG_INSPECTION
                 if inspect {
                     var details = before
                     details["source"] = source
@@ -1226,7 +1230,7 @@ struct ReadingText: NSViewRepresentable {
                 if end > position { view.showFindIndicator(for: NSRange(location: position, length: end - position)) }
             }
             input?.document.updateActiveHeading(for: source)
-            #if DEBUG
+            #if DEBUG && HORTUS_DEBUG_INSPECTION
             if inspect {
                 var details = AnchorInspection.snapshot(view, document: input?.document)
                 details["source"] = source

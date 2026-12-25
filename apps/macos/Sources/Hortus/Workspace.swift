@@ -2263,7 +2263,7 @@ final class Workspace {
             _ = document.commitPendingTableDraft(finishComposition: true)
         }
         guard !document.marked else { return }
-        #if DEBUG
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
         let entryView = AnchorInspection.isActive ? textView : nil
         if let entryView {
             AnchorInspection.record("toggle_enter", AnchorInspection.snapshot(entryView, document: document))
@@ -2302,7 +2302,7 @@ final class Workspace {
                     } else {
                         document.sourceAnchorViewportOffset = preservedOffset
                     }
-                    #if DEBUG
+                    #if DEBUG && HORTUS_DEBUG_INSPECTION
                     if AnchorInspection.isActive {
                         var details = AnchorInspection.snapshot(view, document: document)
                         details["sample_position"] = position ?? NSNotFound
@@ -2315,7 +2315,7 @@ final class Workspace {
                     #endif
                 }
             } else {
-                #if DEBUG
+                #if DEBUG && HORTUS_DEBUG_INSPECTION
                 if AnchorInspection.isActive {
                     AnchorInspection.record("toggle_reading_unavailable",
                                             AnchorInspection.snapshot(textView, document: document))
@@ -2355,7 +2355,7 @@ final class Workspace {
                     }
                 }
             }
-            #if DEBUG
+            #if DEBUG && HORTUS_DEBUG_INSPECTION
             if AnchorInspection.isActive {
                 var details = AnchorInspection.snapshot(editing ?? entryView ?? textView, document: document)
                 details["chosen_source"] = document.sourceAnchor
@@ -2367,7 +2367,7 @@ final class Workspace {
             guard !document.dirty, document.issue != .saveFailed, document.issue != .conflict else { return }
         }
         document.reading.toggle(); scheduleSessionSave()
-        #if DEBUG
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
         if AnchorInspection.isActive {
             AnchorInspection.record("toggle_exit", AnchorInspection.snapshot(textView, document: document))
         }

@@ -41,6 +41,9 @@ app_bundle=build/Hortus.app
 if (( debug_inspection )); then
   build_configuration=debug
   app_bundle=build/Hortus-debug.app
+  export HORTUS_DEBUG_INSPECTION=1
+else
+  unset HORTUS_DEBUG_INSPECTION
 fi
 swift build --package-path apps/macos -c "$build_configuration" \
   -Xswiftc -warnings-as-errors -Xlinker "$PWD/target/release/libhortus_ffi.a" \

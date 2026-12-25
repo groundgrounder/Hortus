@@ -1,6 +1,6 @@
 import SwiftUI
 import Darwin
-#if DEBUG
+#if DEBUG && HORTUS_DEBUG_INSPECTION
 import ScreenCaptureKit
 #endif
 import CoreGraphics
@@ -655,7 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var launchDecided = false
     private var pendingOpenURLs: [URL] = []
     private var launchEvent: LaunchEventKind = .other
-    #if DEBUG
+    #if DEBUG && HORTUS_DEBUG_INSPECTION
     private var inspectionDeadline: DispatchWorkItem?
     private var inspectionStarted = false
     private var launchTime = ContinuousClock.now
@@ -664,7 +664,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var focusObserver: NSObjectProtocol?
     private var toolbarFocusObserver: NSObjectProtocol?
     private var commandAvailabilityObservers: [NSObjectProtocol] = []
-    #if DEBUG
+    #if DEBUG && HORTUS_DEBUG_INSPECTION
     private var agentInspectionRequested: Bool {
         return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--agent-") }
     }
@@ -739,7 +739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWindow.allowsAutomaticWindowTabbing = false
         InspectionWindowPolicy.configureApplication()
         let args = ProcessInfo.processInfo.arguments
-        #if DEBUG
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
         if args.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
         if args.contains("--light") { NSApp.appearance = NSAppearance(named: .aqua) }
         if args.contains("--simulate-high-contrast") { NSApp.appearance = NSAppearance(named: .aqua) }
@@ -832,19 +832,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             break
         }
 
-        #if DEBUG
-        var terminalFontInspection = false
-        var sendToTerminalInspection = false
-        terminalFontInspection = TerminalFontInspection.requested
-        sendToTerminalInspection = SendToTerminalInspection.requested
-        guard sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || args.contains(where: { $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--about-snapshot=") || $0.hasPrefix("--metrics=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix(M33bInspection.argument) || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || ($0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top") }) else { return }
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
+        let terminalFontInspection = TerminalFontInspection.requested
+        let sendToTerminalInspection = SendToTerminalInspection.requested
+        guard sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || args.contains(where: { $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--about-snapshot=") || $0.hasPrefix("--metrics=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || ($0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top") }) else { return }
         // 自检只设置两次一次性唤醒，其余等待由界面状态变更触发。
         let deadline = DispatchWorkItem { fputs("Hortus 自检超时\n", stderr); exit(2) }
         inspectionDeadline = deadline
         application?.inspectionInProgress = true
         let stabilityInspection = args.contains { $0.hasPrefix("--diagram-scroll-stability=") }
-        let splitInspection = args.contains { $0.hasPrefix(M33bInspection.argument) }
-        let deadlineSeconds = embedsInspectionRequested ? 120.0 : ((agentInspectionRequested || splitInspection) ? 60.0 : (stabilityInspection ? 30 : 15))
+        let deadlineSeconds = embedsInspectionRequested ? 120.0 : (agentInspectionRequested ? 60.0 : (stabilityInspection ? 30 : 15))
         DispatchQueue.main.asyncAfter(deadline: .now() + deadlineSeconds, execute: deadline)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.inspectWhenReady() }
         #endif
@@ -896,7 +893,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         record.workspace.syncFocusDiagramMenu()
         let workspace = record.workspace
         let args = ProcessInfo.processInfo.arguments
-        #if DEBUG
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
         EditorCommandInspection.application = application
         let layout = record.layout
         if args.contains("--reading-wait-for-scan") || args.contains("--search-wait-for-scan") {
@@ -904,7 +901,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         #endif
         for arg in args where arg.hasPrefix("--note=") { workspace.openNote(String(arg.dropFirst("--note=".count))) }
-        #if DEBUG
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
         if let arg = args.first(where: { $0.hasPrefix("--quick-open-query=") }) {
             workspace.presentQuickOpen()
             workspace.updateQuickOpen(query: String(arg.dropFirst("--quick-open-query=".count)), marked: false)
@@ -945,13 +942,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func launchWithTargets(_ urls: [URL]) {
         guard let application else { return }
-        #if DEBUG
+        #if DEBUG && HORTUS_DEBUG_INSPECTION
         let snapshotRequested = ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--snapshot=") }
         #endif
         Task { @MainActor [weak self] in
             _ = await application.openExternalURLs(urls)
             guard let self else { return }
-            #if DEBUG
+            #if DEBUG && HORTUS_DEBUG_INSPECTION
             if !application.hasAnyOpenWindow && !snapshotRequested {
                 NSApp.terminate(nil)
                 return
@@ -966,7 +963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             UndoMenuState.scheduleRefresh()
             self.scheduleSyncFocusDiagramMenu()
             SendToTerminalMenuState.scheduleRefresh()
-            #if DEBUG
+            #if DEBUG && HORTUS_DEBUG_INSPECTION
             if snapshotRequested {
                 self.ready = true
                 self.inspectWhenReady()
@@ -1062,7 +1059,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         !(application?.hasAnyOpenWindow ?? false)
     }
 
-    #if DEBUG
+    #if DEBUG && HORTUS_DEBUG_INSPECTION
     func inspectWhenReady() {
         guard inspectionDeadline != nil, !inspectionStarted else { return }
         if let application, !application.isFolderSessionActive,
@@ -1081,14 +1078,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         guard let workspace = inspectionWorkspace else { return }
-        var terminalFontInspection = false
-        var sendToTerminalInspection = false
-        #if DEBUG
-        terminalFontInspection = TerminalFontInspection.requested
-        sendToTerminalInspection = SendToTerminalInspection.requested
-        #endif
+        let terminalFontInspection = TerminalFontInspection.requested
+        let sendToTerminalInspection = SendToTerminalInspection.requested
         let visualInspection = sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || ProcessInfo.processInfo.arguments.contains {
-            $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix(M33bInspection.argument) || $0.hasPrefix("--quick-open-query=") || $0.hasPrefix("--search-query=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || $0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top"
+            $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix("--quick-open-query=") || $0.hasPrefix("--search-query=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || $0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top"
         }
         let settled = withObservationTracking {
             ready && !workspace.scanning && !workspace.opening && !workspace.tabs.contains(where: \.loading)
@@ -1148,12 +1141,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             try await Task.sleep(for: .milliseconds(250))
-            if let arg = args.first(where: { $0.hasPrefix("--standalone-metrics=") }),
-               let window = standalone.window {
-                let metrics = M33aInspection.measureStandalone(window, controller: standalone)
-                let data = try JSONSerialization.data(withJSONObject: metrics, options: [.prettyPrinted, .sortedKeys])
-                try data.write(to: URL(fileURLWithPath: String(arg.dropFirst("--standalone-metrics=".count))))
-            }
             if let arg = args.first(where: { $0.hasPrefix("--snapshot=") }) {
                 try await Self.snapshot(to: String(arg.dropFirst("--snapshot=".count)), window: standalone.window)
             }
