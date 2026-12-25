@@ -171,6 +171,8 @@ impl ApiAgentRuntime {
                 }
                 lock(&worker.core.live).state = SessionState::Exited;
                 worker.emit(ApiAgentEvent::Exited);
+                #[cfg(test)]
+                test_hooks::run(worker.tools.root());
             })
             .map_err(|_| ApiError::NetworkError)?;
         let thread_id = worker.thread().id();
@@ -270,6 +272,30 @@ fn run_worker<T: Send + 'static>(
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    pub(in crate::api) type Hook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+    static EXIT_HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    pub(in crate::api) fn install(hook: Option<Hook>) {
+        *EXIT_HOOK.lock().unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    pub(super) fn run(root: &Path) {
+        let hook = EXIT_HOOK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(root);
+        }
+    }
 }
 
 struct Core {

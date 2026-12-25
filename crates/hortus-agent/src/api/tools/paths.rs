@@ -19,6 +19,34 @@ use std::os::unix::fs::PermissionsExt;
 
 pub(super) const MAX_DIR_DEPTH: usize = 64;
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_XDEV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn xdev_injected() -> bool {
+    FORCE_XDEV.with(|flag| flag.get())
+}
+
+#[cfg(test)]
+pub(in crate::api) struct XdevFaultGuard;
+
+#[cfg(test)]
+impl XdevFaultGuard {
+    pub(in crate::api) fn enable() -> Self {
+        FORCE_XDEV.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for XdevFaultGuard {
+    fn drop(&mut self) {
+        FORCE_XDEV.with(|flag| flag.set(false));
+    }
+}
+
 pub(super) struct Paths {
     root: PathBuf,
     #[cfg(unix)]
@@ -387,6 +415,10 @@ impl NotePath {
         staged: &File,
     ) -> io::Result<()> {
         self.replace_with_rename(staging, baseline, staged, || {
+            #[cfg(test)]
+            if xdev_injected() {
+                return Err(rustix::io::Errno::XDEV);
+            }
             fd::renameat(&staging.directory, name, &self.parent, &self.name)
         })
     }
@@ -455,6 +487,10 @@ impl NotePath {
                 Some(name) => name,
                 None => return Ok(Err(failure("tool.invalid_path"))),
             };
+            #[cfg(test)]
+            if xdev_injected() {
+                return Err(rustix::io::Errno::XDEV);
+            }
             fd::renameat(&sibling.directory, name, &self.parent, &self.name)?;
             Ok(Ok(()))
         })();
@@ -581,11 +617,25 @@ fn publish_new(
     target: &std::ffi::OsStr,
 ) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
-    match fd::renameat_with(from, source, to, target, fd::RenameFlags::NOREPLACE) {
-        Ok(()) => return Ok(()),
-        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL) => {}
-        Err(rustix::io::Errno::XDEV) => return publish_new_exclusive(from, source, to, target),
-        Err(error) => return Err(error.into()),
+    {
+        #[cfg(test)]
+        let renamed = if xdev_injected() {
+            Err(rustix::io::Errno::XDEV)
+        } else {
+            fd::renameat_with(from, source, to, target, fd::RenameFlags::NOREPLACE)
+        };
+        #[cfg(not(test))]
+        let renamed = fd::renameat_with(from, source, to, target, fd::RenameFlags::NOREPLACE);
+        match renamed {
+            Ok(()) => return Ok(()),
+            Err(
+                rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL,
+            ) => {}
+            Err(rustix::io::Errno::XDEV) => {
+                return publish_new_exclusive(from, source, to, target);
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     // Older filesystems can still publish exclusively by linking.
     match fd::linkat(from, source, to, target, AtFlags::empty()) {

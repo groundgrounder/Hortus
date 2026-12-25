@@ -20,6 +20,11 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub static TEST_AFTER_TYPE_BACKUP: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
+    std::sync::Mutex::new(None);
+
 /// UI 在发起回滚时提交的审阅记录；`expected_after` 必须来自同一次审阅。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollbackExpectation {
@@ -400,6 +405,19 @@ impl HistoryStore {
                     }
                     Err(error) if error.to_string() == "history.review_stale" => {
                         report.skipped_stale.push(RollbackFailure {
+                            path: display,
+                            change: plan.expectation.change.as_str().into(),
+                            reason: error.to_string(),
+                        });
+                    }
+                    Err(error) if error.to_string() == "history.cancelled" => {
+                        if report.reverted_paths.is_empty()
+                            && report.skipped_stale.is_empty()
+                            && report.failed.is_empty()
+                        {
+                            return Err(error);
+                        }
+                        report.failed.push(RollbackFailure {
                             path: display,
                             change: plan.expectation.change.as_str().into(),
                             reason: error.to_string(),
@@ -956,6 +974,14 @@ fn revert_plan(
             let backup = backup_dir.path().join("original");
             check_cancel(cancel)?;
             fs::rename(&target, &backup)?;
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(hook) = TEST_AFTER_TYPE_BACKUP
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+            {
+                hook();
+            }
             let restored = (|| {
                 // Check the staged object itself so a change before rename cannot be lost.
                 verify_after(

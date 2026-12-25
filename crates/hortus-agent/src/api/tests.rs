@@ -1,6 +1,6 @@
 use super::{
     ApiAgentEvent as Event, guide,
-    tools::{Tool, VaultTools, definitions},
+    tools::{Tool, VaultTools, XdevFaultGuard, definitions},
     *,
 };
 use crate::{
@@ -1078,27 +1078,178 @@ fn redact_delta_flush_redacts_api_key_prefix_without_leaking() {
 
 #[test]
 fn concurrent_close_waits_for_worker_exit_and_mode_switch_does_not_block() {
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct ResetHooks;
+    impl Drop for ResetHooks {
+        fn drop(&mut self) {
+            super::session::test_hooks::install(None);
+            tools::test_hooks::install(None);
+        }
+    }
     let root = tempfile::tempdir().unwrap();
-    let runtime = mock(vec![json!({"body":openai("ok"),"delay_ms":120})]);
+    let vault = root.path().join("core160a-close-vault");
+    fs::create_dir(&vault).unwrap();
+    let slow_path = "core160a-close-slow.md";
+    fs::write(vault.join(slow_path), "before\n").unwrap();
+    let runtime = mock(vec![
+        json!({"body":call(
+            "slow-write",
+            "write_note",
+            json!({"path":slow_path, "content":"after\n"})
+        )}),
+        json!({"body":openai("done")}),
+    ]);
+    let worker_exited = Arc::new(AtomicBool::new(false));
+    let exit_flag = Arc::clone(&worker_exited);
+    let exit_root = vault.clone();
+    super::session::test_hooks::install(Some(Arc::new(move |root: &Path| {
+        if root == exit_root {
+            exit_flag.store(true, Ordering::Release);
+        }
+    })));
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = Arc::clone(&entered);
+    tools::test_hooks::install(Some(Arc::new(move |tool, input| {
+        if tool == Tool::WriteNote && input["path"].as_str() == Some(slow_path) {
+            let (lock, wake) = &*entered_hook;
+            *lock.lock().unwrap_or_else(|error| error.into_inner()) = true;
+            wake.notify_all();
+            thread::sleep(Duration::from_millis(200));
+        }
+    })));
+    let _reset = ResetHooks;
     let session = ready(
         &runtime,
-        config(root.path(), PermissionMode::AutoApprove, ApiFormat::OpenAi),
+        config(&vault, PermissionMode::AutoApprove, ApiFormat::OpenAi),
     );
-    session.send_turn("slow".into()).unwrap();
+    session.send_turn("slow write".into()).unwrap();
     assert!(matches!(next(&session), Event::TurnStarted { .. }));
+    {
+        let (lock, wake) = &*entered;
+        let mut started = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while !*started {
+            let (next, timeout) = wake
+                .wait_timeout(started, Duration::from_secs(2))
+                .unwrap_or_else(|error| error.into_inner());
+            started = next;
+            assert!(!timeout.timed_out(), "write tool hook never started");
+        }
+    }
     let start = Instant::now();
     session
         .set_permission_mode(PermissionMode::ReadOnly)
         .unwrap();
-    assert!(start.elapsed() < Duration::from_millis(80));
+    assert!(
+        start.elapsed() < Duration::from_millis(50),
+        "set_permission_mode blocked behind synchronous tool I/O: {:?}",
+        start.elapsed()
+    );
 
     let c1 = session.control();
     let c2 = session.control();
-    let t1 = thread::spawn(move || c1.close());
-    let t2 = thread::spawn(move || c2.close());
-    t1.join().unwrap().unwrap();
-    t2.join().unwrap().unwrap();
+    let flag1 = Arc::clone(&worker_exited);
+    let flag2 = Arc::clone(&worker_exited);
+    let t1 = thread::spawn(move || {
+        let result = c1.close();
+        (result, flag1.load(Ordering::Acquire))
+    });
+    let t2 = thread::spawn(move || {
+        let result = c2.close();
+        (result, flag2.load(Ordering::Acquire))
+    });
+    let (first, exited1) = t1.join().unwrap();
+    let (second, exited2) = t2.join().unwrap();
+    first.unwrap();
+    second.unwrap();
+    assert!(
+        exited1,
+        "first close returned before the worker thread exited"
+    );
+    assert!(
+        exited2,
+        "second close returned before the worker thread exited"
+    );
     assert_eq!(session.state(), SessionState::Exited);
+}
+
+#[test]
+fn vault_tools_write_operations_survive_cross_device_rename_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("vault");
+    let staging = root.path().join("staging");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&staging).unwrap();
+    fs::write(dir.join("edit.md"), "alpha\nold\n").unwrap();
+    fs::write(dir.join("write.md"), "old body\n").unwrap();
+    fs::write(dir.join("old.md"), "moved body with [[ref]]\n").unwrap();
+    fs::write(dir.join("ref.md"), "[[old]] [Open](old.md)\n").unwrap();
+    let vault = VaultTools::new(dir.clone(), Some(staging.clone())).unwrap();
+    let run = |tool, args| {
+        vault
+            .execute(
+                tool,
+                &args,
+                PermissionMode::AutoApprove,
+                &ApiCancellation::new(),
+            )
+            .unwrap()
+    };
+    let guard = XdevFaultGuard::enable();
+    run(
+        Tool::CreateNote,
+        json!({"path":"created.md","content":"created\n"}),
+    );
+    run(
+        Tool::EditNote,
+        json!({"path":"edit.md","old_text":"old","new_text":"new"}),
+    );
+    run(
+        Tool::WriteNote,
+        json!({"path":"write.md","content":"updated body\n"}),
+    );
+    run(Tool::MoveNote, json!({"path":"old.md","new_path":"new.md"}));
+    drop(guard);
+
+    assert_eq!(
+        fs::read_to_string(dir.join("created.md")).unwrap(),
+        "created\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("edit.md")).unwrap(),
+        "alpha\nnew\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("write.md")).unwrap(),
+        "updated body\n"
+    );
+    assert!(!dir.join("old.md").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("new.md")).unwrap(),
+        "moved body with [[ref]]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("ref.md")).unwrap(),
+        "[[new]] [Open](new.md)\n"
+    );
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    let mut top: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    top.sort();
+    assert_eq!(top, ["staging", "vault"].map(std::ffi::OsString::from));
+    let mut files: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        ["created.md", "edit.md", "new.md", "ref.md", "write.md"].map(std::ffi::OsString::from)
+    );
 }
 
 #[test]

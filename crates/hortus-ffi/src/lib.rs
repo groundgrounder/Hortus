@@ -76,6 +76,9 @@ impl std::error::Error for CoreError {}
 impl From<std::io::Error> for CoreError {
     fn from(error: std::io::Error) -> Self {
         let message = error.to_string();
+        if message.starts_with("history.rollback_backup_retained:") {
+            return Self::failure(message);
+        }
         if message.contains('.')
             && message
                 .bytes()

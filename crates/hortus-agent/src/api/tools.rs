@@ -15,6 +15,8 @@ use std::{
 mod markdown_links;
 mod paths;
 
+#[cfg(test)]
+pub(super) use paths::XdevFaultGuard;
 use paths::{FileStamp, MAX_DIR_DEPTH, NotePath, Paths, Staging};
 
 const MAX_OUTPUT: usize = 64 * 1024;
@@ -280,6 +282,8 @@ impl VaultTools {
         }
         check_cancel(cancel)?;
         tool.validate_input(input)?;
+        #[cfg(test)]
+        test_hooks::run(tool, input);
         let path = input["path"].as_str().unwrap_or_default();
         let string = |field: &str| input[field].as_str().unwrap_or_default();
         let output = match tool {
@@ -975,4 +979,29 @@ pub(super) fn error_text(error: io::Error) -> String {
         _ => "tool.io_error",
     }
     .into()
+}
+
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use super::Tool;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+
+    pub(in crate::api) type Hook = Arc<dyn Fn(Tool, &Value) + Send + Sync>;
+
+    static TOOL_HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    pub(in crate::api) fn install(hook: Option<Hook>) {
+        *TOOL_HOOK.lock().unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    pub(super) fn run(tool: Tool, input: &Value) {
+        let hook = TOOL_HOOK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(tool, input);
+        }
+    }
 }

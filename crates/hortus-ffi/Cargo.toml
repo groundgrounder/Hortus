@@ -36,4 +36,5 @@ uniffi = { version = "=0.32.2", default-features = false }
 [dev-dependencies]
 hortus-agent = { path = "../hortus-agent", features = ["test-mocks"] }
 hortus-document = { path = "../hortus-document", features = ["test-hooks"] }
+hortus-history = { path = "../hortus-history", features = ["test-hooks"] }
 tempfile = "=3.27.0"

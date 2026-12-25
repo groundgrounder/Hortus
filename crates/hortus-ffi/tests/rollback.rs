@@ -1,10 +1,79 @@
 //! 回滚与快照清理 FFI：指纹、stale 拒绝、会话部分失败与活动会话保护。
 use hortus_ffi::{ReviewCancellation, ReviewEntryInfo, RollbackExpectationInfo, WorkspaceCore};
+use hortus_history::rollback::TEST_AFTER_TYPE_BACKUP;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const TYPE_ORIGINAL: &[u8] = b"precious user original bytes\n";
+const TYPE_BEFORE: &[u8] = b"directory content before\n";
+const TYPE_CONCURRENT: &[u8] = b"concurrent writer recreated the path\n";
+
+struct TypeBackupHook;
+
+impl TypeBackupHook {
+    fn install(hook: impl Fn() + Send + 'static) -> Self {
+        *TEST_AFTER_TYPE_BACKUP
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
+        Self
+    }
+}
+
+impl Drop for TypeBackupHook {
+    fn drop(&mut self) {
+        *TEST_AFTER_TYPE_BACKUP
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+fn retained_path(message: &str) -> PathBuf {
+    let rest = message
+        .strip_prefix("history.rollback_backup_retained: ")
+        .unwrap_or_else(|| panic!("unexpected retained backup message: {message}"));
+    let end = rest
+        .find(" (")
+        .unwrap_or_else(|| panic!("unexpected retained backup message: {message}"));
+    PathBuf::from(&rest[..end])
+}
+
+fn type_fixture() -> (
+    tempfile::TempDir,
+    Arc<WorkspaceCore>,
+    String,
+    PathBuf,
+    ReviewEntryInfo,
+) {
+    let root = tempfile::TempDir::new().unwrap();
+    let config = root.path().join("config");
+    let cache = root.path().join("cache");
+    let data = root.path().join("data");
+    let vault = root.path().join("vault");
+    fs::create_dir_all(vault.join("type.md")).unwrap();
+    fs::write(vault.join("type.md/inside.md"), TYPE_BEFORE).unwrap();
+    unsafe {
+        std::env::set_var("HOME", root.path());
+        std::env::set_var("HORTUS_CONFIG_DIR", &config);
+        std::env::set_var("HORTUS_CACHE_DIR", &cache);
+        std::env::set_var("HORTUS_DATA_DIR", &data);
+    }
+    let core = WorkspaceCore::new().unwrap();
+    let session = core
+        .begin_agent_session(vault.to_string_lossy().into_owned())
+        .unwrap();
+    fs::remove_dir_all(vault.join("type.md")).unwrap();
+    fs::write(vault.join("type.md"), TYPE_ORIGINAL).unwrap();
+    let entries = review(&core, &session.id);
+    let entry = entries
+        .into_iter()
+        .find(|entry| entry.id == "type.md")
+        .expect("type changed entry");
+    assert_eq!(entry.change, "type_changed");
+    (root, core, session.id, vault, entry)
+}
 
 fn lock_environment() -> std::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner())
@@ -172,6 +241,122 @@ fn ffi_hunk_entry_and_session_rollback_round_trip() {
     let data = std::path::Path::new(&core.data_directory()).join("agent-sessions");
     assert!(!data.join(&session).exists());
     assert!(vault.join("edit.md").exists());
+}
+
+#[test]
+fn ffi_type_changed_entry_retained_backup_preserves_original_and_leaves_temporary() {
+    let _environment = lock_environment();
+    let (root, core, session, vault, entry) = type_fixture();
+    let temporary = root.path().join("replacement");
+    fs::create_dir(&temporary).unwrap();
+    let target = vault.join("type.md");
+    let concurrent = target.clone();
+    let _hook = TypeBackupHook::install(move || {
+        fs::write(&concurrent, TYPE_CONCURRENT).unwrap();
+    });
+    let failure = core
+        .rollback_agent_session_entry(
+            session,
+            expectation(&entry),
+            Some(temporary.to_string_lossy().into_owned()),
+            ReviewCancellation::new(),
+        )
+        .unwrap_err();
+    let message = failure.to_string();
+    let retained = retained_path(&message);
+    assert_eq!(fs::read(&retained).unwrap(), TYPE_ORIGINAL, "{message}");
+    assert!(retained.ends_with("original"));
+    assert!(retained.starts_with(&temporary));
+    assert_eq!(fs::read(&target).unwrap(), TYPE_CONCURRENT);
+    let rollback_dirs = fs::read_dir(&temporary)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("hortus-rollback-")
+        })
+        .count();
+    assert_eq!(rollback_dirs, 1);
+    assert!(retained.parent().unwrap().exists());
+}
+
+#[test]
+fn ffi_type_changed_session_rollback_retains_original_and_reports_failure() {
+    let _environment = lock_environment();
+    let (root, core, session, vault, entry) = type_fixture();
+    let temporary = root.path().join("replacement");
+    fs::create_dir(&temporary).unwrap();
+    let target = vault.join("type.md");
+    let concurrent = target.clone();
+    let _hook = TypeBackupHook::install(move || {
+        fs::write(&concurrent, TYPE_CONCURRENT).unwrap();
+    });
+    let report = core
+        .rollback_agent_session(
+            session,
+            vec![expectation(&entry)],
+            Some(temporary.to_string_lossy().into_owned()),
+            ReviewCancellation::new(),
+        )
+        .unwrap();
+    assert!(report.reverted_paths.is_empty(), "{report:?}");
+    assert!(report.skipped_stale.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.failed[0].path, "type.md");
+    let retained = retained_path(&report.failed[0].reason);
+    assert_eq!(fs::read(&retained).unwrap(), TYPE_ORIGINAL);
+    assert!(retained.starts_with(&temporary));
+    assert_eq!(fs::read(&target).unwrap(), TYPE_CONCURRENT);
+}
+
+#[test]
+fn ffi_type_changed_entry_success_leaves_zero_rollback_subdirectories() {
+    let _environment = lock_environment();
+    let (root, core, session, vault, entry) = type_fixture();
+    let temporary = root.path().join("replacement");
+    fs::create_dir(&temporary).unwrap();
+    core.rollback_agent_session_entry(
+        session,
+        expectation(&entry),
+        Some(temporary.to_string_lossy().into_owned()),
+        ReviewCancellation::new(),
+    )
+    .unwrap();
+    assert!(fs::metadata(vault.join("type.md")).unwrap().is_dir());
+    let leftover = fs::read_dir(&temporary)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("hortus-rollback-")
+        })
+        .count();
+    assert_eq!(leftover, 0);
+}
+
+#[test]
+fn ffi_session_rollback_first_entry_cancel_returns_cancelled_error() {
+    let _environment = lock_environment();
+    let (root, core, session, vault, entry) = type_fixture();
+    let temporary = root.path().join("replacement");
+    fs::create_dir(&temporary).unwrap();
+    let cancellation = ReviewCancellation::new();
+    let cancel_hook = Arc::clone(&cancellation);
+    let _hook = TypeBackupHook::install(move || cancel_hook.cancel());
+    let failure = core
+        .rollback_agent_session(
+            session,
+            vec![expectation(&entry)],
+            Some(temporary.to_string_lossy().into_owned()),
+            cancellation,
+        )
+        .unwrap_err();
+    assert_eq!(failure.to_string(), "history.cancelled");
+    assert_eq!(fs::read(vault.join("type.md")).unwrap(), TYPE_ORIGINAL);
 }
 
 #[test]

@@ -427,9 +427,15 @@ impl State {
     }
 
     fn can_recreate_standalone(&self) -> bool {
-        let display = &self.standalone.as_ref().unwrap().display_path;
+        let Some(standalone) = self.standalone.as_ref() else {
+            return false;
+        };
+        let display = &standalone.display_path;
         let destination = match fs::read_link(display) {
-            Ok(target) => display.parent().unwrap().join(target),
+            Ok(target) => match display.parent() {
+                Some(parent) => parent.join(target),
+                None => return false,
+            },
             Err(_) => display.clone(),
         };
         // 对已断链的输入只重建会话原本的目标。
@@ -2482,5 +2488,129 @@ mod tests {
             .unwrap();
         assert!(edit.changed);
         assert_eq!(edit.replacement, "**hello**");
+    }
+
+    #[test]
+    fn large_document_format_window_is_bounded_and_offsets_match_full_format() {
+        use crate::format::{MarkdownFormatAction, apply_markdown_format, markdown_format_context};
+        let f = Fixture::new();
+        let unit = |n: usize| {
+            format!(
+                "# Heading {n:06}\n\nParagraph with target{n:06} word.\n\n```rust\n\ncode line {n:06}\n```\n\n```mermaid\n\nflowchart TD\n    A{n:06} --> B\n```\n\n"
+            )
+        };
+        let base_unit = unit(0);
+        let prefixes = [
+            (
+                "Heading 000000",
+                MarkdownFormatAction::Paragraph,
+                false,
+                false,
+            ),
+            ("target000000", MarkdownFormatAction::Bold, false, false),
+            ("code line 000000", MarkdownFormatAction::Bold, true, false),
+            ("flowchart TD", MarkdownFormatAction::Italic, true, true),
+        ];
+        let unit_len = base_unit.len();
+        let relative: Vec<usize> = prefixes
+            .iter()
+            .map(|(needle, ..)| base_unit.find(needle).unwrap())
+            .collect();
+        let repetitions = 1_600_000usize.div_ceil(unit_len);
+        let text: String = (0..repetitions).map(unit).collect();
+        assert!(text.len() >= 1_500_000);
+        fs::write(f.root.join("big.md"), &text).unwrap();
+        let session = f.open("big.md");
+        let positions = [0usize, repetitions / 2, repetitions - 1];
+        for (position_index, &repeat) in positions.iter().enumerate() {
+            let base = repeat * unit_len;
+            for (index, (needle, action, code_block, diagram)) in prefixes.iter().enumerate() {
+                let start = (base + relative[index]) as u64;
+                let end = start + needle.len() as u64;
+                let context = session.format_context(start, end).unwrap();
+                assert_eq!(
+                    context,
+                    markdown_format_context(text.clone(), start, end),
+                    "context mismatch position={position_index} case={index}"
+                );
+                assert_eq!(context.code_block, *code_block);
+                assert_eq!(context.diagram, *diagram);
+                assert_eq!(context.formatting_disabled, *code_block);
+                if index == 0 {
+                    assert_eq!(context.heading_level, 1);
+                } else {
+                    assert_eq!(context.heading_level, 0);
+                }
+                if *code_block {
+                    assert_eq!(
+                        session.apply_format(start, end, *action).unwrap(),
+                        crate::format::MarkdownFormatEdit {
+                            replace_start: start,
+                            replace_length: 0,
+                            replacement: String::new(),
+                            selection_start: start,
+                            selection_end: end,
+                            changed: false,
+                        }
+                    );
+                } else {
+                    let edit = session.apply_format(start, end, *action).unwrap();
+                    assert_eq!(
+                        edit,
+                        apply_markdown_format(text.clone(), start, end, *action),
+                        "edit mismatch position={position_index} case={index}"
+                    );
+                    assert!(edit.changed);
+                    let mut applied = text.clone();
+                    applied.replace_range(
+                        edit.replace_start as usize
+                            ..(edit.replace_start + edit.replace_length) as usize,
+                        &edit.replacement,
+                    );
+                    assert_ne!(applied, text);
+                }
+                let state = session.lock_state();
+                assert!(
+                    state.document.last_format_window_units() <= 32 * 1024,
+                    "window must stay bounded: {}",
+                    state.document.last_format_window_units()
+                );
+                assert!(!state.document.last_format_window_cached());
+            }
+        }
+        session.source_styles(u64::MAX, true).unwrap();
+        let repeat = positions[1];
+        let base = repeat * unit_len;
+        for (index, &selected) in [0usize, 3].iter().enumerate() {
+            let needle = prefixes[selected].0;
+            let start = (base + relative[selected]) as u64;
+            let end = start + needle.len() as u64;
+            let context = session.format_context(start, end).unwrap();
+            assert_eq!(
+                context,
+                markdown_format_context(text.clone(), start, end),
+                "styled context mismatch {index}"
+            );
+            let state = session.lock_state();
+            assert!(state.document.last_format_window_units() <= 32 * 1024);
+        }
+    }
+
+    #[test]
+    fn rejected_surrogate_split_preserves_snapshot_and_source_styles() {
+        let f = Fixture::new();
+        fs::write(f.root.join("emoji.md"), "a😀b\n").unwrap();
+        let session = f.open("emoji.md");
+        let failure = session.replace(2, 0, "x".into()).unwrap_err();
+        assert_eq!(failure.to_string(), "document.range_invalid");
+        assert_eq!(session.snapshot().unwrap().text, "a😀b\n");
+        assert!(
+            !session
+                .source_styles(u64::MAX, true)
+                .unwrap()
+                .packed_runs
+                .is_empty()
+        );
+        assert_eq!(session.replace(0, 1, "z".into()).unwrap(), 1);
     }
 }

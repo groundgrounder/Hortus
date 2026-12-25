@@ -154,11 +154,11 @@ fn inspect(text: &str, sel: &Range<usize>, lines: &Lines) -> FormatContext {
     let mut fences = Vec::new();
     for (ev, r) in Parser::new_ext(&text[body..], OPTIONS).into_offset_iter() {
         let range = r.start + body..r.end + body;
+        if range.start > touched.end {
+            break;
+        }
         if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = &ev {
             fences.push(range.clone());
-        }
-        if range.start > touched.end {
-            continue;
         }
         if range.end <= touched.start {
             // 未闭合围栏也覆盖文末空行。
@@ -208,6 +208,9 @@ fn inspect(text: &str, sel: &Range<usize>, lines: &Lines) -> FormatContext {
     let mut opening = None;
     let mut start = body;
     for row in markdown::split_lines_inclusive(&text[body..]) {
+        if start > touched.end && opening.is_none() {
+            break;
+        }
         let end = start + row.len();
         while fences.peek().is_some_and(|f| f.end <= start) {
             fences.next();
@@ -245,10 +248,20 @@ pub fn context(text: &str, start: u64, end: u64) -> FormatContext {
 }
 
 pub fn apply(text: &str, start: u64, end: u64, action: FormatAction) -> FormatEdit {
+    apply_with_newline(text, start, end, action, None)
+}
+
+pub(crate) fn apply_with_newline(
+    text: &str,
+    start: u64,
+    end: u64,
+    action: FormatAction,
+    newline: Option<&'static str>,
+) -> FormatEdit {
     let sel = selection(text, start, end);
     let lines = Lines::new(text, &sel);
     let ctx = inspect(text, &sel, &lines);
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let newline = newline.unwrap_or(if text.contains("\r\n") { "\r\n" } else { "\n" });
     let patch = if ctx.formatting_disabled {
         None
     } else if inline::markers(action).is_some() {
