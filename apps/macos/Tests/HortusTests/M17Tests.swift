@@ -722,7 +722,7 @@ struct M17Tests {
         for action in TableAction.allCases {
             #expect(tf.view.tableEditor.actionBar.button(for: action) != nil)
         }
-        let barButtons = tf.view.tableEditor.actionBar.subviews.compactMap { $0 as? NSButton }
+        let barButtons = tf.view.tableEditor.actionBar.barContentView.subviews.compactMap { $0 as? NSButton }
         #expect(barButtons.count == 9)
         #expect(barButtons.allSatisfy { $0.toolTip != L10n.string("Edit Source") && $0.title != L10n.string("Source") })
         let ctxMenu = try #require(tf.view.tableEditor.makeContextMenu(for: media, row: 1, column: 0))

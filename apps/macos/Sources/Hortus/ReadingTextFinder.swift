@@ -34,10 +34,16 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
     private let textLock = OSAllocatedUnfairLock<TextSnapshot>(initialState: TextSnapshot(text: "", utf16Length: 0))
     @MainActor private var segments: [Segment] = []
     @MainActor private var dirty = true
+    @MainActor private var searchActivated = false
 
     @MainActor
     private var isFindBarVisible: Bool {
         finder.findBarContainer?.isFindBarVisible == true
+    }
+
+    @MainActor
+    private var shouldEagerlyPublishSnapshot: Bool {
+        isFindBarVisible || searchActivated
     }
 
     #if DEBUG
@@ -60,11 +66,12 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
         finder.noteClientStringWillChange()
     }
 
-    /// 查找栏未显示时仅标记 dirty 并释放旧虚拟文本缓冲，绝不在每轮阅读刷新常驻数 MB 副本。
+    /// 查找栏未激活时仅标记 dirty 并释放旧虚拟文本缓冲，绝不在每轮阅读刷新常驻数 MB 副本；
+    /// 仅在查找栏可见或已激活检索会话后同步发布同代快照，供系统增量查找后台线程读取。
     @MainActor
     func didUpdateContent() {
         dirty = true
-        if isFindBarVisible {
+        if shouldEagerlyPublishSnapshot {
             ensureIndex()
         } else {
             segments = []
@@ -75,7 +82,7 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
     @MainActor
     func invalidate() {
         willChangeContent()
-        if !isFindBarVisible {
+        if !shouldEagerlyPublishSnapshot {
             segments = []
             textLock.withLock { $0 = TextSnapshot(text: "", utf16Length: 0) }
         }
@@ -92,20 +99,27 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
     @MainActor
     func performAction(_ sender: Any?) {
         attachContainerIfNeeded()
-        ensureIndex()
         guard let raw = (sender as? NSMenuItem)?.tag ?? (sender as? NSControl)?.tag,
               let action = NSTextFinder.Action(rawValue: raw) else { return }
-        if finder.validateAction(action) {
-            finder.performAction(action)
-        }
+        performAction(action)
     }
 
     @MainActor
     func performAction(_ action: NSTextFinder.Action) {
         attachContainerIfNeeded()
-        ensureIndex()
+        if action == .hideFindInterface {
+            searchActivated = false
+        } else {
+            searchActivated = true
+            ensureIndex()
+        }
         if finder.validateAction(action) {
             finder.performAction(action)
+        }
+        if action == .hideFindInterface && !isFindBarVisible {
+            dirty = true
+            segments = []
+            textLock.withLock { $0 = TextSnapshot(text: "", utf16Length: 0) }
         }
     }
 
@@ -165,6 +179,7 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
 
     @MainActor
     func matches(for query: String) -> [(virtualRange: NSRange, realRange: NSRange, isFormula: Bool)] {
+        searchActivated = true
         ensureIndex()
         let snapshot = textLock.withLock { $0.text } as NSString
         guard !query.isEmpty else { return [] }

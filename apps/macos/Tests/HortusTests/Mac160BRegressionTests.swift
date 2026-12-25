@@ -503,7 +503,7 @@ struct Mac160BRegressionTests {
         #expect(vevHits.isEmpty, "生产文件仍存在 NSVisualEffectView 残留：\(vevHits)")
     }
 
-    // MARK: - A1(3) 5 MB 热路径、稀疏偏移、共享媒体监听与生命周期/权限卫生（M3）
+    // MARK: - A1(3) 5 MB 热路径、稀疏偏移、共享媒体监听与生存期/权限卫生（M3）
 
     @Test func a3BoundedContextWindow5MBFormatAndLinkCompletionAccuracy() async throws {
         TestWindowSupport.ensureBackgroundHost()
