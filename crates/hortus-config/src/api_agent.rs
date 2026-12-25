@@ -147,7 +147,7 @@ impl ApiAgentProfile {
     }
 }
 
-fn validate_proxy(proxy: &mut AgentProxyConfig) -> io::Result<()> {
+pub(crate) fn validate_proxy(proxy: &mut AgentProxyConfig) -> io::Result<()> {
     for text in [&mut proxy.url, &mut proxy.profile].into_iter().flatten() {
         *text = text.trim().into();
         if text.is_empty() || text.contains(['\0', '\r', '\n']) {
@@ -163,6 +163,8 @@ fn validate_proxy(proxy: &mut AgentProxyConfig) -> io::Result<()> {
                     proxy_url.scheme(),
                     "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
                 ) || proxy_url.host().is_none()
+                    || !proxy_url.username().is_empty()
+                    || proxy_url.password().is_some()
                     || !matches!(proxy_url.path(), "" | "/")
                     || proxy_url.query().is_some()
                     || proxy_url.fragment().is_some()
@@ -353,9 +355,13 @@ fn optional(table: &mut dyn TableLike, key: &str, value: Option<Value>) {
 }
 
 pub(crate) fn strip_api_keys(document: &mut DocumentMut) {
+    document.remove("api_key");
     if let Some(agent) = document.get_mut("agent").and_then(Item::as_table_like_mut) {
         agent.remove("api_key");
         if let Some(profiles) = agent.get_mut("api_profiles") {
+            strip_keys(profiles);
+        }
+        if let Some(profiles) = agent.get_mut("profiles") {
             strip_keys(profiles);
         }
     }
@@ -685,6 +691,14 @@ extension = "keep this too"
                 proxy: Some(AgentProxyConfig {
                     mode: "force_proxy".into(),
                     url: Some("file:///tmp/proxy".into()),
+                    profile: None,
+                }),
+                ..profile.clone()
+            },
+            ApiAgentProfile {
+                proxy: Some(AgentProxyConfig {
+                    mode: "force_proxy".into(),
+                    url: Some("http://user:pass@127.0.0.1:8080".into()),
                     profile: None,
                 }),
                 ..profile.clone()

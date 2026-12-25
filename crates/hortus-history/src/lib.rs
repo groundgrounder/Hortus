@@ -175,12 +175,19 @@ impl HistoryStore {
     /// `cancel` 在每个条目处理前检查；取消时快照作废并标记 `cancelled`，
     /// 迟到的完成结果不会变成可启动会话。
     pub fn begin(&self, vault: &Path, cancel: Option<&AtomicBool>) -> io::Result<SessionRecord> {
-        fs::create_dir_all(self.sessions_directory())?;
-        fs::set_permissions(self.sessions_directory(), fs::Permissions::from_mode(0o700))?;
+        let sessions = self.sessions_directory();
+        fs::create_dir_all(&sessions)?;
+        let sessions_dir = open_session_root(&sessions)?;
+        sessions_dir.set_permissions(fs::Permissions::from_mode(0o700))?;
         let vault = fs::canonicalize(vault)?;
+        if fs::canonicalize(&sessions)?.starts_with(&vault) {
+            return Err(io::Error::other("history.invalid_session"));
+        }
         let id = new_session_id()?;
         let directory = self.session_directory(&id)?;
         fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        let (_dir_path, lock_fd) = self.open_session_dir(&id, Some(&vault))?;
+        lock_exclusive(&lock_fd)?;
         let mut record = SessionRecord {
             format: FORMAT_VERSION,
             id: id.clone(),
@@ -248,8 +255,8 @@ impl HistoryStore {
     }
 
     pub fn record(&self, id: &str) -> io::Result<SessionRecord> {
-        let path = self.session_directory(id)?.join(METADATA_FILE);
-        read_record(&path)
+        let (directory, _fd) = self.open_session_dir(id, None)?;
+        read_record(&directory.join(METADATA_FILE))
     }
 
     /// 只有完整快照发布出的 `ready` 才能进入 `running`；迟到的 running 不改终态。
@@ -356,20 +363,24 @@ impl HistoryStore {
     }
 
     fn write_transcript(&self, id: &str, path: &Path, json: &str) -> io::Result<()> {
-        let record = self.record(id)?;
-        if fs::canonicalize(self.sessions_directory())?.starts_with(&record.vault) {
-            return Err(io::Error::other("history.transcript_in_vault"));
-        }
+        let (directory, lock_fd) = self.open_session_dir(id, None)?;
+        lock_exclusive(&lock_fd)?;
+        let record = read_record(&directory.join(METADATA_FILE))?;
+        self.ensure_dir_outside_vault(&directory, Path::new(&record.vault))?;
         atomic_write(path, json.as_bytes())
     }
 
     pub fn load_transcript(&self, id: &str) -> io::Result<Option<String>> {
         let path = self.transcript_path(id)?;
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
+        let file = match digest::open_read(&path) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(io::Error::other("history.invalid_transcript"));
+            }
             Err(error) => return Err(error),
         };
+        let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::other("history.invalid_transcript"));
         }
@@ -377,8 +388,7 @@ impl HistoryStore {
             return Err(io::Error::other("history.transcript_too_large"));
         }
         let mut json = String::new();
-        fs::File::open(path)?
-            .take(MAX_TRANSCRIPT_BYTES + 1)
+        file.take(MAX_TRANSCRIPT_BYTES + 1)
             .read_to_string(&mut json)?;
         validate_transcript(&json)?;
         Ok(Some(json))
@@ -391,10 +401,7 @@ impl HistoryStore {
     }
 
     fn transcript_path(&self, id: &str) -> io::Result<PathBuf> {
-        let directory = self.session_directory(id)?;
-        if fs::symlink_metadata(&directory).is_ok_and(|metadata| !metadata.is_dir()) {
-            return Err(io::Error::other("history.invalid_session"));
-        }
+        let (directory, _fd) = self.open_session_dir(id, None)?;
         Ok(directory.join(TRANSCRIPT_FILE))
     }
 
@@ -532,10 +539,11 @@ impl HistoryStore {
         id: &str,
         change: impl FnOnce(&mut SessionRecord) -> io::Result<bool>,
     ) -> io::Result<SessionRecord> {
-        // Lock the session directory so independent stores serialize read/modify/write.
-        let directory = fs::File::open(self.session_directory(id)?)?;
-        lock_exclusive(&directory)?;
-        let mut record = self.record(id)?;
+        // Lock the real (non-symlink) session directory so independent stores serialize safely.
+        let (directory, lock_fd) = self.open_session_dir(id, None)?;
+        lock_exclusive(&lock_fd)?;
+        let mut record = read_record(&directory.join(METADATA_FILE))?;
+        self.ensure_dir_outside_vault(&directory, Path::new(&record.vault))?;
         if change(&mut record)? {
             self.write_record(&record)?;
         }
@@ -543,10 +551,59 @@ impl HistoryStore {
     }
 
     fn write_record(&self, record: &SessionRecord) -> io::Result<()> {
-        let directory = self.session_directory(&record.id)?;
-        fs::create_dir_all(&directory)?;
+        let (directory, _fd) = self.open_session_dir(&record.id, Some(Path::new(&record.vault)))?;
         let data = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
         atomic_write(&directory.join(METADATA_FILE), &data)
+    }
+
+    pub(crate) fn open_session_dir(
+        &self,
+        id: &str,
+        vault: Option<&Path>,
+    ) -> io::Result<(PathBuf, fs::File)> {
+        let sessions = self.sessions_directory();
+        let _root_fd = open_session_root(&sessions)?;
+        let directory = self.session_directory(id)?;
+        if directory.parent() != Some(sessions.as_path()) {
+            return Err(io::Error::other("history.invalid_session"));
+        }
+        let meta = match fs::symlink_metadata(&directory) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(error),
+            Err(error) => return Err(error),
+        };
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return Err(io::Error::other("history.invalid_session"));
+        }
+        let fd = open_session_root(&directory)?;
+        if let Some(vault) = vault {
+            self.ensure_dir_outside_vault(&directory, vault)?;
+        }
+        Ok((directory, fd))
+    }
+
+    fn ensure_dir_outside_vault(&self, directory: &Path, vault: &Path) -> io::Result<()> {
+        let resolved_dir = fs::canonicalize(directory)?;
+        let resolved_vault = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
+        if resolved_dir.starts_with(&resolved_vault) {
+            return Err(io::Error::other("history.transcript_in_vault"));
+        }
+        Ok(())
+    }
+}
+
+fn open_session_root(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => Ok(file),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            Err(io::Error::other("history.invalid_session"))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -598,7 +655,19 @@ fn validate_transcript(json: &str) -> io::Result<()> {
 }
 
 fn read_record(path: &Path) -> io::Result<SessionRecord> {
-    let data = fs::read_to_string(path)?;
+    let mut data = String::new();
+    match digest::open_read(path) {
+        Ok(mut file) => {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("history.invalid_metadata"));
+            }
+            file.read_to_string(&mut data)?;
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::other("history.invalid_session"));
+        }
+        Err(error) => return Err(error),
+    }
     serde_json::from_str(&data).map_err(|_| io::Error::other("history.invalid_metadata"))
 }
 
@@ -772,6 +841,37 @@ mod tests {
                 .bind_external_session(&incomplete.id, "acp", "external-4")
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_session_directory_pointing_into_vault_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let vault = root.path().join("vault");
+        let data = root.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        let store = HistoryStore::new(&data);
+        let session = store.begin(&vault, None).unwrap();
+        let dir = store.session_directory(&session.id).unwrap();
+        let vault_target = vault.join("hijack");
+        fs::create_dir(&vault_target).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&vault_target, &dir).unwrap();
+
+        assert!(store.record(&session.id).is_err());
+        assert!(
+            store
+                .save_transcript(&session.id, r#"{"items":[]}"#)
+                .is_err()
+        );
+        assert!(
+            store
+                .finish(&session.id, SessionState::Exited, Some(0))
+                .is_err()
+        );
+        assert!(store.delete_session(&session.id).is_err());
+        assert!(!vault_target.join(METADATA_FILE).exists());
+        assert!(!vault_target.join(TRANSCRIPT_FILE).exists());
     }
 
     use super::*;

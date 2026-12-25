@@ -66,6 +66,17 @@ struct PendingModeGuard(BTreeMap<PathBuf, (fs::File, u32)>);
 
 impl PendingModeGuard {
     fn remember(&mut self, path: PathBuf, mode: u32) -> io::Result<()> {
+        if !self.0.contains_key(&path) {
+            self.0.insert(path.clone(), (open_directory(&path)?, mode));
+        }
+        Ok(())
+    }
+
+    fn set_final_mode(&mut self, path: PathBuf, mode: u32) -> io::Result<()> {
+        if let Some((_, recorded)) = self.0.get_mut(&path) {
+            *recorded = mode;
+            return Ok(());
+        }
         self.0.insert(path.clone(), (open_directory(&path)?, mode));
         Ok(())
     }
@@ -74,7 +85,7 @@ impl PendingModeGuard {
         self.remember(path.clone(), mode)?;
         self.0[&path]
             .0
-            .set_permissions(fs::Permissions::from_mode(mode | 0o200))
+            .set_permissions(fs::Permissions::from_mode((mode | 0o700) & 0o7777))
     }
 
     fn restore(&mut self) -> io::Result<()> {
@@ -109,9 +120,10 @@ impl Drop for PendingModeGuard {
 impl HistoryStore {
     fn lock_rollback(&self, id: &str) -> io::Result<(fs::File, SessionRecord)> {
         // Coordinate with mark_running and resume_session for the entire write.
-        let directory = open_directory(&self.session_directory(id)?)?;
+        let (dir_path, directory) = self.open_session_dir(id, None)?;
         lock_exclusive(&directory)?;
         let record = self.record(id)?;
+        self.ensure_dir_outside_vault(&dir_path, Path::new(&record.vault))?;
         if matches!(
             record.state,
             SessionState::Preparing | SessionState::Running
@@ -243,28 +255,12 @@ impl HistoryStore {
         let mut plans = Vec::with_capacity(expectations.len());
         for expectation in expectations {
             check_cancel(cancel)?;
-            validate_expectation(expectation)?;
-            let after_relative = display_path(expectation);
-            let before = match expectation.change {
-                ChangeKind::Added => None,
-                _ => match before_index.get(before_path_expectation(expectation)) {
-                    Some(entry) => Some(entry.clone()),
-                    None => return Err(key_error("history.invalid_entry")),
-                },
-            };
-            let after = match expectation.change {
-                ChangeKind::Deleted => None,
-                _ => match disk_entry(vault, after_relative) {
-                    Ok(entry) => Some(entry),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(error),
-                },
-            };
-            plans.push(Plan {
-                expectation: expectation.clone(),
-                before,
-                after,
-            });
+            plans.push(plan_expectation(
+                vault,
+                &snapshot,
+                &before_index,
+                expectation,
+            )?);
         }
 
         let mut report = SessionRollbackReport::default();
@@ -294,31 +290,92 @@ impl HistoryStore {
             },
         ];
 
-        for (phase, matches) in phases.iter().enumerate() {
-            let mut indices: Vec<usize> = plans
-                .iter()
-                .enumerate()
-                .filter(|(_, plan)| (*matches)(plan))
-                .map(|(index, _)| index)
-                .collect();
-            // 新增条目的删除必须由深到浅；其余恢复由浅到深，先建父目录。
-            indices.sort_by(|a, b| {
-                let left = &plans[*a];
-                let right = &plans[*b];
-                let left_depth = path_depth(display_path(&left.expectation));
-                let right_depth = path_depth(display_path(&right.expectation));
-                if phase == 3 {
-                    right_depth.cmp(&left_depth).then_with(|| {
-                        display_path(&left.expectation).cmp(display_path(&right.expectation))
-                    })
-                } else {
-                    left_depth.cmp(&right_depth).then_with(|| {
-                        display_path(&left.expectation).cmp(display_path(&right.expectation))
-                    })
+        let mut phase_lists: Vec<Vec<usize>> = phases
+            .iter()
+            .enumerate()
+            .map(|(phase, matches)| {
+                let mut indices: Vec<usize> = plans
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, plan)| (*matches)(plan))
+                    .map(|(index, _)| index)
+                    .collect();
+                // 新增条目的删除必须由深到浅；其余恢复由浅到深，先建父目录。
+                indices.sort_by(|a, b| {
+                    let left = &plans[*a];
+                    let right = &plans[*b];
+                    let left_depth = path_depth(display_path(&left.expectation));
+                    let right_depth = path_depth(display_path(&right.expectation));
+                    if phase == 3 {
+                        right_depth.cmp(&left_depth).then_with(|| {
+                            display_path(&left.expectation).cmp(display_path(&right.expectation))
+                        })
+                    } else {
+                        left_depth.cmp(&right_depth).then_with(|| {
+                            display_path(&left.expectation).cmp(display_path(&right.expectation))
+                        })
+                    }
+                });
+                indices
+            })
+            .collect();
+
+        let record_cancelled_tail =
+            |report: &mut SessionRollbackReport, plans: &[Plan], remaining: &[usize]| {
+                for &index in remaining {
+                    let plan = &plans[index];
+                    report.failed.push(RollbackFailure {
+                        path: display_path(&plan.expectation).to_string(),
+                        change: plan.expectation.change.as_str().into(),
+                        reason: "history.cancelled".into(),
+                    });
                 }
-            });
-            for index in indices {
-                check_cancel(cancel)?;
+            };
+
+        let mut cancelled = false;
+        for (phase, indices) in phase_lists.iter_mut().enumerate() {
+            if cancelled {
+                record_cancelled_tail(&mut report, &plans, indices);
+                continue;
+            }
+            if phase == 2 && indices.len() > 1 {
+                if let Err(error) = rollback_renames(
+                    vault,
+                    &snapshot,
+                    &before_index,
+                    &plans,
+                    indices,
+                    temporary,
+                    &mut pending_modes,
+                    &mut report,
+                    cancel,
+                ) {
+                    if error.to_string() == "history.cancelled" {
+                        if report.reverted_paths.is_empty()
+                            && report.skipped_stale.is_empty()
+                            && report.failed.is_empty()
+                        {
+                            return Err(error);
+                        }
+                        cancelled = true;
+                        continue;
+                    }
+                    return Err(error);
+                }
+                continue;
+            }
+            for (position, &index) in indices.iter().enumerate() {
+                if let Err(error) = check_cancel(cancel) {
+                    if report.reverted_paths.is_empty()
+                        && report.skipped_stale.is_empty()
+                        && report.failed.is_empty()
+                    {
+                        return Err(error);
+                    }
+                    record_cancelled_tail(&mut report, &plans, &indices[position..]);
+                    cancelled = true;
+                    break;
+                }
                 let plan = &plans[index];
                 let display = display_path(&plan.expectation).to_string();
                 match revert_plan(
@@ -330,7 +387,17 @@ impl HistoryStore {
                     &mut pending_modes,
                     cancel,
                 ) {
-                    Ok(()) => report.reverted_paths.push(display),
+                    Ok(()) => {
+                        report.reverted_paths.push(display);
+                        #[cfg(test)]
+                        if let Some(hook) = tests::TEST_AFTER_REVERT
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .as_ref()
+                        {
+                            hook();
+                        }
+                    }
                     Err(error) if error.to_string() == "history.review_stale" => {
                         report.skipped_stale.push(RollbackFailure {
                             path: display,
@@ -364,28 +431,15 @@ impl HistoryStore {
     /// 先获取会话目录文件锁并复核 `SessionState`，严禁删除 `Preparing`/`Running` 会话；
     /// 仅清理非符号链接的 `<data>/agent-sessions/<UUID>/`，绝不触碰用户文件夹。
     pub fn delete_session_with_stats(&self, id: &str) -> io::Result<u64> {
-        let directory = self.session_directory(id)?;
-        let sessions = self.sessions_directory();
-        if directory.parent() != Some(sessions.as_path()) {
-            return Err(key_error("history.invalid_session"));
-        }
-        match fs::symlink_metadata(&sessions) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return Err(key_error("history.invalid_session")),
-            Err(error) => return Err(error),
-        }
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
-            }
-            Ok(_) => return Err(key_error("history.invalid_session")),
+        let (directory, lock_fd) = match self.open_session_dir(id, None) {
+            Ok(pair) => pair,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(key_error("history.session_missing"));
             }
             Err(error) => return Err(error),
-        }
+        };
         // Acquire the session directory lock before re-checking state so delete
         // serializes cleanly with mark_running, resume_session, and metadata updates.
-        let lock_fd = open_directory(&directory)?;
         lock_exclusive(&lock_fd)?;
         let record = self.record(id)?;
         if matches!(
@@ -456,6 +510,293 @@ fn manifest_from_metadata(metadata: EntryMetadata) -> ManifestEntry {
     }
 }
 
+fn plan_expectation(
+    vault: &Path,
+    snapshot: &Path,
+    before_index: &BTreeMap<String, ManifestEntry>,
+    expectation: &RollbackExpectation,
+) -> io::Result<Plan> {
+    validate_expectation(expectation)?;
+    let before_relative = before_path_expectation(expectation);
+    let after_relative = display_path(expectation);
+    let before = before_index.get(before_relative).cloned();
+    let after = match disk_entry(vault, after_relative) {
+        Ok(entry) => Some(entry),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let (expected_before_required, expected_after_required) = match expectation.change {
+        ChangeKind::Added => (false, true),
+        ChangeKind::Deleted => (true, false),
+        ChangeKind::Modified | ChangeKind::Renamed | ChangeKind::TypeChanged => (true, true),
+    };
+    if expected_before_required && expectation.expected_before.is_none() {
+        return Err(key_error("history.review_stale"));
+    }
+    if expected_after_required && expectation.expected_after.is_none() {
+        return Err(key_error("history.review_stale"));
+    }
+    // Re-derive the entry classification so a mismatched ChangeKind can never delete a modified file.
+    match expectation.change {
+        ChangeKind::Added => {
+            if before.is_some() || after.is_none() || before_relative != after_relative {
+                return Err(key_error("history.review_stale"));
+            }
+        }
+        ChangeKind::Deleted => {
+            if before.is_none() || after.is_some() || before_relative != after_relative {
+                return Err(key_error("history.review_stale"));
+            }
+        }
+        ChangeKind::Renamed => {
+            if before.is_none() || after.is_none() || before_relative == after_relative {
+                return Err(key_error("history.review_stale"));
+            }
+        }
+        ChangeKind::Modified => {
+            let (Some(b), Some(a)) = (&before, &after) else {
+                return Err(key_error("history.review_stale"));
+            };
+            if before_relative != after_relative || b.kind != a.kind {
+                return Err(key_error("history.review_stale"));
+            }
+        }
+        ChangeKind::TypeChanged => {
+            let (Some(b), Some(a)) = (&before, &after) else {
+                return Err(key_error("history.review_stale"));
+            };
+            if before_relative != after_relative || b.kind == a.kind {
+                return Err(key_error("history.review_stale"));
+            }
+        }
+    }
+    // Confirm the snapshot entry matches the caller's expected digest before mutating disk.
+    verify_before(
+        snapshot,
+        before_relative,
+        expectation.expected_before.as_deref(),
+    )?;
+    Ok(Plan {
+        expectation: expectation.clone(),
+        before,
+        after,
+    })
+}
+
+fn ensure_temporary_outside_vault(vault: &Path, temporary: &Path) -> io::Result<()> {
+    let resolved_temp = fs::canonicalize(temporary)?;
+    let resolved_vault = fs::canonicalize(vault)?;
+    if resolved_temp.starts_with(&resolved_vault) {
+        return Err(key_error("note.temp_inside_vault"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollback_renames(
+    vault: &Path,
+    snapshot: &Path,
+    before_index: &BTreeMap<String, ManifestEntry>,
+    plans: &[Plan],
+    indices: &[usize],
+    temporary: &Path,
+    pending_modes: &mut PendingModeGuard,
+    report: &mut SessionRollbackReport,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
+    let mut remaining: Vec<usize> = indices.to_vec();
+    while !remaining.is_empty() {
+        let srcs: std::collections::BTreeSet<&str> = remaining
+            .iter()
+            .map(|&index| display_path(&plans[index].expectation))
+            .collect();
+        // Pick any rename whose destination is not still occupied by another pending rename's source.
+        if let Some(pos) = remaining.iter().position(|&index| {
+            let dst = before_path_expectation(&plans[index].expectation);
+            !srcs.contains(dst)
+        }) {
+            let index = remaining.remove(pos);
+            if let Err(error) = check_cancel(cancel) {
+                if report.reverted_paths.is_empty()
+                    && report.skipped_stale.is_empty()
+                    && report.failed.is_empty()
+                {
+                    return Err(error);
+                }
+                for rest in std::iter::once(index).chain(remaining) {
+                    let plan = &plans[rest];
+                    report.failed.push(RollbackFailure {
+                        path: display_path(&plan.expectation).to_string(),
+                        change: plan.expectation.change.as_str().into(),
+                        reason: "history.cancelled".into(),
+                    });
+                }
+                return Err(error);
+            }
+            let plan = &plans[index];
+            let display = display_path(&plan.expectation).to_string();
+            match revert_plan(
+                vault,
+                snapshot,
+                before_index,
+                plan,
+                temporary,
+                pending_modes,
+                cancel,
+            ) {
+                Ok(()) => report.reverted_paths.push(display),
+                Err(error) if error.to_string() == "history.review_stale" => {
+                    report.skipped_stale.push(RollbackFailure {
+                        path: display,
+                        change: plan.expectation.change.as_str().into(),
+                        reason: error.to_string(),
+                    });
+                }
+                Err(error) => {
+                    report.failed.push(RollbackFailure {
+                        path: display,
+                        change: plan.expectation.change.as_str().into(),
+                        reason: error.to_string(),
+                    });
+                }
+            }
+            continue;
+        }
+        // Remaining renames form one or more cycles (e.g. a <-> b). Stage sources out to temporary first.
+        check_cancel(cancel)?;
+        ensure_temporary_outside_vault(vault, temporary)?;
+        let cycle = std::mem::take(&mut remaining);
+        let mut staged: Vec<(usize, tempfile::TempDir, PathBuf)> = Vec::new();
+        let mut stage_error: Option<io::Error> = None;
+        for &index in &cycle {
+            let plan = &plans[index];
+            let after_relative = display_path(&plan.expectation);
+            let before_relative = before_path_expectation(&plan.expectation);
+            let verified = verify_after(
+                vault,
+                after_relative,
+                plan.expectation.expected_after.as_deref(),
+            )
+            .and_then(|()| {
+                verify_before(
+                    snapshot,
+                    before_relative,
+                    plan.expectation.expected_before.as_deref(),
+                )
+            });
+            if let Err(error) = verified {
+                stage_error = Some(error);
+                break;
+            }
+            let target = match safe_join(vault, after_relative, "history.entry_missing") {
+                Ok(path) => path,
+                Err(error) => {
+                    stage_error = Some(error);
+                    break;
+                }
+            };
+            let backup_dir = match tempfile::Builder::new()
+                .prefix("hortus-rename-")
+                .tempdir_in(temporary)
+            {
+                Ok(dir) => dir,
+                Err(error) => {
+                    stage_error = Some(error);
+                    break;
+                }
+            };
+            let backup = backup_dir.path().join("original");
+            if let Err(error) = fs::rename(&target, &backup) {
+                stage_error = Some(error);
+                break;
+            }
+            staged.push((index, backup_dir, target));
+        }
+        if let Some(error) = stage_error {
+            for (index, backup_dir, target) in staged.into_iter().rev() {
+                let backup = backup_dir.path().join("original");
+                if let Err(restore_err) = rename_backup(&backup, &target) {
+                    let retained = retained_backup(backup_dir, restore_err);
+                    report.failed.push(RollbackFailure {
+                        path: display_path(&plans[index].expectation).to_string(),
+                        change: "renamed".into(),
+                        reason: retained.to_string(),
+                    });
+                }
+            }
+            for &index in &cycle {
+                let plan = &plans[index];
+                let display = display_path(&plan.expectation).to_string();
+                if !report.failed.iter().any(|item| item.path == display) {
+                    let target_bucket = if error.to_string() == "history.review_stale" {
+                        &mut report.skipped_stale
+                    } else {
+                        &mut report.failed
+                    };
+                    target_bucket.push(RollbackFailure {
+                        path: display,
+                        change: "renamed".into(),
+                        reason: error.to_string(),
+                    });
+                }
+            }
+            continue;
+        }
+        for (index, backup_dir, original_target) in staged {
+            let plan = &plans[index];
+            let display = display_path(&plan.expectation).to_string();
+            let before_relative = before_path_expectation(&plan.expectation);
+            let before = match plan.before.as_ref() {
+                Some(entry) => entry,
+                None => {
+                    report.failed.push(RollbackFailure {
+                        path: display,
+                        change: "renamed".into(),
+                        reason: "history.invalid_entry".into(),
+                    });
+                    continue;
+                }
+            };
+            let restored = ensure_parents(
+                vault,
+                snapshot,
+                before_index,
+                before_relative,
+                pending_modes,
+            )
+            .and_then(|()| {
+                restore_before(
+                    snapshot,
+                    vault,
+                    before_relative,
+                    before,
+                    temporary,
+                    pending_modes,
+                )
+            });
+            match restored {
+                Ok(()) => {
+                    let _ = backup_dir.close();
+                    report.reverted_paths.push(display);
+                }
+                Err(error) => {
+                    let backup = backup_dir.path().join("original");
+                    let reason = match rename_backup(&backup, &original_target) {
+                        Ok(()) => error.to_string(),
+                        Err(restore_err) => retained_backup(backup_dir, restore_err).to_string(),
+                    };
+                    report.failed.push(RollbackFailure {
+                        path: display,
+                        change: "renamed".into(),
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_after(vault: &Path, relative: &str, expected: Option<&str>) -> io::Result<()> {
     let actual = state_digest(vault, relative)?;
     if actual.as_deref() != expected {
@@ -465,9 +806,6 @@ fn verify_after(vault: &Path, relative: &str, expected: Option<&str>) -> io::Res
 }
 
 fn verify_before(snapshot: &Path, relative: &str, expected: Option<&str>) -> io::Result<()> {
-    if expected.is_none() {
-        return Ok(());
-    }
     let actual = state_digest(snapshot, relative)?;
     if actual.as_deref() != expected {
         return Err(key_error("history.snapshot_corrupt"));
@@ -532,7 +870,9 @@ fn revert_plan(
                 .after
                 .as_ref()
                 .ok_or_else(|| key_error("history.review_stale"))?;
-            if fs::symlink_metadata(vault_join(vault, before_relative)?).is_ok() {
+            if let Ok(existing) = safe_join(vault, before_relative, "history.entry_missing")
+                && fs::symlink_metadata(existing).is_ok()
+            {
                 return Err(key_error("history.target_exists"));
             }
             ensure_parents(
@@ -562,6 +902,13 @@ fn revert_plan(
                 .after
                 .as_ref()
                 .ok_or_else(|| key_error("history.review_stale"))?;
+            ensure_parents(
+                vault,
+                snapshot,
+                before_index,
+                before_relative,
+                pending_modes,
+            )?;
             revert_modified(
                 snapshot,
                 vault,
@@ -570,6 +917,7 @@ fn revert_plan(
                 after,
                 temporary,
                 expectation.expected_after.as_deref(),
+                pending_modes,
             )?;
         }
         ChangeKind::TypeChanged => {
@@ -577,6 +925,7 @@ fn revert_plan(
                 .before
                 .as_ref()
                 .ok_or_else(|| key_error("history.invalid_entry"))?;
+            ensure_temporary_outside_vault(vault, temporary)?;
             let source = safe_join(snapshot, before_relative, "history.snapshot_corrupt")?;
             if crate::review::kind_name(&fs::symlink_metadata(&source)?)
                 != Some(before.kind.as_str())
@@ -646,6 +995,7 @@ fn revert_plan(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn revert_modified(
     snapshot: &Path,
     vault: &Path,
@@ -654,6 +1004,7 @@ fn revert_modified(
     after: &ManifestEntry,
     temporary: &Path,
     expected_after: Option<&str>,
+    pending_modes: &mut PendingModeGuard,
 ) -> io::Result<()> {
     let absolute = safe_join(vault, relative, "history.entry_missing")?;
     match (before.kind.as_str(), after.kind.as_str()) {
@@ -688,7 +1039,8 @@ fn revert_modified(
             }
         }
         ("directory", "directory") => {
-            fs::set_permissions(&absolute, fs::Permissions::from_mode(before.mode))?;
+            // Defer locking read-only directory modes until all children have rolled back.
+            pending_modes.set_final_mode(absolute, before.mode)?;
         }
         _ => return Err(key_error("history.invalid_entry")),
     }
@@ -751,7 +1103,7 @@ fn rename_backup(source: &Path, target: &Path) -> io::Result<()> {
 }
 
 fn remove_after(vault: &Path, relative: &str, after: &ManifestEntry) -> io::Result<()> {
-    let absolute = vault_join(vault, relative)?;
+    let absolute = safe_join(vault, relative, "history.entry_missing")?;
     let metadata = fs::symlink_metadata(&absolute)?;
     if metadata.file_type().is_symlink() || metadata.is_file() {
         fs::remove_file(&absolute)?;
@@ -776,7 +1128,7 @@ fn restore_before(
     temporary: &Path,
     pending_modes: &mut PendingModeGuard,
 ) -> io::Result<()> {
-    let absolute = vault_join(vault, relative)?;
+    let absolute = safe_join(vault, relative, "history.entry_missing")?;
     match before.kind.as_str() {
         "file" => {
             let mut bytes = Vec::new();
@@ -828,20 +1180,18 @@ fn replace_symlink(
     expected_current: Option<&str>,
     temporary: &Path,
 ) -> io::Result<()> {
-    let absolute = vault_join(vault, relative)?;
-    let staged = temporary.join(format!(
-        "rollback-link-{}-{}",
-        std::process::id(),
-        crate::now_ms()
-    ));
-    let _ = fs::remove_file(&staged);
+    ensure_temporary_outside_vault(vault, temporary)?;
+    let absolute = safe_join(vault, relative, "history.entry_missing")?;
+    let staging = tempfile::Builder::new()
+        .prefix("hortus-rollback-link-")
+        .tempdir_in(temporary)?;
+    let staged = staging.path().join("link");
     std::os::unix::fs::symlink(target, &staged)?;
     // 替换前再次核对当前链接目标，防止覆盖审阅后的并发改动。
     let current = fs::read_link(&absolute)
         .ok()
         .map(|link| link.to_string_lossy().into_owned());
     if current.as_deref() != expected_current {
-        let _ = fs::remove_file(&staged);
         return Err(key_error("history.review_stale"));
     }
     fs::rename(&staged, &absolute)?;
@@ -863,7 +1213,7 @@ fn write_existing(
     vault: &Path,
     final_mode: u32,
 ) -> io::Result<()> {
-    // 只读文件也允许显式回滚：临时补上 owner write，写完后恢复期望权限。
+    // 只读文件也允许显式回滚：临时补上 owner write，最终权限由 atomic_replace 在暂存阶段设好。
     let metadata = original.metadata()?;
     let current = fs::symlink_metadata(path)?;
     if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
@@ -880,10 +1230,7 @@ fn write_existing(
         let _ = original.set_permissions(fs::Permissions::from_mode(original_mode));
     }
     match result {
-        Ok(_) => {
-            fs::set_permissions(path, fs::Permissions::from_mode(final_mode))?;
-            Ok(())
-        }
+        Ok(_) => Ok(()),
         Err(error) => match error {
             WriteFailure::Changed | WriteFailure::Missing => Err(key_error("history.review_stale")),
             WriteFailure::Io(error) => Err(error),
@@ -988,7 +1335,9 @@ fn ensure_parents(
                 }
                 let snapshot_directory =
                     safe_join(snapshot, &relative_so_far, "history.snapshot_corrupt")?;
-                if !snapshot_directory.is_dir() {
+                let snapshot_meta = fs::symlink_metadata(&snapshot_directory)
+                    .map_err(|_| key_error("history.snapshot_corrupt"))?;
+                if !snapshot_meta.is_dir() || snapshot_meta.file_type().is_symlink() {
                     return Err(key_error("history.snapshot_corrupt"));
                 }
                 fs::DirBuilder::new()
@@ -1000,18 +1349,6 @@ fn ensure_parents(
         }
     }
     Ok(())
-}
-
-fn vault_join(vault: &Path, relative: &str) -> io::Result<PathBuf> {
-    validate_relative(relative)?;
-    let mut path = vault.to_path_buf();
-    for component in Path::new(relative).components() {
-        let Component::Normal(name) = component else {
-            return Err(key_error("history.invalid_path"));
-        };
-        path.push(name);
-    }
-    Ok(path)
 }
 
 fn remove_tree(path: &Path) -> io::Result<()> {
@@ -1118,6 +1455,7 @@ mod tests {
                 .unwrap();
         });
         let entry = manifest_file(relative);
+        let mut pending_modes = PendingModeGuard::default();
         let error = revert_modified(
             &snapshot,
             &vault,
@@ -1126,6 +1464,7 @@ mod tests {
             &entry,
             root.path(),
             digest.as_deref(),
+            &mut pending_modes,
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "history.review_stale");
@@ -1180,6 +1519,135 @@ mod tests {
     }
 
     #[test]
+    fn rollback_session_rejects_mismatched_change_kind_and_missing_digests() {
+        let root = tempfile::tempdir().unwrap();
+        let vault = root.path().join("vault");
+        let data = root.path().join("data");
+        let temp = root.path().join("temp");
+        fs::create_dir(&vault).unwrap();
+        fs::create_dir(&temp).unwrap();
+        fs::write(vault.join("note.md"), "original").unwrap();
+        let store = HistoryStore::new(&data);
+        let session = store.begin(&vault, None).unwrap();
+        fs::write(vault.join("note.md"), "modified").unwrap();
+        let after = state_digest(&vault, "note.md").unwrap();
+        let bad = RollbackExpectation {
+            path: "note.md".into(),
+            old_path: None,
+            new_path: None,
+            change: ChangeKind::Added,
+            expected_before: None,
+            expected_after: after,
+        };
+        assert_eq!(
+            store
+                .rollback_session(&session.id, &[bad], &temp, None)
+                .unwrap_err()
+                .to_string(),
+            "history.review_stale"
+        );
+        assert_eq!(
+            fs::read_to_string(vault.join("note.md")).unwrap(),
+            "modified"
+        );
+
+        let missing_before = RollbackExpectation {
+            path: "note.md".into(),
+            old_path: None,
+            new_path: None,
+            change: ChangeKind::Modified,
+            expected_before: None,
+            expected_after: state_digest(&vault, "note.md").unwrap(),
+        };
+        assert_eq!(
+            store
+                .rollback_session(&session.id, &[missing_before], &temp, None)
+                .unwrap_err()
+                .to_string(),
+            "history.review_stale"
+        );
+        assert_eq!(
+            fs::read_to_string(vault.join("note.md")).unwrap(),
+            "modified"
+        );
+    }
+
+    #[test]
+    fn rollback_session_swaps_and_chains_renames_and_keeps_readonly_parent_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let vault = root.path().join("vault");
+        let data = root.path().join("data");
+        let temp = root.path().join("temp");
+        fs::create_dir(&vault).unwrap();
+        fs::create_dir(&temp).unwrap();
+        fs::create_dir(vault.join("ro")).unwrap();
+        fs::write(vault.join("ro/child.md"), "before-child").unwrap();
+        fs::write(vault.join("a.md"), "alpha").unwrap();
+        fs::write(vault.join("b.md"), "beta").unwrap();
+        fs::set_permissions(vault.join("ro"), fs::Permissions::from_mode(0o500)).unwrap();
+        let store = HistoryStore::new(&data);
+        let session = store.begin(&vault, None).unwrap();
+        let snap = store.snapshot_directory(&session.id).unwrap();
+
+        fs::set_permissions(vault.join("ro"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(vault.join("ro/child.md"), "after-child").unwrap();
+        fs::set_permissions(vault.join("ro"), fs::Permissions::from_mode(0o500)).unwrap();
+        fs::rename(vault.join("a.md"), vault.join("swap.tmp")).unwrap();
+        fs::rename(vault.join("b.md"), vault.join("a.md")).unwrap();
+        fs::rename(vault.join("swap.tmp"), vault.join("b.md")).unwrap();
+
+        let expectations = vec![
+            RollbackExpectation {
+                path: "ro".into(),
+                old_path: None,
+                new_path: None,
+                change: ChangeKind::Modified,
+                expected_before: state_digest(&snap, "ro").unwrap(),
+                expected_after: state_digest(&vault, "ro").unwrap(),
+            },
+            RollbackExpectation {
+                path: "ro/child.md".into(),
+                old_path: None,
+                new_path: None,
+                change: ChangeKind::Modified,
+                expected_before: state_digest(&snap, "ro/child.md").unwrap(),
+                expected_after: state_digest(&vault, "ro/child.md").unwrap(),
+            },
+            RollbackExpectation {
+                path: "b.md".into(),
+                old_path: Some("a.md".into()),
+                new_path: Some("b.md".into()),
+                change: ChangeKind::Renamed,
+                expected_before: state_digest(&snap, "a.md").unwrap(),
+                expected_after: state_digest(&vault, "b.md").unwrap(),
+            },
+            RollbackExpectation {
+                path: "a.md".into(),
+                old_path: Some("b.md".into()),
+                new_path: Some("a.md".into()),
+                change: ChangeKind::Renamed,
+                expected_before: state_digest(&snap, "b.md").unwrap(),
+                expected_after: state_digest(&vault, "a.md").unwrap(),
+            },
+        ];
+        let report = store
+            .rollback_session(&session.id, &expectations, &temp, None)
+            .unwrap();
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(fs::read_to_string(vault.join("a.md")).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(vault.join("b.md")).unwrap(), "beta");
+        assert_eq!(
+            fs::read_to_string(vault.join("ro/child.md")).unwrap(),
+            "before-child"
+        );
+        assert_eq!(
+            fs::metadata(vault.join("ro")).unwrap().mode() & 0o777,
+            0o500
+        );
+        fs::set_permissions(vault.join("ro"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
     fn failed_type_restore_preserves_original_file_bytes_and_inode() {
         let root = tempfile::tempdir().unwrap();
         let vault = root.path().join("vault");
@@ -1223,6 +1691,79 @@ mod tests {
             "unsaved agent changes"
         );
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(test)]
+    pub(crate) static TEST_AFTER_REVERT: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
+        std::sync::Mutex::new(None);
+
+    #[test]
+    fn partial_cancel_after_first_revert_returns_ok_with_reverted_and_restores_parent_mode() {
+        let _serial = crate::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let vault = root.path().join("vault");
+        let data = root.path().join("data");
+        let temp = root.path().join("temp");
+        fs::create_dir_all(vault.join("ro")).unwrap();
+        fs::create_dir(&temp).unwrap();
+        fs::write(vault.join("ro/a.md"), "before-a").unwrap();
+        fs::write(vault.join("ro/b.md"), "before-b").unwrap();
+        fs::set_permissions(vault.join("ro"), fs::Permissions::from_mode(0o500)).unwrap();
+        let store = HistoryStore::new(&data);
+        let session = store.begin(&vault, None).unwrap();
+        let snap = store.snapshot_directory(&session.id).unwrap();
+
+        fs::set_permissions(vault.join("ro"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(vault.join("ro/a.md"), "after-a").unwrap();
+        fs::write(vault.join("ro/b.md"), "after-b").unwrap();
+        fs::set_permissions(vault.join("ro"), fs::Permissions::from_mode(0o500)).unwrap();
+
+        let expectations = vec![
+            RollbackExpectation {
+                path: "ro/a.md".into(),
+                old_path: None,
+                new_path: None,
+                change: ChangeKind::Modified,
+                expected_before: state_digest(&snap, "ro/a.md").unwrap(),
+                expected_after: state_digest(&vault, "ro/a.md").unwrap(),
+            },
+            RollbackExpectation {
+                path: "ro/b.md".into(),
+                old_path: None,
+                new_path: None,
+                change: ChangeKind::Modified,
+                expected_before: state_digest(&snap, "ro/b.md").unwrap(),
+                expected_after: state_digest(&vault, "ro/b.md").unwrap(),
+            },
+        ];
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_hook = cancel.clone();
+        *TEST_AFTER_REVERT.lock().unwrap() = Some(Box::new(move || {
+            cancel_hook.store(true, Ordering::Release);
+        }));
+        let report = store
+            .rollback_session(&session.id, &expectations, &temp, Some(&cancel))
+            .unwrap();
+        *TEST_AFTER_REVERT.lock().unwrap() = None;
+        assert_eq!(report.reverted_paths, vec!["ro/a.md".to_string()]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].path, "ro/b.md");
+        assert_eq!(report.failed[0].reason, "history.cancelled");
+        assert_eq!(
+            fs::metadata(vault.join("ro")).unwrap().mode() & 0o777,
+            0o500
+        );
+        fs::set_permissions(vault.join("ro"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            fs::read_to_string(vault.join("ro/a.md")).unwrap(),
+            "before-a"
+        );
+        assert_eq!(
+            fs::read_to_string(vault.join("ro/b.md")).unwrap(),
+            "after-b"
+        );
     }
 
     #[test]

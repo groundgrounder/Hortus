@@ -116,13 +116,20 @@ fn settings_layout_and_session_round_trip_and_preserve_comments() {
     )
     .unwrap();
     store
-        .save_settings(&Settings {
-            font_size: 18.0,
-            default_view: ViewMode::Reading,
-            body_font: None,
-            code_font: None,
-            terminal_font: None,
-        })
+        .save_config(
+            &EditableConfigInput {
+                settings: Settings {
+                    font_size: 18.0,
+                    default_view: ViewMode::Reading,
+                    body_font: None,
+                    code_font: None,
+                    terminal_font: None,
+                },
+                agent_command: None,
+                agent_args: vec![],
+            },
+            None,
+        )
         .unwrap();
     assert_eq!(store.settings().unwrap().font_size, 18.0);
     let text = fs::read_to_string(store.directories.config.join("config.toml")).unwrap();
@@ -143,8 +150,20 @@ fn settings_layout_and_session_round_trip_and_preserve_comments() {
     let expected = store.remember(vault.clone()).unwrap();
     store.remember(vault).unwrap();
     assert_eq!(store.session().unwrap(), expected);
-    assert_eq!(fs::read_dir(&store.directories.config).unwrap().count(), 2);
-    assert_eq!(fs::read_dir(&store.directories.cache).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_dir(&store.directories.config)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != ".config.lock")
+            .count(),
+        2
+    );
+    assert_eq!(
+        fs::read_dir(&store.directories.cache)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != ".session.lock")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -282,13 +301,20 @@ fn simultaneous_directories_use_new_state_and_leave_old_bytes_unchanged() {
     let root = TempDir::new().unwrap();
     let current = store(&root);
     current
-        .save_settings(&Settings {
-            font_size: 20.0,
-            default_view: ViewMode::Reading,
-            body_font: None,
-            code_font: None,
-            terminal_font: None,
-        })
+        .save_config(
+            &EditableConfigInput {
+                settings: Settings {
+                    font_size: 20.0,
+                    default_view: ViewMode::Reading,
+                    body_font: None,
+                    code_font: None,
+                    terminal_font: None,
+                },
+                agent_command: None,
+                agent_args: vec![],
+            },
+            None,
+        )
         .unwrap();
     for name in ["old-config", "old-cache"] {
         fs::create_dir(root.path().join(name)).unwrap();
@@ -398,13 +424,20 @@ fn invalid_layout_or_settings_never_overwrite_good_state() {
     assert_eq!(store.layout().unwrap(), Some(good));
     assert!(
         store
-            .save_settings(&Settings {
-                default_view: ViewMode::Reading,
-                font_size: f64::NAN,
-                body_font: None,
-                code_font: None,
-                terminal_font: None,
-            })
+            .save_config(
+                &EditableConfigInput {
+                    settings: Settings {
+                        default_view: ViewMode::Reading,
+                        font_size: f64::NAN,
+                        body_font: None,
+                        code_font: None,
+                        terminal_font: None,
+                    },
+                    agent_command: None,
+                    agent_args: vec![],
+                },
+                None,
+            )
             .is_err()
     );
     assert_eq!(store.settings().unwrap().font_size, 15.0);
@@ -423,13 +456,20 @@ fn readers_only_observe_complete_atomic_replacements() {
         let writer = scope.spawn(|| {
             for i in 0..40 {
                 store
-                    .save_settings(&Settings {
-                        default_view: ViewMode::Reading,
-                        font_size: 15.0 + f64::from(i % 10),
-                        body_font: None,
-                        code_font: None,
-                        terminal_font: None,
-                    })
+                    .save_config(
+                        &EditableConfigInput {
+                            settings: Settings {
+                                default_view: ViewMode::Reading,
+                                font_size: 15.0 + f64::from(i % 10),
+                                body_font: None,
+                                code_font: None,
+                                terminal_font: None,
+                            },
+                            agent_command: None,
+                            agent_args: vec![],
+                        },
+                        None,
+                    )
                     .unwrap();
             }
         });
@@ -440,7 +480,13 @@ fn readers_only_observe_complete_atomic_replacements() {
         }
         writer.join().unwrap();
     });
-    assert_eq!(fs::read_dir(store.directories.config).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_dir(store.directories.config)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != ".config.lock")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -480,7 +526,13 @@ fn diagram_state_survives_session_saves_and_is_scoped_to_vault_note_and_block() 
         })
         .unwrap();
     assert_eq!(store.session().unwrap().diagrams.len(), 3);
-    assert_eq!(fs::read_dir(&store.directories.cache).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_dir(&store.directories.cache)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != ".session.lock")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -718,14 +770,22 @@ fn agent_template_validates_structure_and_preserves_each_argument() {
     assert!(launch.args[1].contains("[[Note name]]"));
     assert!(launch.args[1].contains(AGENT_GUIDE));
     // 保存设置仍保留注释、未知键与 [agent]。
+    let existing = store.editable_config().unwrap();
     store
-        .save_settings(&Settings {
-            font_size: 16.0,
-            default_view: ViewMode::Editing,
-            body_font: None,
-            code_font: None,
-            terminal_font: None,
-        })
+        .save_config(
+            &EditableConfigInput {
+                settings: Settings {
+                    font_size: 16.0,
+                    default_view: ViewMode::Editing,
+                    body_font: existing.settings.body_font,
+                    code_font: existing.settings.code_font,
+                    terminal_font: existing.settings.terminal_font,
+                },
+                agent_command: existing.agent_command,
+                agent_args: existing.agent_args,
+            },
+            None,
+        )
         .unwrap();
     let saved = fs::read_to_string(store.directories.config.join("config.toml")).unwrap();
     assert!(saved.contains("# keep this comment"), "{saved}");
@@ -1240,7 +1300,17 @@ fn independent_font_validation_and_recovery() {
         &store,
         "# top\ncode_font = 'Mono' # code\nfont_size = 15.0\nbody_font = 'Old' # body\nterminal_font = 'Term'\n",
     );
-    store.save_settings(&input.settings).unwrap();
+    let existing = store.editable_config().unwrap();
+    store
+        .save_config(
+            &EditableConfigInput {
+                settings: existing.settings,
+                agent_command: existing.agent_command,
+                agent_args: existing.agent_args,
+            },
+            None,
+        )
+        .unwrap();
     let loaded = store.settings().unwrap();
     assert_eq!(loaded.body_font.as_deref(), Some("Old"));
     assert_eq!(loaded.code_font.as_deref(), Some("Mono"));

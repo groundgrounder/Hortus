@@ -253,7 +253,7 @@ pub fn expand_external_editor_args(
     end_line: Option<u32>,
     col: Option<u32>,
 ) -> io::Result<Vec<String>> {
-    if file.is_empty() || file.contains('\0') {
+    if file.is_empty() || file.contains('\0') || !std::path::Path::new(file).is_absolute() {
         return Err(io::Error::other("external_editor.invalid_argument"));
     }
     let normalized = validate_external_editor_config(config).map_err(io::Error::other)?;

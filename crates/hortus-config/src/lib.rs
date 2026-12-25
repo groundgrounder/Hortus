@@ -70,7 +70,22 @@ impl Directories {
     pub fn resolve_from_lookup(lookup: impl Fn(&str) -> Option<PathBuf>) -> io::Result<Self> {
         let get = |key: &str| lookup(key).filter(|path| !path.as_os_str().is_empty());
         let home = get("HOME").ok_or_else(|| io::Error::other("config.home_missing"))?;
-        let config = get("HORTUS_CONFIG_DIR").unwrap_or_else(|| home.join(".config/hortus"));
+        let config = get("HORTUS_CONFIG_DIR").unwrap_or_else(|| {
+            let legacy = home.join(".config/hortus");
+            if cfg!(target_os = "macos") {
+                legacy
+            } else if let Some(xdg) = get("XDG_CONFIG_HOME") {
+                let preferred = xdg.join("hortus");
+                // Preserve existing configs stored in the legacy directory until migrated.
+                if !preferred.join("config.toml").exists() && legacy.join("config.toml").exists() {
+                    legacy
+                } else {
+                    preferred
+                }
+            } else {
+                legacy
+            }
+        });
         let cache = get("HORTUS_CACHE_DIR").unwrap_or_else(|| {
             if cfg!(target_os = "macos") {
                 home.join("Library/Caches/Hortus")
@@ -985,8 +1000,6 @@ struct RawAgentProfile {
     command: Option<String>,
     #[serde(default)]
     args: Option<Vec<String>>,
-    #[serde(flatten)]
-    _extensions: RawProfileExtensions,
 }
 
 // Terminal-only callers continue to accept profiles with malformed structured fields.
@@ -1278,28 +1291,6 @@ impl Store {
         Ok(settings)
     }
 
-    pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
-        let _guard = config_write_guard();
-        if invalid_font_size(settings.font_size) {
-            return Err(io::Error::other("config.font_size_invalid"));
-        }
-        let mut document = fs::read_to_string(self.config_path())?
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(io::Error::other)?;
-        // 只改已知设置的值，保留用户注释和未知设置。
-        let mut value = toml_edit::Value::from(settings.font_size);
-        if let Some(old) = document["font_size"].as_value() {
-            *value.decor_mut() = old.decor().clone();
-        }
-        document["font_size"] = toml_edit::Item::Value(value);
-        document["default_view"] = toml_edit::value(match settings.default_view {
-            ViewMode::Reading => "reading",
-            ViewMode::Editing => "editing",
-        });
-        api_agent::strip_api_keys(&mut document);
-        atomic_write(&self.config_path(), document.to_string().as_bytes())
-    }
-
     /// 读取顶层可选 `color_scheme`（`"system"` / `"light"` / `"dark"`，缺省或空白视为 `"system"`）。
     pub fn color_scheme(&self) -> io::Result<String> {
         let raw = self.read_color_scheme()?.unwrap_or_default();
@@ -1340,6 +1331,7 @@ impl Store {
     /// 完整保留用户注释、未知键与既有配置段。
     pub fn save_color_scheme_with_digests(&self, scheme: &str) -> io::Result<(String, String)> {
         let _guard = config_write_guard();
+        let _flock = acquire_file_lock(&self.directories.config, ".config.lock")?;
         let normalized = normalize_color_scheme(scheme)?;
         let bytes = fs::read(self.config_path())?;
         let before_digest = sha256::digest(&bytes);
@@ -1536,6 +1528,10 @@ impl Store {
                             None => diagnostics.push("agent.config_invalid".into()),
                         }
                     }
+                    let has_api_profiles = table
+                        .get("api_profiles")
+                        .and_then(toml_edit::Item::as_array_of_tables)
+                        .is_some_and(|profiles| !profiles.is_empty());
                     if !agent_profiles.is_empty() {
                         agent_configured = true;
                         let active = agent_default_profile
@@ -1551,6 +1547,8 @@ impl Store {
                                 agent_default_profile = Some(active.id.clone());
                             }
                         }
+                    } else if has_api_profiles {
+                        agent_configured = true;
                     } else {
                         // 只有 command/args 组成启动模板；其它 [agent] 子键不算已配置。
                         agent_configured = agent_command.is_some() || !agent_args.is_empty();
@@ -1632,6 +1630,7 @@ impl Store {
         expected_digest: Option<&str>,
     ) -> io::Result<EditableConfig> {
         let _guard = config_write_guard();
+        let _flock = acquire_file_lock(&self.directories.config, ".config.lock")?;
         let path = self.config_path();
         let bytes = fs::read(&path)?;
         if let Some(expected) = expected_digest
@@ -1678,6 +1677,7 @@ impl Store {
         expected_digest: Option<&str>,
     ) -> io::Result<EditableConfig> {
         let _guard = config_write_guard();
+        let _flock = acquire_file_lock(&self.directories.config, ".config.lock")?;
         let path = self.config_path();
         let bytes = fs::read(&path)?;
         if let Some(expected) = expected_digest
@@ -1718,12 +1718,14 @@ impl Store {
             }
             validate_agent_command(&command, &profile.args, profile.adapter.is_none())
                 .map_err(io::Error::other)?;
-            normalized_profiles.push(AgentProfile {
+            let mut normalized = AgentProfile {
                 id,
                 name,
                 command,
                 ..profile.clone()
-            });
+            };
+            validate_cli_profile_extensions(&mut normalized)?;
+            normalized_profiles.push(normalized);
         }
 
         let command = input
@@ -1759,6 +1761,11 @@ impl Store {
                 return Err(io::Error::other("agent.profile_invalid"));
             }
             api_agent::update_api_profiles(&mut document, &profiles)?;
+        } else if let Some(default_id) = explicit_default
+            && !seen_ids.contains(default_id)
+            && !api_agent::has_api_profile(&document, default_id)
+        {
+            return Err(io::Error::other("agent.profile_invalid"));
         }
         let selected_api = if api_profiles.is_some() || explicit_default.is_some() {
             explicit_default.filter(|id| api_agent::has_api_profile(&document, id))
@@ -2097,8 +2104,10 @@ impl Store {
         }
     }
 
-    /// 应用级单一写入者提交完整窗口快照；图状态由同一 Store 锁保护并保留。
+    /// 应用级单一写入者提交完整窗口快照；图状态由进程内与跨进程锁保护并保留。
     pub fn save_windows(&self, snapshot: SessionState) -> io::Result<()> {
+        let _guard = session_write_guard();
+        let _flock = acquire_file_lock(&self.directories.cache, ".session.lock")?;
         let mut state = match self.session() {
             Ok(state) => state,
             Err(error) if error.kind() == io::ErrorKind::Other => SessionState::default(),
@@ -2116,6 +2125,8 @@ impl Store {
     }
 
     pub fn clear_recent(&self) -> io::Result<()> {
+        let _guard = session_write_guard();
+        let _flock = acquire_file_lock(&self.directories.cache, ".session.lock")?;
         let mut state = match self.session() {
             Ok(state) => state,
             Err(error) if error.kind() == io::ErrorKind::Other => SessionState::default(),
@@ -2129,6 +2140,8 @@ impl Store {
     }
 
     pub fn remember(&self, state: VaultState) -> io::Result<SessionState> {
+        let _guard = session_write_guard();
+        let _flock = acquire_file_lock(&self.directories.cache, ".session.lock")?;
         let mut session = self.session()?;
         session.last_vault = Some(state.path.clone());
         session.recent.retain(|v| v.path != state.path);
@@ -2140,6 +2153,8 @@ impl Store {
 
     /// 折叠状态与专注视图状态写同一条目；调用方只提交自己负责的字段。
     pub fn remember_diagram(&self, state: DiagramState) -> io::Result<()> {
+        let _guard = session_write_guard();
+        let _flock = acquire_file_lock(&self.directories.cache, ".session.lock")?;
         let mut session = self.session()?;
         let existing = session
             .diagrams
@@ -2179,6 +2194,8 @@ impl Store {
         if old_path == new_path {
             return Ok(());
         }
+        let _guard = session_write_guard();
+        let _flock = acquire_file_lock(&self.directories.cache, ".session.lock")?;
         let mut session = self.session()?;
         let original = session.diagrams.clone();
         let prefix = directory.then(|| format!("{old_path}/"));
@@ -2225,6 +2242,8 @@ impl Store {
 
     /// 笔记或文件夹进入废纸篓后清理图缓存：同时删除文件夹前缀下的全部条目。
     pub fn remove_diagram_state(&self, vault: &str, path: &str, directory: bool) -> io::Result<()> {
+        let _guard = session_write_guard();
+        let _flock = acquire_file_lock(&self.directories.cache, ".session.lock")?;
         let mut session = self.session()?;
         let prefix = directory.then(|| format!("{path}/"));
         let before = session.diagrams.len();
@@ -2253,6 +2272,8 @@ impl Store {
         offset_x: Option<f64>,
         offset_y: Option<f64>,
     ) -> io::Result<()> {
+        let _guard = session_write_guard();
+        let _flock = acquire_file_lock(&self.directories.cache, ".session.lock")?;
         let mut session = self.session()?;
         let existing = session
             .diagrams
@@ -2511,9 +2532,77 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     toml_edit::de::from_str(&fs::read_to_string(path)?).map_err(io::Error::other)
 }
 
+fn validate_cli_profile_extensions(profile: &mut AgentProfile) -> io::Result<()> {
+    if let Some(adapter) = &profile.adapter {
+        let trimmed = adapter.trim();
+        if !matches!(trimmed, "acp" | "codex") {
+            return Err(io::Error::other("agent.adapter_invalid"));
+        }
+        profile.adapter = Some(trimmed.to_owned());
+    }
+    if let Some(home_mode) = &profile.home_mode {
+        let trimmed = home_mode.trim();
+        if trimmed != "native" {
+            return Err(io::Error::other("agent.home_mode_invalid"));
+        }
+        profile.home_mode = Some(trimmed.to_owned());
+    }
+    if let Some(proxy) = &mut profile.proxy {
+        api_agent::validate_proxy(proxy)?;
+    }
+    for (key, value) in &profile.env {
+        if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
+            return Err(io::Error::other("agent.env_invalid"));
+        }
+    }
+    for key in &profile.env_unset {
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return Err(io::Error::other("agent.env_unset_invalid"));
+        }
+    }
+    Ok(())
+}
+
 fn config_write_guard() -> std::sync::MutexGuard<'static, ()> {
     static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     WRITES.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn session_write_guard() -> std::sync::MutexGuard<'static, ()> {
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITES.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn acquire_file_lock(directory: &Path, name: &str) -> io::Result<fs::File> {
+    fs::create_dir_all(directory)?;
+    let path = directory.join(name);
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    #[cfg(target_os = "android")]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            // The borrowed File keeps the descriptor open for the call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(file);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        file.lock()?;
+        Ok(file)
+    }
 }
 
 fn write_toml(path: &Path, value: &impl Serialize) -> io::Result<()> {
@@ -2522,14 +2611,29 @@ fn write_toml(path: &Path, value: &impl Serialize) -> io::Result<()> {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let resolved = fs::canonicalize(path)?;
+            if fs::metadata(&resolved)?.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "config.symlink_target_readonly",
+                ));
+            }
+            // Write atomically in the symlink target's directory so NixOS/Home Manager links survive.
+            resolved
+        }
+        Ok(_) | Err(_) => path.to_path_buf(),
+    };
+    let parent = target
         .parent()
         .ok_or_else(|| io::Error::other("config.path_invalid"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(io::Error::other)?;
-    fs::File::open(parent)?.sync_all()
+    temporary.persist(&target).map_err(io::Error::other)?;
+    let _ = fs::File::open(parent).and_then(|file| file.sync_all());
+    Ok(())
 }
 
 const RETAINED_LAUNCH_GUIDES: usize = 32;
@@ -3778,5 +3882,82 @@ font_size = 17.0
             terminal_ok.executable.as_deref(),
             Some(resolved(&tool).as_str())
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn xdg_config_home_prefers_xdg_and_falls_back_to_existing_legacy_config() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let xdg = root.path().join("xdg");
+        let legacy_dir = home.join(".config/hortus");
+        let xdg_dir = xdg.join("hortus");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::create_dir_all(&xdg_dir).unwrap();
+        let lookup = |key: &str| match key {
+            "HOME" => Some(home.clone()),
+            "XDG_CONFIG_HOME" => Some(xdg.clone()),
+            _ => None,
+        };
+        // Neither has config.toml: prefer XDG_CONFIG_HOME/hortus.
+        assert_eq!(
+            Directories::resolve_from_lookup(lookup).unwrap().config,
+            xdg_dir
+        );
+        // Legacy has config.toml and XDG does not: fall back to legacy.
+        fs::write(legacy_dir.join("config.toml"), DEFAULT_CONFIG).unwrap();
+        assert_eq!(
+            Directories::resolve_from_lookup(lookup).unwrap().config,
+            legacy_dir
+        );
+        // Both have config.toml: prefer XDG_CONFIG_HOME/hortus.
+        fs::write(xdg_dir.join("config.toml"), DEFAULT_CONFIG).unwrap();
+        assert_eq!(
+            Directories::resolve_from_lookup(lookup).unwrap().config,
+            xdg_dir
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_writable_symlink_and_rejects_readonly_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real.toml");
+        let link = root.path().join("config.toml");
+        fs::write(&real, b"old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        atomic_write(&link, b"new").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&real).unwrap(), b"new");
+
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o444)).unwrap();
+        let err = atomic_write(&link, b"blocked").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&real).unwrap(), b"new");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn external_editor_rejects_relative_or_flag_like_paths() {
+        let cfg = ExternalEditorConfig {
+            preset: None,
+            command: Some("/usr/bin/true".into()),
+            args: vec!["{file}".into()],
+        };
+        assert!(expand_external_editor_args(&cfg, "-flag.md", None, None, None).is_err());
+        assert!(expand_external_editor_args(&cfg, "relative.md", None, None, None).is_err());
+        assert!(expand_external_editor_args(&cfg, "/abs/note.md", None, None, None).is_ok());
     }
 }

@@ -115,9 +115,11 @@ pub(crate) static TEST_AFTER_ENTRY: std::sync::Mutex<Option<fn(&Path)>> =
     std::sync::Mutex::new(None);
 
 fn ensure_readable(path: &Path) -> io::Result<()> {
-    match fs::File::open(path) {
+    match crate::digest::open_read(path) {
         Ok(file) => {
-            drop(file);
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("history.unsupported_entry"));
+            }
             Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
@@ -183,7 +185,10 @@ pub fn create(
     // 检查用开关：强制走完整复制，覆盖不支持 clonefile 的文件系统。
     #[cfg(debug_assertions)]
     test_gate();
+    #[cfg(any(test, debug_assertions))]
     let force_copy = std::env::var_os("HORTUS_HISTORY_COPY").is_some_and(|value| value == "copy");
+    #[cfg(not(any(test, debug_assertions)))]
+    let force_copy = false;
     let mut stats = super::SnapshotStats::default();
     for entry in &first {
         check_cancel(cancel)?;
@@ -248,7 +253,14 @@ pub fn create(
     let entries = first.iter().map(Entry::manifest).collect();
     let data = serde_json::to_vec_pretty(&entries).map_err(io::Error::other)?;
     super::atomic_write(manifest, &data)?;
-    stats.method = if stats.copied == 0 {
+    stats.method = if stats.copied == 0 && stats.cloned == 0 {
+        if cfg!(target_os = "macos") {
+            "clonefile"
+        } else {
+            "copy"
+        }
+        .into()
+    } else if stats.copied == 0 {
         "clonefile".into()
     } else if stats.cloned == 0 {
         "copy".into()

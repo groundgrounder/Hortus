@@ -5,13 +5,13 @@
 //! 不依赖时间戳：大小不同直接视为内容变化，大小相同也读取字节比较。
 //! 列表只统计改动，逐行 diff 与内容详情在选中条目时按需计算。
 use crate::HistoryStore;
-use crate::digest::state_digest;
+use crate::digest::{open_read, state_digest};
 use crate::snapshot::ManifestEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -560,9 +560,12 @@ fn pair_renames(
     let mut deleted: Vec<ManifestEntry> = Vec::new();
     let mut added: Vec<ManifestEntry> = Vec::new();
     for entry in entries.iter() {
+        let Some(metadata) = entry.before.as_ref().or(entry.after.as_ref()) else {
+            continue;
+        };
         match entry.change {
-            ChangeKind::Deleted => deleted.push(manifest_from_review(entry)),
-            ChangeKind::Added => added.push(manifest_from_review(entry)),
+            ChangeKind::Deleted => deleted.push(manifest_from_review(entry, metadata)),
+            ChangeKind::Added => added.push(manifest_from_review(entry, metadata)),
             _ => {}
         }
     }
@@ -621,12 +624,7 @@ fn pair_renames(
     Ok(())
 }
 
-fn manifest_from_review(entry: &ReviewEntry) -> ManifestEntry {
-    let metadata = entry
-        .before
-        .as_ref()
-        .or(entry.after.as_ref())
-        .expect("change entry has metadata");
+fn manifest_from_review(entry: &ReviewEntry, metadata: &EntryMetadata) -> ManifestEntry {
     ManifestEntry {
         path: entry
             .old_path
@@ -973,13 +971,6 @@ pub(crate) fn kind_name(metadata: &fs::Metadata) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-fn open_read(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
 }
 
 fn read_text(

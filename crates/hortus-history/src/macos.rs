@@ -28,6 +28,7 @@ const AT_FDCWD: c_int = -2;
 const AT_SYMLINK_NOFOLLOW: c_int = 0x0020;
 const ACL_TYPE_EXTENDED: c_int = 0x100;
 const ATTR_CMN_CRTIME: u32 = 0x200;
+const CLONE_NOFOLLOW: c_int = 0x0001;
 const XATTR_NOFOLLOW: c_int = 0x0001;
 
 // 阻止修改文件自身元数据的用户/系统标志；复制阶段临时清除，最后按源恢复。
@@ -146,7 +147,7 @@ pub(super) fn copy_file(
     let result = if force_copy {
         -1
     } else {
-        unsafe { clonefile(from.as_ptr(), to.as_ptr(), 0) }
+        unsafe { clonefile(from.as_ptr(), to.as_ptr(), CLONE_NOFOLLOW) }
     };
     if result == 0 {
         // clonefile 已复制数据与元数据；再核验一遍，避免文件系统差异。
@@ -185,7 +186,7 @@ pub(super) fn copy_symlink(source: &Path, destination: &Path) -> io::Result<()> 
 
 pub(super) fn apply_directory_metadata(source: &Path, destination: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(source)?;
-    let directory = Descriptor::open(destination, O_RDONLY | O_DIRECTORY, 0)?;
+    let directory = Descriptor::open(destination, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0)?;
     copy_ownership(directory.0, &metadata, destination)?;
     // 扩展属性与 ACL 需要目录仍可写；最终权限最后恢复。
     copy_xattrs(source, destination, false)?;
@@ -296,7 +297,7 @@ fn apply_birthtime(fd: RawFd, metadata: &fs::Metadata) -> io::Result<()> {
 
 fn copy_acl(source: &Path, destination: &Path) -> io::Result<()> {
     let from = Descriptor::open(source, O_RDONLY | O_NOFOLLOW, 0)?;
-    let to = Descriptor::open(destination, O_RDONLY, 0)?;
+    let to = Descriptor::open(destination, O_RDONLY | O_NOFOLLOW, 0)?;
     let mut acl = unsafe { acl_get_fd_np(from.0, ACL_TYPE_EXTENDED) };
     if acl.is_null() {
         let error = io::Error::last_os_error();
@@ -316,11 +317,11 @@ fn copy_acl(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 /// 复制全部扩展属性并逐项核验；`com.apple.provenance` 由系统管理，跳过逐字校验。
-fn copy_xattrs(source: &Path, destination: &Path, symlink: bool) -> io::Result<()> {
+fn copy_xattrs(source: &Path, destination: &Path, _symlink: bool) -> io::Result<()> {
     let from = c_path(source)?;
     let to = c_path(destination)?;
-    // macOS 用同一个调用加 XATTR_NOFOLLOW 读取链接自身，而不是库外目标。
-    let options = if symlink { XATTR_NOFOLLOW } else { 0 };
+    // Always avoid following symlinks when inspecting or restoring xattrs.
+    let options = XATTR_NOFOLLOW;
     let list =
         |names: *mut c_char, size: usize| unsafe { listxattr(from.as_ptr(), names, size, options) };
     let size = list(std::ptr::null_mut(), 0);

@@ -393,7 +393,7 @@ impl Vault {
 
     /// 阻塞到有批次或关闭；空数组表示已关闭，调用方应退出等待线程。
     pub fn wait_for_batches(&self) -> Vec<Batch> {
-        let batches = self.batches.lock().unwrap();
+        let batches = lock(&self.batches);
         if self.stop.load(Ordering::Acquire) {
             return vec![];
         }
@@ -408,27 +408,34 @@ impl Vault {
 
     /// 返回与编辑器相同的正文投影：去除 BOM、CRLF 统一为 LF，无效 UTF-8 以替换符表示。
     pub fn read_note(&self, relative: &str) -> io::Result<String> {
+        use std::io::Read;
+        let absolute = resolve_inside(&self.root, relative)?;
         let path = Path::new(relative);
-        if !allowed(path) {
-            return Err(io::Error::other("vault.invalid_path"));
-        }
-        let absolute = self.root.join(path);
-        let resolved = fs::canonicalize(&absolute)?;
-        if !resolved.starts_with(&self.root) {
+        let file = open_regular_nofollow(&absolute)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(io::Error::other("vault.outside_root"));
         }
-        let metadata = fs::symlink_metadata(&absolute)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(io::Error::other("vault.outside_root"));
-        }
-        if is_plain_text(path) && metadata.len() > PLAIN_TEXT_MAX_BYTES {
+        let plain = is_plain_text(path);
+        if plain && metadata.len() > PLAIN_TEXT_MAX_BYTES {
             return Err(io::Error::other("vault.file_too_large"));
         }
         if !matches!(entry(&self.root, &absolute)?, Some(e) if !e.directory) {
             return Err(io::Error::other("vault.outside_root"));
         }
+        let mut bytes = Vec::new();
+        if plain {
+            file.take(PLAIN_TEXT_MAX_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > PLAIN_TEXT_MAX_BYTES {
+                return Err(io::Error::other("vault.file_too_large"));
+            }
+        } else {
+            let mut file = file;
+            file.read_to_end(&mut bytes)?;
+        }
         // 搜索索引必须和 DocumentSession 看到同一份正文，否则 UTF-16 范围会偏移。
-        Ok(note::Format::decode(&fs::read(resolved)?).1)
+        Ok(note::Format::decode(&bytes).1)
     }
 
     /// 库内新建笔记：无受支持扩展名时自动补 `.md`；独占创建绝不覆盖既有文件，
@@ -506,11 +513,12 @@ impl Vault {
             .parent()
             .ok_or_else(|| io::Error::other("vault.invalid_path"))?;
         let target = parent.join(&new_name);
+        let mut same_inode = false;
         if let Ok(target_meta) = fs::symlink_metadata(&target) {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let same_inode = target_meta.dev() == source_meta.dev()
+                same_inode = target_meta.dev() == source_meta.dev()
                     && target_meta.ino() == source_meta.ino();
                 if !same_inode {
                     return Err(io::Error::other("vault.already_exists"));
@@ -522,7 +530,12 @@ impl Vault {
             }
         }
         // 同目录整棵原子重命名：非空文件夹连同子项一起移动，不丢失内容。
-        fs::rename(&source, &target)?;
+        // 非同 inode 时优先使用 RENAME_NOREPLACE / RENAME_EXCL，避免并发覆盖。
+        if same_inode {
+            fs::rename(&source, &target)?;
+        } else {
+            rename_noreplace(&source, &target)?;
+        }
         entry(&self.root, &target)?.ok_or_else(|| io::Error::other("vault.scan_failed"))
     }
 
@@ -547,9 +560,97 @@ impl Vault {
         self.stop.store(true, Ordering::Release);
         // 文件监听器还持有发送端，必须显式唤醒正在阻塞或去抖的工作线程。
         let _ = self.events.send(WorkerEvent::Stop);
-        if let Some(worker) = self.worker.lock().unwrap().take() {
+        if let Some(worker) = lock(&self.worker).take() {
             let _ = worker.join();
         }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(path).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return io::Error::other("vault.symlink_unsupported");
+        }
+        error
+    })
+}
+
+fn rename_noreplace(source: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let source_c = CString::new(source.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("vault.invalid_path"))?;
+        let target_c = CString::new(target.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("vault.invalid_path"))?;
+        // SAFETY: both paths are live nul-terminated C strings.
+        let status =
+            unsafe { libc::renamex_np(source_c.as_ptr(), target_c.as_ptr(), libc::RENAME_EXCL) };
+        if status == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EEXIST) {
+            return Err(io::Error::other("vault.already_exists"));
+        }
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS | libc::ENOTSUP | libc::EINVAL)
+        ) {
+            return fs::rename(source, target);
+        }
+        Err(error)
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let source_c = CString::new(source.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("vault.invalid_path"))?;
+        let target_c = CString::new(target.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("vault.invalid_path"))?;
+        // SAFETY: both paths are live nul-terminated C strings.
+        let status = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                source_c.as_ptr(),
+                libc::AT_FDCWD,
+                target_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if status == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EEXIST) {
+            return Err(io::Error::other("vault.already_exists"));
+        }
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
+        ) {
+            return fs::rename(source, target);
+        }
+        Err(error)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+    {
+        fs::rename(source, target)
     }
 }
 
@@ -671,9 +772,20 @@ fn run(
                     .strip_prefix(&root)
                     .ok()
                     .map(|relative| relative.to_string_lossy().into_owned())
-                    && known.remove(&key).is_some()
                 {
-                    batch.removed.push(key);
+                    let prefix = format!("{key}/");
+                    let stale: Vec<String> = known
+                        .keys()
+                        .filter(|existing| {
+                            existing.as_str() == key || existing.starts_with(&prefix)
+                        })
+                        .cloned()
+                        .collect();
+                    for stale_key in stale {
+                        if known.remove(&stale_key).is_some() {
+                            batch.removed.push(stale_key);
+                        }
+                    }
                 }
             }
         }
@@ -802,4 +914,53 @@ fn refresh(
             .then_with(|| b.directory.cmp(&a.directory))
             .then_with(|| compare_names(&a.name, &b.name))
     });
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_note_rejects_intermediate_symlink_directory_pointing_into_hidden_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".obsidian")).unwrap();
+        fs::write(dir.path().join(".obsidian/secret.md"), "secret").unwrap();
+        std::os::unix::fs::symlink(dir.path().join(".obsidian"), dir.path().join("link")).unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let err = vault.read_note("link/secret.md").unwrap_err();
+        assert_eq!(err.to_string(), "vault.symlink_unsupported");
+        vault.close();
+    }
+
+    #[test]
+    fn atomic_replace_respects_explicit_mode_and_rejects_leaf_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let temp = dir.path().join("temp");
+        fs::create_dir(&vault).unwrap();
+        fs::create_dir(&temp).unwrap();
+        let target = vault.join("note.md");
+        fs::write(&target, b"old").unwrap();
+        let baseline = note::read(&target).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        note::atomic_replace(
+            &target,
+            b"restored",
+            baseline.as_ref(),
+            &temp,
+            &vault,
+            Some(fs::Permissions::from_mode(0o600)),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let link = vault.join("link.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(note::atomic_replace(&link, b"bad", None, &temp, &vault, None).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"restored");
+    }
 }

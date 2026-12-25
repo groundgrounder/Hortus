@@ -194,7 +194,7 @@ impl Sha256 {
 pub(crate) fn open_read(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
 }
 
@@ -247,8 +247,15 @@ pub(crate) fn state_digest(root: &Path, relative: &str) -> io::Result<Option<Str
     hash.update(&prefix(kind, mode));
     match kind {
         "file" => {
-            hash.update(&metadata.size().to_le_bytes());
             let mut file = open_read(&path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::other("history.unsupported_entry"));
+            }
+            let mode = meta.mode() & 0o7777;
+            let mut hash = Sha256::new();
+            hash.update(&prefix(kind, mode));
+            hash.update(&meta.size().to_le_bytes());
             let mut buffer = vec![0u8; 64 * 1024];
             loop {
                 let read = file.read(&mut buffer)?;
@@ -257,10 +264,12 @@ pub(crate) fn state_digest(root: &Path, relative: &str) -> io::Result<Option<Str
                 }
                 hash.update(&buffer[..read]);
             }
+            return Ok(Some(format!("sha256:{}", hash.finish())));
         }
         "symlink" => {
+            use std::os::unix::ffi::OsStrExt;
             let target = fs::read_link(&path)?;
-            hash.update(target.to_string_lossy().as_bytes());
+            hash.update(target.as_os_str().as_bytes());
         }
         "directory" => {}
         _ => unreachable!(),

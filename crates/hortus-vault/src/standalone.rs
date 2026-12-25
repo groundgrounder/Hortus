@@ -28,6 +28,10 @@ pub struct StandaloneFileWatcher {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 impl StandaloneFileWatcher {
     pub fn open(path: &Path) -> io::Result<Self> {
         let target = resolve_standalone_path(path)?;
@@ -79,25 +83,23 @@ impl StandaloneFileWatcher {
     }
 
     pub fn canonical_path(&self) -> PathBuf {
-        self.notification.0.lock().unwrap().canonical_path.clone()
+        lock(&self.notification.0).canonical_path.clone()
     }
 
     pub fn wait_for_change(&self) -> bool {
-        let (lock, ready) = &*self.notification;
+        let (state_lock, ready) = &*self.notification;
         let mut signal = ready
-            .wait_while(lock.lock().unwrap(), |signal| {
-                !signal.closed && !signal.changed
-            })
-            .unwrap();
+            .wait_while(lock(state_lock), |signal| !signal.closed && !signal.changed)
+            .unwrap_or_else(|error| error.into_inner());
         !signal.closed && std::mem::take(&mut signal.changed)
     }
 
     pub fn close(&self) {
-        let (lock, ready) = &*self.notification;
-        lock.lock().unwrap().closed = true;
+        let (state_lock, ready) = &*self.notification;
+        lock(state_lock).closed = true;
         ready.notify_all();
         let _ = self.events.send(Message::Stop);
-        if let Some(worker) = self.worker.lock().unwrap().take() {
+        if let Some(worker) = lock(&self.worker).take() {
             let _ = worker.join();
         }
     }
@@ -117,9 +119,9 @@ fn run(
     mut target: PathBuf,
 ) {
     let display_parent = display_entry.parent().unwrap();
-    let (lock, ready) = &*notification;
+    let (state_lock, ready) = &*notification;
     let mut pending: Option<(Instant, Instant)> = None;
-    while !lock.lock().unwrap().closed {
+    while !lock(state_lock).closed {
         let message = match pending {
             Some((first, last)) => {
                 let deadline = (last + QUIET).min(first + MAX_DELAY);
@@ -141,7 +143,7 @@ fn run(
                             target = current.canonical_path;
                         }
                     }
-                    let mut signal = lock.lock().unwrap();
+                    let mut signal = lock(state_lock);
                     signal.canonical_path.clone_from(&target);
                     signal.changed = true;
                     ready.notify_one();
@@ -174,6 +176,6 @@ fn run(
             Message::Stop => break,
         }
     }
-    lock.lock().unwrap().closed = true;
+    lock(state_lock).closed = true;
     ready.notify_all();
 }

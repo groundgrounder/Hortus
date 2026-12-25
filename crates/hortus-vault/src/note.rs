@@ -235,40 +235,72 @@ pub fn atomic_replace(
             .into());
         }
     }
-    if path.exists() && !writable(path) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "note.not_writable").into());
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::other("note.symlink").into());
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::other("note.not_file").into());
+        }
+        Ok(_) => {
+            if !writable(path) {
+                return Err(
+                    io::Error::new(io::ErrorKind::PermissionDenied, "note.not_writable").into(),
+                );
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     #[cfg(target_os = "android")]
     let shared_staging_allowed = android_cache_to_shared_vault(&temporary, &vault);
     let mut staged = tempfile::NamedTempFile::new_in(temporary)?;
     staged.write_all(bytes)?;
-    #[cfg(target_os = "macos")]
-    let mut cleanup = macos::StagingCleanup::new(staged.as_file());
-    #[cfg(target_os = "macos")]
-    let copied_metadata = if baseline.is_some() {
-        match fs::File::open(path) {
-            Ok(source) => {
-                macos::copy_metadata(&source, staged.as_file())?;
-                true
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    let source_file = if baseline.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(source) => Some(source),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(io::Error::other("note.symlink").into());
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         }
     } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let mut cleanup = macos::StagingCleanup::new(staged.as_file());
+    #[cfg(target_os = "macos")]
+    let copied_metadata = if let Some(source) = source_file.as_ref() {
+        macos::copy_metadata(source, staged.as_file())?;
+        true
+    } else {
         false
     };
-    if let Some(permissions) = fs::metadata(path)
-        .ok()
-        .map(|m| m.permissions())
-        .or(permissions)
-    {
-        // macOS 已连同 ACL 复制当前权限；再次 chmod 可能改变 ACL 的有效权限。
+    let effective_permissions = permissions.clone().or_else(|| {
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink())
+            .map(|m| m.permissions())
+    });
+    if let Some(target_permissions) = effective_permissions {
+        // macOS 已连同 ACL 复制当前权限；仅在未复制元数据或调用方显式指定权限时 chmod。
         #[cfg(target_os = "macos")]
-        if !copied_metadata {
-            staged.as_file().set_permissions(permissions)?;
+        if !copied_metadata || permissions.is_some() {
+            staged.as_file().set_permissions(target_permissions)?;
         }
         #[cfg(not(target_os = "macos"))]
-        staged.as_file().set_permissions(permissions)?;
+        staged.as_file().set_permissions(target_permissions)?;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(source) = source_file.as_ref() {
+        copy_access_acl(source, staged.as_file())?;
     }
     staged.as_file().sync_all()?;
     let current = read(path)?;
@@ -294,7 +326,14 @@ pub fn atomic_replace(
                         .parent()
                         .ok_or_else(|| io::Error::other("note.missing_parent"))?,
                 )?;
-            return atomic_replace(path, bytes, baseline, replacement.path(), &vault, None);
+            return atomic_replace(
+                path,
+                bytes,
+                baseline,
+                replacement.path(),
+                &vault,
+                permissions,
+            );
         }
         #[cfg(not(target_os = "android"))]
         fs::rename(staged.path(), path)?;

@@ -44,7 +44,8 @@ pub fn trim_transcript_json(json: &str, max_bytes: usize) -> io::Result<(String,
                 };
                 let end = original.floor_char_boundary(RETAINED_TEXT_BYTES);
                 let shortened = Value::String(format!("{}…", &original[..end]));
-                size -= encoded_len(text)? - encoded_len(&shortened)?;
+                let delta = encoded_len(text)?.saturating_sub(encoded_len(&shortened)?);
+                size = size.saturating_sub(delta);
                 *text = shortened;
             }
         }
@@ -52,7 +53,8 @@ pub fn trim_transcript_json(json: &str, max_bytes: usize) -> io::Result<(String,
 
     let mut discard = 0;
     while size > max_bytes && discard < items.len() {
-        size -= encoded_len(&items[discard])? + usize::from(discard + 1 < items.len());
+        size = size
+            .saturating_sub(encoded_len(&items[discard])? + usize::from(discard + 1 < items.len()));
         discard += 1;
     }
     if size > max_bytes {
