@@ -476,10 +476,21 @@ enum MacTypography {
 
         if contentLength == 0 {
             let updated = NSMutableAttributedString(attributedString: source)
-            let emptyFont = AppFonts.bodyFont(family: styling.bodyFontFamily, size: fontSize)
-            updated.addAttributes([.font: emptyFont, .paragraphStyle: NSParagraphStyle.default],
-                                  range: NSRange(location: 0, length: updated.length))
+            if sourceMode {
+                let emptyFont = AppFonts.codeFont(family: styling.codeFontFamily, size: fontSize)
+                updated.addAttributes([
+                    .font: emptyFont,
+                    .paragraphStyle: PlainTextStyling.paragraphStyle(fontSize: fontSize),
+                ], range: NSRange(location: 0, length: updated.length))
+            } else {
+                let emptyFont = AppFonts.bodyFont(family: styling.bodyFontFamily, size: fontSize)
+                updated.addAttributes([.font: emptyFont, .paragraphStyle: NSParagraphStyle.default],
+                                      range: NSRange(location: 0, length: updated.length))
+            }
             return updated
+        }
+        if sourceMode {
+            return source
         }
 
         var paragraphMask: UInt32 = 0
@@ -933,12 +944,14 @@ final class SourceStyling {
     private(set) var calloutBlocks: [CalloutBlockDescriptor] = []
     private let syntaxCache = CodeSyntaxCache()
     private var attributes: [UInt32: [NSAttributedString.Key: Any]] = [:]
+    private var sourceAttributes: [UInt32: [NSAttributedString.Key: Any]] = [:]
     private var fontSize = 0.0
     private(set) var bodyFontFamily: String?
     private(set) var codeFontFamily: String?
     private var dark = false
     private var contrast = false
     private(set) var isReading = false
+    private(set) var isSourceMode = false
     /// 侧栏零水平内边距场景（如 Agent 富文本消息）将顶层代码块卡片齐平于列宽 `[0, noticeWidth]` 并内缩正文，避免卡片边缘外溢裁切。
     var flushCodeBlockCards = false
     private var typographyRevision: UInt64?
@@ -971,12 +984,18 @@ final class SourceStyling {
         plainTextCachedPath = nil; plainTextCachedText = nil
         plainTextSpans = []; plainTextDegraded = false; plainTextDirtyRange = nil
         runs = []; codeBlocks = []; calloutBlocks = []; syntaxCache.clear()
-        attributes = [:]; bodyFontFamily = nil; codeFontFamily = nil
+        attributes = [:]; sourceAttributes = [:]; bodyFontFamily = nil; codeFontFamily = nil
+        isSourceMode = false
         revision = .max; force = true; requiresFullInvalidation = true; again = false; pending = false
         openedAt = ProcessInfo.processInfo.systemUptime
         openMilliseconds = 0
         openDisplayedAt = 0
         openPhases = [:]
+    }
+
+    func setSourceMode(_ enabled: Bool) {
+        guard isSourceMode != enabled else { return }
+        isSourceMode = enabled
     }
 
     func invalidateTypography() {
@@ -1286,14 +1305,21 @@ final class SourceStyling {
         let resolvedBody = bodyFont ?? view.bodyFontFamily
         let resolvedCode = codeFont ?? view.codeFontFamily
         if fontSize != size || bodyFontFamily != resolvedBody || codeFontFamily != resolvedCode
-            || self.dark != dark || self.contrast != contrast || isReading != view.isReading {
+            || self.dark != dark || self.contrast != contrast || isReading != view.isReading
+            || isSourceMode != view.sourceMode {
+            let metricsChanged = fontSize != size || bodyFontFamily != resolvedBody || codeFontFamily != resolvedCode
+                || self.dark != dark || self.contrast != contrast
             fontSize = size
             bodyFontFamily = resolvedBody
             codeFontFamily = resolvedCode
             self.dark = dark
             self.contrast = contrast
             isReading = view.isReading
-            attributes = [:]
+            isSourceMode = view.sourceMode
+            if metricsChanged {
+                attributes = [:]
+                sourceAttributes = [:]
+            }
             self.force = true
             requiresFullInvalidation = true
         }
@@ -1735,7 +1761,8 @@ final class SourceStyling {
             #endif
             return true
         }
-        let base = style(view.isMermaidDocument ? SourceStyleMask.codeBlock.rawValue : 0)
+        isSourceMode = view.sourceMode
+        let base = style(view.isMermaidDocument ? SourceStyleMask.codeBlock.rawValue : 0, sourceMode: view.sourceMode)
         view.sourceTypingAttributes = base; view.defaultParagraphStyle = base[.paragraphStyle] as? NSParagraphStyle
         view.typingAttributes = base
         if storage.length == 0 { runs = []; return false }
@@ -1909,7 +1936,7 @@ final class SourceStyling {
             }
         }
         func styledAttributes(for maskValue: UInt32, at location: Int) -> [NSAttributedString.Key: Any] {
-            var attrs = style(maskValue)
+            var attrs = style(maskValue, sourceMode: view.sourceMode)
             let m = SourceStyleMask(rawValue: maskValue)
             if m.contains(.calloutTitle) && !view.sourceMode {
                 let kind = calloutDescriptor(at: location)?.kind ?? .note
@@ -1930,7 +1957,7 @@ final class SourceStyling {
             }
             return attrs
         }
-        apply(style(codeMask), range)
+        apply(style(codeMask, sourceMode: view.sourceMode), range)
         let paraNS = result.string as NSString
         overlapping(range) { run, intersection in
             apply(styledAttributes(for: run.mask | codeMask, at: intersection.location), intersection)
@@ -2043,12 +2070,45 @@ final class SourceStyling {
         codeFontFamily = codeFont
         self.contrast = contrast
         isReading = true
+        isSourceMode = false
         attributes = [:]
+        sourceAttributes = [:]
         requiresFullInvalidation = true
         runs = zip(next, next.dropFirst()).allSatisfy { pair in pair.0.start <= pair.1.start }
             ? next : next.sorted { $0.start < $1.start }
     }
-    func style(_ mask: UInt32) -> [NSAttributedString.Key: Any] {
+    func style(_ mask: UInt32, sourceMode: Bool? = nil) -> [NSAttributedString.Key: Any] {
+        let useSourceMode = sourceMode ?? isSourceMode
+        if useSourceMode {
+            if let cached = sourceAttributes[mask] { return cached }
+            var result = SourceStylePalette.attributes(for: mask, fontSize: fontSize, contrast: contrast)
+            let styleMask = SourceStyleMask(rawValue: mask)
+            let heading = styleMask.headingLevel
+            let isCode = styleMask.containsAny(.code)
+            let isItalic = styleMask.contains(.emphasis)
+            let weight: NSFont.Weight
+            if isCode {
+                weight = .regular
+            } else if heading > 0 {
+                weight = (heading <= 2 || styleMask.contains(.strong)) ? .bold : .semibold
+            } else if styleMask.contains(.calloutTitle) {
+                weight = .semibold
+            } else if styleMask.contains(.strong) {
+                weight = .bold
+            } else {
+                weight = .regular
+            }
+            let resolvedFont = AppFonts.codeFont(family: codeFontFamily, size: fontSize, weight: weight, italic: isItalic)
+            result[.font] = resolvedFont
+            if isItalic && !AppFonts.hasItalicTrait(resolvedFont) {
+                result[.obliqueness] = 0.12
+            } else {
+                result.removeValue(forKey: .obliqueness)
+            }
+            result[.paragraphStyle] = PlainTextStyling.paragraphStyle(fontSize: fontSize)
+            sourceAttributes[mask] = result
+            return result
+        }
         if let cached = attributes[mask] { return cached }
         var result = SourceStylePalette.attributes(for: mask, fontSize: fontSize, contrast: contrast)
         let styleMask = SourceStyleMask(rawValue: mask)

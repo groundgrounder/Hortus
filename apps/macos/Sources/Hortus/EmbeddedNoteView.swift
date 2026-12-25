@@ -609,11 +609,9 @@ extension EmbeddedNoteView {
 }
 #endif
 
-/// 卡片正文：复用阅读视图的 TextKit 排版、媒体、图与公式安装路径。
+/// 卡片正文：继承共享只读内联表面，复用统一的 TextKit 排版、Callout / 空围栏代码卡、媒体、图与公式装配路径。
 @MainActor
-final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDelegate {
-    private let textView = DiagramTextView(diagramLayout: true)
-    private let styling = SourceStyling()
+final class EmbeddedReadingView: InlineReadingSurfaceView {
     private let prepared: PreparedEmbed
     private let request: EmbedRequest
     var onOpenLink: ((String, String?) -> Void)?
@@ -623,11 +621,6 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     var onSizeChange: ((CGFloat) -> Void)?
     var onReload: (() -> Void)?
     private var width: CGFloat
-    private var displayRanges: [NSRange] = []
-    private var fallbackBlocks: Set<Int> = []
-    private var diagrams: [NoteDiagram] = []
-    private var pendingCollapses: [UInt32: Set<String>] = [:]
-    private var diagramTasks: [UInt32: Task<Void, Never>] = [:]
     private var reportedHeight: CGFloat = 0
 
     init(prepared: PreparedEmbed, request: EmbedRequest) {
@@ -635,87 +628,29 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
         self.request = request
         width = EmbedRequest.bodyWidth(request.width)
         super.init(frame: CGRect(x: 0, y: 0, width: width, height: 1))
-        textView.isReading = true
-        textView.isEmbedded = true
         textView.bodyFontSize = request.size
         textView.bodyFontFamily = request.bodyFont
         textView.codeFontFamily = request.codeFont
         textView.embeddedTerminalSelection = { [weak self] in self?.terminalSelection() }
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.drawsBackground = false
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.lineFragmentPadding = 0
         textView.textContainerInset = NSSize(width: Self.textInset(for: width), height: 8)
         textView.frame = CGRect(x: 0, y: 0, width: width, height: 1)
-        textView.autoresizingMask = [.width]
-        textView.sourceStyling = styling
-        textView.textLayoutManager?.delegate = self
         textView.onDocumentHeightChange = { [weak self] in self?.sizeChanged() }
         textView.onEmbeddedDoubleClick = { [weak self] in self?.onDoubleClickCard?() }
-        textView.embeddedHitsInteractiveElement = { [weak self] event in self?.hitsInteractiveElement(event) ?? false }
-        addSubview(textView)
-        let click = NSClickGestureRecognizer(target: self, action: #selector(handleClick(_:)))
-        click.delaysPrimaryMouseButtonEvents = false
-        click.delegate = self
-        textView.addGestureRecognizer(click)
-        setAccessibilityElement(false)
+        textView.embeddedHitsInteractiveElement = { [weak self] event in self?.surfaceHitsInteractiveElement(event) ?? false }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func start() {
         let info = prepared.info
-        let source = info.content as NSString
-        let display = NSMutableString(string: info.text)
-        let hasProperties = info.text.hasPrefix("\u{e000}")
-        var runs: [SourceStyleRun] = []
-        var ordinal: UInt32 = 0
-        var shift = 0
-        for (index, block) in info.blocks.enumerated() {
-            let original = NSRange(location: Int(block.displayStart) + shift, length: Int(block.displayLength))
-            var range = original
-            var labelDelta = 0
-            if block.diagram {
-                ordinal += 1
-                if var diagram = prepared.diagrams.first(where: { $0.ordinal == ordinal }), diagram.prepared != nil {
-                    diagram.range = range
-                    diagram.tailStart = range.location
-                    diagrams.append(diagram)
-                } else if NSMaxRange(original) <= display.length {
-                    let sourceRange = NSRange(location: Int(block.sourceStartUtf16), length: Int(block.sourceLengthUtf16))
-                    let replacement = NSMaxRange(sourceRange) <= source.length ? source.substring(with: sourceRange) : ""
-                    display.replaceCharacters(in: original, with: replacement)
-                    range.length = (replacement as NSString).length
-                    shift += range.length - original.length
-                    fallbackBlocks.insert(index)
-                }
-            } else if hasProperties && block.displayStart == 0 && original.location < display.length {
-                let label = L10n.string("Properties")
-                labelDelta = (label as NSString).length - 1
-                display.replaceCharacters(in: NSRange(location: original.location, length: 1), with: label)
-                range.length += labelDelta
-                shift += labelDelta
-            }
-            displayRanges.append(range)
-            if fallbackBlocks.contains(index) {
-                runs.append(SourceStyleRun(start: UInt64(range.location), length: UInt64(range.length), mask: 32))
-            } else {
-                for run in block.runs {
-                    var start = Int(run.start)
-                    var length = Int(run.length)
-                    if labelDelta != 0 {
-                        if start == 0 && run.mask == 16384 { length += labelDelta }
-                        else if start >= 1 { start += labelDelta }
-                    }
-                    runs.append(SourceStyleRun(start: UInt64(range.location + start), length: UInt64(length), mask: run.mask))
-                }
-            }
-        }
-        styling.installReading(runs, size: request.size, bodyFont: request.bodyFont, codeFont: request.codeFont)
-        textView.textStorage?.setAttributedString(NSAttributedString(string: display as String, attributes: styling.style(0)))
-        textView.sourceUTF16Length = display.length
+        _ = installAssembledContent(
+            info: info,
+            preparedDiagrams: prepared.diagrams,
+            fontSize: request.size,
+            bodyFont: request.bodyFont,
+            codeFont: request.codeFont,
+            contrast: textView.increasedContrast,
+            markUnresolvedWikiLinks: true
+        )
         textView.onOpenLink = { [weak self] _, target, heading in
             Task { [weak self] in
                 guard let path = await self?.request.resolveDiagramLink(from: info.resolvedPath, target: target) else { return }
@@ -729,23 +664,25 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
         textView.onToggle = { [weak self] ordinal, id in self?.toggle(ordinal: ordinal, id: id) }
         installAttachments()
         textView.install(diagrams)
+        textView.reconfigureVisibleFragments()
+        if let diagramStorage = textView.diagramStorage {
+            textView.textLayoutManager?.invalidateLayout(for: diagramStorage.documentRange)
+        }
         textView.needsLayout = true
         textView.layoutSubtreeIfNeeded()
         sizeChanged()
     }
 
     func cancel() {
-        diagramTasks.values.forEach { $0.cancel() }
-        diagramTasks.removeAll()
+        cancelSurfaceDiagramTasks()
     }
 
     func tearDown() {
-        cancel()
         onDoubleClickCard = nil
         onOpenLink = nil
         onOpenExternalURL = nil
         onShowTag = nil
-        textView.tearDownForRemoval()
+        tearDownSurface()
     }
 
     var hasMissingImageMedia: Bool {
@@ -782,34 +719,20 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
         }
     }
 
-    private func displayRange(start: UInt64, length: UInt64) -> NSRange? {
-        guard let index = prepared.info.blocks.firstIndex(where: {
-            start >= $0.displayStart && start < $0.displayStart + $0.displayLength
-        }), !fallbackBlocks.contains(index) else { return nil }
-        let location = displayRanges[index].location + Int(start - prepared.info.blocks[index].displayStart)
-        guard location + Int(length) <= textView.sourceUTF16Length else { return nil }
-        return NSRange(location: location, length: Int(length))
-    }
-
     private func installAttachments() {
-        let available = textView.layoutContentWidth
-        let items = prepared.media.compactMap { item -> NoteMedia? in
-            guard let range = displayRange(start: item.block.displayStart, length: item.block.displayLength) else { return nil }
-            return NoteMedia(range: range, prepared: item)
-        }
-        textView.installMedia(items, width: available, size: request.size, vault: request.vault,
-                              bodyFont: request.bodyFont, codeFont: request.codeFont,
-                              refresh: { [weak self] in self?.reload() }) { [weak self] item, media in
-            self?.installEmbedCard(item, media: media)
-        }
-        let formulas = prepared.math.compactMap { item -> NoteMath? in
-            guard let range = displayRange(start: item.block.displayStart, length: item.block.displayLength) else { return nil }
-            return NoteMath(range: range, prepared: item, offset: range.location)
-        }
-        textView.installInlineMath(formulas.filter { !$0.prepared.block.block }, width: available,
-                                   size: request.size, replacing: NSRange(location: 0, length: textView.sourceUTF16Length))
-        textView.installMath(formulas, width: available, size: request.size)
-        textView.installFormulaAccessibility(formulas)
+        installCommonAttachments(
+            info: prepared.info,
+            media: prepared.media,
+            math: prepared.math,
+            fontSize: request.size,
+            vaultRoot: request.vault,
+            bodyFont: request.bodyFont,
+            codeFont: request.codeFont,
+            refresh: { [weak self] in self?.reload() },
+            installEmbed: { [weak self] item, media in
+                self?.installEmbedCard(item, media: media)
+            }
+        )
     }
 
     private func installEmbedCard(_ item: NoteMedia, media: MediaView) {
@@ -877,25 +800,9 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
         min(14, max(0, (width - 120) / 2))
     }
 
-    func textLayoutManager(_ manager: NSTextLayoutManager, textLayoutFragmentFor location: any NSTextLocation,
-                           in element: NSTextElement) -> NSTextLayoutFragment {
-        let fragment = NoteLayoutFragment(textElement: element, range: nil)
-        if let content = manager.textContentManager {
-            textView.configure(fragment, at: content.offset(from: content.documentRange.location, to: location))
-        }
-        return fragment
-    }
-
-    @objc private func handleClick(_ recognizer: NSClickGestureRecognizer) {
-        guard let event = NSApp.currentEvent, event.clickCount == 1,
-              let position = textView.knowledgeCharacter(at: event) else { return }
+    override func handlePrimaryClick(_ event: NSEvent) {
+        guard let position = textView.knowledgeCharacter(at: event) else { return }
         activate(at: position)
-    }
-
-    private func hitsInteractiveElement(_ event: NSEvent) -> Bool {
-        guard let position = textView.knowledgeCharacter(at: event) else { return false }
-        let mask = SourceStyleMask(rawValue: styling.mask(at: position))
-        return mask.containsAny([.wiki, .link, .tag])
     }
 
     private func activate(at position: Int) {
@@ -927,18 +834,7 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     }
 
     private func sourcePosition(at position: Int) -> Int? {
-        guard let index = displayRanges.firstIndex(where: { NSLocationInRange(position, $0) }) else { return nil }
-        let block = prepared.info.blocks[index]
-        let local = position - displayRanges[index].location
-        if fallbackBlocks.contains(index) { return Int(block.sourceStartUtf16) + local }
-        guard let run = block.runs.first(where: {
-            local >= Int($0.start) && local < Int($0.start + $0.length)
-        }) else { return Int(block.sourceStartUtf16) }
-        let base = Int(block.sourceStartUtf16 + run.sourceStartUtf16)
-        if run.sourceLengthUtf16 == run.length {
-            return base + (local - Int(run.start))
-        }
-        return base
+        surfaceSourcePosition(at: position, info: prepared.info)
     }
 
     private func terminalSelection() -> SendToTerminalSelection.Selection? {
@@ -957,14 +853,10 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     }
 }
 
-extension EmbeddedReadingView: NSGestureRecognizerDelegate {
-    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
-                           shouldRecognizeSimultaneouslyWith other: NSGestureRecognizer) -> Bool { true }
-}
-
 #if DEBUG
 extension EmbeddedReadingView {
     var inspectionTextView: DiagramTextView { textView }
+    var inspectionStyling: SourceStyling { styling }
     var inspectionText: String { textView.string }
     func inspectionSourcePosition(at index: Int) -> Int? { sourcePosition(at: index) }
     func inspectionActivate(at index: Int) { activate(at: index) }

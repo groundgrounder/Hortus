@@ -72,25 +72,6 @@ struct ReadingText: NSViewRepresentable {
             let knowledgeVersion: Int
         }
 
-        private struct ReadingCodeSourceRange {
-            let displayBody: NSRange
-            let sourceBody: NSRange
-            let isFenced: Bool
-        }
-
-        private struct InjectedCodePlaceholder {
-            let rawLocal: Int
-            var projectedLocal: Int
-            let length: Int
-            let sourceRange: Range<Int>
-            let bodySourceStart: Int
-            let mask: SourceStyleMask
-            let language: String?
-            let fenceChar: UTF16.CodeUnit
-            let fenceCount: Int
-            let isTopLevel: Bool
-        }
-
         weak var view: DiagramTextView?
         var input: ReadingText?
         var model: ReadingViewModel?
@@ -98,7 +79,7 @@ struct ReadingText: NSViewRepresentable {
         var ranges: [NSRange] = []
         private var readingCodeSourceRanges: [ReadingCodeSourceRange] = []
         private var omittedOffsets: [Int: [Int]] = [:]
-        private var insertedPlaceholders: [Int: [InjectedCodePlaceholder]] = [:]
+        private var insertedPlaceholders: [Int: [ReadingInjectedCodePlaceholder]] = [:]
         private var propertiesLabelDeltas: [Int] = []
         var task: Task<Void, Never>?
         private var debounceTask: Task<Void, Never>?
@@ -322,10 +303,9 @@ struct ReadingText: NSViewRepresentable {
             let contrast = view.increasedContrast
             if force { forcedGeneration &+= 1 }
             let sourceText = input.document.text
-            let isPlainText = input.document.isPlainText
             // 编辑后镜像正文可能落后于 Rust 会话；此时不能按旧正文剪枝知识扫描。
             let staleText = input.document.textRevision != input.document.revision
-            let hasLinks = !isPlainText && (staleText || sourceText.contains("[["))
+            let hasLinks = staleText || sourceText.contains("[[")
             let version = hasLinks ? input.knowledgeVersion : 0
             let key = RefreshKey(revision: input.document.revision, width: width, dark: dark, increasedContrast: contrast,
                                  size: input.fontSize, bodyFont: input.bodyFont, codeFont: input.codeFont,
@@ -353,7 +333,7 @@ struct ReadingText: NSViewRepresentable {
             let oldModel = model
             let cachedKnowledge = model?.revision == input.document.revision && installedKnowledgeVersion == version ? knowledge : nil
             let handle = input.knowledgeHandle
-            let scanKnowledge = !isPlainText && (staleText || hasLinks || sourceText.contains("#"))
+            let scanKnowledge = staleText || hasLinks || sourceText.contains("#")
             let modelRevision = model?.revision ?? UInt64.max
             let io = input.document.io
             let queuedAt = ProcessInfo.processInfo.systemUptime
@@ -376,14 +356,14 @@ struct ReadingText: NSViewRepresentable {
                     }
                     let modelTime = (ProcessInfo.processInfo.systemUptime - modelStart) * 1000
                     let snapshotStart = ProcessInfo.processInfo.systemUptime
-                    let math = isPlainText ? [] : try session.mathBlocks()
+                    let math = try session.mathBlocks()
                     // 镜像正文过时或存在图/公式时，快照提供与修订对齐的原文。
-                    let snapshot = staleText || (!isPlainText && (model.blocks.contains(where: \.diagram) || !math.isEmpty))
+                    let snapshot = staleText || model.blocks.contains(where: \.diagram) || !math.isEmpty
                         ? try session.snapshot() : nil
                     let workerEnd = ProcessInfo.processInfo.systemUptime
-                    let media = isPlainText ? [] : try session.mediaBlocks(width: width, size: input.fontSize)
-                    let knowledge = isPlainText ? nil : (cachedKnowledge ?? (scanKnowledge
-                        ? handle?.knowledgeMarkup(path: input.path, text: snapshot?.text ?? sourceText) : nil))
+                    let media = try session.mediaBlocks(width: width, size: input.fontSize)
+                    let knowledge = cachedKnowledge ?? (scanKnowledge
+                        ? handle?.knowledgeMarkup(path: input.path, text: snapshot?.text ?? sourceText) : nil)
                     return (model, snapshot, modelTime, (workerEnd - snapshotStart) * 1000,
                             modelStart, workerEnd, media, math, knowledge)
                 }, completion: { [weak self, weak view] result in
@@ -607,10 +587,8 @@ struct ReadingText: NSViewRepresentable {
             let anchor = visibleAnchor()
             let old = model
             let isMmdDocument = input.document.isMermaid
-            let isPlainTextDocument = input.document.isPlainText
             let hasProperties: Bool = {
-                guard !isPlainTextDocument,
-                      next.text.hasPrefix("\u{e000}"),
+                guard next.text.hasPrefix("\u{e000}"),
                       let firstBlock = next.blocks.first,
                       firstBlock.displayStart == 0,
                       !firstBlock.runRange.isEmpty else { return false }
@@ -665,10 +643,9 @@ struct ReadingText: NSViewRepresentable {
             var blockLengths = [Int](repeating: 0, count: next.blocks.count)
             var labelDeltas = [Int](repeating: 0, count: next.blocks.count)
             var nextOmittedOffsets: [Int: [Int]] = [:]
-            var nextInsertedPlaceholders: [Int: [InjectedCodePlaceholder]] = [:]
+            var nextInsertedPlaceholders: [Int: [ReadingInjectedCodePlaceholder]] = [:]
             var displayShift = 0
             let mayHaveInlineComments: Bool = {
-                guard !isPlainTextDocument else { return false }
                 let utf8 = source.utf8
                 var prev: UInt8 = 0
                 for byte in utf8 {
@@ -681,7 +658,20 @@ struct ReadingText: NSViewRepresentable {
             let nextNSString = next.text as NSString
             var calloutTitles: [Int: [Range<Int>]] = [:]
             var calloutTitleKinds: [Int: [(rawRange: Range<Int>, kind: CalloutKind)]] = [:]
+            var blockProjections: [[ReadingBlockHelpers.RunProjection]] = []
+            blockProjections.reserveCapacity(next.blocks.count)
             for (index, block) in next.blocks.enumerated() {
+                let projections = block.runRange.map { runIdx -> ReadingBlockHelpers.RunProjection in
+                    let run = next.run(at: runIdx)
+                    return ReadingBlockHelpers.RunProjection(
+                        start: run.start,
+                        length: run.length,
+                        sourceStart: run.sourceStart,
+                        sourceLength: run.sourceLength,
+                        mask: run.mask
+                    )
+                }
+                blockProjections.append(projections)
                 let originalLength = Int(block.displayLength)
                 let displayStart = Int(block.displayStart) + displayShift
                 if fallback[index] {
@@ -702,16 +692,14 @@ struct ReadingText: NSViewRepresentable {
                     else { mutable = NSMutableString(string: next.text); mutableDisplayText = mutable }
                     mutable.replaceCharacters(in: NSRange(location: displayStart, length: 1), with: label)
                     blockLengths[index] = originalLength + labelDeltas[index]
-                } else if isPlainTextDocument {
-                    blockLengths[index] = originalLength
                 } else {
                     var removedLocal: [Int] = []
-                    if mayHaveInlineComments, !block.diagram && block.runRange.count >= 2 {
-                        let firstRun = next.run(at: block.runRange.lowerBound)
+                    if mayHaveInlineComments, !block.diagram && projections.count >= 2 {
+                        let firstRun = projections[0]
                         if firstRun.mask & 32 == 0 {
                             var prev = firstRun
-                            for runIndex in (block.runRange.lowerBound + 1)..<block.runRange.upperBound {
-                                let curr = next.run(at: runIndex)
+                            for runIndex in 1..<projections.count {
+                                let curr = projections[runIndex]
                                 let prevEnd = Int(block.displayStart + prev.start + prev.length)
                                 let currStart = Int(block.displayStart + curr.start)
                                 if prev.length > 0 && curr.length > 0 && prevEnd == currStart
@@ -731,60 +719,45 @@ struct ReadingText: NSViewRepresentable {
                             }
                         }
                     }
-                    for runIndex in block.runRange {
-                        let run = next.run(at: runIndex)
-                        let local = Int(run.start)
-                        let start = Int(block.displayStart + run.start)
-                        let end = start + Int(run.length)
-                        let runStyle = SourceStyleMask(rawValue: run.mask)
-                        if runStyle.contains([.callout, .strong]) {
-                            let prefix = nextNSString.substring(with: NSRange(location: start, length: Int(run.length)))
-                            guard prefix.hasSuffix(" ·") else { continue }
-                            let lineEnd = NSMaxRange(nextNSString.lineRange(for: NSRange(location: start, length: 0)))
-                            var title = end
-                            while title < lineEnd, [0x20, 0x09].contains(nextNSString.character(at: title)) { title += 1 }
-                            let custom = title < lineEnd && ![0x0A, 0x0D].contains(nextNSString.character(at: title))
-                            if custom {
-                                removedLocal.append(contentsOf: local..<(title - Int(block.displayStart)))
-                            } else {
-                                removedLocal.append(contentsOf: (local + Int(run.length) - 2)..<(title - Int(block.displayStart)))
+                    for run in projections {
+                        if let anchor = ReadingBlockHelpers.inspectCalloutTitleRun(
+                            run: run,
+                            blockDisplayStart: Int(block.displayStart),
+                            blockSourceStart: Int(block.sourceStart),
+                            rawDisplayText: nextNSString,
+                            sourceText: sourceText
+                        ) {
+                            removedLocal.append(contentsOf: anchor.omittedLocal)
+                            if let formatted = anchor.formattedDefaultTitle {
+                                let mutable: NSMutableString
+                                if let existing = mutableDisplayText { mutable = existing }
+                                else { mutable = NSMutableString(string: next.text); mutableDisplayText = mutable }
+                                mutable.replaceCharacters(
+                                    in: NSRange(location: displayStart + formatted.localStart, length: formatted.replacement.utf16.count),
+                                    with: formatted.replacement
+                                )
                             }
-                            let titleStart = custom ? title : start
-                            let type = String(prefix.dropLast(2))
-                            let calloutKind: CalloutKind = {
-                                let srcStart = Int(block.sourceStart + run.sourceStart)
-                                if srcStart >= 0 && srcStart < sourceText.length {
-                                    let srcLine = sourceText.substring(with: sourceText.lineRange(for: NSRange(location: srcStart, length: 0)))
-                                    if let extracted = CalloutKind.extractRawType(from: srcLine) {
-                                        return CalloutKind.from(rawType: extracted)
-                                    }
+                            calloutTitles[index, default: []].append(anchor.rawRange)
+                            calloutTitleKinds[index, default: []].append((rawRange: anchor.rawRange, kind: anchor.kind))
+                        } else if run.length == 3 {
+                            let local = Int(run.start)
+                            let start = Int(block.displayStart + run.start)
+                            let end = start + Int(run.length)
+                            if start >= 0, end <= nextNSString.length,
+                               nextNSString.character(at: start) == 0x0A,
+                               nextNSString.character(at: start + 1) == 0xFFFC,
+                               nextNSString.character(at: start + 2) == 0x0A {
+                                let sourceRange = NSRange(location: Int(block.sourceStart + run.sourceStart), length: Int(run.sourceLength))
+                                guard NSMaxRange(sourceRange) <= sourceText.length else { continue }
+                                let line = sourceText.lineRange(for: sourceRange)
+                                let before = NSRange(location: line.location, length: sourceRange.location - line.location)
+                                let after = NSRange(location: NSMaxRange(sourceRange), length: NSMaxRange(line) - NSMaxRange(sourceRange))
+                                guard sourceText.substring(with: before).trimmingCharacters(in: .whitespaces).isEmpty,
+                                      sourceText.substring(with: after).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                                removedLocal.append(local)
+                                if end < nextNSString.length, [0x0A, 0x0D].contains(nextNSString.character(at: end)) {
+                                    removedLocal.append(local + 2)
                                 }
-                                return CalloutKind.from(rawType: type)
-                            }()
-                            if !custom {
-                                let formatted = MacTextUtilities.formatCalloutTitle(type)
-                                if formatted.utf16.count == type.utf16.count && formatted != type {
-                                    let mutable: NSMutableString
-                                    if let existing = mutableDisplayText { mutable = existing }
-                                    else { mutable = NSMutableString(string: next.text); mutableDisplayText = mutable }
-                                    mutable.replaceCharacters(in: NSRange(location: displayStart + local, length: formatted.utf16.count), with: formatted)
-                                }
-                            }
-                            let titleRange = (titleStart - Int(block.displayStart))..<(lineEnd - Int(block.displayStart))
-                            calloutTitles[index, default: []].append(titleRange)
-                            calloutTitleKinds[index, default: []].append((rawRange: titleRange, kind: calloutKind))
-                        } else if run.length == 3, nextNSString.character(at: start) == 0x0A,
-                                  nextNSString.character(at: start + 1) == 0xFFFC, nextNSString.character(at: start + 2) == 0x0A {
-                            let sourceRange = NSRange(location: Int(block.sourceStart + run.sourceStart), length: Int(run.sourceLength))
-                            guard NSMaxRange(sourceRange) <= sourceText.length else { continue }
-                            let line = sourceText.lineRange(for: sourceRange)
-                            let before = NSRange(location: line.location, length: sourceRange.location - line.location)
-                            let after = NSRange(location: NSMaxRange(sourceRange), length: NSMaxRange(line) - NSMaxRange(sourceRange))
-                            guard sourceText.substring(with: before).trimmingCharacters(in: .whitespaces).isEmpty,
-                                  sourceText.substring(with: after).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                            removedLocal.append(local)
-                            if end < nextNSString.length, [0x0A, 0x0D].contains(nextNSString.character(at: end)) {
-                                removedLocal.append(local + 2)
                             }
                         }
                     }
@@ -802,7 +775,13 @@ struct ReadingText: NSViewRepresentable {
                         nextOmittedOffsets[index] = removedLocal
                     }
                     var emptyPlaceholders = (!isMmdDocument && !block.diagram)
-                        ? Self.detectEmptyFencedCodeBlocks(in: sourceText, block: block, model: next)
+                        ? ReadingBlockHelpers.detectEmptyFencedCodeBlocks(
+                            in: sourceText,
+                            blockSourceStart: Int(block.sourceStart),
+                            blockSourceLength: Int(block.sourceLength),
+                            blockDisplayLength: originalLength,
+                            runs: projections
+                        )
                         : []
                     var insertedTotal = 0
                     if !emptyPlaceholders.isEmpty {
@@ -909,12 +888,6 @@ struct ReadingText: NSViewRepresentable {
                 offset += length
             }
             let displayedText = mutableDisplayText.map { $0 as String } ?? next.text
-            if isPlainTextDocument {
-                let language = input.document.plainTextSyntaxLanguage
-                styling.preparePlainTextSyntax(text: displayedText,
-                                               cacheKey: input.path + "\u{0}" + (language ?? ""),
-                                               syntaxLanguage: language)
-            }
             let assemblyMilliseconds = (ProcessInfo.processInfo.systemUptime - assemblyStart) * 1000
             var prefix = 0, suffix = 0
             if !themeChanged, let old {
@@ -927,177 +900,34 @@ struct ReadingText: NSViewRepresentable {
                 }
             }
             styling.installReading(runs, size: input.fontSize, bodyFont: input.bodyFont, codeFont: input.codeFont)
-            let readingCallouts: [CalloutBlockDescriptor] = {
-                guard !calloutTitleKinds.isEmpty else { return [] }
-                let dispNS = displayedText as NSString
-                var titleAnchors: [(titleLine: NSRange, kind: CalloutKind)] = []
-                for (index, entries) in calloutTitleKinds {
-                    guard index < nextRanges.count else { continue }
-                    let blockDisplayStart = nextRanges[index].location
-                    let omitted = nextOmittedOffsets[index] ?? []
-                    let placeholders = nextInsertedPlaceholders[index] ?? []
-                    for entry in entries {
-                        let rawStart = entry.rawRange.lowerBound
-                        let removedBefore = omitted.filter { $0 < rawStart }.count
-                        let addedBefore = placeholders.filter { $0.rawLocal <= rawStart }.reduce(0) { $0 + $1.length }
-                        let projStart = blockDisplayStart + rawStart - removedBefore + addedBefore + (rawStart > 0 ? labelDeltas[index] : 0)
-                        guard projStart >= 0, projStart < dispNS.length else { continue }
-                        let titleLine = dispNS.lineRange(for: NSRange(location: projStart, length: 0))
-                        titleAnchors.append((titleLine: titleLine, kind: entry.kind))
-                    }
-                }
-                titleAnchors.sort { $0.titleLine.location < $1.titleLine.location }
-                let titleStarts = Set(titleAnchors.map(\.titleLine.location))
-                var descriptors: [CalloutBlockDescriptor] = []
-                descriptors.reserveCapacity(titleAnchors.count)
-                for anchor in titleAnchors {
-                    var blockEnd = NSMaxRange(anchor.titleLine)
-                    while blockEnd < dispNS.length {
-                        if titleStarts.contains(blockEnd) { break }
-                        let nextLine = dispNS.lineRange(for: NSRange(location: blockEnd, length: 0))
-                        guard NSMaxRange(nextLine) > blockEnd else { break }
-                        var lineMask = SourceStyleMask()
-                        styling.overlapping(nextLine) { run, _ in lineMask.formUnion(SourceStyleMask(rawValue: run.mask)) }
-                        guard lineMask.containsAny(.quoteOrCallout) else { break }
-                        blockEnd = NSMaxRange(nextLine)
-                    }
-                    descriptors.append(CalloutBlockDescriptor(
-                        range: NSRange(location: anchor.titleLine.location, length: blockEnd - anchor.titleLine.location),
-                        titleLine: anchor.titleLine,
-                        kind: anchor.kind
-                    ))
-                }
-                return descriptors
-            }()
+            let readingCallouts = ReadingBlockHelpers.buildCalloutDescriptors(
+                displayedText: displayedText,
+                displayRanges: nextRanges,
+                calloutTitleKinds: calloutTitleKinds,
+                omittedOffsets: nextOmittedOffsets,
+                insertedPlaceholders: nextInsertedPlaceholders,
+                labelDeltas: labelDeltas,
+                styling: styling
+            )
             styling.installReadingCallouts(readingCallouts)
             var nextCodeSourceRanges: [ReadingCodeSourceRange] = []
             let readingCodeBlocks: [CodeBlockDescriptor] = {
-                guard !isMmdDocument && !isPlainTextDocument else { return [] }
+                guard !isMmdDocument else { return [] }
                 var found: [CodeBlockDescriptor] = []
                 for (index, block) in next.blocks.enumerated() where !block.diagram && !fallback[index] {
-                    let blockDisplayStart = nextRanges[index].location
-                    let blockDisplayLen = nextRanges[index].length
-                    guard blockDisplayLen > 0 else { continue }
-                    let blockPlaceholders = nextInsertedPlaceholders[index] ?? []
-                    var runIdx = block.runRange.lowerBound
-                    while runIdx < block.runRange.upperBound {
-                        let firstRun = next.run(at: runIdx)
-                        guard SourceStyleMask(rawValue: firstRun.mask).contains(.codeBlock) else {
-                            runIdx += 1
-                            continue
-                        }
-                        let runSourceStart = Int(block.sourceStart + firstRun.sourceStart)
-                        let openLine = CodeSyntaxHighlighter.findOpeningFenceLine(
-                            in: sourceText,
-                            blockStart: Int(block.sourceStart),
-                            bodyStart: runSourceStart
-                        )
-                        let openInfo = openLine.flatMap { CodeSyntaxHighlighter.parseOpeningFence(line: $0.line) }
-                        var groupEnd = runIdx + 1
-                        var prevRunSourceEnd = min(sourceText.length, Int(block.sourceStart + firstRun.sourceStart + firstRun.sourceLength))
-                        while groupEnd < block.runRange.upperBound,
-                              SourceStyleMask(rawValue: next.run(at: groupEnd).mask).contains(.codeBlock) {
-                            let currRun = next.run(at: groupEnd)
-                            let currRunSourceStart = min(sourceText.length, Int(block.sourceStart + currRun.sourceStart))
-                            if let openInfo, currRunSourceStart > prevRunSourceEnd {
-                                let gap = sourceText.substring(with: NSRange(location: prevRunSourceEnd, length: currRunSourceStart - prevRunSourceEnd))
-                                if CodeSyntaxHighlighter.containsClosingFence(
-                                    in: gap,
-                                    fenceChar: openInfo.fenceChar,
-                                    minCount: openInfo.fenceCount
-                                ) {
-                                    break
-                                }
-                            }
-                            prevRunSourceEnd = max(prevRunSourceEnd, min(sourceText.length, Int(block.sourceStart + currRun.sourceStart + currRun.sourceLength)))
-                            groupEnd += 1
-                        }
-                        runIdx = groupEnd
-                        let lastRun = next.run(at: groupEnd - 1)
-                        let rawStart = Int(firstRun.start)
-                        let rawEnd = Int(lastRun.start + lastRun.length)
-                        let removedBeforeStart = nextOmittedOffsets[index]?.filter { $0 < rawStart }.count ?? 0
-                        let removedBeforeEnd = nextOmittedOffsets[index]?.filter { $0 < rawEnd }.count ?? 0
-                        let addedBeforeStart = blockPlaceholders.filter { $0.rawLocal <= rawStart }.reduce(0) { $0 + $1.length }
-                        let addedBeforeEnd = blockPlaceholders.filter { $0.rawLocal < rawEnd }.reduce(0) { $0 + $1.length }
-                        let dispLocalStart = rawStart - removedBeforeStart + addedBeforeStart + (rawStart > 0 ? labelDeltas[index] : 0)
-                        let dispLocalEnd = rawEnd - removedBeforeEnd + addedBeforeEnd + (rawEnd > 0 ? labelDeltas[index] : 0)
-                        guard dispLocalEnd > dispLocalStart else { continue }
-                        let dispRange = NSRange(location: blockDisplayStart + dispLocalStart,
-                                                length: dispLocalEnd - dispLocalStart)
-                        let runSourceEnd = min(sourceText.length, Int(block.sourceStart + lastRun.sourceStart + lastRun.sourceLength))
-                        if let openLine, let openInfo {
-                            let openRange = sourceText.lineRange(for: NSRange(location: openLine.offset, length: 0))
-                            let bodyStart = min(sourceText.length, NSMaxRange(openRange))
-                            let blockSourceEnd = min(sourceText.length, Int(block.sourceStart + block.sourceLength))
-                            var closingStart = min(blockSourceEnd, max(bodyStart, runSourceEnd))
-                            var cursor = bodyStart
-                            while cursor < blockSourceEnd {
-                                let lineRange = sourceText.lineRange(for: NSRange(location: cursor, length: 0))
-                                let raw = sourceText.substring(with: lineRange)
-                                if CodeSyntaxHighlighter.parseClosingFence(
-                                    line: raw,
-                                    fenceChar: openInfo.fenceChar,
-                                    minCount: openInfo.fenceCount
-                                ) != nil {
-                                    closingStart = lineRange.location
-                                    break
-                                }
-                                let nextCursor = NSMaxRange(lineRange)
-                                if nextCursor <= cursor { break }
-                                cursor = nextCursor
-                            }
-                            let sourceBody = NSRange(
-                                location: min(bodyStart, closingStart),
-                                length: max(0, closingStart - bodyStart)
-                            )
-                            nextCodeSourceRanges.append(ReadingCodeSourceRange(
-                                displayBody: dispRange,
-                                sourceBody: sourceBody,
-                                isFenced: true
-                            ))
-                        } else {
-                            nextCodeSourceRanges.append(ReadingCodeSourceRange(
-                                displayBody: dispRange,
-                                sourceBody: NSRange(location: runSourceStart, length: max(0, runSourceEnd - runSourceStart)),
-                                isFenced: false
-                            ))
-                        }
-                        found.append(CodeBlockDescriptor(
-                            range: dispRange,
-                            openingLine: NSRange(location: dispRange.location, length: 0),
-                            closingLine: NSRange(location: NSMaxRange(dispRange), length: 0),
-                            bodyRange: dispRange,
-                            language: openInfo?.language,
-                            fenceChar: openInfo?.fenceChar ?? 0,
-                            fenceCount: openInfo?.fenceCount ?? 0,
-                            isFenced: openInfo != nil,
-                            isTopLevel: openInfo?.isTopLevel ?? false
-                        ))
-                    }
-                    for placeholder in blockPlaceholders {
-                        let dispRange = NSRange(
-                            location: blockDisplayStart + placeholder.projectedLocal,
-                            length: placeholder.length
-                        )
-                        nextCodeSourceRanges.append(ReadingCodeSourceRange(
-                            displayBody: dispRange,
-                            sourceBody: NSRange(location: placeholder.bodySourceStart, length: 0),
-                            isFenced: true
-                        ))
-                        found.append(CodeBlockDescriptor(
-                            range: dispRange,
-                            openingLine: NSRange(location: dispRange.location, length: 0),
-                            closingLine: NSRange(location: NSMaxRange(dispRange), length: 0),
-                            bodyRange: dispRange,
-                            language: placeholder.language,
-                            fenceChar: placeholder.fenceChar,
-                            fenceCount: placeholder.fenceCount,
-                            isFenced: true,
-                            isTopLevel: placeholder.isTopLevel,
-                            isEmptyPlaceholder: true
-                        ))
-                    }
+                    let extracted = ReadingBlockHelpers.extractCodeBlocks(
+                        blockSourceStart: Int(block.sourceStart),
+                        blockSourceLength: Int(block.sourceLength),
+                        blockDisplayStart: nextRanges[index].location,
+                        blockDisplayLength: nextRanges[index].length,
+                        runs: blockProjections[index],
+                        sourceText: sourceText,
+                        omittedOffsets: nextOmittedOffsets[index] ?? [],
+                        placeholders: nextInsertedPlaceholders[index] ?? [],
+                        labelDelta: labelDeltas[index]
+                    )
+                    found.append(contentsOf: extracted.descriptors)
+                    nextCodeSourceRanges.append(contentsOf: extracted.sourceRanges)
                 }
                 return found.sorted { $0.bodyRange.location < $1.bodyRange.location }
             }()
@@ -1125,9 +955,7 @@ struct ReadingText: NSViewRepresentable {
                 let replacementStart = prefix < nextRanges.count ? nextRanges[prefix].location : textLength
                 let replacementEnd = suffix > 0 ? nextRanges[nextRanges.count - suffix].location : textLength
                 let replacementText = (displayedText as NSString).substring(with: NSRange(location: replacementStart, length: replacementEnd - replacementStart))
-                let baseAttrs = isPlainTextDocument
-                    ? PlainTextStyling.baseAttributes(fontSize: input.fontSize, codeFont: input.codeFont)
-                    : styling.style(0)
+                let baseAttrs = styling.style(0)
                 let replacement = NSMutableAttributedString(string: replacementText, attributes: baseAttrs)
                 // 存储只含显示文字；段落被原生视口请求时才附加同一套语义样式。
                 changedCharacters = replacement.length
@@ -1254,126 +1082,6 @@ struct ReadingText: NSViewRepresentable {
                 if bottom > visible.minY + 0.5, topRect.minY < visible.maxY - 0.5 { return ranges[index].location }
             }
             return nil
-        }
-
-        private static func detectEmptyFencedCodeBlocks(
-            in sourceText: NSString,
-            block: ReadingBlock,
-            model: ReadingViewModel
-        ) -> [InjectedCodePlaceholder] {
-            let blockStart = Int(block.sourceStart)
-            let blockEnd = min(sourceText.length, Int(block.sourceStart + block.sourceLength))
-            guard blockEnd > blockStart else { return [] }
-            let searchRange = NSRange(location: blockStart, length: blockEnd - blockStart)
-            let hasBackticks = sourceText.range(of: "```", options: [], range: searchRange).location != NSNotFound
-            let hasTildes = sourceText.range(of: "~~~", options: [], range: searchRange).location != NSNotFound
-            guard hasBackticks || hasTildes else { return [] }
-
-            var results: [InjectedCodePlaceholder] = []
-            var cursor = blockStart
-            var inHtmlComment = false
-            var inPercentComment = false
-
-            while cursor < blockEnd {
-                let lineRange = sourceText.lineRange(for: NSRange(location: cursor, length: 0))
-                let lineEnd = min(NSMaxRange(lineRange), blockEnd)
-                guard lineEnd > cursor else { break }
-                let rawLine = sourceText.substring(with: NSRange(location: lineRange.location, length: lineEnd - lineRange.location))
-
-                if inHtmlComment {
-                    if rawLine.contains("-->") { inHtmlComment = false }
-                    cursor = lineEnd
-                    continue
-                }
-                if inPercentComment {
-                    if rawLine.contains("%%") { inPercentComment = false }
-                    cursor = lineEnd
-                    continue
-                }
-                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.hasPrefix("<!--") {
-                    if !trimmed.contains("-->") { inHtmlComment = true }
-                    cursor = lineEnd
-                    continue
-                }
-                if trimmed.hasPrefix("%%") {
-                    let afterOpen = trimmed.dropFirst(2)
-                    if !afterOpen.contains("%%") { inPercentComment = true }
-                    cursor = lineEnd
-                    continue
-                }
-
-                guard let openInfo = CodeSyntaxHighlighter.parseOpeningFence(line: rawLine),
-                      let fenceLocal = CodeSyntaxHighlighter.openingFenceOffset(in: rawLine) else {
-                    cursor = lineEnd
-                    continue
-                }
-                let fenceStart = lineRange.location + fenceLocal
-
-                var closeCursor = lineEnd
-                var matchedClose: NSRange?
-                while closeCursor < blockEnd {
-                    let closeRange = sourceText.lineRange(for: NSRange(location: closeCursor, length: 0))
-                    let closeEnd = min(NSMaxRange(closeRange), blockEnd)
-                    guard closeEnd > closeCursor else { break }
-                    let closeRaw = sourceText.substring(with: NSRange(location: closeRange.location, length: closeEnd - closeRange.location))
-                    if CodeSyntaxHighlighter.parseClosingFence(
-                        line: closeRaw,
-                        fenceChar: openInfo.fenceChar,
-                        minCount: openInfo.fenceCount
-                    ) != nil {
-                        matchedClose = NSRange(location: closeRange.location, length: closeEnd - closeRange.location)
-                        break
-                    }
-                    closeCursor = closeEnd
-                }
-
-                guard let closeRange = matchedClose else {
-                    cursor = lineEnd
-                    continue
-                }
-                let closeEnd = NSMaxRange(closeRange)
-                cursor = closeEnd
-
-                // 仅处理非 Mermaid 且投影正文为空的已闭合围栏代码块。
-                guard openInfo.language?.lowercased() != "mermaid" else { continue }
-                var hasVisibleRunInFence = false
-                var rawLocal = Int(block.displayLength)
-                var foundAfter = false
-                for runIndex in block.runRange {
-                    let run = model.run(at: runIndex)
-                    let rStart = Int(block.sourceStart + run.sourceStart)
-                    let rEnd = rStart + Int(run.sourceLength)
-                    if rEnd > fenceStart && rStart < closeEnd {
-                        hasVisibleRunInFence = true
-                        break
-                    }
-                    if !foundAfter && rStart >= closeEnd {
-                        rawLocal = Int(run.start)
-                        foundAfter = true
-                    }
-                }
-                guard !hasVisibleRunInFence else { continue }
-
-                var mask: SourceStyleMask = [.codeBlock, .fencedCode]
-                let leadingQuote = rawLine.drop { $0 == " " || $0 == "\t" }.first == ">"
-                if leadingQuote {
-                    mask.insert(.quote)
-                }
-                results.append(InjectedCodePlaceholder(
-                    rawLocal: rawLocal,
-                    projectedLocal: rawLocal,
-                    length: 2,
-                    sourceRange: lineRange.location..<closeEnd,
-                    bodySourceStart: lineEnd,
-                    mask: mask,
-                    language: openInfo.language,
-                    fenceChar: openInfo.fenceChar,
-                    fenceCount: openInfo.fenceCount,
-                    isTopLevel: openInfo.isTopLevel
-                ))
-            }
-            return results
         }
 
         private func originalDisplayOffset(_ offset: Int, block: Int) -> Int {

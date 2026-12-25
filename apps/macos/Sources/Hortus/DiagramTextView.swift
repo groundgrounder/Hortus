@@ -348,9 +348,11 @@ struct NoteText: NSViewRepresentable {
             view.representedSyntaxLanguageOverride = input.document?.plainTextSyntaxLanguage
             view.isStandaloneDocument = input.document?.isStandalone ?? false
             let effectiveSourceMode = input.sourceMode && view.isMarkdownDocument
+            let sourceModeChanged = !changed && view.sourceMode != effectiveSourceMode
             if changed {
                 view.sourceMode = effectiveSourceMode
-            } else if view.sourceMode != effectiveSourceMode {
+                styling.setSourceMode(effectiveSourceMode)
+            } else if sourceModeChanged {
                 view.setSourceMode(effectiveSourceMode)
             }
             if pathChanged && !changed { view.updateTypographyProjection(invalidate: true) }
@@ -364,8 +366,8 @@ struct NoteText: NSViewRepresentable {
             view.onPaneActivate = input.onActivate
             view.representedDocument = input.document.map(ObjectIdentifier.init)
             view.delegate = self; view.textStorage?.delegate = self; view.textLayoutManager?.delegate = self
-            if changed || fontChanged {
-                view.font = view.isPlainTextDocument
+            if changed || fontChanged || sourceModeChanged {
+                view.font = (view.isPlainTextDocument || view.sourceMode)
                     ? PlainTextStyling.font(size: input.fontSize, codeFont: input.codeFont)
                     : AppFonts.bodyFont(family: input.bodyFont, size: input.fontSize)
             }
@@ -3605,6 +3607,8 @@ final class DiagramTextView: NSTextView {
             let savedOffset = viewportOffsetForCharacter(at: savedSelection.location)
             let visibleAnchor = savedOffset == nil ? visibleViewportAnchor() : nil
             sourceMode = true
+            sourceStyling?.setSourceMode(true)
+            syncSourceModeTypographyAttributes()
             editingCoordinator?.enterSourceModeCleanup()
             clearVisualOverlaysForSourceMode()
             invalidateAllDisplayParagraphs()
@@ -3626,6 +3630,8 @@ final class DiagramTextView: NSTextView {
             let savedOffset = viewportOffsetForCharacter(at: savedSelection.location)
             let visibleAnchor = savedOffset == nil ? visibleViewportAnchor() : nil
             sourceMode = false
+            sourceStyling?.setSourceMode(false)
+            syncSourceModeTypographyAttributes()
             clearVisualOverlaysForSourceMode()
             updateActiveEditingLineRanges(invalidate: false)
             invalidateAllDisplayParagraphs()
@@ -3688,6 +3694,21 @@ final class DiagramTextView: NSTextView {
         sourceStyling?.updateUnresolved([], in: self)
     }
 
+    private func syncSourceModeTypographyAttributes() {
+        let useMono = isPlainTextDocument || sourceMode
+        font = useMono
+            ? PlainTextStyling.font(size: bodyFontSize, codeFont: codeFontFamily)
+            : AppFonts.bodyFont(family: bodyFontFamily, size: bodyFontSize)
+        if let styling = sourceStyling {
+            let base = isPlainTextDocument
+                ? PlainTextStyling.baseAttributes(fontSize: bodyFontSize, codeFont: codeFontFamily)
+                : styling.style(isMermaidDocument ? SourceStyleMask.codeBlock.rawValue : 0, sourceMode: sourceMode)
+            sourceTypingAttributes = base
+            defaultParagraphStyle = base[.paragraphStyle] as? NSParagraphStyle
+            typingAttributes = base
+        }
+    }
+
     private func invalidateAllDisplayParagraphs() {
         guard let storage = textStorage, storage.length > 0, let diagramStorage else {
             needsLayout = true
@@ -3697,6 +3718,7 @@ final class DiagramTextView: NSTextView {
         diagramStorage.performEditingTransaction {
             storage.edited(.editedAttributes, range: NSRange(location: 0, length: storage.length), changeInLength: 0)
         }
+        reconfigureVisibleFragments()
         textLayoutManager?.invalidateLayout(for: diagramStorage.documentRange)
         needsLayout = true
         needsDisplay = true
@@ -4370,11 +4392,16 @@ final class DiagramTextView: NSTextView {
         fragment.enhancedContrast = increasedContrast
         let resolvedBodyFont = AppFonts.bodyFont(family: bodyFontFamily, size: bodyFontSize)
         let lineFont = sourceTypingAttributes?[.font] as? NSFont ?? font ?? resolvedBodyFont
-        fragment.extraLineHeight = ceil(lineFont.ascender - lineFont.descender + lineFont.leading)
-            + MacTypography.bodyLineSpacing(fontSize: Double(lineFont.pointSize))
+        let extraSpacing: CGFloat = (isPlainTextDocument || sourceMode)
+            ? PlainTextStyling.paragraphStyle(fontSize: bodyFontSize).lineSpacing
+            : MacTypography.bodyLineSpacing(fontSize: Double(lineFont.pointSize))
+        fragment.extraLineHeight = ceil(lineFont.ascender - lineFont.descender + lineFont.leading) + extraSpacing
         fragment.sourceMask = 0
         fragment.headingLevel = 0
         fragment.quoteTextIndent = MacTypography.quoteIndent(fontSize: bodyFontSize)
+        if sourceMode {
+            return
+        }
         let typographyBlock = collapsedTypographyBlock(at: offset)
         if let storage = textStorage, offset < storage.length {
             let properties: String?

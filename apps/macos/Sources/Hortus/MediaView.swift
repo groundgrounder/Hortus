@@ -1271,7 +1271,7 @@ extension DiagramTextView {
                       bodyFont: String? = nil, codeFont: String? = nil,
                       onOpenLink: ((String, String?) -> Void)? = nil,
                       onShowTag: ((String) -> Void)? = nil,
-                      refresh: @escaping () -> Void,
+                      refresh: (() -> Void)? = nil,
                       prepare: ((NoteMedia, MediaView) -> Void)? = nil) {
         guard !next.isEmpty || !mediaBlocks.isEmpty else { return }
         let oldMediaCount = mediaViews.count

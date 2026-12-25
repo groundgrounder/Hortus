@@ -30,7 +30,7 @@ enum AgentMarkdownTypography {
     }
 }
 
-/// 标准 Markdown 外链提取与安全协议白名单校验（仅放行 http / https / mailto）。
+/// 标准 Markdown 外链安全协议白名单校验（仅放行 http / https / mailto；链接提取统一走 Rust `extractMarkdownLinkAtUtf16`）。
 enum AgentMarkdownLinks {
     private static let allowedSchemes: Set<String> = ["http", "https", "mailto"]
 
@@ -52,170 +52,6 @@ enum AgentMarkdownLinks {
         }
         guard let host = url.host, !host.isEmpty else { return nil }
         return url
-    }
-
-    /// 从 Markdown 源文指定 UTF-16 偏移周围提取标准外链 URL（支持 `[label](url)`、`<url>` 与裸链）。
-    nonisolated static func extractExternalURL(in source: NSString, around sourceOffset: Int) -> URL? {
-        guard source.length > 0, sourceOffset >= 0, sourceOffset < source.length else { return nil }
-        let paragraphRange = source.paragraphRange(for: NSRange(location: sourceOffset, length: 0))
-        let paragraph = source.substring(with: paragraphRange)
-        let localOffset = sourceOffset - paragraphRange.location
-
-        if let url = extractInlineMarkdownLink(in: paragraph as NSString, localOffset: localOffset) {
-            return url
-        }
-        if let url = extractAngleBracketAutolink(in: paragraph as NSString, localOffset: localOffset) {
-            return url
-        }
-        return extractBareURL(in: paragraph as NSString, localOffset: localOffset)
-    }
-
-    private nonisolated static func extractInlineMarkdownLink(in text: NSString, localOffset: Int) -> URL? {
-        let len = text.length
-        var i = 0
-        while i < len {
-            let ch = text.character(at: i)
-            if ch == 0x5C { // '\\'
-                i += 2
-                continue
-            }
-            if ch == 0x5B { // '['
-                // 跳过 `[[wikilink]]` 与图片 `![alt](src)`
-                let isWiki = (i + 1 < len && text.character(at: i + 1) == 0x5B)
-                let isImage = (i > 0 && text.character(at: i - 1) == 0x21)
-                if isWiki || isImage {
-                    i += isWiki ? 2 : 1
-                    continue
-                }
-                var depth = 1
-                var j = i + 1
-                while j < len && depth > 0 {
-                    let c = text.character(at: j)
-                    if c == 0x5C {
-                        j += 2
-                        continue
-                    }
-                    if c == 0x5B { depth += 1 }
-                    else if c == 0x5D { depth -= 1 }
-                    if depth > 0 { j += 1 }
-                }
-                if depth == 0, j + 1 < len, text.character(at: j + 1) == 0x28 { // ']('
-                    let destStart = j + 2
-                    if let (destEnd, destination) = parseLinkDestination(in: text, from: destStart) {
-                        if localOffset >= i && localOffset <= destEnd {
-                            return validatedExternalURL(destination)
-                        }
-                        i = destEnd + 1
-                        continue
-                    }
-                }
-            }
-            i += 1
-        }
-        return nil
-    }
-
-    private nonisolated static func parseLinkDestination(in text: NSString, from start: Int) -> (endParen: Int, url: String)? {
-        let len = text.length
-        var p = start
-        while p < len {
-            let c = text.character(at: p)
-            if c == 0x20 || c == 0x09 { p += 1 } else { break }
-        }
-        guard p < len else { return nil }
-
-        if text.character(at: p) == 0x3C { // '<'
-            let urlStart = p + 1
-            var q = urlStart
-            while q < len && text.character(at: q) != 0x3E && text.character(at: q) != 0x0A {
-                q += 1
-            }
-            guard q < len, text.character(at: q) == 0x3E else { return nil }
-            let rawURL = text.substring(with: NSRange(location: urlStart, length: q - urlStart))
-            var close = q + 1
-            while close < len && text.character(at: close) != 0x29 { close += 1 }
-            guard close < len else { return nil }
-            return (close, rawURL)
-        }
-
-        let urlStart = p
-        var parenDepth = 0
-        var urlEnd = p
-        while p < len {
-            let c = text.character(at: p)
-            if c == 0x5C && p + 1 < len {
-                p += 2
-                urlEnd = p
-                continue
-            }
-            if c == 0x28 { // '('
-                parenDepth += 1
-                p += 1
-                urlEnd = p
-                continue
-            }
-            if c == 0x29 { // ')'
-                if parenDepth == 0 {
-                    let rawURL = text.substring(with: NSRange(location: urlStart, length: urlEnd - urlStart))
-                    return (p, rawURL)
-                }
-                parenDepth -= 1
-                p += 1
-                urlEnd = p
-                continue
-            }
-            if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D {
-                // URL 后可能跟随可选标题 `"title"`，继续定位闭合 `)`
-                let rawURL = text.substring(with: NSRange(location: urlStart, length: urlEnd - urlStart))
-                var close = p
-                while close < len && text.character(at: close) != 0x29 { close += 1 }
-                guard close < len else { return nil }
-                return (close, rawURL)
-            }
-            p += 1
-            urlEnd = p
-        }
-        return nil
-    }
-
-    private nonisolated static func extractAngleBracketAutolink(in text: NSString, localOffset: Int) -> URL? {
-        let len = text.length
-        var left = localOffset
-        while left >= 0 {
-            let c = text.character(at: left)
-            if c == 0x3C { break } // '<'
-            if c == 0x3E || c == 0x20 || c == 0x09 || c == 0x0A { return nil }
-            left -= 1
-        }
-        guard left >= 0, text.character(at: left) == 0x3C else { return nil }
-        var right = max(localOffset, left + 1)
-        while right < len {
-            let c = text.character(at: right)
-            if c == 0x3E { break } // '>'
-            if c == 0x3C || c == 0x20 || c == 0x09 || c == 0x0A { return nil }
-            right += 1
-        }
-        guard right < len, text.character(at: right) == 0x3E else { return nil }
-        let inner = text.substring(with: NSRange(location: left + 1, length: right - left - 1))
-        return validatedExternalURL(inner)
-    }
-
-    private nonisolated static func extractBareURL(in text: NSString, localOffset: Int) -> URL? {
-        let len = text.length
-        func isStop(_ unit: unichar) -> Bool {
-            unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D
-                || unit == 0x3C || unit == 0x3E || unit == 0x22 || unit == 0x27
-        }
-        var start = localOffset
-        while start > 0 && !isStop(text.character(at: start - 1)) { start -= 1 }
-        var end = localOffset
-        while end < len && !isStop(text.character(at: end)) { end += 1 }
-        guard end > start else { return nil }
-        var token = text.substring(with: NSRange(location: start, length: end - start))
-        while let last = token.last, [".", ",", ";", ":", ")", "]", "!", "?"].contains(last) {
-            token.removeLast()
-        }
-        return validatedExternalURL(token)
     }
 }
 
@@ -491,12 +327,18 @@ actor AgentMarkdownRenderer {
     }
 }
 
-/// 原生零 WebView 富文本消息视图：复用 `DiagramTextView`、`SourceStyling`、`NoteLayoutFragment`、
-/// `CodeSyntaxHighlighter`、`MediaView`、`MathView` 与 `DiagramView`，水平零缩进齐平于过程/审批细线。
+/// 原生零 WebView 富文本消息视图：继承共享 `InlineReadingSurfaceView`，复用 `DiagramTextView`、
+/// `SourceStyling`、`InlineReadingAssembly`、Callout / 空围栏代码卡与附件管线，水平零缩进齐平于过程/审批细线。
 @MainActor
-final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManagerDelegate {
-    private let textView = DiagramTextView(diagramLayout: true)
-    private let styling = SourceStyling()
+final class AgentMarkdownContentView: InlineReadingSurfaceView {
+    private struct HeightCacheKey: Equatable {
+        let contentKey: AgentMarkdownCacheKey
+        let widthBucket: Int
+        let sizeBitPattern: UInt64
+        let dark: Bool
+        let increasedContrast: Bool
+        let layoutVersion: UInt64
+    }
 
     var onHeightChange: ((CGFloat, UInt64) -> Void)?
     var onOpenResolvedLink: ((String, String?) -> Void)?
@@ -513,12 +355,10 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
     private var appliedCacheKey: AgentMarkdownCacheKey?
     private var appliedWidth: CGFloat = 0
     private var reportedHeight: CGFloat = 0
+    private var layoutVersion: UInt64 = 0
+    private var cachedHeightKey: HeightCacheKey?
+    private var cachedHeightValue: CGFloat = 0
 
-    private var displayRanges: [NSRange] = []
-    private var fallbackBlocks: Set<Int> = []
-    private var diagrams: [NoteDiagram] = []
-    private var pendingCollapses: [UInt32: Set<String>] = [:]
-    private var diagramTasks: [UInt32: Task<Void, Never>] = [:]
     private var linkTasks: [UUID: Task<Void, Never>] = [:]
     private var tornDown = false
 
@@ -528,35 +368,15 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
         super.init(frame: frameRect)
         clipsToBounds = true
         styling.flushCodeBlockCards = true
-
-        textView.isReading = true
-        textView.isEmbedded = true
         textView.flushCodeBlockCards = true
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.drawsBackground = false
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.lineFragmentPadding = 0
         textView.textContainerInset = NSSize(width: 0, height: 2)
-        textView.frame = CGRect(x: 0, y: 0, width: max(120, frameRect.width), height: 1)
-        textView.autoresizingMask = [.width]
-        textView.sourceStyling = styling
-        textView.textLayoutManager?.delegate = self
         textView.onDocumentHeightChange = { [weak self] in
+            self?.invalidateMeasuredHeight()
             self?.measureAndReportHeight(dispatchAsync: true)
         }
         textView.embeddedHitsInteractiveElement = { [weak self] event in
-            self?.hitsInteractiveElement(event) ?? false
+            self?.surfaceHitsInteractiveElement(event) ?? false
         }
-        addSubview(textView)
-
-        let click = NSClickGestureRecognizer(target: self, action: #selector(handleClick(_:)))
-        click.delaysPrimaryMouseButtonEvents = false
-        click.delegate = self
-        textView.addGestureRecognizer(click)
-        setAccessibilityElement(false)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -584,6 +404,7 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
         self.appliedCacheKey = prepared.cacheKey
         self.appliedWidth = targetWidth
         self.pendingCollapses.removeAll(keepingCapacity: false)
+        invalidateMeasuredHeight()
 
         textView.bodyFontSize = prepared.fontSize
         textView.bodyFontFamily = prepared.bodyFont
@@ -604,6 +425,9 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
     func measuredHeight(forWidth width: CGFloat) -> CGFloat {
         guard !tornDown, prepared != nil else { return max(20, reportedHeight) }
         let targetWidth = max(120, width.isFinite ? width : max(120, appliedWidth))
+        if let key = makeHeightCacheKey(forWidth: targetWidth), key == cachedHeightKey, cachedHeightValue > 0 {
+            return cachedHeightValue
+        }
         if abs(textView.frame.width - targetWidth) > 0.5 {
             textView.frame.size.width = targetWidth
             textView.textContainer?.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
@@ -611,6 +435,10 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
         let h = computeFullContentHeight(forWidth: targetWidth)
         if abs(h - reportedHeight) > 0.5 {
             reportedHeight = h
+        }
+        if let key = makeHeightCacheKey(forWidth: targetWidth) {
+            cachedHeightKey = key
+            cachedHeightValue = h
         }
         return h
     }
@@ -629,135 +457,45 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
         diagramService = nil
         vault = nil
         prepared = nil
-        diagrams = []
-        displayRanges = []
-        fallbackBlocks = []
-        pendingCollapses = [:]
-        textView.onDocumentHeightChange = nil
-        textView.tearDownForRemoval()
+        cachedHeightKey = nil
+        cachedHeightValue = 0
+        tearDownSurface()
+    }
+
+    private func invalidateMeasuredHeight() {
+        layoutVersion &+= 1
+        cachedHeightKey = nil
+    }
+
+    private func makeHeightCacheKey(forWidth width: CGFloat) -> HeightCacheKey? {
+        guard let prepared else { return nil }
+        return HeightCacheKey(
+            contentKey: prepared.cacheKey,
+            widthBucket: Int((width * 2.0).rounded()),
+            sizeBitPattern: prepared.fontSize.bitPattern,
+            dark: prepared.dark,
+            increasedContrast: prepared.increasedContrast || DiagramTextView.simulateHighContrast,
+            layoutVersion: layoutVersion
+        )
     }
 
     private func cancelInFlightTasks() {
-        diagramTasks.values.forEach { $0.cancel() }
-        diagramTasks.removeAll(keepingCapacity: false)
+        cancelSurfaceDiagramTasks()
         linkTasks.values.forEach { $0.cancel() }
         linkTasks.removeAll(keepingCapacity: false)
     }
 
     private func rebuildDocument(prepared: PreparedAgentMarkdown) {
         let info = prepared.info
-        let source = info.content as NSString
-        let display = NSMutableString(string: info.text)
-        let hasProperties = info.text.hasPrefix("\u{e000}")
-
-        displayRanges = []
-        displayRanges.reserveCapacity(info.blocks.count)
-        fallbackBlocks = []
-        diagrams = []
-
-        let unresolvedRanges: [Range<Int>] = info.links.compactMap {
-            guard !$0.inDiagram, !$0.attachment, $0.resolvedPath == nil else { return nil }
-            let start = Int($0.startUtf16)
-            return start..<(start + Int($0.lengthUtf16))
-        }
-
-        var runs: [SourceStyleRun] = []
-        var ordinal: UInt32 = 0
-        var shift = 0
-        var labelDeltas = [Int](repeating: 0, count: info.blocks.count)
-
-        for (index, block) in info.blocks.enumerated() {
-            let original = NSRange(location: Int(block.displayStart) + shift, length: Int(block.displayLength))
-            var range = original
-            var labelDelta = 0
-
-            if block.diagram {
-                ordinal += 1
-                if var diagram = prepared.diagrams.first(where: { $0.ordinal == ordinal }), diagram.prepared != nil {
-                    diagram.range = range
-                    diagram.tailStart = range.location
-                    diagrams.append(diagram)
-                } else if NSMaxRange(original) <= display.length {
-                    let sourceRange = NSRange(
-                        location: Int(block.sourceStartUtf16),
-                        length: Int(block.sourceLengthUtf16)
-                    )
-                    let replacement = NSMaxRange(sourceRange) <= source.length
-                        ? source.substring(with: sourceRange)
-                        : ""
-                    display.replaceCharacters(in: original, with: replacement)
-                    range.length = (replacement as NSString).length
-                    shift += range.length - original.length
-                    fallbackBlocks.insert(index)
-                }
-            } else if hasProperties && block.displayStart == 0 && original.location < display.length {
-                let label = L10n.string("Properties")
-                labelDelta = (label as NSString).length - 1
-                display.replaceCharacters(in: NSRange(location: original.location, length: 1), with: label)
-                range.length += labelDelta
-                shift += labelDelta
-                labelDeltas[index] = labelDelta
-            }
-
-            displayRanges.append(range)
-
-            if fallbackBlocks.contains(index) {
-                runs.append(SourceStyleRun(
-                    start: UInt64(range.location),
-                    length: UInt64(range.length),
-                    mask: SourceStyleMask.codeBlock.rawValue
-                ))
-            } else {
-                for run in block.runs {
-                    var start = Int(run.start)
-                    var length = Int(run.length)
-                    if labelDelta != 0 {
-                        if start == 0 && run.mask == SourceStyleMask.frontmatter.rawValue {
-                            length += labelDelta
-                        } else if start >= 1 {
-                            start += labelDelta
-                        }
-                    }
-                    guard length > 0 else { continue }
-                    var mask = SourceStyleMask(rawValue: run.mask)
-                    if mask.contains(.wiki) {
-                        let sourceStart = Int(block.sourceStartUtf16 + run.sourceStartUtf16)
-                        if unresolvedRanges.contains(where: { $0.contains(sourceStart) }) {
-                            mask.insert(.unresolved)
-                        }
-                    }
-                    runs.append(SourceStyleRun(
-                        start: UInt64(range.location + start),
-                        length: UInt64(length),
-                        mask: mask.rawValue
-                    ))
-                }
-            }
-        }
-
-        let codeBlocks = buildCodeBlockDescriptors(
+        _ = installAssembledContent(
             info: info,
-            sourceText: source,
-            displayRanges: displayRanges,
-            fallbackBlocks: fallbackBlocks,
-            labelDeltas: labelDeltas
-        )
-
-        styling.installReading(
-            runs,
-            size: prepared.fontSize,
+            preparedDiagrams: prepared.diagrams,
+            fontSize: prepared.fontSize,
             bodyFont: prepared.bodyFont,
             codeFont: prepared.codeFont,
-            contrast: prepared.increasedContrast
+            contrast: prepared.increasedContrast,
+            markUnresolvedWikiLinks: true
         )
-        styling.installReadingCodeBlocks(codeBlocks)
-        styling.installReadingCallouts([])
-
-        textView.clearAttachedContent()
-        textView.textStorage?.setAttributedString(
-            NSAttributedString(string: display as String, attributes: styling.style(0))
-        )
-        textView.sourceUTF16Length = display.length
 
         textView.onOpenLink = { [weak self] _, target, heading in
             self?.resolveAndOpenDiagramLink(target: target, heading: heading)
@@ -767,7 +505,25 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
             self?.toggleDiagramSubgraph(ordinal: ordinal, id: id)
         }
 
-        installAttachments(prepared: prepared)
+        let knowledge = KnowledgeMarkupInfo(links: info.links, tags: info.tags)
+        installCommonAttachments(
+            info: info,
+            media: prepared.media,
+            math: prepared.math,
+            fontSize: prepared.fontSize,
+            vaultRoot: prepared.vaultRoot,
+            knowledge: knowledge,
+            knowledgeVersion: prepared.knowledgeVersion,
+            bodyFont: prepared.bodyFont,
+            codeFont: prepared.codeFont,
+            onOpenTableLink: { [weak self] target, heading in
+                self?.openWikilinkFromTable(target: target, heading: heading)
+            },
+            onShowTag: { [weak self] tag in
+                self?.onShowTag?(tag)
+            },
+            refresh: nil
+        )
         textView.install(diagrams)
         textView.reconfigureVisibleFragments()
         if let diagramStorage = textView.diagramStorage {
@@ -775,159 +531,6 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
         }
         textView.needsLayout = true
         textView.needsDisplay = true
-    }
-
-    /// 复用 `ReadingText` 同源围栏代码块描述符提取，使代码块获得词法着色、语言头与复制按钮。
-    private func buildCodeBlockDescriptors(
-        info: EmbedContentInfo,
-        sourceText: NSString,
-        displayRanges: [NSRange],
-        fallbackBlocks: Set<Int>,
-        labelDeltas: [Int]
-    ) -> [CodeBlockDescriptor] {
-        var found: [CodeBlockDescriptor] = []
-        for (index, block) in info.blocks.enumerated() where !block.diagram && !fallbackBlocks.contains(index) {
-            guard index < displayRanges.count, displayRanges[index].length > 0 else { continue }
-            let blockDisplayStart = displayRanges[index].location
-            let labelDelta = index < labelDeltas.count ? labelDeltas[index] : 0
-            var runIdx = 0
-            let blockRuns = block.runs
-
-            while runIdx < blockRuns.count {
-                let firstRun = blockRuns[runIdx]
-                guard SourceStyleMask(rawValue: firstRun.mask).contains(.codeBlock) else {
-                    runIdx += 1
-                    continue
-                }
-                let runSourceStart = Int(block.sourceStartUtf16 + firstRun.sourceStartUtf16)
-                let openLine = CodeSyntaxHighlighter.findOpeningFenceLine(
-                    in: sourceText,
-                    blockStart: Int(block.sourceStartUtf16),
-                    bodyStart: runSourceStart
-                )
-                let openInfo = openLine.flatMap { CodeSyntaxHighlighter.parseOpeningFence(line: $0.line) }
-                var groupEnd = runIdx + 1
-                var prevRunSourceEnd = min(
-                    sourceText.length,
-                    Int(block.sourceStartUtf16 + firstRun.sourceStartUtf16 + firstRun.sourceLengthUtf16)
-                )
-                while groupEnd < blockRuns.count,
-                      SourceStyleMask(rawValue: blockRuns[groupEnd].mask).contains(.codeBlock) {
-                    let currRun = blockRuns[groupEnd]
-                    let currRunSourceStart = min(
-                        sourceText.length,
-                        Int(block.sourceStartUtf16 + currRun.sourceStartUtf16)
-                    )
-                    if let openInfo, currRunSourceStart > prevRunSourceEnd {
-                        let gap = sourceText.substring(with: NSRange(
-                            location: prevRunSourceEnd,
-                            length: currRunSourceStart - prevRunSourceEnd
-                        ))
-                        if CodeSyntaxHighlighter.containsClosingFence(
-                            in: gap,
-                            fenceChar: openInfo.fenceChar,
-                            minCount: openInfo.fenceCount
-                        ) {
-                            break
-                        }
-                    }
-                    prevRunSourceEnd = max(
-                        prevRunSourceEnd,
-                        min(
-                            sourceText.length,
-                            Int(block.sourceStartUtf16 + currRun.sourceStartUtf16 + currRun.sourceLengthUtf16)
-                        )
-                    )
-                    groupEnd += 1
-                }
-                runIdx = groupEnd
-
-                let lastRun = blockRuns[groupEnd - 1]
-                let rawStart = Int(firstRun.start)
-                let rawEnd = Int(lastRun.start + lastRun.length)
-                let dispLocalStart = rawStart + (rawStart > 0 ? labelDelta : 0)
-                let dispLocalEnd = rawEnd + (rawEnd > 0 ? labelDelta : 0)
-                guard dispLocalEnd > dispLocalStart else { continue }
-                let dispRange = NSRange(
-                    location: blockDisplayStart + dispLocalStart,
-                    length: dispLocalEnd - dispLocalStart
-                )
-                found.append(CodeBlockDescriptor(
-                    range: dispRange,
-                    openingLine: NSRange(location: dispRange.location, length: 0),
-                    closingLine: NSRange(location: NSMaxRange(dispRange), length: 0),
-                    bodyRange: dispRange,
-                    language: openInfo?.language,
-                    fenceChar: openInfo?.fenceChar ?? 0,
-                    fenceCount: openInfo?.fenceCount ?? 0,
-                    isFenced: openInfo != nil,
-                    isTopLevel: openInfo?.isTopLevel ?? false
-                ))
-            }
-        }
-        return found.sorted { $0.bodyRange.location < $1.bodyRange.location }
-    }
-
-    private func displayRange(start: UInt64, length: UInt64) -> NSRange? {
-        guard let info = prepared?.info,
-              let index = info.blocks.firstIndex(where: {
-                  start >= $0.displayStart && start < $0.displayStart + $0.displayLength
-              }),
-              !fallbackBlocks.contains(index),
-              index < displayRanges.count else {
-            return nil
-        }
-        let location = displayRanges[index].location + Int(start - info.blocks[index].displayStart)
-        guard location >= 0, location + Int(length) <= textView.sourceUTF16Length else { return nil }
-        return NSRange(location: location, length: Int(length))
-    }
-
-    private func installAttachments(prepared: PreparedAgentMarkdown) {
-        let available = Double(textView.layoutContentWidth)
-        let info = prepared.info
-        let knowledge = KnowledgeMarkupInfo(links: info.links, tags: info.tags)
-
-        let mediaItems = prepared.media.compactMap { item -> NoteMedia? in
-            guard let range = displayRange(
-                start: item.block.displayStart,
-                length: item.block.displayLength
-            ) else { return nil }
-            return NoteMedia(range: range, prepared: item)
-        }
-        textView.installMedia(
-            mediaItems,
-            width: available,
-            size: prepared.fontSize,
-            vault: prepared.vaultRoot,
-            knowledge: knowledge,
-            knowledgeVersion: prepared.knowledgeVersion,
-            bodyFont: prepared.bodyFont,
-            codeFont: prepared.codeFont,
-            onOpenLink: { [weak self] target, heading in
-                self?.openWikilinkFromTable(target: target, heading: heading)
-            },
-            onShowTag: { [weak self] tag in
-                self?.onShowTag?(tag)
-            },
-            refresh: {}
-        )
-
-        let formulas = prepared.math.compactMap { item -> NoteMath? in
-            guard let range = displayRange(
-                start: item.block.displayStart,
-                length: item.block.displayLength
-            ) else { return nil }
-            return NoteMath(range: range, prepared: item, offset: range.location)
-        }
-        textView.installInlineMath(
-            formulas.filter { !$0.prepared.block.block },
-            width: available,
-            size: prepared.fontSize,
-            replacing: NSRange(location: 0, length: textView.sourceUTF16Length)
-        )
-        textView.invalidateInlineMath()
-        textView.installMath(formulas, width: available, size: prepared.fontSize)
-        textView.installFormulaAccessibility(formulas)
     }
 
     private func computeFullContentHeight(forWidth width: CGFloat) -> CGFloat {
@@ -958,7 +561,7 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
     private func measureAndReportHeight(dispatchAsync: Bool) {
         guard !tornDown, prepared != nil else { return }
         let width = max(120, bounds.width > 0.5 ? bounds.width : appliedWidth)
-        let height = computeFullContentHeight(forWidth: width)
+        let height = measuredHeight(forWidth: width)
         guard abs(height - reportedHeight) > 0.5 else { return }
         reportedHeight = height
         let generation = activeGeneration
@@ -983,21 +586,6 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
         if textView.frame.height < bounds.height - 0.5 {
             textView.frame.size.height = bounds.height
         }
-    }
-
-    func textLayoutManager(
-        _ manager: NSTextLayoutManager,
-        textLayoutFragmentFor location: any NSTextLocation,
-        in element: NSTextElement
-    ) -> NSTextLayoutFragment {
-        let fragment = NoteLayoutFragment(textElement: element, range: nil)
-        if let content = manager.textContentManager {
-            textView.configure(
-                fragment,
-                at: content.offset(from: content.documentRange.location, to: location)
-            )
-        }
-        return fragment
     }
 
     // MARK: - In-Memory Mermaid Subgraph Collapse
@@ -1034,31 +622,17 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
             guard let result = rendered.first, result.reason == nil, result.prepared != nil else { return }
             self.diagrams[index] = result
             self.textView.install(self.diagrams)
+            self.invalidateMeasuredHeight()
             self.measureAndReportHeight(dispatchAsync: true)
         }
     }
 
     // MARK: - Click Handling (Wikilinks, Tags, Safe External Links)
 
-    @objc private func handleClick(_ recognizer: NSClickGestureRecognizer) {
-        guard let event = NSApp.currentEvent, event.clickCount == 1 else { return }
-        let point = textView.convert(event.locationInWindow, from: nil)
-        if textView.codeCopyButtons.values.contains(where: { !$0.isHidden && $0.frame.contains(point) }) {
-            return
-        }
+    override func handlePrimaryClick(_ event: NSEvent) {
         guard textView.selectedRange().length == 0,
               let position = textView.knowledgeCharacter(at: event) else { return }
         activate(at: position)
-    }
-
-    private func hitsInteractiveElement(_ event: NSEvent) -> Bool {
-        let point = textView.convert(event.locationInWindow, from: nil)
-        if textView.codeCopyButtons.values.contains(where: { !$0.isHidden && $0.frame.contains(point) }) {
-            return true
-        }
-        guard let position = textView.knowledgeCharacter(at: event) else { return false }
-        let mask = SourceStyleMask(rawValue: styling.mask(at: position))
-        return mask.containsAny([.wiki, .link, .tag])
     }
 
     @discardableResult
@@ -1100,18 +674,13 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
             return true
         }
 
-        if mask.contains(.link) {
-            if let hit = extractMarkdownLinkAtUtf16(text: info.content, utf16Offset: UInt64(source)) {
-                if let onOpenSourceLink {
-                    onOpenSourceLink(hit.destination)
-                    return true
-                }
-                if let url = AgentMarkdownLinks.validatedExternalURL(hit.destination) {
-                    onOpenExternalURL?(url)
-                    return true
-                }
+        if mask.contains(.link),
+           let hit = extractMarkdownLinkAtUtf16(text: info.content, utf16Offset: UInt64(source)) {
+            if let onOpenSourceLink {
+                onOpenSourceLink(hit.destination)
+                return true
             }
-            if let url = AgentMarkdownLinks.extractExternalURL(in: info.content as NSString, around: source) {
+            if let url = AgentMarkdownLinks.validatedExternalURL(hit.destination) {
                 onOpenExternalURL?(url)
                 return true
             }
@@ -1171,34 +740,8 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
     }
 
     func sourcePosition(at position: Int) -> Int? {
-        guard let info = prepared?.info,
-              let index = displayRanges.firstIndex(where: { NSLocationInRange(position, $0) }) else {
-            return nil
-        }
-        let block = info.blocks[index]
-        let local = position - displayRanges[index].location
-        if fallbackBlocks.contains(index) {
-            return Int(block.sourceStartUtf16) + local
-        }
-        guard let run = block.runs.first(where: {
-            local >= Int($0.start) && local < Int($0.start + $0.length)
-        }) else {
-            return Int(block.sourceStartUtf16)
-        }
-        let base = Int(block.sourceStartUtf16 + run.sourceStartUtf16)
-        if run.sourceLengthUtf16 == run.length {
-            return base + (local - Int(run.start))
-        }
-        return base
-    }
-}
-
-extension AgentMarkdownContentView: NSGestureRecognizerDelegate {
-    func gestureRecognizer(
-        _ gestureRecognizer: NSGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith other: NSGestureRecognizer
-    ) -> Bool {
-        true
+        guard let info = prepared?.info else { return nil }
+        return surfaceSourcePosition(at: position, info: info)
     }
 }
 
@@ -1207,6 +750,7 @@ extension AgentMarkdownContentView {
     var inspectionTextView: DiagramTextView { textView }
     var inspectionStyling: SourceStyling { styling }
     var inspectionCodeBlockCount: Int { styling.codeBlocks.count }
+    var inspectionCalloutCount: Int { styling.calloutBlocks.count }
     var inspectionMediaCount: Int { textView.mediaViews.count }
     var inspectionMathCount: Int { textView.mathViews.count + textView.inlineMath.count }
     var inspectionDiagramCount: Int { textView.diagramViews.count }
