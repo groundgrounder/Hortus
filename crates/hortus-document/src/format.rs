@@ -90,6 +90,36 @@ fn byte(text: &str, offset: u64, ceil: bool) -> usize {
     text.len()
 }
 
+fn starts_opening_fence(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    loop {
+        let mut spaces = 0;
+        while index < bytes.len() && bytes[index] == b' ' && spaces < 4 {
+            index += 1;
+            spaces += 1;
+        }
+        if bytes.get(index) == Some(&b'\t') || spaces >= 4 {
+            return false;
+        }
+        if bytes.get(index) == Some(&b'>') {
+            index += 1;
+            if bytes.get(index) == Some(&b' ') {
+                index += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let content = &bytes[index..];
+    let symbol = match content.first() {
+        Some(&symbol) if symbol == b'`' || symbol == b'~' => symbol,
+        _ => return false,
+    };
+    let width = content.iter().take_while(|&&unit| unit == symbol).count();
+    width >= 3 && (symbol != b'`' || !content[width..].contains(&b'`'))
+}
+
 fn selection(text: &str, a: u64, b: u64) -> Range<usize> {
     let mut start = byte(text, a.min(b), false);
     let mut end = byte(text, a.max(b), a != b);
@@ -212,6 +242,9 @@ fn inspect(text: &str, sel: &Range<usize>, lines: &Lines) -> FormatContext {
             break;
         }
         let end = start + row.len();
+        if start > touched.end && opening.is_some() && starts_opening_fence(row) {
+            break;
+        }
         while fences.peek().is_some_and(|f| f.end <= start) {
             fences.next();
         }

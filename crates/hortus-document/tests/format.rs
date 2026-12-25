@@ -283,6 +283,147 @@ fn utf16_and_local_replacements() {
     }
 }
 
+fn utf16_offset(text: &str, byte: usize) -> u64 {
+    text[..byte].encode_utf16().count() as u64
+}
+
+fn needle_selections(text: &str, needle: &str) -> Vec<(u64, u64)> {
+    let byte = text
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing {needle:?} in {text:?}"));
+    let start = utf16_offset(text, byte);
+    let end = start + needle.encode_utf16().count() as u64;
+    vec![(start, end), (start, start), (end, end)]
+}
+
+fn selections_for(text: &str, needles: &[&str]) -> Vec<(u64, u64)> {
+    let total = text.encode_utf16().count() as u64;
+    let mut result = vec![(0, 0), (total, total)];
+    let mut byte = 0;
+    for line in text.split_inclusive('\n') {
+        let start = utf16_offset(text, byte);
+        byte += line.len();
+        let end = utf16_offset(text, byte);
+        result.push((start, end));
+        result.push((start, start));
+        result.push((end, end));
+        let mut content_end = if line.ends_with('\n') {
+            end.saturating_sub(1)
+        } else {
+            end
+        };
+        if line.ends_with("\r\n") {
+            content_end = content_end.saturating_sub(1);
+        }
+        result.push((start, content_end));
+        result.push((content_end, content_end));
+    }
+    for needle in needles {
+        result.extend(needle_selections(text, needle));
+    }
+    result.sort_unstable();
+    result.dedup();
+    result
+}
+
+#[test]
+fn document_format_window_matches_full_text_oracle() {
+    let cases: [(&str, &[&str]); 27] = [
+        (
+            "---\nx: y\n---\n\nbody **bold** 😀\n",
+            &["x: y", "body **bold** 😀"],
+        ),
+        ("---\n---\n\nbody\n", &["body"]),
+        ("---\nx: y\n...\nhello\n", &["hello"]),
+        ("---\r\nx: y\r\n---\r\nhello\r\n", &["hello"]),
+        ("---\nx: y\n---   \nhello\n", &["hello"]),
+        (
+            "    ```rust\n    let x = 1;\n\nhello world\n",
+            &["let x = 1;", "hello world"],
+        ),
+        (
+            "\t```rust\n\tlet x = 1;\n\nhello world\n",
+            &["let x = 1;", "hello world"],
+        ),
+        (
+            "```inline code``` text\n\nhello world\n",
+            &["inline", "hello world"],
+        ),
+        (
+            "> ```mermaid\n> flowchart TD\n> ```\n\nhello\n",
+            &["flowchart TD", "hello"],
+        ),
+        (
+            ">    ```mermaid\n>    flowchart TD\n>    ```\n\nhello\n",
+            &["flowchart TD", "hello"],
+        ),
+        (
+            "> > ```rust\n> > let x = 1;\n> > ```\n\nhello\n",
+            &["let x = 1;", "hello"],
+        ),
+        (
+            "```rust\nlet x = 1;\n```\n```mermaid\n\nflowchart TD\n```\n",
+            &["let x = 1;", "flowchart TD"],
+        ),
+        (
+            "paragraph 1\n\nparagraph 2\n",
+            &["paragraph 1", "paragraph 2"],
+        ),
+        ("$$\n\nhello\n", &["hello"]),
+        ("$$\n\n```\n$$\n```\n\nhello\n", &["hello"]),
+        ("$$\nhello\n\n```\n$$\n```\n", &["hello"]),
+        ("$$\nx = y\n$$\n\nhello\n", &["x = y", "hello"]),
+        (
+            "> [!note] Title\n> body line\n\n| a | b |\n| --- | --- |\n| c | d |\n\ntail\n",
+            &["body line", "| a | b |", "tail"],
+        ),
+        (
+            "---\r\n标题: 😀\r\n---\r\n\r\n中文 **粗体** 😀\r\n\r\n$$\r\n😀 + 中\r\n$$\r\n\r\n```mermaid\r\nflowchart TD\r\n    A --> B\r\n```\r\n\r\n尾段 😀\r\n",
+            &["中文 **粗体** 😀", "😀 + 中", "flowchart TD", "尾段 😀"],
+        ),
+        (
+            "```rust\nlet x = 1;\n\nhello world\n",
+            &["let x = 1;", "hello world"],
+        ),
+        ("$$\n\nhello\n```\n$$\n```\n", &["hello"]),
+        ("~~~\ncode\n\nhello\n", &["code", "hello"]),
+        (
+            "~~~rust `ok`\nlet x = 1;\n~~~\n\nhello\n",
+            &["let x = 1;", "hello"],
+        ),
+        (
+            ">     ```mermaid\n>     flowchart TD\n>     ```\n\nhello\n",
+            &["flowchart TD", "hello"],
+        ),
+        ("paragraph\n   \nsecond\n", &["paragraph", "second"]),
+        ("paragraph\n\n", &["paragraph"]),
+        ("---\n---\n---\n", &["---"]),
+    ];
+    for (case_index, &(text, needles)) in cases.iter().enumerate() {
+        let selections = selections_for(text, needles);
+        for styled in [false, true] {
+            let mut document = Document::new(text);
+            if styled {
+                document.style_changes(u64::MAX, true).unwrap();
+            }
+            for &(start, end) in &selections {
+                assert_eq!(
+                    document.format_context(start, end).unwrap(),
+                    context(text, start, end),
+                    "context case={case_index} styled={styled} range={start}..{end} text={text:?}"
+                );
+                for action in ALL {
+                    assert_eq!(
+                        document.apply_format(start, end, action).unwrap(),
+                        apply(text, start, end, action),
+                        "apply case={case_index} styled={styled} range={start}..{end} action={action:?} text={text:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn large_document() {
     use std::time::Instant;

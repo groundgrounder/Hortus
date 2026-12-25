@@ -33,8 +33,6 @@ pub struct Document {
     panic_reading: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     last_format_window_units: usize,
-    #[cfg(any(test, feature = "test-hooks"))]
-    last_format_window_cached: bool,
 }
 
 impl Document {
@@ -66,8 +64,6 @@ impl Document {
             panic_reading: false,
             #[cfg(any(test, feature = "test-hooks"))]
             last_format_window_units: 0,
-            #[cfg(any(test, feature = "test-hooks"))]
-            last_format_window_cached: false,
         }
     }
     pub fn revision(&self) -> u64 {
@@ -87,7 +83,6 @@ impl Document {
         #[cfg(any(test, feature = "test-hooks"))]
         {
             self.last_format_window_units = 0;
-            self.last_format_window_cached = false;
         }
     }
     pub fn cached_text(&mut self) -> io::Result<Arc<str>> {
@@ -108,7 +103,7 @@ impl Document {
         let (start, end) = selection_units(&self.units, start_utf16, end_utf16);
         let body_end = self.format_body_end();
         if start < body_end {
-            self.record_format_window(0, false);
+            self.record_format_window(0);
             return Ok(format::FormatContext {
                 frontmatter: true,
                 formatting_disabled: true,
@@ -117,7 +112,7 @@ impl Document {
             });
         }
         let window = self.format_window(start, end)?;
-        self.record_format_window(window.units, false);
+        self.record_format_window(window.units);
         Ok(format::context(&window.text, window.start, window.end))
     }
     pub fn apply_format(
@@ -129,7 +124,7 @@ impl Document {
         let (start, end) = selection_units(&self.units, start_utf16, end_utf16);
         let body_end = self.format_body_end();
         if start < body_end {
-            self.record_format_window(0, false);
+            self.record_format_window(0);
             let start = start as u64;
             return Ok(format::FormatEdit {
                 replace_start: start,
@@ -141,7 +136,7 @@ impl Document {
             });
         }
         let window = self.format_window(start, end)?;
-        self.record_format_window(window.units, false);
+        self.record_format_window(window.units);
         let mut edit = format::apply_with_newline(
             &window.text,
             window.start,
@@ -156,12 +151,11 @@ impl Document {
         Ok(edit)
     }
     #[cfg(any(test, feature = "test-hooks"))]
-    fn record_format_window(&mut self, units: usize, cached: bool) {
+    fn record_format_window(&mut self, units: usize) {
         self.last_format_window_units = units;
-        self.last_format_window_cached = cached;
     }
     #[cfg(not(any(test, feature = "test-hooks")))]
-    fn record_format_window(&mut self, _units: usize, _cached: bool) {}
+    fn record_format_window(&mut self, _units: usize) {}
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn last_format_window_units(&self) -> usize {
@@ -169,71 +163,11 @@ impl Document {
     }
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
-    pub fn last_format_window_cached(&self) -> bool {
-        self.last_format_window_cached
-    }
-    fn format_styles_current(&self) -> bool {
-        self.styled
-            && self.style_revision == self.revision
-            && self.style_kind == DocumentKind::Markdown
-            && self.dirty_style.is_none()
+    pub fn has_cached_text(&self) -> bool {
+        self.cached_text.is_some()
     }
     fn format_body_end(&self) -> usize {
-        if self.format_styles_current() {
-            return self
-                .styles
-                .iter()
-                .find(|run| run.mask & FRONTMATTER_MASK != 0)
-                .map_or(0, |run| run.range.end.min(self.units.len()));
-        }
         frontmatter_end(&self.units)
-    }
-    fn style_mask_at(&self, position: usize) -> u32 {
-        let index = self.styles.partition_point(|run| run.range.end <= position);
-        self.styles
-            .get(index)
-            .filter(|run| run.range.start <= position)
-            .map_or(0, |run| run.mask)
-    }
-    fn pre_context(&self, body_end: usize, win_start: usize) -> PreContext {
-        if !self.format_styles_current() || win_start >= self.units.len() {
-            return scan_pre_context(&self.units, body_end, win_start);
-        }
-        let mask = self.style_mask_at(win_start);
-        let fence = if mask & FENCED_CODE_MASK == 0 {
-            None
-        } else {
-            let mut index = self
-                .styles
-                .partition_point(|run| run.range.end <= win_start);
-            while index > 0 && self.styles[index - 1].mask & FENCED_CODE_MASK != 0 {
-                index -= 1;
-            }
-            self.styles.get(index).and_then(|run| {
-                let opening = line_start_units(&self.units, run.range.start);
-                if opening < win_start {
-                    let end = line_end_units(&self.units, opening);
-                    opening_fence(&self.units[opening..end], opening)
-                } else {
-                    None
-                }
-            })
-        };
-        if fence.is_some() {
-            return PreContext { fence, math: false };
-        }
-        let mut math = false;
-        let mut position = body_end;
-        while position < win_start {
-            let end = line_end_units(&self.units, position);
-            if self.style_mask_at(position) & FENCED_CODE_MASK == 0
-                && is_math_delimiter(&self.units[position..end])
-            {
-                math = !math;
-            }
-            position = end;
-        }
-        PreContext { fence: None, math }
     }
     fn format_window(&self, start: usize, end: usize) -> io::Result<FormatWindow> {
         let units = &self.units;
@@ -273,7 +207,7 @@ impl Document {
             win_end = next;
             budget -= width;
         }
-        let context = self.pre_context(body_end, win_start);
+        let context = scan_pre_context(units, body_end, win_start);
         let newline = if units
             .windows(2)
             .any(|pair| pair == [b'\r' as u16, b'\n' as u16])
@@ -296,13 +230,40 @@ impl Document {
                 prefix.push_str(&info);
             }
             prefix.push_str(newline);
-        } else if context.math {
-            prefix.push_str("$$");
-            prefix.push_str(newline);
-            let closes_inside = lines_with_math_delimiter(units, win_start, win_end);
-            if !closes_inside && has_math_closing_line(units, win_end) {
-                suffix.push_str("$$");
-                suffix.push_str(newline);
+        } else {
+            let closed_math = if context.math {
+                match window_math(units, win_start, win_end) {
+                    WindowMath::Closed => Some(true),
+                    WindowMath::Interrupted => None,
+                    WindowMath::Open => {
+                        find_math_close_before_fence(units, win_end).then_some(false)
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(closes_inside) = closed_math {
+                prefix.push_str("$$");
+                prefix.push_str(newline);
+                if !closes_inside {
+                    suffix.push_str("$$");
+                    suffix.push_str(newline);
+                }
+            } else {
+                if win_start > 0 {
+                    let previous = line_start_units(units, win_start - 1);
+                    if is_blank_line(&units[previous..win_start]) {
+                        prefix.push('x');
+                        prefix.push_str(newline);
+                        prefix.push_str(newline);
+                    } else {
+                        prefix.push('x');
+                        prefix.push_str(newline);
+                    }
+                }
+                if win_end < len {
+                    push_boundary_suffix(units, win_end, newline, &mut suffix);
+                }
             }
         }
         let slice = String::from_utf16(&units[win_start..win_end]).map_err(io::Error::other)?;
@@ -422,7 +383,6 @@ impl Document {
         #[cfg(any(test, feature = "test-hooks"))]
         {
             self.last_format_window_units = 0;
-            self.last_format_window_cached = false;
         }
     }
     pub fn is_style_current(&self, kind: DocumentKind, since: u64) -> bool {
@@ -554,9 +514,7 @@ impl Document {
     }
 }
 
-const FORMAT_WINDOW_LIMIT: usize = 16 * 1024;
-const FRONTMATTER_MASK: u32 = 1 << 14;
-const FENCED_CODE_MASK: u32 = 1 << 16;
+const FORMAT_WINDOW_LIMIT: usize = 65_536;
 
 struct FormatWindow {
     text: String,
@@ -666,6 +624,14 @@ fn trim_ascii_units(mut line: &[u16]) -> &[u16] {
     line
 }
 
+fn trim_end_ascii_units(mut line: &[u16]) -> &[u16] {
+    let whitespace = |unit: u16| matches!(unit, 0x09 | 0x0A | 0x0D | 0x20);
+    while line.last().is_some_and(|&unit| whitespace(unit)) {
+        line = &line[..line.len() - 1];
+    }
+    line
+}
+
 fn is_blank_line(line: &[u16]) -> bool {
     trim_ascii_units(line).is_empty()
 }
@@ -685,7 +651,7 @@ fn frontmatter_end(units: &[u16]) -> usize {
     position = (position + 1).min(units.len());
     while position < units.len() {
         let end = line_end_units(units, position);
-        let content = trim_ascii_units(&units[position..end]);
+        let content = trim_end_ascii_units(&units[position..end]);
         if content == [b'-' as u16, b'-' as u16, b'-' as u16]
             || content == [b'.' as u16, b'.' as u16, b'.' as u16]
         {
@@ -696,29 +662,37 @@ fn frontmatter_end(units: &[u16]) -> usize {
     0
 }
 
-fn container_start(line: &[u16]) -> usize {
+fn container_start(line: &[u16]) -> Option<usize> {
     let mut index = 0;
     loop {
-        while index < line.len() && matches!(line[index], 0x09 | 0x20) {
+        let mut spaces = 0;
+        while index < line.len() && line[index] == 0x20 && spaces < 4 {
             index += 1;
+            spaces += 1;
         }
-        if index < line.len() && line[index] == b'>' as u16 {
+        if line.get(index) == Some(&0x09) || spaces >= 4 {
+            return None;
+        }
+        if line.get(index) == Some(&(b'>' as u16)) {
             index += 1;
-        } else {
-            return index;
+            if line.get(index) == Some(&0x20) {
+                index += 1;
+            }
+            continue;
         }
+        return Some(index);
     }
 }
 
 fn opening_fence(line: &[u16], line_start: usize) -> Option<WindowFence> {
-    let base = container_start(line);
+    let base = container_start(line)?;
     let content = &line[base..];
     let symbol = *content.first()?;
     if symbol != b'`' as u16 && symbol != b'~' as u16 {
         return None;
     }
     let width = content.iter().take_while(|&&unit| unit == symbol).count();
-    if width < 3 {
+    if width < 3 || (symbol == b'`' as u16 && content[width..].contains(&(b'`' as u16))) {
         return None;
     }
     let mut start = width;
@@ -738,7 +712,10 @@ fn opening_fence(line: &[u16], line_start: usize) -> Option<WindowFence> {
 }
 
 fn closing_fence(line: &[u16], symbol: u16, width: usize) -> bool {
-    let content = &line[container_start(line)..];
+    let Some(base) = container_start(line) else {
+        return false;
+    };
+    let content = &line[base..];
     let count = content.iter().take_while(|&&unit| unit == symbol).count();
     count >= width && trim_ascii_units(&content[count..]).is_empty()
 }
@@ -758,45 +735,88 @@ fn scan_pre_context(units: &[u16], body_end: usize, limit: usize) -> PreContext 
             if closing_fence(line, open.symbol, open.width) {
                 fence = None;
             }
-        } else if math {
-            if is_math_delimiter(line) {
-                math = false;
-            }
         } else if let Some(open) = opening_fence(line, position) {
+            math = false;
             fence = Some(open);
         } else if is_math_delimiter(line) {
-            math = true;
+            math = !math;
         }
         position = end;
     }
     PreContext { fence, math }
 }
 
-fn lines_with_math_delimiter(units: &[u16], start: usize, end: usize) -> bool {
+enum WindowMath {
+    Closed,
+    Interrupted,
+    Open,
+}
+
+fn window_math(units: &[u16], start: usize, end: usize) -> WindowMath {
     let mut position = start;
     while position < end {
-        let next = line_end_units(units, position).min(end);
+        let next = line_end_units(units, position);
         if next <= position {
             break;
         }
-        if is_math_delimiter(&units[position..next]) {
-            return true;
+        let line = &units[position..next.min(end)];
+        if opening_fence(line, position).is_some() {
+            return WindowMath::Interrupted;
+        }
+        if is_math_delimiter(line) {
+            return WindowMath::Closed;
         }
         position = next;
+    }
+    WindowMath::Open
+}
+
+fn find_math_close_before_fence(units: &[u16], from: usize) -> bool {
+    let mut position = from;
+    while position < units.len() {
+        let end = line_end_units(units, position);
+        if end <= position {
+            break;
+        }
+        let line = &units[position..end];
+        if opening_fence(line, position).is_some() {
+            return false;
+        }
+        if is_math_delimiter(line) {
+            return true;
+        }
+        position = end;
     }
     false
 }
 
-fn has_math_closing_line(units: &[u16], from: usize) -> bool {
-    let mut position = from;
-    while position < units.len() {
-        let next = line_end_units(units, position);
-        if is_math_delimiter(&units[position..next]) {
-            return true;
-        }
-        position = next;
+fn push_boundary_suffix(units: &[u16], win_end: usize, newline: &str, suffix: &mut String) {
+    let next_end = line_end_units(units, win_end);
+    let next_line = &units[win_end..next_end];
+    if !is_blank_line(next_line) {
+        suffix.push('x');
+        suffix.push_str(newline);
+        return;
     }
-    false
+    let rest = if units.get(win_end) == Some(&(b'\n' as u16)) {
+        Some(win_end + 1)
+    } else if units.get(win_end) == Some(&(b'\r' as u16))
+        && units.get(win_end + 1) == Some(&(b'\n' as u16))
+    {
+        Some(win_end + 2)
+    } else {
+        None
+    };
+    match rest {
+        Some(rest) => {
+            suffix.push_str(newline);
+            let second_end = line_end_units(units, rest);
+            if !is_blank_line(&units[rest..second_end]) {
+                suffix.push('x');
+            }
+        }
+        None => suffix.push(' '),
+    }
 }
 
 fn is_utf16_boundary(units: &[u16], index: usize) -> bool {
@@ -868,7 +888,7 @@ mod tests {
                     "{needle} {action:?}"
                 );
             }
-            assert!(document.last_format_window_units() <= 32 * 1024);
+            assert!(document.last_format_window_units() < 80_000);
         }
         let frontmatter = "---\nx: y\n---\n\nbody **bold**\n";
         let mut document = Document::new(frontmatter);

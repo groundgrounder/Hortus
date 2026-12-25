@@ -2521,6 +2521,7 @@ mod tests {
         assert!(text.len() >= 1_500_000);
         fs::write(f.root.join("big.md"), &text).unwrap();
         let session = f.open("big.md");
+        session.replace(0, 0, String::new()).unwrap();
         let positions = [0usize, repetitions / 2, repetitions - 1];
         for (position_index, &repeat) in positions.iter().enumerate() {
             let base = repeat * unit_len;
@@ -2571,11 +2572,11 @@ mod tests {
                 }
                 let state = session.lock_state();
                 assert!(
-                    state.document.last_format_window_units() <= 32 * 1024,
+                    state.document.last_format_window_units() < 80_000,
                     "window must stay bounded: {}",
                     state.document.last_format_window_units()
                 );
-                assert!(!state.document.last_format_window_cached());
+                assert!(!state.document.has_cached_text());
             }
         }
         session.source_styles(u64::MAX, true).unwrap();
@@ -2592,7 +2593,7 @@ mod tests {
                 "styled context mismatch {index}"
             );
             let state = session.lock_state();
-            assert!(state.document.last_format_window_units() <= 32 * 1024);
+            assert!(state.document.last_format_window_units() < 80_000);
         }
     }
 
