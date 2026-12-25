@@ -4742,11 +4742,12 @@ fn get_or_create_collapsed_line_tag(
         found
     } else {
         // 严守 F03：仅压缩折叠块源码行高并清除 codeblock 段落底色，严禁设置 left_margin / right_margin；
+        // 字号取 64（1/16 pt）：既维持 0px 折叠行盒高度不引起长文 pad 漂移，又避免 1/1024 pt 在位图 Emoji 回退下触发 Pango 临界告警。
         // 优先级低于 live_block_pad_<px> 与 find_match，使 last_line 上的 pad 补偿标签可准确覆盖 pixels_below_lines。
         let transparent = gdk::RGBA::new(0.0, 0.0, 0.0, 0.0);
         let created = gtk4::TextTag::builder()
             .name(NAME)
-            .size(gtk4::pango::SCALE)
+            .size(64)
             .line_height(0.0)
             .pixels_above_lines(0)
             .pixels_below_lines(0)
