@@ -10,6 +10,15 @@ Hortus 将 Agent 工作流放入桌面和 Android 工作区，同时保留只读
 
 macOS, Linux 和 Android 三端均内置基于共享 Rust 内核的直连 API Agent。在 macOS（`⌘⇧A`）和 Linux（`Ctrl+Shift+A`）桌面端，Hortus 另在共享配置层统一维护 13 项内置 CLI 预设，覆盖 Codex（`codex app-server`）以及 Antigravity CLI, OMP, Claude Code, OpenCode, Hermes, Pi, Gemini CLI, GitHub Copilot, Kimi CLI, Qwen Code, Goose 和 Kiro CLI 等标准 ACP 客户端；独立 `hortus` CLI 仍保持离线只读。
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/agent-panel-dark.png">
+    <img alt="Hortus macOS 原生 Agent 对话面板，展示流式 Markdown 回复、工具调用轨迹和模型控制" src="images/agent-panel-light.png" width="820">
+  </picture>
+  <br>
+  <sub>macOS 原生 Agent 对话面板（演示会话）</sub>
+</p>
+
 - **内置 API**：支持 **OpenAI 兼容**（`/v1/chat/completions`, `/v1/models`）和 **Anthropic**（`/v1/messages`, `/v1/models`）双协议流式对话。提供 7 家单源服务商预设（DeepSeek, OpenAI, Anthropic, Google AI Studio, OpenRouter, SiliconFlow 和本地 Ollama），同时支持自定义端点以及跟随系统、直连、自定义代理三态设置。
 - **连接测试**：在「设置 → Agent」按需点击**测试连接**，探测 CLI 客户端的 `initialize` 握手（展示服务端名称、版本以及恢复、MCP、审批、只读等能力标签），或检测 API 端点耗时与实际能力。API 配置还提供按需**拉取列表**以获取可用模型。
 - **限库工具**：内置 13 项限库工具，含 8 项只读工具（`list_files`, `read_note`, `search_notes`, `backlinks`, `outline`, `tags`, `broken_links`, `mermaid_check`）和 5 项写入工具（`create_note`, `edit_note`, `write_note`, `move_note`, `delete_note`）。全程校验目录边界，支持只读、审批和自动批准三档权限会话内实时切换；移动笔记会同步改写双链和 Markdown 链接，失败时自动恢复原状。

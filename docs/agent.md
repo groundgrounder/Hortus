@@ -10,6 +10,15 @@ Hortus integrates Agent workflows across desktop and Android workspaces while ke
 
 Hortus provides a built-in direct API Agent backed by the shared Rust core across macOS, Linux, and Android. On macOS (`⌘⇧A`) and Linux (`Ctrl+Shift+A`), Hortus also manages 13 built-in CLI presets from a single shared registry in the right sidebar, covering Codex (`codex app-server`) and standard ACP clients (Antigravity CLI, OMP, Claude Code, OpenCode, Hermes, Pi, Gemini CLI, GitHub Copilot, Kimi CLI, Qwen Code, Goose, and Kiro CLI), while keeping the standalone `hortus` CLI strictly offline.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/agent-panel-dark.png">
+    <img alt="Hortus macOS native Agent panel displaying streamed Markdown replies, tool trace, and model controls beside a note" src="images/agent-panel-light.png" width="820">
+  </picture>
+  <br>
+  <sub>macOS native Agent panel (demo session)</sub>
+</p>
+
 - **Built-in API**: Supports **OpenAI-compatible** (`/v1/chat/completions`, `/v1/models`) and **Anthropic** (`/v1/messages`, `/v1/models`) streaming protocols. Seven single-source provider presets (**DeepSeek**, **OpenAI**, **Anthropic**, **Google AI Studio**, **OpenRouter**, **SiliconFlow**, and local **Ollama**) sit alongside custom endpoints and three-state proxy settings (`Follow System`, `Direct`, `Custom Proxy`).
 - **Connection test**: Run **Test Connection** on demand in **Settings → Agent** to probe CLI `initialize` handshakes (server name, version, and advertised capabilities `Resume`, `MCP`, `Approval`, `Read-Only`) or verify API endpoints with elapsed time and capability checks. API profiles also provide an explicit **Fetch** action to load available models.
 - **Folder tools**: Direct API sessions expose 13 folder-scoped tools: 8 read-only (`list_files`, `read_note`, `search_notes`, `backlinks`, `outline`, `tags`, `broken_links`, `mermaid_check`) and 5 write tools (`create_note`, `edit_note`, `write_note`, `move_note` with automatic link updates and restore on failure, and `delete_note`), enforcing path boundary checks and three live permission modes (`Read-Only`, `Interactive` approval, `Auto-Approve`).
