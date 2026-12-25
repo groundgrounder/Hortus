@@ -1285,19 +1285,20 @@ final class TableEditorController {
     private func scrollCellIntoOuterViewport(mediaView: MediaView, cellRectInCanvas: NSRect, canvas: TableCanvas) {
         guard let host, let scroll = host.enclosingScrollView else { return }
         let rectInHost = host.convert(cellRectInCanvas, from: canvas)
-        let visible = host.visibleRect
+        let visible = host.effectiveVisibleRect
         guard !rectInHost.isEmpty, visible.height > 1 else { return }
         // 活动格在垂直方向已完全可见时绝不触发外层滚动，避免无谓点亮滚动条。
         if rectInHost.minY >= visible.minY && rectInHost.maxY <= visible.maxY {
             return
         }
         let clip = scroll.contentView
-        let maxY = max(0, host.frame.height - clip.bounds.height)
+        let minY = host.minScrollY
+        let maxY = host.maxScrollY
         let desiredY: CGFloat
         if rectInHost.minY < visible.minY {
-            desiredY = max(0, rectInHost.minY - 8)
+            desiredY = max(minY, rectInHost.minY - 8 - host.scrollTopInset)
         } else {
-            desiredY = min(maxY, rectInHost.maxY - visible.height + 8)
+            desiredY = min(maxY, max(minY, rectInHost.maxY + 8 - visible.height - host.scrollTopInset))
         }
         if abs(clip.bounds.origin.y - desiredY) > 0.5 {
             clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
@@ -1332,12 +1333,18 @@ final class TableEditorController {
 
     // MARK: - 原子写回与撤销支持
 
+    enum CommitResult: Equatable {
+        case unchanged
+        case committed
+        case rejected
+    }
+
     @discardableResult
-    func commitCurrentCell(actionName: String? = nil) -> Bool {
-        guard let current = session else { return false }
+    func commitCurrentCellResult(actionName: String? = nil) -> CommitResult {
+        guard let current = session else { return .unchanged }
         let draft = cellEditor.string
         let (updatedModel, changed) = current.model.updatingCell(at: current.activeCell, rawValue: draft)
-        guard changed else { return false }
+        guard changed else { return .unchanged }
         let ok = applyModelChange(
             updatedModel,
             nextFocus: current.activeCell,
@@ -1346,8 +1353,14 @@ final class TableEditorController {
         )
         if ok {
             cellEditor.localUndoManager.removeAllActions()
+            return .committed
         }
-        return ok
+        return .rejected
+    }
+
+    @discardableResult
+    func commitCurrentCell(actionName: String? = nil) -> Bool {
+        commitCurrentCellResult(actionName: actionName) == .committed
     }
 
     /// 供保存等外部路径在未处于 IME 组合态时先落盘当前未提交单元格草稿。
@@ -1356,15 +1369,21 @@ final class TableEditorController {
         _ = commitCurrentCell()
     }
 
+    /// 供切态与关闭前提交草稿并区分无变化、已提交与被宿主拒绝三种结果。
+    @discardableResult
+    func commitDraftForTransition(finishComposition: Bool = true) -> CommitResult {
+        guard isActive else { return .unchanged }
+        if cellEditor.isComposing {
+            guard finishComposition else { return .rejected }
+            cellEditor.finishComposition(discardMarked: true)
+        }
+        return commitCurrentCellResult()
+    }
+
     /// 供关闭、退出、切态及外部热刷新前安全落入格内草稿；可选先结束并丢弃未确认 IME 组合输入。
     @discardableResult
     func commitDraftBeforePersistence(finishComposition: Bool = true) -> Bool {
-        guard isActive else { return false }
-        if cellEditor.isComposing {
-            guard finishComposition else { return false }
-            cellEditor.finishComposition(discardMarked: true)
-        }
-        return commitCurrentCell()
+        commitDraftForTransition(finishComposition: finishComposition) == .committed
     }
 
     private func applyModelChange(
@@ -1397,64 +1416,63 @@ final class TableEditorController {
         let newFullRange = NSRange(location: oldRange.location, length: newLength)
         let newMediaRange = NSRange(location: oldRange.location + prefixLength, length: max(0, newLength - prefixLength))
 
+        // 先通过宿主校验后再更新 session 范围、模型与乐观画布；被拒绝时保留原模型与草稿防失步。
+        isApplyingAtomicEdit = true
+        cellEditor.suppressResignNotification = true
+        let savedSelection = host.selectedRange()
+        let savedOrigin = host.enclosingScrollView?.contentView.bounds.origin
+        host.breakUndoCoalescing()
+        guard host.shouldChangeText(in: oldRange, replacementString: replacement) else {
+            host.breakUndoCoalescing()
+            cellEditor.suppressResignNotification = false
+            isApplyingAtomicEdit = false
+            return false
+        }
+
         current.model = nextModel
         current.fullRange = newFullRange
         current.mediaRange = newMediaRange
         current.activeCell = nextModel.clamped(nextFocus)
         session = current
 
-        // 先在内存画布上乐观更新结构/文本，确保 0 ms 无闪烁反馈。
+        // 校验通过后再在内存画布上乐观更新结构/文本，确保 0 ms 无闪烁反馈。
         if let mediaView = current.mediaView {
             mediaView.applyOptimisticTable(model: nextModel, activeCell: current.activeCell, notifySizeChange: false)
         }
 
-        isApplyingAtomicEdit = true
-        cellEditor.suppressResignNotification = true
-        let savedSelection = host.selectedRange()
-        let savedOrigin = host.enclosingScrollView?.contentView.bounds.origin
+        storage.beginEditing()
+        storage.replaceCharacters(in: oldRange, with: replacement)
+        storage.endEditing()
+        host.didChangeText()
         host.breakUndoCoalescing()
-        var replaced = false
-        if host.shouldChangeText(in: oldRange, replacementString: replacement) {
-            storage.beginEditing()
-            storage.replaceCharacters(in: oldRange, with: replacement)
-            storage.endEditing()
-            host.didChangeText()
-            replaced = true
+        host.undoManager?.setActionName(actionName)
+        // 保持外层正文选区不落入表格内、随表后长度平移且在合法范围内。
+        let delta = newLength - oldRange.length
+        let adjustedLoc: Int
+        if savedSelection.location >= NSMaxRange(oldRange) {
+            adjustedLoc = savedSelection.location + delta
+        } else if savedSelection.location > oldRange.location {
+            adjustedLoc = oldRange.location
+        } else {
+            adjustedLoc = savedSelection.location
         }
-        host.breakUndoCoalescing()
-        if replaced {
-            host.undoManager?.setActionName(actionName)
-            // 保持外层正文选区不落入表格内、随表后长度平移且在合法范围内。
-            let delta = newLength - oldRange.length
-            let adjustedLoc: Int
-            if savedSelection.location >= NSMaxRange(oldRange) {
-                adjustedLoc = savedSelection.location + delta
-            } else if savedSelection.location > oldRange.location {
-                adjustedLoc = oldRange.location
-            } else {
-                adjustedLoc = savedSelection.location
-            }
-            let clampedLoc = min(max(0, adjustedLoc), storage.length)
-            let clampedLen = min(max(0, savedSelection.length), storage.length - clampedLoc)
-            let safeSel = NSRange(location: clampedLoc, length: clampedLen)
-            if host.selectedRange() != safeSel {
-                host.setSelectedRange(safeSel)
-            }
-            // 原子写回期间钉住外层滚动位置，避免远端旧选区拽动视口。
-            if let scroll = host.enclosingScrollView, let savedOrigin {
-                let clip = scroll.contentView
-                let maxY = max(0, host.frame.height - clip.bounds.height)
-                let targetY = min(maxY, max(0, savedOrigin.y))
-                if abs(clip.bounds.origin.y - targetY) > 0.5 || abs(clip.bounds.origin.x - savedOrigin.x) > 0.5 {
-                    clip.scroll(to: CGPoint(x: savedOrigin.x, y: targetY))
-                    scroll.reflectScrolledClipView(clip)
-                }
+        let clampedLoc = min(max(0, adjustedLoc), storage.length)
+        let clampedLen = min(max(0, savedSelection.length), storage.length - clampedLoc)
+        let safeSel = NSRange(location: clampedLoc, length: clampedLen)
+        if host.selectedRange() != safeSel {
+            host.setSelectedRange(safeSel)
+        }
+        // 原子写回期间钉住外层滚动位置（兼容顶部安全内边距），避免远端旧选区拽动视口或文首下跳。
+        if let scroll = host.enclosingScrollView, let savedOrigin {
+            let clip = scroll.contentView
+            let targetY = min(host.maxScrollY, max(host.minScrollY, savedOrigin.y))
+            if abs(clip.bounds.origin.y - targetY) > 0.5 || abs(clip.bounds.origin.x - savedOrigin.x) > 0.5 {
+                clip.scroll(to: CGPoint(x: savedOrigin.x, y: targetY))
+                scroll.reflectScrolledClipView(clip)
             }
         }
         cellEditor.suppressResignNotification = false
         isApplyingAtomicEdit = false
-
-        guard replaced else { return false }
 
         if remountEditor {
             mountCellEditor(selectAll: selectAllOnRemount)
@@ -1986,9 +2004,15 @@ final class TableEditorController {
 
     func endSession(commit: Bool, moveCaretTo caret: Int?, restoreFocus: Bool) {
         guard let current = session else { return }
-        cellEditor.finishComposition(discardMarked: true)
         if commit {
-            _ = commitCurrentCell()
+            if cellEditor.isComposing {
+                cellEditor.finishComposition(discardMarked: true)
+            }
+            if commitCurrentCellResult() == .rejected {
+                return
+            }
+        } else {
+            cellEditor.finishComposition(discardMarked: true)
         }
         let mediaView = session?.mediaView ?? current.mediaView
         session = nil
@@ -2018,8 +2042,7 @@ final class TableEditorController {
         }
         if let scroll = host.enclosingScrollView, let savedOrigin {
             let clip = scroll.contentView
-            let maxY = max(0, host.frame.height - clip.bounds.height)
-            let targetY = min(maxY, max(0, savedOrigin.y))
+            let targetY = min(host.maxScrollY, max(host.minScrollY, savedOrigin.y))
             if abs(clip.bounds.origin.y - targetY) > 0.5 || abs(clip.bounds.origin.x - savedOrigin.x) > 0.5 {
                 clip.scroll(to: CGPoint(x: savedOrigin.x, y: targetY))
                 scroll.reflectScrolledClipView(clip)

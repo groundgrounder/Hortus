@@ -232,6 +232,8 @@ struct NoteText: NSViewRepresentable {
         private var liveScrollObserver: NSObjectProtocol?
         private var endLiveScrollObserver: NSObjectProtocol?
         private var userLiveScrolling = false
+        private var interactionGeneration: UInt64 = 0
+        private var pendingEditMayTouchRichSyntax = false
         private var outlineScrollTask: Task<Void, Never>?
         private var formatContextTask: Task<Void, Never>?
         private var formatContextGeneration = 0
@@ -243,6 +245,21 @@ struct NoteText: NSViewRepresentable {
             let length: Int
             let viewportOffset: CGFloat?
             let entryTarget: EditingEntryTarget
+            let restoreSelection: Bool
+
+            init(
+                location: Int,
+                length: Int,
+                viewportOffset: CGFloat?,
+                entryTarget: EditingEntryTarget,
+                restoreSelection: Bool = true
+            ) {
+                self.location = location
+                self.length = length
+                self.viewportOffset = viewportOffset
+                self.entryTarget = entryTarget
+                self.restoreSelection = restoreSelection
+            }
         }
 
         /// 只读切入编辑等初始定位的首屏保锚状态；首轮样式与媒体落稳或用户主动交互后立即释放。
@@ -397,12 +414,14 @@ struct NoteText: NSViewRepresentable {
                     self.applyPendingInitialAnchorIfReady()
                 }
             }
+            #if DEBUG
             view.onFreshRender = { [weak self] in
                 guard let self else { return }
                 await self.input?.service.discardPrevious()
                 for index in self.blocks.indices { self.blocks[index].previous = nil }
                 self.schedule(force: true)
             }
+            #endif
             view.onToggle = { [weak self] ordinal, id in self?.toggle(ordinal: ordinal, id: id) }
             view.onEditSource = { [weak self] ordinal in self?.editSource(ordinal) }
             view.onSourceRange = { [weak self] ordinal, range in self?.locateSource(ordinal, range: range) }
@@ -624,7 +643,51 @@ struct NoteText: NSViewRepresentable {
             guard let view, view.isEditable, input?.readOnlySource != true else {
                 return false
             }
+            if !pendingEditMayTouchRichSyntax, let storage = view.textStorage {
+                if let replacementString, Self.containsRichBlockSyntax(replacementString) {
+                    pendingEditMayTouchRichSyntax = true
+                } else if affectedCharRange.length > 0,
+                          affectedCharRange.location >= 0,
+                          NSMaxRange(affectedCharRange) <= storage.length {
+                    let removed = (storage.string as NSString).substring(with: affectedCharRange)
+                    if Self.containsRichBlockSyntax(removed) {
+                        pendingEditMayTouchRichSyntax = true
+                    } else if affectedCharRange.location > 0 || NSMaxRange(affectedCharRange) < storage.length {
+                        let ns = storage.string as NSString
+                        let beforeIsTrigger = affectedCharRange.location > 0
+                            && Self.isRichBlockTriggerUnit(ns.character(at: affectedCharRange.location - 1))
+                        let afterIsTrigger = NSMaxRange(affectedCharRange) < ns.length
+                            && Self.isRichBlockTriggerUnit(ns.character(at: NSMaxRange(affectedCharRange)))
+                        if beforeIsTrigger && afterIsTrigger {
+                            pendingEditMayTouchRichSyntax = true
+                        }
+                    }
+                }
+            }
             return true
+        }
+
+        private static func isRichBlockTriggerUnit(_ unit: unichar) -> Bool {
+            switch unit {
+            case 0x60, // `
+                 0x7E, // ~
+                 0x7C, // |
+                 0x21, // !
+                 0x24, // $
+                 0x5B, // [
+                 0x5D, // ]
+                 0x28, // (
+                 0x29, // )
+                 0x3C, // <
+                 0x5C: // \
+                true
+            default:
+                false
+            }
+        }
+
+        private static func containsRichBlockSyntax(_ text: String) -> Bool {
+            text.utf16.contains(where: isRichBlockTriggerUnit)
         }
 
         /// 阅读态只读源码下双击正文原位平滑切入编辑态：按点击位置计算安全 UTF-16 偏移（避开低代理项）与视口偏移。
@@ -693,6 +756,7 @@ struct NoteText: NSViewRepresentable {
             applyPendingInitialAnchorIfReady()
         }
         func userDidInteract() {
+            interactionGeneration &+= 1
             cancelPendingInitialAnchor()
         }
         private func cancelPendingInitialAnchor() {
@@ -724,7 +788,7 @@ struct NoteText: NSViewRepresentable {
             scheduleFormatContextRefresh(immediate: true)
         }
 
-        func exitSourceModeRefresh(caret: NSRange, viewportOffset: CGFloat?) {
+        func exitSourceModeRefresh(caret: NSRange, viewportOffset: CGFloat?, restoreSelection: Bool = true) {
             generation += 1
             task?.cancel()
             task = nil
@@ -745,7 +809,8 @@ struct NoteText: NSViewRepresentable {
                     location: location,
                     length: length,
                     viewportOffset: viewportOffset,
-                    entryTarget: .prose
+                    entryTarget: .prose,
+                    restoreSelection: restoreSelection
                 )
                 awaitingInitialStyles = view.sourceUTF16Length > 0
                 awaitingInitialMedia = !view.sourceMode && !view.isPlainTextDocument
@@ -775,7 +840,9 @@ struct NoteText: NSViewRepresentable {
             let location = min(max(0, anchor.location), view.sourceUTF16Length)
             let length = min(max(0, anchor.length), max(0, view.sourceUTF16Length - location))
             let selectionRange = NSRange(location: location, length: length)
-            view.setSelectedRange(selectionRange)
+            if anchor.restoreSelection {
+                view.setSelectedRange(selectionRange)
+            }
             view.updateTypographyProjection(invalidate: true)
             view.updateActiveEditingLineRanges(invalidate: true)
             // 块级源码切入（如阅读态双击 Mermaid 或点节点跳源码）需同步展开对应 Mermaid 源码块。
@@ -886,14 +953,19 @@ struct NoteText: NSViewRepresentable {
                 #endif
                 return
             }
-            view.revealCharacter(
-                at: location,
-                length: length,
-                alignTop: anchor.viewportOffset == nil,
-                viewportOffset: anchor.viewportOffset
-            )
-            view.applySourceHighlight(caret: location)
-            document?.updateActiveHeading(for: location)
+            if anchor.restoreSelection {
+                view.revealCharacter(
+                    at: location,
+                    length: length,
+                    alignTop: anchor.viewportOffset == nil,
+                    viewportOffset: anchor.viewportOffset
+                )
+                view.applySourceHighlight(caret: location)
+                document?.updateActiveHeading(for: location)
+            } else if let offset = anchor.viewportOffset {
+                view.restoreViewportAnchor(location: location, offset: offset)
+                view.applySourceHighlight(caret: view.selectedRange().location)
+            }
             scheduleFormatContextRefresh(immediate: true)
             appliedInitialAnchorOnce = true
             #if DEBUG
@@ -907,58 +979,13 @@ struct NoteText: NSViewRepresentable {
         }
         /// 异步安装图表或媒体前采集当前可视区稳定正文行相对视口顶部的垂直偏移。
         private func captureVisibleAnchor(in view: DiagramTextView, excluding ranges: [NSRange]) -> (location: Int, offset: CGFloat)? {
-            let visible = view.effectiveVisibleRect
-            guard visible.height > 1, visible.minY > 0.5, view.sourceUTF16Length > 0 else { return nil }
-            let activeTableStart = (!view.isReading && view.tableEditor.isActive) ? view.tableEditor.activeProjectedRange?.location : nil
-            let x = view.textContainerInset.width + 1
-            let probes = [visible.minY + 4, visible.minY + 24, visible.minY + 64, visible.midY, visible.maxY - 24]
-            var fallback: (location: Int, offset: CGFloat)?
-            for y in probes where y >= visible.minY && y <= visible.maxY {
-                let pos = view.characterIndexForInsertion(at: CGPoint(x: x, y: y))
-                guard pos != NSNotFound, pos >= 0, pos < view.sourceUTF16Length else { continue }
-                if let activeTableStart, pos >= activeTableStart { continue }
-                guard let rect = view.characterLineRect(at: pos, ensureLayout: false),
-                      !rect.isEmpty, rect.maxY > visible.minY + 0.5, rect.minY < visible.maxY - 0.5 else { continue }
-                let offset = rect.minY - visible.minY
-                let inReplacingBlock = ranges.contains { NSLocationInRange(pos, $0) }
-                if !inReplacingBlock { return (pos, offset) }
-                if fallback == nil { fallback = (pos, offset) }
-            }
-            if let fallback { return fallback }
-            if activeTableStart != nil { return nil }
-            if let manager = view.textLayoutManager, let content = manager.textContentManager,
-               let start = manager.textViewportLayoutController.viewportRange?.location {
-                var found: (Int, CGFloat)?
-                manager.enumerateTextLayoutFragments(from: start, options: []) { fragment in
-                    let rect = fragment.layoutFragmentFrame.offsetBy(dx: view.textContainerInset.width, dy: view.textContainerInset.height)
-                    if !rect.isEmpty, rect.maxY > visible.minY + 0.5, rect.minY < visible.maxY - 0.5 {
-                        let pos = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
-                        if pos >= 0, pos < view.sourceUTF16Length {
-                            found = (pos, rect.minY - visible.minY)
-                            return false
-                        }
-                    }
-                    return true
-                }
-                return found
-            }
-            return nil
+            guard !userLiveScrolling else { return nil }
+            return view.visibleViewportAnchor(excluding: ranges)
         }
         /// 图表或媒体安装引起前文高度变化后，单帧同步按 deltaY 补偿滚动偏移，钉住当前可视行。
         private func restoreVisibleAnchor(_ anchor: (location: Int, offset: CGFloat), in view: DiagramTextView) {
-            guard let scroll = view.enclosingScrollView else { return }
-            let clip = scroll.contentView
-            for _ in 0..<3 {
-                view.layoutSubtreeIfNeeded()
-                guard let target = view.characterLineRect(at: anchor.location, ensureLayout: true),
-                      !target.isEmpty else { break }
-                let minY = view.minScrollY
-                let maxY = view.maxScrollY
-                let desiredY = min(maxY, max(minY, target.minY - anchor.offset - view.scrollTopInset))
-                if abs(desiredY - clip.bounds.origin.y) <= 0.25 { break }
-                clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
-                scroll.reflectScrolledClipView(clip)
-            }
+            guard !userLiveScrolling else { return }
+            view.restoreViewportAnchor(location: anchor.location, offset: anchor.offset)
         }
 
         /// 供单个异步媒体/内嵌卡片高度变化时在编辑态复用可见锚点补偿，保护用户主动滚动并避免与批量布局重复。
@@ -1065,6 +1092,11 @@ struct NoteText: NSViewRepresentable {
             cancelPendingInitialAnchor()
             let replacement = storage.attributedSubstring(from: editedRange).string
             let original = NSRange(location: editedRange.location, length: editedRange.length - delta)
+            if Self.containsRichBlockSyntax(replacement)
+                || view.undoManager?.isUndoing == true
+                || view.undoManager?.isRedoing == true {
+                pendingEditMayTouchRichSyntax = true
+            }
             document?.edited(range: original, replacement: replacement)
             view.sourceUTF16Length = storage.length
             styling.shift(for: original, delta: delta)
@@ -1463,8 +1495,13 @@ struct NoteText: NSViewRepresentable {
             view.scrollRangeToVisible(view.selectedRange())
         }
         func schedule(force: Bool = false, debounce: Bool = false) {
-            guard let input, let view, !loading, !view.compositionActive else { return }
+            guard let input, let view, !loading else { return }
+            guard !view.compositionActive else {
+                view.diagramPending = false
+                return
+            }
             if view.sourceMode || view.isPlainTextDocument {
+                pendingEditMayTouchRichSyntax = false
                 generation += 1
                 task?.cancel()
                 task = nil
@@ -1496,22 +1533,42 @@ struct NoteText: NSViewRepresentable {
                 || fontSize != lastFontSize || bodyFont != lastBodyFont || codeFont != lastCodeFont
                 || scrollerStyle != lastScrollerStyle else { return }
             let themeOrContrastChanged = dark != lastDark || contrast != lastIncreasedContrast
+            let isMmd = view.isMermaidDocument
+            let hasExistingRichBlocks = !blocks.isEmpty || !view.blocks.isEmpty
+                || !view.mediaBlocks.isEmpty || !preparedMath.isEmpty || !view.editingMathBlocks.isEmpty
+            let touchedRichSyntax = pendingEditMayTouchRichSyntax
+            if debounce, task == nil, !view.diagramPending,
+               !isMmd, !themeOrContrastChanged, !hasExistingRichBlocks, !touchedRichSyntax,
+               abs(width - lastWidth) <= 0.25, fontSize == lastFontSize,
+               bodyFont == lastBodyFont, codeFont == lastCodeFont, scrollerStyle == lastScrollerStyle {
+                generation += 1
+                task?.cancel()
+                task = nil
+                view.diagramPending = false
+                if pendingInitialAnchor != nil {
+                    awaitingInitialMedia = false
+                    applyPendingInitialAnchorIfReady()
+                }
+                return
+            }
+            pendingEditMayTouchRichSyntax = false
             let oldEditingMath = lastFontSize == fontSize ? preparedMath : []
             let oldTableMath = lastFontSize == fontSize ? view.mediaBlocks.flatMap { $0.prepared.math.flatMap { $0 } } : []
-            view.layoutRefreshCount += 1
             #if DEBUG
+            view.layoutRefreshCount += 1
             DiagramInspection.recordScrollStability(event: "editing_refresh", view: view,
                                                      details: ["content_width": width])
             #endif
             lastWidth = width; lastDark = dark; lastIncreasedContrast = contrast
             lastFontSize = fontSize; lastBodyFont = bodyFont; lastCodeFont = codeFont; lastScrollerStyle = scrollerStyle
             generation += 1; let token = generation
-            task?.cancel(); view.layoutCancellationCount += 1; view.diagramPending = true
+            let scheduledInteraction = interactionGeneration
+            task?.cancel(); view.diagramPending = true
             #if DEBUG
+            view.layoutCancellationCount += 1
             DiagramInspection.recordScrollStability(event: "editing_cancel", view: view)
             #endif
             let expected = document?.revision
-            let isMmd = view.isMermaidDocument
             task = Task { [weak self] in
                 guard let self else { return }
                 do {
@@ -1575,20 +1632,65 @@ struct NoteText: NSViewRepresentable {
                     }
                     let rendered = await input.service.render(source: source, mmd: isMmd,
                                                                blocks: loaded, width: width, dark: dark, requestGeneration: UInt64(token), fontGeneration: fontSize.bitPattern)
-                    guard !Task.isCancelled, generation == token, !view.compositionActive, !view.sourceMode, expected == document?.revision else { return }
+                    guard !Task.isCancelled, generation == token, !view.sourceMode, expected == document?.revision else { return }
+                    guard !view.compositionActive else {
+                        view.diagramPending = false
+                        return
+                    }
                     let mediaItems = media.map { NoteMedia(range: NSRange(location: Int($0.block.sourceStart), length: Int($0.block.sourceLength)), prepared: $0) }
                     let blockMathRanges = view.independentBlockMathParagraphRanges(for: preparedEditingMath)
                     let replacingRanges = rendered.map(\.range) + mediaItems.map(\.range) + blockMathRanges
                         + view.collapsedTypography.flatMap(\.hidden)
-                    let visibleAnchor = pendingInitialAnchor == nil
-                        ? captureVisibleAnchor(in: view, excluding: replacingRanges)
-                        : nil
-                    let editingTableActive = !view.isReading && view.tableEditor.isActive
+                    let blocksBefore = view.blocks
+                    let mediaBefore = view.mediaBlocks
+                    let mathBefore = view.editingMathBlocks
                     let mediaCountBefore = view.mediaViews.count
                     let mediaSizesBefore = view.mediaViews.map(\.preferredSize)
                     let projectionBefore = view.diagramStorage?.diagrams
-                    let blockHeightsBefore = view.blocks.map { $0.prepared?.scene.height ?? -1 }
+                    let blockHeightsBefore = blocksBefore.map { $0.prepared?.scene.height ?? -1 }
                     let mathHeightsBefore = view.mathViews.map(\.preferredSize.height)
+                    let diagramGeometryChangedBefore = rendered.count != blocksBefore.count
+                        || view.expanded != view.installedExpandedSnapshot
+                        || zip(blocksBefore, rendered).contains { old, new in
+                            old.ordinal != new.ordinal
+                                || old.range != new.range
+                                || old.prepared?.scene.height != new.prepared?.scene.height
+                                || old.reason != new.reason
+                        }
+                    let mediaGeometryChangedBefore = mediaItems.count != mediaBefore.count
+                        || zip(mediaBefore, mediaItems).contains { old, new in
+                            old.range != new.range
+                                || old.prepared.reason != new.prepared.reason
+                                || old.prepared.block.columns != new.prepared.block.columns
+                                || abs(old.prepared.imageSize.width - new.prepared.imageSize.width) > 0.5
+                                || abs(old.prepared.imageSize.height - new.prepared.imageSize.height) > 0.5
+                                || old.prepared.math.count != new.prepared.math.count
+                        }
+                    let mathGeometryChangedBefore: Bool = {
+                        guard preparedEditingMath.count == mathBefore.count else { return true }
+                        for (old, new) in zip(mathBefore, preparedEditingMath) {
+                            let newRange = NSRange(location: Int(new.block.sourceStart), length: Int(new.block.sourceLength))
+                            let oldHeight = Double(old.item.prepared.math?.size.height ?? 0)
+                            let oldEffective = old.item.prepared.math != nil ? oldHeight : old.item.prepared.fallbackHeight
+                            let newHeight = Double(new.math?.size.height ?? 0)
+                            let newEffective = new.math != nil ? newHeight : new.fallbackHeight
+                            if old.item.prepared.block.blockId != new.block.blockId
+                                || old.item.range != newRange
+                                || abs(oldEffective - newEffective) > 0.5
+                                || old.item.prepared.reason != new.reason {
+                                return true
+                            }
+                        }
+                        return false
+                    }()
+                    let predictedGeometryChanged = diagramGeometryChangedBefore || mediaGeometryChangedBefore || mathGeometryChangedBefore
+                    let canCompensateViewport = pendingInitialAnchor == nil
+                        && !userLiveScrolling
+                        && interactionGeneration == scheduledInteraction
+                    let visibleAnchor = (predictedGeometryChanged && canCompensateViewport)
+                        ? captureVisibleAnchor(in: view, excluding: replacingRanges)
+                        : nil
+                    let editingTableActive = !view.isReading && view.tableEditor.isActive
                     blocks = rendered
                     preparedMath = preparedEditingMath
                     do {
@@ -1611,34 +1713,40 @@ struct NoteText: NSViewRepresentable {
                         installEditingEmbeds(in: view)
                         // 初次打开保持图投影；用户后续移动选择才展开。
                         if debounce { selectionChanged() }
-                        let activeTableGeometryUnchanged: Bool = {
-                            guard editingTableActive && view.tableEditor.isActive else { return false }
-                            guard view.mediaViews.count == mediaCountBefore,
-                                  view.diagramStorage?.diagrams == projectionBefore,
-                                  view.blocks.map({ $0.prepared?.scene.height ?? -1 }) == blockHeightsBefore,
-                                  view.mathViews.map(\.preferredSize.height) == mathHeightsBefore else {
-                                return false
-                            }
-                            return zip(mediaSizesBefore, view.mediaViews.map(\.preferredSize)).allSatisfy { old, new in
+                        let mediaSizesUnchanged = view.mediaViews.count == mediaCountBefore
+                            && zip(mediaSizesBefore, view.mediaViews.map(\.preferredSize)).allSatisfy { old, new in
                                 abs(old.width - new.width) <= 0.5 && abs(old.height - new.height) <= 0.5
                             }
-                        }()
-                        if !activeTableGeometryUnchanged || view.needsLayout {
+                        let actualGeometryUnchanged = !diagramGeometryChangedBefore
+                            && !mediaGeometryChangedBefore
+                            && !mathGeometryChangedBefore
+                            && mediaSizesUnchanged
+                            && view.diagramStorage?.diagrams == projectionBefore
+                            && view.blocks.map({ $0.prepared?.scene.height ?? -1 }) == blockHeightsBefore
+                            && view.mathViews.map(\.preferredSize.height) == mathHeightsBefore
+                        let skipAnchorAndLayout = actualGeometryUnchanged
+                            || (editingTableActive && view.tableEditor.isActive && mediaSizesUnchanged
+                                && view.diagramStorage?.diagrams == projectionBefore
+                                && view.blocks.map({ $0.prepared?.scene.height ?? -1 }) == blockHeightsBefore
+                                && view.mathViews.map(\.preferredSize.height) == mathHeightsBefore)
+                        if !skipAnchorAndLayout {
                             view.layoutSubtreeIfNeeded()
                         }
                         if pendingInitialAnchor != nil {
                             awaitingInitialMedia = false
                             applyPendingInitialAnchorIfReady()
-                        } else if !activeTableGeometryUnchanged, let visibleAnchor, !view.lastInstallRestoredDiagramViewport {
+                        } else if !skipAnchorAndLayout,
+                                  let visibleAnchor,
+                                  !userLiveScrolling,
+                                  interactionGeneration == scheduledInteraction,
+                                  !view.lastInstallRestoredDiagramViewport {
                             restoreVisibleAnchor(visibleAnchor, in: view)
                         }
                     }
                     view.diagramPending = false
+                    #if DEBUG
                     view.layoutRenderCount += 1
-                    #if DEBUG
                     DiagramInspection.recordScrollStability(event: "editing_render", view: view)
-                    #endif
-                    #if DEBUG
                     (NSApp.delegate as? AppDelegate)?.inspectWhenReady()
                     #endif
                 } catch {
@@ -2895,9 +3003,11 @@ final class DiagramTextView: NSTextView {
     var isEmbedded = false
     /// 零水平内边距容器（如 Agent 侧栏消息正文）齐平绘制顶层代码块卡片，防止左右外溢。
     var flushCodeBlockCards = false
+    #if DEBUG
     /// 测试环境禁用落入 NSTextView.mouseDown 模态追踪，避免无头宿主无硬件 mouseUp 时无限阻塞。
     var suppressSuperMouseDownForTesting = false
     var suppressedSuperMouseDownCountForTesting = 0
+    #endif
     var embeddedTerminalSelection: (() -> SendToTerminalSelection.Selection?)?
     /// 点击或成为第一响应者时同步激活所属正文分栏。
     var onPaneActivate: (() -> Void)?
@@ -2989,7 +3099,9 @@ final class DiagramTextView: NSTextView {
     var diagramStorage: DiagramContentStorage?
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        #if DEBUG
         if window == nil { cancelFindBarMonitor() }
+        #endif
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         if let window {
@@ -3055,22 +3167,42 @@ final class DiagramTextView: NSTextView {
         return Self.clampedViewportOffset(rectInSelf.minY - visible.minY, targetHeight: rectInSelf.height, viewportHeight: visible.height)
     }
 
+    /// 计算 `characterLineRect(at:ensureLayout:true)` 使用的局部排版窗口，大文档严禁从字符 0 全前缀排版。
+    static func layoutWindowRange(for position: Int, length: Int, fullDocumentThreshold: Int = 65536,
+                                  hasBlockMath: Bool = false, radius: Int = 2048) -> NSRange {
+        guard length > 0 else { return NSRange(location: 0, length: 0) }
+        _ = hasBlockMath
+        if length < fullDocumentThreshold {
+            return NSRange(location: 0, length: length)
+        }
+        let clamped = min(max(0, position), length)
+        let start = max(0, clamped - radius)
+        let end = min(length, clamped + radius)
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
+    #if DEBUG
+    private(set) var lastEnsureLayoutRange: NSRange?
+    #endif
+
     /// 返回字符偏移所在精确视觉行的文档坐标矩形（若落在折叠图表/媒体内部则回退至块首段）。
     func characterLineRect(at position: Int, ensureLayout: Bool = false) -> CGRect? {
         let clampedPosition = min(max(0, position), sourceUTF16Length)
         guard let manager = textLayoutManager, let content = manager.textContentManager,
               let location = content.location(content.documentRange.location, offsetBy: clampedPosition) else { return nil }
         if ensureLayout {
-            if sourceUTF16Length < 65536 && mathViews.isEmpty {
-                manager.ensureLayout(for: content.documentRange)
-            } else {
-                let lookahead = min(4096, sourceUTF16Length - clampedPosition)
-                let end = content.location(location, offsetBy: lookahead) ?? content.documentRange.endLocation
-                if let range = NSTextRange(location: content.documentRange.location, end: end) {
-                    manager.ensureLayout(for: range)
-                } else if let range = NSTextRange(location: location, end: end) {
-                    manager.ensureLayout(for: range)
-                }
+            let window = Self.layoutWindowRange(
+                for: clampedPosition,
+                length: sourceUTF16Length,
+                hasBlockMath: !mathViews.isEmpty
+            )
+            let startLoc = content.location(content.documentRange.location, offsetBy: window.location) ?? location
+            let endLoc = content.location(content.documentRange.location, offsetBy: NSMaxRange(window)) ?? content.documentRange.endLocation
+            if let range = NSTextRange(location: startLoc, end: endLoc) {
+                #if DEBUG
+                lastEnsureLayoutRange = window
+                #endif
+                manager.ensureLayout(for: range)
             }
         }
         let targetLoc: any NSTextLocation
@@ -3112,6 +3244,61 @@ final class DiagramTextView: NSTextView {
               target.height > 0 else { return nil }
         guard target.maxY > visible.minY + 0.5, target.minY < visible.maxY - 0.5 else { return nil }
         return Self.clampedViewportOffset(target.minY - visible.minY, targetHeight: target.height, viewportHeight: visible.height)
+    }
+
+    /// 采集当前可视区顶部稳定正文行相对有效视口顶部的垂直偏移，供保锚与离屏光标切态复用。
+    func visibleViewportAnchor(excluding ranges: [NSRange] = []) -> (location: Int, offset: CGFloat)? {
+        let visible = effectiveVisibleRect
+        guard visible.height > 1, visible.minY > 0.5, sourceUTF16Length > 0 else { return nil }
+        let activeTableStart = (!isReading && tableEditor.isActive) ? tableEditor.activeProjectedRange?.location : nil
+        let x = textContainerInset.width + 1
+        let probes = [visible.minY + 4, visible.minY + 24, visible.minY + 64, visible.midY, visible.maxY - 24]
+        var fallback: (location: Int, offset: CGFloat)?
+        for y in probes where y >= visible.minY && y <= visible.maxY {
+            let pos = characterIndexForInsertion(at: CGPoint(x: x, y: y))
+            guard pos != NSNotFound, pos >= 0, pos < sourceUTF16Length else { continue }
+            if let activeTableStart, pos >= activeTableStart { continue }
+            guard let rect = characterLineRect(at: pos, ensureLayout: false),
+                  !rect.isEmpty, rect.maxY > visible.minY + 0.5, rect.minY < visible.maxY - 0.5 else { continue }
+            let offset = rect.minY - visible.minY
+            let inReplacingBlock = ranges.contains { NSLocationInRange(pos, $0) }
+            if !inReplacingBlock { return (pos, offset) }
+            if fallback == nil { fallback = (pos, offset) }
+        }
+        if let fallback { return fallback }
+        if activeTableStart != nil { return nil }
+        if let manager = textLayoutManager, let content = manager.textContentManager,
+           let start = manager.textViewportLayoutController.viewportRange?.location {
+            var found: (Int, CGFloat)?
+            manager.enumerateTextLayoutFragments(from: start, options: []) { fragment in
+                let rect = fragment.layoutFragmentFrame.offsetBy(dx: self.textContainerInset.width, dy: self.textContainerInset.height)
+                if !rect.isEmpty, rect.maxY > visible.minY + 0.5, rect.minY < visible.maxY - 0.5 {
+                    let pos = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
+                    if pos >= 0, pos < self.sourceUTF16Length {
+                        found = (pos, rect.minY - visible.minY)
+                        return false
+                    }
+                }
+                return true
+            }
+            return found
+        }
+        return nil
+    }
+
+    /// 仅按参考字符位置与相对偏移调整滚动位置，不改写当前选区。
+    func restoreViewportAnchor(location: Int, offset: CGFloat) {
+        guard let scroll = enclosingScrollView else { return }
+        let clip = scroll.contentView
+        for _ in 0..<3 {
+            layoutSubtreeIfNeeded()
+            guard let target = characterLineRect(at: location, ensureLayout: true),
+                  !target.isEmpty else { break }
+            let desiredY = min(maxScrollY, max(minScrollY, target.minY - offset - scrollTopInset))
+            if abs(desiredY - clip.bounds.origin.y) <= 0.25 { break }
+            clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
+            scroll.reflectScrolledClipView(clip)
+        }
     }
 
     /// 先迁移原生视口，再按实际片段定位；避免长文的估算高度把目标夹在可视区外。
@@ -3278,15 +3465,17 @@ final class DiagramTextView: NSTextView {
     var mediaPaintedAt = 0.0
     var diagramPending = false
     var diagramIssue: String?
+    #if DEBUG
     /// 验收观察值：只记录调度、取消与完成次数，不参与布局决策。
     var layoutRefreshCount = 0
     var layoutRenderCount = 0
     var layoutCancellationCount = 0
     var minimumDocumentHeightForTesting: CGFloat = 0
-    private var lastStableContentWidth = 0.0
-    var onWidthOrThemeChange: (() -> Void)?
     /// 仅验收使用：按当前宽度丢弃旧图锚点，重新做一次初排。
     var onFreshRender: (() async -> Void)?
+    #endif
+    private var lastStableContentWidth = 0.0
+    var onWidthOrThemeChange: (() -> Void)?
     var onToggle: ((UInt32, String) -> Void)?
     var onEditSource: ((UInt32) -> Void)?
     var onSourceRange: ((UInt32, NSRange) -> Void)?
@@ -3303,6 +3492,7 @@ final class DiagramTextView: NSTextView {
     var embeddedHitsInteractiveElement: ((NSEvent) -> Bool)?
     var expanded: Set<UInt32> = []
     private var installedExpanded: Set<UInt32> = []
+    var installedExpandedSnapshot: Set<UInt32> { installedExpanded }
     private(set) var activeEditingLineRanges: [NSRange] = []
     private(set) var livePreviewInvalidationCount = 0
     private(set) var livePreviewInvalidatedCharacters = 0
@@ -3394,9 +3584,13 @@ final class DiagramTextView: NSTextView {
 
     func setSourceMode(_ enabled: Bool) {
         guard !isReading, isMarkdownDocument, sourceMode != enabled else { return }
+        guard !compositionActive, !hasMarkedText(),
+              !(tableEditor.isActive && tableEditor.isComposing) else { return }
         if enabled {
             if tableEditor.isActive {
-                _ = tableEditor.commitDraftBeforePersistence(finishComposition: true)
+                if tableEditor.commitDraftForTransition(finishComposition: false) == .rejected {
+                    return
+                }
                 let cellSourceLoc: Int
                 if let storage = textStorage {
                     cellSourceLoc = tableEditor.activeCellSourceLocation(in: storage.string as NSString)
@@ -3409,30 +3603,58 @@ final class DiagramTextView: NSTextView {
             }
             let savedSelection = selectedRange()
             let savedOffset = viewportOffsetForCharacter(at: savedSelection.location)
+            let visibleAnchor = savedOffset == nil ? visibleViewportAnchor() : nil
             sourceMode = true
             editingCoordinator?.enterSourceModeCleanup()
             clearVisualOverlaysForSourceMode()
             invalidateAllDisplayParagraphs()
             let loc = min(max(0, savedSelection.location), sourceUTF16Length)
             let len = min(max(0, savedSelection.length), max(0, sourceUTF16Length - loc))
-            revealCharacter(at: loc, length: len, alignTop: false, viewportOffset: savedOffset)
+            if let savedOffset {
+                revealCharacter(at: loc, length: len, alignTop: false, viewportOffset: savedOffset)
+            } else {
+                setSelectedRange(NSRange(location: loc, length: len))
+                if let visibleAnchor {
+                    restoreViewportAnchor(location: visibleAnchor.location, offset: visibleAnchor.offset)
+                }
+            }
             if sourceStyling?.runs.isEmpty == true {
                 editingCoordinator?.scheduleStyles(force: true)
             }
         } else {
             let savedSelection = selectedRange()
             let savedOffset = viewportOffsetForCharacter(at: savedSelection.location)
+            let visibleAnchor = savedOffset == nil ? visibleViewportAnchor() : nil
             sourceMode = false
             clearVisualOverlaysForSourceMode()
             updateActiveEditingLineRanges(invalidate: false)
             invalidateAllDisplayParagraphs()
             let loc = min(max(0, savedSelection.location), sourceUTF16Length)
             let len = min(max(0, savedSelection.length), max(0, sourceUTF16Length - loc))
-            revealCharacter(at: loc, length: len, alignTop: false, viewportOffset: savedOffset)
-            editingCoordinator?.exitSourceModeRefresh(
-                caret: NSRange(location: loc, length: len),
-                viewportOffset: savedOffset
-            )
+            if let savedOffset {
+                revealCharacter(at: loc, length: len, alignTop: false, viewportOffset: savedOffset)
+                editingCoordinator?.exitSourceModeRefresh(
+                    caret: NSRange(location: loc, length: len),
+                    viewportOffset: savedOffset,
+                    restoreSelection: true
+                )
+            } else {
+                setSelectedRange(NSRange(location: loc, length: len))
+                if let visibleAnchor {
+                    restoreViewportAnchor(location: visibleAnchor.location, offset: visibleAnchor.offset)
+                    editingCoordinator?.exitSourceModeRefresh(
+                        caret: NSRange(location: visibleAnchor.location, length: 0),
+                        viewportOffset: visibleAnchor.offset,
+                        restoreSelection: false
+                    )
+                } else {
+                    editingCoordinator?.exitSourceModeRefresh(
+                        caret: NSRange(location: loc, length: len),
+                        viewportOffset: nil,
+                        restoreSelection: false
+                    )
+                }
+            }
         }
     }
 
@@ -3574,14 +3796,16 @@ final class DiagramTextView: NSTextView {
         livePreviewInvalidatedCharacters += diff.reduce(0) { $0 + $1.length }
         needsLayout = true
         needsDisplay = true
+        #if DEBUG
         recordMainWork(since: start)
+        #endif
     }
+    #if DEBUG
     var findPanelActionCount = 0
     var findBarMonitor: FindBarMonitor?
     var lastCancelledFindBarMonitor: FindBarMonitor?
     var lastFinishedFindBarMonitor: FindBarMonitor?
     var findBarMonitorSerial = 0
-    private var placing = false
     var maximumMainWorkMilliseconds = 0.0
     var installMilliseconds = 0.0
     var installPhases: [String: Double] = [:]
@@ -3589,6 +3813,8 @@ final class DiagramTextView: NSTextView {
     func recordMainWork(since start: Double) {
         maximumMainWorkMilliseconds = max(maximumMainWorkMilliseconds, (ProcessInfo.processInfo.systemUptime - start) * 1000)
     }
+    #endif
+    private var placing = false
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         guard isEditable else { return }
@@ -3969,8 +4195,10 @@ final class DiagramTextView: NSTextView {
         onWidthOrThemeChange?()
     }
     func install(_ blocks: [NoteDiagram]) {
+        #if DEBUG
         let started = ProcessInfo.processInfo.systemUptime
         defer { installMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000; recordMainWork(since: started) }
+        #endif
         guard !compositionActive else { return }
         lastInstallRestoredDiagramViewport = false
         // 提交时重新取屏幕锚点，避免后台请求期间的主动滚动被旧坐标拉回。
@@ -4034,7 +4262,9 @@ final class DiagramTextView: NSTextView {
                 addSubview(view)
             }
         }
+        #if DEBUG
         let updated = ProcessInfo.processInfo.systemUptime
+        #endif
         if isReading && blocks.isEmpty && diagramViews.isEmpty {
             // 阅读内容的样式、媒体和公式统一装好后再排首屏。
             needsLayout = true
@@ -4051,7 +4281,9 @@ final class DiagramTextView: NSTextView {
             for view in diagramViews.values { view.setFrameSize(CGSize(width: view.prepared.scene.width, height: view.prepared.scene.height)) }
             resizeDocument()
             restoreDiagramViewport()
+            #if DEBUG
             installPhases = ["update_ms": (ProcessInfo.processInfo.systemUptime - started) * 1000]
+            #endif
             needsDisplay = true
             return
         }
@@ -4067,19 +4299,25 @@ final class DiagramTextView: NSTextView {
                 self.configure(fragment, at: content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location))
             }
         }
+        #if DEBUG
         let enumerated = ProcessInfo.processInfo.systemUptime
+        #endif
         if let invalidationStart, let start = content.location(content.documentRange.location, offsetBy: invalidationStart),
            let range = NSTextRange(location: start, end: content.documentRange.endLocation) {
             manager.invalidateLayout(for: range)
         } else { manager.invalidateLayout(for: content.documentRange) }
+        #if DEBUG
         let invalidated = ProcessInfo.processInfo.systemUptime
+        #endif
         needsLayout = true
         needsDisplay = true
         layoutSubtreeIfNeeded()
+        #if DEBUG
         installPhases = ["update_ms": (updated - started) * 1000,
                          "enumerate_ms": (enumerated - updated) * 1000,
                          "invalidate_ms": (invalidated - enumerated) * 1000,
                          "layout_ms": (ProcessInfo.processInfo.systemUptime - invalidated) * 1000]
+        #endif
     }
     private func restoreDiagramViewport() {
         guard let anchor = diagramViewportAnchor else { return }
@@ -4092,7 +4330,7 @@ final class DiagramTextView: NSTextView {
         let clip = scroll.contentView
         var origin = clip.bounds.origin
         origin.y += current.y - target.y
-        origin.y = min(max(0, origin.y), max(0, bounds.height - clip.bounds.height))
+        origin.y = min(maxScrollY, max(minScrollY, origin.y))
         guard abs(origin.y - clip.bounds.origin.y) > 0.25 else { return }
         clip.scroll(to: origin)
         scroll.reflectScrolledClipView(clip)
@@ -4356,8 +4594,12 @@ final class DiagramTextView: NSTextView {
         } else { contentHeight = usageHeight }
         let width = isEmbedded ? frame.width
             : (enclosingScrollView as? DiagramScrollView)?.stableContentWidth ?? frame.width
+        #if DEBUG
         let height = max(isEmbedded ? 0 : enclosingScrollView?.contentView.bounds.height ?? 0, contentHeight,
                          minimumDocumentHeightForTesting)
+        #else
+        let height = max(isEmbedded ? 0 : enclosingScrollView?.contentView.bounds.height ?? 0, contentHeight)
+        #endif
         #if DEBUG
         if abs(frame.height - height) > 0.5 {
             DiagramInspection.recordScrollStability(event: "document_resize", view: self,
@@ -4589,20 +4831,6 @@ final class DiagramTextView: NSTextView {
 
     /// 仅清空附加内容：图、媒体、块级/行内公式、无障碍缓存与提示框。
     /// 保留 TextKit 存储、委托和通知观察者，供同一视图切换文档或复用；幂等。
-    func clearEditingMath() {
-        for view in mathViews { view.removeFromSuperview() }
-        mathViews = []
-        editingMathBlocks = []
-        expandedMath = []
-        for view in inlineMathViews { view.removeFromSuperview() }
-        inlineMathViews = []
-        inlineMath.removeAll(keepingCapacity: true)
-        sortedInlineMathLocations = []
-        inlineMathInvalidation = nil
-        clearFormulaTooltips()
-        updateProjectionRanges()
-    }
-
     func clearAttachedContent() {
         tableEditor.tearDown()
         for view in diagramViews.values { view.detach(); view.removeFromSuperview() }
@@ -4641,12 +4869,17 @@ final class DiagramTextView: NSTextView {
     func tearDownForRemoval() {
         finishComposition()
         clearAttachedContent()
+        #if DEBUG
         cancelFindBarMonitor()
+        #endif
         undoManager?.removeAllActions()
         onWidthOrThemeChange = nil; onToggle = nil; onEditSource = nil; onSourceRange = nil
         onReadingDiagramDoubleClick = nil; onEmbeddedDoubleClick = nil; embeddedHitsInteractiveElement = nil
         onFocus = nil; onOpenLink = nil; exportRequestProvider = nil
-        onFreshRender = nil; onCompositionState = nil; onCommit = nil
+        #if DEBUG
+        onFreshRender = nil
+        #endif
+        onCompositionState = nil; onCommit = nil
         delegate = nil; textStorage?.delegate = nil
         editingCoordinator = nil; readingCoordinator = nil
         readingFinder?.finder.findBarContainer = nil
@@ -4682,10 +4915,14 @@ final class DiagramTextView: NSTextView {
     }
 
     override func layout() {
+        #if DEBUG
         let started = ProcessInfo.processInfo.systemUptime
         defer { recordMainWork(since: started) }
+        #endif
         super.layout()
+        #if DEBUG
         let native = ProcessInfo.processInfo.systemUptime
+        #endif
         guard !placing, let manager = textLayoutManager, let content = manager.textContentManager else { return }
         placing = true
         defer { placing = false }
@@ -4698,7 +4935,9 @@ final class DiagramTextView: NSTextView {
         var mounted = Set<ObjectIdentifier>()
         clearFormulaTooltips()
         inlineMathViews = []
+        #if DEBUG
         let ensured = ProcessInfo.processInfo.systemUptime
+        #endif
         // 由原生视口控制器排版可见内容，不为放置叠加视图强制排完整篇笔记。
         enumerateVisibleFragments { fragment in
             let offset = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
@@ -4858,8 +5097,10 @@ final class DiagramTextView: NSTextView {
         resizeDocument()
         restoreDiagramViewport()
         recordMediaDisplay()
+        #if DEBUG
         layoutPhases = ["native_ms": (native - started) * 1000, "ensure_ms": (ensured - native) * 1000,
                         "enumerate_ms": (enumerated - ensured) * 1000,
                         "size_ms": (ProcessInfo.processInfo.systemUptime - enumerated) * 1000]
+        #endif
     }
 }

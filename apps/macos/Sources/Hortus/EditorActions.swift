@@ -287,6 +287,7 @@ final class EditorActions {
 }
 
 /// 查找栏监视只等待真实显隐事件：没有轮询，任务也不强引用正文。
+#if DEBUG
 /// 记录只服务于显式检查观测，不参与焦点或查找决策。
 @MainActor
 final class FindBarMonitor {
@@ -317,6 +318,7 @@ final class FindBarMonitor {
         return row
     }
 }
+#endif
 
 extension DiagramTextView {
     @objc func alignTableSource(_ sender: Any?) { editingCoordinator?.alignTable() }
@@ -355,13 +357,16 @@ extension DiagramTextView {
     }
     /// 每次查找命令都重启监视：旧任务必须立刻退出，不能残留轮询或强引用正文。
     override func performFindPanelAction(_ sender: Any?) {
+        #if DEBUG
         findPanelActionCount += 1
+        #endif
         let wasVisible = enclosingScrollView?.isFindBarVisible ?? false
         if isReading {
             ensureReadingFinder().performAction(sender)
         } else {
             super.performFindPanelAction(sender)
         }
+        #if DEBUG
         let isVisible = enclosingScrollView?.isFindBarVisible ?? false
         if isVisible {
             // 显隐刚变化时容器回调已经建立监视；⌘G 这类原栏内命令才需要替换旧任务。
@@ -369,16 +374,23 @@ extension DiagramTextView {
         } else {
             cancelFindBarMonitor()
         }
+        #else
+        _ = wasVisible
+        #endif
     }
 
     /// 滚动容器报告真实显隐变化；系统隐藏查找栏时可能先把焦点交给终端，
     /// 因此隐藏事件里同步归还焦点，再结束事件监视。
     func findBarVisibilityChanged(_ visible: Bool) {
         if visible {
+            #if DEBUG
             if findBarMonitor == nil { startFindBarMonitor() }
+            #endif
         } else {
             restoreFindBarFocus()
+            #if DEBUG
             finishFindBarMonitor()
+            #endif
         }
     }
 
@@ -387,6 +399,7 @@ extension DiagramTextView {
         window.makeFirstResponder(self)
     }
 
+    #if DEBUG
     private func startFindBarMonitor() {
         guard let scroll = enclosingScrollView, scroll.isFindBarVisible else { return }
         if let previous = findBarMonitor {
@@ -423,11 +436,14 @@ extension DiagramTextView {
         monitor.cancel()
         findBarMonitor = nil
     }
+    #endif
     private func forwardSuperMouseDown(_ event: NSEvent) {
+        #if DEBUG
         if suppressSuperMouseDownForTesting {
             suppressedSuperMouseDownCountForTesting += 1
             return
         }
+        #endif
         super.mouseDown(with: event)
     }
     override func mouseDown(with event: NSEvent) {
