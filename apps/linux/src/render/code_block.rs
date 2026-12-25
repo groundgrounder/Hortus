@@ -193,6 +193,15 @@ pub fn apply_code_tag_table_theme(table: &gtk4::TextTagTable, ctx: ThemeContext)
 
 /// 超过 128 KiB 的超大代码块自动降级为纯文本着色，防止主线程词法扫描卡顿。
 pub const MAX_CODE_HIGHLIGHT_BYTES: usize = 128 * 1024;
+/// 任意单行超过 16 KiB（如压缩 JS/JSON/SVG 单行）也直接降级为纯文本着色，防词法器退化。
+pub const MAX_CODE_HIGHLIGHT_LINE_BYTES: usize = 16 * 1024;
+
+pub fn exceeds_code_highlight_guardrail(code: &str) -> bool {
+    code.len() > MAX_CODE_HIGHLIGHT_BYTES
+        || code
+            .split('\n')
+            .any(|line| line.len() > MAX_CODE_HIGHLIGHT_LINE_BYTES)
+}
 
 /// 供代码卡片（初始化与编辑态实时词法刷新）共享的零副作用语法着色函数：
 /// 仅增删 `syn_*` 标签，绝不触碰 `find_match`/`find_current` 与缓冲区原生撤销栈。
@@ -205,7 +214,7 @@ pub fn apply_code_syntax_highlighting(buffer: &gtk4::TextBuffer, language: Optio
     let full_start = buffer.start_iter();
     let full_end = buffer.end_iter();
     let code = buffer.text(&full_start, &full_end, false);
-    if code.len() > MAX_CODE_HIGHLIGHT_BYTES {
+    if exceeds_code_highlight_guardrail(&code) {
         return;
     }
 

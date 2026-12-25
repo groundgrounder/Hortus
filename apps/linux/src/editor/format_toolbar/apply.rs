@@ -40,21 +40,78 @@ pub fn compute_format_context_for_chars(
     ctx
 }
 
+const LOCAL_FORMAT_THRESHOLD_CHARS: usize = 64 * 1024;
+const LOCAL_FORMAT_CONTEXT_LINES: i32 = 32;
+
+fn utf16_offset_to_char_in_str(text: &str, u16_target: usize) -> usize {
+    let mut u16_acc = 0usize;
+    let mut chars = 0usize;
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        if u16_acc + len > u16_target {
+            break;
+        }
+        u16_acc += len;
+        chars += 1;
+    }
+    chars
+}
+
 /// 在目标 `GtkTextBuffer` 上原子应用 `CORE-02` 格式补丁（严格单步原生 Undo），
-/// 并在落补丁前触发可选折叠块安全展开钩子，最后精准还原新选区。
+/// 并在落补丁前触发可选折叠块安全展开钩子，最后直接由局部替换增量精准还原新选区（零二次整文复制）。
 pub fn apply_format_to_buffer(
     buffer: &gtk4::TextBuffer,
     action: MarkdownFormatAction,
     before_mutate_lines: Option<&dyn Fn(usize, usize)>,
 ) -> bool {
-    let text = buffer
-        .text(&buffer.start_iter(), &buffer.end_iter(), true)
-        .to_string();
     let total_chars = buffer.char_count().max(0) as usize;
     let (sel_start, sel_end) = buffer_selection_chars(buffer);
+    let sel_start = sel_start.min(total_chars);
+    let sel_end = sel_end.min(total_chars);
+
+    let (slice_start_char, text) = if total_chars > LOCAL_FORMAT_THRESHOLD_CHARS {
+        let sel_start_it = buffer.iter_at_offset(sel_start as i32);
+        let table = buffer.tag_table();
+        if table
+            .lookup("frontmatter")
+            .is_some_and(|tag| sel_start_it.has_tag(&tag))
+            || table
+                .lookup("codeblock")
+                .is_some_and(|tag| sel_start_it.has_tag(&tag))
+        {
+            return false;
+        }
+        let sel_end_it = buffer.iter_at_offset(sel_end as i32);
+        let total_lines = buffer.line_count().max(1);
+        let win_start_line = (sel_start_it.line() - LOCAL_FORMAT_CONTEXT_LINES).max(0);
+        let win_end_line = (sel_end_it.line() + LOCAL_FORMAT_CONTEXT_LINES).min(total_lines - 1);
+        let win_start_it = buffer
+            .iter_at_line(win_start_line)
+            .unwrap_or_else(|| buffer.start_iter());
+        let mut win_end_it = buffer
+            .iter_at_line(win_end_line)
+            .unwrap_or_else(|| buffer.end_iter());
+        if !win_end_it.ends_line() {
+            win_end_it.forward_to_line_end();
+        }
+        (
+            win_start_it.offset().max(0) as usize,
+            buffer.text(&win_start_it, &win_end_it, true).to_string(),
+        )
+    } else {
+        (
+            0usize,
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                .to_string(),
+        )
+    };
+
     let mapper = Utf16Mapper::new(&text);
-    let sel_start_u16 = mapper.char_to_utf16(sel_start.min(total_chars)) as u64;
-    let sel_end_u16 = mapper.char_to_utf16(sel_end.min(total_chars)) as u64;
+    let local_sel_start = sel_start.saturating_sub(slice_start_char);
+    let local_sel_end = sel_end.saturating_sub(slice_start_char);
+    let sel_start_u16 = mapper.char_to_utf16(local_sel_start.min(mapper.char_len())) as u64;
+    let sel_end_u16 = mapper.char_to_utf16(local_sel_end.min(mapper.char_len())) as u64;
     let edit = hortus_ffi::apply_markdown_format(text, sel_start_u16, sel_end_u16, action);
     if !edit.changed {
         return false;
@@ -66,10 +123,14 @@ pub fn apply_format_to_buffer(
         .replace_start
         .saturating_add(edit.replace_length)
         .min(max_u16);
-    let rep_start_char = mapper
-        .utf16_to_char(rep_start_u16 as usize)
+    let rep_start_local = mapper.utf16_to_char(rep_start_u16 as usize);
+    let rep_end_local = mapper.utf16_to_char(rep_end_u16 as usize);
+    let rep_start_char = slice_start_char
+        .saturating_add(rep_start_local)
         .min(total_chars);
-    let rep_end_char = mapper.utf16_to_char(rep_end_u16 as usize).min(total_chars);
+    let rep_end_char = slice_start_char
+        .saturating_add(rep_end_local)
+        .min(total_chars);
 
     if let Some(hook) = before_mutate_lines {
         let start_line = buffer.iter_at_offset(rep_start_char as i32).line().max(0) as usize;
@@ -88,17 +149,30 @@ pub fn apply_format_to_buffer(
     }
     buffer.end_user_action();
 
-    let new_text = buffer
-        .text(&buffer.start_iter(), &buffer.end_iter(), true)
-        .to_string();
-    let new_mapper = Utf16Mapper::new(&new_text);
+    let rep_new_u16 = edit.replacement.encode_utf16().count() as u64;
+    let rep_new_chars = edit.replacement.chars().count();
+    let rep_old_u16 = rep_end_u16.saturating_sub(rep_start_u16);
+    let map_post_u16 = |u: u64| -> usize {
+        if u <= rep_start_u16 {
+            slice_start_char.saturating_add(mapper.utf16_to_char(u as usize))
+        } else if u <= rep_start_u16.saturating_add(rep_new_u16) {
+            let inside_u16 = (u - rep_start_u16) as usize;
+            slice_start_char
+                .saturating_add(rep_start_local)
+                .saturating_add(utf16_offset_to_char_in_str(&edit.replacement, inside_u16))
+        } else {
+            let pre_u16 = u.saturating_sub(rep_new_u16).saturating_add(rep_old_u16) as usize;
+            let pre_char = mapper.utf16_to_char(pre_u16);
+            slice_start_char
+                .saturating_add(rep_start_local)
+                .saturating_add(rep_new_chars)
+                .saturating_add(pre_char.saturating_sub(rep_end_local))
+        }
+    };
+
     let new_total = buffer.char_count().max(0) as usize;
-    let new_start = new_mapper
-        .utf16_to_char(edit.selection_start as usize)
-        .min(new_total);
-    let new_end = new_mapper
-        .utf16_to_char(edit.selection_end as usize)
-        .min(new_total);
+    let new_start = map_post_u16(edit.selection_start).min(new_total);
+    let new_end = map_post_u16(edit.selection_end).min(new_total);
     let ins_it = buffer.iter_at_offset(new_end as i32);
     let bound_it = buffer.iter_at_offset(new_start as i32);
     buffer.select_range(&ins_it, &bound_it);

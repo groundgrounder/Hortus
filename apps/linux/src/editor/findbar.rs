@@ -36,6 +36,8 @@ type EditNavigation = Rc<dyn Fn(usize)>;
 struct FindState {
     targets: Vec<FindTarget>,
     buffer_changed_handler: Option<(glib::WeakRef<gtk4::TextBuffer>, glib::SignalHandlerId)>,
+    scroll_handlers: Vec<(glib::WeakRef<gtk4::Adjustment>, glib::SignalHandlerId)>,
+    scroll_refresh_source: Option<glib::SourceId>,
     scrolled: glib::WeakRef<gtk4::ScrolledWindow>,
     content_box: glib::WeakRef<gtk4::Box>,
     on_reveal_match: Option<RevealMatchCallback>,
@@ -49,6 +51,13 @@ struct FindState {
     replaced: u32,
     searches: u32,
     buffer_change_gen: u64,
+    targets_gen: u64,
+    matches_valid: bool,
+    matches_query: String,
+    matches_buffer_gen: u64,
+    matches_targets_gen: u64,
+    applied_windows: Vec<Option<(usize, usize)>>,
+    applied_current: Option<(usize, usize, usize)>,
     debounce_source: Option<glib::SourceId>,
 }
 
@@ -81,10 +90,18 @@ impl Drop for FindBarInner {
         if let Some(src) = st.debounce_source.take() {
             src.remove();
         }
+        if let Some(src) = st.scroll_refresh_source.take() {
+            src.remove();
+        }
         if let Some((buf_weak, handler_id)) = st.buffer_changed_handler.take()
             && let Some(buf) = buf_weak.upgrade()
         {
             buf.disconnect(handler_id);
+        }
+        for (adj_weak, handler_id) in st.scroll_handlers.drain(..) {
+            if let Some(adj) = adj_weak.upgrade() {
+                adj.disconnect(handler_id);
+            }
         }
     }
 }
@@ -182,6 +199,11 @@ impl FindBar {
                             if let Some(old) = st.debounce_source.take() {
                                 old.remove();
                             }
+                            if let Some(old) = st.scroll_refresh_source.take() {
+                                old.remove();
+                            }
+                            st.applied_windows.clear();
+                            st.applied_current = None;
                             (
                                 st.targets.clone(),
                                 st.targets.first().and_then(|t| t.view.upgrade()),
@@ -361,6 +383,7 @@ impl FindBar {
         let old_targets = {
             let mut st = self.inner.state.borrow_mut();
             Self::disconnect_buffer_signal(&mut st);
+            Self::disconnect_scroll_signals(&mut st);
             if let Some(old) = st.debounce_source.take() {
                 old.remove();
             }
@@ -381,6 +404,7 @@ impl FindBar {
                 {
                     let mut st = inner.state.borrow_mut();
                     st.buffer_change_gen = st.buffer_change_gen.wrapping_add(1);
+                    st.matches_valid = false;
                 }
                 if inner.bar.is_search_mode() {
                     // 正文编辑触发的后台重算仅更新匹配计数与高亮，禁止滚离用户光标。
@@ -390,9 +414,16 @@ impl FindBar {
             let h_ref = glib::WeakRef::new();
             h_ref.set(Some(buffer));
             st.buffer_changed_handler = Some((h_ref, handler_id));
+            if let Some(adj) = view.vadjustment() {
+                Self::attach_scroll_listener(&self.inner, &mut st, &adj);
+            }
             st.scrolled.set(None);
             st.content_box.set(None);
             st.editable = effective_editable;
+            st.targets_gen = st.targets_gen.wrapping_add(1);
+            st.matches_valid = false;
+            st.applied_windows.clear();
+            st.applied_current = None;
             st.matches.clear();
             st.current = 0;
             st.query = self.inner.entry.text().to_string();
@@ -407,6 +438,7 @@ impl FindBar {
         let old_targets = {
             let mut st = self.inner.state.borrow_mut();
             Self::disconnect_buffer_signal(&mut st);
+            Self::disconnect_scroll_signals(&mut st);
             if let Some(old) = st.debounce_source.take() {
                 old.remove();
             }
@@ -425,9 +457,14 @@ impl FindBar {
                     }
                 })
                 .collect();
+            Self::attach_scroll_listener(&self.inner, &mut st, &surface.scrolled.vadjustment());
             st.scrolled.set(Some(&surface.scrolled));
             st.content_box.set(Some(&surface.content_box));
             st.editable = false;
+            st.targets_gen = st.targets_gen.wrapping_add(1);
+            st.matches_valid = false;
+            st.applied_windows.clear();
+            st.applied_current = None;
             st.matches.clear();
             st.current = 0;
             st.query = self.inner.entry.text().to_string();
@@ -446,12 +483,17 @@ impl FindBar {
         let (old_targets, reveal) = {
             let mut st = self.inner.state.borrow_mut();
             Self::disconnect_buffer_signal(&mut st);
+            Self::disconnect_scroll_signals(&mut st);
             if let Some(old) = st.debounce_source.take() {
                 old.remove();
             }
             st.scrolled.set(None);
             st.content_box.set(None);
             st.editable = false;
+            st.targets_gen = st.targets_gen.wrapping_add(1);
+            st.matches_valid = false;
+            st.applied_windows.clear();
+            st.applied_current = None;
             st.matches.clear();
             st.current = 0;
             (std::mem::take(&mut st.targets), st.on_reveal_match.clone())
@@ -481,6 +523,61 @@ impl FindBar {
         {
             buf.disconnect(handler_id);
         }
+    }
+
+    fn disconnect_scroll_signals(st: &mut FindState) {
+        if let Some(src) = st.scroll_refresh_source.take() {
+            src.remove();
+        }
+        for (adj_weak, handler_id) in st.scroll_handlers.drain(..) {
+            if let Some(adj) = adj_weak.upgrade() {
+                adj.disconnect(handler_id);
+            }
+        }
+    }
+
+    fn attach_scroll_listener(
+        inner: &Rc<FindBarInner>,
+        st: &mut FindState,
+        adj: &gtk4::Adjustment,
+    ) {
+        let weak = Rc::downgrade(inner);
+        let handler_id = adj.connect_value_changed(move |_| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if !inner.bar.is_search_mode() {
+                return;
+            }
+            let mut st = inner.state.borrow_mut();
+            if st.matches.is_empty() || st.scroll_refresh_source.is_some() {
+                return;
+            }
+            let weak_idle = Rc::downgrade(&inner);
+            st.scroll_refresh_source = Some(glib::idle_add_local_once(move || {
+                let Some(inner) = weak_idle.upgrade() else {
+                    return;
+                };
+                inner.state.borrow_mut().scroll_refresh_source = None;
+                if inner.bar.is_search_mode() {
+                    Self::refresh_highlights_for_viewport(&inner);
+                }
+            }));
+        });
+        let adj_weak = glib::WeakRef::new();
+        adj_weak.set(Some(adj));
+        st.scroll_handlers.push((adj_weak, handler_id));
+    }
+
+    fn refresh_highlights_for_viewport(inner: &Rc<FindBarInner>) {
+        let (targets, matches, current) = {
+            let st = inner.state.borrow();
+            if st.matches.is_empty() {
+                return;
+            }
+            (st.targets.clone(), st.matches.clone(), st.current)
+        };
+        Self::apply_highlights(inner, &targets, &matches, current);
     }
 
     fn schedule_recompute(inner: &Rc<FindBarInner>, keep_current: bool, scroll: bool) {
@@ -583,10 +680,17 @@ impl FindBar {
         Self::replace_all_impl(&self.inner);
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn searches_count_for_test(&self) -> u32 {
+        self.inner.state.borrow().searches
+    }
+
     pub fn teardown(&self) {
         let old_targets = {
             let mut st = self.inner.state.borrow_mut();
             Self::disconnect_buffer_signal(&mut st);
+            Self::disconnect_scroll_signals(&mut st);
             if let Some(src) = st.debounce_source.take() {
                 src.remove();
             }
@@ -596,6 +700,9 @@ impl FindBar {
             st.on_before_mutate = None;
             st.edit_navigation = None;
             st.restore_focus = None;
+            st.matches_valid = false;
+            st.applied_windows.clear();
+            st.applied_current = None;
             st.matches.clear();
             std::mem::take(&mut st.targets)
         };
@@ -620,8 +727,20 @@ impl FindBar {
         if let Some(source) = pending {
             source.remove();
         }
-        // The inline editor may commit new text. Recompute before using match offsets.
-        Self::recompute_inner(inner, None, true, false, true);
+        // 先触发内联编辑器的待提交同步（若有改动会推进 buffer_change_gen 使缓存自动失效）。
+        Self::invoke_on_before_mutate(inner);
+        let entry_query = inner.entry.text().to_string();
+        let cache_valid = {
+            let st = inner.state.borrow();
+            st.matches_valid
+                && !is_pending
+                && st.matches_query == entry_query
+                && st.matches_buffer_gen == st.buffer_change_gen
+                && st.matches_targets_gen == st.targets_gen
+        };
+        if !cache_valid {
+            Self::recompute_inner(inner, None, true, false, false);
+        }
         {
             let mut st = inner.state.borrow_mut();
             let len = st.matches.len();
@@ -812,7 +931,7 @@ impl FindBar {
         if flush_before {
             Self::invoke_on_before_mutate(inner);
         }
-        let (buffers, query, keep) = {
+        let (buffers, query, keep, buf_gen_snap, targets_gen_snap) = {
             let st = inner.state.borrow();
             let buffers: Vec<(usize, gtk4::TextBuffer)> = st
                 .targets
@@ -824,6 +943,8 @@ impl FindBar {
                 buffers,
                 inner.entry.text().to_string(),
                 if keep_current { st.current } else { 0 },
+                st.buffer_change_gen,
+                st.targets_gen,
             )
         };
         if buffers.is_empty() {
@@ -853,6 +974,12 @@ impl FindBar {
             st.matches = matches;
             st.query = query.clone();
             st.searches += 1;
+            st.matches_valid = true;
+            st.matches_query = query;
+            st.matches_buffer_gen = buf_gen_snap;
+            st.matches_targets_gen = targets_gen_snap;
+            st.applied_windows.clear();
+            st.applied_current = None;
             if !st.matches.is_empty() {
                 st.current = if let Some((target_idx, min_start)) = advance_after {
                     st.matches
@@ -903,8 +1030,8 @@ impl FindBar {
                 st.edit_navigation.clone(),
             )
         };
-        Self::apply_highlights(inner, &targets, &matches, current);
         if matches.is_empty() {
+            Self::apply_highlights(inner, &targets, &matches, current);
             if scroll
                 && scrolled.is_none()
                 && let Some(cb) = reveal
@@ -913,41 +1040,72 @@ impl FindBar {
             }
             return;
         }
-        if !scroll {
-            return;
-        }
-        let Some(m) = matches.get(current) else {
-            return;
-        };
-        let Some(target) = targets.get(m.target_idx) else {
-            return;
-        };
-        let (Some(view), Some(buffer)) = (target.view.upgrade(), target.buffer.upgrade()) else {
-            return;
-        };
-        if scrolled.is_none()
-            && let Some(cb) = reveal
+        if scroll
+            && let Some(m) = matches.get(current)
+            && let Some(target) = targets.get(m.target_idx)
+            && let (Some(view), Some(buffer)) = (target.view.upgrade(), target.buffer.upgrade())
         {
-            cb(Some((m.start, m.end)));
-        }
-        let mut iter = buffer.iter_at_offset(m.start as i32);
-        if let (Some(scrolled), Some(content_box)) = (scrolled, content_box) {
-            let rect = view.iter_location(&iter);
-            let (wx, wy) =
-                view.buffer_to_window_coords(gtk4::TextWindowType::Widget, rect.x(), rect.y());
-            if let Some(pt) =
-                view.compute_point(&content_box, &graphene::Point::new(wx as f32, wy as f32))
+            if scrolled.is_none()
+                && let Some(cb) = reveal
             {
-                let adj = scrolled.vadjustment();
-                let target_y = (f64::from(pt.y()) - adj.page_size() * 0.3).max(0.0);
-                let max_y = (adj.upper() - adj.page_size()).max(0.0);
-                adj.set_value(target_y.min(max_y));
+                cb(Some((m.start, m.end)));
             }
-        } else if let Some(navigate) = edit_navigation {
-            navigate(m.start);
-        } else {
-            view.scroll_to_iter(&mut iter, 0.2, true, 0.0, 0.3);
+            let mut iter = buffer.iter_at_offset(m.start as i32);
+            if let (Some(scrolled), Some(content_box)) = (scrolled, content_box) {
+                let rect = view.iter_location(&iter);
+                let (wx, wy) =
+                    view.buffer_to_window_coords(gtk4::TextWindowType::Widget, rect.x(), rect.y());
+                if let Some(pt) =
+                    view.compute_point(&content_box, &graphene::Point::new(wx as f32, wy as f32))
+                {
+                    let adj = scrolled.vadjustment();
+                    let target_y = (f64::from(pt.y()) - adj.page_size() * 0.3).max(0.0);
+                    let max_y = (adj.upper() - adj.page_size()).max(0.0);
+                    adj.set_value(target_y.min(max_y));
+                }
+            } else if let Some(navigate) = edit_navigation {
+                navigate(m.start);
+            } else {
+                view.scroll_to_iter(&mut iter, 0.2, true, 0.0, 0.3);
+            }
         }
+        Self::apply_highlights(inner, &targets, &matches, current);
+    }
+
+    fn viewport_highlight_window(
+        view: &gtk4::TextView,
+        buffer: &gtk4::TextBuffer,
+        matches_len: usize,
+        current_in_target: Option<FindMatch>,
+    ) -> Option<(usize, usize)> {
+        let total = buffer.char_count().max(0) as usize;
+        if total == 0 {
+            return None;
+        }
+        let vis = view.visible_rect();
+        if vis.height() > 0 {
+            let pad = vis.height();
+            let y0 = vis.y().saturating_sub(pad).max(0);
+            let y1 = vis.y().saturating_add(vis.height()).saturating_add(pad);
+            let (start_it, _) = view.line_at_y(y0);
+            let (mut end_it, _) = view.line_at_y(y1);
+            if !end_it.ends_line() {
+                end_it.forward_to_line_end();
+            }
+            let ws = (start_it.offset().max(0) as usize).min(total);
+            let we = (end_it.offset().max(0) as usize).min(total).max(ws);
+            return Some((ws, we));
+        }
+        // 未映射的小缓冲区保持全量兼容单测；大缓冲区或大量命中严格限窗，避免全缓冲 O(M) 贴标签。
+        if total <= 64 * 1024 && matches_len <= 256 {
+            return Some((0, total));
+        }
+        current_in_target.map(|m| {
+            (
+                m.start.saturating_sub(2048),
+                m.end.saturating_add(2048).min(total),
+            )
+        })
     }
 
     fn apply_highlights(
@@ -956,27 +1114,89 @@ impl FindBar {
         matches: &[FindMatch],
         current: usize,
     ) {
+        let (prev_windows, prev_current) = {
+            let mut st = inner.state.borrow_mut();
+            (
+                std::mem::take(&mut st.applied_windows),
+                st.applied_current.take(),
+            )
+        };
+        let had_prev_tracking = prev_windows.len() == targets.len();
+        let mut next_windows = vec![None; targets.len()];
+        let current_match = matches.get(current).copied();
+
+        if let Some((pt, ps, pe)) = prev_current
+            && let Some(buf) = targets.get(pt).and_then(|t| t.buffer.upgrade())
+        {
+            let total = buf.char_count().max(0) as usize;
+            let s = buf.iter_at_offset(ps.min(total) as i32);
+            let e = buf.iter_at_offset(pe.min(total) as i32);
+            buf.remove_tag_by_name("find_current", &s, &e);
+        }
+
         for (target_idx, target) in targets.iter().enumerate() {
             let Some(buffer) = target.buffer.upgrade() else {
                 continue;
             };
+            let total = buffer.char_count().max(0) as usize;
             // 纯 TextTag 操作本身不进入 GTK 原生撤销历史，切勿调用 begin_irreversible_action。
-            let start = buffer.start_iter();
-            let end = buffer.end_iter();
-            buffer.remove_tag_by_name("find_match", &start, &end);
-            buffer.remove_tag_by_name("find_current", &start, &end);
-            for (global_idx, m) in matches.iter().enumerate().take(MAX_HIGHLIGHTS) {
-                if m.target_idx != target_idx {
-                    continue;
+            if had_prev_tracking {
+                if let Some((ps, pe)) = prev_windows[target_idx] {
+                    let s = buffer.iter_at_offset(ps.min(total) as i32);
+                    let e = buffer.iter_at_offset(pe.min(total) as i32);
+                    buffer.remove_tag_by_name("find_match", &s, &e);
+                    buffer.remove_tag_by_name("find_current", &s, &e);
                 }
-                let s = buffer.iter_at_offset(m.start as i32);
-                let e = buffer.iter_at_offset(m.end as i32);
-                if global_idx == current {
-                    buffer.apply_tag_by_name("find_current", &s, &e);
-                } else {
-                    buffer.apply_tag_by_name("find_match", &s, &e);
+            } else {
+                let start = buffer.start_iter();
+                let end = buffer.end_iter();
+                buffer.remove_tag_by_name("find_match", &start, &end);
+                buffer.remove_tag_by_name("find_current", &start, &end);
+            }
+
+            if matches.is_empty() {
+                continue;
+            }
+            let target_start = matches.partition_point(|m| m.target_idx < target_idx);
+            let target_end = matches.partition_point(|m| m.target_idx <= target_idx);
+            if target_start >= target_end {
+                continue;
+            }
+            let target_matches = &matches[target_start..target_end];
+            let current_in_target = current_match.filter(|m| m.target_idx == target_idx);
+            let window = target.view.upgrade().and_then(|view| {
+                Self::viewport_highlight_window(&view, &buffer, matches.len(), current_in_target)
+            });
+
+            if let Some((ws, we)) = window {
+                next_windows[target_idx] = Some((ws, we));
+                let lo = target_matches.partition_point(|m| m.end <= ws);
+                for (offset, m) in target_matches[lo..].iter().enumerate() {
+                    if m.start > we {
+                        break;
+                    }
+                    let global_idx = target_start + lo + offset;
+                    let s = buffer.iter_at_offset(m.start.min(total) as i32);
+                    let e = buffer.iter_at_offset(m.end.min(total) as i32);
+                    if global_idx == current {
+                        buffer.apply_tag_by_name("find_current", &s, &e);
+                    } else {
+                        buffer.apply_tag_by_name("find_match", &s, &e);
+                    }
                 }
             }
+
+            if let Some(m) = current_in_target {
+                let s = buffer.iter_at_offset(m.start.min(total) as i32);
+                let e = buffer.iter_at_offset(m.end.min(total) as i32);
+                buffer.apply_tag_by_name("find_current", &s, &e);
+            }
+        }
+
+        {
+            let mut st = inner.state.borrow_mut();
+            st.applied_windows = next_windows;
+            st.applied_current = current_match.map(|m| (m.target_idx, m.start, m.end));
         }
         if !matches.is_empty() {
             inner

@@ -42,6 +42,63 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+const MAX_LOCAL_LINK_SLICE_BYTES: usize = 16 * 1024;
+const MAX_REF_LINK_FALLBACK_BYTES: usize = 512 * 1024;
+
+/// 截取当前 UTF-16 偏移所在单行（最多 16 KiB）及该切片的起始 UTF-16 偏移，避免链接解析循环反复克隆整篇源码。
+fn local_line_slice_for_utf16<'a>(
+    source: &'a str,
+    mapper: &Utf16Mapper,
+    abs_u16: u64,
+) -> (&'a str, u64) {
+    let byte = mapper.utf16_to_byte(abs_u16 as usize).min(source.len());
+    let line_start = source[..byte].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[byte..].find('\n').map_or(source.len(), |i| byte + i);
+    if line_end.saturating_sub(line_start) <= MAX_LOCAL_LINK_SLICE_BYTES {
+        let slice_start_u16 = mapper.byte_to_utf16(line_start) as u64;
+        return (&source[line_start..line_end], slice_start_u16);
+    }
+    let half = MAX_LOCAL_LINK_SLICE_BYTES / 2;
+    let mut win_start = byte.saturating_sub(half).max(line_start);
+    while win_start < byte && !source.is_char_boundary(win_start) {
+        win_start += 1;
+    }
+    let mut win_end = (byte + half).min(line_end);
+    while win_end > byte && !source.is_char_boundary(win_end) {
+        win_end -= 1;
+    }
+    let slice_start_u16 = mapper.byte_to_utf16(win_start) as u64;
+    (&source[win_start..win_end], slice_start_u16)
+}
+
+fn extract_wiki_link_local(
+    source: &str,
+    mapper: &Utf16Mapper,
+    abs_u16: u64,
+) -> Option<hortus_ffi::WikiLinkHitInfo> {
+    let (slice, slice_start_u16) = local_line_slice_for_utf16(source, mapper, abs_u16);
+    let local_u16 = abs_u16.saturating_sub(slice_start_u16);
+    extract_wiki_link_at_utf16(slice.to_owned(), local_u16)
+}
+
+fn extract_markdown_link_local(
+    source: &str,
+    mapper: &Utf16Mapper,
+    abs_u16: u64,
+) -> Option<hortus_ffi::MarkdownLinkHitInfo> {
+    let (slice, slice_start_u16) = local_line_slice_for_utf16(source, mapper, abs_u16);
+    let local_u16 = abs_u16.saturating_sub(slice_start_u16);
+    if let Some(mut hit) = extract_markdown_link_at_utf16(slice.to_owned(), local_u16) {
+        hit.start_utf16 = hit.start_utf16.saturating_add(slice_start_u16);
+        hit.end_utf16 = hit.end_utf16.saturating_add(slice_start_u16);
+        return Some(hit);
+    }
+    if slice.contains(']') && source.len() <= MAX_REF_LINK_FALLBACK_BYTES {
+        return extract_markdown_link_at_utf16(source.to_owned(), abs_u16);
+    }
+    None
+}
+
 #[derive(Clone)]
 pub enum LinkAction {
     Wiki {
@@ -464,7 +521,7 @@ pub fn assemble_reading_segments(
                         resolved_path: link.resolved_path.clone(),
                     })
                 } else {
-                    extract_wiki_link_at_utf16(source_text.to_owned(), abs_src_u16).map(|link| {
+                    extract_wiki_link_local(source_text, &src_mapper, abs_src_u16).map(|link| {
                         LinkAction::Wiki {
                             target: link.target,
                             heading: link.heading,
@@ -485,7 +542,7 @@ pub fn assemble_reading_segments(
                     .is_some_and(|hit| (hit.start_utf16..hit.end_utf16).contains(&abs_src_u16))
                 {
                     markdown_link =
-                        extract_markdown_link_at_utf16(source_text.to_owned(), abs_src_u16);
+                        extract_markdown_link_local(source_text, &src_mapper, abs_src_u16);
                 }
                 if let Some(hit) = &markdown_link {
                     link_spans.push(LinkSpan {

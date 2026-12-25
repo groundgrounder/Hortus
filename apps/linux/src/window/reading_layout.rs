@@ -263,6 +263,7 @@ impl WindowInner {
                 .filter_map(|(p, tab)| {
                     let needs_rebuild = force_rebuild
                         || tab.is_mmd()
+                        || tab.file_kind == crate::core::FileKind::PlainText
                         || tab
                             .reading
                             .as_ref()

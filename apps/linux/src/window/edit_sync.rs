@@ -5,13 +5,19 @@
 //! 编辑缓冲区实时同步、列表续写、节流样式重放、自动保存、检查点与文内动作。
 
 use crate::core::model::HeadingItem;
-use crate::core::{Utf16Mapper, normalize_line_endings, task_checkbox_char_toggle_at};
+use crate::core::{
+    FileKind, Utf16Mapper, decode_source_styles, normalize_line_endings,
+    task_checkbox_char_toggle_at,
+};
 use crate::editor::save_sync::{finish_checkpoint_attempt, should_run_checkpoint};
 use crate::editor::session_controller::{
     EditCommitOutcome, commit_delete_to_session, commit_insert_to_session,
     execute_native_list_return, should_continue_list_on_key,
 };
-use crate::platform::plain_text::apply_restyle_if_current;
+use crate::platform::plain_text::{apply_restyle_if_current, clear_plain_text_syntax_tags};
+use crate::platform::source_styles::{
+    MASK_CALLOUT_BLOCK, MaskTagSet, apply_mask_tags_cached, apply_source_styles_diff_timed,
+};
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
@@ -371,7 +377,7 @@ impl WindowInner {
     }
 
     fn schedule_restyle(self: &Rc<Self>, path: &str) {
-        let (tab_id, vault_open_gen, session, edit_state, generation) = {
+        let (tab_id, vault_open_gen, session, edit_state, generation, since_rev) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
                 return;
@@ -394,6 +400,7 @@ impl WindowInner {
                 session,
                 edit_state,
                 generation,
+                tab.last_styled_revision,
             )
         };
         let weak = Rc::downgrade(self);
@@ -406,10 +413,19 @@ impl WindowInner {
                 .state
                 .borrow()
                 .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
-                .map(|tab| tab.edit_state.borrow().restyle_gen);
-            if current != Some(generation) {
+                .map(|tab| {
+                    (
+                        tab.edit_state.borrow().restyle_gen,
+                        tab.last_styled_revision,
+                    )
+                });
+            let Some((cur_gen, cur_since)) = current else {
+                return;
+            };
+            if cur_gen != generation {
                 return;
             }
+            let req_since = cur_since.or(since_rev);
             let session_bg = Arc::clone(&session);
             let session_check = Arc::clone(&session);
             let edit_state_bg = edit_timer.clone();
@@ -418,21 +434,41 @@ impl WindowInner {
                 let started = Instant::now();
                 let result = gio::spawn_blocking(move || {
                     for _ in 0..3 {
-                        let styles = session_bg
-                            .source_styles(u64::MAX, true)
-                            .map_err(|e| e.to_string())?;
+                        let (mut styles, mut incremental) = match req_since {
+                            Some(since) => (
+                                session_bg
+                                    .source_styles(since, false)
+                                    .map_err(|e| e.to_string())?,
+                                true,
+                            ),
+                            None => (
+                                session_bg
+                                    .source_styles(u64::MAX, true)
+                                    .map_err(|e| e.to_string())?,
+                                false,
+                            ),
+                        };
+                        // 若增量改动触及引用/Callout 行，切到全量样式以保持多行 Callout 提升语义一致。
+                        if incremental && packed_runs_touch_quote_or_callout(&styles.packed_runs) {
+                            styles = session_bg
+                                .source_styles(u64::MAX, true)
+                                .map_err(|e| e.to_string())?;
+                            incremental = false;
+                        }
                         let outline = session_bg.outline().map_err(|e| e.to_string())?;
                         if styles.revision == outline.revision {
-                            return Ok::<_, String>((styles, outline));
+                            return Ok::<_, String>((styles, outline, incremental));
                         }
                     }
                     Err("restyle.revision_mismatch".into())
                 })
                 .await;
-                let (Some(win), Ok(Ok((styles, outline)))) = (weak_inner.upgrade(), result) else {
+                let (Some(win), Ok(Ok((styles, outline, incremental)))) =
+                    (weak_inner.upgrade(), result)
+                else {
                     return;
                 };
-                let Some((path_now, buffer, live_preview)) = win
+                let Some((path_now, buffer, live_preview, tab_since, plain_tags_applied)) = win
                     .state
                     .borrow()
                     .tab_by_identity(tab_id, vault_open_gen, Some(&session_check))
@@ -441,6 +477,8 @@ impl WindowInner {
                             tab.path.clone(),
                             tab.edit_buffer.clone(),
                             tab.live_preview.clone(),
+                            tab.last_styled_revision,
+                            tab.plain_text_tags_applied,
                         )
                     })
                 else {
@@ -449,13 +487,16 @@ impl WindowInner {
                 if styles.revision != outline.revision {
                     return;
                 }
-                let Some(apply_micros) = apply_restyle_if_current(
+                let use_incremental = incremental && req_since.is_some() && tab_since == req_since;
+                let Some((apply_micros, next_plain_tags_applied)) = apply_edit_restyle_optimized(
                     &path_now,
                     &buffer,
                     &live_preview,
                     &edit_state_bg,
                     styles.revision,
                     &styles.packed_runs,
+                    use_incremental,
+                    plain_tags_applied,
                 ) else {
                     return;
                 };
@@ -478,10 +519,13 @@ impl WindowInner {
                     tab_id,
                     vault_open_gen,
                     Some(&session_check),
-                ) && tab.headings != headings
-                {
-                    tab.headings = headings.clone();
-                    headings_changed = true;
+                ) {
+                    tab.last_styled_revision = Some(styles.revision);
+                    tab.plain_text_tags_applied = next_plain_tags_applied;
+                    if tab.headings != headings {
+                        tab.headings = headings.clone();
+                        headings_changed = true;
+                    }
                 }
                 if is_active {
                     if headings_changed {
@@ -516,7 +560,7 @@ impl WindowInner {
             let (Some(win), Ok(Ok(styles))) = (weak.upgrade(), styles) else {
                 return;
             };
-            let Some((path_now, buffer, live_preview)) = win
+            let Some((path_now, buffer, live_preview, plain_tags_applied)) = win
                 .state
                 .borrow()
                 .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
@@ -525,19 +569,29 @@ impl WindowInner {
                         t.path.clone(),
                         t.edit_buffer.clone(),
                         t.live_preview.clone(),
+                        t.plain_text_tags_applied,
                     )
                 })
             else {
                 return;
             };
-            let _ = apply_restyle_if_current(
+            if let Some((_, next_plain_tags_applied)) = apply_edit_restyle_optimized(
                 &path_now,
                 &buffer,
                 &live_preview,
                 &edit_state,
                 styles.revision,
                 &styles.packed_runs,
-            );
+                false,
+                plain_tags_applied,
+            ) && let Some(tab) = win.state.borrow_mut().tab_by_identity_mut(
+                tab_id,
+                vault_open_gen,
+                Some(&session_id),
+            ) {
+                tab.last_styled_revision = Some(styles.revision);
+                tab.plain_text_tags_applied = next_plain_tags_applied;
+            }
         });
     }
 
@@ -1001,6 +1055,13 @@ fn schedule_buffer_rollback(
             edit.rollback_pending = false;
             (edit.is_edit_locked(), edit.save_after_rollback.take())
         };
+        if let Some(tab) =
+            w.state
+                .borrow_mut()
+                .tab_by_identity_mut(tab_id, vault_open_gen, Some(&session_id))
+        {
+            tab.last_styled_revision = None;
+        }
         view.set_editable(!locked && !readonly_source);
         w.reapply_styles_for_tab(&path_now);
         crate::editor::live_preview_blocks_sync::refresh_edit_blocks_now(&w, &path_now);
@@ -1010,4 +1071,181 @@ fn schedule_buffer_rollback(
             w.request_save(&path_now, choice, announce);
         }
     });
+}
+
+fn packed_runs_touch_quote_or_callout(packed_runs: &[u8]) -> bool {
+    decode_source_styles(packed_runs)
+        .into_iter()
+        .any(|run| (run.mask & (64 | 4096 | MASK_CALLOUT_BLOCK)) != 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_edit_restyle_optimized(
+    path: &str,
+    buffer: &gtk4::TextBuffer,
+    live_preview: &crate::editor::LivePreviewController,
+    edit_state: &Rc<std::cell::RefCell<crate::editor::EditState>>,
+    expected_rev: u64,
+    packed_runs: &[u8],
+    incremental: bool,
+    plain_text_tags_applied: bool,
+) -> Option<(u64, bool)> {
+    let (text, revision, file_kind) = {
+        let edit = edit_state.borrow();
+        (edit.text.clone(), edit.revision, edit.file_kind)
+    };
+    if expected_rev != revision {
+        return None;
+    }
+    if file_kind == FileKind::PlainText {
+        let micros = apply_restyle_if_current(
+            path,
+            buffer,
+            live_preview,
+            edit_state,
+            expected_rev,
+            packed_runs,
+        )?;
+        return Some((micros, true));
+    }
+    if live_preview.is_preedit_active() {
+        edit_state.borrow_mut().pending_restyle_after_preedit = true;
+        return None;
+    }
+    live_preview.preserve_viewport();
+    if plain_text_tags_applied {
+        clear_plain_text_syntax_tags(buffer);
+    }
+    let started = Instant::now();
+    let mut prev_runs = std::mem::take(&mut edit_state.borrow_mut().last_applied_runs);
+    if incremental {
+        apply_markdown_incremental_runs(buffer, &text, packed_runs, &mut prev_runs);
+    } else {
+        let mapper = Utf16Mapper::new(&text);
+        let _ = apply_source_styles_diff_timed(buffer, &mapper, packed_runs, &mut prev_runs);
+    }
+    live_preview.set_runs(&prev_runs);
+    edit_state.borrow_mut().last_applied_runs = prev_runs;
+    Some((started.elapsed().as_micros() as u64, false))
+}
+
+fn push_merged(out: &mut Vec<(usize, usize, u32)>, start: usize, end: usize, mask: u32) {
+    if end <= start || mask == 0 {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.1 == start
+        && last.2 == mask
+    {
+        last.1 = end;
+        return;
+    }
+    out.push((start, end, mask));
+}
+
+fn apply_markdown_incremental_runs(
+    buffer: &gtk4::TextBuffer,
+    text: &str,
+    packed_runs: &[u8],
+    prev_runs: &mut Vec<(usize, usize, u32)>,
+) {
+    let total = buffer.char_count().max(0) as usize;
+    if total == 0 {
+        prev_runs.clear();
+        return;
+    }
+    let decoded = decode_source_styles(packed_runs);
+    if decoded.is_empty() {
+        return;
+    }
+    let mapper = Utf16Mapper::new(text);
+    if prev_runs.is_empty() {
+        let _ = apply_source_styles_diff_timed(buffer, &mapper, packed_runs, prev_runs);
+        return;
+    }
+    let mut patch_start = total;
+    let mut patch_end = 0usize;
+    let mut patch_nonzero: Vec<(usize, usize, u32)> = Vec::new();
+    for run in decoded {
+        let s = mapper.utf16_to_char(run.start_utf16 as usize).min(total);
+        let e = mapper
+            .utf16_to_char(run.start_utf16.saturating_add(run.length_utf16) as usize)
+            .min(total);
+        if e <= s {
+            continue;
+        }
+        patch_start = patch_start.min(s);
+        patch_end = patch_end.max(e);
+        if run.mask != 0 {
+            push_merged(&mut patch_nonzero, s, e, run.mask);
+        }
+    }
+    if patch_end <= patch_start {
+        return;
+    }
+    if patch_start == 0 && patch_end >= total {
+        let _ = apply_source_styles_diff_timed(buffer, &mapper, packed_runs, prev_runs);
+        return;
+    }
+
+    let mut spliced = Vec::with_capacity(prev_runs.len() + patch_nonzero.len());
+    let mut inserted = false;
+    for &(rs, re, rm) in prev_runs.iter() {
+        let rs = rs.min(total);
+        let re = re.min(total);
+        if re <= rs {
+            continue;
+        }
+        if re <= patch_start {
+            push_merged(&mut spliced, rs, re, rm);
+        } else if rs >= patch_end {
+            if !inserted {
+                for &(ps, pe, pm) in &patch_nonzero {
+                    push_merged(&mut spliced, ps, pe, pm);
+                }
+                inserted = true;
+            }
+            push_merged(&mut spliced, rs, re, rm);
+        } else {
+            if rs < patch_start {
+                push_merged(&mut spliced, rs, patch_start, rm);
+            }
+            if !inserted {
+                for &(ps, pe, pm) in &patch_nonzero {
+                    push_merged(&mut spliced, ps, pe, pm);
+                }
+                inserted = true;
+            }
+            if re > patch_end {
+                push_merged(&mut spliced, patch_end, re, rm);
+            }
+        }
+    }
+    if !inserted {
+        for &(ps, pe, pm) in &patch_nonzero {
+            push_merged(&mut spliced, ps, pe, pm);
+        }
+    }
+
+    let tags = MaskTagSet::new(&buffer.tag_table());
+    let p_start_it = buffer.iter_at_offset(patch_start as i32);
+    let p_end_it = buffer.iter_at_offset(patch_end as i32);
+    tags.remove_all_source_tags(buffer, &p_start_it, &p_end_it);
+    let mut cursor = p_start_it;
+    let mut cursor_offset = patch_start;
+    for (cs, ce, mask) in patch_nonzero {
+        if cs < cursor_offset {
+            cursor = buffer.iter_at_offset(cs as i32);
+        } else if cs > cursor_offset {
+            let _ = cursor.forward_chars((cs - cursor_offset) as i32);
+        }
+        cursor_offset = cs;
+        let mut end_iter = cursor;
+        let _ = end_iter.forward_chars((ce - cs) as i32);
+        apply_mask_tags_cached(buffer, &tags, &cursor, &end_iter, mask);
+    }
+    if patch_start == 0 {
+        crate::platform::typography::sync_first_line_no_top_pad(buffer);
+    }
+    *prev_runs = spliced;
 }

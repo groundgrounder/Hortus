@@ -826,8 +826,10 @@ impl InlineCodeBlockEditor {
         }
         self.inner.pending_rehighlight.set(false);
         let buf = self.inner.card.buffer();
-        let text_bytes = buf.text(&buf.start_iter(), &buf.end_iter(), false).len();
-        if text_bytes > SLOW_DEBOUNCE_MAX_BYTES {
+        let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+        if text.len() > SLOW_DEBOUNCE_MAX_BYTES
+            || crate::render::code_block::exceeds_code_highlight_guardrail(&text)
+        {
             apply_code_plain_only(buf);
         } else {
             self.inner.card.rehighlight();
@@ -838,15 +840,18 @@ impl InlineCodeBlockEditor {
         if let Some(src) = inner.rehighlight_source.borrow_mut().take() {
             src.remove();
         }
-        let byte_len = buf.text(&buf.start_iter(), &buf.end_iter(), false).len();
+        let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+        let byte_len = text.len();
+        if byte_len > SLOW_DEBOUNCE_MAX_BYTES
+            || crate::render::code_block::exceeds_code_highlight_guardrail(&text)
+        {
+            inner.pending_rehighlight.set(false);
+            apply_code_plain_only(buf);
+            return;
+        }
         if byte_len <= INSTANT_HIGHLIGHT_MAX_BYTES {
             inner.pending_rehighlight.set(false);
             apply_code_syntax_highlighting(buf, inner.card.language());
-            return;
-        }
-        if byte_len > SLOW_DEBOUNCE_MAX_BYTES {
-            inner.pending_rehighlight.set(false);
-            apply_code_plain_only(buf);
             return;
         }
         let delay_ms = if byte_len <= FAST_DEBOUNCE_MAX_BYTES {

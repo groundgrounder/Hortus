@@ -293,17 +293,46 @@ impl WindowInner {
     }
 }
 
+const MAX_SOURCE_LINK_LINE_BYTES: usize = 16 * 1024;
+const MAX_REFERENCE_LINK_FALLBACK_CHARS: i32 = 256 * 1024;
+
+fn link_at_iter(buffer: &gtk4::TextBuffer, iter: &gtk4::TextIter) -> Option<SourceLink> {
+    let mut line_start = *iter;
+    line_start.set_line_offset(0);
+    let mut line_end = *iter;
+    if !line_end.ends_line() {
+        line_end.forward_to_line_end();
+    }
+    if line_end.offset().saturating_sub(line_start.offset()) > MAX_SOURCE_LINK_LINE_BYTES as i32 {
+        return None;
+    }
+    let line_text = buffer.text(&line_start, &line_end, true);
+    if line_text.len() > MAX_SOURCE_LINK_LINE_BYTES || !line_text.contains(['[', '<']) {
+        return None;
+    }
+    let char_in_line = iter.line_offset().max(0) as usize;
+    let line_u16_offset = line_text
+        .chars()
+        .take(char_in_line)
+        .map(char::len_utf16)
+        .sum::<usize>() as u64;
+    if let Some(link) = SourceLink::at(&line_text, line_u16_offset) {
+        return Some(link);
+    }
+    // 仅在普通尺寸文档且当前行疑似引用式链接 `[label][ref]` 时回退全文解析定义；重型文档严禁整文克隆。
+    if line_text.contains(']') && buffer.char_count() <= MAX_REFERENCE_LINK_FALLBACK_CHARS {
+        let start = buffer.start_iter();
+        let offset = buffer.text(&start, iter, true).encode_utf16().count() as u64;
+        let text = buffer.text(&start, &buffer.end_iter(), true);
+        return SourceLink::at(&text, offset);
+    }
+    None
+}
+
 fn link_at_point(view: &gtk4::TextView, x: f64, y: f64) -> Option<SourceLink> {
     let (bx, by) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
     let iter = view.iter_at_location(bx, by)?;
-    let buffer = view.buffer();
-    let start = buffer.start_iter();
-    let offset = buffer.text(&start, &iter, true).encode_utf16().count() as u64;
-    let text = buffer.text(&start, &buffer.end_iter(), true);
-    if !text.contains(['[', '<']) {
-        return None;
-    }
-    SourceLink::at(&text, offset)
+    link_at_iter(&view.buffer(), &iter)
 }
 
 pub(crate) fn bind_text_source_links(
@@ -313,24 +342,57 @@ pub(crate) fn bind_text_source_links(
 ) {
     let motion = gtk4::EventControllerMotion::new();
     let pointer = Rc::new(Cell::new(None));
+    let last_hover: Rc<Cell<Option<(i32, i32, bool)>>> = Rc::new(Cell::new(None));
+    let cursor_pointer = Rc::new(Cell::new(false));
     let weak = view.downgrade();
     let location = Rc::clone(&pointer);
+    let hover_m = Rc::clone(&last_hover);
+    let cur_m = Rc::clone(&cursor_pointer);
     motion.connect_motion(move |controller, x, y| {
         location.set(Some((x, y)));
-        if let Some(view) = weak.upgrade() {
-            let active = !ctrl
-                || controller
-                    .current_event_state()
-                    .contains(gdk::ModifierType::CONTROL_MASK);
-            let link = active && link_at_point(&view, x, y).is_some();
-            view.set_cursor_from_name(link.then_some("pointer"));
+        let Some(view) = weak.upgrade() else {
+            return;
+        };
+        let active = !ctrl
+            || controller
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK);
+        if !active {
+            hover_m.set(None);
+            if cur_m.replace(false) {
+                view.set_cursor_from_name(None);
+            }
+            return;
+        }
+        let (bx, by) =
+            view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+        let Some(iter) = view.iter_at_location(bx, by) else {
+            hover_m.set(None);
+            if cur_m.replace(false) {
+                view.set_cursor_from_name(None);
+            }
+            return;
+        };
+        let key = (iter.line(), iter.offset(), true);
+        if hover_m.get() == Some(key) {
+            return;
+        }
+        hover_m.set(Some(key));
+        let is_link = link_at_iter(&view.buffer(), &iter).is_some();
+        if cur_m.replace(is_link) != is_link {
+            view.set_cursor_from_name(is_link.then_some("pointer"));
         }
     });
     let weak = view.downgrade();
     let location = Rc::clone(&pointer);
+    let hover_l = Rc::clone(&last_hover);
+    let cur_l = Rc::clone(&cursor_pointer);
     motion.connect_leave(move |_| {
         location.set(None);
-        if let Some(view) = weak.upgrade() {
+        hover_l.set(None);
+        if cur_l.replace(false)
+            && let Some(view) = weak.upgrade()
+        {
             view.set_cursor_from_name(None);
         }
     });
@@ -339,22 +401,31 @@ pub(crate) fn bind_text_source_links(
     if ctrl {
         let keys = gtk4::EventControllerKey::new();
         let weak = view.downgrade();
+        let hover_kp = Rc::clone(&last_hover);
+        let cur_kp = Rc::clone(&cursor_pointer);
         keys.connect_key_pressed(move |_, key, _, _| {
             if matches!(key, gdk::Key::Control_L | gdk::Key::Control_R)
                 && let (Some(view), Some((x, y))) = (weak.upgrade(), pointer.get())
             {
-                view.set_cursor_from_name(
-                    link_at_point(&view, x, y).is_some().then_some("pointer"),
-                );
+                hover_kp.set(None);
+                let is_link = link_at_point(&view, x, y).is_some();
+                if cur_kp.replace(is_link) != is_link {
+                    view.set_cursor_from_name(is_link.then_some("pointer"));
+                }
             }
             glib::Propagation::Proceed
         });
         let weak = view.downgrade();
+        let hover_kr = Rc::clone(&last_hover);
+        let cur_kr = Rc::clone(&cursor_pointer);
         keys.connect_key_released(move |_, key, _, _| {
-            if matches!(key, gdk::Key::Control_L | gdk::Key::Control_R)
-                && let Some(view) = weak.upgrade()
-            {
-                view.set_cursor_from_name(None);
+            if matches!(key, gdk::Key::Control_L | gdk::Key::Control_R) {
+                hover_kr.set(None);
+                if cur_kr.replace(false)
+                    && let Some(view) = weak.upgrade()
+                {
+                    view.set_cursor_from_name(None);
+                }
             }
         });
         view.add_controller(keys);

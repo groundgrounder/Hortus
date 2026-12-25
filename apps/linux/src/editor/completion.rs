@@ -510,6 +510,7 @@ impl LinkCompletion {
     }
 
     fn refresh_for_cursor(inner: &Rc<CompletionInner>, buffer: &gtk4::TextBuffer) {
+        const MAX_COMPLETION_LINE_BYTES: usize = 16 * 1024;
         if !inner.enabled.get() || inner.preedit_active.get() {
             Self::hide_inner(inner);
             return;
@@ -518,11 +519,30 @@ impl LinkCompletion {
             return;
         };
         let insert = buffer.iter_at_mark(&buffer.get_insert());
+        let table = buffer.tag_table();
+        if table
+            .lookup("codeblock")
+            .is_some_and(|tag| insert.has_tag(&tag))
+            || table
+                .lookup("frontmatter")
+                .is_some_and(|tag| insert.has_tag(&tag))
+        {
+            Self::hide_inner(inner);
+            return;
+        }
+        if insert.line_offset() > MAX_COMPLETION_LINE_BYTES as i32 {
+            Self::hide_inner(inner);
+            return;
+        }
         let cursor_char = insert.offset().max(0) as usize;
         // 仅读取当前光标所在行切片（line_start..cursor），避免每次按键对整篇大文档构造 Vec<char>。
         let mut line_start_iter = insert;
         line_start_iter.set_line_offset(0);
         let prefix = buffer.text(&line_start_iter, &insert, true).to_string();
+        if prefix.len() > MAX_COMPLETION_LINE_BYTES {
+            Self::hide_inner(inner);
+            return;
+        }
         let Some(open) = prefix.rfind("[[") else {
             Self::hide_inner(inner);
             return;
@@ -582,17 +602,37 @@ impl LinkCompletion {
             let Some((_, end, _)) = Self::validated_span(&inner, &buffer) else {
                 return;
             };
-            let mut candidate = buffer
-                .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                .to_string();
+            let insert_now = buffer.iter_at_mark(&buffer.get_insert());
+            let mut line_start_it = insert_now;
+            line_start_it.set_line_offset(0);
+            let mut line_end_it = insert_now;
+            if !line_end_it.ends_line() {
+                line_end_it.forward_to_line_end();
+            }
+            if line_end_it.offset().saturating_sub(line_start_it.offset())
+                > MAX_COMPLETION_LINE_BYTES as i32
+            {
+                return;
+            }
+            let line_start_char = line_start_it.offset().max(0) as usize;
+            if link_start_char < line_start_char || cursor_char < line_start_char {
+                return;
+            }
+            let mut candidate = buffer.text(&line_start_it, &line_end_it, true).to_string();
+            if candidate.len() > MAX_COMPLETION_LINE_BYTES {
+                return;
+            }
+            let local_cursor_char = cursor_char - line_start_char;
+            let local_link_start_char = link_start_char - line_start_char;
+            let local_end = end.saturating_sub(line_start_char);
             let weak_done = Rc::downgrade(&inner);
             let view_weak = view_weak.clone();
             glib::MainContext::default().spawn_local(async move {
                 let items = gio::spawn_blocking(move || {
                     let mapper = Utf16Mapper::new(&candidate);
-                    let cursor_byte = mapper.char_to_byte(cursor_char);
-                    let link_start_u16 = mapper.char_to_utf16(link_start_char) as u64;
-                    if end == cursor_char {
+                    let cursor_byte = mapper.char_to_byte(local_cursor_char);
+                    let link_start_u16 = mapper.char_to_utf16(local_link_start_char) as u64;
+                    if local_end == local_cursor_char {
                         candidate
                             .insert_str(cursor_byte, if query.is_empty() { "x]]" } else { "]]" });
                     } else if query.is_empty() {

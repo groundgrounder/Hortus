@@ -606,6 +606,8 @@ impl WindowInner {
                     layout_width: 0.0,
                     reading_generation: 0,
                     reading_revision: 0,
+                    last_styled_revision: None,
+                    plain_text_tags_applied: file_kind == FileKind::PlainText,
                     surface_rebuilds: 0,
                     in_place_relayouts: 0,
                     edit_scroll_gen: 0,
@@ -847,6 +849,8 @@ impl WindowInner {
             tab.layout_width = content_width;
             tab.reading_generation = tab.reading_generation.wrapping_add(1);
             tab.reading_revision = revision;
+            tab.last_styled_revision = Some(revision);
+            tab.plain_text_tags_applied = file_kind == FileKind::PlainText;
             tab.text = text;
             tab.headings = headings;
             tab.session = Some(session);

@@ -1370,14 +1370,18 @@ pub fn markdown_cell_links(source: &str) -> Vec<(String, String)> {
     markdown_links_in(source, &Utf16Mapper::new(source), 0..source.len())
 }
 
+const MAX_TABLE_REF_LINK_FALLBACK_BYTES: usize = 512 * 1024;
+
 fn markdown_links_in(
     source: &str,
     mapper: &Utf16Mapper,
     range: std::ops::Range<usize>,
 ) -> Vec<(String, String)> {
     let mut links = Vec::new();
-    let mut after = 0;
-    for (relative, _) in source[range.clone()]
+    let mut after = 0u64;
+    let cell_slice = &source[range.clone()];
+    let range_start_u16 = mapper.byte_to_utf16(range.start) as u64;
+    for (relative, _) in cell_slice
         .char_indices()
         .filter(|(_, ch)| matches!(ch, '[' | '<'))
     {
@@ -1385,8 +1389,19 @@ fn markdown_links_in(
         if offset < after {
             continue;
         }
-        let Some(hit) = hortus_ffi::extract_markdown_link_at_utf16(source.to_owned(), offset)
-        else {
+        let local_offset = offset.saturating_sub(range_start_u16);
+        let hit = hortus_ffi::extract_markdown_link_at_utf16(cell_slice.to_owned(), local_offset)
+            .map(|mut h| {
+                h.start_utf16 = h.start_utf16.saturating_add(range_start_u16);
+                h.end_utf16 = h.end_utf16.saturating_add(range_start_u16);
+                h
+            })
+            .or_else(|| {
+                (cell_slice.contains(']') && source.len() <= MAX_TABLE_REF_LINK_FALLBACK_BYTES)
+                    .then(|| hortus_ffi::extract_markdown_link_at_utf16(source.to_owned(), offset))
+                    .flatten()
+            });
+        let Some(hit) = hit else {
             continue;
         };
         after = hit.end_utf16;

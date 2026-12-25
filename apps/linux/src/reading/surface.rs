@@ -1026,6 +1026,79 @@ fn next_reading_anchor_pair(anchors: &[(u64, i32)], after_char: i32) -> Option<(
     anchors.get(idx).copied()
 }
 
+fn has_uri_scheme(destination: &str) -> bool {
+    let Some(colon) = destination.find(':') else {
+        return false;
+    };
+    let prefix = &destination[..colon];
+    if prefix.is_empty() || prefix.contains(['/', '?', '#']) {
+        return false;
+    }
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return false;
+    }
+    let rest = &destination[colon + 1..];
+    if rest.starts_with("//") {
+        return true;
+    }
+    // `file.rs:42` 等相对路径带行号后缀含 `.` 且冒号后紧跟数字，不应误判为 URI scheme。
+    !(prefix.contains('.') && rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+fn lexical_normalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// 将内嵌子笔记（例如 `sub/child.md`）中的相对链接或页内锚点重定基到子笔记自身路径，
+/// 避免错误地按外层宿主笔记目录解析。
+fn rebase_embedded_destination(vault_root: &str, note_rel: &str, destination: String) -> String {
+    let trimmed = destination.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed == "~"
+        || trimmed.starts_with("~/")
+        || has_uri_scheme(trimmed)
+    {
+        return destination;
+    }
+    let child_abs = std::path::Path::new(vault_root).join(note_rel);
+    if trimmed.starts_with('#') {
+        return format!(
+            "{}{}",
+            lexical_normalize_path(&child_abs).display(),
+            trimmed
+        );
+    }
+    let (raw_path, suffix) = match trimmed.find('#') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let base_dir = child_abs
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(vault_root));
+    let resolved = lexical_normalize_path(&base_dir.join(raw_path));
+    format!("{}{}", resolved.display(), suffix)
+}
+
 pub fn make_embed_body_builder() -> EmbedBodyBuilder {
     Rc::new(|req, info, media, math, diagrams, callbacks| {
         let mut next_ancestors = req.ancestors.clone();
@@ -1036,6 +1109,23 @@ pub fn make_embed_body_builder() -> EmbedBodyBuilder {
             .resolved_path
             .clone()
             .unwrap_or_else(|| req.target.clone());
+        let vault_root_ext = req.vault_root.clone();
+        let note_rel_ext = note_rel.clone();
+        let parent_open_external = callbacks.on_open_external.clone();
+        let parent_open_note = callbacks.on_open_note.clone();
+        let note_rel_wiki = note_rel.clone();
+        let mut child_callbacks = callbacks.clone();
+        child_callbacks.on_open_external = Rc::new(move |destination| {
+            let rebased = rebase_embedded_destination(&vault_root_ext, &note_rel_ext, destination);
+            (parent_open_external)(rebased);
+        });
+        child_callbacks.on_open_note = Rc::new(move |target, heading| {
+            if target.trim().is_empty() && heading.is_some() {
+                (parent_open_note)(note_rel_wiki.clone(), heading);
+            } else {
+                (parent_open_note)(target, heading);
+            }
+        });
         let env = ReadingEnv {
             note_path: note_rel.clone(),
             shared_note_path: Rc::new(RefCell::new(note_rel)),
@@ -1049,7 +1139,7 @@ pub fn make_embed_body_builder() -> EmbedBodyBuilder {
             ancestors: next_ancestors,
             parent_window: None,
             scrolled: None,
-            callbacks: callbacks.clone(),
+            callbacks: child_callbacks,
             on_double_click: None,
             on_open_tag: callbacks.on_open_tag.clone(),
         };
@@ -3254,6 +3344,67 @@ fn install_text_segment(
     (root_widget, seg)
 }
 
+fn visible_buffer_char_window(
+    tv: &gtk4::TextView,
+    buf: &gtk4::TextBuffer,
+    cr: &cairo::Context,
+) -> (i32, i32) {
+    let total = buf.char_count().max(0);
+    if total == 0 {
+        return (0, 0);
+    }
+    let tv_h = f64::from(tv.height().max(1));
+    let mut wy0 = 0.0_f64;
+    let mut wy1 = tv_h;
+
+    let vis = tv.visible_rect();
+    if vis.height() > 0 {
+        let (_, v_top) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, vis.y());
+        let (_, v_bot) =
+            tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, vis.y() + vis.height());
+        wy0 = wy0.max(f64::from(v_top));
+        wy1 = wy1.min(f64::from(v_bot));
+    }
+    if let Ok((_, cy0, _, cy1)) = cr.clip_extents()
+        && cy0.is_finite()
+        && cy1.is_finite()
+        && cy1 > cy0
+    {
+        wy0 = wy0.max(cy0);
+        wy1 = wy1.min(cy1);
+    }
+    if wy1 <= wy0 {
+        return (0, 0);
+    }
+
+    let margin = 64.0;
+    let q_y0 = (wy0 - margin).max(0.0).floor() as i32;
+    let q_y1 = (wy1 + margin).min(tv_h).ceil() as i32;
+    let (_, by0) = tv.window_to_buffer_coords(gtk4::TextWindowType::Widget, 0, q_y0);
+    let (_, by1) = tv.window_to_buffer_coords(gtk4::TextWindowType::Widget, 0, q_y1);
+    let (start_it, _) = tv.line_at_y(by0.max(0));
+    let (mut end_it, _) = tv.line_at_y(by1.max(0));
+    if !end_it.ends_line() {
+        end_it.forward_to_line_end();
+    }
+    (
+        start_it.offset().clamp(0, total),
+        end_it.offset().clamp(0, total),
+    )
+}
+
+fn tag_start_iter_for_window(
+    buf: &gtk4::TextBuffer,
+    tag: &gtk4::TextTag,
+    vis_start_char: i32,
+) -> gtk4::TextIter {
+    let mut iter = buf.iter_at_offset(vis_start_char.clamp(0, buf.char_count()));
+    if iter.has_tag(tag) && !iter.starts_tag(Some(tag)) {
+        let _ = iter.backward_to_tag_toggle(Some(tag));
+    }
+    iter
+}
+
 fn wrap_reading_block_bars(
     text_view: &gtk4::TextView,
     list_lines: Rc<Vec<ReadingListLineMeta>>,
@@ -3274,6 +3425,10 @@ fn wrap_reading_block_bars(
     bars.set_draw_func(move |_, cr, _, _| {
         let Some(tv) = tv_weak.upgrade() else { return };
         let buf = tv.buffer();
+        let (vis_start, vis_end) = visible_buffer_char_window(&tv, &buf, cr);
+        if vis_end < vis_start {
+            return;
+        }
         let table = buf.tag_table();
         let theme = ThemeContext::current();
         let fg = tv.color();
@@ -3288,12 +3443,14 @@ fn wrap_reading_block_bars(
                 list_markers::QUOTE_LEFT_BAR_OFFSET_X,
                 list_markers::BLOCK_LEFT_BAR_WIDTH_PX,
                 &color,
+                vis_start,
+                vis_end,
             );
         }
         if !callout_blocks.is_empty() {
-            draw_reading_callout_cards(cr, &tv, &buf, &callout_blocks, theme);
+            draw_reading_callout_cards(cr, &tv, &buf, &callout_blocks, theme, vis_start, vis_end);
         } else if let Some(tag) = table.lookup("callout_block") {
-            draw_reading_callout_cards_from_tag(cr, &tv, &buf, &tag, theme);
+            draw_reading_callout_cards_from_tag(cr, &tv, &buf, &tag, theme, vis_start, vis_end);
         }
         if let Some(tag) = table.lookup("h1") {
             let h1_alpha = f64::from(h1_rule_alpha(theme));
@@ -3308,15 +3465,21 @@ fn wrap_reading_block_bars(
                     f64::from(fg.blue()),
                     h1_alpha,
                 ),
+                vis_start,
+                vis_end,
             );
         }
         if let Some(code_tag) = table.lookup("code") {
-            draw_reading_inline_code_pills(cr, &tv, &buf, &code_tag, theme);
+            draw_reading_inline_code_pills(cr, &tv, &buf, &code_tag, theme, vis_start, vis_end);
         }
         if !list_lines.is_empty() {
             let colors = ListMarkerColors::from_theme(theme, &fg);
             let total_chars = buf.char_count();
-            for meta in list_lines.iter() {
+            let first_idx = list_lines.partition_point(|m| m.marker_char_offset < vis_start);
+            for meta in &list_lines[first_idx..] {
+                if meta.marker_char_offset > vis_end {
+                    break;
+                }
                 if !meta.is_reading_symbol
                     || meta.marker_char_offset < 0
                     || meta.marker_char_offset >= total_chars
@@ -3365,6 +3528,8 @@ fn draw_reading_callout_cards(
     buf: &gtk4::TextBuffer,
     callouts: &[ReadingCalloutMeta],
     theme: ThemeContext,
+    vis_start: i32,
+    vis_end: i32,
 ) {
     let total = buf.char_count();
     let x0 = f64::from(tv.left_margin().max(0));
@@ -3374,7 +3539,11 @@ fn draw_reading_callout_cards(
     if card_w < 16.0 {
         return;
     }
-    for co in callouts {
+    let first = callouts.partition_point(|co| co.end_char < vis_start);
+    for co in &callouts[first..] {
+        if co.start_char > vis_end {
+            break;
+        }
         let cs = co.start_char.clamp(0, total);
         let ce = co.end_char.clamp(cs, total);
         if ce <= cs {
@@ -3419,6 +3588,8 @@ fn draw_reading_callout_cards_from_tag(
     buf: &gtk4::TextBuffer,
     tag: &gtk4::TextTag,
     theme: ThemeContext,
+    vis_start: i32,
+    vis_end: i32,
 ) {
     let x0 = f64::from(tv.left_margin().max(0));
     let x1 = f64::from((tv.width() - tv.right_margin().max(0)).max(tv.left_margin() + 24));
@@ -3427,10 +3598,10 @@ fn draw_reading_callout_cards_from_tag(
     if card_w < 16.0 {
         return;
     }
-    let mut iter = buf.start_iter();
-    while !iter.is_end() {
+    let mut iter = tag_start_iter_for_window(buf, tag, vis_start);
+    while !iter.is_end() && iter.offset() <= vis_end {
         if !iter.has_tag(tag) {
-            if !iter.forward_to_tag_toggle(Some(tag)) {
+            if !iter.forward_to_tag_toggle(Some(tag)) || iter.offset() > vis_end {
                 break;
             }
             if !iter.has_tag(tag) {
@@ -3471,13 +3642,15 @@ fn draw_reading_inline_code_pills(
     buf: &gtk4::TextBuffer,
     code_tag: &gtk4::TextTag,
     theme: ThemeContext,
+    vis_start: i32,
+    vis_end: i32,
 ) {
     let min_x = f64::from(tv.left_margin().max(0));
     let max_x = f64::from((tv.width() - tv.right_margin().max(0)).max(tv.left_margin() + 16));
-    let mut iter = buf.start_iter();
-    while !iter.is_end() {
+    let mut iter = tag_start_iter_for_window(buf, code_tag, vis_start);
+    while !iter.is_end() && iter.offset() <= vis_end {
         if !iter.has_tag(code_tag) {
-            if !iter.forward_to_tag_toggle(Some(code_tag)) {
+            if !iter.forward_to_tag_toggle(Some(code_tag)) || iter.offset() > vis_end {
                 break;
             }
             if !iter.has_tag(code_tag) {
@@ -3489,7 +3662,7 @@ fn draw_reading_inline_code_pills(
         if !span_end.forward_to_tag_toggle(Some(code_tag)) {
             span_end = buf.end_iter();
         }
-        let end_off = span_end.offset();
+        let end_off = span_end.offset().min(vis_end.saturating_add(1));
         let mut seg_s = span_start;
         while seg_s.offset() < end_off {
             if seg_s.char() == '\n' {
@@ -3547,18 +3720,20 @@ fn draw_reading_h1_rules(
     buf: &gtk4::TextBuffer,
     tag: &gtk4::TextTag,
     rgba: (f64, f64, f64, f64),
+    vis_start: i32,
+    vis_end: i32,
 ) {
     let x0 = f64::from(tv.left_margin().max(0));
     let x1 = f64::from((tv.width() - tv.right_margin().max(0)).max(tv.left_margin() + 8));
     if x1 <= x0 + 8.0 {
         return;
     }
-    let mut iter = buf.start_iter();
+    let mut iter = tag_start_iter_for_window(buf, tag, vis_start);
     cr.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
     cr.set_line_width(1.0);
-    while !iter.is_end() {
+    while !iter.is_end() && iter.offset() <= vis_end {
         if !iter.has_tag(tag) {
-            if !iter.forward_to_tag_toggle(Some(tag)) {
+            if !iter.forward_to_tag_toggle(Some(tag)) || iter.offset() > vis_end {
                 break;
             }
             if !iter.has_tag(tag) {
@@ -3584,6 +3759,7 @@ fn draw_reading_h1_rules(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_tag_left_bars(
     cr: &cairo::Context,
     tv: &gtk4::TextView,
@@ -3592,12 +3768,14 @@ fn draw_tag_left_bars(
     x: f64,
     width: f64,
     rgba: &gtk4::gdk::RGBA,
+    vis_start: i32,
+    vis_end: i32,
 ) {
-    let mut iter = buf.start_iter();
+    let mut iter = tag_start_iter_for_window(buf, tag, vis_start);
     list_markers::set_source_rgba(cr, rgba);
-    while !iter.is_end() {
+    while !iter.is_end() && iter.offset() <= vis_end {
         if !iter.has_tag(tag) {
-            if !iter.forward_to_tag_toggle(Some(tag)) {
+            if !iter.forward_to_tag_toggle(Some(tag)) || iter.offset() > vis_end {
                 break;
             }
             if !iter.has_tag(tag) {

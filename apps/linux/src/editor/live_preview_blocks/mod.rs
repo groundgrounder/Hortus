@@ -4746,7 +4746,7 @@ fn get_or_create_collapsed_line_tag(
         let transparent = gdk::RGBA::new(0.0, 0.0, 0.0, 0.0);
         let created = gtk4::TextTag::builder()
             .name(NAME)
-            .size(1)
+            .size(gtk4::pango::SCALE)
             .line_height(0.0)
             .pixels_above_lines(0)
             .pixels_below_lines(0)

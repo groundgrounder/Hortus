@@ -62,6 +62,10 @@ pub struct OpenNoteTab {
     pub reading_generation: u64,
     /// 当前阅读表面对应的文档修订号：用于判断切回阅读态是否需要刷新预览。
     pub reading_revision: u64,
+    /// 最近一次已应用到编辑缓冲区的源码样式修订号（用于增量 `source_styles(since, false)`）。
+    pub last_styled_revision: Option<u64>,
+    /// 当前编辑缓冲区是否曾应用过纯文本词法标签（Markdown 模式下可跳过全缓冲清扫）。
+    pub plain_text_tags_applied: bool,
     /// 阅读表面整棵销毁重建次数（窗口缩放期间应保持为 0）。
     pub surface_rebuilds: u32,
     /// 原地宽度重排次数。
