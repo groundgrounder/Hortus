@@ -38,7 +38,7 @@ android {
         minSdk = 29
         targetSdk = 36
         versionCode = hortusVersionCode
-        versionName = "1.5.4"
+        versionName = "1.6.0"
 
         ndk {
             abiFilters += "arm64-v8a"

@@ -21,9 +21,10 @@
       .toml, .json, .csv, .tsv), 22 native Mermaid diagram types, and RaTeX math typesetting.
     </p>
     <p>
-      The native Agent panel uses locally installed ACP or Codex clients. Hortus snapshots the
-      folder before the first Agent message and lets you review and restore changes. The
-      built-in terminal opens in the right sidebar.
+      The native Agent panel includes a built-in direct API Agent (OpenAI-compatible and Anthropic)
+      and also supports locally installed ACP or Codex clients. Hortus snapshots the folder before
+      the first Agent message and lets you review and restore changes. The built-in terminal opens
+      in the right sidebar.
     </p>
     <p xml:lang="zh-Hans">
       Hortus 是一款离线运行的 Linux 原生 Markdown 笔记应用，基于 GTK4, libadwaita 和共享 Rust 内核构建，不使用 WebView。应用可直接打开本地 Markdown 文件夹或现有 Obsidian 文件夹（自动忽略 .obsidian），并将配置集中存放在 ~/.config/hortus。
@@ -32,7 +33,7 @@
       打开笔记默认进入居中阅读视图，支持原位切换实时预览、代码块、表格和源码模式编辑，应用支持 7 种伴随纯文本文件、22 类原生 Mermaid 图型和 RaTeX 数学公式。
     </p>
     <p xml:lang="zh-Hans">
-      原生 Agent 对话面板使用本机安装的 ACP 或 Codex 客户端。发送首条 Agent 消息前，Hortus 会创建文件夹快照，便于查看和恢复改动。内置终端在右侧栏打开。
+      原生 Agent 对话面板内置直连 API Agent（支持 OpenAI 兼容和 Anthropic 协议），也支持本机安装的 ACP 或 Codex 客户端。发送首条 Agent 消息前，Hortus 会创建文件夹快照，便于查看和恢复改动。内置终端在右侧栏打开。
     </p>
   </description>
   <launchable type="desktop-id">io.github.groundgrounder.Hortus.desktop</launchable>
@@ -43,6 +44,7 @@
     <binary>hortus-gtk</binary>
   </provides>
   <releases>
+    <release version="1.6.0" date="2026-12-25"/>
     <release version="1.5.4" date="2026-12-24"/>
     <release version="1.5.3" date="2026-12-24"/>
     <release version="1.5.2" date="2026-12-23"/>

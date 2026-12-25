@@ -130,7 +130,7 @@ env \
   CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android29-clang++" \
   AR_aarch64_linux_android="$ndk_bin/llvm-ar" \
   CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android29-clang" \
-  cargo build --locked --release --target aarch64-linux-android -p hortus-ffi --lib "${ffi_features[@]}"
+  cargo build --locked --release --target aarch64-linux-android -p hortus-ffi --lib ${ffi_features[@]+"${ffi_features[@]}"}
 
 jni_dir="apps/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$jni_dir"
@@ -144,7 +144,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   host_ext="so"
 fi
 env CARGO_ENCODED_RUSTFLAGS="$base_rust_flags" \
-  cargo build --locked --release -p hortus-ffi --lib "${ffi_features[@]}"
+  cargo build --locked --release -p hortus-ffi --lib ${ffi_features[@]+"${ffi_features[@]}"}
 kotlin_out="apps/android/app/build/generated/uniffi/kotlin"
 rm -rf "$kotlin_out"
 mkdir -p "$kotlin_out"

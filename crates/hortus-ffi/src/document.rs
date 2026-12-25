@@ -625,23 +625,23 @@ impl SaveSnapshot {
         baseline: Option<&DiskVersion>,
         temporary: &Path,
     ) -> Result<DiskVersion, WriteFailure> {
+        // Preserve current on-disk permissions and ACL when replacing an existing file;
+        // apply cached permissions only when creating a missing file.
+        let permissions = if baseline.is_none() {
+            self.permissions.clone()
+        } else {
+            None
+        };
         if self.standalone {
             note::atomic_replace_standalone(
                 path,
                 bytes,
                 baseline,
                 (!temporary.as_os_str().is_empty()).then_some(temporary),
-                self.permissions.clone(),
+                permissions,
             )
         } else {
-            note::atomic_replace(
-                path,
-                bytes,
-                baseline,
-                temporary,
-                &self.root,
-                self.permissions.clone(),
-            )
+            note::atomic_replace(path, bytes, baseline, temporary, &self.root, permissions)
         }
     }
 

@@ -321,7 +321,13 @@ fn write_session(
     let record = hortus_history::SessionRecord {
         format: hortus_history::FORMAT_VERSION,
         id: id.into(),
-        vault: store.data_root().to_string_lossy().into_owned(),
+        vault: store
+            .data_root()
+            .parent()
+            .unwrap()
+            .join("vault")
+            .to_string_lossy()
+            .into_owned(),
         created_at_ms: 1,
         started_at_ms: Some(1),
         ended_at_ms: None,

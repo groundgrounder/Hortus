@@ -28,7 +28,7 @@
       hero_badge: "One Rust Core · No WebView · 3 Platforms",
       hero_title: "Native offline Markdown app",
       hero_subtitle:
-        "Hortus brings Markdown workspaces and 22 Mermaid diagram types to macOS, Linux, and Android. On macOS and Linux, edit single files, talk to Agents in a native panel, or open the built-in terminal.",
+        "Hortus brings Markdown workspaces, 22 Mermaid diagram types, and a built-in direct API Agent to macOS, Linux, and Android. On macOS and Linux, edit single files, run local ACP and Codex clients, or open the built-in terminal.",
       hero_cta_download: "Download Hortus",
       hero_cta_download_os: "Download for {os}",
       hero_cta_github: "View on GitHub",
@@ -87,7 +87,8 @@
         "Centered reading view with read-only Source Mode. Double-click or press ⌘E on macOS or Ctrl+E on Linux for in-place editing",
       cmp_row2_k: "Agent workflows",
       cmp_row2_a: "External terminal or plugin",
-      cmp_row2_b: "Native Agent panel for ACP and Codex, built-in terminal, bundled hortus CLI, and read-only MCP",
+      cmp_row2_b:
+        "Native Agent panel with a built-in direct API Agent on all three platforms; macOS and Linux add local ACP and Codex clients, a built-in terminal, bundled hortus CLI, and read-only MCP",
       cmp_row3_k: "Change recovery",
       cmp_row3_a: "Manual Git commits",
       cmp_row3_b: "Folder snapshot before the first Agent message. Restore by block, file, or session after digest verification",
@@ -148,10 +149,10 @@
       agent_eyebrow: "AI Agent Workflows",
       agent_title: "Native Agent panel",
       agent_lead:
-        "Use a locally installed Agent on macOS or Linux. Replies stream as native Markdown, code, math, and Mermaid diagrams. The built-in terminal opens separately in the right sidebar.",
+        "Use the built-in direct API Agent (OpenAI-compatible and Anthropic) on macOS, Linux, and Android, or run locally installed ACP and Codex clients on macOS and Linux. Replies stream as native Markdown, code, math, and Mermaid diagrams. On desktop, the built-in terminal opens separately in the right sidebar.",
       step1_title: "Start a conversation",
       step1_body:
-        "Press ⌘⇧A on macOS or Ctrl+Shift+A on Linux to open the panel. Use an ACP client such as agy or omp, or use codex app-server. Hortus connects its read-only MCP server automatically.",
+        "Open the Agent panel on macOS (⌘⇧A), Linux (Ctrl+Shift+A), or Android to use the built-in direct API Agent. On macOS and Linux, you can also run an ACP client such as agy or omp, or codex app-server, with read-only MCP connected automatically.",
       step2_title: "Folder snapshot",
       step2_body:
         "Hortus saves a folder snapshot in the app data directory before the first Agent message. It uses APFS or reflink copy-on-write where supported and blocks the message if the snapshot fails.",
@@ -209,9 +210,11 @@
       linux_note: "Debian 13+, Ubuntu 25.04+, Fedora 42+, or NixOS.",
 
       android_req: "Android 10+ · arm64-v8a",
-      android_desc: "Jetpack Compose app for local synced folders with 22 Mermaid types and no INTERNET permission.",
+      android_desc:
+        "Jetpack Compose app with a tablet three-column workspace, phone drawer and bottom bar, in-place Live Preview editing, 22 Mermaid types, and a built-in direct API Agent.",
       android_btn: "Download .apk",
-      android_note: "Signed Release APK. Zero network permissions requested.",
+      android_note:
+        "Signed Release APK. INTERNET permission is used only for user-configured API Agent endpoints, with no telemetry or background networking.",
 
       footer_tagline: "Offline cross-platform Markdown app. One Rust core, no WebView.",
       footer_releases: "Releases",
@@ -234,7 +237,7 @@
       hero_badge: "单核 Rust · 无 WebView · 三端原生",
       hero_title: "本地原生 Markdown 笔记应用",
       hero_subtitle:
-        "Hortus 在 macOS、Linux 和 Android 上提供 Markdown 工作区和 22 类 Mermaid 图表。macOS 和 Linux 还支持单文件编辑、原生 Agent 对话面板和内置终端。",
+        "Hortus 在 macOS, Linux 和 Android 上提供 Markdown 工作区、22 类 Mermaid 图表和内置直连 API Agent。macOS 和 Linux 还支持单文件编辑、本机 ACP 和 Codex 客户端以及内置终端。",
       hero_cta_download: "下载 Hortus",
       hero_cta_download_os: "下载 {os} 版",
       hero_cta_github: "查看 GitHub",
@@ -269,7 +272,7 @@
         "常见 Web 或 Electron 笔记软件内置浏览器内核，绘制大幅 Mermaid 图表时容易缩小文字，使用 Agent 时也需要额外打开终端并手动提交 Git 备份。Hortus 在同一工作区提供阅读、编辑、图表排版和原生 Agent 对话。",
       pillar1_title: "实时预览编辑",
       pillar1_body:
-        "阅读时，点击 </>，或在 macOS 按 ⌘/、在 Linux 按 Ctrl+/，可查看只读源码。双击可原位编辑。macOS 按 ⌥⌘B、Linux 按 Ctrl+Alt+B 可显示或隐藏格式工具栏。正文、代码和终端字体可分别设置。",
+        "阅读时，点击 </>，或在 macOS 按 ⌘/、在 Linux 按 Ctrl+/，可查看只读源码。双击可原位编辑。macOS 按 ⌥⌘B，Linux 按 Ctrl+Alt+B 可显示或隐藏格式工具栏。正文、代码和终端字体可分别设置。",
       pillar2_title: "轻量单文件",
       pillar2_body:
         "支持直接打开本地 Markdown 文件夹、现有 Obsidian 文件夹（自动忽略 .obsidian），或在 macOS 和 Linux 上从系统直接打开单个文件独立编辑。桌面端同时支持 .txt, .yaml, .yml, .toml, .json, .csv 和 .tsv 文件。",
@@ -292,7 +295,8 @@
       cmp_row1_b: "默认居中阅读，可切换只读源码。双击，或在 macOS 按 ⌘E、在 Linux 按 Ctrl+E，可原位编辑",
       cmp_row2_k: "Agent 协作",
       cmp_row2_a: "额外打开终端或安装插件",
-      cmp_row2_b: "支持 ACP 和 Codex 的原生 Agent 对话面板、内置终端、hortus CLI 和只读 MCP",
+      cmp_row2_b:
+        "三端均内置直连 API Agent 的原生对话面板；macOS 和 Linux 另支持本机 ACP 和 Codex 客户端、内置终端、hortus CLI 和只读 MCP",
       cmp_row3_k: "改动恢复",
       cmp_row3_a: "手动提交 Git 备份",
       cmp_row3_b: "发送首条 Agent 消息前创建文件夹快照。校验摘要后可按块、单文件或整场会话恢复",
@@ -345,10 +349,10 @@
       agent_eyebrow: "AI Agent 协作",
       agent_title: "原生 Agent 对话面板",
       agent_lead:
-        "macOS 和 Linux 可在面板中使用本机已安装的 Agent。回复流式显示为原生 Markdown、代码、公式和 Mermaid 图表。内置终端可在右侧栏单独打开。",
+        "macOS, Linux 和 Android 均内置直连 API Agent（支持 OpenAI 兼容和 Anthropic 双协议）；macOS 和 Linux 另支持本机安装的 ACP 和 Codex 客户端。回复流式显示为原生 Markdown、代码、公式和 Mermaid 图表。桌面端内置终端可在右侧栏单独打开。",
       step1_title: "开始对话",
       step1_body:
-        "macOS 按 ⌘⇧A、Linux 按 Ctrl+Shift+A 打开面板。可使用 agy, omp 等 ACP 客户端或 codex app-server。Hortus 会自动连接内置的只读 MCP 服务。",
+        "在 macOS（按 ⌘⇧A）、Linux（按 Ctrl+Shift+A）或 Android 打开 Agent 面板，即可使用内置直连 API Agent。macOS 和 Linux 还可运行 agy, omp 等 ACP 客户端或 codex app-server，并自动连接内置只读 MCP 服务。",
       step2_title: "文件夹快照",
       step2_body:
         "发送首条 Agent 消息前，Hortus 会在应用数据目录中保存文件夹快照。系统支持时使用 APFS 或 reflink 写时复制。快照创建失败时会阻止发送。",
@@ -405,9 +409,11 @@
       linux_note: "适用于 Debian 13+, Ubuntu 25.04+, Fedora 42+ 和 NixOS。",
 
       android_req: "Android 10+ · arm64-v8a",
-      android_desc: "Jetpack Compose 本地同步文件夹读写应用，支持 22 类 Mermaid 图型，不申请 INTERNET 权限。",
+      android_desc:
+        "Jetpack Compose 原生应用，提供平板三栏分屏、手机抽屉和底栏工作区、原位实时预览编辑、22 类 Mermaid 图表以及内置直连 API Agent。",
       android_btn: "下载 .apk",
-      android_note: "官方签名 Release APK，不申请网络权限。",
+      android_note:
+        "官方签名 Release APK，INTERNET 权限仅用于用户自行配置的 API Agent 端点，无遥测或后台联网。",
 
       footer_tagline: "离线跨平台 Markdown 笔记应用。一套 Rust 内核，不使用 WebView。",
       footer_releases: "发布记录",
@@ -752,7 +758,7 @@
         }
       }
     } catch (_) {
-      // Offline or API rate-limited: keep valid static v1.5.4 / releases/latest links silently.
+      // Offline or API rate-limited: keep valid static v1.6.0 / releases/latest links silently.
     } finally {
       clearTimeout(timeoutId);
     }

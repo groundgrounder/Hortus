@@ -1104,7 +1104,7 @@ fn concurrent_close_waits_for_worker_exit_and_mode_switch_does_not_block() {
     ]);
     let worker_exited = Arc::new(AtomicBool::new(false));
     let exit_flag = Arc::clone(&worker_exited);
-    let exit_root = vault.clone();
+    let exit_root = fs::canonicalize(&vault).unwrap();
     super::session::test_hooks::install(Some(Arc::new(move |root: &Path| {
         if root == exit_root {
             exit_flag.store(true, Ordering::Release);

@@ -908,8 +908,11 @@ pub(crate) fn safe_join(root: &Path, relative: &str, missing: &str) -> io::Resul
                     error
                 }
             })?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            if metadata.file_type().is_symlink() {
                 return Err(key_error("history.invalid_path"));
+            }
+            if !metadata.is_dir() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, missing));
             }
         }
     }

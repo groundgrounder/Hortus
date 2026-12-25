@@ -107,21 +107,21 @@ See [Agent workflows](docs/agent.md) for CLI subcommands, MCP configuration, and
 
 ## Install
 
-Download `v1.5.4` packages and native SHA-256 digests from [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
+Download `v1.6.0` packages and native SHA-256 digests from [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
 
-| Platform | Stack | Requirements | Packages (`v1.5.4`) |
+| Platform | Stack | Requirements | Packages (`v1.6.0`) |
 | --- | --- | --- | --- |
-| **macOS** | AppKit, SwiftUI, TextKit 2, SwiftTerm | macOS 26.0+, Apple Silicon | [`Hortus-1.5.4-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.5.4-arm64.tar.gz`][dl-mac-cli] |
-| **Linux** | GTK4, libadwaita, VTE4, Cairo/Pango | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.5.4_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.5.4-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.5.4-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.5.4-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Jetpack Compose, Material 3, Canvas, UniFFI | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.5.4-android-arm64.apk`][dl-android] |
+| **macOS** | AppKit, SwiftUI, TextKit 2, SwiftTerm | macOS 26.0+, Apple Silicon | [`Hortus-1.6.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.6.0-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | GTK4, libadwaita, VTE4, Cairo/Pango | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.6.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.6.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.6.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.6.0-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Jetpack Compose, Material 3, Canvas, UniFFI | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.6.0-android-arm64.apk`][dl-android] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/Hortus-1.5.4-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-cli-1.5.4-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-linux_1.5.4_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-linux-1.5.4-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-linux-1.5.4-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/hortus-cli-1.5.4-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.4/Hortus-1.5.4-android-arm64.apk
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.6.0/Hortus-1.6.0-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.6.0/hortus-cli-1.6.0-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.6.0/hortus-linux_1.6.0_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.6.0/hortus-linux-1.6.0-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.6.0/hortus-linux-1.6.0-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.6.0/hortus-cli-1.6.0-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.6.0/Hortus-1.6.0-android-arm64.apk
 
 ### macOS
 

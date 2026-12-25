@@ -259,7 +259,8 @@ impl NotePath {
                 return Err(failure("tool.not_file"));
             }
             Ok(FileStamp {
-                dev: stat.st_dev,
+                #[allow(clippy::unnecessary_cast)]
+                dev: stat.st_dev as u64,
                 ino: stat.st_ino,
                 len: stat.st_size as u64,
                 mtime_sec: stat.st_mtime as i64,

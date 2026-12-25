@@ -1,6 +1,9 @@
 #!/bin/zsh
 set -euo pipefail
 cd "${0:A:h:h}"
+if ! command -v cargo >/dev/null 2>&1; then
+  export PATH="$HOME/.cargo/bin:$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
+fi
 python3 -B tools/test-math-checks.py
 ./tools/build-macos.sh
 python3 -B tools/check-public-tree.py --app build/Hortus.app

@@ -131,7 +131,7 @@ impl ReadingDoubleClickCtx {
     }
 }
 
-/// 归属于 `ReadingSurfaceHandle` 的双击目标生命周期槽：
+/// 归属于 `ReadingSurfaceHandle` 的双击目标生存期槽：
 /// 让图表/内嵌卡片的 `GestureClick` 闭包仅持有 `Weak`，防止 GObject ↔ 闭包强引用环。
 #[derive(Default)]
 struct DoubleClickTargets {
