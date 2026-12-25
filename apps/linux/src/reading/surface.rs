@@ -83,7 +83,7 @@ struct ReadingDoubleClickCtx {
     shared_note_path: Rc<RefCell<String>>,
     reading_revision: u64,
     surface_id: u64,
-    scrolled: gtk4::ScrolledWindow,
+    scrolled: gtk4::glib::WeakRef<gtk4::ScrolledWindow>,
     on_double_click: Rc<dyn Fn(ReadingDoubleClickRequest)>,
 }
 
@@ -108,8 +108,11 @@ impl ReadingDoubleClickCtx {
     }
 
     fn measure_viewport_y(&self, widget: &gtk4::Widget, x: f64, y: f64) -> f64 {
+        let Some(scrolled) = self.scrolled.upgrade() else {
+            return 0.0;
+        };
         widget
-            .compute_point(&self.scrolled, &graphene::Point::new(x as f32, y as f32))
+            .compute_point(&scrolled, &graphene::Point::new(x as f32, y as f32))
             .map_or(0.0, |pt| f64::from(pt.y()))
     }
 
@@ -118,11 +121,22 @@ impl ReadingDoubleClickCtx {
         if top_y >= 0.0 {
             top_y
         } else {
-            let page_h = self.scrolled.vadjustment().page_size().max(240.0);
+            let Some(scrolled) = self.scrolled.upgrade() else {
+                return 0.0;
+            };
+            let page_h = scrolled.vadjustment().page_size().max(240.0);
             self.measure_viewport_y(widget, 0.0, click_y)
                 .clamp(16.0, (page_h - 48.0).max(16.0))
         }
     }
+}
+
+/// 归属于 `ReadingSurfaceHandle` 的双击目标生命周期槽：
+/// 让图表/内嵌卡片的 `GestureClick` 闭包仅持有 `Weak`，防止 GObject ↔ 闭包强引用环。
+#[derive(Default)]
+struct DoubleClickTargets {
+    diagrams: Vec<Rc<DiagramCard>>,
+    embeds: Vec<Rc<EmbedCard>>,
 }
 
 fn has_no_dblclick_modifiers(gesture: &gtk4::GestureClick) -> bool {
@@ -333,6 +347,7 @@ pub struct ReadingSurfaceHandle {
     scroll_token: Rc<std::cell::Cell<u64>>,
     programmatic_scroll: Rc<std::cell::Cell<bool>>,
     text_resize: TextResizeCoalescer,
+    double_click_targets: Rc<RefCell<DoubleClickTargets>>,
     #[cfg(feature = "automation")]
     pub stats: NoteReadingStats,
 }
@@ -383,6 +398,17 @@ impl LinkDispatcher {
 }
 
 impl ReadingSurfaceHandle {
+    /// 主动拆除阅读表面全部子控件与双击弱引用锚点，确保替换/关标签/关窗后底层 GObject 零泄漏。
+    pub fn teardown(&self) {
+        self.text_resize.views.borrow_mut().clear();
+        {
+            let mut targets = self.double_click_targets.borrow_mut();
+            targets.diagrams.clear();
+            targets.embeds.clear();
+        }
+        crate::knowledge::clear_box(&self.content_box);
+    }
+
     pub fn text_views(&self) -> Vec<(gtk4::TextView, gtk4::TextBuffer)> {
         self.segments
             .iter()
@@ -1058,6 +1084,7 @@ pub fn build_reading_surface(
     content_box.set_vexpand(true);
 
     let surface_id = alloc_surface_id();
+    let double_click_targets = Rc::new(RefCell::new(DoubleClickTargets::default()));
     let dblclick_ctx = env
         .on_double_click
         .as_ref()
@@ -1065,7 +1092,7 @@ pub fn build_reading_surface(
             shared_note_path: Rc::clone(&env.shared_note_path),
             reading_revision: prepared.revision,
             surface_id,
-            scrolled: scrolled.clone(),
+            scrolled: scrolled.downgrade(),
             on_double_click: Rc::clone(cb),
         });
 
@@ -1110,6 +1137,7 @@ pub fn build_reading_surface(
                 0,
                 prepared.source_text.len() as u64,
                 ctx.clone(),
+                &double_click_targets,
             );
         }
         content_box.append(card.widget());
@@ -1127,6 +1155,7 @@ pub fn build_reading_surface(
             scroll_token: Rc::new(std::cell::Cell::new(0)),
             programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
             text_resize: TextResizeCoalescer::default(),
+            double_click_targets,
             #[cfg(feature = "automation")]
             stats,
         };
@@ -1205,6 +1234,7 @@ pub fn build_reading_surface(
             scroll_token: Rc::new(std::cell::Cell::new(0)),
             programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
             text_resize,
+            double_click_targets,
             #[cfg(feature = "automation")]
             stats,
         };
@@ -1233,6 +1263,7 @@ pub fn build_reading_surface(
         false,
         dblclick_ctx.as_ref(),
         &text_resize,
+        Some(&double_click_targets),
     );
 
     ReadingSurfaceHandle {
@@ -1244,6 +1275,7 @@ pub fn build_reading_surface(
         scroll_token: Rc::new(std::cell::Cell::new(0)),
         programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
         text_resize,
+        double_click_targets,
         #[cfg(feature = "automation")]
         stats,
     }
@@ -1296,7 +1328,8 @@ pub fn build_embedded_note_body(
     body_box.set_halign(gtk4::Align::Fill);
 
     let text_resize = TextResizeCoalescer::default();
-    let segments = mount_assembled_segments(&body_box, assembled, env, true, None, &text_resize);
+    let segments =
+        mount_assembled_segments(&body_box, assembled, env, true, None, &text_resize, None);
     let mut nested_diagrams = Vec::new();
     let mut code_cards = Vec::new();
     let mut text_views = Vec::new();
@@ -1708,7 +1741,8 @@ pub fn build_inline_markdown_body(
     body_box.set_halign(gtk4::Align::Fill);
 
     let text_resize = TextResizeCoalescer::default();
-    let segments = mount_assembled_segments(&body_box, assembled, env, true, None, &text_resize);
+    let segments =
+        mount_assembled_segments(&body_box, assembled, env, true, None, &text_resize, None);
     for seg in &segments {
         match seg {
             ReadingSegment::CodeBlock { card, .. } => {
@@ -1790,6 +1824,7 @@ fn mount_assembled_segments(
     embedded: bool,
     dblclick_ctx: Option<&ReadingDoubleClickCtx>,
     text_resize: &TextResizeCoalescer,
+    double_click_targets: Option<&Rc<RefCell<DoubleClickTargets>>>,
 ) -> Vec<ReadingSegment> {
     let mut segments = Vec::with_capacity(assembled.len());
     for (seg_idx, item) in assembled.into_iter().enumerate() {
@@ -1808,12 +1843,16 @@ fn mount_assembled_segments(
                 source_byte_start,
                 source_byte_end,
             } => {
-                if !embedded && let Some(ctx) = dblclick_ctx {
+                if !embedded
+                    && let Some(ctx) = dblclick_ctx
+                    && let Some(targets) = double_click_targets
+                {
                     attach_reading_diagram_double_click(
                         &card,
                         source_byte_start,
                         source_byte_end,
                         ctx.clone(),
+                        targets,
                     );
                 }
                 container.append(card.widget());
@@ -1896,12 +1935,16 @@ fn mount_assembled_segments(
                 source_byte_start,
                 source_byte_end,
             } => {
-                if !embedded && let Some(ctx) = dblclick_ctx {
+                if !embedded
+                    && let Some(ctx) = dblclick_ctx
+                    && let Some(targets) = double_click_targets
+                {
                     attach_reading_embed_double_click(
                         &embed,
                         source_byte_start,
                         source_byte_end,
                         ctx.clone(),
+                        targets,
                     );
                 }
                 container.append(embed.widget());
@@ -2060,6 +2103,7 @@ fn attach_reading_diagram_double_click(
     source_byte_start: u64,
     source_byte_end: u64,
     ctx: ReadingDoubleClickCtx,
+    targets: &Rc<RefCell<DoubleClickTargets>>,
 ) {
     let source_ctx = ctx.clone();
     card.set_on_source(Rc::new(move |first_line, last_line| {
@@ -2074,7 +2118,9 @@ fn attach_reading_diagram_double_click(
         );
     }));
     let root = card.widget().clone();
-    let card_cb = card.clone();
+    let holder = Rc::new(card.clone());
+    let weak_card = Rc::downgrade(&holder);
+    targets.borrow_mut().diagrams.push(holder);
     let click = gtk4::GestureClick::new();
     click.set_button(1);
     click.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -2082,6 +2128,9 @@ fn attach_reading_diagram_double_click(
         if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
             return;
         }
+        let Some(card_cb) = weak_card.upgrade() else {
+            return;
+        };
         if card_cb.should_exclude_double_click_at(x, y) {
             return;
         }
@@ -2102,9 +2151,12 @@ fn attach_reading_embed_double_click(
     source_byte_start: u64,
     source_byte_end: u64,
     ctx: ReadingDoubleClickCtx,
+    targets: &Rc<RefCell<DoubleClickTargets>>,
 ) {
     let root = embed.widget().clone();
-    let embed_cb = embed.clone();
+    let holder = Rc::new(embed.clone());
+    let weak_embed = Rc::downgrade(&holder);
+    targets.borrow_mut().embeds.push(holder);
     let click = gtk4::GestureClick::new();
     click.set_button(1);
     click.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -2112,6 +2164,9 @@ fn attach_reading_embed_double_click(
         if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
             return;
         }
+        let Some(embed_cb) = weak_embed.upgrade() else {
+            return;
+        };
         if embed_cb.should_exclude_double_click_at(x, y) {
             return;
         }
@@ -2196,7 +2251,11 @@ fn attach_reading_table_double_click(
 ) {
     for cell in table.cells() {
         let frame = cell.frame.clone();
-        let cell_cb = cell.clone();
+        let frame_weak = cell.frame.downgrade();
+        let content_weak = cell.content.downgrade();
+        let row = cell.row;
+        let col = cell.col;
+        let link_ranges = cell.link_ranges.clone();
         let ctx_cb = ctx.clone();
         let click = gtk4::GestureClick::new();
         click.set_button(1);
@@ -2205,24 +2264,31 @@ fn attach_reading_table_double_click(
             if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
                 return;
             }
-            if let Some(picked) = cell_cb.frame.pick(x, y, gtk4::PickFlags::DEFAULT)
+            let (Some(frame_w), Some(content_w)) = (frame_weak.upgrade(), content_weak.upgrade())
+            else {
+                return;
+            };
+            if let Some(picked) = frame_w.pick(x, y, gtk4::PickFlags::DEFAULT)
                 && is_chrome_widget(&picked)
             {
                 return;
             }
-            if cell_cb.is_point_over_link(x, y) {
+            if crate::render::media::ReadingTableCell::is_point_over_link_in(
+                &frame_w,
+                &content_w,
+                link_ranges.as_ref(),
+                x,
+                y,
+            ) {
                 return;
             }
             gesture.set_state(gtk4::EventSequenceState::Claimed);
-            let vp_y = ctx_cb.measure_viewport_y(cell_cb.frame.upcast_ref(), 0.0, 0.0);
+            let vp_y = ctx_cb.measure_viewport_y(frame_w.upcast_ref(), 0.0, 0.0);
             ctx_cb.emit(
                 source_byte_start,
                 source_byte_end,
                 vp_y,
-                ReadingDoubleClickTarget::TableCell {
-                    row: cell_cb.row,
-                    col: cell_cb.col,
-                },
+                ReadingDoubleClickTarget::TableCell { row, col },
             );
         });
         frame.add_controller(click);

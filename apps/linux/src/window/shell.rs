@@ -758,7 +758,7 @@ impl WindowInner {
                 svcs.windows.unregister(id);
             }
         }
-        for (_, tab) in tabs {
+        for (_, mut tab) in tabs {
             tab.mode_anchor.cancel();
             tab.edit_state.borrow_mut().cancel_timers();
             tab.reading_viewport.clear_timers();
@@ -769,7 +769,12 @@ impl WindowInner {
             tab.live_preview.teardown();
             tab.format_toolbar_sync.borrow_mut().cancel();
             tab.format_toolbar.teardown();
+            if let Some(reading) = tab.reading.take() {
+                reading.teardown();
+            }
+            crate::knowledge::clear_box(&tab.reading_slot);
         }
+        self.tab_overview.clear();
         self.focus.teardown();
         if let Some(folder) = &self.folder {
             folder.quick_open.close_if_open();

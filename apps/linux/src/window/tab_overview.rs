@@ -299,6 +299,7 @@ impl WindowInner {
 
     fn close_tab_overview_immediately(&self) {
         self.tab_overview.root.set_visible(false);
+        self.tab_overview.clear();
         self.sync_tab_actions_enabled();
     }
 
@@ -334,7 +335,7 @@ impl WindowInner {
                 removed = st.tabs.remove(&key);
             }
         }
-        if let Some(tab) = removed {
+        if let Some(mut tab) = removed {
             if self.focus.is_open()
                 && self.focus.active_note_path().as_deref() == Some(tab.path.as_str())
             {
@@ -350,6 +351,10 @@ impl WindowInner {
             tab.live_preview.teardown();
             tab.format_toolbar_sync.borrow_mut().cancel();
             tab.format_toolbar.teardown();
+            if let Some(reading) = tab.reading.take() {
+                reading.teardown();
+            }
+            crate::knowledge::clear_box(&tab.reading_slot);
             if self.state.borrow().tabs.is_empty() {
                 self.center_stack.set_visible_child_name("empty");
                 self.sync_chrome_slots();
@@ -362,6 +367,11 @@ impl WindowInner {
                 self.sync_active_tab_ui();
             }
             self.persist_window_session();
+        }
+        if self.tab_overview.is_open() {
+            self.refresh_tab_overview();
+        } else {
+            self.tab_overview.clear();
         }
         self.sync_tab_overview_after_tab_closed();
     }

@@ -412,6 +412,7 @@ impl WindowInner {
                     .filter(|tab| tab.reading_generation == generation)
                     .map(|tab| (tab.path.clone(), tab.reading_slot.clone()))
                 else {
+                    surface.teardown();
                     return;
                 };
                 clear_box(&reading_slot);
@@ -469,7 +470,10 @@ impl WindowInner {
                         .set_inline_math(std::mem::take(&mut edit_blocks_payload.inline_math));
                     live_blocks.apply_prepared_blocks(edit_blocks_payload);
                 }
-                drop(old);
+                if let Some(old_reading) = old.0 {
+                    old_reading.teardown();
+                }
+                drop(old.1);
                 if !editing_now
                     && !source_mode_now
                     && (find_bar.is_open() || find_bar.has_targets())

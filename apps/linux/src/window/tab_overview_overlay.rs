@@ -54,6 +54,10 @@ impl TabOverviewOverlay {
         self.root.is_visible()
     }
 
+    pub fn clear(&self) {
+        crate::knowledge::clear_box(&self.groups);
+    }
+
     #[cfg(any(feature = "automation", test))]
     pub fn card_count(&self) -> usize {
         let mut count = 0;
@@ -79,6 +83,7 @@ impl WindowInner {
             self.refresh_tab_overview();
             self.tab_overview.close.grab_focus();
         } else {
+            self.tab_overview.clear();
             self.restore_note_pane_focus(self.center_splits.focused_pane.get());
         }
     }
@@ -167,11 +172,11 @@ impl WindowInner {
                 content.append(&status);
                 open.set_child(Some(&content));
                 let weak = Rc::downgrade(self);
-                let open_page = page.clone();
+                let open_page = page.downgrade();
                 open.connect_clicked(move |_| {
-                    if let Some(win) = weak.upgrade() {
+                    if let (Some(win), Some(page)) = (weak.upgrade(), open_page.upgrade()) {
                         win.set_tab_overview_open(false);
-                        win.select_note_page(&open_page);
+                        win.select_note_page(&page);
                         win.restore_note_pane_focus(win.center_splits.focused_pane.get());
                     }
                 });
@@ -181,8 +186,9 @@ impl WindowInner {
                 close.set_valign(gtk4::Align::Start);
                 close.set_tooltip_text(Some(tr(Key::MenuCloseTab)));
                 let weak = Rc::downgrade(self);
+                let close_page = page.downgrade();
                 close.connect_clicked(move |_| {
-                    if let Some(win) = weak.upgrade() {
+                    if let (Some(win), Some(page)) = (weak.upgrade(), close_page.upgrade()) {
                         win.close_note_page(&page);
                     }
                 });

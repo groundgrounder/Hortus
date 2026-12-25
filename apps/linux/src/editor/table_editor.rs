@@ -915,59 +915,75 @@ impl EditableTableCard {
         let mut shared_cache = None;
         let frame_widths = self.effective_frame_widths(&new_widths);
 
-        let mut cells = self.inner.cells.borrow_mut();
-        for (r, row_entries) in cells.iter_mut().enumerate().take(media_rows) {
-            let is_header = r == 0;
-            for (c, entry) in row_entries.iter_mut().enumerate().take(media_cols) {
-                let col_w = new_widths.get(c).copied().unwrap_or(entry.col_w);
-                entry.col_w = col_w;
-                if let Some(&fw) = frame_widths.get(c) {
-                    entry.frame.set_size_request(fw, CELL_MIN_HEIGHT_PX);
+        let mut cell_updates = Vec::with_capacity(media_rows.saturating_mul(media_cols));
+        {
+            let mut cells = self.inner.cells.borrow_mut();
+            for (r, row_entries) in cells.iter_mut().enumerate().take(media_rows) {
+                let is_header = r == 0;
+                for (c, entry) in row_entries.iter_mut().enumerate().take(media_cols) {
+                    let col_w = new_widths.get(c).copied().unwrap_or(entry.col_w);
+                    entry.col_w = col_w;
+                    let align = new_aligns.get(c).copied().unwrap_or(TableAlign::Left);
+                    let cell_idx = r * media_cols + c;
+                    let Some(cell) = block.cells.get(cell_idx) else {
+                        continue;
+                    };
+                    entry.has_links = cell_has_links(cell);
+                    cell_updates.push((
+                        entry.frame.clone(),
+                        frame_widths.get(c).copied(),
+                        col_w,
+                        align,
+                        cell_idx,
+                        is_header,
+                        active_cell == Some((r, c)),
+                    ));
                 }
-                let align = new_aligns.get(c).copied().unwrap_or(TableAlign::Left);
-                let cell_idx = r * media_cols + c;
-                let Some(cell) = block.cells.get(cell_idx) else {
-                    continue;
-                };
-                entry.has_links = cell_has_links(cell);
-
-                if active_cell == Some((r, c)) {
-                    // 活动格绝不重建，仅同步对齐方式，完好保留草稿文本、光标与 IME preedit
-                    if let Some(ed) = self.inner.active_editor.borrow().as_ref() {
-                        ed.text_view
-                            .set_justification(align_to_justification(align));
-                    }
-                    continue;
-                }
-
-                let math_list = media
-                    .cell_math
-                    .get(cell_idx)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                clear_box_children(&entry.frame);
-                let content = build_table_cell_content_widget(
-                    cell,
-                    math_list,
-                    col_w,
-                    align.to_u8(),
-                    is_header,
-                    false,
-                    true,
-                    on_link.clone(),
-                    on_uri.clone(),
-                    &mut shared_cache,
-                );
-                entry.frame.append(&content);
             }
+        }
+
+        for (frame, fw_opt, col_w, align, cell_idx, is_header, is_active) in cell_updates {
+            if let Some(fw) = fw_opt {
+                frame.set_size_request(fw, CELL_MIN_HEIGHT_PX);
+            }
+            if is_active {
+                // 活动格绝不重建，仅同步对齐方式，完好保留草稿文本、光标与 IME preedit
+                if let Some(ed) = self.inner.active_editor.borrow().as_ref() {
+                    ed.text_view
+                        .set_justification(align_to_justification(align));
+                }
+                continue;
+            }
+            let Some(cell) = block.cells.get(cell_idx) else {
+                continue;
+            };
+            let math_list = media
+                .cell_math
+                .get(cell_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            clear_box_children(&frame);
+            let content = build_table_cell_content_widget(
+                cell,
+                math_list,
+                col_w,
+                align.to_u8(),
+                is_header,
+                false,
+                true,
+                on_link.clone(),
+                on_uri.clone(),
+                &mut shared_cache,
+            );
+            frame.append(&content);
         }
     }
 
     pub fn teardown(&self) {
         let _ = self.inner.active_editor.borrow_mut().take();
         *self.inner.callbacks.borrow_mut() = None;
+        let _cells = std::mem::take(&mut *self.inner.cells.borrow_mut());
         clear_grid_children(&self.inner.grid);
-        self.inner.cells.borrow_mut().clear();
     }
 
     /// 同步更新编辑态表格内所有富文本单元格的 `code` / `codeblock` 等宽字体家族（无需切换视图）。

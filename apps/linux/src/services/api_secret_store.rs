@@ -651,6 +651,7 @@ impl ModelsPersistQueue {
         cvar.notify_all();
     }
 
+    #[cfg(test)]
     fn flush(&self) {
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());

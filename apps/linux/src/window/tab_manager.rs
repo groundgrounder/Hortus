@@ -839,6 +839,7 @@ impl WindowInner {
                 }
             };
             let Some(tab) = st.tab_by_identity_mut(tab_id, vault_open_gen, None) else {
+                surface.teardown();
                 return;
             };
             let old_reading = tab.reading.replace(surface);
@@ -900,7 +901,10 @@ impl WindowInner {
                 );
             }
         }
-        drop(old);
+        if let Some(old_reading) = old.0 {
+            old_reading.teardown();
+        }
+        drop(old.1);
 
         let alloc_w = viewport.last_allocated_width();
         if alloc_w > 0 {

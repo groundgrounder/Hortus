@@ -756,17 +756,21 @@ pub struct ReadingTableCell {
 }
 
 impl ReadingTableCell {
-    /// 判断 `frame` 局部坐标 `(x, y)` 是否命中该单元格内的链接区间。
-    pub fn is_point_over_link(&self, x: f64, y: f64) -> bool {
-        let Some(ref ranges) = self.link_ranges else {
+    /// 判断 `frame` 局部坐标 `(x, y)` 是否命中单元格内的链接区间（不强持 `ReadingTableCell` 句柄）。
+    pub fn is_point_over_link_in(
+        frame: &gtk4::Box,
+        content: &gtk4::Widget,
+        ranges: Option<&CellLinkRanges>,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        let Some(ranges) = ranges else {
             return false;
         };
-        let Ok(tv) = self.content.clone().downcast::<gtk4::TextView>() else {
+        let Ok(tv) = content.clone().downcast::<gtk4::TextView>() else {
             return false;
         };
-        let Some(pt) = self
-            .frame
-            .compute_point(&tv, &gtk4::graphene::Point::new(x as f32, y as f32))
+        let Some(pt) = frame.compute_point(&tv, &gtk4::graphene::Point::new(x as f32, y as f32))
         else {
             return false;
         };
@@ -779,6 +783,12 @@ impl ReadingTableCell {
             let off = it.offset();
             ranges.iter().any(|(s, e)| off >= *s && off < *e)
         })
+    }
+
+    /// 判断 `frame` 局部坐标 `(x, y)` 是否命中该单元格内的链接区间。
+    #[allow(dead_code)]
+    pub fn is_point_over_link(&self, x: f64, y: f64) -> bool {
+        Self::is_point_over_link_in(&self.frame, &self.content, self.link_ranges.as_ref(), x, y)
     }
 }
 

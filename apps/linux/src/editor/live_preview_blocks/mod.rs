@@ -362,27 +362,30 @@ impl Drop for LivePreviewBlocksInner {
             delete_mark_if_valid(buf, &sess.anchor_mark);
         }
         st.deferred_payload = None;
-        st.deferred_force_refold = false;
-        st.writing_code_block_id = None;
-        for blk in &mut st.blocks {
+        let (mut blocks, mut free_slots) = {
+            st.deferred_force_refold = false;
+            st.writing_code_block_id = None;
+            st.collapsed_line_tag = None;
+            st.pad_tags.clear();
+            st.host_callbacks = LiveBlockHostCallbacks::default();
+            (
+                std::mem::take(&mut st.blocks),
+                std::mem::take(&mut st.free_slots),
+            )
+        };
+        drop(st);
+        for blk in &mut blocks {
             if let Some(ref card) = blk.table_card {
                 card.teardown();
             }
             if let Some(ref ed) = blk.code_editor {
                 ed.teardown();
             }
+            blk.slot.set_on_height_changed(None);
         }
-        let BlocksState {
-            blocks, free_slots, ..
-        } = &mut *st;
         if let Some(view) = self.view.upgrade() {
-            detach_overlay_container(&view, blocks, free_slots);
+            detach_overlay_container(&view, &mut blocks, &mut free_slots);
         }
-        blocks.clear();
-        free_slots.clear();
-        st.collapsed_line_tag = None;
-        st.pad_tags.clear();
-        st.host_callbacks = LiveBlockHostCallbacks::default();
     }
 }
 
@@ -1901,41 +1904,40 @@ impl LivePreviewBlocksController {
             return;
         };
         let view = self.inner.view.upgrade();
-        {
+        let hidden = self.inner.live_hidden.upgrade();
+        let masked = self.inner.live_masked.upgrade();
+        let (mut blocks, mut free_slots, collapsed_line_tag, pad_tags) = {
             let mut st = self.inner.state.borrow_mut();
-            let BlocksState {
-                blocks,
-                free_slots,
-                collapsed_line_tag,
-                pad_tags,
-                ..
-            } = &mut *st;
-            for blk in blocks.iter_mut() {
-                if let Some(ref card) = blk.table_card {
-                    card.teardown();
-                }
-                if let Some(ref ed) = blk.code_editor {
-                    ed.teardown();
-                }
-                if blk.folded {
-                    Self::clear_block_tags_on_range_with_tags(
-                        &buffer,
-                        self.inner.live_hidden.upgrade().as_ref(),
-                        self.inner.live_masked.upgrade().as_ref(),
-                        collapsed_line_tag.as_ref(),
-                        blk.applied_pad_px.and_then(|px| pad_tags.get(&px)),
-                        blk.first_line,
-                        blk.last_line,
-                    );
-                }
-                blk.folded = false;
-                blk.applied_pad_px = None;
+            (
+                std::mem::take(&mut st.blocks),
+                std::mem::take(&mut st.free_slots),
+                st.collapsed_line_tag.clone(),
+                st.pad_tags.clone(),
+            )
+        };
+        for blk in &mut blocks {
+            if let Some(ref card) = blk.table_card {
+                card.teardown();
             }
-            if let Some(ref v) = view {
-                detach_overlay_container(v, blocks, free_slots);
+            if let Some(ref ed) = blk.code_editor {
+                ed.teardown();
             }
-            st.blocks.clear();
-            st.free_slots.clear();
+            if blk.folded {
+                Self::clear_block_tags_on_range_with_tags(
+                    &buffer,
+                    hidden.as_ref(),
+                    masked.as_ref(),
+                    collapsed_line_tag.as_ref(),
+                    blk.applied_pad_px.and_then(|px| pad_tags.get(&px)),
+                    blk.first_line,
+                    blk.last_line,
+                );
+            }
+            blk.folded = false;
+            blk.applied_pad_px = None;
+        }
+        if let Some(ref v) = view {
+            detach_overlay_container(v, &mut blocks, &mut free_slots);
         }
         Self::notify_owned_ranges(&self.inner, Vec::new());
     }
@@ -2205,7 +2207,15 @@ impl LivePreviewBlocksController {
         let hidden = self.inner.live_hidden.upgrade();
         let masked = self.inner.live_masked.upgrade();
         let edit_overlay = self.inner.edit_overlay.upgrade();
-        {
+        let (
+            table_action_bar,
+            table_session,
+            code_session,
+            pad_tags,
+            collapsed_line_tag,
+            mut blocks,
+            mut free_slots,
+        ) = {
             let mut st = self.inner.state.borrow_mut();
             if let Some(src) = st.reposition_source.take() {
                 src.remove();
@@ -2225,90 +2235,91 @@ impl LivePreviewBlocksController {
             if let Some(src) = st.code_idle_sync_source.take() {
                 src.remove();
             }
-            if let Some(bar) = st.table_action_bar.take() {
-                bar.set_visible(false);
-                if let Some(ref ov) = edit_overlay
-                    && bar.widget().parent().is_some()
-                {
-                    ov.remove_overlay(bar.widget());
-                }
-            }
-            if let Some(sess) = st.table_session.take()
-                && let Some(ref buf) = buffer
-            {
-                delete_mark_if_valid(buf, &sess.anchor_mark);
-            }
             st.writing_table_block_id = None;
-            if let Some(sess) = st.code_session.take()
-                && let Some(ref buf) = buffer
-            {
-                delete_mark_if_valid(buf, &sess.anchor_mark);
-            }
             st.writing_code_block_id = None;
             st.deferred_payload = None;
             st.deferred_force_refold = false;
             st.min_valid_revision = None;
             st.current_revision = None;
-            if let Some(ref buf) = buffer {
-                let start = buf.start_iter();
-                let end = buf.end_iter();
-                let table = buf.tag_table();
-                for tag in st.pad_tags.values() {
-                    buf.remove_tag(tag, &start, &end);
-                    if let Some(name) = tag.name()
-                        && table.lookup(name.as_str()).is_some()
-                    {
-                        table.remove(tag);
-                    }
-                }
-                if let Some(tag) = st.collapsed_line_tag.take() {
-                    buf.remove_tag(&tag, &start, &end);
-                    if let Some(name) = tag.name()
-                        && table.lookup(name.as_str()).is_some()
-                    {
-                        table.remove(&tag);
-                    }
-                }
-                for blk in &st.blocks {
-                    if blk.folded {
-                        Self::clear_block_tags_on_range_with_tags(
-                            buf,
-                            hidden.as_ref(),
-                            masked.as_ref(),
-                            None,
-                            None,
-                            blk.first_line,
-                            blk.last_line,
-                        );
-                    }
-                }
-            }
-            for blk in &mut st.blocks {
-                if let Some(ref card) = blk.table_card {
-                    card.teardown();
-                }
-                if let Some(ref ed) = blk.code_editor {
-                    ed.teardown();
-                }
-            }
-            let BlocksState {
-                blocks, free_slots, ..
-            } = &mut *st;
-            if let Some(ref v) = view {
-                detach_overlay_container(v, blocks, free_slots);
-            }
-            for blk in blocks.iter_mut() {
-                blk.slot.set_on_height_changed(None);
-                blk.mounted = false;
-                blk.folded = false;
-            }
-            blocks.clear();
-            free_slots.clear();
-            st.pad_tags.clear();
             st.host_callbacks = LiveBlockHostCallbacks::default();
             st.active_lines = None;
             st.find_exposed = None;
             st.enabled = false;
+            (
+                st.table_action_bar.take(),
+                st.table_session.take(),
+                st.code_session.take(),
+                std::mem::take(&mut st.pad_tags),
+                st.collapsed_line_tag.take(),
+                std::mem::take(&mut st.blocks),
+                std::mem::take(&mut st.free_slots),
+            )
+        };
+        if let Some(bar) = table_action_bar {
+            bar.set_visible(false);
+            if let Some(ref ov) = edit_overlay
+                && bar.widget().parent().is_some()
+            {
+                ov.remove_overlay(bar.widget());
+            }
+        }
+        if let Some(sess) = table_session
+            && let Some(ref buf) = buffer
+        {
+            delete_mark_if_valid(buf, &sess.anchor_mark);
+        }
+        if let Some(sess) = code_session
+            && let Some(ref buf) = buffer
+        {
+            delete_mark_if_valid(buf, &sess.anchor_mark);
+        }
+        if let Some(ref buf) = buffer {
+            let start = buf.start_iter();
+            let end = buf.end_iter();
+            let table = buf.tag_table();
+            for tag in pad_tags.values() {
+                buf.remove_tag(tag, &start, &end);
+                if let Some(name) = tag.name()
+                    && table.lookup(name.as_str()).is_some()
+                {
+                    table.remove(tag);
+                }
+            }
+            if let Some(tag) = collapsed_line_tag {
+                buf.remove_tag(&tag, &start, &end);
+                if let Some(name) = tag.name()
+                    && table.lookup(name.as_str()).is_some()
+                {
+                    table.remove(&tag);
+                }
+            }
+            for blk in &blocks {
+                if blk.folded {
+                    Self::clear_block_tags_on_range_with_tags(
+                        buf,
+                        hidden.as_ref(),
+                        masked.as_ref(),
+                        None,
+                        None,
+                        blk.first_line,
+                        blk.last_line,
+                    );
+                }
+            }
+        }
+        for blk in &mut blocks {
+            if let Some(ref card) = blk.table_card {
+                card.teardown();
+            }
+            if let Some(ref ed) = blk.code_editor {
+                ed.teardown();
+            }
+            blk.slot.set_on_height_changed(None);
+            blk.mounted = false;
+            blk.folded = false;
+        }
+        if let Some(ref v) = view {
+            detach_overlay_container(v, &mut blocks, &mut free_slots);
         }
         Self::notify_owned_ranges(&self.inner, Vec::new());
         *self.inner.set_owned_ranges_cb.borrow_mut() = None;
@@ -2590,12 +2601,26 @@ impl LivePreviewBlocksController {
                 let Some(view) = inner.view.upgrade() else {
                     return;
                 };
-                let mut st = inner.state.borrow_mut();
-                if st.blocks.iter().all(|block| !block.folded) {
-                    let BlocksState {
-                        blocks, free_slots, ..
-                    } = &mut *st;
-                    detach_overlay_container(&view, blocks, free_slots);
+                let detach = {
+                    let mut st = inner.state.borrow_mut();
+                    if st.blocks.iter().all(|block| !block.folded) {
+                        let block_slots: Vec<LiveBlockSlot> = st
+                            .blocks
+                            .iter_mut()
+                            .map(|blk| {
+                                blk.mounted = false;
+                                blk.last_pos = None;
+                                blk.slot.clone()
+                            })
+                            .collect();
+                        let free_slots = std::mem::take(&mut st.free_slots);
+                        Some((block_slots, free_slots))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((block_slots, free_slots)) = detach {
+                    detach_overlay_slots(&view, &block_slots, free_slots);
                 }
             });
         }
@@ -2632,7 +2657,7 @@ impl LivePreviewBlocksController {
                 .or_else(|| Self::close_code_editor_to_source_cursor(inner));
             let hidden = inner.live_hidden.upgrade();
             let masked = inner.live_masked.upgrade();
-            {
+            let (collapsed_line_tag, pad_tags, mut blocks, mut free_slots) = {
                 let mut st = inner.state.borrow_mut();
                 if let Some(src) = st.reposition_source.take() {
                     src.remove();
@@ -2643,39 +2668,39 @@ impl LivePreviewBlocksController {
                 st.deferred_payload = None;
                 st.deferred_force_refold = false;
                 st.applied_revision = None;
-
-                let full_start = buffer.start_iter();
-                let full_end = buffer.end_iter();
-                if let Some(ref tag) = hidden {
-                    buffer.remove_tag(tag, &full_start, &full_end);
-                }
-                if let Some(ref tag) = masked {
-                    buffer.remove_tag(tag, &full_start, &full_end);
-                }
-                if let Some(ref tag) = st.collapsed_line_tag {
-                    buffer.remove_tag(tag, &full_start, &full_end);
-                }
-                for tag in st.pad_tags.values() {
-                    buffer.remove_tag(tag, &full_start, &full_end);
-                }
-                for blk in &mut st.blocks {
-                    if let Some(ref card) = blk.table_card {
-                        card.teardown();
-                    }
-                    if let Some(ref ed) = blk.code_editor {
-                        ed.teardown();
-                    }
-                    blk.slot.set_on_height_changed(None);
-                    blk.folded = false;
-                    blk.applied_pad_px = None;
-                }
-                let BlocksState {
-                    blocks, free_slots, ..
-                } = &mut *st;
-                detach_overlay_container(&view, blocks, free_slots);
-                blocks.clear();
-                free_slots.clear();
+                (
+                    st.collapsed_line_tag.clone(),
+                    st.pad_tags.values().cloned().collect::<Vec<_>>(),
+                    std::mem::take(&mut st.blocks),
+                    std::mem::take(&mut st.free_slots),
+                )
+            };
+            let full_start = buffer.start_iter();
+            let full_end = buffer.end_iter();
+            if let Some(ref tag) = hidden {
+                buffer.remove_tag(tag, &full_start, &full_end);
             }
+            if let Some(ref tag) = masked {
+                buffer.remove_tag(tag, &full_start, &full_end);
+            }
+            if let Some(ref tag) = collapsed_line_tag {
+                buffer.remove_tag(tag, &full_start, &full_end);
+            }
+            for tag in &pad_tags {
+                buffer.remove_tag(tag, &full_start, &full_end);
+            }
+            for blk in &mut blocks {
+                if let Some(ref card) = blk.table_card {
+                    card.teardown();
+                }
+                if let Some(ref ed) = blk.code_editor {
+                    ed.teardown();
+                }
+                blk.slot.set_on_height_changed(None);
+                blk.folded = false;
+                blk.applied_pad_px = None;
+            }
+            detach_overlay_container(&view, &mut blocks, &mut free_slots);
             if let Some(host) = inner.host.upgrade() {
                 host.set_min_overlay_size(0, 0);
             }
@@ -2730,8 +2755,12 @@ impl LivePreviewBlocksController {
         let mut owned_ranges: Vec<(usize, usize)> = Vec::new();
         let mut need_reposition = false;
         let mut any_changed = false;
+        let mut clear_ops: Vec<(Option<gtk4::TextTag>, usize, usize)> = Vec::new();
+        let mut fold_ops: Vec<(usize, usize, Option<gtk4::TextTag>)> = Vec::new();
+        let mut hide_slots: Vec<LiveBlockSlot> = Vec::new();
+        let mut show_slots: Vec<LiveBlockSlot> = Vec::new();
 
-        {
+        let (collapsed_tag, detach_slots) = {
             let mut st = inner.state.borrow_mut();
             let enabled = st.enabled;
             let preedit = st.preedit_active;
@@ -2767,15 +2796,12 @@ impl LivePreviewBlocksController {
                 if !should_be_folded {
                     if blk.folded || force_reapply_tags {
                         if in_bounds {
-                            Self::clear_block_tags_on_range_with_tags(
-                                &buffer,
-                                hidden.as_ref(),
-                                masked.as_ref(),
-                                Some(&collapsed_tag),
-                                blk.applied_pad_px.and_then(|px| pad_tags_snapshot.get(&px)),
+                            clear_ops.push((
+                                blk.applied_pad_px
+                                    .and_then(|px| pad_tags_snapshot.get(&px).cloned()),
                                 blk.first_line,
                                 blk.last_line,
-                            );
+                            ));
                         }
                         if blk.folded {
                             any_changed = true;
@@ -2785,7 +2811,7 @@ impl LivePreviewBlocksController {
                         blk.applied_pad_px = None;
                     }
                     if blk.mounted && blk.slot.is_visible() {
-                        blk.slot.set_visible(false);
+                        hide_slots.push(blk.slot.clone());
                         blk.last_pos = None;
                         any_changed = true;
                         need_reposition = true;
@@ -2793,43 +2819,74 @@ impl LivePreviewBlocksController {
                 } else {
                     let newly_folded = !blk.folded;
                     if newly_folded || force_reapply_tags {
-                        Self::apply_fold_tags_on_range(
-                            &buffer,
-                            hidden.as_ref(),
-                            masked.as_ref(),
-                            &collapsed_tag,
-                            blk.first_line,
-                            blk.last_line,
-                        );
-                        blk.folded = true;
-                        if newly_folded {
+                        let pad_tag = if newly_folded {
                             blk.applied_pad_px = None;
-                        } else if let Some(px) = blk.applied_pad_px
-                            && let Some(pad_tag) = pad_tags_snapshot.get(&px)
-                        {
-                            // 重放标签时保留已有 pad，避免出现 1 帧高度塌缩导致滚动条闪烁
-                            apply_or_remove_tag_on_lines(
-                                &buffer,
-                                pad_tag,
-                                blk.last_line,
-                                blk.last_line,
-                                true,
-                            );
-                        }
-                        blk.slot.set_target_width(col_w);
-                        blk.slot.set_visible(true);
+                            None
+                        } else {
+                            blk.applied_pad_px
+                                .and_then(|px| pad_tags_snapshot.get(&px).cloned())
+                        };
+                        blk.folded = true;
+                        fold_ops.push((blk.first_line, blk.last_line, pad_tag));
+                        show_slots.push(blk.slot.clone());
                         any_changed = true;
                         need_reposition = true;
                     }
                     owned_ranges.push((blk.first_line, blk.last_line));
                 }
             }
-            if owned_ranges.is_empty() {
-                let BlocksState {
-                    blocks, free_slots, ..
-                } = &mut *st;
-                detach_overlay_container(&view, blocks, free_slots);
+            let detach_slots = if owned_ranges.is_empty() {
+                let block_slots: Vec<LiveBlockSlot> = st
+                    .blocks
+                    .iter_mut()
+                    .map(|blk| {
+                        blk.mounted = false;
+                        blk.last_pos = None;
+                        blk.slot.clone()
+                    })
+                    .collect();
+                let free_slots = std::mem::take(&mut st.free_slots);
+                Some((block_slots, free_slots))
+            } else {
+                None
+            };
+            (collapsed_tag, detach_slots)
+        };
+
+        for (pad_tag, first_line, last_line) in clear_ops {
+            Self::clear_block_tags_on_range_with_tags(
+                &buffer,
+                hidden.as_ref(),
+                masked.as_ref(),
+                Some(&collapsed_tag),
+                pad_tag.as_ref(),
+                first_line,
+                last_line,
+            );
+        }
+        for slot in hide_slots {
+            slot.set_visible(false);
+        }
+        for (first_line, last_line, pad_tag) in fold_ops {
+            Self::apply_fold_tags_on_range(
+                &buffer,
+                hidden.as_ref(),
+                masked.as_ref(),
+                &collapsed_tag,
+                first_line,
+                last_line,
+            );
+            if let Some(pad_tag) = pad_tag {
+                // 重放标签时保留已有 pad，避免出现 1 帧高度塌缩导致滚动条闪烁
+                apply_or_remove_tag_on_lines(&buffer, &pad_tag, last_line, last_line, true);
             }
+        }
+        for slot in show_slots {
+            slot.set_target_width(col_w);
+            slot.set_visible(true);
+        }
+        if let Some((block_slots, free_slots)) = detach_slots {
+            detach_overlay_slots(&view, &block_slots, free_slots);
         }
 
         owned_ranges.sort_by_key(|&(a, _)| a);
@@ -4089,7 +4146,7 @@ impl LivePreviewBlocksController {
                 buffer.delete_mark(mark);
             }
         };
-        let old_pad_px = {
+        let (old_pad_px, pad_tag_to_remove) = {
             let mut st = inner.state.borrow_mut();
             set_writing(&mut st, Some(block_id));
             let old_pad = st
@@ -4097,17 +4154,21 @@ impl LivePreviewBlocksController {
                 .iter()
                 .find(|b| b.id == block_id)
                 .and_then(|b| b.applied_pad_px);
-            if (line_count_changed || undo_steps.is_some())
+            let remove_tag = if (line_count_changed || undo_steps.is_some())
                 && let Some(px) = old_pad
-                && let Some(tag) = st.pad_tags.get(&px).cloned()
             {
-                apply_or_remove_tag_on_lines(buffer, &tag, first_line, last_line, false);
                 if let Some(blk) = st.blocks.iter_mut().find(|b| b.id == block_id) {
                     blk.applied_pad_px = None;
                 }
-            }
-            old_pad
+                st.pad_tags.get(&px).cloned()
+            } else {
+                None
+            };
+            (old_pad, remove_tag)
         };
+        if let Some(tag) = pad_tag_to_remove {
+            apply_or_remove_tag_on_lines(buffer, &tag, first_line, last_line, false);
+        }
 
         // 若本地 Ctrl+Z 退回到空闲同步之前的已同步状态，通过撤销外层对应步数回退，
         // 避免把旧文本当作一笔新编辑重复压入外层撤销栈。
@@ -4142,27 +4203,28 @@ impl LivePreviewBlocksController {
             restore_selection(new_last_line);
             let hidden = inner.live_hidden.upgrade();
             let masked = inner.live_masked.upgrade();
-            {
+            let collapsed_tag = {
                 let mut st = inner.state.borrow_mut();
                 set_writing(&mut st, None);
                 let outer_gen = st.non_self_edit_gen;
                 on_committed(&mut st, new_last_line, outer_gen, true);
                 let collapsed_tag =
                     get_or_create_collapsed_line_tag(buffer, &mut st.collapsed_line_tag);
-                Self::apply_fold_tags_on_range(
-                    buffer,
-                    hidden.as_ref(),
-                    masked.as_ref(),
-                    &collapsed_tag,
-                    first_line,
-                    new_last_line,
-                );
                 if let Some(blk) = st.blocks.iter_mut().find(|b| b.id == block_id) {
                     blk.last_line = new_last_line;
                     blk.folded = true;
                     blk.fingerprint = 0;
                 }
-            }
+                collapsed_tag
+            };
+            Self::apply_fold_tags_on_range(
+                buffer,
+                hidden.as_ref(),
+                masked.as_ref(),
+                &collapsed_tag,
+                first_line,
+                new_last_line,
+            );
             Self::reposition_all_inner(inner);
             return FoldedWritebackResult::Committed;
         }
@@ -4208,36 +4270,45 @@ impl LivePreviewBlocksController {
         let hidden = inner.live_hidden.upgrade();
         let masked = inner.live_masked.upgrade();
         let mut need_reposition = line_count_changed;
-        {
+        let (collapsed_tag, pad_tag_to_apply, measure_target) = {
             let mut st = inner.state.borrow_mut();
             set_writing(&mut st, None);
             let outer_gen = st.non_self_edit_gen;
             on_committed(&mut st, new_last_line, outer_gen, false);
             let collapsed_tag =
                 get_or_create_collapsed_line_tag(buffer, &mut st.collapsed_line_tag);
-            Self::apply_fold_tags_on_range(
-                buffer,
-                hidden.as_ref(),
-                masked.as_ref(),
-                &collapsed_tag,
-                first_line,
-                new_last_line,
-            );
-            if !line_count_changed
-                && let Some(px) = old_pad_px
-                && let Some(pad_tag) = st.pad_tags.get(&px).cloned()
-            {
-                apply_or_remove_tag_on_lines(buffer, &pad_tag, new_last_line, new_last_line, true);
-            }
+            let pad_tag = if !line_count_changed && let Some(px) = old_pad_px {
+                st.pad_tags.get(&px).cloned()
+            } else {
+                None
+            };
             let col_w = st.last_col_w.max(MIN_COLUMN_WIDTH_PX);
-            if let Some(blk) = st.blocks.iter_mut().find(|b| b.id == block_id) {
+            let measure_target = if let Some(blk) = st.blocks.iter_mut().find(|b| b.id == block_id)
+            {
                 blk.last_line = new_last_line;
                 blk.folded = true;
                 blk.fingerprint = 0;
-                let measured_h = blk.slot.measure_full_height(col_w);
-                if (measured_h - blk.last_size.1).abs() > 1 {
-                    need_reposition = true;
-                }
+                Some((blk.slot.clone(), col_w, blk.last_size.1))
+            } else {
+                None
+            };
+            (collapsed_tag, pad_tag, measure_target)
+        };
+        Self::apply_fold_tags_on_range(
+            buffer,
+            hidden.as_ref(),
+            masked.as_ref(),
+            &collapsed_tag,
+            first_line,
+            new_last_line,
+        );
+        if let Some(pad_tag) = pad_tag_to_apply {
+            apply_or_remove_tag_on_lines(buffer, &pad_tag, new_last_line, new_last_line, true);
+        }
+        if let Some((slot, col_w, last_h)) = measure_target {
+            let measured_h = slot.measure_full_height(col_w);
+            if (measured_h - last_h).abs() > 1 {
+                need_reposition = true;
             }
         }
 
@@ -4567,6 +4638,36 @@ fn find_overlay_container(view: &gtk4::TextView, slot: &LiveBlockSlot) -> Option
 /// 彻底卸载 `GtkTextView::add_overlay` 内部的 `GtkTextViewChild` 覆盖层容器：
 /// GTK4 4.22 中 `gtk_text_view_remove(view, overlay_child)` 对直接子块会告警不移除，
 /// 传入其内部容器 `GtkTextViewChild` 会由 GTK 原生完整触发 `gtk_text_view_child_dispose` 零告警清理全部覆盖控件。
+fn detach_overlay_slots(
+    view: &gtk4::TextView,
+    block_slots: &[LiveBlockSlot],
+    mut free_slots: Vec<LiveBlockSlot>,
+) {
+    let overlay_parent = block_slots
+        .iter()
+        .find_map(|s| find_overlay_container(view, s))
+        .or_else(|| {
+            free_slots
+                .iter()
+                .find_map(|s| find_overlay_container(view, s))
+        });
+    if let Some(parent) = overlay_parent {
+        view.remove(&parent);
+        drop(parent);
+    }
+    for slot in block_slots {
+        if slot.parent().is_some() {
+            slot.unparent();
+        }
+    }
+    for slot in free_slots.drain(..) {
+        slot.clear_child();
+        if slot.parent().is_some() {
+            slot.unparent();
+        }
+    }
+}
+
 fn detach_overlay_container(
     view: &gtk4::TextView,
     blocks: &mut [ManagedBlock],
