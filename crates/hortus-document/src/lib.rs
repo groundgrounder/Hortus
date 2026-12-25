@@ -1,5 +1,6 @@
 //! 原生文本的 UTF-16 增量镜像；全文转换、围栏扫描只由后台调用。
 use std::io;
+use std::sync::Arc;
 mod attachments;
 pub mod embeds;
 pub mod format;
@@ -19,9 +20,11 @@ pub enum DocumentKind {
 pub struct Document {
     units: Vec<u16>,
     revision: u64,
+    cached_text: Option<(u64, Arc<str>)>,
     styles: Vec<markdown::Run>,
     analyzer: markdown::Analyzer,
     styled: bool,
+    style_kind: DocumentKind,
     style_revision: u64,
     dirty_style: Option<std::ops::Range<usize>>,
     reading: reading::Cache,
@@ -46,9 +49,11 @@ impl Document {
         Self {
             units: text.encode_utf16().collect(),
             revision: 0,
+            cached_text: Some((0, Arc::from(text))),
             styles: Vec::new(),
             analyzer: markdown::Analyzer::default(),
             styled: false,
+            style_kind: DocumentKind::Markdown,
             style_revision: u64::MAX,
             dirty_style: None,
             reading: reading::Cache::default(),
@@ -62,13 +67,42 @@ impl Document {
     }
     /// 内核异常后仅丢弃派生缓存，正文与修订号保持不变。
     pub fn invalidate_derived(&mut self) {
+        self.cached_text = None;
         self.styles.clear();
         self.analyzer = markdown::Analyzer::default();
         self.styled = false;
+        self.style_kind = DocumentKind::Markdown;
         self.style_revision = u64::MAX;
         self.dirty_style = None;
         self.reading = reading::Cache::default();
         self.outline = None;
+    }
+    pub fn cached_text(&mut self) -> io::Result<Arc<str>> {
+        if let Some((revision, text)) = &self.cached_text
+            && *revision == self.revision
+        {
+            return Ok(text.clone());
+        }
+        let text: Arc<str> = Arc::from(String::from_utf16(&self.units).map_err(io::Error::other)?);
+        self.cached_text = Some((self.revision, text.clone()));
+        Ok(text)
+    }
+    pub fn format_context(
+        &mut self,
+        start_utf16: u64,
+        end_utf16: u64,
+    ) -> io::Result<format::FormatContext> {
+        let text = self.cached_text()?;
+        Ok(format::context(&text, start_utf16, end_utf16))
+    }
+    pub fn apply_format(
+        &mut self,
+        start_utf16: u64,
+        end_utf16: u64,
+        action: format::FormatAction,
+    ) -> io::Result<format::FormatEdit> {
+        let text = self.cached_text()?;
+        Ok(format::apply(&text, start_utf16, end_utf16, action))
     }
     pub fn outline(&mut self, mmd: bool) -> io::Result<&[outline::Heading]> {
         self.outline_kind(if mmd {
@@ -84,7 +118,10 @@ impl Document {
             .is_some_and(|(revision, mode, _)| *revision == self.revision && *mode == kind)
         {
             let headings = match kind {
-                DocumentKind::Markdown => outline::parse(&self.text()?),
+                DocumentKind::Markdown => {
+                    let text = self.cached_text()?;
+                    outline::parse(&text)
+                }
                 DocumentKind::Mermaid | DocumentKind::PlainText => Vec::new(),
             };
             self.outline = Some((self.revision, kind, headings));
@@ -99,7 +136,8 @@ impl Document {
         })
     }
     pub fn reading_kind(&mut self, kind: DocumentKind) -> io::Result<reading::Model> {
-        let model = self.reading.model_kind(&self.text()?, kind);
+        let text = self.cached_text()?;
+        let model = self.reading.model_kind(&text, kind);
         #[cfg(feature = "test-hooks")]
         if std::mem::take(&mut self.panic_reading) {
             panic!("inject reading kernel panic after cache update");
@@ -115,7 +153,13 @@ impl Document {
         let end = start
             .checked_add(length)
             .filter(|&end| end <= self.units.len())
-            .ok_or_else(|| io::Error::other("document.range_invalid"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "document.range_invalid"))?;
+        if !is_utf16_boundary(&self.units, start) || !is_utf16_boundary(&self.units, end) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "document.range_invalid",
+            ));
+        }
         let inserted = replacement.encode_utf16().count();
         let delta = inserted as isize - length as isize;
         for run in &mut self.styles {
@@ -137,17 +181,32 @@ impl Document {
         });
         self.units.splice(start..end, replacement.encode_utf16());
         self.revision += 1;
+        self.cached_text = None;
         Ok(self.revision)
     }
     pub fn text(&self) -> io::Result<String> {
+        if let Some((revision, text)) = &self.cached_text
+            && *revision == self.revision
+        {
+            return Ok(text.as_ref().to_owned());
+        }
         String::from_utf16(&self.units).map_err(io::Error::other)
     }
     pub fn reset(&mut self, text: &str) {
         self.units = text.encode_utf16().collect();
         self.revision += 1;
+        self.cached_text = Some((self.revision, Arc::from(text)));
         self.styles.clear();
         self.styled = false;
+        self.style_revision = u64::MAX;
         self.dirty_style = None;
+    }
+    pub fn is_style_current(&self, kind: DocumentKind, since: u64) -> bool {
+        self.styled
+            && self.style_kind == kind
+            && self.style_revision == self.revision
+            && since == self.style_revision
+            && self.dirty_style.is_none()
     }
     /// 已有样式随文本变更平移；公共前后缀保持不动，仅返回需要覆盖的连续片段。
     pub fn style_changes(&mut self, since: u64, force: bool) -> io::Result<Vec<markdown::Run>> {
@@ -163,12 +222,17 @@ impl Document {
         if kind == DocumentKind::PlainText {
             self.styles.clear();
             self.styled = false;
+            self.style_kind = kind;
             self.style_revision = self.revision;
             self.dirty_style = None;
             return Ok(Vec::new());
         }
-        let force = force || since != self.style_revision;
-        let next = self.analyzer.runs(&self.text()?);
+        if !force && self.is_style_current(kind, since) {
+            return Ok(Vec::new());
+        }
+        let force = force || since != self.style_revision || self.style_kind != kind;
+        let text = self.cached_text()?;
+        let next = self.analyzer.runs(&text);
         let mut changed_range = if force || !self.styled {
             0..self.units.len()
         } else {
@@ -257,12 +321,23 @@ impl Document {
             Vec::new()
         };
         self.style_revision = self.revision;
+        self.style_kind = kind;
         let previous = std::mem::replace(&mut self.styles, next);
         self.analyzer.recycle(previous, &self.styles);
         self.styled = true;
         self.dirty_style = None;
         Ok(changed)
     }
+}
+
+fn is_utf16_boundary(units: &[u16], index: usize) -> bool {
+    if index > units.len() {
+        return false;
+    }
+    if index == 0 || index == units.len() {
+        return true;
+    }
+    !((0xD800..=0xDBFF).contains(&units[index - 1]) && (0xDC00..=0xDFFF).contains(&units[index]))
 }
 
 #[cfg(test)]
@@ -275,5 +350,16 @@ mod tests {
         assert_eq!(document.text().unwrap(), "中组合文\n");
         assert!(document.replace(99, 0, "").is_err());
         assert_eq!(document.revision(), 1);
+    }
+
+    #[test]
+    fn replace_rejects_splitting_utf16_surrogate_pair_without_corrupting_buffer() {
+        let mut document = Document::new("a😀b\n");
+        assert!(document.replace(2, 0, "x").is_err());
+        assert!(document.replace(1, 1, "x").is_err());
+        assert!(document.replace(2, 1, "x").is_err());
+        assert_eq!(document.revision(), 0);
+        assert_eq!(document.text().unwrap(), "a😀b\n");
+        assert!(document.style_changes(u64::MAX, true).is_ok());
     }
 }

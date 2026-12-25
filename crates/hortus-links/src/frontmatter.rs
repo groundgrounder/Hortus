@@ -72,7 +72,7 @@ pub(crate) fn parse(text: &str) -> Option<Frontmatter> {
         if let Some(item) = trimmed.strip_prefix('-')
             && (item.is_empty() || item.starts_with(char::is_whitespace))
         {
-            let item = item.trim();
+            let item = strip_comment(item).trim();
             if !item.is_empty() {
                 push_item(&mut frontmatter, current, item, number);
             }
@@ -130,7 +130,8 @@ pub(crate) fn parse(text: &str) -> Option<Frontmatter> {
 fn push_item(frontmatter: &mut Frontmatter, key: Key, item: &str, line: usize) {
     match key {
         Key::Tags => {
-            let value = item.trim().trim_start_matches('#').trim();
+            let value = unquote(item.trim());
+            let value = value.trim().trim_start_matches('#').trim();
             if !value.is_empty() {
                 frontmatter.tags.push((value.to_owned(), line));
             }

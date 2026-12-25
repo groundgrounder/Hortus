@@ -261,8 +261,12 @@ fn call_tool(id: Value, params: &Value, cache: &mut VaultState<'_>) -> Value {
         }
     };
     let arguments = Value::Object(arguments);
-    if !tools().iter().any(|tool| tool["name"] == name) {
+    let tool_specs = tools();
+    let Some(spec) = tool_specs.iter().find(|tool| tool["name"] == name) else {
         return error_response(id, -32602, &format!("Unknown tool: {name}"));
+    };
+    if let Err(CallError::Invalid(message)) = validate_tool_arguments(spec, &arguments) {
+        return error_response(id, -32602, &message);
     }
     // `hortus_guide` 不依赖笔记内容，在载库前直接返回，零磁盘扫描。
     if name == "hortus_guide" {
@@ -326,6 +330,55 @@ fn tool_error(id: Value, message: &str) -> Value {
 
 fn invalid_params(message: impl Into<String>) -> CallError {
     CallError::Invalid(message.into())
+}
+
+fn validate_tool_arguments(spec: &Value, arguments: &Value) -> Result<(), CallError> {
+    let Some(object) = arguments.as_object() else {
+        return Err(invalid_params("arguments must be an object"));
+    };
+    let schema = &spec["inputSchema"];
+    let properties = schema["properties"].as_object();
+    if let Some(required) = schema["required"].as_array() {
+        for key in required.iter().filter_map(Value::as_str) {
+            if !object.contains_key(key) || object[key].is_null() {
+                return Err(invalid_params(format!("{key} is required")));
+            }
+        }
+    }
+    for (key, value) in object {
+        let Some(prop) = properties.and_then(|props| props.get(key)) else {
+            return Err(invalid_params(format!("unexpected argument: {key}")));
+        };
+        if value.is_null() {
+            continue;
+        }
+        match prop["type"].as_str() {
+            Some("string") => {
+                let Some(text) = value.as_str() else {
+                    return Err(invalid_params(format!("{key} must be a string")));
+                };
+                if schema["required"]
+                    .as_array()
+                    .is_some_and(|req| req.iter().any(|item| item == key))
+                    && text.trim().is_empty()
+                {
+                    return Err(invalid_params(format!("{key} is empty")));
+                }
+            }
+            Some("integer") => {
+                let Some(num) = value.as_i64() else {
+                    return Err(invalid_params(format!("{key} must be an integer")));
+                };
+                if let Some(min) = prop["minimum"].as_i64()
+                    && num < min
+                {
+                    return Err(invalid_params(format!("{key} must be >= {min}")));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn required_string(arguments: &Value, key: &str) -> Result<String, CallError> {

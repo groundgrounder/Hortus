@@ -812,8 +812,9 @@ impl KnowledgeIndex {
             _ => return LinkResolution::Ambiguous(folded.into_iter().collect()),
         }
 
+        let explicit_directory = normalized.contains('/');
         let stem = stem_of(&normalized).to_lowercase();
-        if let Some(paths) = self.by_stem.get(&stem) {
+        if !explicit_directory && let Some(paths) = self.by_stem.get(&stem) {
             if paths.len() == 1 {
                 return LinkResolution::Note(paths.iter().next().cloned().unwrap_or_default());
             }

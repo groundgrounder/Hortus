@@ -279,17 +279,35 @@ impl Vault {
         }
         let path = Path::new(query);
         if path.is_absolute() {
-            let canonical =
-                std::fs::canonicalize(path).map_err(|_| format!("note not found: {query}"))?;
-            if path != canonical.as_path() {
+            // Check lexical containment before touching the filesystem so callers cannot probe
+            // whether outside paths exist or are symlinks.
+            let relative = path
+                .strip_prefix(&self.root)
+                .or_else(|_| {
+                    // Handle OS aliases for the vault root (e.g., /tmp -> /private/tmp on macOS).
+                    path.ancestors()
+                        .skip(1)
+                        .find(|ancestor| {
+                            ancestor
+                                .canonicalize()
+                                .is_ok_and(|canonical| canonical == self.root)
+                        })
+                        .and_then(|anchor| path.strip_prefix(anchor).ok())
+                        .ok_or(())
+                })
+                .map_err(|_| format!("note path escapes the vault: {query}"))?;
+            if relative
+                .components()
+                .any(|component| component == Component::ParentDir)
+            {
+                return Err(format!("note path escapes the vault: {query}"));
+            }
+            let relative_text = relative.to_string_lossy().replace('\\', "/");
+            if has_symlink_component(&self.root, Path::new(&relative_text)) {
                 return Err(format!("symbolic links are not supported: {query}"));
             }
-            let relative = canonical
-                .strip_prefix(&self.root)
-                .map_err(|_| format!("note is outside the vault: {query}"))?;
-            let relative = relative.to_string_lossy().replace('\\', "/");
             return self
-                .match_exact(&relative)
+                .match_exact(&relative_text)
                 .ok_or_else(|| format!("note not found: {query}"));
         }
         if path
@@ -390,8 +408,16 @@ fn vault_directory_metadata(root: &Path) -> Result<Metadata, String> {
 }
 
 fn read_stamped_note(path: &Path, stamp: &FileStamp) -> std::io::Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
-    if !stamp.matches_file(&file.metadata()?) {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !stamp.matches_file(&metadata) {
         return Err(std::io::Error::other(
             "note identity changed during vault scan",
         ));
@@ -616,9 +642,9 @@ pub fn search_value_with_index(
 ) -> Value {
     let total_notes = index.len();
     let results = index
-        .search(query, 50)
+        .search_cancelled_limit(query, 50, Some(limit), None)
+        .unwrap_or_default()
         .into_iter()
-        .take(limit)
         .map(|result| {
             json!({
                 "path": result.path,
@@ -800,14 +826,35 @@ pub fn outline_value(vault: &Vault, note: &str) -> Result<Value, String> {
     let headings = document
         .outline_kind(doc_kind)
         .map_err(|error| format!("unable to read outline: {error}"))?;
+    let mut cursor_byte = 0usize;
+    let mut cursor_utf16 = 0usize;
+    let mut advance_to_utf16 = |target: usize| -> usize {
+        if target < cursor_utf16 {
+            cursor_byte = 0;
+            cursor_utf16 = 0;
+        }
+        for ch in file.text[cursor_byte..].chars() {
+            if cursor_utf16 >= target {
+                break;
+            }
+            cursor_utf16 += ch.len_utf16();
+            cursor_byte += ch.len_utf8();
+        }
+        cursor_byte
+    };
     let headings = headings
         .iter()
         .map(|heading| {
+            let byte = advance_to_utf16(heading.start);
+            let end = file.text[byte..]
+                .find('\n')
+                .map_or(file.text.len(), |offset| byte + offset);
+            let length = file.text[byte..end].encode_utf16().count();
             json!({
                 "level": heading.level,
                 "text": heading.title,
                 "start": heading.start,
-                "length": heading_length(&file.text, heading.start),
+                "length": length,
             })
         })
         .collect::<Vec<_>>();
@@ -816,27 +863,6 @@ pub fn outline_value(vault: &Vault, note: &str) -> Result<Value, String> {
         "note": note,
         "headings": headings,
     }))
-}
-
-fn heading_length(text: &str, start: usize) -> usize {
-    let Some(byte) = utf16_to_byte(text, start) else {
-        return 0;
-    };
-    let end = text[byte..]
-        .find('\n')
-        .map_or(text.len(), |offset| byte + offset);
-    text[byte..end].encode_utf16().count()
-}
-
-fn utf16_to_byte(text: &str, units: usize) -> Option<usize> {
-    let mut seen = 0;
-    for (index, character) in text.char_indices() {
-        if seen >= units {
-            return Some(index);
-        }
-        seen += character.len_utf16();
-    }
-    (seen >= units).then_some(text.len())
 }
 
 pub fn orphans(explicit: Option<&Path>) -> Result<(), String> {

@@ -197,6 +197,14 @@ impl DocumentSession {
                 return Ok(Vec::new());
             }
             let revision = state.document.revision();
+            let cache_key = (revision, width.to_bits(), size.to_bits());
+            let fonts_poisoned = FONTS.get().is_some_and(Mutex::is_poisoned);
+            if !fonts_poisoned
+                && let Some((cached_key, cached_blocks)) = &state.media_cache
+                && *cached_key == cache_key
+            {
+                return Ok(cached_blocks.clone());
+            }
             if state
                 .reading_snapshot
                 .as_ref()
@@ -207,7 +215,7 @@ impl DocumentSession {
                 state.reading_snapshot = Some((revision, model));
             }
             let model = &state.reading_snapshot.as_ref().unwrap().1;
-            blocks(
+            let computed = blocks(
                 model,
                 &state.root,
                 std::path::Path::new(&state.relative),
@@ -215,7 +223,12 @@ impl DocumentSession {
                 state.is_standalone(),
                 width,
                 size,
-            )
+            )?;
+            // Only cache projections when there are no external image paths that might change on disk.
+            if computed.iter().all(|item| item.image_target.is_empty()) {
+                state.media_cache = Some((cache_key, computed.clone()));
+            }
+            Ok(computed)
         })
     }
     pub fn attachment_metrics(&self) -> AttachmentMetrics {

@@ -152,3 +152,35 @@ pub fn apply_markdown_format(
 ) -> MarkdownFormatEdit {
     format::apply(&text, selection_start, selection_end, action.into()).into()
 }
+
+use crate::document::DocumentSession;
+
+#[uniffi::export]
+impl DocumentSession {
+    pub fn format_context(
+        &self,
+        start_utf16: u64,
+        end_utf16: u64,
+    ) -> Result<MarkdownFormatContext, crate::CoreError> {
+        self.with_core(|state| {
+            Ok(state
+                .document
+                .format_context(start_utf16, end_utf16)?
+                .into())
+        })
+    }
+
+    pub fn apply_format(
+        &self,
+        start_utf16: u64,
+        end_utf16: u64,
+        action: MarkdownFormatAction,
+    ) -> Result<MarkdownFormatEdit, crate::CoreError> {
+        self.with_core(|state| {
+            Ok(state
+                .document
+                .apply_format(start_utf16, end_utf16, action.into())?
+                .into())
+        })
+    }
+}

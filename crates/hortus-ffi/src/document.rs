@@ -321,6 +321,7 @@ pub(crate) struct State {
     recovery_revision: Option<u64>,
     pending_external: Option<PendingExternal>,
     pub(crate) reading_snapshot: Option<(u64, Model)>,
+    pub(crate) media_cache: Option<((u64, u64, u64), Vec<crate::media::MediaBlock>)>,
     pub(crate) image_resolver: hortus_document::media::ImageResolver,
     read_only: Option<String>,
     dirty: bool,
@@ -397,7 +398,7 @@ impl State {
                 self.relative = target
                     .canonical_path
                     .file_name()
-                    .unwrap()
+                    .ok_or_else(|| CoreError::failure("note.invalid_path"))?
                     .to_string_lossy()
                     .into_owned();
                 self.root = target.parent_dir;
@@ -646,7 +647,11 @@ impl SaveSnapshot {
         standalone_disk: Option<&DiskVersion>,
     ) -> Result<SaveDiskOutcome, CoreError> {
         if matches!(choice, SaveChoice::ConflictCopy) {
-            let stem = self.path.file_stem().unwrap().to_string_lossy();
+            let stem = self
+                .path
+                .file_stem()
+                .ok_or_else(|| CoreError::failure("note.invalid_path"))?
+                .to_string_lossy();
             let extension = self.path.extension().or(self.conflict_extension.as_deref());
             for index in 1..=10000 {
                 let suffix = if index == 1 {
@@ -662,7 +667,8 @@ impl SaveSnapshot {
                         let copy_path = if self.standalone {
                             &path
                         } else {
-                            path.strip_prefix(&self.root).unwrap()
+                            path.strip_prefix(&self.root)
+                                .map_err(|_| CoreError::failure("note.invalid_path"))?
                         };
                         return Ok(SaveDiskOutcome::ConflictCopy {
                             copy_path: copy_path.to_string_lossy().into_owned(),
@@ -735,9 +741,12 @@ impl WorkspaceCore {
         vault: String,
         path: String,
     ) -> Result<Arc<DocumentSession>, CoreError> {
-        let store = self.store.lock().unwrap();
-        let root = fs::canonicalize(vault)?;
-        store.validate_vault(&root)?;
+        let (root, cache) = {
+            let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+            let root = fs::canonicalize(vault)?;
+            store.validate_vault(&root)?;
+            (root, store.directories.cache.clone())
+        };
         let absolute = note::note_path(&root, &path)?;
         if hortus_vault::is_plain_text(&path)
             && let Ok(meta) = fs::symlink_metadata(&absolute)
@@ -746,7 +755,7 @@ impl WorkspaceCore {
         {
             return Err(CoreError::failure("vault.file_too_large"));
         }
-        let recovery = Recovery::new(&store.directories.cache, &root, &path);
+        let recovery = Recovery::new(&cache, &root, &path);
         DocumentSession::open(root, path, absolute, recovery, None)
     }
 
@@ -755,12 +764,18 @@ impl WorkspaceCore {
         path: String,
     ) -> Result<Arc<DocumentSession>, CoreError> {
         let target = note::resolve_standalone_path(Path::new(&path))?;
-        let cache = self.store.lock().unwrap().directories.cache.clone();
+        let cache = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .directories
+            .cache
+            .clone();
         let recovery = Recovery::standalone(&cache, &target.display_path);
         let relative = target
             .canonical_path
             .file_name()
-            .unwrap()
+            .ok_or_else(|| CoreError::failure("note.invalid_path"))?
             .to_string_lossy()
             .into_owned();
         let standalone = StandaloneDocument {
@@ -784,7 +799,7 @@ impl WorkspaceCore {
         text: String,
     ) -> Result<Arc<DocumentSession>, CoreError> {
         let (root, cache) = {
-            let store = self.store.lock().unwrap();
+            let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
             let root = vault
                 .filter(|value| !value.is_empty())
                 .and_then(|value| fs::canonicalize(value).ok())
@@ -832,6 +847,7 @@ impl DocumentSession {
                 recovery_revision: None,
                 pending_external: None,
                 reading_snapshot: None,
+                media_cache: None,
                 image_resolver: Default::default(),
                 read_only: None,
                 dirty: false,
@@ -888,6 +904,7 @@ impl DocumentSession {
                 recovery_revision: None,
                 pending_external: None,
                 reading_snapshot: None,
+                media_cache: None,
                 image_resolver: Default::default(),
                 read_only,
                 dirty: false,
@@ -908,6 +925,7 @@ impl DocumentSession {
 impl State {
     fn invalidate_derived(&mut self) {
         self.reading_snapshot = None;
+        self.media_cache = None;
         self.document.invalidate_derived();
         self.image_resolver = Default::default();
     }
@@ -1238,7 +1256,7 @@ impl DocumentSession {
         self.lock_state()
             .path
             .parent()
-            .unwrap()
+            .unwrap_or_else(|| Path::new(""))
             .to_string_lossy()
             .into_owned()
     }
@@ -1268,9 +1286,32 @@ impl DocumentSession {
 
     pub fn reading_model_since(&self, since: u64) -> Result<ReadingModel, CoreError> {
         self.with_core(|state| {
+            let revision = state.document.revision();
+            if since != FULL_READING_MODEL
+                && since == revision
+                && state
+                    .reading_snapshot
+                    .as_ref()
+                    .is_some_and(|(cached_rev, _)| *cached_rev == revision)
+            {
+                let rebuilt = state.reading_snapshot.as_ref().unwrap().1.rebuilt as u64;
+                return Ok(ReadingModel {
+                    revision,
+                    rebuilt,
+                    text: String::new(),
+                    packed_blocks: Vec::new(),
+                    packed_runs: Vec::new(),
+                    delta_index: EMPTY_READING_DELTA,
+                    block_id: 0,
+                    source_start: 0,
+                    source_length: 0,
+                    display_start: 0,
+                    display_length: 0,
+                    diagram: false,
+                });
+            }
             let kind = state.document_kind();
             let model = state.document.reading_kind(kind)?;
-            let revision = state.document.revision();
             let previous = state.reading_snapshot.take();
             let result = if since != FULL_READING_MODEL {
                 previous
@@ -1291,6 +1332,13 @@ impl DocumentSession {
         self.with_core(|state| {
             let started = Instant::now();
             let kind = state.document_kind();
+            if !force && state.document.is_style_current(kind, since) {
+                return Ok(SourceStyles {
+                    revision: state.document.revision(),
+                    packed_runs: Vec::new(),
+                    analysis_micros: started.elapsed().as_micros() as u64,
+                });
+            }
             let runs = state.document.style_changes_for_kind(kind, since, force)?;
             let analysis_micros = started.elapsed().as_micros() as u64;
             let mut packed_runs = Vec::with_capacity(runs.len() * 20);
@@ -1364,7 +1412,7 @@ impl DocumentSession {
         self.write_checkpoint_unlocked()
     }
     pub fn refresh(&self) -> Result<DocumentUpdate, CoreError> {
-        let _io = self.is_standalone().then(|| self.lock_io());
+        let _io = self.lock_io();
         let mut state = self.lock_state();
         if state.memory {
             let mut update = state.update(None);
@@ -1416,7 +1464,7 @@ impl DocumentSession {
         })
     }
     pub fn use_disk(&self) -> Result<DocumentUpdate, CoreError> {
-        let _io = self.is_standalone().then(|| self.lock_io());
+        let _io = self.lock_io();
         let mut state = self.lock_state();
         if state.memory {
             let mut update = state.update(None);
@@ -1433,7 +1481,7 @@ impl DocumentSession {
         }
     }
     pub fn accept_external(&self, revision: u64) -> Result<DocumentUpdate, CoreError> {
-        let _io = self.is_standalone().then(|| self.lock_io());
+        let _io = self.lock_io();
         let mut state = self.lock_state();
         if state.memory {
             let mut update = state.update(None);
@@ -1449,7 +1497,7 @@ impl DocumentSession {
         }
     }
     pub fn recover(&self, restore: bool) -> Result<DocumentUpdate, CoreError> {
-        let _io = self.is_standalone().then(|| self.lock_io());
+        let _io = self.lock_io();
         let mut state = self.lock_state();
         if state.memory {
             let mut update = state.update(None);
@@ -2388,5 +2436,51 @@ mod tests {
         assert_eq!(fs::read_dir(&f.root).unwrap().count(), 1);
         assert_eq!(fs::read_dir(&f.temporary).unwrap().count(), 0);
         assert!(!cache_dir.join("recovery").exists());
+    }
+
+    #[test]
+    fn folder_save_and_concurrent_refresh_never_trigger_false_conflict() {
+        let f = Fixture::new();
+        fs::write(f.root.join("doc.md"), "initial\n").unwrap();
+        let session = f.open("doc.md");
+        session.replace(0, 0, "edited ".into()).unwrap();
+        let s_refresh = Arc::clone(&session);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            while !done_reader.load(std::sync::atomic::Ordering::Acquire) {
+                let update = s_refresh.refresh().unwrap();
+                assert_ne!(update.issue, DocumentIssue::Conflict);
+            }
+        });
+        for i in 0..5 {
+            session.replace(0, 0, format!("{i}")).unwrap();
+            let update = f.save(&session, SaveChoice::Normal);
+            assert_eq!(update.issue, DocumentIssue::None);
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn session_format_context_and_apply_format_operate_in_place() {
+        let f = Fixture::new();
+        fs::write(
+            f.root.join("fmt.md"),
+            "hello **bold** world\n```\ncode\n```\n",
+        )
+        .unwrap();
+        let session = f.open("fmt.md");
+        let inside_bold = session.format_context(9, 11).unwrap();
+        assert!(inside_bold.bold);
+        assert!(!inside_bold.code_block);
+        let inside_code = session.format_context(26, 28).unwrap();
+        assert!(inside_code.code_block);
+        assert!(inside_code.formatting_disabled);
+        let edit = session
+            .apply_format(0, 5, crate::format::MarkdownFormatAction::Bold)
+            .unwrap();
+        assert!(edit.changed);
+        assert_eq!(edit.replacement, "**hello**");
     }
 }

@@ -223,53 +223,77 @@ pub fn layout(
     )
 }
 
-fn layout_inner(
-    source: &str,
-    style: Style,
-    metrics: &HashMap<char, GlyphMetrics>,
-) -> Result<Scene, Error> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err(Error::ResourceLimit("Formula source exceeds 16 KiB".into()));
-    }
-    let mut depth = 0usize;
-    let mut escaped = false;
-    for byte in source.bytes() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
+fn check_nesting_depth(source: &str) -> Result<(), Error> {
+    let bytes = source.as_bytes();
+    let mut index = 0usize;
+    let mut brace_depth = 0usize;
+    let mut env_depth = 0usize;
+    let mut delim_depth = 0usize;
+    let mut prefix_chain = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
         if byte == b'\\' {
-            escaped = true;
+            index += 1;
+            if index >= bytes.len() {
+                break;
+            }
+            if bytes[index].is_ascii_alphabetic() {
+                let start = index;
+                while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                    index += 1;
+                }
+                let cmd = &source[start..index];
+                match cmd {
+                    "begin" => env_depth += 1,
+                    "end" => env_depth = env_depth.saturating_sub(1),
+                    "left" => delim_depth += 1,
+                    "right" => delim_depth = delim_depth.saturating_sub(1),
+                    "sqrt" | "frac" | "dfrac" | "tfrac" | "cfrac" | "binom" | "overline"
+                    | "underline" | "widehat" | "widetilde" | "vec" | "dot" | "ddot" | "hat"
+                    | "bar" | "tilde" | "text" | "mathbf" | "mathrm" | "mathit" | "mathcal"
+                    | "mathbb" | "operatorname" => {
+                        prefix_chain += 1;
+                    }
+                    _ => prefix_chain = 0,
+                }
+                if brace_depth + env_depth + delim_depth + prefix_chain > 128 {
+                    return Err(Error::ResourceLimit(
+                        "Formula nesting exceeds 128 levels".into(),
+                    ));
+                }
+                continue;
+            }
+            index += 1;
             continue;
         }
         if byte == b'{' {
-            depth += 1;
+            brace_depth += 1;
+            prefix_chain = 0;
+        } else if byte == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            prefix_chain = 0;
+        } else if !byte.is_ascii_whitespace() {
+            prefix_chain = 0;
         }
-        if depth > 128 {
+        if brace_depth + env_depth + delim_depth + prefix_chain > 128 {
             return Err(Error::ResourceLimit(
                 "Formula nesting exceeds 128 levels".into(),
             ));
         }
-        if byte == b'}' {
-            depth = depth.saturating_sub(1);
-        }
+        index += 1;
     }
+    Ok(())
+}
+
+fn validate_and_build_fallback(
+    metrics: &HashMap<char, GlyphMetrics>,
+) -> Result<Arc<HashMap<char, FallbackGlyphMetrics>>, Error> {
     for metric in metrics.values() {
         finite(&[metric.width, metric.height, metric.depth])?;
         if metric.width < 0.0 || metric.height < 0.0 || metric.depth < 0.0 {
             return Err(Error::InvalidLayout("Negative fallback metrics".into()));
         }
     }
-    let ast = ratex_parser::parse(source).map_err(|e| {
-        if e.message == "Recursion limit exceeded"
-            || e.message.starts_with("Too many expansions")
-            || is_resource_limit(&e.message)
-        {
-            Error::ResourceLimit(e.to_string())
-        } else {
-            Error::Parse(e.to_string())
-        }
-    })?;
     let mut fallback: HashMap<_, _> = metrics
         .iter()
         .map(|(ch, m)| {
@@ -294,7 +318,38 @@ fn layout_inner(
             },
         );
     }
-    let fallback = Arc::new(fallback);
+    Ok(Arc::new(fallback))
+}
+
+fn layout_inner(
+    source: &str,
+    style: Style,
+    metrics: &HashMap<char, GlyphMetrics>,
+) -> Result<Scene, Error> {
+    let fallback = validate_and_build_fallback(metrics)?;
+    layout_with_fallback(source, style, metrics, fallback)
+}
+
+fn layout_with_fallback(
+    source: &str,
+    style: Style,
+    metrics: &HashMap<char, GlyphMetrics>,
+    fallback: Arc<HashMap<char, FallbackGlyphMetrics>>,
+) -> Result<Scene, Error> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(Error::ResourceLimit("Formula source exceeds 16 KiB".into()));
+    }
+    check_nesting_depth(source)?;
+    let ast = ratex_parser::parse(source).map_err(|e| {
+        if e.message == "Recursion limit exceeded"
+            || e.message.starts_with("Too many expansions")
+            || is_resource_limit(&e.message)
+        {
+            Error::ResourceLimit(e.to_string())
+        } else {
+            Error::Parse(e.to_string())
+        }
+    })?;
     let options = LayoutOptions::default().with_style(match style {
         Style::Display => MathStyle::Display,
         Style::Text => MathStyle::Text,
@@ -470,6 +525,7 @@ fn layout_inner(
 #[derive(Default)]
 pub struct Engine {
     metrics: HashMap<char, GlyphMetrics>,
+    fallback: Option<Arc<HashMap<char, FallbackGlyphMetrics>>>,
     cache: VecDeque<(String, Style, Arc<Scene>, usize)>,
     cached_bytes: usize,
 }
@@ -493,6 +549,7 @@ impl Engine {
             }
         }
         if changed {
+            self.fallback = None;
             self.cache.clear();
             self.cached_bytes = 0;
         }
@@ -509,7 +566,27 @@ impl Engine {
             self.cache.push_back(entry);
             return Ok(scene);
         }
-        let scene = Arc::new(layout(source, style, &self.metrics)?);
+        let fallback = match &self.fallback {
+            Some(cached) => Arc::clone(cached),
+            None => {
+                let built = validate_and_build_fallback(&self.metrics)?;
+                self.fallback = Some(Arc::clone(&built));
+                built
+            }
+        };
+        let scene = Arc::new(
+            catch_unwind(AssertUnwindSafe(|| {
+                layout_with_fallback(source, style, &self.metrics, fallback)
+            }))
+            .unwrap_or_else(|panic| {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "Formula engine panicked".into());
+                Err(Error::Panic(message))
+            })?,
+        );
         let bytes = source.len()
             + scene.items.len() * std::mem::size_of::<Item>()
             + scene.missing_metrics.len() * 4
@@ -561,5 +638,25 @@ mod error_tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn deep_non_brace_latex_nesting_is_rejected_without_stack_overflow() {
+        let nested_sqrt = format!("{}x", "\\sqrt ".repeat(140));
+        assert!(matches!(
+            layout(&nested_sqrt, Style::Display, &HashMap::new()),
+            Err(Error::ResourceLimit(_))
+        ));
+        let nested_begin = format!(
+            "{}x{}",
+            "\\begin{matrix}".repeat(130),
+            "\\end{matrix}".repeat(130)
+        );
+        assert!(matches!(
+            layout(&nested_begin, Style::Display, &HashMap::new()),
+            Err(Error::ResourceLimit(_))
+        ));
+        let sequential = (0..150).map(|_| "\\sqrt{x}").collect::<Vec<_>>().join("+");
+        assert!(layout(&sequential, Style::Display, &HashMap::new()).is_ok());
     }
 }

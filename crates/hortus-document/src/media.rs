@@ -62,7 +62,30 @@ impl Table {
                 Event::Start(Tag::TableCell) if table.is_some() => {
                     // 单元格两侧的空格只是源码排版，带进显示会让居中、右对齐偏一格
                     let source = text[span].trim_matches([' ', '\t']);
-                    let content = reading::inline(source);
+                    let content = if source.contains([
+                        '*', '_', '`', '$', '[', ']', '~', '=', '\\', '<', '>', '|', '!', '&', '%',
+                        '#', ':', '^', '\n', '\r',
+                    ]) {
+                        reading::inline(source)
+                    } else {
+                        let utf16_len = source.encode_utf16().count();
+                        let runs = if utf16_len > 0 {
+                            vec![reading::Run {
+                                display: 0..utf16_len,
+                                source: 0..utf16_len,
+                                mask: 0,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        reading::Content {
+                            text: source.to_owned(),
+                            runs,
+                            math: Vec::new(),
+                            media: Vec::new(),
+                            diagram: false,
+                        }
+                    };
                     row.push(Cell {
                         source: source.into(),
                         text: content.text,
@@ -91,6 +114,8 @@ impl Table {
         let longest = fonts.measure(&"汉".repeat(12), size, 400).width + 20.0;
         let mut widths = vec![minimum; self.alignments.len()];
         let mut floors = vec![minimum; self.alignments.len()];
+        let mut cjk_cache = std::collections::HashMap::<(char, u64, u16), f64>::new();
+        let size_bits = size.to_bits();
         for (row_index, row) in self.rows.iter().enumerate() {
             for (column, cell) in row.iter().enumerate().take(widths.len()) {
                 // 与正文共用类别，测量时保留单元格内的字重变化。
@@ -110,8 +135,17 @@ impl Table {
                     }
                     measured += fonts.measure(&value, size, weight).width;
                     for word in words(&value) {
-                        let word = fonts.measure(word, size, weight).width + 20.0;
-                        floors[column] = floors[column].max(word.min(longest));
+                        let mut chars = word.chars();
+                        let width = if let (Some(ch), None) = (chars.next(), chars.next())
+                            && is_cjk(ch)
+                        {
+                            *cjk_cache
+                                .entry((ch, size_bits, weight))
+                                .or_insert_with(|| fonts.measure(word, size, weight).width + 20.0)
+                        } else {
+                            fonts.measure(word, size, weight).width + 20.0
+                        };
+                        floors[column] = floors[column].max(width.min(longest));
                     }
                 }
                 widths[column] = widths[column].max(measured + 20.0);
@@ -484,83 +518,129 @@ pub fn source_width(text: &str) -> usize {
 }
 
 pub fn align_table(text: &str, caret: usize) -> Option<Patch> {
-    let mut cache = reading::Cache::default();
-    let model = cache.model(text, false);
-    let units: Vec<u16> = text.encode_utf16().collect();
-    for block in model.blocks {
-        for media in &block.content.media {
-            let Kind::Table(table) = &media.kind else {
-                continue;
-            };
-            let mut source =
-                block.source.start + media.source.start..block.source.start + media.source.end;
-            let line_start = units[..source.start]
-                .iter()
-                .rposition(|unit| *unit == 10)
-                .map_or(0, |index| index + 1);
-            let prefix = String::from_utf16_lossy(&units[line_start..source.start]);
-            // 解析器的范围从首个单元格开始；补回每行的缩进或引用前缀。
-            if !prefix.chars().all(|c| matches!(c, ' ' | '\t' | '>')) {
-                continue;
-            }
-            source.start = line_start;
-            if !source.contains(&caret) {
-                continue;
-            }
-            let original = String::from_utf16_lossy(&units[source.clone()]);
-            let lines = original
-                .lines()
-                .map(|line| line.strip_prefix(&prefix).map(source_columns))
-                .collect::<Option<Vec<_>>>()?;
-            let mut widths = vec![3usize; table.alignments.len()];
-            for (row, cells) in lines.iter().enumerate() {
-                if row == 1 {
-                    continue;
-                }
-                for (column, cell) in cells.iter().enumerate().take(widths.len()) {
-                    widths[column] = widths[column].max(source_width(cell));
-                }
-            }
-            let ending = if original.contains("\r\n") {
-                "\r\n"
-            } else {
-                "\n"
-            };
-            let mut replacement = String::new();
-            for (row, cells) in lines.iter().enumerate() {
-                if row > 0 {
-                    replacement.push_str(ending);
-                }
-                replacement.push_str(&prefix);
-                replacement.push('|');
-                for (column, width) in widths.iter().enumerate() {
-                    let cell = cells.get(column).copied().unwrap_or("");
-                    replacement.push(' ');
-                    if row == 1 {
-                        let align = table.alignments[column];
-                        replacement.push(if align == Align::Center { ':' } else { '-' });
-                        replacement.push_str(&"-".repeat(width - 2));
-                        replacement.push(if align != Align::Left { ':' } else { '-' });
-                    } else {
-                        replacement.push_str(cell);
-                        replacement.push_str(&" ".repeat(width.saturating_sub(source_width(cell))));
-                    }
-                    replacement.push_str(" |");
-                }
-                for cell in cells.iter().skip(widths.len()) {
-                    replacement.push(' ');
-                    replacement.push_str(cell);
-                    replacement.push_str(" |");
-                }
-            }
-            if original.ends_with('\n') {
-                replacement.push_str(ending);
-            }
-            return (replacement != original).then_some(Patch {
-                source,
-                replacement,
-            });
+    let caret_byte = utf16_to_byte(text, caret);
+    let line_ranges: Vec<(usize, usize)> = {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for chunk in text.split_inclusive('\n') {
+            let end = start + chunk.len();
+            out.push((start, end));
+            start = end;
+        }
+        if start < text.len() || out.is_empty() {
+            out.push((start, text.len()));
+        }
+        out
+    };
+    let current = line_ranges
+        .iter()
+        .position(|&(start, end)| caret_byte >= start && (caret_byte < end || end == text.len()))?;
+    let line_text = |index: usize| {
+        let (s, e) = line_ranges[index];
+        text[s..e].trim_end_matches(['\r', '\n'])
+    };
+    let is_table_line = |index: usize| {
+        let raw = line_text(index);
+        let stripped = raw.trim_start_matches([' ', '\t', '>']);
+        !stripped.trim().is_empty() && stripped.contains('|')
+    };
+    if !is_table_line(current) {
+        return None;
+    }
+    let mut first = current;
+    while first > 0 && is_table_line(first - 1) {
+        first -= 1;
+    }
+    let mut last = current;
+    while last + 1 < line_ranges.len() && is_table_line(last + 1) {
+        last += 1;
+    }
+    let region_start = line_ranges[first].0;
+    let region_end = line_ranges[last].1;
+    let region = &text[region_start..region_end];
+    let first_line = line_text(first);
+    let prefix_len = first_line
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'>'))
+        .count();
+    let prefix = &first_line[..prefix_len];
+    let unprefixed = region
+        .split_inclusive('\n')
+        .map(|chunk| chunk.strip_prefix(prefix))
+        .collect::<Option<Vec<_>>>()?
+        .concat();
+    let (_, table) = Table::parse(&unprefixed)?;
+    let source_start_utf16 = text[..region_start].encode_utf16().count();
+    let source_len_utf16 = region.encode_utf16().count();
+    let source = source_start_utf16..source_start_utf16 + source_len_utf16;
+    if !source.contains(&caret) {
+        return None;
+    }
+    let original = region;
+    let lines = original
+        .lines()
+        .map(|line| line.strip_prefix(prefix).map(source_columns))
+        .collect::<Option<Vec<_>>>()?;
+    if lines.len() < 2 {
+        return None;
+    }
+    let mut widths = vec![3usize; table.alignments.len()];
+    for (row, cells) in lines.iter().enumerate() {
+        if row == 1 {
+            continue;
+        }
+        for (column, cell) in cells.iter().enumerate().take(widths.len()) {
+            widths[column] = widths[column].max(source_width(cell));
         }
     }
-    None
+    let ending = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut replacement = String::new();
+    for (row, cells) in lines.iter().enumerate() {
+        if row > 0 {
+            replacement.push_str(ending);
+        }
+        replacement.push_str(prefix);
+        replacement.push('|');
+        for (column, width) in widths.iter().enumerate() {
+            let cell = cells.get(column).copied().unwrap_or("");
+            replacement.push(' ');
+            if row == 1 {
+                let align = table.alignments[column];
+                replacement.push(if align == Align::Center { ':' } else { '-' });
+                replacement.push_str(&"-".repeat(width - 2));
+                replacement.push(if align != Align::Left { ':' } else { '-' });
+            } else {
+                replacement.push_str(cell);
+                replacement.push_str(&" ".repeat(width.saturating_sub(source_width(cell))));
+            }
+            replacement.push_str(" |");
+        }
+        for cell in cells.iter().skip(widths.len()) {
+            replacement.push(' ');
+            replacement.push_str(cell);
+            replacement.push_str(" |");
+        }
+    }
+    if original.ends_with('\n') {
+        replacement.push_str(ending);
+    }
+    (replacement != original).then_some(Patch {
+        source,
+        replacement,
+    })
+}
+
+fn utf16_to_byte(text: &str, units: usize) -> usize {
+    let mut seen = 0usize;
+    for (index, ch) in text.char_indices() {
+        if seen >= units {
+            return index;
+        }
+        seen += ch.len_utf16();
+    }
+    text.len()
 }

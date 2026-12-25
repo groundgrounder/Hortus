@@ -47,7 +47,7 @@ struct Note {
     title_folded: PreFolded,
     path_folded: PreFolded,
     file_name_folded: PreFolded,
-    file_name_offset: usize,
+    file_name_range: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -180,7 +180,8 @@ impl SearchIndex {
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or(&path);
-        let file_name_offset = path.len() - file_name_slice.len();
+        let start = file_name_slice.as_ptr() as usize - path.as_ptr() as usize;
+        let file_name_range = start..start + file_name_slice.len();
         let title_folded = pre_fold(&title);
         let path_folded = pre_fold(&path);
         let file_name_folded = pre_fold(file_name_slice);
@@ -193,7 +194,7 @@ impl SearchIndex {
                 title_folded,
                 path_folded,
                 file_name_folded,
-                file_name_offset,
+                file_name_range,
             },
         );
     }
@@ -240,7 +241,9 @@ impl SearchIndex {
                 );
                 let path_match =
                     fuzzy_match_folded(path, &note.path_folded, &query_chars, &mut found_scratch);
-                let file_name = &path[note.file_name_offset..];
+                let file_name = path
+                    .get(note.file_name_range.clone())
+                    .unwrap_or(path.as_str());
                 let file_name_match = fuzzy_match_folded(
                     file_name,
                     &note.file_name_folded,
@@ -296,6 +299,19 @@ impl SearchIndex {
         max_matches_per_note: usize,
         cancelled: Option<&AtomicBool>,
     ) -> Option<Vec<FullTextResult>> {
+        self.search_cancelled_limit(query, max_matches_per_note, None, cancelled)
+    }
+
+    pub fn search_cancelled_limit(
+        &self,
+        query: &str,
+        max_matches_per_note: usize,
+        max_notes: Option<usize>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Option<Vec<FullTextResult>> {
+        if max_notes == Some(0) {
+            return (!is_cancelled(cancelled)).then_some(vec![]);
+        }
         let Some(pattern) = CompiledPattern::new(query) else {
             return Some(vec![]);
         };
@@ -368,6 +384,9 @@ impl SearchIndex {
                     count,
                     matches,
                 });
+                if max_notes.is_some_and(|limit| results.len() >= limit) {
+                    break;
+                }
             }
         }
         Some(results)
@@ -382,7 +401,38 @@ fn file_name(path: &str) -> String {
         .to_owned()
 }
 
+fn skip_frontmatter(text: &str) -> &str {
+    let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let rest = &text[start..];
+    let Some(first_end) = rest.find('\n') else {
+        return text;
+    };
+    if rest[..first_end].trim_end() != "---" {
+        return text;
+    }
+    let mut offset = first_end + 1;
+    while offset < rest.len() {
+        let line_end = rest[offset..]
+            .find('\n')
+            .map_or(rest.len(), |pos| offset + pos);
+        let trimmed = rest[offset..line_end].trim_end();
+        if trimmed == "---" || trimmed == "..." {
+            return if line_end < rest.len() {
+                &rest[line_end + 1..]
+            } else {
+                ""
+            };
+        }
+        if line_end == rest.len() {
+            break;
+        }
+        offset = line_end + 1;
+    }
+    text
+}
+
 fn first_heading(text: &str) -> Option<String> {
+    let text = skip_frontmatter(text);
     let mut fence: Option<(u8, usize)> = None;
     for line in text.lines() {
         let trimmed = line.trim_start();
@@ -579,18 +629,7 @@ fn build_text_matches(
     if spans.is_empty() {
         return Some((count, vec![]));
     }
-    let mut graphemes = Vec::new();
-    let mut next_cancel_check = CANCEL_CHECK_BYTES;
-    for (offset, _) in UnicodeSegmentation::grapheme_indices(text, true) {
-        if offset >= next_cancel_check {
-            if is_cancelled(cancelled) {
-                return None;
-            }
-            next_cancel_check = offset.saturating_add(CANCEL_CHECK_BYTES);
-        }
-        graphemes.push(offset);
-    }
-    graphemes.push(text.len());
+    const CONTEXT_GRAPHEMES: usize = 30;
     let mut last_byte = 0usize;
     let mut last_utf16 = 0usize;
     let mut utf16_at = |byte: usize| -> usize {
@@ -609,26 +648,69 @@ fn build_text_matches(
             if index % 16 == 0 && is_cancelled(cancelled) {
                 return None;
             }
-            let start_index = graphemes
-                .partition_point(|offset| *offset <= span.start)
-                .saturating_sub(1)
-                .saturating_sub(30);
-            let end_index = (graphemes.partition_point(|offset| *offset < span.end) + 30)
-                .min(graphemes.len() - 1);
-            let snippet_start = graphemes[start_index];
-            let snippet_end = graphemes[end_index];
-            let snippet_start_utf16 = utf16_at(snippet_start) as u32;
-            let start_utf16 = utf16_at(span.start) as u32;
-            let end_utf16 = utf16_at(span.end) as u32;
+            let snippet_start = local_grapheme_back(text, span.start, CONTEXT_GRAPHEMES);
+            let snippet_end = local_grapheme_forward(text, span.end, CONTEXT_GRAPHEMES);
+            let start_utf16 = utf16_at(span.start);
+            let end_utf16 = utf16_at(span.end);
+            let snippet_start_utf16 =
+                start_utf16.saturating_sub(text[snippet_start..span.start].encode_utf16().count());
             Some(TextMatch {
-                start: start_utf16,
-                length: end_utf16 - start_utf16,
+                start: start_utf16 as u32,
+                length: (end_utf16 - start_utf16) as u32,
                 snippet: text[snippet_start..snippet_end].to_owned(),
-                snippet_start: snippet_start_utf16,
+                snippet_start: snippet_start_utf16 as u32,
             })
         })
         .collect::<Option<Vec<_>>>()?;
     (!is_cancelled(cancelled)).then_some((count, matches))
+}
+
+fn local_grapheme_back(text: &str, boundary: usize, count: usize) -> usize {
+    if boundary == 0 {
+        return 0;
+    }
+    let mut window = 256usize;
+    loop {
+        let low = text.floor_char_boundary(boundary.saturating_sub(window));
+        // Grapheme clusters can span code points; only count boundaries once we reach BOF or have enough margin.
+        let starts: Vec<usize> = UnicodeSegmentation::grapheme_indices(&text[low..boundary], true)
+            .map(|(offset, _)| low + offset)
+            .collect();
+        if low == 0 || starts.len() > count {
+            if starts.len() <= count {
+                return low;
+            }
+            return starts[starts.len() - count];
+        }
+        window = window.saturating_mul(2);
+    }
+}
+
+fn local_grapheme_forward(text: &str, boundary: usize, count: usize) -> usize {
+    if boundary >= text.len() {
+        return text.len();
+    }
+    let mut window = 256usize;
+    loop {
+        let high = text.ceil_char_boundary(boundary.saturating_add(window).min(text.len()));
+        let mut iter = UnicodeSegmentation::grapheme_indices(&text[boundary..high], true);
+        let mut result = None;
+        for (seen, (offset, _)) in iter.by_ref().enumerate() {
+            if seen == count {
+                result = Some(boundary + offset);
+                break;
+            }
+        }
+        if let Some(end) = result
+            && (end < high || high == text.len())
+        {
+            return end;
+        }
+        if high == text.len() {
+            return text.len();
+        }
+        window = window.saturating_mul(2);
+    }
 }
 
 fn fuzzy_match_folded(
@@ -886,5 +968,17 @@ mod tests {
                 .encode_utf16()
                 .count() as u32
         );
+    }
+
+    #[test]
+    fn quick_open_trailing_slash_cjk_path_never_panics_and_first_heading_skips_frontmatter() {
+        let mut index = SearchIndex::new();
+        index.upsert(
+            "目录/中文笔记/",
+            "---\n# not-a-title\ntags: [a]\n---\n# Real Title\n",
+        );
+        let results = index.quick_open("中文", 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Real Title");
     }
 }

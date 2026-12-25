@@ -245,6 +245,10 @@ fn mask_blocks(
 
 fn mask_inline(text: &str, ignored: &mut [bool]) {
     let mut index = 0;
+    let mut no_comment_end = false;
+    let mut no_percent_end = false;
+    let mut no_block_math_end = false;
+    let mut inline_math_dead_until = 0usize;
     while index < text.len() {
         if ignored[index] {
             index += next_char_len(text, index);
@@ -261,23 +265,49 @@ fn mask_inline(text: &str, ignored: &mut [bool]) {
             continue;
         }
         if text[index..].starts_with("<!--") {
-            let end = text[index + 4..].find("-->").map_or_else(
-                || line_end(text, index),
-                |position| index + 4 + position + 3,
-            );
-            let end = end.max(index + 4);
+            let fence_boundary = ignored[index + 4..]
+                .iter()
+                .position(|&flag| flag)
+                .map_or(text.len(), |offset| index + 4 + offset);
+            let end = if no_comment_end {
+                line_end(text, index)
+            } else {
+                match text[index + 4..fence_boundary].find("-->") {
+                    Some(position) => index + 4 + position + 3,
+                    None => {
+                        if fence_boundary == text.len() {
+                            no_comment_end = true;
+                        }
+                        line_end(text, index)
+                    }
+                }
+            };
+            let end = end.max(index + 4).min(text.len());
             mark(ignored, index..end);
             index = end;
             continue;
         }
         if text[index..].starts_with("%%") {
-            let end = text[index + 2..].find("%%").map_or_else(
-                || line_end(text, index),
-                |position| index + 2 + position + 2,
-            );
-            let end = end.max(index + 2);
+            let fence_boundary = ignored[index + 2..]
+                .iter()
+                .position(|&flag| flag)
+                .map_or(text.len(), |offset| index + 2 + offset);
+            let end = if no_percent_end {
+                line_end(text, index)
+            } else {
+                match text[index + 2..fence_boundary].find("%%") {
+                    Some(position) => index + 2 + position + 2,
+                    None => {
+                        if fence_boundary == text.len() {
+                            no_percent_end = true;
+                        }
+                        line_end(text, index)
+                    }
+                }
+            };
+            let end = end.max(index + 2).min(text.len());
             mark(ignored, index..end);
-            index = end.max(index + 2);
+            index = end;
             continue;
         }
         if character == '`' {
@@ -293,24 +323,36 @@ fn mask_inline(text: &str, ignored: &mut [bool]) {
             continue;
         }
         if text[index..].starts_with("$$") {
-            let end = text[index + 2..].find("$$").map_or_else(
-                || line_end(text, index),
-                |position| index + 2 + position + 2,
-            );
-            let end = end.max(index + 2);
+            let end = if no_block_math_end {
+                text.len()
+            } else {
+                match text[index + 2..].find("$$") {
+                    Some(position) => index + 2 + position + 2,
+                    None => {
+                        no_block_math_end = true;
+                        text.len()
+                    }
+                }
+            };
+            let end = end.max(index + 2).min(text.len());
             mark(ignored, index..end);
             index = end;
             continue;
         }
         if character == '$' {
-            index = mask_inline_math(text, index, ignored);
+            index = mask_inline_math(text, index, ignored, &mut inline_math_dead_until);
             continue;
         }
         index += character.len_utf8();
     }
 }
 
-fn mask_inline_math(text: &str, index: usize, ignored: &mut [bool]) -> usize {
+fn mask_inline_math(
+    text: &str,
+    index: usize,
+    ignored: &mut [bool],
+    dead_until: &mut usize,
+) -> usize {
     let Some(next) = text[index + 1..].chars().next() else {
         return index + 1;
     };
@@ -318,6 +360,9 @@ fn mask_inline_math(text: &str, index: usize, ignored: &mut [bool]) -> usize {
         return index + 1;
     }
     let end = line_end(text, index);
+    if end <= *dead_until {
+        return index + 1;
+    }
     let mut cursor = index + 1;
     while cursor < end {
         if text[cursor..].starts_with('$') && !text[cursor..].starts_with("$$") {
@@ -329,6 +374,8 @@ fn mask_inline_math(text: &str, index: usize, ignored: &mut [bool]) -> usize {
         }
         cursor += next_char_len(text, cursor);
     }
+    // No valid closing `$` on the remainder of this line; avoid rescanning it for later `$`.
+    *dead_until = end;
     index + 1
 }
 
@@ -383,15 +430,22 @@ fn escaped_link_end(text: &str, index: usize, limit: usize) -> Option<usize> {
 fn scan_links(text: &str, ignored: &[bool], body_start: usize, lines: &Lines) -> Vec<Link> {
     let mut links = Vec::new();
     let mut index = body_start.min(text.len());
+    let mut no_close_until = 0usize;
     while index + 1 < text.len() {
         if ignored.get(index).copied().unwrap_or(false) {
             index += next_char_len(text, index);
             continue;
         }
         if text.as_bytes()[index] == b'\\' {
-            if let Some(end) = escaped_link_end(text, index, text.len()) {
+            let limit = line_end(text, index);
+            if limit > no_close_until
+                && let Some(end) = escaped_link_end(text, index, limit)
+            {
                 index = end;
             } else {
+                if text[index..].starts_with("\\[[") || text[index..].starts_with("\\![[") {
+                    no_close_until = no_close_until.max(limit);
+                }
                 index += 1;
                 if index < text.len() {
                     index += next_char_len(text, index);
@@ -400,12 +454,16 @@ fn scan_links(text: &str, ignored: &[bool], body_start: usize, lines: &Lines) ->
             continue;
         }
         let embed = text[index..].starts_with("![[");
-        if (embed || text[index..].starts_with("[["))
-            && let Some(link) = parse_link_at(text, index, embed, false, lines)
-        {
-            index = link.end;
-            links.push(link);
-            continue;
+        if embed || text[index..].starts_with("[[") {
+            let limit = line_end(text, index);
+            if limit > no_close_until {
+                if let Some(link) = parse_link_at(text, index, embed, false, lines) {
+                    index = link.end;
+                    links.push(link);
+                    continue;
+                }
+                no_close_until = limit;
+            }
         }
         index += next_char_len(text, index);
     }
@@ -563,7 +621,15 @@ fn parse_link_at(
         return None;
     }
     let (before_alias, alias) = match content.find('|') {
-        Some(position) => (&content[..position], Some(content[position + 1..].trim())),
+        Some(position) => {
+            let raw_before = &content[..position];
+            // Inside Markdown tables, `[[Target\|Alias]]` escapes the pipe delimiter.
+            let stripped = raw_before
+                .strip_suffix('\\')
+                .filter(|head| head.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0)
+                .unwrap_or(raw_before);
+            (stripped, Some(content[position + 1..].trim()))
+        }
         None => (content, None),
     };
     let alias = alias.filter(|value| !value.is_empty()).map(str::to_owned);
@@ -616,6 +682,12 @@ fn scan_tags(text: &str, ignored: &[bool], body_start: usize, lines: &Lines, tag
         if index > 0 {
             let previous = text[..index].chars().next_back().unwrap_or(' ');
             if previous.is_alphanumeric() || matches!(previous, '_' | '/' | '\\') {
+                index += 1;
+                continue;
+            }
+            // Skip standard Markdown anchor links like `[text](#anchor)`.
+            let before = text[..index].trim_end_matches([' ', '\t']);
+            if before.ends_with("](") || before.ends_with("](<") {
                 index += 1;
                 continue;
             }
@@ -822,5 +894,43 @@ mod tests {
         assert_eq!(note.links.len(), 1);
         assert_eq!(note.links[0].raw_target, "Kept");
         assert!(note.links[0].in_diagram);
+    }
+
+    #[test]
+    fn handles_unclosed_markers_linearly_and_fixes_anchor_table_and_frontmatter_tags() {
+        let evil = format!(
+            "{}\n{}\n{}",
+            "<!-- unclosed ".repeat(400),
+            "$a ".repeat(2000),
+            "[[open ".repeat(2000),
+        );
+        let started = std::time::Instant::now();
+        let _ = parse_note(&evil);
+        assert!(started.elapsed().as_secs() < 2);
+
+        let unclosed_math = parse_note("$$\n[[Hidden]] #hidden\n");
+        assert!(unclosed_math.links.is_empty());
+        assert!(unclosed_math.tags.is_empty());
+
+        let anchor = parse_note("[jump](#section) and #real\n");
+        assert_eq!(
+            anchor
+                .tags
+                .iter()
+                .map(|t| t.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["real"]
+        );
+
+        let table_link = parse_note("| [[Alpha\\|Shown]] |\n");
+        assert_eq!(table_link.links.len(), 1);
+        assert_eq!(table_link.links[0].raw_target, "Alpha");
+        assert_eq!(table_link.links[0].alias.as_deref(), Some("Shown"));
+
+        let fm = parse_note("---\ntags:\n  - 'quoted' # comment\n  - \"second\"\n---\nbody");
+        assert_eq!(
+            fm.tags.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(),
+            vec!["quoted", "second"]
+        );
     }
 }

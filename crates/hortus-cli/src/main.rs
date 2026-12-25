@@ -125,6 +125,14 @@ fn arguments() -> Result<Command, String> {
         }
         other => return Err(format!("unknown command {other}")),
     }
+    let args_vec: Vec<String> = args.collect();
+    if args_vec
+        .iter()
+        .any(|argument| argument == "--help" || argument == "-h")
+    {
+        return Ok(Command::Usage);
+    }
+    let mut args = args_vec.into_iter();
     let input = args.next().filter(|s| !s.starts_with('-')).ok_or(USAGE)?;
     let mut out = None;
     let mut metrics = None;
@@ -150,7 +158,13 @@ fn arguments() -> Result<Command, String> {
                     return Err("--block is 1-based".into());
                 }
             }
-            "--width" => options.width = value.parse().map_err(|_| "--width must be a number")?,
+            "--width" => {
+                let width: f64 = value.parse().map_err(|_| "--width must be a number")?;
+                if !width.is_finite() || width <= 0.0 {
+                    return Err("--width must be a finite positive number".into());
+                }
+                options.width = width;
+            }
             "--theme" => {
                 options.theme = match value.as_str() {
                     "light" => Theme::Light,

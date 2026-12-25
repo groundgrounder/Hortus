@@ -115,9 +115,13 @@ pub struct ImageResolver {
     index: Mutex<Option<(PathBuf, SharedIndex)>>,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 impl ImageResolver {
     fn index(&self, root: &Path) -> SharedIndex {
-        let mut local = self.index.lock().unwrap();
+        let mut local = lock(&self.index);
         if let Some((cached_root, index)) = &*local
             && cached_root == root
         {
@@ -125,10 +129,7 @@ impl ImageResolver {
         }
         static ROOTS: OnceLock<Mutex<RootCache>> = OnceLock::new();
         let index = {
-            let mut cache = ROOTS
-                .get_or_init(|| Mutex::new(VecDeque::new()))
-                .lock()
-                .unwrap();
+            let mut cache = lock(ROOTS.get_or_init(|| Mutex::new(VecDeque::new())));
             let existing = cache
                 .iter()
                 .position(|(path, _)| path == root)
@@ -145,7 +146,7 @@ impl ImageResolver {
             index
         };
         {
-            let mut cached = index.lock().unwrap();
+            let mut cached = lock(&index);
             if !cached.current(root) {
                 cached.rebuild(root);
             }
@@ -155,11 +156,9 @@ impl ImageResolver {
     }
 
     pub fn stats(&self) -> AttachmentStats {
-        self.index
-            .lock()
-            .unwrap()
+        lock(&self.index)
             .as_ref()
-            .map(|(_, index)| index.lock().unwrap().stats)
+            .map(|(_, index)| lock(index).stats)
             .unwrap_or_default()
     }
 
@@ -230,7 +229,7 @@ impl ImageResolver {
             return direct;
         };
         let shared = self.index(&root);
-        let index = shared.lock().unwrap();
+        let index = lock(&shared);
         let Some(paths) = index.files.get(name) else {
             return direct;
         };
