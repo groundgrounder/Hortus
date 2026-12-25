@@ -16,6 +16,7 @@ use crate::platform::style::{
     ThemeContext, apply_source_styles_diff_timed, create_edit_tag_table, create_tag_table_for_mode,
 };
 use crate::render::math::MathRenderService;
+use crate::test_support::pump_until_ms as pump_until;
 use gtk4::cairo;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -1251,7 +1252,30 @@ fn live_preview_blocks_10_standalone_embed_cards_lifecycle_theme_resize_and_zero
                 window.set_default_size(width, 920);
                 host.sync_margins_for_width(width);
                 window.queue_resize();
-                pump_gtk(80);
+                let mut settled_view_width = -1;
+                let mut settled_rounds = 0;
+                assert!(
+                    pump_until(3000, || {
+                        if window.width() != width || host.width() != width {
+                            settled_view_width = -1;
+                            settled_rounds = 0;
+                            return false;
+                        }
+                        let vw = view.width();
+                        if vw <= 0 {
+                            return false;
+                        }
+                        if vw == settled_view_width {
+                            settled_rounds += 1;
+                            settled_rounds >= 2
+                        } else {
+                            settled_view_width = vw;
+                            settled_rounds = 0;
+                            false
+                        }
+                    }),
+                    "window/view geometry should converge to target width {width}"
+                );
                 blocks.reposition_now();
                 pump_gtk(40);
                 let vw = view.width();

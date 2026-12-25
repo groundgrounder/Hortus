@@ -202,6 +202,15 @@ impl SettingsDialog {
     }
 
     #[cfg(test)]
+    pub(crate) fn save_buttons_sensitive_for_test(&self) -> [bool; 3] {
+        [
+            self.inner.save_buttons[0].is_sensitive(),
+            self.inner.save_buttons[1].is_sensitive(),
+            self.inner.save_buttons[2].is_sensitive(),
+        ]
+    }
+
+    #[cfg(test)]
     pub(crate) fn config_loaded_for_test(&self) -> bool {
         !self.inner.state.borrow().digest.is_empty()
     }

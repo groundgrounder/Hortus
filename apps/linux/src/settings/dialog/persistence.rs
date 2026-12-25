@@ -5,7 +5,7 @@
 //! 设置对话框配置读写、应用、保存校验与外部修改冲突弹窗。
 
 use super::external_editor::{ExternalEditorRows, external_editor_error_key};
-use super::{SettingsDialog, SettingsInner};
+use super::{SavePayloadSignature, SettingsDialog, SettingsInner};
 use crate::i18n::{Key, fmt1, tr};
 use crate::services::config_service::{
     FONT_SIZE_MAX, FONT_SIZE_MIN, api_profile_to_info, editor_config_info, load_editable_config,
@@ -18,22 +18,89 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_config::{
-    AgentProfile, ApiAgentProfile, EditableConfig, EditableConfigInput, Settings, ViewMode,
-    validate_external_editor_config,
+    AgentProfile, AgentProxyConfig, ApiAgentProfile, EditableConfig, EditableConfigInput, Settings,
+    ViewMode, validate_external_editor_config,
 };
-use hortus_ffi::{EditableConfigInputInfo, StructuredAgentProfileInfo};
+use hortus_ffi::{EditableConfigFullInfo, EditableConfigInputInfo, StructuredAgentProfileInfo};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+fn editable_config_from_full_info(info: EditableConfigFullInfo) -> EditableConfig {
+    let agent_profiles = info
+        .agent_profiles
+        .into_iter()
+        .map(|profile| {
+            let StructuredAgentProfileInfo {
+                id,
+                name,
+                command,
+                args,
+                adapter,
+                home_mode,
+                env,
+                env_unset,
+                proxy_mode,
+                proxy_url,
+                proxy_profile,
+            } = profile;
+            let proxy = proxy_mode.map(|mode| AgentProxyConfig {
+                mode,
+                url: proxy_url,
+                profile: proxy_profile,
+            });
+            AgentProfile {
+                id,
+                name,
+                command,
+                args,
+                adapter,
+                home_mode,
+                env: env.into_iter().collect(),
+                env_unset,
+                proxy,
+            }
+        })
+        .collect();
+    EditableConfig {
+        config_path: info.config_path,
+        digest: info.digest,
+        settings: Settings {
+            font_size: info.font_size,
+            default_view: if info.default_view == "editing" {
+                ViewMode::Editing
+            } else {
+                ViewMode::Reading
+            },
+            body_font: info.body_font,
+            code_font: info.code_font,
+            terminal_font: info.terminal_font,
+        },
+        agent_configured: info.agent_configured,
+        agent_command: info.agent_command,
+        agent_args: info.agent_args,
+        agent_profiles,
+        agent_default_profile: info.agent_default_profile,
+        diagnostics: info.diagnostics,
+    }
+}
+
 impl SettingsDialog {
+    fn set_save_buttons_sensitive(inner: &Rc<SettingsInner>, sensitive: bool) {
+        for btn in &inner.save_buttons {
+            btn.set_sensitive(sensitive);
+        }
+    }
+
     pub(super) fn reload_config_async(inner: &Rc<SettingsInner>) {
         let weak = Rc::downgrade(inner);
         let (core, reload_gen) = {
             let mut st = inner.state.borrow_mut();
             st.reload_gen = st.reload_gen.wrapping_add(1);
+            st.pending_save_force_overwrite = None;
+            st.pending_digest_transitions.clear();
             (Arc::clone(&st.services.core), st.reload_gen)
         };
         glib::MainContext::default().spawn_local(async move {
@@ -280,11 +347,9 @@ impl SettingsDialog {
     }
 
     pub(super) fn save_config_impl(inner: &Rc<SettingsInner>, force_overwrite: bool) {
-        if inner.state.borrow().saving {
-            return;
-        }
+        let saving_in_flight = inner.state.borrow().saving;
         #[cfg(test)]
-        {
+        if !saving_in_flight {
             inner.state.borrow_mut().saved_and_closed = false;
         }
         let (input, cli_profiles, api_profiles, default_profile) = match Self::build_input(inner) {
@@ -305,10 +370,17 @@ impl SettingsDialog {
                     inner,
                     fmt1(Key::SettingsSaveFailedToast, validation_err.message),
                 );
+                if !saving_in_flight {
+                    Self::set_save_buttons_sensitive(inner, true);
+                }
                 return;
             }
         };
-        if inner.state.borrow().digest.is_empty() {
+        let digest = inner.state.borrow().digest.clone();
+        if digest.is_empty() {
+            if !saving_in_flight {
+                Self::set_save_buttons_sensitive(inner, true);
+            }
             return;
         }
         let editor = match validate_external_editor_config(&inner.editor.config()) {
@@ -317,14 +389,15 @@ impl SettingsDialog {
                 let message = tr(external_editor_error_key(error));
                 Self::show_inline_save_error(inner, &fmt1(Key::SettingsSaveFailedStatus, message));
                 Self::emit_toast(inner, fmt1(Key::SettingsSaveFailedToast, message));
+                if !saving_in_flight {
+                    Self::set_save_buttons_sensitive(inner, true);
+                }
                 return;
             }
         };
-        Self::clear_inline_save_error(inner);
         let kept_api_ids: BTreeSet<String> = api_profiles.iter().map(|p| p.id.clone()).collect();
-        let (services, expected_digest, deleted_api_ids, key_drafts, key_removals) = {
-            let mut st = inner.state.borrow_mut();
-            st.saving = true;
+        let (deleted_api_ids, key_drafts, key_removals) = {
+            let st = inner.state.borrow();
             let mut deleted: BTreeSet<String> = st
                 .initial_api_profile_ids
                 .difference(&kept_api_ids)
@@ -345,18 +418,40 @@ impl SettingsDialog {
                 .filter(|id| kept_api_ids.contains(*id))
                 .cloned()
                 .collect();
+            (deleted, drafts, removals)
+        };
+        let signature = SavePayloadSignature {
+            input: input.clone(),
+            cli_profiles: cli_profiles.clone(),
+            api_profiles: api_profiles.clone(),
+            default_profile: default_profile.clone(),
+            editor: editor.clone(),
+            deleted_api_ids: deleted_api_ids.clone(),
+            key_drafts: key_drafts.clone(),
+            key_removals: key_removals.clone(),
+            force_overwrite,
+        };
+        if saving_in_flight {
+            let mut st = inner.state.borrow_mut();
+            if !force_overwrite && st.in_flight_save_signature.as_ref() == Some(&signature) {
+                return;
+            }
+            let pending = st.pending_save_force_overwrite.get_or_insert(false);
+            *pending |= force_overwrite;
+            return;
+        }
+        Self::clear_inline_save_error(inner);
+        let (services, expected_digest) = {
+            let mut st = inner.state.borrow_mut();
+            st.saving = true;
+            st.in_flight_save_signature = Some(signature);
+            st.pending_save_force_overwrite = None;
             (
                 Arc::clone(&st.services),
-                if force_overwrite {
-                    None
-                } else {
-                    Some(st.digest.clone())
-                },
-                deleted,
-                drafts,
-                removals,
+                if force_overwrite { None } else { Some(digest) },
             )
         };
+        Self::set_save_buttons_sensitive(inner, false);
         let attempted_drafts = key_drafts.clone();
         let attempted_removal_ids: Vec<String> = key_removals.iter().cloned().collect();
         let kept_for_cleanup = kept_api_ids.clone();
@@ -394,12 +489,12 @@ impl SettingsDialog {
                     })
                     .collect();
                 let api_infos = api_profiles.iter().map(api_profile_to_info).collect();
-                svc.core.save_editable_config_with_all_profiles(
+                let saved = svc.core.save_editable_config_with_all_profiles(
                     input,
                     profiles,
                     api_infos,
                     default_profile,
-                    Some(editor_config_info(editor)),
+                    Some(editor_config_info(editor.clone())),
                     expected_digest,
                 )?;
                 let mut failed_deletes = BTreeSet::new();
@@ -424,11 +519,10 @@ impl SettingsDialog {
                     || !failed_removals.is_empty()
                     || !failed_drafts.is_empty();
                 svc.api_models_cache.retain_profiles(&kept_api_ids);
-                let (saved, saved_api, saved_editor) = load_editable_config(&svc.core)?;
                 Ok::<_, hortus_ffi::CoreError>((
-                    saved,
-                    saved_api,
-                    saved_editor,
+                    editable_config_from_full_info(saved),
+                    api_profiles,
+                    editor,
                     key_sync_failed,
                     failed_deletes,
                     failed_removals,
@@ -447,7 +541,6 @@ impl SettingsDialog {
                     .apply_saved_with_editor(saved, saved_api.clone(), editor.clone());
             }
             let Some(this) = weak.upgrade() else { return };
-            this.state.borrow_mut().saving = false;
             match res {
                 Ok((
                     saved,
@@ -458,8 +551,10 @@ impl SettingsDialog {
                     failed_removals,
                     failed_drafts,
                 )) => {
-                    let alert = {
+                    let (alert, next_pending, final_digest) = {
                         let mut st = this.state.borrow_mut();
+                        st.saving = false;
+                        st.in_flight_save_signature = None;
                         st.reload_gen = st.reload_gen.wrapping_add(1);
                         st.last_conflict = false;
                         st.pending_api_key_deletes = failed_deletes;
@@ -482,19 +577,36 @@ impl SettingsDialog {
                                 st.api_key_drafts.remove(id);
                             }
                         }
+                        st.initial_api_profile_ids =
+                            saved_api.iter().map(|p| p.id.clone()).collect();
+                        let mut final_digest = saved.digest.clone();
+                        let transitions = std::mem::take(&mut st.pending_digest_transitions);
+                        for (before, after) in transitions {
+                            if final_digest == before {
+                                final_digest = after;
+                            }
+                        }
+                        let next_pending = st.pending_save_force_overwrite.take();
                         #[cfg(test)]
-                        {
+                        if next_pending.is_none() {
                             st.saved_and_closed = !key_sync_failed;
                         }
                         let a = st.conflict_dialog.upgrade();
                         st.conflict_dialog.set(None);
-                        a
+                        (a, next_pending, final_digest)
                     };
                     if let Some(alert) = alert {
                         alert.force_close();
                     }
+                    if let Some(next_force) = next_pending {
+                        this.state.borrow_mut().digest = final_digest;
+                        Self::save_config_impl(&this, next_force);
+                        return;
+                    }
                     this.editor.load(&editor);
                     Self::apply_editable_config(&this, &saved, &saved_api, false, false);
+                    this.state.borrow_mut().digest = final_digest;
+                    Self::set_save_buttons_sensitive(&this, true);
                     if key_sync_failed {
                         let msg = tr(Key::SettingsApiKeySaveFailed);
                         Self::show_inline_save_error(&this, msg);
@@ -509,11 +621,27 @@ impl SettingsDialog {
                     }
                 }
                 Err(err) if err.to_string() == "config.externally_modified" => {
-                    this.state.borrow_mut().last_conflict = true;
+                    {
+                        let mut st = this.state.borrow_mut();
+                        st.saving = false;
+                        st.in_flight_save_signature = None;
+                        st.pending_save_force_overwrite = None;
+                        st.pending_digest_transitions.clear();
+                        st.last_conflict = true;
+                    }
+                    Self::set_save_buttons_sensitive(&this, true);
                     Self::show_inline_save_error(&this, tr(Key::SettingsConflictStatus));
                     Self::prompt_external_conflict(&this);
                 }
                 Err(err) => {
+                    {
+                        let mut st = this.state.borrow_mut();
+                        st.saving = false;
+                        st.in_flight_save_signature = None;
+                        st.pending_save_force_overwrite = None;
+                        st.pending_digest_transitions.clear();
+                    }
+                    Self::set_save_buttons_sensitive(&this, true);
                     let status = fmt1(Key::SettingsSaveFailedStatus, &err);
                     Self::show_inline_save_error(&this, &status);
                     Self::emit_toast(&this, fmt1(Key::SettingsSaveFailedToast, err));

@@ -32,7 +32,7 @@ use external_editor::ExternalEditorRows;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{ProbeOutcome, RuntimeError};
-use hortus_config::AgentProfile;
+use hortus_config::{AgentProfile, ApiAgentProfile, EditableConfigInput, ExternalEditorConfig};
 use hortus_ffi::{AgentProbeInfo, ApiRequestCancellation, DiscoveredProtocolAgentInfo};
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -68,6 +68,19 @@ impl SettingsPage {
     }
 }
 
+#[derive(PartialEq)]
+struct SavePayloadSignature {
+    input: EditableConfigInput,
+    cli_profiles: Vec<AgentProfile>,
+    api_profiles: Vec<ApiAgentProfile>,
+    default_profile: Option<String>,
+    editor: ExternalEditorConfig,
+    deleted_api_ids: Vec<String>,
+    key_drafts: BTreeMap<String, String>,
+    key_removals: BTreeSet<String>,
+    force_overwrite: bool,
+}
+
 struct SettingsState {
     services: Arc<AppServices>,
     login_path: Option<String>,
@@ -99,6 +112,9 @@ struct SettingsState {
     suppress_api_provider: bool,
     digest: String,
     saving: bool,
+    in_flight_save_signature: Option<SavePayloadSignature>,
+    pending_save_force_overwrite: Option<bool>,
+    pending_digest_transitions: Vec<(String, String)>,
     reload_gen: u64,
     discover_gen: u64,
     probe_gen: u64,
@@ -143,6 +159,7 @@ struct SettingsState {
 
 struct SettingsInner {
     dialog: adw::PreferencesDialog,
+    save_buttons: [gtk4::Button; 3],
     appearance_page: adw::PreferencesPage,
     terminal_page: adw::PreferencesPage,
     agent_page: adw::PreferencesPage,
@@ -315,6 +332,7 @@ impl SettingsDialog {
 
         let inner = Rc::new(SettingsInner {
             dialog,
+            save_buttons: save_buttons.clone(),
             appearance_page: app_widgets.page,
             terminal_page: term_widgets.page,
             agent_page: agent_widgets.page,
@@ -422,6 +440,9 @@ impl SettingsDialog {
                 suppress_api_provider: false,
                 digest: String::new(),
                 saving: false,
+                in_flight_save_signature: None,
+                pending_save_force_overwrite: None,
+                pending_digest_transitions: Vec::new(),
                 reload_gen: 0,
                 discover_gen: 0,
                 probe_gen: 0,
@@ -491,6 +512,8 @@ impl SettingsDialog {
                     st.pending_api_key_deletes.clear();
                     st.api_key_stored_cache.clear();
                     st.api_key_status_gen = st.api_key_status_gen.wrapping_add(1);
+                    st.pending_save_force_overwrite = None;
+                    st.pending_digest_transitions.clear();
                 }
                 Self::cancel_connection_test(&this);
                 Self::cancel_all_api_requests(&this, None);
@@ -528,11 +551,15 @@ impl SettingsDialog {
     }
 
     fn advance_digest_if_matching(inner: &Rc<SettingsInner>, digests: Option<(&str, &str)>) {
-        if let Some((before, after)) = digests {
-            let mut st = inner.state.borrow_mut();
-            if st.digest == before {
-                st.digest = after.to_string();
-            }
+        let Some((before, after)) = digests else {
+            return;
+        };
+        let mut st = inner.state.borrow_mut();
+        if st.saving {
+            st.pending_digest_transitions
+                .push((before.to_string(), after.to_string()));
+        } else if st.digest == before {
+            st.digest = after.to_string();
         }
     }
 
@@ -573,6 +600,8 @@ impl SettingsDialog {
             st.pending_api_key_deletes.clear();
             st.api_key_stored_cache.clear();
             st.api_key_status_gen = st.api_key_status_gen.wrapping_add(1);
+            st.pending_save_force_overwrite = None;
+            st.pending_digest_transitions.clear();
         }
         Self::cancel_connection_test(&self.inner);
         Self::cancel_all_api_requests(&self.inner, None);
@@ -590,6 +619,8 @@ impl SettingsDialog {
             st.pending_api_key_deletes.clear();
             st.api_key_stored_cache.clear();
             st.api_key_status_gen = st.api_key_status_gen.wrapping_add(1);
+            st.pending_save_force_overwrite = None;
+            st.pending_digest_transitions.clear();
         }
         Self::cancel_connection_test(&self.inner);
         Self::cancel_all_api_requests(&self.inner, None);

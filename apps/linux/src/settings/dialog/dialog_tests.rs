@@ -355,3 +355,158 @@ fn protocol_agent_profiles_discovery_non_overwrite_proxy_env_and_legacy_roundtri
         },
     );
 }
+
+#[test]
+fn duplicate_in_flight_save_is_ignored_and_save_buttons_toggle_sensitivity() {
+    crate::platform::style::run_on_gtk_test_thread(
+        "duplicate_in_flight_save_is_ignored_and_save_buttons_toggle_sensitivity",
+        || {
+            let tmp = tempfile::tempdir().unwrap();
+            let services = make_test_services(&tmp);
+            let dlg = SettingsDialog::new(
+                Arc::clone(&services),
+                None,
+                BTreeMap::new(),
+                ColorSchemeChoice::System,
+                Rc::new(|_| {}),
+                Rc::new(|_| None),
+                Rc::new(|| None),
+            );
+            assert!(
+                pump_until(2000, || dlg.config_loaded_for_test()),
+                "settings dialog should load initial config"
+            );
+            assert_eq!(dlg.save_buttons_sensitive_for_test(), [true; 3]);
+            dlg.set_font_size_for_test(17.0);
+            dlg.save_config_for_test(false);
+            assert_eq!(dlg.save_buttons_sensitive_for_test(), [false; 3]);
+            dlg.save_config_for_test(false);
+            assert!(
+                pump_until(2500, || dlg.save_buttons_sensitive_for_test() == [true; 3]),
+                "save buttons should restore after in-flight save finishes"
+            );
+            assert!(!dlg.last_conflict_for_test());
+            assert!(
+                services
+                    .core
+                    .editable_config()
+                    .is_ok_and(|c| (c.font_size - 17.0).abs() < 0.01),
+                "first save should persist font size 17"
+            );
+            assert!(dlg.saved_and_closed_for_test());
+            dlg.force_close();
+        },
+    );
+}
+
+#[test]
+fn in_flight_save_with_changed_form_chains_newer_value_without_overwriting_controls() {
+    crate::platform::style::run_on_gtk_test_thread(
+        "in_flight_save_with_changed_form_chains_newer_value_without_overwriting_controls",
+        || {
+            let tmp = tempfile::tempdir().unwrap();
+            let services = make_test_services(&tmp);
+            let dlg = SettingsDialog::new(
+                Arc::clone(&services),
+                None,
+                BTreeMap::new(),
+                ColorSchemeChoice::System,
+                Rc::new(|_| {}),
+                Rc::new(|_| None),
+                Rc::new(|| None),
+            );
+            assert!(
+                pump_until(2000, || dlg.config_loaded_for_test()),
+                "settings dialog should load initial config"
+            );
+            dlg.set_font_size_for_test(17.0);
+            dlg.save_config_for_test(false);
+            dlg.set_font_size_for_test(18.5);
+            dlg.save_config_for_test(false);
+            assert_eq!(dlg.save_buttons_sensitive_for_test(), [false; 3]);
+            assert!(
+                pump_until(3000, || {
+                    services
+                        .core
+                        .editable_config()
+                        .is_ok_and(|c| (c.font_size - 18.5).abs() < 0.01)
+                }),
+                "chained save should persist the newer dirty spin value"
+            );
+            assert!(pump_until(2500, || {
+                dlg.save_buttons_sensitive_for_test() == [true; 3]
+            }));
+            assert!(!dlg.last_conflict_for_test());
+            assert!((dlg.inner.font_spin.value() - 18.5).abs() < 0.01);
+            assert!(dlg.saved_and_closed_for_test());
+            dlg.force_close();
+        },
+    );
+}
+
+#[test]
+fn in_flight_save_with_changed_form_reports_external_conflict_without_losing_dirty_value() {
+    crate::platform::style::run_on_gtk_test_thread(
+        "in_flight_save_with_changed_form_reports_external_conflict_without_losing_dirty_value",
+        || {
+            let tmp = tempfile::tempdir().unwrap();
+            let services = make_test_services(&tmp);
+            let dlg = SettingsDialog::new(
+                Arc::clone(&services),
+                None,
+                BTreeMap::new(),
+                ColorSchemeChoice::System,
+                Rc::new(|_| {}),
+                Rc::new(|_| None),
+                Rc::new(|| None),
+            );
+            assert!(
+                pump_until(2000, || dlg.config_loaded_for_test()),
+                "settings dialog should load initial config"
+            );
+            let cfg_path =
+                std::path::PathBuf::from(services.core.editable_config().unwrap().config_path);
+            dlg.set_font_size_for_test(17.0);
+            dlg.save_config_for_test(false);
+            assert_eq!(dlg.save_buttons_sensitive_for_test(), [false; 3]);
+            // 推进一次主上下文以启动异步任务，随后只轮询磁盘、不派发完成回调。
+            let _ = gtk4::glib::MainContext::default().iteration(false);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if services
+                    .core
+                    .editable_config()
+                    .is_ok_and(|c| (c.font_size - 17.0).abs() < 0.01)
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "in-flight save should write font size 17"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let raw = std::fs::read_to_string(&cfg_path).unwrap();
+            let external = raw.replace("font_size = 17", "font_size = 19");
+            assert_ne!(raw, external);
+            std::fs::write(&cfg_path, external).unwrap();
+            dlg.set_font_size_for_test(18.5);
+            dlg.save_config_for_test(false);
+            assert!(
+                pump_until(3000, || dlg.last_conflict_for_test()),
+                "chained save must report external modification conflict"
+            );
+            assert!(pump_until(2500, || {
+                dlg.save_buttons_sensitive_for_test() == [true; 3]
+            }));
+            assert!((dlg.inner.font_spin.value() - 18.5).abs() < 0.01);
+            let on_disk = services.core.editable_config().unwrap();
+            assert!(
+                (on_disk.font_size - 19.0).abs() < 0.01,
+                "external config B must remain intact on disk, got {}",
+                on_disk.font_size
+            );
+            dlg.force_close();
+        },
+    );
+}
