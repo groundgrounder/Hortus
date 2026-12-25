@@ -1122,6 +1122,61 @@ fn m3_virtualized_500_row_table_reading_and_editing_narrow_and_wide() {
                     }
                     found
                 };
+                // 活动单元格编辑期间滚轮滑窗挂载：输入草稿保持焦点滚至中下部（约第 250 行），
+                // 断言窗口前移、挂载行数有界、活动编辑器仍 mapped 且草稿完好保留，随后滚回顶部继续键盘导航
+                assert_eq!(edit_card.active_coords(), Some((1, 2)));
+                let init_tv = blocks
+                    .active_table_text_view()
+                    .expect("initial (1, 2) text view");
+                init_tv.buffer().set_text("active_scroll_draft");
+                pump_ms(60);
+                let top_edit_range = edit_card.mounted_range();
+                let edit_adj = table_vscroll.vadjustment();
+                let edit_max_v = (edit_adj.upper() - edit_adj.page_size()).max(0.0);
+                assert!(
+                    edit_max_v > 1000.0,
+                    "editing 500-row table must be scrollable (max={edit_max_v})"
+                );
+                edit_adj.set_value(edit_max_v * 0.5);
+                pump_ms(120);
+                let mid_edit_range = edit_card.mounted_range();
+                assert!(
+                    mid_edit_range.0 > top_edit_range.0 + 100 && mid_edit_range.1 > 200,
+                    "scrolling while editing row 1 must advance window to mid-lower rows: {top_edit_range:?} -> {mid_edit_range:?}"
+                );
+                assert!(
+                    edit_card.mounted_data_row_count() <= 64,
+                    "editing table mounted rows exceeded cap while scrolling with active cell: {}",
+                    edit_card.mounted_data_row_count()
+                );
+                assert_eq!(
+                    edit_card.active_coords(),
+                    Some((1, 2)),
+                    "active cell coords must stay (1, 2) during out-of-window scroll"
+                );
+                assert_eq!(
+                    edit_card.current_draft(),
+                    Some((1, 2, "active_scroll_draft".to_string())),
+                    "active cell draft must be preserved during out-of-window scroll"
+                );
+                assert!(
+                    edit_card
+                        .active_text_view()
+                        .is_some_and(|tv| tv.is_mapped()),
+                    "active cell TextView must stay mapped during out-of-window scroll"
+                );
+                edit_adj.set_value(0.0);
+                pump_ms(120);
+                assert!(
+                    (edit_card.mounted_range().0..edit_card.mounted_range().1).contains(&1),
+                    "scrolling back to top must include active row 1 in mounted window"
+                );
+                assert_eq!(edit_card.active_coords(), Some((1, 2)));
+                assert_eq!(
+                    edit_card.current_draft(),
+                    Some((1, 2, "active_scroll_draft".to_string()))
+                );
+
                 let initial_v = table_vscroll.vadjustment().value();
                 for step in 0..59 {
                     let action = if step % 2 == 0 {

@@ -301,8 +301,32 @@ impl EditableTableCard {
             return;
         }
         let heights = self.inner.row_heights.borrow();
-        let top_h: f64 = heights[1..start.min(heights.len())].iter().sum();
-        let bot_h: f64 = heights[end.min(heights.len())..].iter().sum();
+        let clamped_start = start.min(heights.len());
+        let clamped_end = end.min(heights.len());
+        let mut top_h: f64 = heights[1..clamped_start].iter().sum();
+        let mut bot_h: f64 = heights[clamped_end..].iter().sum();
+        let active_row = self
+            .inner
+            .active_editor
+            .borrow()
+            .as_ref()
+            .map(|e| e.row)
+            .filter(|&ar| ar > 0 && ar < heights.len());
+        if let Some(ar) = active_row {
+            let active_mounted = self
+                .inner
+                .cells
+                .borrow()
+                .get(ar)
+                .is_some_and(Option::is_some);
+            if active_mounted {
+                if ar < clamped_start {
+                    top_h = (top_h - heights[ar]).max(0.0);
+                } else if ar >= clamped_end {
+                    bot_h = (bot_h - heights[ar]).max(0.0);
+                }
+            }
+        }
         if let Some(ref top) = *self.inner.top_spacer.borrow() {
             top.set_height_request(top_h.round().max(0.0) as i32);
             top.set_visible(top_h >= 0.5);
@@ -406,22 +430,28 @@ impl EditableTableCard {
 
     fn remount_body_window(&self, start: usize, end: usize) {
         let total_rows = self.inner.total_rows.get();
-        let active_row = self.inner.active_editor.borrow().as_ref().map(|e| e.row);
-        if active_row.is_some_and(|ar| ar > 0) {
-            // 若当前存在活动数据行编辑器，先保留窗口不拆毁正在编辑的格内 TextView
-            return;
-        }
+        let end = end.min(total_rows);
+        let start = start.min(end);
+        let active_row = self
+            .inner
+            .active_editor
+            .borrow()
+            .as_ref()
+            .map(|e| e.row)
+            .filter(|&ar| ar > 0 && ar < total_rows);
 
         let frames_to_remove: Vec<gtk4::Box> = {
             let mut cells = self.inner.cells.borrow_mut();
             let mut remove = Vec::new();
             for (r, slot) in cells.iter_mut().enumerate().skip(1) {
+                if active_row == Some(r) {
+                    continue;
+                }
                 if let Some(entries) = slot.take() {
                     for entry in entries {
                         remove.push(entry.frame);
                     }
                 }
-                let _ = r;
             }
             remove
         };
@@ -435,6 +465,52 @@ impl EditableTableCard {
         let cols = col_widths.len();
         let virtualized = self.inner.virtualized.get();
 
+        // 若存在活动数据行编辑器，严禁拆毁或 unparent 其 TextView；
+        // 仅通过 GridLayoutChild::set_row 原位重排其 grid_row，保证零失焦、零碰撞。
+        let kept_active_row = active_row.filter(|&ar| {
+            self.inner
+                .cells
+                .borrow()
+                .get(ar)
+                .is_some_and(Option::is_some)
+        });
+        if let Some(ar) = kept_active_row {
+            let target_row = if virtualized {
+                if ar < start {
+                    2
+                } else if ar < end {
+                    (2 + (ar - start)) as i32
+                } else {
+                    (2 + (end - start)) as i32
+                }
+            } else {
+                ar as i32
+            };
+            if let Some(layout) = self
+                .inner
+                .grid
+                .layout_manager()
+                .and_downcast::<gtk4::GridLayout>()
+            {
+                let frames: Vec<gtk4::Box> = self
+                    .inner
+                    .cells
+                    .borrow()
+                    .get(ar)
+                    .and_then(|s| s.as_ref())
+                    .map(|entries| entries.iter().map(|e| e.frame.clone()).collect())
+                    .unwrap_or_default();
+                for frame in frames {
+                    if let Ok(layout_child) = layout
+                        .layout_child(&frame)
+                        .downcast::<gtk4::GridLayoutChild>()
+                    {
+                        layout_child.set_row(target_row);
+                    }
+                }
+            }
+        }
+
         let (on_link, on_uri) = self
             .inner
             .callbacks
@@ -445,10 +521,14 @@ impl EditableTableCard {
         let optimistic = self.inner.optimistic_model.borrow().clone();
         let media = self.inner.last_media.borrow().clone();
         let mut shared_cache = None;
+        let shift_for_parked_top = usize::from(kept_active_row.is_some_and(|ar| ar < start));
 
-        for r in start..end.min(total_rows) {
+        for r in start..end {
+            if kept_active_row == Some(r) {
+                continue;
+            }
             let grid_row = if virtualized {
-                (2 + (r - start)) as i32
+                (2 + shift_for_parked_top + (r - start)) as i32
             } else {
                 r as i32
             };
@@ -506,8 +586,8 @@ impl EditableTableCard {
                 *slot = Some(row_entries);
             }
         }
-        self.inner.window_range.set((start, end.min(total_rows)));
-        self.sync_spacers(start, end.min(total_rows));
+        self.inner.window_range.set((start, end));
+        self.sync_spacers(start, end);
     }
 
     fn install_scroll_listener(&self) {
@@ -1159,6 +1239,10 @@ impl EditableTableCard {
             }
         };
         frame.append(&display_widget);
+        let (ws, we) = self.inner.window_range.get();
+        if self.inner.virtualized.get() && prev.row > 0 && (prev.row < ws || prev.row >= we) {
+            self.remount_body_window(ws, we);
+        }
     }
 
     /// 仅更新某非活动格的乐观显示文案（用于同表切格 0ms 立即反馈，避免旧文本残留到后台刷新）。
