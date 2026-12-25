@@ -1485,7 +1485,6 @@ final class SourceStyling {
                         if view.isLivePreviewDocument, typographyRevision != styles.revision {
                             let semanticRuns = runs
                             let precomputedCodeBlocks = codeBlocks
-                            let storageText = view.textStorage?.string
                             let beginsWithPropertiesFence = view.textStorage.map {
                                 $0.length >= 4 && $0.mutableString.substring(to: 3) == "---"
                             } ?? false
@@ -1499,7 +1498,7 @@ final class SourceStyling {
                                 cachedFootnoteSpans = nil
                                 cachedFootnoteMappings = []
                                 analyzed = EditingTypography()
-                            } else if let localText = storageText,
+                            } else if let localText = view.textStorage?.string,
                                       (localText as NSString).length == view.sourceUTF16Length,
                                       !hasFootnotes {
                                 // 热路径：无脚注时直接复用已扫描 codeBlocks，零重复围栏扫描。
@@ -1511,7 +1510,7 @@ final class SourceStyling {
                                     reading: nil,
                                     precomputedCodeBlocks: precomputedCodeBlocks
                                 )
-                            } else if let localText = storageText,
+                            } else if let localText = view.textStorage?.string,
                                       (localText as NSString).length == view.sourceUTF16Length,
                                       hasFootnotes,
                                       let spans = Self.extractFootnoteSpans(runs: semanticRuns, in: localText as NSString),
@@ -1529,6 +1528,7 @@ final class SourceStyling {
                                 analyzed = built
                             } else {
                                 // 仅在脚注相关掩码区间真正变化（或本地存储不可用）时向 Rust 请求 readingModelSince。
+                                let storageText = view.textStorage?.string
                                 let localSpans = (hasFootnotes && storageText != nil)
                                     ? Self.extractFootnoteSpans(runs: semanticRuns, in: storageText! as NSString)
                                     : nil
@@ -1966,12 +1966,12 @@ final class SourceStyling {
             let mayHaveFenced = !codeBlocks.isEmpty
                 || patch.contains(where: { SourceStyleMask(rawValue: $0.mask).contains(.fencedCode) })
             if mayHaveFenced {
-                rebuildEditingCodeBlocks(in: storage.string as NSString)
+                rebuildEditingCodeBlocks(in: storage.mutableString)
             }
             let mayHaveCallout = !calloutBlocks.isEmpty
                 || patch.contains(where: { SourceStyleMask(rawValue: $0.mask).contains(.callout) })
             if mayHaveCallout {
-                rebuildEditingCallouts(in: storage.string as NSString)
+                rebuildEditingCallouts(in: storage.mutableString)
             }
         }
         // 原始存储只保留统一的正文属性；语义样式在等长的显示段落中生成。
@@ -2004,7 +2004,7 @@ final class SourceStyling {
         }
         var invalidationRange = targetRange
         if !initial && view.isLivePreviewDocument,
-           let follow = MacTypography.followingListBlockRange(in: storage.string as NSString, after: targetRange, styling: self) {
+           let follow = MacTypography.followingListBlockRange(in: storage.mutableString, after: targetRange, styling: self) {
             invalidationRange = NSUnionRange(invalidationRange, follow)
         }
         view.diagramStorage?.performEditingTransaction {

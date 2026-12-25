@@ -283,7 +283,7 @@ extension DiagramTextView {
     }
 
     func independentBlockMathParagraphRanges(for prepared: [PreparedMathBlock]) -> [NSRange] {
-        guard !isReading, let text = textStorage?.string as NSString? else { return [] }
+        guard !isReading, let text: NSString = textStorage?.mutableString else { return [] }
         var result: [NSRange] = []
         for item in prepared where item.block.block {
             let sourceRange = NSRange(location: Int(item.block.sourceStart), length: Int(item.block.sourceLength))
@@ -296,7 +296,7 @@ extension DiagramTextView {
     func installEditingMath(_ prepared: [PreparedMathBlock], width: Double, size: Double) {
         guard !isReading, !compositionActive else { return }
         guard !prepared.isEmpty || !editingMathBlocks.isEmpty || !mathViews.isEmpty || !inlineMath.isEmpty else { return }
-        guard let text = textStorage?.string as NSString? else { return }
+        guard let text: NSString = textStorage?.mutableString else { return }
 
         var blockOffsets: [UInt64: Int] = [:]
         var nextInline: [NoteMath] = []
@@ -457,7 +457,7 @@ extension DiagramTextView {
         guard !isReading, !blocks.isEmpty else { return [] }
         let selections = selectedRanges.map(\.rangeValue)
         let marked = compositionActive ? markedRange() : NSRange(location: NSNotFound, length: 0)
-        let storage = textStorage?.string as NSString?
+        let storage: NSString? = textStorage?.mutableString
         let textLength = storage?.length ?? sourceUTF16Length
 
         func touches(_ query: NSRange, _ paragraphRange: NSRange) -> Bool {
@@ -535,7 +535,7 @@ extension DiagramTextView {
     }
 
     func editingEntryLocation(for block: EditingMathBlock) -> Int {
-        guard let text = textStorage?.string as NSString?, NSMaxRange(block.range) <= text.length else {
+        guard let text: NSString = textStorage?.mutableString, NSMaxRange(block.range) <= text.length else {
             return min(sourceUTF16Length, block.range.location)
         }
         let maxInside = max(block.range.location, NSMaxRange(block.range) - 1)
@@ -602,7 +602,7 @@ extension DiagramTextView {
         }
         var changed: [NSRange] = []
         let scrollerStyle = formulaScrollerStyle
-        let storage = textStorage?.string as NSString?
+        let storage: NSString? = textStorage?.mutableString
         mathViews = items.filter { $0.prepared.block.block }.map { item in
             let prefixWidth: Double
             if let storage, item.range.location <= storage.length, item.range.length <= storage.length - item.range.location {

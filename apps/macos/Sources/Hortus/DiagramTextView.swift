@@ -665,11 +665,11 @@ struct NoteText: NSViewRepresentable {
                 } else if affectedCharRange.length > 0,
                           affectedCharRange.location >= 0,
                           NSMaxRange(affectedCharRange) <= storage.length {
-                    let removed = (storage.string as NSString).substring(with: affectedCharRange)
+                    let removed = storage.mutableString.substring(with: affectedCharRange)
                     if Self.containsRichBlockSyntax(removed) {
                         pendingEditMayTouchRichSyntax = true
                     } else if affectedCharRange.location > 0 || NSMaxRange(affectedCharRange) < storage.length {
-                        let ns = storage.string as NSString
+                        let ns: NSString = storage.mutableString
                         let beforeIsTrigger = affectedCharRange.location > 0
                             && Self.isRichBlockTriggerUnit(ns.character(at: affectedCharRange.location - 1))
                         let afterIsTrigger = NSMaxRange(affectedCharRange) < ns.length
@@ -715,7 +715,7 @@ struct NoteText: NSViewRepresentable {
             let point = view.convert(event.locationInWindow, from: nil)
             let insertion = view.characterIndexForInsertion(at: point)
             guard insertion != NSNotFound else { return false }
-            let sourceText = (view.textStorage?.string ?? view.string) as NSString
+            let sourceText: NSString = view.textStorage?.mutableString ?? (view.string as NSString)
             let limit = min(view.sourceUTF16Length, sourceText.length)
             var clampedStart = min(max(0, insertion), limit)
             if clampedStart > 0, clampedStart < limit {
@@ -1120,7 +1120,7 @@ struct NoteText: NSViewRepresentable {
             blocks = view.blocks
             syncPreparedDiagrams()
             if view.isLivePreviewDocument {
-                recordPendingListRefresh(in: storage.string as NSString, original: original, editedRange: editedRange, delta: delta)
+                recordPendingListRefresh(in: storage.mutableString, original: original, editedRange: editedRange, delta: delta)
             }
             scheduleStyles()
             generation += 1; task?.cancel()
@@ -3630,7 +3630,7 @@ final class DiagramTextView: NSTextView {
                 }
                 let cellSourceLoc: Int
                 if let storage = textStorage {
-                    cellSourceLoc = tableEditor.activeCellSourceLocation(in: storage.string as NSString)
+                    cellSourceLoc = tableEditor.activeCellSourceLocation(in: storage.mutableString)
                         ?? tableEditor.activeProjectedRange?.location ?? 0
                 } else {
                     cellSourceLoc = tableEditor.activeProjectedRange?.location ?? 0
@@ -3817,7 +3817,7 @@ final class DiagramTextView: NSTextView {
             return
         }
         let next = LivePreviewProjection.activeLineRanges(
-            in: storage.string as NSString,
+            in: storage.mutableString,
             selections: selectedRanges.map(\.rangeValue),
             markedRange: compositionActive ? markedRange() : NSRange(location: NSNotFound, length: 0)
         )
@@ -3926,7 +3926,7 @@ final class DiagramTextView: NSTextView {
         guard !isReading, isLivePreviewDocument, !compositionActive, let storage = textStorage else { return false }
         let selection = selectedRange()
         guard selection.length == 0 else { return false }
-        let text = storage.string as NSString
+        let text: NSString = storage.mutableString
         for block in collapsedTypography {
             guard let code = block.codeBlock else { continue }
             if backward {
@@ -3964,7 +3964,7 @@ final class DiagramTextView: NSTextView {
 
         // 快路径：仅当插入文本包含当前围栏字符（` 或 ~）时才检查碰撞。
         guard plain.utf16.contains(code.fenceChar) else { return false }
-        let fullText = storage.string as NSString
+        let fullText: NSString = storage.mutableString
         guard NSMaxRange(code.range) <= fullText.length else { return false }
 
         let oldBody = fullText.substring(with: code.bodyRange)
@@ -4047,7 +4047,7 @@ final class DiagramTextView: NSTextView {
     func shiftBlocks(for range: NSRange, delta: Int) {
         shiftEditingTypography(for: range, delta: delta)
         let preservedActiveTable = !isReading && tableEditor.isActive
-            ? tableEditor.handleTextShift(original: range, delta: delta, storage: (textStorage?.string ?? "") as NSString)
+            ? tableEditor.handleTextShift(original: range, delta: delta, storage: textStorage?.mutableString ?? ("" as NSString))
             : nil
         var keptMedia: [NoteMedia] = []
         var keptViews: [MediaView] = []
@@ -4135,7 +4135,7 @@ final class DiagramTextView: NSTextView {
             var keptBlocks: [EditingMathBlock] = []
             var keptViews: [MathBlockView] = []
             var keptIdentities = Set<MathIdentity>()
-            let currentText = textStorage?.string as NSString?
+            let currentText: NSString? = textStorage?.mutableString
             for (index, block) in editingMathBlocks.enumerated() {
                 guard index < mathViews.count else { break }
                 let view = mathViews[index]
@@ -4613,7 +4613,7 @@ final class DiagramTextView: NSTextView {
             fragment.replacement = math.preferredSize
             if isReading {
                 if let storage = textStorage, math.item.range.location > offset {
-                    let prefix = (storage.string as NSString).substring(with: NSRange(location: offset, length: math.item.range.location - offset))
+                    let prefix = storage.mutableString.substring(with: NSRange(location: offset, length: math.item.range.location - offset))
                     if !prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         fragment.replacementPrefix = NSAttributedString(string: prefix,
                             attributes: [.font: resolvedBodyFont, .foregroundColor: NSColor.labelColor])
@@ -5038,7 +5038,7 @@ final class DiagramTextView: NSTextView {
                             }
                             guard let storage = self.textStorage,
                                   bodyRange.location >= 0, NSMaxRange(bodyRange) <= storage.length else { return }
-                            let raw = (storage.string as NSString).substring(with: bodyRange)
+                            let raw = storage.mutableString.substring(with: bodyRange)
                             let pure = CodeSyntaxHighlighter.copyableBody(from: raw)
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(pure, forType: .string)

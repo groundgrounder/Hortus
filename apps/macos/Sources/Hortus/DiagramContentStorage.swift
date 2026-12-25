@@ -93,7 +93,7 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
                 return NSTextParagraph(attributedString: plain)
             }
             guard !styling.runs.isEmpty else { return nil }
-            let documentText = storage.string as NSString
+            let documentText: NSString = storage.mutableString
             let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             let increasedContrast = view.increasedContrast
             let styled = styling.paragraph(storage.attributedSubstring(from: range), range: range, in: view)
@@ -162,7 +162,7 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
                 let offset = self.offset(from: self.documentRange.location, to: range.location)
                 if let diagram = self.diagramContaining(offset), offset > diagram.location {
                     let target: Int
-                    if reverse, let text = self.textStorage?.string as NSString? {
+                    if reverse, let text: NSString = self.textStorage?.mutableString {
                         target = NSMaxRange(text.paragraphRange(for: NSRange(location: diagram.location, length: 0)))
                     } else { target = NSMaxRange(diagram) }
                     next = self.location(self.documentRange.location, offsetBy: target)

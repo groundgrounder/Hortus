@@ -1709,11 +1709,11 @@ extension DiagramTextView {
         diagramStorage?.inlineMedia = isReading ? [] : mediaProjection.filter { !mediaReplacesParagraph($0) }
     }
     private func paragraphRange(_ range: NSRange) -> NSRange {
-        guard let text = textStorage?.string as NSString?, NSMaxRange(range) <= text.length else { return range }
+        guard let text: NSString = textStorage?.mutableString, NSMaxRange(range) <= text.length else { return range }
         return text.paragraphRange(for: range)
     }
     func mediaReplacesParagraph(_ range: NSRange) -> Bool {
-        guard !isReading, let text = textStorage?.string as NSString? else { return true }
+        guard !isReading, let text: NSString = textStorage?.mutableString else { return true }
         guard range.location <= text.length, range.length <= text.length - range.location else { return false }
         let paragraph = paragraphRange(range)
         let before = NSRange(location: paragraph.location, length: range.location - paragraph.location)
