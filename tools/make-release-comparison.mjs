@@ -22,11 +22,29 @@ await mkdir(output, {recursive: true});
 const markdown = await readFile('fixtures/demo-vault/Learning/Learning map.md', 'utf8');
 const source = markdown.match(/```mermaid\n([\s\S]*?)```/)[1];
 const mermaid = await readFile(options['--mermaid-js'], 'utf8');
-const rendered = spawnSync(resolve('target/release/hortus'), ['mermaid', 'render',
-  'fixtures/demo-vault/Learning/Learning map.md', '--width', '700',
-  '--out', join(output, 'hortus-700.svg'), '--metrics', join(output, 'hortus-700.json')], {encoding:'utf8'});
-if (rendered.error) throw rendered.error;
-if (rendered.status !== 0) throw new Error(rendered.stderr || 'Build target/release/hortus before generating the comparison');
+
+const themes = [
+  {name: 'light', mermaidTheme: 'default', card: '#ffffff', native: '#f9fafc', border: '#d9dde2', labelBar: '#f6f8fa', labelText: '#24292f'},
+  {name: 'dark', mermaidTheme: 'dark', card: '#16191e', native: '#16191e', border: '#2c2f35', labelBar: '#1b1f26', labelText: '#c9d1d9'},
+];
+
+const native = {};
+for (const theme of themes) {
+  const svgPath = join(output, `hortus-700-${theme.name}.svg`);
+  const rendered = spawnSync(resolve('target/release/hortus'), ['mermaid', 'render',
+    'fixtures/demo-vault/Learning/Learning map.md', '--width', '700', '--theme', theme.name,
+    '--out', svgPath, '--metrics', join(output, `hortus-700-${theme.name}.json`)], {encoding: 'utf8'});
+  if (rendered.error) throw rendered.error;
+  if (rendered.status !== 0) throw new Error(rendered.stderr || 'Build target/release/hortus before generating the comparison');
+  const svg = await readFile(svgPath, 'utf8');
+  native[theme.name] = {
+    svg: svg.replace(/<rect x="0\.000" y="0\.000"[^>]*\/>\s*/, '').replace(/<rect x="1\.000" y="1\.000"[^>]*\/>\s*/, ''),
+    height: Number(svg.match(/<svg[^>]*height="([\d.]+)"/)[1]),
+  };
+}
+const nativeHeight = Math.max(...themes.map(theme => native[theme.name].height));
+const nativeImageHeight = Math.floor(nativeHeight);
+
 const profile = await mkdtemp(join(tmpdir(), 'hortus-promo-browser-'));
 const browser = spawn(options['--browser'] ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
   '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
@@ -63,53 +81,64 @@ try {
     pending.set(id, {accept, reject});
     socket.send(JSON.stringify({id, method, params, ...(sessionId ? {sessionId} : {})}));
   });
-  const {targetId} = await send('Target.createTarget', {url: 'about:blank'});
-  const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
-  const evaluate = async expression => {
+  const evaluate = async (sessionId, expression) => {
     const result = await send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true}, sessionId);
     if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
     return result.result.value;
   };
-  await send('Page.enable', {}, sessionId);
-  await send('Emulation.setDeviceMetricsOverride', {width: 700, height: 1100, deviceScaleFactor: 2, mobile: false}, sessionId);
-  await send('Page.setDocumentContent', {frameId: (await send('Page.getFrameTree', {}, sessionId)).frameTree.frame.id,
-    html: '<html><body style="margin:0;background:white"><main style="width:700px" id="diagram"></main></body></html>'}, sessionId);
-  await evaluate(mermaid);
-  await evaluate(`(async () => {mermaid.initialize({startOnLoad:false, securityLevel:'strict'}); const result=await mermaid.render('learning-map', ${JSON.stringify(source)}); document.getElementById('diagram').innerHTML=result.svg; await document.fonts.ready; return true;})()`);
-  const baseline = await evaluate(`(() => {const svg=document.querySelector('svg'); return {svg:svg.outerHTML, viewBox:svg.getAttribute('viewBox'), bounds:{width:svg.getBoundingClientRect().width,height:svg.getBoundingClientRect().height}, nodes:svg.querySelectorAll('.node').length};})()`);
-  await writeFile(join(output, 'mermaid-default.svg'), baseline.svg);
-  await writeFile(join(output, 'mermaid-default.json'), JSON.stringify({...baseline, svg: undefined}, null, 2) + '\n');
-  const capture = async (name, width, height) => {
-    const {data} = await send('Page.captureScreenshot', {format:'png', clip:{x:0,y:0,width,height,scale:1}, captureBeyondViewport:true}, sessionId);
-    await writeFile(join(output, name), Buffer.from(data, 'base64'));
-  };
-  await capture('mermaid-default-700.png', 700, Math.ceil(baseline.bounds.height));
-  const native = await readFile(join(output, 'hortus-700.svg'), 'utf8');
-  const nativeHeight = Number(native.match(/<svg[^>]*height="([\d.]+)"/)[1]);
-  const imageData = value => 'data:image/svg+xml;base64,' + Buffer.from(value).toString('base64');
-  const comparison = `<!doctype html><html><head><meta charset="utf-8"><style>
-    *{box-sizing:border-box}body{margin:0;background:#f6f7f8;color:#252a2d;font-family:-apple-system,BlinkMacSystemFont,Arial,sans-serif}
-    header{padding:30px 36px 22px}h1{font-size:28px;font-weight:650;margin:0 0 8px}p{margin:0;color:#626b70;font-size:16px}
-    main{display:grid;grid-template-columns:700px 700px;gap:28px;margin:0 36px}section{background:white}
-    h2{font-size:19px;margin:0;padding:18px 20px 6px;font-weight:600}section p{font-size:14px;padding:0 20px 18px}
-    img{display:block;width:700px;height:auto}footer{font-size:14px;color:#626b70;padding:20px 36px}
-  </style></head><body><header><h1>The same 81-node Mermaid diagram, at 700 px</h1><p>When a tree gets too wide, Hortus changes the layout so the text stays readable.</p></header><main>
-    <section><h2>Mermaid default</h2><p>Default flowchart layout, fitted to the note width</p><img src="${imageData(baseline.svg)}"></section>
-    <section><h2>Hortus</h2><p>Responsive tree layout, rendered by the native Rust core</p><img src="${imageData(native)}"></section>
-  </main><footer>Same source · 81 nodes · 700 px per diagram · Original CC0 demo notebook</footer></body></html>`;
-  const html = join(output, 'comparison.html');
-  await writeFile(html, comparison);
-  await send('Page.navigate', {url:pathToFileURL(html).href}, sessionId);
-  for (let attempt=0; attempt<100; attempt++) {
-    if (await evaluate(`document.readyState === 'complete' && document.images.length === 2 && [...document.images].every(i=>i.complete && i.naturalWidth>0)`)) break;
-    await new Promise(accept => setTimeout(accept, 50));
-    if (attempt === 99) throw new Error('Comparison images failed to load');
+  const results = {};
+  for (const theme of themes) {
+    const {targetId} = await send('Target.createTarget', {url: 'about:blank'});
+    const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
+    await send('Page.enable', {}, sessionId);
+    await send('Emulation.setDefaultBackgroundColorOverride', {color: {r: 0, g: 0, b: 0, a: 0}}, sessionId);
+    await send('Emulation.setDeviceMetricsOverride', {width: 700, height: 1100, deviceScaleFactor: 2, mobile: false}, sessionId);
+    const frameId = (await send('Page.getFrameTree', {}, sessionId)).frameTree.frame.id;
+    await send('Page.setDocumentContent', {frameId, html: `<html><body style="margin:0;background:${theme.card}"><main style="width:700px" id="diagram"></main></body></html>`}, sessionId);
+    await evaluate(sessionId, mermaid);
+    await evaluate(sessionId, `(async () => {mermaid.initialize({startOnLoad:false, securityLevel:'strict', theme:${JSON.stringify(theme.mermaidTheme)}}); const result=await mermaid.render('learning-map', ${JSON.stringify(source)}); document.getElementById('diagram').innerHTML=result.svg; await document.fonts.ready; return true;})()`);
+    const baseline = await evaluate(sessionId, `(() => {const svg=document.querySelector('svg'); return {svg:svg.outerHTML, viewBox:svg.getAttribute('viewBox'), bounds:{width:svg.getBoundingClientRect().width,height:svg.getBoundingClientRect().height}, nodes:svg.querySelectorAll('.node').length};})()`);
+    await writeFile(join(output, `mermaid-default-${theme.name}.svg`), baseline.svg);
+    await writeFile(join(output, `mermaid-default-${theme.name}.json`), JSON.stringify({...baseline, svg: undefined}, null, 2) + '\n');
+    const capture = async (name, width, height) => {
+      const {data} = await send('Page.captureScreenshot', {format: 'png', clip: {x: 0, y: 0, width, height, scale: 1}, captureBeyondViewport: true, omitBackground: true}, sessionId);
+      await writeFile(join(output, name), Buffer.from(data, 'base64'));
+    };
+    await capture(`mermaid-default-700-${theme.name}.png`, 700, Math.ceil(baseline.bounds.height));
+    const imageData = value => 'data:image/svg+xml;base64,' + Buffer.from(value).toString('base64');
+    const comparison = `<!doctype html><html><head><meta charset="utf-8"><style>
+      *{box-sizing:border-box}
+      body{margin:0;background:transparent;font-family:-apple-system,BlinkMacSystemFont,Arial,sans-serif}
+      main{display:grid;grid-template-columns:700px 700px;gap:24px;width:1424px;align-items:stretch}
+      section{display:flex;flex-direction:column;min-width:0;overflow:hidden;border:2px solid ${theme.border};border-radius:14px;background:${theme.card}}
+      header{height:38px;line-height:38px;padding:0 20px;background:${theme.labelBar};border-bottom:1px solid ${theme.border};color:${theme.labelText};font-size:14px;font-weight:600;white-space:nowrap}
+      .diagram{flex:1;min-width:0;background:${theme.card}}
+      .diagram.native{background:${theme.native}}
+      .diagram img{display:block;width:100%;height:auto}
+      .diagram.native img{height:${nativeImageHeight}px}
+    </style></head><body><main>
+      <section><header>Mermaid default</header><div class="diagram"><img src="${imageData(baseline.svg)}"></div></section>
+      <section><header>Hortus</header><div class="diagram native"><img src="${imageData(native[theme.name].svg)}"></div></section>
+    </main></body></html>`;
+    const html = join(output, `comparison-${theme.name}.html`);
+    await writeFile(html, comparison);
+    await send('Page.navigate', {url: pathToFileURL(html).href}, sessionId);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await evaluate(sessionId, `document.readyState === 'complete' && document.images.length === 2 && [...document.images].every(i => i.complete && i.naturalWidth > 0)`)) break;
+      await new Promise(accept => setTimeout(accept, 50));
+      if (attempt === 99) throw new Error('Comparison images failed to load');
+    }
+    await send('Emulation.setDeviceMetricsOverride', {width: 1424, height: Math.ceil(nativeHeight) + 100, deviceScaleFactor: 2, mobile: false}, sessionId);
+    const height = await evaluate(sessionId, `Math.ceil(document.querySelector('main').getBoundingClientRect().height)`);
+    await capture(`mermaid-comparison-${theme.name}.png`, 1424, height);
+    results[theme.name] = {baselineNodes: baseline.nodes, baselineViewBox: baseline.viewBox, comparisonHeight: height};
+    await send('Target.closeTarget', {targetId});
   }
-  await send('Emulation.setDeviceMetricsOverride', {width:1500,height:Math.ceil(nativeHeight)+250,deviceScaleFactor:1,mobile:false}, sessionId);
-  await capture('mermaid-comparison.png', 1500, await evaluate('document.documentElement.scrollHeight'));
-  await mkdir('docs/images', {recursive:true});
-  await copyFile(join(output,'mermaid-comparison.png'), 'docs/images/mermaid-comparison.png');
-  console.log(JSON.stringify({output,baselineNodes:baseline.nodes,baselineViewBox:baseline.viewBox,nativeHeight}));
+  await mkdir('docs/images', {recursive: true});
+  for (const theme of themes) {
+    await copyFile(join(output, `mermaid-comparison-${theme.name}.png`), join('docs/images', `mermaid-comparison-${theme.name}.png`));
+  }
+  console.log(JSON.stringify({output, nativeHeight, ...results}));
   await send('Browser.close');
 } finally {
   socket?.close();
@@ -118,5 +147,5 @@ try {
     browser.kill('SIGTERM');
     await stopped;
   }
-  await rm(profile,{recursive:true,force:true});
+  await rm(profile, {recursive: true, force: true});
 }
