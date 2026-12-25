@@ -23,11 +23,13 @@ final class TerminationGate {
     private var generation = 0
 
     /// `documents` 回调尚未持久化的笔记路径（空数组表示全部安全）；只有全部安全才会执行 `cleanup`。
+    /// 返回 `false` 表示已有退出事务正在进行，避免调用方重复返回 `.terminateLater`。
+    @discardableResult
     func begin(documentTitles: [String],
                documents: (@escaping @Sendable ([String]) -> Void) -> Void,
                cleanup: @escaping (@escaping @Sendable () -> Void) -> Void,
-               reply: @escaping (Outcome) -> Void) {
-        guard self.reply == nil else { return }
+               reply: @escaping (Outcome) -> Void) -> Bool {
+        guard self.reply == nil else { return false }
         generation += 1
         let current = generation
         self.reply = reply
@@ -43,6 +45,7 @@ final class TerminationGate {
                 MainActor.assumeIsolated { self?.documentsFinished(unsaved, current) }
             }
         }
+        return true
     }
 
     private func documentsFinished(_ unsaved: [String], _ current: Int) {

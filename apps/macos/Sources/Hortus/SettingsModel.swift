@@ -10,6 +10,26 @@ struct DetectedAgent: Identifiable, Hashable {
     let executable: String
     let adapter: String
     let suggestedArgs: [String]
+    let canonicalExecutable: String
+
+    init(
+        id: String,
+        displayName: String,
+        binaryName: String,
+        executable: String,
+        adapter: String,
+        suggestedArgs: [String],
+        canonicalExecutable: String? = nil
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.binaryName = binaryName
+        self.executable = executable
+        self.adapter = adapter
+        self.suggestedArgs = suggestedArgs
+        self.canonicalExecutable = canonicalExecutable
+            ?? URL(fileURLWithPath: executable).standardizedFileURL.path
+    }
 }
 
 /// 设置界面编辑中的协议 Agent 配置档。
@@ -65,7 +85,12 @@ final class SettingsModel {
     var agentEnvText = "" { didSet { if oldValue != agentEnvText { cancelAgentConnectionTest() } } }
     var agentEnvUnsetText = "" { didSet { if oldValue != agentEnvUnsetText { cancelAgentConnectionTest() } } }
     var envValidationError: String?
-    var agentProfiles: [EditableAgentProfile] = []
+    var agentProfiles: [EditableAgentProfile] = [] {
+        didSet {
+            refreshCanonicalCommandsCache()
+            recomputeUnaddedDetectedAgents()
+        }
+    }
     var selectedProfileID: String? {
         didSet {
             if oldValue != selectedProfileID { cancelAgentConnectionTest() }
@@ -76,7 +101,14 @@ final class SettingsModel {
     var cliMessage: String?
     var cliMessageIsError = false
     var probe: AgentProbeInfo?
-    var detectedAgents: [DetectedAgent] = []
+    var detectedAgents: [DetectedAgent] = [] {
+        didSet {
+            recomputeUnaddedDetectedAgents()
+        }
+    }
+    private(set) var unaddedDetectedAgents: [DetectedAgent] = []
+    @ObservationIgnored private var canonicalCommandCache: [String: String] = [:]
+    @ObservationIgnored private var canonicalCommandTask: Task<Void, Never>?
     var agentScanning = false
     var agentScanComplete = false
     var configPath = ""
@@ -262,14 +294,36 @@ final class SettingsModel {
         return agentProfiles.first { $0.id == id }
     }
 
-    /// 仅展示本机已安装但尚未添加到已配置列表中的官方协议 CLI；全部添加后自动为空并隐藏该段。
-    var unaddedDetectedAgents: [DetectedAgent] {
-        detectedAgents.filter { !isDetectedAgentConfigured($0) }
+    /// 后台预计算命令行与已发现 Agent 的真实路径，避免在 SwiftUI `body` 渲染期同步调用 `realpath`。
+    private func recomputeUnaddedDetectedAgents() {
+        unaddedDetectedAgents = detectedAgents.filter { !isDetectedAgentConfigured($0) }
+    }
+
+    private func refreshCanonicalCommandsCache() {
+        let missing = Array(Set(agentProfiles.map {
+            $0.command.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty && canonicalCommandCache[$0] == nil }))
+        guard !missing.isEmpty else { return }
+        canonicalCommandTask?.cancel()
+        canonicalCommandTask = Task { @MainActor [weak self] in
+            let resolved: [String: String] = await Task.detached {
+                var table: [String: String] = [:]
+                for cmd in missing {
+                    table[cmd] = URL(fileURLWithPath: cmd).resolvingSymlinksInPath().standardizedFileURL.path
+                }
+                return table
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            for (cmd, path) in resolved {
+                self.canonicalCommandCache[cmd] = path
+            }
+            self.recomputeUnaddedDetectedAgents()
+        }
     }
 
     func isDetectedAgentConfigured(_ agent: DetectedAgent) -> Bool {
         let targetAdapter = AgentProtocolBridge.normalizedAdapter(agent.adapter)
-        let targetExec = URL(fileURLWithPath: agent.executable).resolvingSymlinksInPath().standardizedFileURL.path
+        let targetExec = agent.canonicalExecutable
         return agentProfiles.contains { profile in
             guard AgentProtocolBridge.normalizedAdapter(profile.adapter) == targetAdapter else {
                 return false
@@ -283,8 +337,10 @@ final class SettingsModel {
             if cmdBase == agent.binaryName {
                 return true
             }
-            let cmdResolved = URL(fileURLWithPath: cmd).resolvingSymlinksInPath().standardizedFileURL.path
-            return cmdResolved == targetExec
+            if let cached = canonicalCommandCache[cmd] {
+                return cached == targetExec
+            }
+            return URL(fileURLWithPath: cmd).standardizedFileURL.path == targetExec
         }
     }
 
@@ -726,19 +782,20 @@ final class SettingsModel {
             self.loginPath = resolvedLoginPath
             let agents = await Task.detached {
                 let searchPath = overridePath ?? core.effectiveAgentPath(loginPath: resolvedLoginPath)
-                return core.discoverProtocolAgents(loginPath: searchPath)
+                return core.discoverProtocolAgents(loginPath: searchPath).map { info in
+                    DetectedAgent(
+                        id: info.id,
+                        displayName: info.displayName,
+                        binaryName: info.binaryName,
+                        executable: info.executable,
+                        adapter: info.adapter,
+                        suggestedArgs: info.suggestedArgs,
+                        canonicalExecutable: URL(fileURLWithPath: info.executable).resolvingSymlinksInPath().standardizedFileURL.path
+                    )
+                }
             }.value
             guard !Task.isCancelled else { return }
-            self.detectedAgents = agents.map { info in
-                DetectedAgent(
-                    id: info.id,
-                    displayName: info.displayName,
-                    binaryName: info.binaryName,
-                    executable: info.executable,
-                    adapter: info.adapter,
-                    suggestedArgs: info.suggestedArgs
-                )
-            }
+            self.detectedAgents = agents
             self.agentScanning = false
             self.agentScanComplete = true
             self.scheduleProbe()
@@ -1110,7 +1167,7 @@ final class SettingsModel {
             }.value
             let pendingFetchedModels = lastFetchedApiModels
             api.applySavedProfiles(apiProfiles)
-            let keysSaved = api.commitKeys()
+            let keysSaved = await api.commitKeys()
             application.applyShowToolbarLabels(pendingShowToolbarLabels)
             apply(info)
             applyExternalEditor(editorToSave)

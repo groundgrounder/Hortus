@@ -266,6 +266,9 @@ final class FileAgentApiSecretStore: AgentApiSecretStore {
         } catch {
             throw AgentApiSecretError.unavailable
         }
+        guard data.count <= Self.maxFileBytes else {
+            throw AgentApiSecretError.unavailable
+        }
 
         let tempURL = parentURL.appendingPathComponent(".api-keys.\(UUID().uuidString).tmp", isDirectory: false)
         let tempPath = tempURL.path
@@ -335,6 +338,10 @@ final class FileAgentApiSecretStore: AgentApiSecretStore {
             throw AgentApiSecretError.unavailable
         }
         unlinked = true
+        var excludedURL = fileURL
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? excludedURL.setResourceValues(resourceValues)
 
         let dirFD = open(parentURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if dirFD >= 0 {
@@ -345,6 +352,7 @@ final class FileAgentApiSecretStore: AgentApiSecretStore {
     }
 }
 
+#if DEBUG
 final class InMemoryAgentApiSecretStore: AgentApiSecretStore {
     private let keys = Mutex<[String: String]>([:])
 
@@ -360,3 +368,4 @@ final class InMemoryAgentApiSecretStore: AgentApiSecretStore {
         keys.withLock { $0[profileID] = nil }
     }
 }
+#endif

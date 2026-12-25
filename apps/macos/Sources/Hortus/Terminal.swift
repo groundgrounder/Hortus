@@ -214,10 +214,6 @@ final class TerminalSession {
         return view
     }
 
-    func setRoot(_ root: String?) {
-        Task { @MainActor [weak self] in await self?.setRootAndWait(root) }
-    }
-
     /// 新窗口没有旧 PTY 需要等待；在第一次关闭可能插入前设置根目录。
     func setInitialRoot(_ root: String) {
         guard self.root == nil, state == .empty else { return }
@@ -275,12 +271,15 @@ final class TerminalSession {
         }
         Self.signalProcessGroup(pid, signal: SIGHUP)
         DispatchQueue.global(qos: .userInitiated).async {
-            let deadline = ProcessInfo.processInfo.systemUptime + 1
-            while !Self.hasExited(pid), ProcessInfo.processInfo.systemUptime < deadline {
+            let sigkillDeadline = ProcessInfo.processInfo.systemUptime + 0.4
+            while !Self.hasExited(pid), ProcessInfo.processInfo.systemUptime < sigkillDeadline {
                 Thread.sleep(forTimeInterval: 0.01)
             }
             if !Self.hasExited(pid) { Self.signalProcessGroup(pid, signal: SIGKILL) }
-            while !Self.hasExited(pid) { Thread.sleep(forTimeInterval: 0.01) }
+            let hardDeadline = ProcessInfo.processInfo.systemUptime + 0.35
+            while !Self.hasExited(pid), ProcessInfo.processInfo.systemUptime < hardDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
             completion()
         }
     }
@@ -337,6 +336,20 @@ final class TerminalSession {
         let pid = view.process.shellPid
         guard pid > 0 else {
             view.terminate()
+            if !view.process.running && !view.process.windingDown {
+                let waiters = stopWaiters
+                stopWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+                return
+            }
+            killTask?.cancel()
+            killTask = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard let self else { return }
+                let waiters = self.stopWaiters
+                self.stopWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+            }
             return
         }
         killTask?.cancel()
@@ -402,14 +415,16 @@ final class TerminalSession {
     }
 }
 
-// Used only by inspections that run behind explicit check arguments.
 extension TerminalSession {
-    var inspectionShellPid: pid_t { view?.process.running == true ? view?.process.shellPid ?? 0 : 0 }
-    var inspectionView: HortusTerminalView? { view }
+    /// 真实生产挂载视图与活跃 Shell PID。
+    var activeShellPid: pid_t { view?.process.running == true ? view?.process.shellPid ?? 0 : 0 }
+    var attachedView: HortusTerminalView? { view }
+    #if DEBUG
     var inspectionViewAttached: Bool { view?.window != nil }
     func inspectionSend(_ text: String) {
         view?.send(Array(text.utf8))
     }
+    #endif
 }
 
 @MainActor

@@ -172,10 +172,10 @@ extension AgentPanelModel {
         return true
     }
 
-    /// 判断历史项是否可原地恢复切换（可用完整快照 + 已支持的协议适配器 + 外部会话标识）。
+    /// 判断历史项是否可原地恢复切换（可用完整快照 + 已支持的协议或内置 API 适配器 + 外部会话标识）。
     func isHistoryItemRecoverable(_ item: AgentHistoryItemInfo) -> Bool {
         item.hasUsableSnapshot
-            && AgentProtocolBridge.parseAdapter(item.detail.adapter) != nil
+            && AgentPanelProfile.historyAdapter(item.detail.adapter) != nil
             && item.detail.externalSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 

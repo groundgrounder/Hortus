@@ -127,8 +127,15 @@ extension Workspace {
         }
         let parent = entry.parent
         let target = parent.isEmpty ? name : parent + "/" + name
-        // 初次扫描完成前可能还没发现全部入链。
+        // 初次扫描完成前可能还没发现全部入链；增加超时上限与扫描结束失败退出，避免无限轮询锁死 rename。
+        let deadline = ContinuousClock.now + .seconds(15)
         while context.searchIndexReadyMilliseconds == nil {
+            if !context.scanning && context.searchIndexReadyMilliseconds == nil {
+                throw CoreError.Failure(kind: "knowledge.index_unavailable")
+            }
+            if ContinuousClock.now >= deadline {
+                throw CoreError.Failure(kind: "knowledge.index_timeout")
+            }
             try await Task.sleep(for: .milliseconds(30))
             guard self.context === context else { throw CancellationError() }
         }

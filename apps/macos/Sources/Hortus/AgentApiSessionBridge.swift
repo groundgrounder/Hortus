@@ -327,9 +327,28 @@ final class AgentApiSessionBridge: Sendable {
 
     func pollEvents() -> [AgentPanelEvent] {
         guard let first = handle.pollEvent(timeoutMs: 100) else { return [] }
-        var result = [map(first)]
+        let mappedFirst = map(first)
+        var result = [mappedFirst]
+        // 先排空当前已就绪事件，再对纯流式 delta 开启 ~33 ms 批合并窗口降低主线程唤醒频率。
         while result.count < 128, let event = handle.pollEvent(timeoutMs: 0) {
             result.append(map(event))
+        }
+        func isCoalescableDelta(_ event: AgentPanelEvent) -> Bool {
+            switch event {
+            case .update(.textDelta), .update(.thoughtDelta): true
+            default: false
+            }
+        }
+        guard result.count < 128, result.allSatisfy(isCoalescableDelta) else { return result }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.033
+        while result.count < 128 {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            let timeoutMs = max(1, UInt32(min(remaining * 1000, Double(UInt32.max))))
+            guard let next = handle.pollEvent(timeoutMs: timeoutMs) else { break }
+            let mapped = map(next)
+            result.append(mapped)
+            if !isCoalescableDelta(mapped) { break }
         }
         return result
     }

@@ -12,6 +12,8 @@ final class WindowRecord: @MainActor Identifiable {
     weak var window: NSWindow?
     @ObservationIgnored var focusGuard: ToolbarFocusGuard?
     var closing = false
+    /// 已通过保存检查并进入不可逆 `detach` 终态；退出与会话快照必须排除该窗口。
+    var detaching = false
     var restoredFrame: WindowFrame?
     var lastUsed: UInt64 = 0
     var lastVisible: [String: Bool] = [:]
@@ -103,6 +105,8 @@ final class ApplicationWorkspace {
     @ObservationIgnored private var layoutTask: Task<Void, Never>?
     @ObservationIgnored private let saves = DispatchQueue(label: "app.hortus.session")
     @ObservationIgnored private var opening: Task<Void, Never>?
+    @ObservationIgnored private var closingWindowTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private(set) var persistsSession = true
     @ObservationIgnored private var inspectionLaunch = false
     @ObservationIgnored private let openFilePanelDelegate = OpenFilePanelDelegate()
     @ObservationIgnored let userDefaults: UserDefaults
@@ -342,10 +346,11 @@ final class ApplicationWorkspace {
         await bootstrapCoreIfNeeded(core: providedCore)
         guard let core else { return }
         await recoverAgentSessionsIfNeeded()
-        inspectionLaunch = !Self.shouldPersistSession(
+        persistsSession = Self.shouldPersistSession(
             arguments: args,
             cacheOverride: ProcessInfo.processInfo.environment["HORTUS_CACHE_DIR"] != nil
         )
+        inspectionLaunch = Self.isAutomatedInspectionLaunch(arguments: args)
         if let arg = args.first(where: { $0.hasPrefix("--vault=") }) {
             _ = await openNow(String(arg.dropFirst("--vault=".count)), source: initial.workspace)
         } else if !args.contains("--empty") {
@@ -411,6 +416,20 @@ final class ApplicationWorkspace {
            !cacheOverride || ProcessInfo.processInfo.environment["HORTUS_CONFIG_DIR"] == nil { return false }
         #endif
         return cacheOverride || !arguments.contains { $0 == "--empty" || $0.hasPrefix("--vault=") }
+    }
+
+    /// 仅 `#if DEBUG` 自检参数或显式自动化测试宿主免除活跃任务确认；普通 `--vault=` / `--empty` 启动仍弹出确认框。
+    static func isAutomatedInspectionLaunch(
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        #if DEBUG
+        if InspectionWindowPolicy.hasBackgroundInspectionArgument(arguments) { return true }
+        if InspectionWindowPolicy.isTruthy(environment["HORTUS_TEST_BACKGROUND"]) { return true }
+        return false
+        #else
+        return false
+        #endif
     }
 
     /// 所有打开请求串行化，规范化路径在创建句柄前去重，返回 root 后再确认。
@@ -945,7 +964,7 @@ final class ApplicationWorkspace {
         let visible = visibility(record)
         let changed = visible != record.lastVisible
         record.lastVisible = visible
-        guard !restoring, !inspectionLaunch else { return }
+        guard !restoring, persistsSession else { return }
         // 最近改动的窗口成为新窗口的默认模板；尺寸仍取应用最新的窗口尺寸。
         var template = record.layout.persistedState
         for region in Region.allCases {
@@ -964,7 +983,7 @@ final class ApplicationWorkspace {
     func clearRecent() {
         recentSuppressedRoots.formUnion(records.compactMap { $0.workspace.root })
         recent.removeAll()
-        guard !inspectionLaunch, let core else { return }
+        guard persistsSession, let core else { return }
         // Enqueue before returning so an immediate save or shutdown runs after the clear.
         saves.async { [weak self] in
             do {
@@ -992,6 +1011,7 @@ final class ApplicationWorkspace {
     }
 
     private func remember(_ record: WindowRecord, visibleWrite: Bool = false, promote: Bool = false) {
+        guard !record.detaching, !record.workspace.releasing else { return }
         guard let root = record.workspace.root, !recentSuppressedRoots.contains(root) else { return }
         let previous = recent.first { $0.path == root }
         let state = VaultState(path: root, tabs: record.workspace.tabs.map(\.path), selected: record.workspace.selected,
@@ -1004,8 +1024,9 @@ final class ApplicationWorkspace {
     }
 
     func snapshot() -> SessionState {
-        for record in records { remember(record) }
-        let windows = records.compactMap { record -> WindowState? in
+        let liveRecords = records.filter { !$0.detaching && !$0.workspace.releasing }
+        for record in liveRecords { remember(record) }
+        let windows = liveRecords.compactMap { record -> WindowState? in
             guard let root = record.workspace.root else { return nil }
             return WindowState(id: record.id, path: root, tabs: record.workspace.tabs.map(\.path),
                                selected: record.workspace.selected, views: record.workspace.sessionViews(),
@@ -1019,7 +1040,7 @@ final class ApplicationWorkspace {
     /// 会话写入的唯一防抖入口（250ms）。布局变更经 layoutChanged 触发；
     /// Workspace 只在标签、选中项或阅读/编辑视图变化时单独触发，不在布局操作后重复调用。
     func scheduleSessionSave(userInitiated: Bool = true) {
-        guard !restoring, !inspectionLaunch, isFolderSessionActive else { return }
+        guard !restoring, persistsSession, isFolderSessionActive else { return }
         if userInitiated {
             sessionDirty = true
             sessionLoadDegraded = false
@@ -1034,7 +1055,7 @@ final class ApplicationWorkspace {
     }
 
     func persistSession() async {
-        guard !inspectionLaunch, isFolderSessionActive, let core else { return }
+        guard persistsSession, isFolderSessionActive, let core else { return }
         do {
             let json = String(decoding: try JSONEncoder().encode(snapshot()), as: UTF8.self)
             try await save { try core.saveWindowSession(json: json) }
@@ -1042,7 +1063,7 @@ final class ApplicationWorkspace {
     }
 
     func scheduleLayoutSave() {
-        guard !restoring, !inspectionLaunch, isFolderSessionActive else { return }
+        guard !restoring, persistsSession, isFolderSessionActive else { return }
         layoutTask?.cancel()
         layoutTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -1070,26 +1091,32 @@ final class ApplicationWorkspace {
             return
         }
         cancelTabDrags(in: record.workspace)
-        Task {
+        let recordID = record.id
+        let task = Task { @MainActor [weak self] in
+            defer { self?.closingWindowTasks.removeValue(forKey: recordID) }
+            guard let self else { return }
             guard await record.workspace.prepareDocumentsForClose() == .ready else { record.closing = false; return }
-            remember(record)
-            await detach(record.workspace)
+            self.remember(record)
+            record.detaching = true
+            await self.detach(record.workspace)
             record.window?.close()
-            if let controller = vaultWindowControllers[record.id] { unregister(controller) }
-            if records.count == 1 {
+            if let controller = self.vaultWindowControllers[record.id] { self.unregister(controller) }
+            if self.records.count == 1 {
                 // 仍有轻量窗存活时保留初始占位记录，避免 `initial` 越界。
                 record.window = nil
+                record.detaching = false
                 record.closing = false
-                if let standalone = standaloneRecords.first {
-                    activateStandalone(standalone)
+                if let standalone = self.standaloneRecords.first {
+                    self.activateStandalone(standalone)
                 }
             } else {
-                records.removeAll { $0 === record }
-                if initial === record, let survivor = records.first { initial = survivor }
-                if activeID == record.id { activeID = records.first?.id }
+                self.records.removeAll { $0 === record }
+                if self.initial === record, let survivor = self.records.first { self.initial = survivor }
+                if self.activeID == record.id { self.activeID = self.records.first?.id }
             }
-            await persistSession()
+            await self.persistSession()
         }
+        closingWindowTasks[recordID] = task
     }
 
     func requestCloseStandalone(_ controller: StandaloneDocumentController, terminateIfLast: Bool = true) {
@@ -1115,6 +1142,7 @@ final class ApplicationWorkspace {
     }
 
     private func finalizeStandaloneClose(_ controller: StandaloneDocumentController) async {
+        controller.detaching = true
         controller.focusSession = nil
         controller.document.stopForShutdown()
         await controller.stopWatchingAndWait()
@@ -1145,19 +1173,22 @@ final class ApplicationWorkspace {
     }
 
     /// 嵌套退出循环只依赖 DispatchGroup 与 RunLoop 源，不依赖 MainActor Task。
-    func prepareShutdown(completion: @escaping @Sendable ([String]) -> Void) {
+    func prepareShutdown(
+        exemptedRevisions: [ObjectIdentifier: UInt64] = [:],
+        completion: @escaping @Sendable ([String]) -> Void
+    ) {
         let group = DispatchGroup()
         let collector = ShutdownFailures()
-        for record in records {
+        for record in records where !record.detaching && !record.workspace.releasing {
             group.enter()
             let root = record.workspace.root ?? record.id
-            record.workspace.prepareShutdown { paths in
+            record.workspace.prepareShutdown(exemptedRevisions: exemptedRevisions) { paths in
                 collector.append(paths.map { root + "/" + $0 }); group.leave()
             }
         }
-        for standalone in standaloneRecords {
+        for standalone in standaloneRecords where !standalone.detaching {
             group.enter()
-            standalone.prepareShutdown { paths in
+            standalone.prepareShutdown(exemptedRevisions: exemptedRevisions) { paths in
                 collector.append(paths); group.leave()
             }
         }
@@ -1171,18 +1202,30 @@ final class ApplicationWorkspace {
 
     func beginShutdownCleanup(completion: @escaping @Sendable () -> Void) {
         sessionTask?.cancel(); layoutTask?.cancel()
+        closingWindowTasks.values.forEach { $0.cancel() }
+        closingWindowTasks.removeAll()
         tabDrags = [:]
         let core = core
-        let shouldPersistSession = isFolderSessionActive && !inspectionLaunch && (!sessionLoadDegraded || sessionDirty)
+        let shouldPersistSession = isFolderSessionActive && persistsSession && (!sessionLoadDegraded || sessionDirty)
         let session = shouldPersistSession ? (try? JSONEncoder().encode(snapshot())) : nil
-        let layout = (isFolderSessionActive && !inspectionLaunch && layoutDirty)
+        let layout = (isFolderSessionActive && persistsSession && layoutDirty)
             ? (try? JSONEncoder().encode(layoutTemplate ?? initial.layout.persistedState))
             : nil
         let group = DispatchGroup()
-        for record in records { group.enter(); record.workspace.beginShutdownCleanup { group.leave() } }
-        for standalone in standaloneRecords { group.enter(); standalone.beginShutdownCleanup { group.leave() } }
+        for record in records where !record.detaching && !record.workspace.releasing {
+            group.enter()
+            record.workspace.beginShutdownCleanup { group.leave() }
+        }
+        for standalone in standaloneRecords where !standalone.detaching {
+            group.enter()
+            standalone.beginShutdownCleanup { group.leave() }
+        }
         for context in contexts.values { group.enter(); context.close { group.leave() } }
+        #if DEBUG
         let delay = records.map { $0.workspace.shutdownDelayForInspection }.max() ?? 0
+        #else
+        let delay = 0.0
+        #endif
         Self.finishCleanup(group: group, queue: saves, core: core, session: session, layout: layout,
                            delay: delay, completion: completion)
     }
@@ -1196,7 +1239,11 @@ final class ApplicationWorkspace {
                 if let core, let layout { try core.saveLayout(json: String(decoding: layout, as: UTF8.self)) }
                 if let core, let session { try core.saveWindowSession(json: String(decoding: session, as: UTF8.self)) }
             } catch { fputs("Hortus session save failed: \(error)\n", stderr) }
+            #if DEBUG
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            #else
+            _ = delay
+            #endif
             completion()
         }
     }

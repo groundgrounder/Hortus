@@ -17,6 +17,7 @@ final class VaultContext {
     var searchIndexReadyMilliseconds: Double?
     var searchIndexPeakRSSDeltaBytes: Int64?
     @ObservationIgnored private var subscription: VaultSubscription?
+    @ObservationIgnored private var indexTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var windows: [UUID: WeakWorkspace] = [:]
     @ObservationIgnored private let openedAt = ContinuousClock.now
     @ObservationIgnored private var baselineRSS: Int64 = 0
@@ -123,10 +124,16 @@ final class VaultContext {
     private func updateIndices(upserted: [String] = [], removed: [String] = []) -> Task<Void, Never>? {
         guard !upserted.isEmpty || !removed.isEmpty else { return nil }
         let handle = handle
-        return Task { [weak self] in
+        let id = UUID()
+        let task = Task { [weak self] in
+            defer { self?.indexTasks.removeValue(forKey: id) }
+            guard !Task.isCancelled else { return }
             await Task.detached { handle.updateSearchIndex(upserted: upserted, removed: removed) }.value
+            guard !Task.isCancelled else { return }
             self?.indexed(changed: true, scanFinished: false)
         }
+        indexTasks[id] = task
+        return task
     }
 
     func didRewriteLinks(_ paths: Set<String>) {
@@ -150,6 +157,9 @@ final class VaultContext {
 
     /// 仅在应用确认最后一个使用者已脱离后调用。
     func close(completion: @escaping @Sendable () -> Void) {
+        let pendingIndices = Array(indexTasks.values)
+        indexTasks.removeAll()
+        pendingIndices.forEach { $0.cancel() }
         let old = subscription
         subscription = nil
         DispatchQueue.global(qos: .userInitiated).async { old?.close(); completion() }

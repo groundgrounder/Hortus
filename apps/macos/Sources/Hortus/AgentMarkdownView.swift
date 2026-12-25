@@ -12,8 +12,15 @@ enum AgentMarkdownTypography {
         return min(max(clamped - 2.0, 11.0), 22.0)
     }
 
+    #if DEBUG
+    nonisolated(unsafe) static var fnv1a64CallCount = 0
+    #endif
+
     /// 64 位 FNV-1a 内容哈希，配合 UTF-8 字节长用于有界渲染缓存键防碰撞。
     nonisolated static func fnv1a64(_ text: String) -> UInt64 {
+        #if DEBUG
+        fnv1a64CallCount &+= 1
+        #endif
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in text.utf8 {
             hash ^= UInt64(byte)
@@ -614,6 +621,8 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
         cancelInFlightTasks()
         onHeightChange = nil
         onOpenResolvedLink = nil
+        onOpenSourceLink = nil
+        onOpenWikiLink = nil
         onShowTag = nil
         onShowMessage = nil
         onOpenExternalURL = nil
@@ -925,6 +934,10 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
         guard let manager = textView.textLayoutManager, let content = manager.textContentManager else {
             return max(20, textView.frame.height)
         }
+        let targetWidth = max(120, width)
+        if abs(textView.frame.width - targetWidth) > 0.5 {
+            textView.frame.size.width = targetWidth
+        }
         manager.ensureLayout(for: content.documentRange)
         let insetY = textView.textContainerInset.height * 2
         var height = ceil(manager.usageBoundsForTextContainer.maxY + insetY)
@@ -935,23 +948,11 @@ final class AgentMarkdownContentView: NSView, @preconcurrency NSTextLayoutManage
             height = max(height, ceil(view.frame.maxY + textView.textContainerInset.height))
         }
         height = max(20, height)
-        if abs(textView.frame.width - width) > 0.5 || abs(textView.frame.height - height) > 0.5 {
-            textView.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        if abs(textView.frame.width - targetWidth) > 0.5 || abs(textView.frame.height - height) > 0.5 {
+            textView.frame = CGRect(x: 0, y: 0, width: targetWidth, height: height)
         }
         textView.layoutSubtreeIfNeeded()
-        manager.ensureLayout(for: content.documentRange)
-        var finalHeight = ceil(manager.usageBoundsForTextContainer.maxY + insetY)
-        if let lastDiagram = diagrams.last,
-           NSMaxRange(lastDiagram.range) == textView.sourceUTF16Length,
-           let view = textView.diagramViews[lastDiagram.ordinal],
-           view.frame.maxY > 0 {
-            finalHeight = max(finalHeight, ceil(view.frame.maxY + textView.textContainerInset.height))
-        }
-        finalHeight = max(20, finalHeight)
-        if abs(textView.frame.height - finalHeight) > 0.5 {
-            textView.frame = CGRect(x: 0, y: 0, width: width, height: finalHeight)
-        }
-        return finalHeight
+        return height
     }
 
     private func measureAndReportHeight(dispatchAsync: Bool) {
@@ -1303,10 +1304,10 @@ struct AgentMessageBodyView: View {
         AgentMarkdownTypography.sidebarFontSize(workspaceFontSize: workspace.fontSize)
     }
 
-    private struct PrepareTrigger: Equatable {
+    struct PrepareTrigger: Equatable {
         let segmentID: UUID
         let isStreaming: Bool
-        let cacheKey: AgentMarkdownCacheKey
+        let cacheKey: AgentMarkdownCacheKey?
     }
 
     private var currentRequest: AgentMarkdownRequest {
@@ -1327,12 +1328,20 @@ struct AgentMessageBodyView: View {
         )
     }
 
+    static func makePrepareTrigger(
+        segment: AgentAssistantSegment,
+        requestProvider: () -> AgentMarkdownRequest
+    ) -> PrepareTrigger {
+        // 流式增量期间跳过 fnv1a64(segment.text) 全文哈希，避免主线程 O(L²) 浪费。
+        guard !segment.isStreaming,
+              !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return PrepareTrigger(segmentID: segment.id, isStreaming: segment.isStreaming, cacheKey: nil)
+        }
+        return PrepareTrigger(segmentID: segment.id, isStreaming: false, cacheKey: requestProvider().cacheKey)
+    }
+
     private var prepareTrigger: PrepareTrigger {
-        PrepareTrigger(
-            segmentID: segment.id,
-            isStreaming: segment.isStreaming,
-            cacheKey: currentRequest.cacheKey
-        )
+        Self.makePrepareTrigger(segment: segment, requestProvider: { currentRequest })
     }
 
     private var activePrepared: PreparedAgentMarkdown? {

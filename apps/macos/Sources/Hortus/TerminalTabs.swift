@@ -3,19 +3,7 @@ import SwiftUI
 
 enum TerminalTabKind: Equatable {
     case shell
-    /// 保留只读枚举值供历史窗口巡检字段兼容；生产路径永不创建终端 Agent 标签。
-    case agent
 }
-
-#if DEBUG
-enum AgentPhase: Equatable {
-    case idle
-    case preparing
-    case running
-    case exited(Int32?)
-    case failed(String)
-}
-#endif
 
 @Observable @MainActor
 final class TerminalTab: Identifiable {
@@ -23,11 +11,6 @@ final class TerminalTab: Identifiable {
     let kind: TerminalTabKind = .shell
     let session: TerminalSession
     var title: String
-
-    #if DEBUG
-    var agentPhase: AgentPhase { .idle }
-    var agentSessionID: String? { nil }
-    #endif
 
     init(id: UUID = UUID(), title: String) {
         self.id = id
@@ -47,6 +30,7 @@ final class TerminalController {
     private var fontSize = 15.0
     private var terminalFont: String?
     private var shellCount = 0
+    @ObservationIgnored private var focusTask: Task<Void, Never>?
 
     func tab(_ id: UUID) -> TerminalTab? { tabs[id] }
 
@@ -192,7 +176,7 @@ final class TerminalController {
     }
 
     func focus() {
-        guard let view = currentSession?.inspectionView, let window = view.window else { return }
+        guard let view = currentSession?.attachedView, let window = view.window else { return }
         window.makeFirstResponder(view)
         UndoMenuState.scheduleRefresh()
     }
@@ -202,24 +186,32 @@ final class TerminalController {
     }
 
     func focusSoon() {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(20))
-            self?.focus()
+        focusTask?.cancel()
+        let targetID = current?.id
+        focusTask = Task { @MainActor [weak self] in
+            defer { self?.focusTask = nil }
+            do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+            guard !Task.isCancelled, let self, self.current?.id == targetID else { return }
+            self.focus()
         }
     }
 
-    /// 面板刚从收起重开时视图晚于命令挂载；在有限时间内等到真实视图再聚焦。
+    /// 面板刚从收起重开时视图晚于命令挂载；每窗仅保留单一可取消聚焦请求并复核目标标签未变。
     func focusWhenReady(_ tab: TerminalTab? = nil) {
-        Task { @MainActor [weak self] in
+        focusTask?.cancel()
+        let targetID = (tab ?? current)?.id
+        focusTask = Task { @MainActor [weak self] in
+            defer { self?.focusTask = nil }
             for _ in 0..<120 {
-                guard let self else { return }
+                guard !Task.isCancelled, let self else { return }
                 let target = tab ?? self.current
-                if let view = target?.session.inspectionView, let window = view.window,
+                guard self.current?.id == targetID else { return }
+                if let view = target?.session.attachedView, let window = view.window,
                    window.makeFirstResponder(view) {
                     UndoMenuState.scheduleRefresh()
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(10))
+                do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
             }
         }
     }
@@ -258,7 +250,7 @@ extension TerminalController {
                 "kind": "shell",
                 "title": tab.title,
                 "selected": selected,
-                "pid": Int(tab.session.inspectionShellPid),
+                "pid": Int(tab.session.activeShellPid),
                 "session_state": String(describing: tab.session.state),
             ]
         }

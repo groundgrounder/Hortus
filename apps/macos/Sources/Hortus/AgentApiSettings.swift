@@ -84,8 +84,11 @@ final class AgentApiSettings {
     @ObservationIgnored var runtimeFactory: any AgentApiRuntimeFactory
     @ObservationIgnored var onModelsFetched: ((String, ApiProviderFormat, String, [String]) -> Void)?
     @ObservationIgnored private let secrets: any AgentApiSecretStore
+    @ObservationIgnored private let secretsQueue = DispatchQueue(label: "app.hortus.api-secrets", qos: .userInitiated)
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var cancellation: ApiRequestCancellation?
+    @ObservationIgnored private var statusGeneration: UInt64 = 0
+    @ObservationIgnored private var statusTask: Task<Void, Never>?
     private var storedIDs: Set<String> = []
     private var keyDrafts: [String: String] = [:]
     private var pendingDeletes: Set<String> = []
@@ -113,10 +116,23 @@ final class AgentApiSettings {
     }
 
     func refreshKeyStatus(_ id: String) {
-        if secrets.hasKey(profileID: id) {
-            storedIDs.insert(id)
-        } else {
-            storedIDs.remove(id)
+        statusGeneration &+= 1
+        let gen = statusGeneration
+        statusTask?.cancel()
+        let secrets = self.secrets
+        let queue = self.secretsQueue
+        statusTask = Task { @MainActor [weak self] in
+            let present: Bool = await withCheckedContinuation { continuation in
+                queue.async {
+                    continuation.resume(returning: secrets.hasKey(profileID: id))
+                }
+            }
+            guard !Task.isCancelled, let self, self.statusGeneration == gen else { return }
+            if present {
+                self.storedIDs.insert(id)
+            } else {
+                self.storedIDs.remove(id)
+            }
         }
     }
 
@@ -141,34 +157,55 @@ final class AgentApiSettings {
         cancelRequest()
     }
 
-    // Called only after config.toml commits. Keep failed mutations for a subsequent Save.
-    func commitKeys() -> Bool {
-        var succeeded = true
-        for id in pendingDeletes {
-            do {
-                try secrets.deleteKey(profileID: id)
-                pendingDeletes.remove(id)
-                storedIDs.remove(id)
-            } catch {
-                succeeded = false
-            }
-        }
-        for (id, draft) in keyDrafts where savedProfileIDs.contains(id) {
-            do {
-                let key = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                if key.isEmpty {
-                    try secrets.deleteKey(profileID: id)
-                    storedIDs.remove(id)
-                } else {
-                    try secrets.saveKey(key, profileID: id)
-                    storedIDs.insert(id)
+    // Called only after config.toml commits. Runs serialized off MainActor and keeps failed mutations for a subsequent Save.
+    func commitKeys() async -> Bool {
+        let deletes = Array(pendingDeletes)
+        let drafts = keyDrafts.filter { savedProfileIDs.contains($0.key) }
+        guard !deletes.isEmpty || !drafts.isEmpty else { return true }
+        let secrets = self.secrets
+        let queue = self.secretsQueue
+        let outcome: (deletedIDs: Set<String>, savedIDs: Set<String>, clearedDrafts: Set<String>, removedIDs: Set<String>, succeeded: Bool) =
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    var succeeded = true
+                    var deletedIDs = Set<String>()
+                    var savedIDs = Set<String>()
+                    var clearedDrafts = Set<String>()
+                    var removedIDs = Set<String>()
+                    for id in deletes {
+                        do {
+                            try secrets.deleteKey(profileID: id)
+                            deletedIDs.insert(id)
+                            removedIDs.insert(id)
+                        } catch {
+                            succeeded = false
+                        }
+                    }
+                    for (id, draft) in drafts {
+                        do {
+                            let key = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if key.isEmpty {
+                                try secrets.deleteKey(profileID: id)
+                                removedIDs.insert(id)
+                            } else {
+                                try secrets.saveKey(key, profileID: id)
+                                savedIDs.insert(id)
+                            }
+                            clearedDrafts.insert(id)
+                        } catch {
+                            succeeded = false
+                        }
+                    }
+                    continuation.resume(returning: (deletedIDs, savedIDs, clearedDrafts, removedIDs, succeeded))
                 }
-                keyDrafts.removeValue(forKey: id)
-            } catch {
-                succeeded = false
             }
+        pendingDeletes.subtract(outcome.deletedIDs)
+        storedIDs.subtract(outcome.removedIDs)
+        storedIDs.formUnion(outcome.savedIDs)
+        for id in outcome.clearedDrafts where keyDrafts[id] == drafts[id] {
+            keyDrafts.removeValue(forKey: id)
         }
-        return succeeded
+        return outcome.succeeded
     }
 
     func recordKeyReadError(_ error: Error) {

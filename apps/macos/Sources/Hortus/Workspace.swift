@@ -95,7 +95,9 @@ private final class UnsavedNotes: @unchecked Sendable {
 @Observable @MainActor
 final class Workspace {
     @ObservationIgnored let diagrams = DiagramService()
+    #if DEBUG
     @ObservationIgnored var shutdownDelayForInspection = 0.0
+    #endif
     /// 测试注入的未保存提示；生产环境使用原生 NSAlert。
     @ObservationIgnored var promptUnsaved: (([String], Bool) -> UnsavedDecision)?
     @ObservationIgnored var promptActiveTasks: ((ActiveTasksSummary, ActiveTasksCloseAction) -> Bool)?
@@ -115,8 +117,8 @@ final class Workspace {
     weak var application: ApplicationWorkspace?
     var context: VaultContext?
     var root: String? { context?.root }
-    /// 自检读取当前标签的 shell PID；普通代码走布局选中的终端。
-    var terminalPid: pid_t { terminals.currentSession?.inspectionShellPid ?? 0 }
+    /// 当前标签的 shell PID；走布局选中的终端。
+    var terminalPid: pid_t { terminals.currentSession?.activeShellPid ?? 0 }
     var currentTerminalTab: TerminalTab? { terminals.current }
     var currentTerminalSession: TerminalSession? { terminals.currentSession }
     private var fixtureEntries: [String: TreeEntry] = [:]
@@ -197,7 +199,7 @@ final class Workspace {
     @ObservationIgnored private var epoch = UUID()
     @ObservationIgnored private var loads: [String: UUID] = [:]
     @ObservationIgnored private var loadTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var releasing = false
+    @ObservationIgnored private(set) var releasing = false
     @ObservationIgnored private var openedAt = ContinuousClock.now
     private(set) var layout: Layout?
     @ObservationIgnored private let saves = DispatchQueue(label: "app.hortus.state")
@@ -453,7 +455,7 @@ final class Workspace {
     }
 
     func savePaneState() {
-        guard !restoringPaneState, !releasing, application?.isInspectionLaunch != true else { return }
+        guard !restoringPaneState, !releasing, application?.persistsSession != false else { return }
         if tabs.isEmpty || panes.count <= 1 {
             NotePanesStore.save(nil, windowID: panePersistenceID, userDefaults: userDefaults)
             return
@@ -878,16 +880,6 @@ final class Workspace {
         if agentPanel.attachCurrentSelection(window: window) { showAgentPanel() }
     }
 
-    #if DEBUG
-    /// 仅供历史只读巡检文件编译兼容；始终直达原生 Agent 面板，永不创建终端 Agent 标签。
-    @discardableResult
-    func addAgent(to groupID: UUID? = nil) -> TerminalTab? {
-        _ = groupID
-        showAgentPanel()
-        return nil
-    }
-    #endif
-
     /// 刷新已打开且未修改的文档标签，及时同步 Agent 对磁盘的外部改动。
     func refreshCleanOpenDocuments() {
         for tab in tabs {
@@ -918,10 +910,6 @@ final class Workspace {
 
     func copyMCPConfigurationFromMenu() {
         _ = CLIHelper.copyMCPConfiguration(vaultPath: root)
-    }
-
-    func addStaticTool(_ tool: StaticTool, to groupID: UUID?) {
-        layout?.add(.tool(tool), to: groupID)
     }
 
     static let menuPanels: [StaticTool] = [.files, .search, .tags, .outline, .backlinks, .changes]
@@ -1515,6 +1503,7 @@ final class Workspace {
         }
     }
 
+    #if DEBUG
     /// 自检用：全文搜索词由检查脚本传入，界面代码里不写死文字
     func searchPerformanceSamples(fullTextQuery: String) async -> (quickOpen: [Double], fullText: [Double])? {
         guard vault != nil, searchIndexReadyMilliseconds != nil else { return nil }
@@ -1538,6 +1527,7 @@ final class Workspace {
         }
         return (quickOpen, fullText)
     }
+    #endif
 
     private func load(_ path: String) {
         guard let core, let root, loads[path] == nil, !releasing else { return }
@@ -1665,57 +1655,100 @@ final class Workspace {
         Task { [weak self] in await self?.finishClosingTabs(targets, keeping: keep) }
     }
 
-    /// 逐一提交目标文档待落盘草稿并等待持久化；未保存目标统一弹窗后按决策收敛。
+    /// 逐一提交目标文档待落盘草稿并等待持久化；按文档身份追踪防重命名后新路径永久锁死在 `closingTabs`。
     private func finishClosingTabs(_ targets: Set<String>, keeping keep: String?) async {
         let requestEpoch = epoch
-        defer { preparingClose = false }
-        var pending = targets
-        var waitingForLoad = Set<String>()
-        while true {
-            let orderedPaths = tabs.map(\.path).filter { pending.contains($0) }
-            guard orderedPaths.count == pending.count else {
+        var trackedDocs: [ObjectIdentifier: NoteDocument] = [:]
+        var untrackedTargets: Set<String> = []
+        for tab in tabs where targets.contains(tab.path) {
+            if let doc = tab.document {
+                let id = ObjectIdentifier(doc)
+                trackedDocs[id] = doc
+                closingDocumentIDs.insert(id)
+                doc.setClosingTab(true)
+            } else if !tab.loading {
+                untrackedTargets.insert(tab.path)
+            }
+        }
+        var committed = false
+        defer {
+            preparingClose = false
+            if !committed {
+                for (id, doc) in trackedDocs {
+                    closingDocumentIDs.remove(id)
+                    if let currentPath = tabs.first(where: { $0.document === doc })?.path {
+                        closingTabs.remove(currentPath)
+                    }
+                    doc.setClosingTab(false)
+                }
                 closingTabs.subtract(targets)
-                return
+            }
+        }
+        var pendingDocs = trackedDocs
+        var waitingForLoad = Set<String>(tabs.lazy.filter { targets.contains($0.path) && $0.loading }.map(\.path))
+        while true {
+            let orderedTabs = tabs.filter { tab in
+                guard let doc = tab.document else { return false }
+                return pendingDocs[ObjectIdentifier(doc)] != nil
             }
             var unsaved: [(String, NoteDocument)] = []
-            for path in orderedPaths {
-                guard epoch == requestEpoch,
-                      let index = tabs.firstIndex(where: { $0.path == path }) else {
-                    closingTabs.subtract(targets)
-                    return
-                }
-                if tabs[index].loading {
-                    waitingForLoad.insert(path)
+            for tab in orderedTabs {
+                guard epoch == requestEpoch, let document = tab.document else { return }
+                let docID = ObjectIdentifier(document)
+                closingDocumentIDs.insert(docID)
+                trackedDocs[docID] = document
+                document.setClosingTab(true)
+                if tab.loading {
+                    waitingForLoad.insert(tab.path)
                     continue
                 }
-                guard let document = tabs[index].document else { continue }
-                closingTabs.insert(path)
+                if document.mountedTextView?.tableEditor.commitDraftForTransition(finishComposition: true) == .rejected {
+                    guard let currentPath = tabs.first(where: { $0.document === document })?.path else { return }
+                    unsaved.append((currentPath, document))
+                    continue
+                }
                 let persistence = await document.prepareToClose()
                 guard epoch == requestEpoch,
-                      tabs.contains(where: { $0.path == path && $0.document === document }) else {
-                    closingTabs.subtract(targets)
+                      let currentPath = tabs.first(where: { $0.document === document })?.path else {
                     return
                 }
-                if persistence == .unsaved { unsaved.append((path, document)) }
+                if persistence == .unsaved { unsaved.append((currentPath, document)) }
             }
             if !unsaved.isEmpty {
                 switch decideUnsaved(unsaved.map(\.0), quitting: false) {
                 case .retry:
-                    pending = Set(unsaved.map(\.0))
+                    pendingDocs = Dictionary(uniqueKeysWithValues: unsaved.map { (ObjectIdentifier($0.1), $0.1) })
                     continue
                 case .discard:
                     for (_, document) in unsaved { document.abandon() }
                 case .cancel:
-                    closingTabs.subtract(targets)
                     return
                 }
             }
             // 等待其他标签落盘时，原先仍在加载的标签可能已挂载并收到输入。
-            pending = Set(tabs.lazy.filter { waitingForLoad.contains($0.path) && !$0.loading }.map(\.path))
-            guard !pending.isEmpty else { break }
-            waitingForLoad.subtract(pending)
+            var newlyReady: [ObjectIdentifier: NoteDocument] = [:]
+            for tab in tabs where waitingForLoad.contains(tab.path) && !tab.loading {
+                waitingForLoad.remove(tab.path)
+                if let doc = tab.document {
+                    let id = ObjectIdentifier(doc)
+                    newlyReady[id] = doc
+                    trackedDocs[id] = doc
+                    closingDocumentIDs.insert(id)
+                    doc.setClosingTab(true)
+                }
+            }
+            guard !newlyReady.isEmpty else { break }
+            pendingDocs = newlyReady
         }
-        commitClosingTabs(targets, keeping: keep)
+        var currentTargets = waitingForLoad.union(untrackedTargets)
+        for (id, doc) in trackedDocs {
+            closingDocumentIDs.remove(id)
+            if let path = tabs.first(where: { $0.document === doc })?.path {
+                currentTargets.insert(path)
+            }
+        }
+        committed = true
+        commitClosingTabs(currentTargets, keeping: keep)
     }
 
     /// 持久化完成后一次性移除目标；加载中的目标保留于原分栏，交给加载完成回调安全关闭。
@@ -1752,25 +1785,74 @@ final class Workspace {
         scheduleSessionSave()
     }
 
-    /// 批量准备关闭或切换知识库；全部文档都持久化后才返回 `.ready`。
+    /// 批量准备关闭或切换知识库；先统一结束组合、提交表格草稿并冻结全部待检标签，全部完成后复核无新增脏修订。
     enum DocumentsCloseResult: Equatable { case ready, cancelled }
     func prepareDocumentsForClose() async -> DocumentsCloseResult {
         guard !preparingClose else { return .cancelled }
         preparingClose = true
-        defer { preparingClose = false }
+        var frozenDocs: [ObjectIdentifier: NoteDocument] = [:]
+        func freeze(_ doc: NoteDocument) {
+            let id = ObjectIdentifier(doc)
+            if frozenDocs[id] == nil {
+                frozenDocs[id] = doc
+                closingDocumentIDs.insert(id)
+                doc.setClosingTab(true)
+            }
+        }
+        defer {
+            preparingClose = false
+            for (id, doc) in frozenDocs {
+                closingDocumentIDs.remove(id)
+                let stillInClosingPaths = tabs.first(where: { $0.document === doc }).map { closingTabs.contains($0.path) } ?? false
+                if !stillInClosingPaths {
+                    doc.setClosingTab(false)
+                }
+            }
+        }
         let requestEpoch = epoch
+        // 顺序等待落盘前先统一冻结全部待检标签，防止慢盘后签等待期间前签接收新输入而漏存。
+        for tab in tabs {
+            if let document = tab.document { freeze(document) }
+        }
+        var checkedRevisions: [ObjectIdentifier: UInt64] = [:]
         while true {
             var unsaved: [(String, NoteDocument)] = []
-            for tab in tabs {
+            let snapshotTabs = tabs
+            for tab in snapshotTabs {
                 guard let document = tab.document else { continue }
-                _ = document.commitPendingTableDraft(finishComposition: true)
+                freeze(document)
+                if document.mountedTextView?.tableEditor.commitDraftForTransition(finishComposition: true) == .rejected {
+                    guard let currentPath = tabs.first(where: { $0.document === document })?.path else { return .cancelled }
+                    unsaved.append((currentPath, document))
+                    continue
+                }
+                let revisionBefore = document.revision
                 let persistence = await document.prepareToClose()
                 guard self.epoch == requestEpoch,
-                      tabs.contains(where: { $0.path == tab.path && $0.document === document })
+                      let currentPath = tabs.first(where: { $0.document === document })?.path
                 else { return .cancelled }
-                if persistence == .unsaved { unsaved.append((tab.path, document)) }
+                if persistence == .unsaved {
+                    unsaved.append((currentPath, document))
+                } else {
+                    checkedRevisions[ObjectIdentifier(document)] = max(revisionBefore, document.revision)
+                }
             }
-            if unsaved.isEmpty { return .ready }
+            if unsaved.isEmpty {
+                // 复核本轮保存期间无新增挂载标签、无未提交草稿且无修订前进。
+                let needsAnotherPass = tabs.contains { tab in
+                    guard let doc = tab.document else { return false }
+                    let id = ObjectIdentifier(doc)
+                    guard let checked = checkedRevisions[id] else { return true }
+                    return doc.revision != checked || doc.dirty || doc.mountedTextView?.tableEditor.hasUncommittedDraft == true
+                }
+                if needsAnotherPass {
+                    for tab in tabs {
+                        if let doc = tab.document { freeze(doc) }
+                    }
+                    continue
+                }
+                return .ready
+            }
             switch decideUnsaved(unsaved.map(\.0), quitting: false) {
             case .retry: continue
             case .discard:
@@ -1926,15 +2008,20 @@ final class Workspace {
         scheduleSessionSave()
     }
 
+    @ObservationIgnored private var closingDocumentIDs: Set<ObjectIdentifier> = []
     @ObservationIgnored var closingTabs: Set<String> = [] {
         didSet {
             for tab in tabs where oldValue.contains(tab.path) != closingTabs.contains(tab.path) {
-                tab.document?.setClosingTab(closingTabs.contains(tab.path))
+                if let doc = tab.document {
+                    let shouldClose = closingTabs.contains(tab.path) || closingDocumentIDs.contains(ObjectIdentifier(doc))
+                    doc.setClosingTab(shouldClose)
+                }
             }
         }
     }
     @ObservationIgnored var preparingClose = false
     @ObservationIgnored private var toggleTask: Task<Void, Never>?
+    @ObservationIgnored private var focusEditorTask: Task<Void, Never>?
     /// 专注模式覆盖编辑区；正文表面保持原样以便退出时精确恢复。
     var focusSession: DiagramFocusSession?
     /// 专注模式里折叠节点后同步回正文：只递增令牌，由正文视图自行重排。
@@ -2063,14 +2150,25 @@ final class Workspace {
         if selected.location != NSNotFound, selected.location >= 0,
            selected.location <= view.sourceUTF16Length,
            view.sourceUTF16Length > 0 || document.text.isEmpty {
-            document.sourceAnchor = selected.location
-            document.sourceSelectionLength = 0
-            document.sourceAnchorViewportOffset = view.viewportOffsetForCharacter(at: selected.location)
+            if let offset = view.viewportOffsetForCharacter(at: selected.location) {
+                document.sourceAnchor = selected.location
+                document.sourceSelectionLength = 0
+                document.sourceAnchorViewportOffset = offset
+            } else if let visible = view.visibleViewportAnchor() {
+                document.sourceAnchor = visible.location
+                document.sourceSelectionLength = 0
+                document.sourceAnchorViewportOffset = visible.offset
+            } else {
+                document.sourceAnchor = selected.location
+                document.sourceSelectionLength = 0
+                document.sourceAnchorViewportOffset = preservedOffset
+            }
         }
     }
 
     func toggleCurrentSourceMode() async {
         guard let document = current?.document, document.isMarkdown else { return }
+        if document.marked { return }
         let next = !document.sourceMode
         if document.reading {
             if next {
@@ -2081,15 +2179,22 @@ final class Workspace {
                     document.initialSourceStyles = SourceStyling.request(document.io, since: .max, force: true)
                 }
             } else if let view = textView, !view.isReading {
+                guard !view.compositionActive, !view.hasMarkedText() else { return }
                 captureSourceSurfaceAnchor(from: view, into: document)
             }
             document.sourceMode = next
             return
         }
-        document.sourceMode = next
         if let view = document.mountedTextView, !view.isReading {
+            guard !view.compositionActive, !view.hasMarkedText(),
+                  !(view.tableEditor.isActive && view.tableEditor.isComposing) else { return }
             view.setSourceMode(next)
+            if view.sourceMode == next {
+                document.sourceMode = next
+            }
+            return
         }
+        document.sourceMode = next
     }
 
     /// 阅读面双击或点击图节点/边切入编辑：先同步焦点分栏，再与 ⌘E 共用同一条队列、锚点状态、会话保存与聚焦。
@@ -2264,18 +2369,25 @@ final class Workspace {
         #endif
         if !document.reading { focusEditor(document) }
     }
-    /// 视图切换后编辑表面在下一轮渲染才出现；只在窗口仍为 key 时把焦点交给当前正文。
+    /// 视图切换后编辑表面在下一轮渲染才出现；每窗仅保留单一可取消聚焦请求并复核当前活跃文档未变。
     func focusEditor(_ document: NoteDocument) {
+        focusEditorTask?.cancel()
+        focusEditorTask = nil
         guard let app = NSApp, let window = app.keyWindow ?? app.mainWindow else { return }
-        Task { @MainActor [weak document] in
-            guard let document else { return }
+        let expectedPaneID = focusedPaneID
+        focusEditorTask = Task { @MainActor [weak self, weak document] in
+            defer { self?.focusEditorTask = nil }
             for _ in 0..<80 {
-                guard !document.reading, app.keyWindow === window else { return }
+                guard !Task.isCancelled, let self, let document else { return }
+                guard !document.reading,
+                      app.keyWindow === window,
+                      self.focusedPaneID == expectedPaneID,
+                      self.current?.document === document else { return }
                 if let view = document.mountedTextView, !view.isReading, view.window === window {
                     if view.tableEditor.isActive { return }
                     if view.isEditable, window.makeFirstResponder(view) { return }
                 }
-                try? await Task.sleep(for: .milliseconds(10))
+                do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
             }
         }
     }
@@ -2439,12 +2551,19 @@ final class Workspace {
     }
 
     /// 退出第一阶段：等待所有文档把最新正文写到笔记或恢复稿。
-    /// 只报告未持久化的路径，不停止文档；取消退出后界面仍可继续工作。
-    func prepareShutdown(completion: @escaping @Sendable ([String]) -> Void) {
-        for document in tabs.compactMap(\.document) {
+    /// 仅豁免用户已确认放弃的 `(文档身份, 修订)` 项；取消退出后界面仍可继续工作。
+    func prepareShutdown(
+        exemptedRevisions: [ObjectIdentifier: UInt64] = [:],
+        completion: @escaping @Sendable ([String]) -> Void
+    ) {
+        for document in tabs.compactMap(\.document) where exemptedRevisions[ObjectIdentifier(document)] != document.revision {
             _ = document.commitPendingTableDraft(finishComposition: true)
         }
-        let documents = tabs.compactMap { tab in tab.document.map { (path: tab.path, io: $0.io, noteWrite: !$0.marked) } }
+        let documents = tabs.compactMap { tab -> (path: String, io: DocumentIO, noteWrite: Bool)? in
+            guard let doc = tab.document else { return nil }
+            if exemptedRevisions[ObjectIdentifier(doc)] == doc.revision { return nil }
+            return (path: tab.path, io: doc.io, noteWrite: !doc.marked)
+        }
         guard !documents.isEmpty else { completion([]); return }
         Self.settleDocuments(documents, completion: completion)
     }

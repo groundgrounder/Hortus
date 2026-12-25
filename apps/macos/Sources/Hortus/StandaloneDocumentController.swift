@@ -81,6 +81,16 @@ final class StandaloneWatch: Sendable {
         subscription.withLock { $0.map { !$0.isFinished } ?? false }
     }
 
+    deinit {
+        let watcher = subscription.withLock { value in
+            defer { value = nil }
+            return value
+        }
+        if let watcher {
+            queue.async { watcher.close() }
+        }
+    }
+
     func close(completion: @escaping @Sendable () -> Void) {
         queue.async { [self] in
             let watcher = subscription.withLock { value in
@@ -138,6 +148,7 @@ final class StandaloneDocumentController: Identifiable {
 
     @ObservationIgnored private var watch: StandaloneWatch?
     @ObservationIgnored private var toggleTask: Task<Void, Never>?
+    @ObservationIgnored private var focusEditorTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var stopped = false
 
@@ -241,6 +252,10 @@ final class StandaloneDocumentController: Identifiable {
         guard let window else { return }
         if window.title != displayFileName {
             window.title = displayFileName
+        }
+        let subtitle = shortenedParentDirectory
+        if window.subtitle != subtitle {
+            window.subtitle = subtitle
         }
         let targetURL = URL(fileURLWithPath: canonicalPath)
         if window.representedURL != targetURL {
@@ -433,14 +448,24 @@ final class StandaloneDocumentController: Identifiable {
         if selected.location != NSNotFound, selected.location >= 0,
            selected.location <= view.sourceUTF16Length,
            view.sourceUTF16Length > 0 || document.text.isEmpty {
-            document.sourceAnchor = selected.location
-            document.sourceSelectionLength = 0
-            document.sourceAnchorViewportOffset = view.viewportOffsetForCharacter(at: selected.location)
+            if let offset = view.viewportOffsetForCharacter(at: selected.location) {
+                document.sourceAnchor = selected.location
+                document.sourceSelectionLength = 0
+                document.sourceAnchorViewportOffset = offset
+            } else if let visible = view.visibleViewportAnchor() {
+                document.sourceAnchor = visible.location
+                document.sourceSelectionLength = 0
+                document.sourceAnchorViewportOffset = visible.offset
+            } else {
+                document.sourceAnchor = selected.location
+                document.sourceSelectionLength = 0
+                document.sourceAnchorViewportOffset = preservedOffset
+            }
         }
     }
 
     func toggleCurrentSourceMode() async {
-        guard document.isMarkdown else { return }
+        guard document.isMarkdown, !document.marked else { return }
         let next = !document.sourceMode
         if document.reading {
             if next {
@@ -451,15 +476,22 @@ final class StandaloneDocumentController: Identifiable {
                     document.initialSourceStyles = SourceStyling.request(document.io, since: .max, force: true)
                 }
             } else if let view = textView, !view.isReading {
+                guard !view.compositionActive, !view.hasMarkedText() else { return }
                 captureSourceSurfaceAnchor(from: view)
             }
             document.sourceMode = next
             return
         }
-        document.sourceMode = next
         if let view = document.mountedTextView, !view.isReading {
+            guard !view.compositionActive, !view.hasMarkedText(),
+                  !(view.tableEditor.isActive && view.tableEditor.isComposing) else { return }
             view.setSourceMode(next)
+            if view.sourceMode == next {
+                document.sourceMode = next
+            }
+            return
         }
+        document.sourceMode = next
     }
 
     func switchToEditing(
@@ -586,16 +618,19 @@ final class StandaloneDocumentController: Identifiable {
     }
 
     func focusEditor() {
+        focusEditorTask?.cancel()
+        focusEditorTask = nil
         guard let window = self.window ?? NSApp?.keyWindow else { return }
-        Task { @MainActor [weak self, weak window] in
-            guard let self, let window else { return }
+        focusEditorTask = Task { @MainActor [weak self, weak window] in
+            defer { self?.focusEditorTask = nil }
             for _ in 0..<80 {
-                guard !self.document.reading, !self.stopped else { return }
+                guard !Task.isCancelled, let self, let window else { return }
+                guard !self.document.reading, !self.stopped, !self.closing else { return }
                 if let view = self.document.mountedTextView, !view.isReading, view.window === window {
                     if view.tableEditor.isActive { return }
                     if view.isEditable, window.makeFirstResponder(view) { return }
                 }
-                try? await Task.sleep(for: .milliseconds(10))
+                do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
             }
         }
     }
@@ -784,7 +819,16 @@ final class StandaloneDocumentController: Identifiable {
 
     // MARK: - 退出协同
 
-    func prepareShutdown(completion: @escaping @Sendable ([String]) -> Void) {
+    var detaching = false
+
+    func prepareShutdown(
+        exemptedRevisions: [ObjectIdentifier: UInt64] = [:],
+        completion: @escaping @Sendable ([String]) -> Void
+    ) {
+        if exemptedRevisions[ObjectIdentifier(document)] == document.revision {
+            completion([])
+            return
+        }
         _ = document.commitPendingTableDraft(finishComposition: true)
         let io = document.io
         let path = displayPath

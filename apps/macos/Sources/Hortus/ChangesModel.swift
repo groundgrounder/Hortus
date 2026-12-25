@@ -23,6 +23,8 @@ final class ChangesModel {
     private(set) var lastSummaryMainThread: Bool?
 
     @ObservationIgnored weak var workspace: Workspace?
+    @ObservationIgnored private var sessionsGeneration = 0
+    @ObservationIgnored private var selectionGeneration = 0
     @ObservationIgnored private var summaryGeneration = 0
     @ObservationIgnored private var detailGeneration = 0
     @ObservationIgnored private var summaryCancellation: ReviewCancellation?
@@ -91,21 +93,25 @@ final class ChangesModel {
             reset()
             return
         }
+        sessionsGeneration += 1
+        let requestGeneration = sessionsGeneration
+        let selectionSnapshot = selectionGeneration
         let wanted = preferred ?? selectedSessionID
         loadingSessions = true
         error = nil
         let result = await Task.detached {
             Result { try core.listAgentSessions(vault: root) }
         }.value
-        guard workspace.root == root else {
-            loadingSessions = false
+        guard workspace.root == root, sessionsGeneration == requestGeneration else {
             return
         }
         loadingSessions = false
         switch result {
         case .success(let records):
             sessions = records
-            let current = wanted.flatMap { id in records.first { $0.id == id } }
+            let userChangedSelection = selectionGeneration != selectionSnapshot
+            let effectiveWanted = userChangedSelection ? selectedSessionID : wanted
+            let current = effectiveWanted.flatMap { id in records.first { $0.id == id } }
             let chosen = current ?? records.first(where: \.usable) ?? records.first
             if selectedSessionID != chosen?.id {
                 selectedSessionID = chosen?.id
@@ -167,6 +173,7 @@ final class ChangesModel {
     }
 
     func select(sessionID: String) async {
+        selectionGeneration += 1
         guard selectedSessionID != sessionID else {
             if summary == nil { await refreshSummary() }
             return

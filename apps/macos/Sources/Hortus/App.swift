@@ -649,7 +649,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var ready = false
     private let termination = TerminationGate()
     /// 用户已明确放弃未保存的正文；之后的 terminate 不再拦截。
-    private var allowTermination = false
+    private var discardedTerminationRevisions: [ObjectIdentifier: UInt64] = [:]
     private var confirmedActiveTasksForTermination = false
     private var didFinishLaunching = false
     private var launchDecided = false
@@ -668,23 +668,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var commandAvailabilityObservers: [NSObjectProtocol] = []
     #if DEBUG
     private var agentInspectionRequested: Bool {
-        return ProcessInfo.processInfo.arguments.contains {
-            $0.hasPrefix("--agent-") && !$0.hasPrefix(AgentCliInspection.argument)
-                && !$0.hasPrefix(AgentApiInspection.argument)
-        }
-    }
-
-    private var toolTabsInspectionRequested: Bool {
-        return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--tool-tabs-inspection=") }
+        return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--agent-") }
     }
 
     /// 专注模式自检入口只在调试二进制里登记；Release 不出现参数字面量。
     private var focusInspectionRequested: Bool {
         return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix(DiagramFocusInspection.argumentPrefix) }
-    }
-
-    private var toolLabelInspectionRequested: Bool {
-        return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--tool-label-inspection=") }
     }
 
     private var fileOpsInspectionRequested: Bool {
@@ -756,13 +745,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if args.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
         if args.contains("--light") { NSApp.appearance = NSAppearance(named: .aqua) }
         if args.contains("--simulate-high-contrast") { NSApp.appearance = NSAppearance(named: .aqua) }
-        if args.contains("--inspect-show-diagram-focus") { DiagramView.alwaysShowFocusButtonForInspection = true }
         DiagramInspection.startScrollStabilityRecorder(arguments: args)
         EditorCommandInspection.start(arguments: args)
-        MenuBarInspection.schedule(arguments: args) { [weak self] in
-            guard let self else { return false }
-            return self.ready || self.application?.activeStandalone != nil
-        }
         #endif
         formatShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             nonisolated(unsafe) let keyEvent = event
@@ -860,7 +844,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var sendToTerminalInspection = false
         terminalFontInspection = TerminalFontInspection.requested
         sendToTerminalInspection = SendToTerminalInspection.requested
-        guard sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || toolTabsInspectionRequested || toolLabelInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || args.contains(where: { $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--about-snapshot=") || $0.hasPrefix("--metrics=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix(M33bInspection.argument) || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || ($0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top") }) else { return }
+        guard sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || args.contains(where: { $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--about-snapshot=") || $0.hasPrefix("--metrics=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix(M33bInspection.argument) || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || ($0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top") }) else { return }
         // 自检只设置两次一次性唤醒，其余等待由界面状态变更触发。
         let deadline = DispatchWorkItem { fputs("Hortus 自检超时\n", stderr); exit(2) }
         inspectionDeadline = deadline
@@ -955,25 +939,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                          output: String(arg.dropFirst("--settings-inspection=".count)))
             return
         }
-        if let arg = args.first(where: { $0.hasPrefix(AgentApiInspection.argument) }) {
-            await AgentApiInspection.run(application: application, record: record,
-                outputDirectory: URL(fileURLWithPath: String(arg.dropFirst(AgentApiInspection.argument.count)),
-                                     isDirectory: true), dark: args.contains("--dark"))
-            return
-        }
-        if let arg = args.first(where: { $0.hasPrefix(AgentCliInspection.argument) }) {
-            await AgentCliInspection.run(application: application,
-                outputDirectory: URL(fileURLWithPath: String(arg.dropFirst(AgentCliInspection.argument.count)), isDirectory: true))
-            return
-        }
-        if let arg = args.first(where: { $0.hasPrefix(SourceNavInspection.argument) }) {
-            await SourceNavInspection.run(
-                application: application,
-                record: record,
-                outputDirectory: URL(fileURLWithPath: String(arg.dropFirst(SourceNavInspection.argument.count)), isDirectory: true)
-            )
-            return
-        }
         if let arg = args.first(where: { $0.hasPrefix("--multi-window-inspection=") }) {
             await MultiWindowInspection.baseline(workspace: workspace, output: String(arg.dropFirst("--multi-window-inspection=".count)))
             return
@@ -1039,16 +1004,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 confirmedActiveTasksForTermination = true
             }
         }
-        // 用户已放弃未保存的正文时跳过文档阶段，但终端、监听与会话仍照常清理。
-        let abandoned = allowTermination
-        let folderTitles = application.records.flatMap { record in
-            record.workspace.tabs.map { (record.workspace.root ?? record.id) + "/" + $0.path }
-        }
-        let standaloneTitles = application.standaloneRecords.map(\.displayPath)
-        termination.begin(
+        // 仅豁免本轮用户已确认放弃的 `(文档身份, 修订)` 集合，严禁全局跳过弹窗期间其他窗口新变脏文档。
+        let exempted = discardedTerminationRevisions
+        let folderTitles = application.records
+            .filter { !$0.detaching && !$0.workspace.releasing }
+            .flatMap { record in
+                record.workspace.tabs.map { (record.workspace.root ?? record.id) + "/" + $0.path }
+            }
+        let standaloneTitles = application.standaloneRecords.filter { !$0.detaching }.map(\.displayPath)
+        let started = termination.begin(
             documentTitles: folderTitles + standaloneTitles,
             documents: { completion in
-                if abandoned { completion([]) } else { application.prepareShutdown(completion: completion) }
+                application.prepareShutdown(exemptedRevisions: exempted, completion: completion)
             },
             cleanup: { completion in application.beginShutdownCleanup(completion: completion) }
         ) { [weak self] outcome in
@@ -1063,7 +1030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        return .terminateLater
+        return started ? .terminateLater : .terminateCancel
     }
 
     private func handleBlockedTermination(_ unsaved: [String], host: Workspace, application: ApplicationWorkspace,
@@ -1072,21 +1039,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .retry:
             retry()
         case .discard:
-            // 用户明确放弃：清理这些文档的恢复稿，然后不再拦截后续 terminate。
-            allowTermination = true
+            // 用户明确放弃：仅豁免并清理当前确认的 `(文档身份, 修订)` 集合，随后重试重新核对其余文档。
             let group = DispatchGroup()
-            for record in application.records {
+            for record in application.records where !record.detaching && !record.workspace.releasing {
                 let root = record.workspace.root ?? record.id
-                let paths = record.workspace.tabs.map(\.path).filter { unsaved.contains(root + "/" + $0) }
+                let matchedTabs = record.workspace.tabs.filter { unsaved.contains(root + "/" + $0.path) }
+                for tab in matchedTabs {
+                    if let doc = tab.document {
+                        discardedTerminationRevisions[ObjectIdentifier(doc)] = doc.revision
+                    }
+                }
+                let paths = matchedTabs.map(\.path)
                 group.enter()
                 record.workspace.abandonDocuments(paths) { group.leave() }
             }
-            for standalone in application.standaloneRecords where unsaved.contains(standalone.displayPath) {
+            for standalone in application.standaloneRecords where !standalone.detaching && unsaved.contains(standalone.displayPath) {
+                discardedTerminationRevisions[ObjectIdentifier(standalone.document)] = standalone.document.revision
                 group.enter()
                 standalone.abandonForShutdown { group.leave() }
             }
             group.notify(queue: .main) { retry() }
         case .cancel:
+            discardedTerminationRevisions.removeAll()
             confirmedActiveTasksForTermination = false
         }
     }
@@ -1120,7 +1094,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         terminalFontInspection = TerminalFontInspection.requested
         sendToTerminalInspection = SendToTerminalInspection.requested
         #endif
-        let visualInspection = sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || toolTabsInspectionRequested || toolLabelInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || ProcessInfo.processInfo.arguments.contains {
+        let visualInspection = sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || ProcessInfo.processInfo.arguments.contains {
             $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix(M33bInspection.argument) || $0.hasPrefix("--quick-open-query=") || $0.hasPrefix("--search-query=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || $0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top"
         }
         let settled = withObservationTracking {
@@ -1268,22 +1242,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try await Task.detached { try data.write(to: URL(fileURLWithPath: path)) }.value
                 if args.contains("--inspect-hold-open") { return }
             }
-            if let arg = args.first(where: { $0.hasPrefix("--tool-tabs-inspection=") }) {
-                let result = try await ToolTabsInspection.run(workspace: workspace, layout: layout, arguments: args)
-                let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
-                try data.write(to: URL(fileURLWithPath: String(arg.dropFirst("--tool-tabs-inspection=".count))))
-                if args.contains("--inspect-hold-open") { return }
-                NSApp.terminate(nil)
-                return
-            }
-            if let arg = args.first(where: { $0.hasPrefix("--tool-label-inspection=") }) {
-                let result = try await ToolLabelInspection.run(workspace: workspace, layout: layout, arguments: args)
-                let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
-                try data.write(to: URL(fileURLWithPath: String(arg.dropFirst("--tool-label-inspection=".count))))
-                if args.contains("--inspect-hold-open") { return }
-                NSApp.terminate(nil)
-                return
-            }
             if let arg = args.first(where: { $0.hasPrefix("--agent-launch-inspection=") }) {
                 let result = try await AgentInspection.run(workspace: workspace, layout: layout, arguments: args)
                 let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
@@ -1331,20 +1289,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: location,
                         mouseButton: .left)?.post(tap: .cghidEventTap)
                 try await Task.sleep(for: .seconds(2))
-            }
-            if let arg = args.first(where: { $0.hasPrefix(M33aInspection.argument) }),
-               let record = application?.records.first(where: { $0.workspace === workspace }) {
-                let path = String(arg.dropFirst(M33aInspection.argument.count))
-                try await M33aInspection.run(record: record, output: URL(fileURLWithPath: path), arguments: args)
-                NSApp.terminate(nil)
-                return
-            }
-            if let arg = args.first(where: { $0.hasPrefix(M33bInspection.argument) }),
-               let record = application?.records.first(where: { $0.workspace === workspace }) {
-                let path = String(arg.dropFirst(M33bInspection.argument.count))
-                try await M33bInspection.run(record: record, outputDirectory: URL(fileURLWithPath: path, isDirectory: true), arguments: args)
-                NSApp.terminate(nil)
-                return
             }
             if let arg = args.first(where: { $0.hasPrefix("--toolbar-inspection=") }),
                let window = NSApp.windows.first(where: \.isVisible) {
