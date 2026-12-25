@@ -265,6 +265,37 @@ pub fn assemble_reading_segments(
     on_diagram_scene_updated: Rc<dyn Fn(u32, hortus_ffi::SceneData)>,
     embed_body_builder: &EmbedBodyBuilder,
 ) -> Vec<AssembledSegment> {
+    assemble_reading_segments_with_source_mapper(
+        model,
+        source_text,
+        None,
+        knowledge,
+        diagrams,
+        math,
+        media,
+        precomputed_embeds,
+        env,
+        on_diagram_collapse,
+        on_diagram_scene_updated,
+        embed_body_builder,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_reading_segments_with_source_mapper(
+    model: &DecodedReadingModel,
+    source_text: &str,
+    precomputed_source_mapper: Option<&Utf16Mapper>,
+    knowledge: Option<&KnowledgeMarkupInfo>,
+    diagrams: &[RenderedDiagram],
+    math: &[PreparedMathBlock],
+    media: &[PreparedMedia],
+    precomputed_embeds: &HashMap<usize, PreparedEmbed>,
+    env: &ReadingEnv,
+    on_diagram_collapse: Rc<dyn Fn(u32, Vec<String>, hortus_ffi::SceneData)>,
+    on_diagram_scene_updated: Rc<dyn Fn(u32, hortus_ffi::SceneData)>,
+    embed_body_builder: &EmbedBodyBuilder,
+) -> Vec<AssembledSegment> {
     let prop_label = crate::i18n::tr(crate::i18n::Key::ReadingPropertiesLabel);
     let has_props = model.text.starts_with('\u{e000}');
     let (text_cow, prop_delta_u16, frontmatter_layout): (
@@ -295,7 +326,14 @@ pub fn assemble_reading_segments(
     let text: &str = text_cow.as_ref();
 
     let disp_mapper = Utf16Mapper::new(text);
-    let src_mapper = Utf16Mapper::new(source_text);
+    let owned_src_mapper;
+    let src_mapper = match precomputed_source_mapper {
+        Some(existing) => existing,
+        None => {
+            owned_src_mapper = Utf16Mapper::new(source_text);
+            &owned_src_mapper
+        }
+    };
     let shared_diagram_source: Arc<str> = Arc::from(source_text);
 
     let mut block_index_by_id = HashMap::with_capacity(model.blocks.len());
@@ -521,7 +559,7 @@ pub fn assemble_reading_segments(
                         resolved_path: link.resolved_path.clone(),
                     })
                 } else {
-                    extract_wiki_link_local(source_text, &src_mapper, abs_src_u16).map(|link| {
+                    extract_wiki_link_local(source_text, src_mapper, abs_src_u16).map(|link| {
                         LinkAction::Wiki {
                             target: link.target,
                             heading: link.heading,
@@ -542,7 +580,7 @@ pub fn assemble_reading_segments(
                     .is_some_and(|hit| (hit.start_utf16..hit.end_utf16).contains(&abs_src_u16))
                 {
                     markdown_link =
-                        extract_markdown_link_local(source_text, &src_mapper, abs_src_u16);
+                        extract_markdown_link_local(source_text, src_mapper, abs_src_u16);
                 }
                 if let Some(hit) = &markdown_link {
                     link_spans.push(LinkSpan {
@@ -785,7 +823,7 @@ pub fn assemble_reading_segments(
         source_text,
         &block_disp_starts_u16,
         &disp_mapper,
-        &src_mapper,
+        src_mapper,
     ) {
         let card = build_reading_code_block_card(&cb.code, cb.language);
         block_breaks.push(BlockBreak {

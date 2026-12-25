@@ -79,6 +79,7 @@ struct QuerySnapshot {
     table_coords: Option<(usize, usize)>,
     cell_text: Option<String>,
     sel: (usize, usize),
+    sel_utf16: (u64, u64),
     revision: u64,
     outer_edit_seq: Option<u64>,
 }
@@ -523,7 +524,7 @@ impl WindowInner {
         ) {
             return None;
         }
-        let edit = tab.edit_state.borrow();
+        let mut edit = tab.edit_state.borrow_mut();
         let composing = tab.live_preview.is_preedit_active()
             || edit.preedit_active
             || tab.live_preview_blocks.is_inline_preedit_active();
@@ -531,7 +532,6 @@ impl WindowInner {
             return None;
         }
         let (revision, edit_seq) = (edit.revision, edit.edit_seq);
-        drop(edit);
 
         #[cfg(test)]
         {
@@ -541,6 +541,7 @@ impl WindowInner {
         }
 
         if tab.live_preview_blocks.is_table_editing() {
+            drop(edit);
             let (row, col, text, sel_s, sel_e) =
                 tab.live_preview_blocks.active_table_cell_snapshot()?;
             Some(QuerySnapshot {
@@ -548,11 +549,22 @@ impl WindowInner {
                 table_coords: Some((row, col)),
                 cell_text: Some(text),
                 sel: (sel_s, sel_e),
+                sel_utf16: (0, 0),
                 revision,
                 outer_edit_seq: None,
             })
         } else {
             let sel = buffer_selection_chars(&tab.edit_buffer);
+            let (u16_s, u16_e) = if sel.0 == sel.1 {
+                let u = edit.char_to_utf16(sel.0) as u64;
+                (u, u)
+            } else {
+                (
+                    edit.char_to_utf16(sel.0) as u64,
+                    edit.char_to_utf16(sel.1) as u64,
+                )
+            };
+            drop(edit);
             #[cfg(test)]
             {
                 tab.format_toolbar_sync
@@ -564,6 +576,7 @@ impl WindowInner {
                 table_coords: None,
                 cell_text: None,
                 sel,
+                sel_utf16: (u16_s, u16_e),
                 revision,
                 outer_edit_seq: Some(edit_seq),
             })
@@ -586,6 +599,7 @@ impl WindowInner {
         let expected_seq = snap.outer_edit_seq;
         let expected_coords = snap.table_coords;
         let expected_sel = snap.sel;
+        let expected_sel_utf16 = snap.sel_utf16;
         let is_table_cell = snap.is_table_cell;
         let text_bg = snap.cell_text;
 
@@ -600,32 +614,32 @@ impl WindowInner {
         #[cfg(test)]
         let bg_probe_session_handle = std::sync::Arc::clone(&bg_probe_session);
         glib::MainContext::default().spawn_local(async move {
-            let ctx_res = gio::spawn_blocking(move || {
-                #[cfg(test)]
-                let text_from_session = text_bg.is_none();
-                let text = match text_bg {
-                    Some(text) => text,
-                    None => {
-                        let snapshot = session.snapshot().ok()?;
-                        if snapshot.revision != expected_rev {
-                            return None;
-                        }
-                        snapshot.text
+            let ctx_res = gio::spawn_blocking(move || match text_bg {
+                Some(text) => {
+                    #[cfg(test)]
+                    {
+                        bg_probe_chars_handle
+                            .store(text.chars().count(), std::sync::atomic::Ordering::Relaxed);
+                        bg_probe_session_handle.store(false, std::sync::atomic::Ordering::Relaxed);
                     }
-                };
-                #[cfg(test)]
-                {
-                    bg_probe_chars_handle
-                        .store(text.chars().count(), std::sync::atomic::Ordering::Relaxed);
-                    bg_probe_session_handle
-                        .store(text_from_session, std::sync::atomic::Ordering::Relaxed);
+                    Some(compute_format_context_for_chars(
+                        text,
+                        expected_sel.0,
+                        expected_sel.1,
+                        is_table_cell,
+                    ))
                 }
-                Some(compute_format_context_for_chars(
-                    text,
-                    expected_sel.0,
-                    expected_sel.1,
-                    is_table_cell,
-                ))
+                None => {
+                    let ctx = session
+                        .format_context(expected_sel_utf16.0, expected_sel_utf16.1)
+                        .ok()?;
+                    #[cfg(test)]
+                    {
+                        bg_probe_chars_handle.store(0, std::sync::atomic::Ordering::Relaxed);
+                        bg_probe_session_handle.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Some(ctx)
+                }
             })
             .await;
 

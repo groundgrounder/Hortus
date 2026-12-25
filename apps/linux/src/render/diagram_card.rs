@@ -6,8 +6,10 @@
 
 use crate::render::diagram::{
     DiagramExportKind, DiagramExportMeta, DiagramHighlight, RenderedDiagram, build_export_popover,
-    draw_scene, hit_test, render_block_with_engine,
+    draw_highlight, draw_scene, hit_test, render_block_with_engine,
 };
+use gtk4::cairo;
+use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -31,15 +33,30 @@ pub struct DiagramCallbacks {
 
 pub(crate) type DiagramSourceCallback = Rc<dyn Fn(u32, u32)>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StaticCacheKey {
+    scene_rev: u64,
+    px_w: i32,
+    px_h: i32,
+    scale_factor: i32,
+    is_dark: bool,
+    high_contrast: bool,
+}
+
 struct DiagramCardState {
     note_path: String,
     source: Arc<str>,
     mmd: bool,
     ordinal: u32,
     scene: RefCell<SceneData>,
+    scene_rev: Cell<u64>,
+    static_cache: RefCell<Option<(StaticCacheKey, cairo::ImageSurface)>>,
+    static_cache_builds: Cell<u64>,
+    static_cache_hits: Cell<u64>,
     collapsed: RefCell<Vec<String>>,
     previous: RefCell<Option<DiagramPrevious>>,
     hovered: RefCell<Option<SceneHit>>,
+    focused_hit_idx: Cell<Option<usize>>,
     last_width: Cell<f64>,
     rerender_gen: Cell<u64>,
     pending_relayouts: Cell<u32>,
@@ -84,6 +101,34 @@ impl DiagramCard {
         if let Some(state) = &self.state {
             state.on_source.replace(Some(callback));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drawing_area_for_test(&self) -> Option<gtk4::DrawingArea> {
+        self.state.as_ref().map(|st| st.drawing.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn static_cache_stats_for_test(&self) -> Option<(u64, u64)> {
+        self.state
+            .as_ref()
+            .map(|st| (st.static_cache_builds.get(), st.static_cache_hits.get()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_hover_draw_for_test(&self, hit_index: Option<usize>) {
+        let Some(ref st) = self.state else { return };
+        let next = hit_index.and_then(|idx| {
+            st.scene
+                .borrow()
+                .hit_regions
+                .iter()
+                .filter(|h| h.can_collapse || h.link_target.is_some())
+                .nth(idx)
+                .cloned()
+        });
+        *st.hovered.borrow_mut() = next;
+        st.drawing.queue_draw();
     }
 
     pub fn widget(&self) -> &gtk4::Widget {
@@ -223,6 +268,8 @@ impl DiagramCard {
                 st.drawing
                     .set_content_height(new_scene.height.ceil().max(48.0) as i32);
                 *st.scene.borrow_mut() = new_scene.clone();
+                st.scene_rev.set(st.scene_rev.get().wrapping_add(1));
+                st.static_cache.borrow_mut().take();
                 st.drawing.queue_draw();
                 if st.pending_collapse_persist.replace(false) {
                     let collapsed_now = st.collapsed.borrow().clone();
@@ -322,6 +369,8 @@ fn trigger_collapse_toggle(st: &Rc<DiagramCardState>, node_id: &str) {
             st.drawing
                 .set_content_height(new_scene.height.ceil().max(48.0) as i32);
             *st.scene.borrow_mut() = new_scene.clone();
+            st.scene_rev.set(st.scene_rev.get().wrapping_add(1));
+            st.static_cache.borrow_mut().take();
             st.drawing.queue_draw();
             st.pending_collapse_persist.set(false);
             (st.callbacks.on_collapse_changed)(ordinal, next_collapsed, new_scene);
@@ -373,6 +422,43 @@ pub fn build_diagram_card(
     drawing.set_content_height(scene.height.ceil().max(48.0) as i32);
     drawing.set_hexpand(true);
     drawing.set_halign(gtk4::Align::Fill);
+    drawing.set_focusable(true);
+    drawing.set_accessible_role(gtk4::AccessibleRole::Group);
+    drawing.update_property(&[gtk4::accessible::Property::Label(crate::i18n::tr(
+        crate::i18n::Key::DiagramFocusBtnTooltip,
+    ))]);
+
+    {
+        let sm_handlers: Rc<RefCell<Option<(glib::SignalHandlerId, glib::SignalHandlerId)>>> =
+            Rc::new(RefCell::new(None));
+        let map_handlers = Rc::clone(&sm_handlers);
+        drawing.connect_map(move |area| {
+            if map_handlers.borrow().is_some() {
+                return;
+            }
+            let sm = adw::StyleManager::default();
+            let weak_dark = area.downgrade();
+            let dark_id = sm.connect_dark_notify(move |_| {
+                if let Some(a) = weak_dark.upgrade() {
+                    a.queue_draw();
+                }
+            });
+            let weak_hc = area.downgrade();
+            let hc_id = sm.connect_high_contrast_notify(move |_| {
+                if let Some(a) = weak_hc.upgrade() {
+                    a.queue_draw();
+                }
+            });
+            *map_handlers.borrow_mut() = Some((dark_id, hc_id));
+        });
+        drawing.connect_unmap(move |_| {
+            if let Some((dark_id, hc_id)) = sm_handlers.borrow_mut().take() {
+                let sm = adw::StyleManager::default();
+                sm.disconnect(dark_id);
+                sm.disconnect(hc_id);
+            }
+        });
+    }
 
     let state = Rc::new(DiagramCardState {
         note_path,
@@ -380,9 +466,14 @@ pub fn build_diagram_card(
         mmd,
         ordinal,
         scene: RefCell::new(scene),
+        scene_rev: Cell::new(1),
+        static_cache: RefCell::new(None),
+        static_cache_builds: Cell::new(0),
+        static_cache_hits: Cell::new(0),
         collapsed: RefCell::new(initial.collapsed),
         previous: RefCell::new(initial.previous),
         hovered: RefCell::new(None),
+        focused_hit_idx: Cell::new(None),
         last_width: Cell::new(
             if (diagram_render_width(content_width) - initial_scene_w).abs() > 16.0 {
                 initial_scene_w.max(160.0)
@@ -401,31 +492,153 @@ pub fn build_diagram_card(
 
     {
         let weak = Rc::downgrade(&state);
-        drawing.set_draw_func(move |_, cr, _, _| {
+        drawing.set_draw_func(move |area, cr, _, _| {
             let Some(st) = weak.upgrade() else { return };
             let current = st.scene.borrow();
-            let accent = crate::platform::style::current_accent_rgba();
-            let hl = st.hovered.borrow().as_ref().and_then(|hit| {
-                (hit.can_collapse || hit.link_target.is_some()).then(|| DiagramHighlight {
-                    rect: hit.rect.clone(),
+            let theme = crate::platform::style::ThemeContext::current();
+            let scale_factor = area.scale_factor().max(1);
+            let logical_w = current.width.ceil().max(120.0) as i32;
+            let logical_h = current.height.ceil().max(48.0) as i32;
+            let px_w = logical_w.saturating_mul(scale_factor);
+            let px_h = logical_h.saturating_mul(scale_factor);
+            let key = StaticCacheKey {
+                scene_rev: st.scene_rev.get(),
+                px_w,
+                px_h,
+                scale_factor,
+                is_dark: theme.is_dark,
+                high_contrast: theme.high_contrast,
+            };
+            // 仅在尺寸/主题/场景代数变化时重栅格化静态图层，悬停移动只叠绘高亮框。
+            let painted_cached = if px_w > 0 && px_h > 0 && px_w <= 8192 && px_h <= 8192 {
+                let mut cache = st.static_cache.borrow_mut();
+                let need_rebuild = cache.as_ref().is_none_or(|(k, _)| *k != key);
+                if need_rebuild {
+                    if let Ok(surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, px_w, px_h)
+                        && let Ok(surf_cr) = cairo::Context::new(&surf)
+                    {
+                        surf_cr.scale(f64::from(scale_factor), f64::from(scale_factor));
+                        draw_scene(&surf_cr, &current, None, None);
+                        surf.flush();
+                        st.static_cache_builds
+                            .set(st.static_cache_builds.get().saturating_add(1));
+                        *cache = Some((key, surf));
+                    }
+                } else {
+                    st.static_cache_hits
+                        .set(st.static_cache_hits.get().saturating_add(1));
+                }
+                if let Some((_, ref surf)) = *cache {
+                    let _ = cr.save();
+                    let inv = 1.0 / f64::from(scale_factor);
+                    cr.scale(inv, inv);
+                    let _ = cr.set_source_surface(surf, 0.0, 0.0);
+                    let _ = cr.paint();
+                    let _ = cr.restore();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !painted_cached {
+                draw_scene(cr, &current, None, None);
+            }
+
+            let active_hit = st.hovered.borrow().clone().or_else(|| {
+                let idx = st.focused_hit_idx.get()?;
+                current
+                    .hit_regions
+                    .iter()
+                    .filter(|h| h.can_collapse || h.link_target.is_some())
+                    .nth(idx)
+                    .cloned()
+            });
+            let (hl_fill, hl_border) = crate::platform::style::diagram_hover_colors(theme);
+            if let Some(hit) = active_hit
+                && (hit.can_collapse || hit.link_target.is_some())
+            {
+                let hl = DiagramHighlight {
+                    rect: hit.rect,
                     fill: SceneColor {
-                        r: f64::from(accent.red()),
-                        g: f64::from(accent.green()),
-                        b: f64::from(accent.blue()),
-                        a: 0.11,
+                        r: f64::from(hl_fill.red()),
+                        g: f64::from(hl_fill.green()),
+                        b: f64::from(hl_fill.blue()),
+                        a: f64::from(hl_fill.alpha()),
                     },
                     border: SceneColor {
-                        r: f64::from(accent.red()),
-                        g: f64::from(accent.green()),
-                        b: f64::from(accent.blue()),
-                        a: 0.50,
+                        r: f64::from(hl_border.red()),
+                        g: f64::from(hl_border.green()),
+                        b: f64::from(hl_border.blue()),
+                        a: f64::from(hl_border.alpha()),
                     },
-                    border_width: 1.0,
-                })
-            });
-            draw_scene(cr, &current, None, hl.as_ref());
+                    border_width: if theme.high_contrast { 2.0 } else { 1.0 },
+                };
+                draw_highlight(cr, &hl);
+            }
         });
     }
+
+    let key_ctrl = gtk4::EventControllerKey::new();
+    {
+        let weak = Rc::downgrade(&state);
+        key_ctrl.connect_key_pressed(move |_, keyval, _, _| {
+            let Some(st) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let interactive_hits: Vec<SceneHit> = st
+                .scene
+                .borrow()
+                .hit_regions
+                .iter()
+                .filter(|h| h.can_collapse || h.link_target.is_some())
+                .cloned()
+                .collect();
+            match keyval {
+                gdk::Key::Right | gdk::Key::Down if !interactive_hits.is_empty() => {
+                    let next = st
+                        .focused_hit_idx
+                        .get()
+                        .map_or(0, |i| (i + 1) % interactive_hits.len());
+                    st.focused_hit_idx.set(Some(next));
+                    st.drawing.queue_draw();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Left | gdk::Key::Up if !interactive_hits.is_empty() => {
+                    let prev = st
+                        .focused_hit_idx
+                        .get()
+                        .map_or(interactive_hits.len() - 1, |i| {
+                            (i + interactive_hits.len() - 1) % interactive_hits.len()
+                        });
+                    st.focused_hit_idx.set(Some(prev));
+                    st.drawing.queue_draw();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
+                    let chosen = st
+                        .focused_hit_idx
+                        .get()
+                        .and_then(|idx| interactive_hits.get(idx))
+                        .or_else(|| interactive_hits.first())
+                        .cloned();
+                    if let Some(hit) = chosen {
+                        if hit.can_collapse {
+                            trigger_collapse_toggle(&st, &hit.node_id);
+                        } else if let Some(target) = hit.link_target {
+                            (st.callbacks.on_open_link)(target, hit.link_heading);
+                        }
+                    } else {
+                        (st.callbacks.on_focus)(st.ordinal);
+                    }
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+    }
+    drawing.add_controller(key_ctrl);
 
     let motion = gtk4::EventControllerMotion::new();
     {

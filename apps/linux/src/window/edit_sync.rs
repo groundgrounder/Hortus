@@ -1064,7 +1064,7 @@ fn schedule_buffer_rollback(
                 &buf.iter_at_offset(cursor.clamp(0, max)),
                 &buf.iter_at_offset(bound.clamp(0, max)),
             );
-            launch_source_mode_anchor_sync(&w, &path_now, anchor.0, anchor.1, scroll_gen, 16);
+            launch_source_mode_anchor_sync(&w, &path_now, anchor.0, anchor.1, scroll_gen);
         }
         let (locked, deferred_save) = {
             let mut edit = edit_rb.borrow_mut();

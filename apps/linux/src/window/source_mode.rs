@@ -7,8 +7,9 @@
 
 use crate::window::commands::WindowCommand;
 use crate::window::mode_anchor::{
-    ModeSwitchAnchor, capture_edit_anchor, capture_reading_anchor, capture_source_mode_anchor,
-    launch_edit_anchor_sync, launch_source_mode_anchor_sync, restore_reading_anchor_now_or_settle,
+    ModeSwitchAnchor, capture_edit_anchor, capture_reading_anchor,
+    capture_source_mode_anchor_for_edit, launch_edit_anchor_sync, launch_source_mode_anchor_sync,
+    restore_reading_anchor_now_or_settle,
 };
 use crate::window::reading_layout::ReadingScrollTarget;
 use crate::window::shell::WindowInner;
@@ -318,23 +319,17 @@ impl WindowInner {
         if next_source_mode {
             // 1. 先原子提交并关闭活动内层代码/表格编辑器，记录待落位的精准外层光标/选区
             let inline_y = blocks_ctrl.active_inline_caret_y(&edit_scrolled);
-            let (mut anchor_char_off, mut anchor) = capture_source_mode_anchor(
+            let (mut anchor_char_off, mut anchor) = capture_source_mode_anchor_for_edit(
                 &edit_view,
                 &edit_buffer,
                 &edit_scrolled,
-                &edit_state.borrow().text,
+                &mut edit_state.borrow_mut(),
             );
             let handoff_sel = blocks_ctrl.commit_and_close_inline_editors_with_cursor_handoff();
             if let (Some(y), Some((insert, _))) = (inline_y, handoff_sel) {
                 anchor_char_off = insert;
                 anchor = ModeSwitchAnchor {
-                    source_utf16: edit_state
-                        .borrow()
-                        .text
-                        .chars()
-                        .take(insert)
-                        .map(char::len_utf16)
-                        .sum::<usize>() as u64,
+                    source_utf16: edit_state.borrow_mut().char_to_utf16(insert) as u64,
                     viewport_offset_y: y,
                 };
             }
@@ -376,14 +371,14 @@ impl WindowInner {
             }
             edit_view.grab_focus();
 
-            launch_source_mode_anchor_sync(self, &path, anchor_char_off, anchor, scroll_gen, 10);
+            launch_source_mode_anchor_sync(self, &path, anchor_char_off, anchor, scroll_gen);
         } else {
             let current_rev = edit_state.borrow().revision;
-            let (anchor_char_off, anchor) = capture_source_mode_anchor(
+            let (anchor_char_off, anchor) = capture_source_mode_anchor_for_edit(
                 &edit_view,
                 &edit_buffer,
                 &edit_scrolled,
-                &edit_state.borrow().text,
+                &mut edit_state.borrow_mut(),
             );
 
             let scroll_gen = {
@@ -409,7 +404,7 @@ impl WindowInner {
             // 立即在后台按最新 revision 准备块级预览
             crate::editor::live_preview_blocks_sync::refresh_edit_blocks_now(self, &path);
             edit_view.grab_focus();
-            launch_source_mode_anchor_sync(self, &path, anchor_char_off, anchor, scroll_gen, 14);
+            launch_source_mode_anchor_sync(self, &path, anchor_char_off, anchor, scroll_gen);
         }
 
         self.sync_source_mode_ui();

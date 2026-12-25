@@ -212,6 +212,7 @@ pub struct PreparedReadingNote {
     pub media: Vec<PreparedMedia>,
     pub knowledge: Option<KnowledgeMarkupInfo>,
     pub embeds: HashMap<usize, PreparedEmbed>,
+    pub source_mapper: Option<Arc<Utf16Mapper>>,
     #[cfg_attr(not(feature = "automation"), allow(dead_code))]
     pub prepared_off_main_thread: bool,
 }
@@ -266,6 +267,7 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
             media: Vec::new(),
             knowledge: None,
             embeds: HashMap::new(),
+            source_mapper: None,
             prepared_off_main_thread: std::thread::current().id() != req.main_thread,
         });
     }
@@ -318,6 +320,7 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
     let mut diagrams = Vec::new();
     let mut ordinal = 0u32;
     let diagram_width = diagram_render_width(req.content_width);
+    let mut precomputed_src_mapper: Option<Arc<Utf16Mapper>> = None;
     if is_mmd {
         let collapsed = if is_standalone {
             Vec::new()
@@ -362,7 +365,8 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
             }),
         }
     } else {
-        let src_mapper = Utf16Mapper::new(&source_text);
+        let src_mapper = Arc::new(Utf16Mapper::new(&source_text));
+        precomputed_src_mapper = Some(Arc::clone(&src_mapper));
         for blk in &model.blocks {
             if !blk.diagram {
                 continue;
@@ -487,6 +491,7 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
         media: prepared_media,
         knowledge,
         embeds,
+        source_mapper: precomputed_src_mapper,
         prepared_off_main_thread: std::thread::current().id() != req.main_thread,
     })
 }

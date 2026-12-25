@@ -860,14 +860,13 @@ fn l31_edit_b_03_completion_and_incremental_offsets() {
                 capture_chars, 0,
                 "collapsed-caret capture must not copy full edit_buffer text on main thread"
             );
-            assert!(
-                bg_chars >= long_text.chars().count(),
-                "background query chars={bg_chars} fixture={}",
-                long_text.chars().count()
+            assert_eq!(
+                bg_chars, 0,
+                "outer background format query must use DocumentSession::format_context without copying full text, got bg_chars={bg_chars}"
             );
             assert!(
                 used_session,
-                "outer document context must be computed from session snapshot on worker"
+                "outer document context must be queried directly from DocumentSession::format_context on worker"
             );
 
             let end = editor.buffer.end_iter();

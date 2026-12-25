@@ -530,14 +530,9 @@ impl WindowInner {
             let target_char = target_iter.offset().clamp(0, tab.edit_buffer.char_count());
             let pixels = tab.edit_scrolled.vadjustment().value();
             let (caret, _) = tab.edit_view.cursor_locations(Some(&target_iter));
-            let edit = tab.edit_state.borrow();
+            let mut edit = tab.edit_state.borrow_mut();
             let anchor = ModeSwitchAnchor {
-                source_utf16: edit
-                    .text
-                    .chars()
-                    .take(target_char as usize)
-                    .map(char::len_utf16)
-                    .sum::<usize>() as u64,
+                source_utf16: edit.char_to_utf16(target_char as usize) as u64,
                 viewport_offset_y: f64::from(caret.y() + tab.edit_view.top_margin()) - pixels,
             };
             let locked = edit.is_edit_locked();
@@ -574,7 +569,7 @@ impl WindowInner {
         self.sync_active_tab_ui();
         edit_view.grab_focus();
 
-        launch_source_mode_anchor_sync(self, path, target_char as usize, anchor, scroll_gen, 16);
+        launch_source_mode_anchor_sync(self, path, target_char as usize, anchor, scroll_gen);
 
         self.sync_active_outline_highlight();
         self.persist_window_session();

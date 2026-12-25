@@ -581,6 +581,19 @@ pub(crate) fn capture_source_mode_anchor(
     )
 }
 
+/// 同 `capture_source_mode_anchor`，但复用 `EditState` 稀疏检查点在 `O(log N)` 内计算 UTF-16 偏移。
+pub(crate) fn capture_source_mode_anchor_for_edit(
+    edit_view: &gtk4::TextView,
+    edit_buffer: &gtk4::TextBuffer,
+    edit_scrolled: &gtk4::ScrolledWindow,
+    edit_state: &mut crate::editor::session_controller::EditState,
+) -> (usize, ModeSwitchAnchor) {
+    let (char_off, mut anchor) =
+        capture_source_mode_anchor(edit_view, edit_buffer, edit_scrolled, "");
+    anchor.source_utf16 = edit_state.char_to_utf16(char_off) as u64;
+    (char_off, anchor)
+}
+
 /// 切入/退出源码模式后的无损光标保锚：严禁移动用户当前光标或选区，仅在布局与块重排收敛期间静默补偿 `vadjustment`。
 pub(crate) fn launch_source_mode_anchor_sync(
     win: &Rc<WindowInner>,
@@ -588,7 +601,6 @@ pub(crate) fn launch_source_mode_anchor_sync(
     anchor_char_off: usize,
     anchor: ModeSwitchAnchor,
     scroll_gen: u64,
-    _attempts_left: u8,
 ) {
     launch_reading_dblclick_anchor_sync(
         win,

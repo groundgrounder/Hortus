@@ -56,11 +56,7 @@ fn tab_current_utf16(tab: &crate::window::state::OpenNoteTab) -> u64 {
         };
         let (iter, _) = tab.edit_view.line_at_y(by.max(0));
         let char_off = iter.offset().max(0) as usize;
-        edit.text
-            .chars()
-            .take(char_off)
-            .map(|c| c.len_utf16() as u64)
-            .sum()
+        edit.char_to_utf16_ref(char_off) as u64
     }
 }
 
@@ -72,11 +68,8 @@ impl WindowInner {
             st.active_outline_index = None;
         }
         clear_box(&self.outline_box);
-        let lbl = gtk4::Label::new(Some(message));
-        lbl.add_css_class("dim-label");
-        lbl.add_css_class("caption");
-        lbl.set_margin_top(16);
-        self.outline_box.append(&lbl);
+        self.outline_box
+            .append(&crate::ui::build_compact_empty_hint(message));
     }
 
     pub fn render_outline(self: &Rc<Self>, note_path: &str, headings: &[HeadingItem]) {

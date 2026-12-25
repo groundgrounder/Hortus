@@ -25,8 +25,8 @@ use crate::platform::typography::{
 use crate::reading::assemble::compute_stats;
 use crate::reading::assemble::{
     AssembledSegment, DisplaySourceSpan, DisplaySpanKind, InlineAnchor, LinkAction, LinkSpan,
-    ReadingCalloutMeta, TextSegmentData, assemble_reading_segments, convert_embed_to_model,
-    make_diagram_callbacks,
+    ReadingCalloutMeta, TextSegmentData, assemble_reading_segments,
+    assemble_reading_segments_with_source_mapper, convert_embed_to_model, make_diagram_callbacks,
 };
 #[cfg(feature = "automation")]
 use crate::reading::prepare::NoteReadingStats;
@@ -271,6 +271,275 @@ impl ReadingSegment {
             | Self::Hr { source_end, .. } => *source_end,
         }
     }
+
+    fn apply_theme(&self, ctx: ThemeContext) {
+        match self {
+            Self::CodeBlock { card, .. } => {
+                card.apply_theme(ctx);
+                crate::platform::style::apply_tag_table_theme_with(
+                    &card.buffer().tag_table(),
+                    ctx.is_dark,
+                    ctx.accent,
+                    ctx.high_contrast,
+                );
+                card.text_view().queue_draw();
+            }
+            Self::Text(t) => {
+                crate::platform::style::apply_tag_table_theme_with(
+                    &t.buffer.tag_table(),
+                    ctx.is_dark,
+                    ctx.accent,
+                    ctx.high_contrast,
+                );
+                queue_draw_widget_tree(t.view.upcast_ref());
+                if let Some(parent) = t.view.parent() {
+                    parent.queue_draw();
+                }
+            }
+            Self::Table { table, .. } => {
+                table.apply_theme(ctx);
+                queue_draw_widget_tree(table.widget());
+            }
+            Self::DisplayMath { math, .. } => {
+                queue_draw_widget_tree(math.widget());
+            }
+            Self::Image { image, .. } => {
+                image.widget().queue_draw();
+            }
+            Self::Hr { separator, .. } => {
+                if ctx.high_contrast {
+                    separator.add_css_class("hortus-reading-hr-hc");
+                } else {
+                    separator.remove_css_class("hortus-reading-hr-hc");
+                }
+            }
+            Self::Embed { embed, .. } => embed.apply_theme(ctx),
+            Self::Diagram { card, .. } => {
+                queue_draw_widget_tree(card.widget());
+            }
+        }
+    }
+
+    fn apply_code_font(&self, family: &str) {
+        match self {
+            Self::Text(t) => {
+                crate::platform::style::apply_tag_table_monospace_family(
+                    &t.buffer.tag_table(),
+                    family,
+                );
+                t.view.queue_draw();
+                if let Some(parent) = t.view.parent() {
+                    parent.queue_draw();
+                }
+            }
+            Self::Table { table, .. } => table.apply_code_font(family),
+            Self::Embed { embed, .. } => embed.apply_code_font(family),
+            // CodeBlockCard 字体家族由 CSS `.hortus-code-view` 统一驱动，其标签表无 `"code"` 标签，无需空转遍历。
+            _ => {}
+        }
+    }
+
+    fn relayout_to_width(&self, avail_w: f64, rounded_w: i32) {
+        match self {
+            Self::Text(t) => {
+                if let Some(ref layout) = t.list_layout
+                    && (rounded_w - layout.last_avail_w.get()).abs() >= 4
+                {
+                    apply_reading_list_layout(&t.view, &t.buffer, layout, avail_w);
+                }
+            }
+            Self::Diagram { card, .. } => card.relayout_to_width(avail_w),
+            Self::Embed { embed, .. } => embed.relayout_to_width(avail_w),
+            Self::Table { table, .. } => table.relayout_to_width(avail_w),
+            _ => {}
+        }
+    }
+}
+
+const READING_LAZY_SEGMENT_THRESHOLD: usize = 24;
+const READING_LAZY_INITIAL_SEGMENTS: usize = 16;
+
+struct LazySegmentSlot {
+    source_start: u64,
+    source_end: u64,
+    placeholder: Option<gtk4::Box>,
+    pending: Option<AssembledSegment>,
+    mounted: Option<ReadingSegment>,
+}
+
+struct LazyReadingState {
+    content_box: gtk4::Box,
+    env: ReadingEnv,
+    dblclick_ctx: Option<ReadingDoubleClickCtx>,
+    text_resize: TextResizeCoalescer,
+    double_click_targets: Rc<RefCell<DoubleClickTargets>>,
+    slots: RefCell<Vec<LazySegmentSlot>>,
+    last_theme: std::cell::Cell<Option<ThemeContext>>,
+    last_code_font: RefCell<Option<String>>,
+    last_avail_w: std::cell::Cell<Option<f64>>,
+    pending_scroll_materialize: std::cell::Cell<bool>,
+    scroll_handler: RefCell<Option<(gtk4::Adjustment, gtk4::glib::SignalHandlerId)>>,
+}
+
+impl LazyReadingState {
+    fn materialize_index(&self, idx: usize) -> Option<ReadingSegment> {
+        let (pending, placeholder, is_first) = {
+            let mut slots = self.slots.borrow_mut();
+            let slot = slots.get_mut(idx)?;
+            if let Some(ref seg) = slot.mounted {
+                return Some(seg.clone());
+            }
+            (slot.pending.take()?, slot.placeholder.take(), idx == 0)
+        };
+        let (new_widget, mounted) = mount_single_segment(
+            &self.content_box,
+            pending,
+            is_first,
+            &self.env,
+            false,
+            self.dblclick_ctx.as_ref(),
+            &self.text_resize,
+            Some(&self.double_click_targets),
+        );
+        if let Some(ph) = placeholder {
+            let prev = ph.prev_sibling();
+            self.content_box
+                .insert_child_after(&new_widget, prev.as_ref());
+            self.content_box.remove(&ph);
+        } else {
+            self.content_box.append(&new_widget);
+        }
+        if let Some(theme) = self.last_theme.get() {
+            mounted.apply_theme(theme);
+        }
+        if let Some(ref fam) = *self.last_code_font.borrow() {
+            mounted.apply_code_font(fam);
+        }
+        if let Some(w) = self.last_avail_w.get() {
+            mounted.relayout_to_width(w, w.round().max(120.0) as i32);
+        }
+        if let Some(slot) = self.slots.borrow_mut().get_mut(idx) {
+            slot.mounted = Some(mounted.clone());
+        }
+        Some(mounted)
+    }
+
+    fn materialize_for_viewport(&self, top_y: f64, viewport_h: f64) {
+        let overscan = viewport_h.max(320.0);
+        let lo_y = (top_y - overscan).max(0.0);
+        let hi_y = top_y + viewport_h.max(240.0) + overscan;
+        let to_mount: Vec<usize> = {
+            let slots = self.slots.borrow();
+            let mut y = f64::from(self.content_box.margin_top());
+            let spacing = f64::from(self.content_box.spacing());
+            let mut indices = Vec::new();
+            for (idx, slot) in slots.iter().enumerate() {
+                let h = if let Some(ref ph) = slot.placeholder {
+                    f64::from(ph.height().max(ph.height_request()).max(48))
+                } else if let Some(ref m) = slot.mounted {
+                    f64::from(m.widget().height().max(32))
+                } else {
+                    120.0
+                };
+                if y + h >= lo_y && y <= hi_y && slot.pending.is_some() {
+                    indices.push(idx);
+                }
+                y += h + spacing;
+            }
+            indices
+        };
+        for idx in to_mount {
+            let _ = self.materialize_index(idx);
+        }
+    }
+
+    fn materialize_for_source_utf16(&self, target_utf16: u64) {
+        let idx_opt = {
+            let slots = self.slots.borrow();
+            slots
+                .iter()
+                .position(|s| target_utf16 <= s.source_end)
+                .or_else(|| slots.len().checked_sub(1))
+        };
+        if let Some(idx) = idx_opt {
+            let start = idx.saturating_sub(2);
+            let end = (idx + 4).min(self.slots.borrow().len());
+            for i in start..end {
+                let _ = self.materialize_index(i);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn mounted_count(&self) -> usize {
+        self.slots
+            .borrow()
+            .iter()
+            .filter(|s| s.mounted.is_some())
+            .count()
+    }
+
+    #[cfg(test)]
+    fn total_count(&self) -> usize {
+        self.slots.borrow().len()
+    }
+}
+
+fn estimate_segment_height_px(seg: &AssembledSegment) -> i32 {
+    match seg {
+        AssembledSegment::Text(data) => {
+            let lines = data.text.lines().count().max(1);
+            (lines * 24).clamp(48, 2400) as i32
+        }
+        AssembledSegment::Table { .. } => 280,
+        AssembledSegment::Diagram { .. } => 260,
+        AssembledSegment::CodeBlock { .. } => 180,
+        AssembledSegment::DisplayMath { .. } => 72,
+        AssembledSegment::Image { .. } => 220,
+        AssembledSegment::Embed { .. } => 200,
+        AssembledSegment::Hr { .. } => 24,
+    }
+}
+
+fn assembled_source_bounds(seg: &AssembledSegment) -> (u64, u64) {
+    match seg {
+        AssembledSegment::Text(data) => (data.source_start, data.source_end),
+        AssembledSegment::Diagram {
+            source_start,
+            source_end,
+            ..
+        }
+        | AssembledSegment::Table {
+            source_start,
+            source_end,
+            ..
+        }
+        | AssembledSegment::Image {
+            source_start,
+            source_end,
+            ..
+        }
+        | AssembledSegment::DisplayMath {
+            source_start,
+            source_end,
+            ..
+        }
+        | AssembledSegment::Embed {
+            source_start,
+            source_end,
+            ..
+        }
+        | AssembledSegment::CodeBlock {
+            source_start,
+            source_end,
+            ..
+        }
+        | AssembledSegment::Hr {
+            source_start,
+            source_end,
+            ..
+        } => (*source_start, *source_end),
+    }
 }
 
 static NEXT_SURFACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -343,6 +612,7 @@ pub struct ReadingSurfaceHandle {
     pub content_box: gtk4::Box,
     pub scrolled: gtk4::ScrolledWindow,
     pub segments: Vec<ReadingSegment>,
+    lazy: Option<Rc<LazyReadingState>>,
     surface_id: u64,
     scroll_token: Rc<std::cell::Cell<u64>>,
     programmatic_scroll: Rc<std::cell::Cell<bool>>,
@@ -400,6 +670,12 @@ impl LinkDispatcher {
 impl ReadingSurfaceHandle {
     /// 主动拆除阅读表面全部子控件与双击弱引用锚点，确保替换/关标签/关窗后底层 GObject 零泄漏。
     pub fn teardown(&self) {
+        if let Some(ref lazy) = self.lazy {
+            if let Some((adj, hid)) = lazy.scroll_handler.borrow_mut().take() {
+                adj.disconnect(hid);
+            }
+            lazy.slots.borrow_mut().clear();
+        }
         self.text_resize.views.borrow_mut().clear();
         {
             let mut targets = self.double_click_targets.borrow_mut();
@@ -409,7 +685,36 @@ impl ReadingSurfaceHandle {
         crate::knowledge::clear_box(&self.content_box);
     }
 
+    #[cfg(test)]
+    pub fn total_segment_count(&self) -> usize {
+        self.lazy
+            .as_ref()
+            .map_or(self.segments.len(), |l| l.total_count())
+    }
+
+    #[cfg(test)]
+    pub fn mounted_segment_count(&self) -> usize {
+        self.lazy
+            .as_ref()
+            .map_or(self.segments.len(), |l| l.mounted_count())
+    }
+
     pub fn text_views(&self) -> Vec<(gtk4::TextView, gtk4::TextBuffer)> {
+        if let Some(ref lazy) = self.lazy {
+            return lazy
+                .slots
+                .borrow()
+                .iter()
+                .filter_map(|s| s.mounted.as_ref())
+                .filter_map(|seg| match seg {
+                    ReadingSegment::Text(t) => Some((t.view.clone(), t.buffer.clone())),
+                    ReadingSegment::CodeBlock { card, .. } => {
+                        Some((card.text_view().clone(), card.buffer().clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
         self.segments
             .iter()
             .filter_map(|seg| match seg {
@@ -424,6 +729,21 @@ impl ReadingSurfaceHandle {
 
     /// 主题变更时是否需要重建阅读表面（仅含需要按暗/亮色重绘 Mermaid 场景的图表或嵌入段时返回 `true`）。
     pub fn needs_theme_rebuild(&self) -> bool {
+        if let Some(ref lazy) = self.lazy {
+            return lazy.slots.borrow().iter().any(|slot| {
+                if let Some(ref seg) = slot.mounted {
+                    matches!(
+                        seg,
+                        ReadingSegment::Diagram { .. } | ReadingSegment::Embed { .. }
+                    )
+                } else {
+                    matches!(
+                        slot.pending.as_ref(),
+                        Some(AssembledSegment::Diagram { .. } | AssembledSegment::Embed { .. })
+                    )
+                }
+            });
+        }
         self.segments.iter().any(|seg| {
             matches!(
                 seg,
@@ -433,88 +753,33 @@ impl ReadingSurfaceHandle {
     }
 
     pub fn apply_code_theme(&self, ctx: crate::platform::style::ThemeContext) {
-        for seg in &self.segments {
-            match seg {
-                ReadingSegment::CodeBlock { card, .. } => {
-                    card.apply_theme(ctx);
-                    crate::platform::style::apply_tag_table_theme_with(
-                        &card.buffer().tag_table(),
-                        ctx.is_dark,
-                        ctx.accent,
-                        ctx.high_contrast,
-                    );
-                }
-                ReadingSegment::Text(t) => {
-                    crate::platform::style::apply_tag_table_theme_with(
-                        &t.buffer.tag_table(),
-                        ctx.is_dark,
-                        ctx.accent,
-                        ctx.high_contrast,
-                    );
-                    queue_draw_widget_tree(t.view.upcast_ref());
-                    if let Some(parent) = t.view.parent() {
-                        parent.queue_draw();
-                    }
-                }
-                ReadingSegment::Table { table, .. } => {
-                    for cell in table.cells() {
-                        if let Some(tv) = cell.content.downcast_ref::<gtk4::TextView>() {
-                            crate::platform::style::apply_tag_table_theme_with(
-                                &tv.buffer().tag_table(),
-                                ctx.is_dark,
-                                ctx.accent,
-                                ctx.high_contrast,
-                            );
-                        }
-                    }
-                    queue_draw_widget_tree(table.widget());
-                }
-                ReadingSegment::DisplayMath { math, .. } => {
-                    queue_draw_widget_tree(math.widget());
-                }
-                ReadingSegment::Image { image, .. } => {
-                    image.widget().queue_draw();
-                }
-                ReadingSegment::Hr { separator, .. } => {
-                    if ctx.high_contrast {
-                        separator.add_css_class("hortus-reading-hr-hc");
-                    } else {
-                        separator.remove_css_class("hortus-reading-hr-hc");
-                    }
-                }
-                ReadingSegment::Embed { embed, .. } => embed.apply_theme(ctx),
-                ReadingSegment::Diagram { card, .. } => {
-                    queue_draw_widget_tree(card.widget());
+        if let Some(ref lazy) = self.lazy {
+            lazy.last_theme.set(Some(ctx));
+            for slot in lazy.slots.borrow().iter() {
+                if let Some(ref seg) = slot.mounted {
+                    seg.apply_theme(ctx);
                 }
             }
+            return;
+        }
+        for seg in &self.segments {
+            seg.apply_theme(ctx);
         }
     }
 
-    /// 代码字体变更时同步刷新当前阅读表面所有文本段、代码块、表格单元格与嵌入卡片的代码字体标签。
+    /// 代码字体变更时同步刷新当前阅读表面所有文本段、表格单元格与嵌入卡片的代码字体标签。
     pub fn apply_code_font(&self, family: &str) {
-        for seg in &self.segments {
-            match seg {
-                ReadingSegment::Text(t) => {
-                    crate::platform::style::apply_tag_table_monospace_family(
-                        &t.buffer.tag_table(),
-                        family,
-                    );
-                    t.view.queue_draw();
-                    if let Some(parent) = t.view.parent() {
-                        parent.queue_draw();
-                    }
+        if let Some(ref lazy) = self.lazy {
+            *lazy.last_code_font.borrow_mut() = Some(family.to_string());
+            for slot in lazy.slots.borrow().iter() {
+                if let Some(ref seg) = slot.mounted {
+                    seg.apply_code_font(family);
                 }
-                ReadingSegment::CodeBlock { card, .. } => {
-                    crate::platform::style::apply_tag_table_monospace_family(
-                        &card.buffer().tag_table(),
-                        family,
-                    );
-                    card.text_view().queue_draw();
-                }
-                ReadingSegment::Table { table, .. } => table.apply_code_font(family),
-                ReadingSegment::Embed { embed, .. } => embed.apply_code_font(family),
-                _ => {}
             }
+            return;
+        }
+        for seg in &self.segments {
+            seg.apply_code_font(family);
         }
     }
 
@@ -546,20 +811,18 @@ impl ReadingSurfaceHandle {
 
     pub fn relayout_to_width(&self, avail_w: f64) {
         let rounded_w = avail_w.round().max(120.0) as i32;
-        for seg in &self.segments {
-            match seg {
-                ReadingSegment::Text(t) => {
-                    if let Some(ref layout) = t.list_layout
-                        && (rounded_w - layout.last_avail_w.get()).abs() >= 4
-                    {
-                        apply_reading_list_layout(&t.view, &t.buffer, layout, avail_w);
-                    }
+        if let Some(ref lazy) = self.lazy {
+            lazy.last_avail_w.set(Some(avail_w));
+            for slot in lazy.slots.borrow().iter() {
+                if let Some(ref seg) = slot.mounted {
+                    seg.relayout_to_width(avail_w, rounded_w);
                 }
-                ReadingSegment::Diagram { card, .. } => card.relayout_to_width(avail_w),
-                ReadingSegment::Embed { embed, .. } => embed.relayout_to_width(avail_w),
-                ReadingSegment::Table { table, .. } => table.relayout_to_width(avail_w),
-                _ => {}
             }
+            self.text_resize.schedule(self.content_box.downgrade());
+            return;
+        }
+        for seg in &self.segments {
+            seg.relayout_to_width(avail_w, rounded_w);
         }
         self.text_resize.schedule(self.content_box.downgrade());
     }
@@ -646,6 +909,45 @@ impl ReadingSurfaceHandle {
     }
 
     pub fn source_utf16_doc_y(&self, target_utf16: u64) -> Option<f64> {
+        if let Some(ref lazy) = self.lazy {
+            lazy.materialize_for_source_utf16(target_utf16);
+            let slots = lazy.slots.borrow();
+            let slot = slots
+                .iter()
+                .find(|s| target_utf16 <= s.source_end)
+                .or_else(|| slots.last())?;
+            let margin_top = f64::from(self.content_box.margin_top());
+            let target_y = if let Some(ref seg) = slot.mounted {
+                match seg {
+                    ReadingSegment::Text(t) => {
+                        let char_off =
+                            map_source_utf16_to_reading_char(&t.source_anchors, target_utf16);
+                        let iter = t
+                            .buffer
+                            .iter_at_offset(char_off.clamp(0, t.buffer.char_count()));
+                        let (line_by, _) = t.view.line_yrange(&iter);
+                        let seg_y = t
+                            .view
+                            .compute_bounds(&self.content_box)
+                            .map(|b| f64::from(b.y()))
+                            .unwrap_or(0.0);
+                        seg_y + f64::from(line_by)
+                    }
+                    other => other
+                        .widget()
+                        .compute_bounds(&self.content_box)
+                        .map(|b| f64::from(b.y()))
+                        .unwrap_or(0.0),
+                }
+            } else {
+                slot.placeholder
+                    .as_ref()
+                    .and_then(|ph| ph.compute_bounds(&self.content_box))
+                    .map(|b| f64::from(b.y()))
+                    .unwrap_or(0.0)
+            };
+            return Some(margin_top + target_y);
+        }
         if self.segments.is_empty() {
             return None;
         }
@@ -687,6 +989,9 @@ impl ReadingSurfaceHandle {
             self.programmatic_scroll.set(false);
             return;
         }
+        if let Some(ref lazy) = self.lazy {
+            lazy.materialize_for_source_utf16(anchor.source_utf16);
+        }
         let Some(doc_y) = self.source_utf16_doc_y(anchor.source_utf16) else {
             return;
         };
@@ -703,8 +1008,48 @@ impl ReadingSurfaceHandle {
     ) -> (Vec<(gtk4::TextBuffer, i32, i32)>, Vec<gtk4::Widget>) {
         let mut tags = Vec::new();
         let mut cards = Vec::new();
-        let last_index = self.segments.len().saturating_sub(1);
         let requested_end = end.max(start.saturating_add(1));
+        if let Some(ref lazy) = self.lazy {
+            lazy.materialize_for_source_utf16(start);
+            let slots = lazy.slots.borrow();
+            let last_index = slots.len().saturating_sub(1);
+            for (index, slot) in slots.iter().enumerate() {
+                let trailing_clamp = index == last_index && start >= slot.source_end;
+                if (slot.source_end <= start && !trailing_clamp)
+                    || slot.source_start >= requested_end
+                {
+                    continue;
+                }
+                let Some(ref segment) = slot.mounted else {
+                    continue;
+                };
+                if let ReadingSegment::Text(text) = segment {
+                    let begin = map_source_utf16_to_reading_char(&text.source_anchors, start);
+                    let mut first = text.buffer.iter_at_offset(begin);
+                    first.set_line_offset(0);
+                    let mut after = if end > text.source_end {
+                        text.buffer.end_iter()
+                    } else {
+                        text.buffer.iter_at_offset(map_source_utf16_to_reading_char(
+                            &text.source_anchors,
+                            end,
+                        ))
+                    };
+                    if !after.starts_line() && !after.forward_line() {
+                        after = text.buffer.end_iter();
+                    }
+                    if after.offset() <= first.offset() {
+                        after = first;
+                        after.forward_line();
+                    }
+                    tags.push((text.buffer.clone(), first.offset(), after.offset()));
+                } else {
+                    cards.push(segment.widget().clone());
+                }
+            }
+            return (tags, cards);
+        }
+        let last_index = self.segments.len().saturating_sub(1);
         for (index, segment) in self.segments.iter().enumerate() {
             let trailing_clamp = index == last_index && start >= segment.source_end();
             if (segment.source_end() <= start && !trailing_clamp)
@@ -820,8 +1165,12 @@ impl ReadingSurfaceHandle {
         self.bump_scroll_token();
         let adj = self.scrolled.vadjustment();
         let max_y = (adj.upper() - adj.page_size()).max(0.0);
+        let target_y = (max_y * fraction.clamp(0.0, 1.0)).max(0.0);
+        if let Some(ref lazy) = self.lazy {
+            lazy.materialize_for_viewport(target_y, adj.page_size().max(240.0));
+        }
         self.programmatic_scroll.set(true);
-        adj.set_value((max_y * fraction.clamp(0.0, 1.0)).max(0.0));
+        adj.set_value(target_y);
         self.programmatic_scroll.set(false);
     }
 
@@ -831,6 +1180,28 @@ impl ReadingSurfaceHandle {
             .iter()
             .filter_map(|seg| match seg {
                 ReadingSegment::Diagram { card, .. } => Some(card.widget().clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_blocks_for_test(&self) -> Vec<TableBlock> {
+        if let Some(ref lazy) = self.lazy {
+            return lazy
+                .slots
+                .borrow()
+                .iter()
+                .filter_map(|s| match s.mounted.as_ref() {
+                    Some(ReadingSegment::Table { table, .. }) => Some(table.clone()),
+                    _ => None,
+                })
+                .collect();
+        }
+        self.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                ReadingSegment::Table { table, .. } => Some(table.clone()),
                 _ => None,
             })
             .collect()
@@ -1241,6 +1612,7 @@ pub fn build_reading_surface(
             content_box,
             scrolled,
             segments,
+            lazy: None,
             surface_id,
             scroll_token: Rc::new(std::cell::Cell::new(0)),
             programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
@@ -1320,6 +1692,7 @@ pub fn build_reading_surface(
             content_box,
             scrolled,
             segments,
+            lazy: None,
             surface_id,
             scroll_token: Rc::new(std::cell::Cell::new(0)),
             programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
@@ -1331,9 +1704,10 @@ pub fn build_reading_surface(
     }
 
     let embed_builder = make_embed_body_builder();
-    let assembled = assemble_reading_segments(
+    let assembled = assemble_reading_segments_with_source_mapper(
         &prepared.model,
         &prepared.source_text,
+        prepared.source_mapper.as_deref(),
         prepared.knowledge.as_ref(),
         &prepared.diagrams,
         &prepared.math,
@@ -1346,21 +1720,98 @@ pub fn build_reading_surface(
     );
 
     let text_resize = TextResizeCoalescer::default();
-    let segments = mount_assembled_segments(
-        &content_box,
-        assembled,
-        env,
-        false,
-        dblclick_ctx.as_ref(),
-        &text_resize,
-        Some(&double_click_targets),
-    );
+    let (segments, lazy) = if assembled.len() > READING_LAZY_SEGMENT_THRESHOLD {
+        let mut initial_segments = Vec::with_capacity(READING_LAZY_INITIAL_SEGMENTS);
+        let mut slots = Vec::with_capacity(assembled.len());
+        for (idx, item) in assembled.into_iter().enumerate() {
+            let (source_start, source_end) = assembled_source_bounds(&item);
+            if idx < READING_LAZY_INITIAL_SEGMENTS {
+                let (widget_to_append, seg) = mount_single_segment(
+                    &content_box,
+                    item,
+                    idx == 0,
+                    env,
+                    false,
+                    dblclick_ctx.as_ref(),
+                    &text_resize,
+                    Some(&double_click_targets),
+                );
+                content_box.append(&widget_to_append);
+                initial_segments.push(seg.clone());
+                slots.push(LazySegmentSlot {
+                    source_start,
+                    source_end,
+                    placeholder: None,
+                    pending: None,
+                    mounted: Some(seg),
+                });
+            } else {
+                let ph = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                ph.set_hexpand(true);
+                ph.set_height_request(estimate_segment_height_px(&item));
+                content_box.append(&ph);
+                slots.push(LazySegmentSlot {
+                    source_start,
+                    source_end,
+                    placeholder: Some(ph),
+                    pending: Some(item),
+                    mounted: None,
+                });
+            }
+        }
+        let lazy_state = Rc::new(LazyReadingState {
+            content_box: content_box.clone(),
+            env: env.clone(),
+            dblclick_ctx: dblclick_ctx.clone(),
+            text_resize: text_resize.clone(),
+            double_click_targets: Rc::clone(&double_click_targets),
+            slots: RefCell::new(slots),
+            last_theme: std::cell::Cell::new(None),
+            last_code_font: RefCell::new(None),
+            last_avail_w: std::cell::Cell::new(None),
+            pending_scroll_materialize: std::cell::Cell::new(false),
+            scroll_handler: RefCell::new(None),
+        });
+        let adj = scrolled.vadjustment();
+        let weak_lazy = Rc::downgrade(&lazy_state);
+        let hid = adj.connect_value_changed(move |a| {
+            let Some(state) = weak_lazy.upgrade() else {
+                return;
+            };
+            if state.pending_scroll_materialize.replace(true) {
+                return;
+            }
+            let weak_idle = Rc::downgrade(&state);
+            let adj_weak = a.downgrade();
+            gtk4::glib::idle_add_local_once(move || {
+                let (Some(state), Some(adj)) = (weak_idle.upgrade(), adj_weak.upgrade()) else {
+                    return;
+                };
+                state.pending_scroll_materialize.set(false);
+                state.materialize_for_viewport(adj.value(), adj.page_size().max(240.0));
+            });
+        });
+        *lazy_state.scroll_handler.borrow_mut() = Some((adj, hid));
+        (initial_segments, Some(lazy_state))
+    } else {
+        let mounted = mount_assembled_segments(
+            &content_box,
+            assembled,
+            env,
+            false,
+            dblclick_ctx.as_ref(),
+            &text_resize,
+            Some(&double_click_targets),
+        );
+        (mounted, None)
+    };
 
     ReadingSurfaceHandle {
         root: content_box.clone().upcast(),
         content_box,
         scrolled,
         segments,
+        lazy,
         surface_id,
         scroll_token: Rc::new(std::cell::Cell::new(0)),
         programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
@@ -1532,96 +1983,20 @@ impl InlineMarkdownSurface {
 
     pub fn apply_theme(&self, ctx: ThemeContext) {
         for seg in self.segments.borrow().iter() {
-            match seg {
-                ReadingSegment::CodeBlock { card, .. } => {
-                    card.apply_theme(ctx);
-                    card.text_view().queue_draw();
-                }
-                ReadingSegment::Text(t) => {
-                    crate::platform::style::apply_tag_table_theme(
-                        &t.buffer.tag_table(),
-                        ctx.is_dark,
-                    );
-                    queue_draw_widget_tree(t.view.upcast_ref());
-                    if let Some(parent) = t.view.parent() {
-                        parent.queue_draw();
-                    }
-                }
-                ReadingSegment::Table { table, .. } => {
-                    for cell in table.cells() {
-                        if let Some(tv) = cell.content.downcast_ref::<gtk4::TextView>() {
-                            crate::platform::style::apply_tag_table_theme(
-                                &tv.buffer().tag_table(),
-                                ctx.is_dark,
-                            );
-                        }
-                    }
-                    queue_draw_widget_tree(table.widget());
-                }
-                ReadingSegment::DisplayMath { math, .. } => {
-                    queue_draw_widget_tree(math.widget());
-                }
-                ReadingSegment::Hr { separator, .. } => {
-                    if ctx.high_contrast {
-                        separator.add_css_class("hortus-reading-hr-hc");
-                    } else {
-                        separator.remove_css_class("hortus-reading-hr-hc");
-                    }
-                }
-                ReadingSegment::Embed { embed, .. } => embed.apply_theme(ctx),
-                ReadingSegment::Diagram { card, .. } => {
-                    queue_draw_widget_tree(card.widget());
-                }
-                ReadingSegment::Image { image, .. } => {
-                    image.widget().queue_draw();
-                }
-            }
+            seg.apply_theme(ctx);
         }
     }
 
     pub fn apply_code_font(&self, family: &str) {
         for seg in self.segments.borrow().iter() {
-            match seg {
-                ReadingSegment::Text(t) => {
-                    crate::platform::style::apply_tag_table_monospace_family(
-                        &t.buffer.tag_table(),
-                        family,
-                    );
-                    t.view.queue_draw();
-                    if let Some(parent) = t.view.parent() {
-                        parent.queue_draw();
-                    }
-                }
-                ReadingSegment::CodeBlock { card, .. } => {
-                    crate::platform::style::apply_tag_table_monospace_family(
-                        &card.buffer().tag_table(),
-                        family,
-                    );
-                    card.text_view().queue_draw();
-                }
-                ReadingSegment::Table { table, .. } => table.apply_code_font(family),
-                ReadingSegment::Embed { embed, .. } => embed.apply_code_font(family),
-                _ => {}
-            }
+            seg.apply_code_font(family);
         }
     }
 
     pub fn relayout_to_width(&self, avail_w: f64) {
         let rounded_w = avail_w.round().max(120.0) as i32;
         for seg in self.segments.borrow().iter() {
-            match seg {
-                ReadingSegment::Text(t) => {
-                    if let Some(ref layout) = t.list_layout
-                        && (rounded_w - layout.last_avail_w.get()).abs() >= 4
-                    {
-                        apply_reading_list_layout(&t.view, &t.buffer, layout, avail_w);
-                    }
-                }
-                ReadingSegment::Diagram { card, .. } => card.relayout_to_width(avail_w),
-                ReadingSegment::Embed { embed, .. } => embed.relayout_to_width(avail_w),
-                ReadingSegment::Table { table, .. } => table.relayout_to_width(avail_w),
-                _ => {}
-            }
+            seg.relayout_to_width(avail_w, rounded_w);
         }
         self.text_resize.schedule(self.root.downgrade());
     }
@@ -1907,6 +2282,218 @@ pub fn build_inline_markdown_body(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn mount_single_segment(
+    container: &gtk4::Box,
+    item: AssembledSegment,
+    is_first: bool,
+    env: &ReadingEnv,
+    embedded: bool,
+    dblclick_ctx: Option<&ReadingDoubleClickCtx>,
+    text_resize: &TextResizeCoalescer,
+    double_click_targets: Option<&Rc<RefCell<DoubleClickTargets>>>,
+) -> (gtk4::Widget, ReadingSegment) {
+    match item {
+        AssembledSegment::Text(data) => {
+            let (widget_to_append, seg) =
+                install_text_segment(*data, env, embedded, is_first, dblclick_ctx);
+            text_resize.register(&seg.view, container);
+            (widget_to_append, ReadingSegment::Text(seg))
+        }
+        AssembledSegment::Diagram {
+            card,
+            source_start,
+            source_end,
+            source_byte_start,
+            source_byte_end,
+        } => {
+            if !embedded
+                && let Some(ctx) = dblclick_ctx
+                && let Some(targets) = double_click_targets
+            {
+                attach_reading_diagram_double_click(
+                    &card,
+                    source_byte_start,
+                    source_byte_end,
+                    ctx.clone(),
+                    targets,
+                );
+            }
+            let w = card.widget().clone();
+            (
+                w,
+                ReadingSegment::Diagram {
+                    card,
+                    source_start,
+                    source_end,
+                },
+            )
+        }
+        AssembledSegment::Table {
+            table,
+            source_start,
+            source_end,
+            source_byte_start,
+            source_byte_end,
+        } => {
+            if !embedded && let Some(ctx) = dblclick_ctx {
+                attach_reading_table_double_click(
+                    &table,
+                    source_byte_start,
+                    source_byte_end,
+                    ctx.clone(),
+                );
+            }
+            let w = table.widget().clone();
+            (
+                w,
+                ReadingSegment::Table {
+                    table,
+                    source_start,
+                    source_end,
+                },
+            )
+        }
+        AssembledSegment::Image {
+            image,
+            source_start,
+            source_end,
+            source_byte_start,
+            source_byte_end,
+        } => {
+            if !embedded && let Some(ctx) = dblclick_ctx {
+                attach_reading_source_block_double_click(
+                    image.widget(),
+                    source_byte_start,
+                    source_byte_end,
+                    ctx.clone(),
+                );
+            }
+            let w = image.widget().clone();
+            (
+                w,
+                ReadingSegment::Image {
+                    image,
+                    source_start,
+                    source_end,
+                },
+            )
+        }
+        AssembledSegment::DisplayMath {
+            math,
+            source_start,
+            source_end,
+            source_byte_start,
+            source_byte_end,
+        } => {
+            if !embedded && let Some(ctx) = dblclick_ctx {
+                attach_reading_source_block_double_click(
+                    math.widget(),
+                    source_byte_start,
+                    source_byte_end,
+                    ctx.clone(),
+                );
+            }
+            let w = math.widget().clone();
+            (
+                w,
+                ReadingSegment::DisplayMath {
+                    math,
+                    source_start,
+                    source_end,
+                },
+            )
+        }
+        AssembledSegment::Embed {
+            embed,
+            source_start,
+            source_end,
+            source_byte_start,
+            source_byte_end,
+        } => {
+            if !embedded
+                && let Some(ctx) = dblclick_ctx
+                && let Some(targets) = double_click_targets
+            {
+                attach_reading_embed_double_click(
+                    &embed,
+                    source_byte_start,
+                    source_byte_end,
+                    ctx.clone(),
+                    targets,
+                );
+            }
+            let w = embed.widget().clone();
+            (
+                w,
+                ReadingSegment::Embed {
+                    embed,
+                    source_start,
+                    source_end,
+                },
+            )
+        }
+        AssembledSegment::CodeBlock {
+            card,
+            source_start,
+            source_end,
+            source_byte_start,
+            source_byte_end,
+        } => {
+            if !embedded && let Some(ctx) = dblclick_ctx {
+                attach_reading_code_block_double_click(
+                    &card,
+                    source_byte_start,
+                    source_byte_end,
+                    ctx.clone(),
+                );
+            }
+            let w = card.widget().clone();
+            (
+                w,
+                ReadingSegment::CodeBlock {
+                    card,
+                    source_start,
+                    source_end,
+                },
+            )
+        }
+        AssembledSegment::Hr {
+            source_start,
+            source_end,
+            source_byte_start,
+            source_byte_end,
+        } => {
+            let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+            sep.add_css_class("hortus-reading-hr");
+            if ThemeContext::current().high_contrast {
+                sep.add_css_class("hortus-reading-hr-hc");
+            }
+            sep.set_hexpand(true);
+            let wrapper = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            wrapper.set_hexpand(true);
+            wrapper.append(&sep);
+            if !embedded && let Some(ctx) = dblclick_ctx {
+                attach_reading_source_block_double_click(
+                    wrapper.upcast_ref(),
+                    source_byte_start,
+                    source_byte_end,
+                    ctx.clone(),
+                );
+            }
+            (
+                wrapper.clone().upcast(),
+                ReadingSegment::Hr {
+                    root: wrapper,
+                    separator: sep,
+                    source_start,
+                    source_end,
+                },
+            )
+        }
+    }
+}
+
 fn mount_assembled_segments(
     container: &gtk4::Box,
     assembled: Vec<AssembledSegment>,
@@ -1918,186 +2505,18 @@ fn mount_assembled_segments(
 ) -> Vec<ReadingSegment> {
     let mut segments = Vec::with_capacity(assembled.len());
     for (seg_idx, item) in assembled.into_iter().enumerate() {
-        match item {
-            AssembledSegment::Text(data) => {
-                let (widget_to_append, seg) =
-                    install_text_segment(*data, env, embedded, seg_idx == 0, dblclick_ctx);
-                text_resize.register(&seg.view, container);
-                container.append(&widget_to_append);
-                segments.push(ReadingSegment::Text(seg));
-            }
-            AssembledSegment::Diagram {
-                card,
-                source_start,
-                source_end,
-                source_byte_start,
-                source_byte_end,
-            } => {
-                if !embedded
-                    && let Some(ctx) = dblclick_ctx
-                    && let Some(targets) = double_click_targets
-                {
-                    attach_reading_diagram_double_click(
-                        &card,
-                        source_byte_start,
-                        source_byte_end,
-                        ctx.clone(),
-                        targets,
-                    );
-                }
-                container.append(card.widget());
-                segments.push(ReadingSegment::Diagram {
-                    card,
-                    source_start,
-                    source_end,
-                });
-            }
-            AssembledSegment::Table {
-                table,
-                source_start,
-                source_end,
-                source_byte_start,
-                source_byte_end,
-            } => {
-                if !embedded && let Some(ctx) = dblclick_ctx {
-                    attach_reading_table_double_click(
-                        &table,
-                        source_byte_start,
-                        source_byte_end,
-                        ctx.clone(),
-                    );
-                }
-                container.append(table.widget());
-                segments.push(ReadingSegment::Table {
-                    table,
-                    source_start,
-                    source_end,
-                });
-            }
-            AssembledSegment::Image {
-                image,
-                source_start,
-                source_end,
-                source_byte_start,
-                source_byte_end,
-            } => {
-                if !embedded && let Some(ctx) = dblclick_ctx {
-                    attach_reading_source_block_double_click(
-                        image.widget(),
-                        source_byte_start,
-                        source_byte_end,
-                        ctx.clone(),
-                    );
-                }
-                container.append(image.widget());
-                segments.push(ReadingSegment::Image {
-                    image,
-                    source_start,
-                    source_end,
-                });
-            }
-            AssembledSegment::DisplayMath {
-                math,
-                source_start,
-                source_end,
-                source_byte_start,
-                source_byte_end,
-            } => {
-                if !embedded && let Some(ctx) = dblclick_ctx {
-                    attach_reading_source_block_double_click(
-                        math.widget(),
-                        source_byte_start,
-                        source_byte_end,
-                        ctx.clone(),
-                    );
-                }
-                container.append(math.widget());
-                segments.push(ReadingSegment::DisplayMath {
-                    math,
-                    source_start,
-                    source_end,
-                });
-            }
-            AssembledSegment::Embed {
-                embed,
-                source_start,
-                source_end,
-                source_byte_start,
-                source_byte_end,
-            } => {
-                if !embedded
-                    && let Some(ctx) = dblclick_ctx
-                    && let Some(targets) = double_click_targets
-                {
-                    attach_reading_embed_double_click(
-                        &embed,
-                        source_byte_start,
-                        source_byte_end,
-                        ctx.clone(),
-                        targets,
-                    );
-                }
-                container.append(embed.widget());
-                segments.push(ReadingSegment::Embed {
-                    embed,
-                    source_start,
-                    source_end,
-                });
-            }
-            AssembledSegment::CodeBlock {
-                card,
-                source_start,
-                source_end,
-                source_byte_start,
-                source_byte_end,
-            } => {
-                if !embedded && let Some(ctx) = dblclick_ctx {
-                    attach_reading_code_block_double_click(
-                        &card,
-                        source_byte_start,
-                        source_byte_end,
-                        ctx.clone(),
-                    );
-                }
-                container.append(card.widget());
-                segments.push(ReadingSegment::CodeBlock {
-                    card,
-                    source_start,
-                    source_end,
-                });
-            }
-            AssembledSegment::Hr {
-                source_start,
-                source_end,
-                source_byte_start,
-                source_byte_end,
-            } => {
-                let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-                sep.add_css_class("hortus-reading-hr");
-                if ThemeContext::current().high_contrast {
-                    sep.add_css_class("hortus-reading-hr-hc");
-                }
-                sep.set_hexpand(true);
-                let wrapper = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                wrapper.set_hexpand(true);
-                wrapper.append(&sep);
-                if !embedded && let Some(ctx) = dblclick_ctx {
-                    attach_reading_source_block_double_click(
-                        wrapper.upcast_ref(),
-                        source_byte_start,
-                        source_byte_end,
-                        ctx.clone(),
-                    );
-                }
-                container.append(&wrapper);
-                segments.push(ReadingSegment::Hr {
-                    root: wrapper,
-                    separator: sep,
-                    source_start,
-                    source_end,
-                });
-            }
-        }
+        let (widget, seg) = mount_single_segment(
+            container,
+            item,
+            seg_idx == 0,
+            env,
+            embedded,
+            dblclick_ctx,
+            text_resize,
+            double_click_targets,
+        );
+        container.append(&widget);
+        segments.push(seg);
     }
     segments
 }
@@ -2333,6 +2752,55 @@ fn attach_reading_code_block_double_click(
     root.add_controller(click);
 }
 
+fn attach_single_table_cell_double_click(
+    cell: &crate::render::media::ReadingTableCell,
+    source_byte_start: u64,
+    source_byte_end: u64,
+    ctx: ReadingDoubleClickCtx,
+) {
+    let frame = cell.frame.clone();
+    let frame_weak = cell.frame.downgrade();
+    let content_weak = cell.content.downgrade();
+    let row = cell.row;
+    let col = cell.col;
+    let link_ranges = cell.link_ranges.clone();
+    let click = gtk4::GestureClick::new();
+    click.set_button(1);
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
+            return;
+        }
+        let (Some(frame_w), Some(content_w)) = (frame_weak.upgrade(), content_weak.upgrade())
+        else {
+            return;
+        };
+        if let Some(picked) = frame_w.pick(x, y, gtk4::PickFlags::DEFAULT)
+            && is_chrome_widget(&picked)
+        {
+            return;
+        }
+        if crate::render::media::ReadingTableCell::is_point_over_link_in(
+            &frame_w,
+            &content_w,
+            link_ranges.as_ref(),
+            x,
+            y,
+        ) {
+            return;
+        }
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+        let vp_y = ctx.measure_viewport_y(frame_w.upcast_ref(), 0.0, 0.0);
+        ctx.emit(
+            source_byte_start,
+            source_byte_end,
+            vp_y,
+            ReadingDoubleClickTarget::TableCell { row, col },
+        );
+    });
+    frame.add_controller(click);
+}
+
 fn attach_reading_table_double_click(
     table: &TableBlock,
     source_byte_start: u64,
@@ -2340,48 +2808,22 @@ fn attach_reading_table_double_click(
     ctx: ReadingDoubleClickCtx,
 ) {
     for cell in table.cells() {
-        let frame = cell.frame.clone();
-        let frame_weak = cell.frame.downgrade();
-        let content_weak = cell.content.downgrade();
-        let row = cell.row;
-        let col = cell.col;
-        let link_ranges = cell.link_ranges.clone();
-        let ctx_cb = ctx.clone();
-        let click = gtk4::GestureClick::new();
-        click.set_button(1);
-        click.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        click.connect_pressed(move |gesture, n_press, x, y| {
-            if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
-                return;
-            }
-            let (Some(frame_w), Some(content_w)) = (frame_weak.upgrade(), content_weak.upgrade())
-            else {
-                return;
-            };
-            if let Some(picked) = frame_w.pick(x, y, gtk4::PickFlags::DEFAULT)
-                && is_chrome_widget(&picked)
-            {
-                return;
-            }
-            if crate::render::media::ReadingTableCell::is_point_over_link_in(
-                &frame_w,
-                &content_w,
-                link_ranges.as_ref(),
-                x,
-                y,
-            ) {
-                return;
-            }
-            gesture.set_state(gtk4::EventSequenceState::Claimed);
-            let vp_y = ctx_cb.measure_viewport_y(frame_w.upcast_ref(), 0.0, 0.0);
-            ctx_cb.emit(
+        attach_single_table_cell_double_click(
+            &cell,
+            source_byte_start,
+            source_byte_end,
+            ctx.clone(),
+        );
+    }
+    if table.is_virtualized() {
+        table.set_on_row_mounted(Rc::new(move |cell| {
+            attach_single_table_cell_double_click(
+                cell,
                 source_byte_start,
                 source_byte_end,
-                vp_y,
-                ReadingDoubleClickTarget::TableCell { row, col },
+                ctx.clone(),
             );
-        });
-        frame.add_controller(click);
+        }));
     }
 }
 

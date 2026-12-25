@@ -146,6 +146,31 @@ impl EditState {
         self.offsets = EditOffsets::default();
     }
 
+    /// 借用稀疏检查点索引在 `O(log N)` 内将字符偏移转为 UTF-16 偏移（首次或文本变更后自动按需重建检查点）。
+    pub(crate) fn char_to_utf16(&mut self, char_index: usize) -> usize {
+        self.offsets
+            .at(&self.text, char_index)
+            .map(|off| off.utf16)
+            .unwrap_or_else(|| self.text.encode_utf16().count())
+    }
+
+    /// 只读查询 UTF-16 偏移：命中已有稀疏检查点时 `O(log N)` 返回，避免主线程 `O(N)` 扫描全文。
+    pub(crate) fn char_to_utf16_ref(&self, char_index: usize) -> usize {
+        if char_index == 0 {
+            return 0;
+        }
+        self.offsets
+            .at_existing(&self.text, char_index)
+            .map(|off| off.utf16)
+            .unwrap_or_else(|| {
+                self.text
+                    .chars()
+                    .take(char_index)
+                    .map(char::len_utf16)
+                    .sum()
+            })
+    }
+
     /// 统一判定编辑视图是否应锁定为只读（未绑定会话、待恢复草稿、磁盘只读、外部接受中、关闭保护或文件操作冻结中）。
     pub fn is_edit_locked(&self) -> bool {
         !self.session_bound

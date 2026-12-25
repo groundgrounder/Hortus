@@ -15,6 +15,7 @@ use gtk4::pango;
 use gtk4::prelude::*;
 use hortus_ffi::MathBlock;
 use libadwaita as adw;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -792,13 +793,224 @@ impl ReadingTableCell {
     }
 }
 
+/// 数据行数超过此阈值（40 行数据，不含表头）时启用行窗口视口虚拟化。
+pub const TABLE_VIRTUAL_ROW_THRESHOLD: usize = 40;
+pub(crate) const TABLE_VIRTUAL_INITIAL_DATA_ROWS: usize = 36;
+const TABLE_VIRTUAL_OVERSCAN_ROWS: usize = 10;
+pub(crate) const TABLE_VIRTUAL_MAX_MOUNTED_DATA_ROWS: usize = 60;
+pub(crate) const TABLE_VIRTUAL_EST_ROW_HEIGHT: f64 = 40.0;
+pub(crate) const TABLE_VIRTUAL_BOTTOM_SPACER_ROW: i32 =
+    2 + TABLE_VIRTUAL_MAX_MOUNTED_DATA_ROWS as i32 + 1;
+
+pub(crate) fn compute_table_row_window(
+    row_heights: &[f64],
+    viewport_top: f64,
+    viewport_height: f64,
+) -> (usize, usize) {
+    let total_rows = row_heights.len();
+    if total_rows <= 1 {
+        return (1, total_rows);
+    }
+    let data_rows = total_rows - 1;
+    if data_rows <= TABLE_VIRTUAL_ROW_THRESHOLD {
+        return (1, total_rows);
+    }
+    let header_h = row_heights[0].max(1.0);
+    let vis_top = (viewport_top - header_h).max(0.0);
+    let vis_bot = (viewport_top + viewport_height.max(240.0) - header_h).max(vis_top + 1.0);
+    let mut y = 0.0;
+    let mut first_vis = 1usize;
+    let mut last_vis = 1usize;
+    let mut found_first = false;
+    for (r, &row_h) in row_heights.iter().enumerate().take(total_rows).skip(1) {
+        let rh = row_h.max(1.0);
+        if !found_first && y + rh >= vis_top {
+            first_vis = r;
+            found_first = true;
+        }
+        if y <= vis_bot {
+            last_vis = r + 1;
+        } else if found_first {
+            break;
+        }
+        y += rh;
+    }
+    if !found_first {
+        first_vis = total_rows
+            .saturating_sub(TABLE_VIRTUAL_OVERSCAN_ROWS)
+            .max(1);
+        last_vis = total_rows;
+    }
+    let mut start = first_vis.saturating_sub(TABLE_VIRTUAL_OVERSCAN_ROWS).max(1);
+    let mut end = (last_vis + TABLE_VIRTUAL_OVERSCAN_ROWS).min(total_rows);
+    if end.saturating_sub(start) > TABLE_VIRTUAL_MAX_MOUNTED_DATA_ROWS {
+        end = (start + TABLE_VIRTUAL_MAX_MOUNTED_DATA_ROWS).min(total_rows);
+    }
+    if end <= start {
+        start = 1;
+        end = (1 + TABLE_VIRTUAL_INITIAL_DATA_ROWS).min(total_rows);
+    }
+    (start, end)
+}
+
+type RowMountedCallback = Rc<dyn Fn(&ReadingTableCell)>;
+
+struct VirtualTableState {
+    media: PreparedMedia,
+    cols: usize,
+    total_rows: usize,
+    virtualized: bool,
+    column_widths: Vec<f64>,
+    current_width: Cell<i32>,
+    code_font_family: RefCell<Option<String>>,
+    on_open_link: Option<LinkOpenCallback>,
+    on_open_uri: Option<LinkOpenUriCallback>,
+    cell_doc_links: Vec<Option<Vec<(String, String)>>>,
+    grid: gtk4::Grid,
+    top_spacer: Option<gtk4::Box>,
+    bottom_spacer: Option<gtk4::Box>,
+    row_heights: RefCell<Vec<f64>>,
+    window_range: Cell<(usize, usize)>,
+    mounted_cells: RefCell<Vec<ReadingTableCell>>,
+    on_row_mounted: RefCell<Option<RowMountedCallback>>,
+}
+
+impl VirtualTableState {
+    fn mount_window(&self, start: usize, end: usize) {
+        let mut mounted = self.mounted_cells.borrow_mut();
+        // 保留常驻表头（row == 0），卸载旧的数据行控件
+        let mut retained_header = Vec::with_capacity(self.cols);
+        for cell in mounted.drain(..) {
+            if cell.row == 0 {
+                retained_header.push(cell);
+            } else {
+                self.grid.remove(&cell.frame);
+            }
+        }
+        *mounted = retained_header;
+
+        let frame_widths = effective_frame_widths(&self.column_widths, self.current_width.get());
+        let mut shared_table_cache: Option<(
+            gtk4::TextTagTable,
+            crate::platform::style::MaskTagSet,
+        )> = None;
+        let code_family = self.code_font_family.borrow().clone();
+        let on_mount = self.on_row_mounted.borrow().clone();
+        let block = &self.media.block;
+
+        for r in start..end {
+            let grid_row = if self.virtualized {
+                (2 + (r - start)) as i32
+            } else {
+                r as i32
+            };
+            for (c, &frame_w) in frame_widths.iter().enumerate().take(self.cols) {
+                let cell_idx = r * self.cols + c;
+                let Some(cell) = block.cells.get(cell_idx) else {
+                    continue;
+                };
+                let col_w = self.column_widths.get(c).copied().unwrap_or(100.0);
+                let align = block.alignments.get(c).copied().unwrap_or(0);
+                let cell_math_list = self
+                    .media
+                    .cell_math
+                    .get(cell_idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                frame.add_css_class("hortus-table-body-cell");
+                if r > 0 && r % 2 == 0 {
+                    frame.add_css_class("hortus-table-row-even");
+                }
+                if self.total_rows > 0 && r == self.total_rows - 1 {
+                    frame.add_css_class("hortus-table-last-row");
+                }
+                frame.set_hexpand(true);
+                frame.set_width_request(frame_w);
+
+                let links = self.cell_doc_links.get(cell_idx).and_then(Clone::clone);
+                let (content, link_ranges) = build_table_cell_content_widget_with_links(
+                    cell,
+                    cell_math_list,
+                    col_w,
+                    align,
+                    false,
+                    true,
+                    false,
+                    self.on_open_link.clone(),
+                    self.on_open_uri.clone(),
+                    links,
+                    &mut shared_table_cache,
+                );
+                if let Some(ref fam) = code_family
+                    && let Some(tv) = content.downcast_ref::<gtk4::TextView>()
+                {
+                    crate::platform::style::apply_tag_table_monospace_family(
+                        &tv.buffer().tag_table(),
+                        fam,
+                    );
+                }
+                frame.append(&content);
+                self.grid.attach(&frame, c as i32, grid_row, 1, 1);
+                let rtc = ReadingTableCell {
+                    row: r,
+                    col: c,
+                    frame,
+                    content,
+                    link_ranges,
+                };
+                if let Some(ref cb) = on_mount {
+                    cb(&rtc);
+                }
+                mounted.push(rtc);
+            }
+        }
+        self.window_range.set((start, end));
+        drop(mounted);
+        self.sync_spacers(start, end);
+    }
+
+    fn sync_spacers(&self, start: usize, end: usize) {
+        if !self.virtualized {
+            return;
+        }
+        let heights = self.row_heights.borrow();
+        let top_h: f64 = heights[1..start.min(heights.len())].iter().sum();
+        let bot_h: f64 = heights[end.min(heights.len())..].iter().sum();
+        if let Some(ref top) = self.top_spacer {
+            top.set_height_request(top_h.round().max(0.0) as i32);
+            top.set_visible(top_h >= 0.5);
+        }
+        if let Some(ref bot) = self.bottom_spacer {
+            bot.set_height_request(bot_h.round().max(0.0) as i32);
+            bot.set_visible(bot_h >= 0.5);
+        }
+    }
+
+    fn record_allocated_row_heights(&self) {
+        if !self.virtualized {
+            return;
+        }
+        let mounted = self.mounted_cells.borrow();
+        let mut heights = self.row_heights.borrow_mut();
+        for cell in mounted.iter() {
+            if cell.col == 0 && cell.row < heights.len() {
+                let h = cell.frame.height();
+                if h >= 16 {
+                    heights[cell.row] = f64::from(h);
+                }
+            }
+        }
+    }
+}
+
 /// 原生块级表格控件句柄：外层非传播自然宽的横向滚动容器包装 `GtkGrid`。
+/// 超过 40 行数据的大表自动启用行窗口视口虚拟化（常驻表头 + 最多 60 行可见缓冲窗口）。
 #[derive(Clone)]
 pub struct TableBlock {
     root: gtk4::Widget,
     grid: gtk4::Grid,
-    column_widths: Vec<f64>,
-    cells: Vec<ReadingTableCell>,
+    state: Rc<VirtualTableState>,
 }
 
 pub(crate) fn effective_frame_widths(raw_widths: &[f64], target_width: i32) -> Vec<i32> {
@@ -829,8 +1041,51 @@ impl TableBlock {
         &self.root
     }
 
-    pub fn cells(&self) -> &[ReadingTableCell] {
-        &self.cells
+    pub fn cells(&self) -> Vec<ReadingTableCell> {
+        self.state.mounted_cells.borrow().clone()
+    }
+
+    pub(crate) fn set_on_row_mounted(&self, cb: Rc<dyn Fn(&ReadingTableCell)>) {
+        *self.state.on_row_mounted.borrow_mut() = Some(cb);
+    }
+
+    pub fn is_virtualized(&self) -> bool {
+        self.state.virtualized
+    }
+
+    #[cfg(test)]
+    pub fn total_row_count(&self) -> usize {
+        self.state.total_rows
+    }
+
+    #[cfg(test)]
+    pub fn mounted_data_row_count(&self) -> usize {
+        self.state
+            .mounted_cells
+            .borrow()
+            .iter()
+            .filter(|c| c.row > 0 && c.col == 0)
+            .count()
+    }
+
+    #[cfg(test)]
+    pub fn mounted_range(&self) -> (usize, usize) {
+        self.state.window_range.get()
+    }
+
+    #[cfg(test)]
+    pub fn update_viewport_window(&self, viewport_top: f64, viewport_height: f64) {
+        if !self.state.virtualized {
+            return;
+        }
+        self.state.record_allocated_row_heights();
+        let (next_start, next_end) = {
+            let heights = self.state.row_heights.borrow();
+            compute_table_row_window(&heights, viewport_top, viewport_height)
+        };
+        if (next_start, next_end) != self.state.window_range.get() {
+            self.state.mount_window(next_start, next_end);
+        }
     }
 
     pub fn relayout_to_width(&self, width: f64) {
@@ -839,19 +1094,36 @@ impl TableBlock {
             return;
         }
         self.grid.set_width_request(width);
-        let widths = effective_frame_widths(&self.column_widths, width);
-        for cell in &self.cells {
+        self.state.current_width.set(width);
+        let widths = effective_frame_widths(&self.state.column_widths, width);
+        for cell in self.state.mounted_cells.borrow().iter() {
             cell.frame.set_width_request(widths[cell.col]);
         }
     }
 
     /// 同步更新阅读态富文本表格单元格内行内代码标签的代码等宽字体家族。
     pub fn apply_code_font(&self, family: &str) {
-        for cell in &self.cells {
+        *self.state.code_font_family.borrow_mut() = Some(family.to_string());
+        for cell in self.state.mounted_cells.borrow().iter() {
             if let Some(tv) = cell.content.downcast_ref::<gtk4::TextView>() {
                 crate::platform::style::apply_tag_table_monospace_family(
                     &tv.buffer().tag_table(),
                     family,
+                );
+                tv.queue_draw();
+            }
+        }
+    }
+
+    /// 同步更新当前已挂载表格单元格主题标签表（后续滑窗挂载的新行会自动读取最新主题）。
+    pub fn apply_theme(&self, ctx: crate::platform::style::ThemeContext) {
+        for cell in self.state.mounted_cells.borrow().iter() {
+            if let Some(tv) = cell.content.downcast_ref::<gtk4::TextView>() {
+                crate::platform::style::apply_tag_table_theme_with(
+                    &tv.buffer().tag_table(),
+                    ctx.is_dark,
+                    ctx.accent,
+                    ctx.high_contrast,
                 );
                 tv.queue_draw();
             }
@@ -936,9 +1208,6 @@ fn build_table_cell_content_widget_with_links(
         lbl.set_margin_end(10);
         lbl.set_margin_top(8);
         lbl.set_margin_bottom(8);
-        if selectable_plain {
-            lbl.set_size_request(col_w.round() as i32, -1);
-        }
         lbl.add_css_class("hortus-table-cell-text");
         if is_header {
             lbl.add_css_class("hortus-table-header");
@@ -997,13 +1266,9 @@ fn build_table_cell_content_widget_with_links(
     if is_header {
         tv.add_css_class("hortus-table-header");
     }
-    // 保证最小高度 >= 30px 且大于上下边距之和（16px）；阅读态补足左右内边距 20px，编辑态由外层 cell frame 统一承担列宽下限以杜绝 GTK4 测高告警
-    let req_w = if selectable_plain {
-        (col_w + 20.0).round() as i32
-    } else {
-        -1
-    };
-    tv.set_size_request(req_w, 32);
+    // 不在富文本 TextView 上硬编码 width_request，列宽下限统一由外层 cell frame 承担以杜绝 GTK4 height-for-width 反转告警；仅保留最小行高下限 30px。
+    let _ = col_w;
+    tv.set_size_request(-1, 30);
 
     for math_item in cell_math_list {
         let cs = cell_mapper.utf16_to_char(math_item.block.display_start as usize);
@@ -1074,6 +1339,11 @@ pub fn build_table_widget(
     let block = &media.block;
     let cols = block.columns.len().max(1);
     let rows = usize::try_from(block.rows).unwrap_or(0);
+    let virtualized = rows > TABLE_VIRTUAL_ROW_THRESHOLD + 1;
+    let column_widths: Vec<f64> = (0..cols)
+        .map(|col| block.columns.get(col).copied().unwrap_or(100.0).max(40.0))
+        .collect();
+    let initial_width = max_width.round().max(160.0) as i32;
 
     let grid = gtk4::Grid::new();
     grid.add_css_class("hortus-table-grid");
@@ -1081,61 +1351,61 @@ pub fn build_table_widget(
     grid.set_row_spacing(0);
     grid.set_hexpand(true);
     grid.set_halign(gtk4::Align::Fill);
+    grid.set_width_request(initial_width);
 
+    let mut cell_doc_links: Vec<Option<Vec<(String, String)>>> = vec![None; rows * cols];
+    if let Some(document) = document {
+        let mapper = Utf16Mapper::new(document);
+        let mut source_cursor = mapper.utf16_to_byte(block.source_start as usize);
+        let source_limit =
+            mapper.utf16_to_byte((block.source_start + block.source_length) as usize);
+        for r in 0..rows {
+            for c in 0..cols {
+                let cell_idx = r * cols + c;
+                let Some(cell) = block.cells.get(cell_idx) else {
+                    continue;
+                };
+                if let Some(relative) = document
+                    .get(source_cursor..source_limit)
+                    .and_then(|s| s.find(&cell.source))
+                {
+                    let start = source_cursor + relative;
+                    source_cursor = start + cell.source.len();
+                    if cell_has_links(cell) {
+                        cell_doc_links[cell_idx] =
+                            Some(markdown_links_in(document, &mapper, start..source_cursor));
+                    }
+                }
+            }
+        }
+    }
+
+    let frame_widths = effective_frame_widths(&column_widths, initial_width);
     let mut shared_table_cache: Option<(gtk4::TextTagTable, crate::platform::style::MaskTagSet)> =
         None;
-    let mut reading_cells: Vec<ReadingTableCell> = Vec::with_capacity(rows * cols);
-    let document_context = document.map(|document| (document, Utf16Mapper::new(document)));
-    let mut source_cursor = document_context.as_ref().map_or(0, |(_, mapper)| {
-        mapper.utf16_to_byte(block.source_start as usize)
-    });
-    let source_limit = document_context.as_ref().map_or(0, |(_, mapper)| {
-        mapper.utf16_to_byte((block.source_start + block.source_length) as usize)
-    });
-
-    for r in 0..rows {
-        let is_header = r == 0;
+    let mut header_cells: Vec<ReadingTableCell> = Vec::with_capacity(cols);
+    if rows > 0 {
         for c in 0..cols {
-            let cell_idx = r * cols + c;
-            let Some(cell) = block.cells.get(cell_idx) else {
+            let Some(cell) = block.cells.get(c) else {
                 continue;
             };
-            let col_w = block.columns.get(c).copied().unwrap_or(100.0).max(40.0);
+            let col_w = column_widths[c];
             let align = block.alignments.get(c).copied().unwrap_or(0);
-            let cell_math_list = media
-                .cell_math
-                .get(cell_idx)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-
+            let cell_math_list = media.cell_math.get(c).map(Vec::as_slice).unwrap_or(&[]);
             let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-            frame.add_css_class(if is_header {
-                "hortus-table-header-cell"
-            } else {
-                "hortus-table-body-cell"
-            });
-            if r > 0 && r % 2 == 0 {
-                frame.add_css_class("hortus-table-row-even");
-            }
-            if rows > 0 && r == rows - 1 {
+            frame.add_css_class("hortus-table-header-cell");
+            if rows == 1 {
                 frame.add_css_class("hortus-table-last-row");
             }
             frame.set_hexpand(true);
-
-            let links = document_context.as_ref().and_then(|(document, mapper)| {
-                let relative = document
-                    .get(source_cursor..source_limit)?
-                    .find(&cell.source)?;
-                let start = source_cursor + relative;
-                source_cursor = start + cell.source.len();
-                Some(markdown_links_in(document, mapper, start..source_cursor))
-            });
+            frame.set_width_request(frame_widths[c]);
+            let links = cell_doc_links.get(c).and_then(Clone::clone);
             let (content, link_ranges) = build_table_cell_content_widget_with_links(
                 cell,
                 cell_math_list,
                 col_w,
                 align,
-                is_header,
+                true,
                 true,
                 false,
                 on_open_link.clone(),
@@ -1144,15 +1414,55 @@ pub fn build_table_widget(
                 &mut shared_table_cache,
             );
             frame.append(&content);
-            grid.attach(&frame, c as i32, r as i32, 1, 1);
-            reading_cells.push(ReadingTableCell {
-                row: r,
+            grid.attach(&frame, c as i32, 0, 1, 1);
+            header_cells.push(ReadingTableCell {
+                row: 0,
                 col: c,
                 frame,
                 content,
                 link_ranges,
             });
         }
+    }
+
+    let (top_spacer, bottom_spacer) = if virtualized {
+        let top = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        top.set_visible(false);
+        grid.attach(&top, 0, 1, cols as i32, 1);
+        let bot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        bot.set_visible(false);
+        grid.attach(&bot, 0, TABLE_VIRTUAL_BOTTOM_SPACER_ROW, cols as i32, 1);
+        (Some(top), Some(bot))
+    } else {
+        (None, None)
+    };
+
+    let init_end = if virtualized {
+        (1 + TABLE_VIRTUAL_INITIAL_DATA_ROWS).min(rows)
+    } else {
+        rows
+    };
+    let state = Rc::new(VirtualTableState {
+        media: media.clone(),
+        cols,
+        total_rows: rows,
+        virtualized,
+        column_widths,
+        current_width: Cell::new(initial_width),
+        code_font_family: RefCell::new(None),
+        on_open_link,
+        on_open_uri,
+        cell_doc_links,
+        grid: grid.clone(),
+        top_spacer,
+        bottom_spacer,
+        row_heights: RefCell::new(vec![TABLE_VIRTUAL_EST_ROW_HEIGHT; rows]),
+        window_range: Cell::new((1.min(rows), 1.min(rows))),
+        mounted_cells: RefCell::new(header_cells),
+        on_row_mounted: RefCell::new(None),
+    });
+    if rows > 1 {
+        state.mount_window(1, init_end);
     }
 
     let scroll = gtk4::ScrolledWindow::builder()
@@ -1167,16 +1477,62 @@ pub fn build_table_widget(
         .build();
     scroll.add_css_class("hortus-table-wrap");
     crate::platform::viewport::install_vertical_scroll_passthrough(&scroll);
-    let table = TableBlock {
+
+    if virtualized {
+        let bound_adj: Rc<RefCell<Option<(gtk4::Adjustment, glib::SignalHandlerId)>>> =
+            Rc::new(RefCell::new(None));
+        let bound_map = Rc::clone(&bound_adj);
+        let weak_st = Rc::downgrade(&state);
+        scroll.connect_map(move |sc| {
+            let mut ancestor = sc.parent();
+            let mut outer_scroll = None;
+            while let Some(w) = ancestor {
+                if let Ok(sw) = w.clone().downcast::<gtk4::ScrolledWindow>() {
+                    outer_scroll = Some(sw);
+                    break;
+                }
+                ancestor = w.parent();
+            }
+            let Some(outer) = outer_scroll else { return };
+            let adj = outer.vadjustment();
+            let sc_weak = sc.downgrade();
+            let outer_weak = outer.downgrade();
+            let st_weak = weak_st.clone();
+            let hid = adj.connect_value_changed(move |a| {
+                let (Some(sc), Some(outer), Some(st)) =
+                    (sc_weak.upgrade(), outer_weak.upgrade(), st_weak.upgrade())
+                else {
+                    return;
+                };
+                if let Some(child) = outer.child()
+                    && let Some(pt) =
+                        sc.compute_point(&child, &gtk4::graphene::Point::new(0.0, 0.0))
+                {
+                    let local_top = (a.value() - f64::from(pt.y())).max(0.0);
+                    st.record_allocated_row_heights();
+                    let (ns, ne) = {
+                        let heights = st.row_heights.borrow();
+                        compute_table_row_window(&heights, local_top, a.page_size().max(240.0))
+                    };
+                    if (ns, ne) != st.window_range.get() {
+                        st.mount_window(ns, ne);
+                    }
+                }
+            });
+            *bound_map.borrow_mut() = Some((adj, hid));
+        });
+        scroll.connect_unmap(move |_| {
+            if let Some((adj, hid)) = bound_adj.borrow_mut().take() {
+                adj.disconnect(hid);
+            }
+        });
+    }
+
+    TableBlock {
         root: scroll.upcast(),
         grid,
-        column_widths: (0..cols)
-            .map(|col| block.columns.get(col).copied().unwrap_or(100.0))
-            .collect(),
-        cells: reading_cells,
-    };
-    table.relayout_to_width(max_width);
-    table
+        state,
+    }
 }
 
 #[derive(Clone)]

@@ -15,7 +15,10 @@ use crate::i18n::{Key, tr};
 use crate::platform::icons::{TableIconKind, create_table_icon_image};
 use crate::render::media::{
     LinkOpenCallback, LinkOpenUriCallback, LocalTableCell, PreparedMedia,
-    build_table_cell_content_widget, cell_has_links, effective_frame_widths,
+    TABLE_VIRTUAL_BOTTOM_SPACER_ROW, TABLE_VIRTUAL_EST_ROW_HEIGHT, TABLE_VIRTUAL_INITIAL_DATA_ROWS,
+    TABLE_VIRTUAL_MAX_MOUNTED_DATA_ROWS, TABLE_VIRTUAL_ROW_THRESHOLD,
+    build_table_cell_content_widget, cell_has_links, compute_table_row_window,
+    effective_frame_widths,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -85,11 +88,19 @@ struct EditableTableCardInner {
     root: gtk4::Widget,
     scroll: gtk4::ScrolledWindow,
     grid: gtk4::Grid,
+    top_spacer: RefCell<Option<gtk4::Box>>,
+    bottom_spacer: RefCell<Option<gtk4::Box>>,
     target_width: Cell<i32>,
-    cells: RefCell<Vec<Vec<CellSlotEntry>>>,
+    virtualized: Cell<bool>,
+    total_rows: Cell<usize>,
+    total_cols: Cell<usize>,
+    window_range: Cell<(usize, usize)>,
+    row_heights: RefCell<Vec<f64>>,
+    cells: RefCell<Vec<Option<Vec<CellSlotEntry>>>>,
     col_widths: RefCell<Vec<f64>>,
     alignments: RefCell<Vec<TableAlign>>,
     last_media: RefCell<PreparedMedia>,
+    optimistic_model: RefCell<Option<TableEditorModel>>,
     active_editor: RefCell<Option<ActiveCellEditor>>,
     callbacks: RefCell<Option<TableCardCallbacks>>,
 }
@@ -141,22 +152,32 @@ impl EditableTableCard {
             .map(|&a| TableAlign::from_u8(a))
             .collect();
 
+        let init_rows = usize::try_from(media.block.rows).unwrap_or(0);
         let inner = Rc::new(EditableTableCardInner {
             block_id,
             root: frame.upcast(),
             scroll,
             grid,
+            top_spacer: RefCell::new(None),
+            bottom_spacer: RefCell::new(None),
             target_width: Cell::new(col_w.max(160)),
+            virtualized: Cell::new(init_rows > TABLE_VIRTUAL_ROW_THRESHOLD + 1),
+            total_rows: Cell::new(init_rows),
+            total_cols: Cell::new(col_widths.len()),
+            window_range: Cell::new((1.min(init_rows), 1.min(init_rows))),
+            row_heights: RefCell::new(vec![TABLE_VIRTUAL_EST_ROW_HEIGHT; init_rows]),
             cells: RefCell::new(Vec::new()),
             col_widths: RefCell::new(col_widths),
             alignments: RefCell::new(alignments),
             last_media: RefCell::new(media.clone()),
+            optimistic_model: RefCell::new(None),
             active_editor: RefCell::new(None),
             callbacks: RefCell::new(Some(callbacks)),
         });
 
         let card = Self { inner };
         card.rebuild_grid_from_media(media);
+        card.install_scroll_listener();
         card
     }
 
@@ -190,13 +211,343 @@ impl EditableTableCard {
         }
         let frame_widths = self.effective_frame_widths(&raw_widths);
         let cells = self.inner.cells.borrow();
-        for row in cells.iter() {
+        for row in cells.iter().flatten() {
             for (c, entry) in row.iter().enumerate() {
                 if let Some(&fw) = frame_widths.get(c) {
                     entry.frame.set_size_request(fw, CELL_MIN_HEIGHT_PX);
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_virtualized(&self) -> bool {
+        self.inner.virtualized.get()
+    }
+
+    #[cfg(test)]
+    pub fn mounted_data_row_count(&self) -> usize {
+        self.inner
+            .cells
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|&(r, row)| r > 0 && row.is_some())
+            .count()
+    }
+
+    pub fn update_viewport_window(&self, viewport_top: f64, viewport_height: f64) {
+        if !self.inner.virtualized.get() {
+            return;
+        }
+        self.record_allocated_row_heights();
+        let (ns, ne) = {
+            let heights = self.inner.row_heights.borrow();
+            compute_table_row_window(&heights, viewport_top, viewport_height)
+        };
+        if (ns, ne) != self.inner.window_range.get() {
+            self.remount_body_window(ns, ne);
+        }
+    }
+
+    fn record_allocated_row_heights(&self) {
+        if !self.inner.virtualized.get() {
+            return;
+        }
+        let cells = self.inner.cells.borrow();
+        let mut heights = self.inner.row_heights.borrow_mut();
+        for (r, row_opt) in cells.iter().enumerate() {
+            if let Some(row) = row_opt
+                && let Some(first) = row.first()
+                && r < heights.len()
+            {
+                let h = first.frame.height();
+                if h >= 16 {
+                    heights[r] = f64::from(h);
+                }
+            }
+        }
+    }
+
+    fn ensure_spacers(&self, cols: usize) {
+        if !self.inner.virtualized.get() {
+            *self.inner.top_spacer.borrow_mut() = None;
+            *self.inner.bottom_spacer.borrow_mut() = None;
+            return;
+        }
+        let top = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        top.set_visible(false);
+        self.inner.grid.attach(&top, 0, 1, cols.max(1) as i32, 1);
+        let bot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        bot.set_visible(false);
+        self.inner.grid.attach(
+            &bot,
+            0,
+            TABLE_VIRTUAL_BOTTOM_SPACER_ROW,
+            cols.max(1) as i32,
+            1,
+        );
+        *self.inner.top_spacer.borrow_mut() = Some(top);
+        *self.inner.bottom_spacer.borrow_mut() = Some(bot);
+    }
+
+    fn sync_spacers(&self, start: usize, end: usize) {
+        if !self.inner.virtualized.get() {
+            return;
+        }
+        let heights = self.inner.row_heights.borrow();
+        let top_h: f64 = heights[1..start.min(heights.len())].iter().sum();
+        let bot_h: f64 = heights[end.min(heights.len())..].iter().sum();
+        if let Some(ref top) = *self.inner.top_spacer.borrow() {
+            top.set_height_request(top_h.round().max(0.0) as i32);
+            top.set_visible(top_h >= 0.5);
+        }
+        if let Some(ref bot) = *self.inner.bottom_spacer.borrow() {
+            bot.set_height_request(bot_h.round().max(0.0) as i32);
+            bot.set_visible(bot_h >= 0.5);
+        }
+    }
+
+    fn window_for_row(&self, row: usize, total_rows: usize) -> (usize, usize) {
+        if total_rows <= 1 {
+            return (1, total_rows);
+        }
+        if !self.inner.virtualized.get() {
+            return (1, total_rows);
+        }
+        let clamped_row = row.clamp(1, total_rows - 1);
+        let half = TABLE_VIRTUAL_MAX_MOUNTED_DATA_ROWS / 2;
+        let mut start = clamped_row.saturating_sub(half).max(1);
+        let end = (start + TABLE_VIRTUAL_MAX_MOUNTED_DATA_ROWS).min(total_rows);
+        if end - start < TABLE_VIRTUAL_MAX_MOUNTED_DATA_ROWS && end == total_rows {
+            start = end
+                .saturating_sub(TABLE_VIRTUAL_MAX_MOUNTED_DATA_ROWS)
+                .max(1);
+        }
+        (start, end)
+    }
+
+    fn ensure_row_mounted(&self, row: usize) {
+        let total = self.inner.total_rows.get();
+        if !self.inner.virtualized.get() || row == 0 || row >= total {
+            return;
+        }
+        let (ws, we) = self.inner.window_range.get();
+        if row >= ws && row < we {
+            return;
+        }
+        let (ns, ne) = self.window_for_row(row, total);
+        self.remount_body_window(ns, ne);
+        self.scroll_row_into_outer_view(row);
+    }
+
+    fn scroll_row_into_outer_view(&self, row: usize) {
+        if !self.inner.virtualized.get() || row == 0 {
+            return;
+        }
+        let mut ancestor = self.inner.scroll.parent();
+        let mut outer_scroll = None;
+        while let Some(w) = ancestor {
+            if let Ok(sw) = w.clone().downcast::<gtk4::ScrolledWindow>() {
+                outer_scroll = Some(sw);
+                break;
+            }
+            ancestor = w.parent();
+        }
+        let Some(outer) = outer_scroll else { return };
+        let Some(child) = outer.child() else { return };
+        let Some(pt) = self
+            .inner
+            .scroll
+            .compute_point(&child, &graphene::Point::new(0.0, 0.0))
+        else {
+            return;
+        };
+        let adj = outer.vadjustment();
+        let (header_h, row_offset, row_h) = {
+            let row_heights = self.inner.row_heights.borrow();
+            let header_h = row_heights
+                .first()
+                .copied()
+                .unwrap_or(TABLE_VIRTUAL_EST_ROW_HEIGHT);
+            let row_offset: f64 = row_heights[1..row.min(row_heights.len())].iter().sum();
+            let row_h = row_heights
+                .get(row)
+                .copied()
+                .unwrap_or(TABLE_VIRTUAL_EST_ROW_HEIGHT);
+            (header_h, row_offset, row_h)
+        };
+        let card_top = (adj.value() + f64::from(pt.y())).max(0.0);
+        let row_top = card_top + header_h + row_offset;
+        let row_bot = row_top + row_h;
+        let page = adj.page_size().max(240.0);
+        let cur = adj.value();
+        let target = if row_top < cur + header_h {
+            (row_top - header_h).max(adj.lower())
+        } else if row_bot > cur + page {
+            (row_bot - page).max(adj.lower())
+        } else {
+            return;
+        };
+        let max_val = (adj.upper() - adj.page_size()).max(adj.lower());
+        adj.set_value(target.clamp(adj.lower(), max_val));
+    }
+
+    fn remount_body_window(&self, start: usize, end: usize) {
+        let total_rows = self.inner.total_rows.get();
+        let active_row = self.inner.active_editor.borrow().as_ref().map(|e| e.row);
+        if let Some(ar) = active_row
+            && ar > 0
+            && (ar < start || ar >= end)
+        {
+            // 若当前正在编辑的数据行将被滚出窗口，先保留窗口不拆毁活动编辑器
+            return;
+        }
+
+        let frames_to_remove: Vec<gtk4::Box> = {
+            let mut cells = self.inner.cells.borrow_mut();
+            let mut remove = Vec::new();
+            for (r, slot) in cells.iter_mut().enumerate().skip(1) {
+                if let Some(entries) = slot.take() {
+                    for entry in entries {
+                        remove.push(entry.frame);
+                    }
+                }
+                let _ = r;
+            }
+            remove
+        };
+        for frame in frames_to_remove {
+            self.inner.grid.remove(&frame);
+        }
+
+        let col_widths = self.inner.col_widths.borrow().clone();
+        let alignments = self.inner.alignments.borrow().clone();
+        let frame_widths = self.effective_frame_widths(&col_widths);
+        let cols = col_widths.len();
+        let virtualized = self.inner.virtualized.get();
+
+        let (on_link, on_uri) = self
+            .inner
+            .callbacks
+            .borrow()
+            .as_ref()
+            .map(|c| (c.on_open_link.clone(), c.on_open_uri.clone()))
+            .unwrap_or((None, None));
+        let optimistic = self.inner.optimistic_model.borrow().clone();
+        let media = self.inner.last_media.borrow().clone();
+        let mut shared_cache = None;
+
+        for r in start..end.min(total_rows) {
+            let grid_row = if virtualized {
+                (2 + (r - start)) as i32
+            } else {
+                r as i32
+            };
+            let mut row_entries = Vec::with_capacity(cols);
+            for (c, &col_w) in col_widths.iter().enumerate() {
+                let frame_w = frame_widths
+                    .get(c)
+                    .copied()
+                    .unwrap_or((col_w + 20.0).round() as i32);
+                let align = alignments.get(c).copied().unwrap_or(TableAlign::Left);
+                let frame = build_cell_frame(r, total_rows, false, frame_w);
+                let has_links = if let Some(ref model) = optimistic {
+                    let text = model.cell(r, c);
+                    let content = build_optimistic_plain_cell(text, align, false);
+                    frame.append(&content);
+                    text.contains("[[") || text.contains("](")
+                } else {
+                    let cell_idx = r * cols.max(1) + c;
+                    let fallback = LocalTableCell {
+                        source: String::new(),
+                        text: String::new(),
+                        runs: Vec::new(),
+                        math: Vec::new(),
+                    };
+                    let cell = media.block.cells.get(cell_idx).unwrap_or(&fallback);
+                    let math_list = media
+                        .cell_math
+                        .get(cell_idx)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let content = build_table_cell_content_widget(
+                        cell,
+                        math_list,
+                        col_w,
+                        align.to_u8(),
+                        false,
+                        false,
+                        true,
+                        on_link.clone(),
+                        on_uri.clone(),
+                        &mut shared_cache,
+                    );
+                    frame.append(&content);
+                    cell_has_links(cell)
+                };
+                self.attach_cell_gestures(&frame, r, c);
+                self.inner.grid.attach(&frame, c as i32, grid_row, 1, 1);
+                row_entries.push(CellSlotEntry {
+                    frame,
+                    col_w,
+                    has_links,
+                });
+            }
+            if let Some(slot) = self.inner.cells.borrow_mut().get_mut(r) {
+                *slot = Some(row_entries);
+            }
+        }
+        self.inner.window_range.set((start, end.min(total_rows)));
+        self.sync_spacers(start, end.min(total_rows));
+    }
+
+    fn install_scroll_listener(&self) {
+        if !self.inner.virtualized.get() {
+            return;
+        }
+        let bound_adj: Rc<RefCell<Option<(gtk4::Adjustment, glib::SignalHandlerId)>>> =
+            Rc::new(RefCell::new(None));
+        let bound_map = Rc::clone(&bound_adj);
+        let weak_inner = Rc::downgrade(&self.inner);
+        self.inner.scroll.connect_map(move |sc| {
+            let mut ancestor = sc.parent();
+            let mut outer_scroll = None;
+            while let Some(w) = ancestor {
+                if let Ok(sw) = w.clone().downcast::<gtk4::ScrolledWindow>() {
+                    outer_scroll = Some(sw);
+                    break;
+                }
+                ancestor = w.parent();
+            }
+            let Some(outer) = outer_scroll else { return };
+            let adj = outer.vadjustment();
+            let sc_weak = sc.downgrade();
+            let outer_weak = outer.downgrade();
+            let inner_weak = weak_inner.clone();
+            let hid = adj.connect_value_changed(move |a| {
+                let (Some(sc), Some(outer), Some(inner)) = (
+                    sc_weak.upgrade(),
+                    outer_weak.upgrade(),
+                    inner_weak.upgrade(),
+                ) else {
+                    return;
+                };
+                if let Some(child) = outer.child()
+                    && let Some(pt) = sc.compute_point(&child, &graphene::Point::new(0.0, 0.0))
+                {
+                    let local_top = (a.value() - f64::from(pt.y())).max(0.0);
+                    let card = EditableTableCard { inner };
+                    card.update_viewport_window(local_top, a.page_size().max(240.0));
+                }
+            });
+            *bound_map.borrow_mut() = Some((adj, hid));
+        });
+        self.inner.scroll.connect_unmap(move |_| {
+            if let Some((adj, hid)) = bound_adj.borrow_mut().take() {
+                adj.disconnect(hid);
+            }
+        });
     }
 
     #[cfg(test)]
@@ -245,6 +596,7 @@ impl EditableTableCard {
             .cells
             .borrow()
             .get(row)
+            .and_then(|r| r.as_ref())
             .and_then(|r| r.get(col))
             .map(|e| e.frame.clone())
     }
@@ -345,10 +697,7 @@ impl EditableTableCard {
     }
 
     pub fn row_col_counts(&self) -> (usize, usize) {
-        let cells = self.inner.cells.borrow();
-        let rows = cells.len();
-        let cols = cells.first().map_or(0, Vec::len);
-        (rows, cols)
+        (self.inner.total_rows.get(), self.inner.total_cols.get())
     }
 
     /// 激活指定单元格的原位 GTK4 格内编辑器（以该格原始 Markdown `source_text` 初始化）。
@@ -361,10 +710,16 @@ impl EditableTableCard {
     ) -> bool {
         // 先收起先前活动格（如仍在同一张表内切格，调用方应先提交并传回更新文案）
         self.deactivate_cell(None);
+        // 大表离屏目标行自动滑窗物化（供 Tab / 方向键与自动化定位无缝编辑）
+        self.ensure_row_mounted(row);
 
         let (frame, col_w) = {
             let cells = self.inner.cells.borrow();
-            let Some(entry) = cells.get(row).and_then(|r| r.get(col)) else {
+            let Some(entry) = cells
+                .get(row)
+                .and_then(|r| r.as_ref())
+                .and_then(|r| r.get(col))
+            else {
                 return false;
             };
             (entry.frame.clone(), entry.col_w)
@@ -734,7 +1089,11 @@ impl EditableTableCard {
         };
         let (frame, col_w, align) = {
             let cells = self.inner.cells.borrow();
-            let Some(entry) = cells.get(prev.row).and_then(|r| r.get(prev.col)) else {
+            let Some(entry) = cells
+                .get(prev.row)
+                .and_then(|r| r.as_ref())
+                .and_then(|r| r.get(prev.col))
+            else {
                 return;
             };
             let align = self
@@ -801,6 +1160,7 @@ impl EditableTableCard {
             .cells
             .borrow()
             .get(row)
+            .and_then(|r| r.as_ref())
             .and_then(|r| r.get(col))
             .map(|e| e.frame.clone())
         else {
@@ -822,6 +1182,15 @@ impl EditableTableCard {
         let _ = self.inner.active_editor.borrow_mut().take();
         let rows = model.row_count();
         let cols = model.col_count();
+        let virtualized = rows > TABLE_VIRTUAL_ROW_THRESHOLD + 1;
+        self.inner.virtualized.set(virtualized);
+        self.inner.total_rows.set(rows);
+        self.inner.total_cols.set(cols);
+        *self.inner.optimistic_model.borrow_mut() = Some(model.clone());
+        {
+            let mut heights = self.inner.row_heights.borrow_mut();
+            heights.resize(rows, TABLE_VIRTUAL_EST_ROW_HEIGHT);
+        }
 
         // 保持既有列宽，新增列使用合理默认宽，避免列宽跳动
         let col_widths: Vec<f64> = {
@@ -842,32 +1211,42 @@ impl EditableTableCard {
 
         clear_grid_children(&self.inner.grid);
         let frame_widths = self.effective_frame_widths(&col_widths);
-        let mut new_cells: Vec<Vec<CellSlotEntry>> = Vec::with_capacity(rows);
+        let mut new_cells: Vec<Option<Vec<CellSlotEntry>>> = (0..rows).map(|_| None).collect();
 
-        for r in 0..rows {
-            let is_header = r == 0;
-            let mut row_entries = Vec::with_capacity(cols);
+        if rows > 0 {
+            let mut header_entries = Vec::with_capacity(cols);
             for (c, &col_w) in col_widths.iter().enumerate() {
                 let align = model.alignment(c);
                 let frame_w = frame_widths
                     .get(c)
                     .copied()
                     .unwrap_or((col_w + 20.0).round() as i32);
-                let frame = build_cell_frame(r, rows, is_header, frame_w);
-                let text = model.cell(r, c);
-                let content = build_optimistic_plain_cell(text, align, is_header);
+                let frame = build_cell_frame(0, rows, true, frame_w);
+                let text = model.cell(0, c);
+                let content = build_optimistic_plain_cell(text, align, true);
                 frame.append(&content);
-                self.attach_cell_gestures(&frame, r, c);
-                self.inner.grid.attach(&frame, c as i32, r as i32, 1, 1);
-                row_entries.push(CellSlotEntry {
+                self.attach_cell_gestures(&frame, 0, c);
+                self.inner.grid.attach(&frame, c as i32, 0, 1, 1);
+                header_entries.push(CellSlotEntry {
                     frame,
                     col_w,
                     has_links: text.contains("[[") || text.contains("]("),
                 });
             }
-            new_cells.push(row_entries);
+            new_cells[0] = Some(header_entries);
         }
         *self.inner.cells.borrow_mut() = new_cells;
+        self.ensure_spacers(cols);
+        if rows > 1 {
+            let (ws, we) = if let Some((ar, _)) = next_active {
+                self.window_for_row(ar, rows)
+            } else if virtualized {
+                (1, (1 + TABLE_VIRTUAL_INITIAL_DATA_ROWS).min(rows))
+            } else {
+                (1, rows)
+            };
+            self.remount_body_window(ws, we);
+        }
 
         if let Some((ar, ac)) = next_active
             && ar < rows
@@ -891,6 +1270,7 @@ impl EditableTableCard {
         }
 
         *self.inner.last_media.borrow_mut() = media.clone();
+        *self.inner.optimistic_model.borrow_mut() = None;
         if active_cell.is_none() {
             self.rebuild_grid_from_media(media);
             return;
@@ -915,10 +1295,21 @@ impl EditableTableCard {
         let mut shared_cache = None;
         let frame_widths = self.effective_frame_widths(&new_widths);
 
-        let mut cell_updates = Vec::with_capacity(media_rows.saturating_mul(media_cols));
+        let mut cell_updates = Vec::with_capacity(
+            self.inner
+                .window_range
+                .get()
+                .1
+                .saturating_sub(self.inner.window_range.get().0)
+                .saturating_add(1)
+                .saturating_mul(media_cols),
+        );
         {
             let mut cells = self.inner.cells.borrow_mut();
-            for (r, row_entries) in cells.iter_mut().enumerate().take(media_rows) {
+            for (r, row_opt) in cells.iter_mut().enumerate().take(media_rows) {
+                let Some(row_entries) = row_opt.as_mut() else {
+                    continue;
+                };
                 let is_header = r == 0;
                 for (c, entry) in row_entries.iter_mut().enumerate().take(media_cols) {
                     let col_w = new_widths.get(c).copied().unwrap_or(entry.col_w);
@@ -989,7 +1380,7 @@ impl EditableTableCard {
     /// 同步更新编辑态表格内所有富文本单元格的 `code` / `codeblock` 等宽字体家族（无需切换视图）。
     pub fn apply_code_font(&self, family: &str) {
         let cells = self.inner.cells.borrow();
-        for row in cells.iter() {
+        for row in cells.iter().flatten() {
             for entry in row {
                 let mut child = entry.frame.first_child();
                 while let Some(widget) = child {
@@ -1010,7 +1401,7 @@ impl EditableTableCard {
     pub fn cell_code_tag_families(&self) -> Vec<Option<String>> {
         let mut out = Vec::new();
         let cells = self.inner.cells.borrow();
-        for row in cells.iter() {
+        for row in cells.iter().flatten() {
             for entry in row {
                 let mut child = entry.frame.first_child();
                 while let Some(widget) = child {
@@ -1030,6 +1421,16 @@ impl EditableTableCard {
         let block = &media.block;
         let cols = block.columns.len().max(1);
         let rows = usize::try_from(block.rows).unwrap_or(0);
+        let virtualized = rows > TABLE_VIRTUAL_ROW_THRESHOLD + 1;
+        self.inner.virtualized.set(virtualized);
+        self.inner.total_rows.set(rows);
+        self.inner.total_cols.set(cols);
+        *self.inner.optimistic_model.borrow_mut() = None;
+        {
+            let mut heights = self.inner.row_heights.borrow_mut();
+            heights.clear();
+            heights.resize(rows, TABLE_VIRTUAL_EST_ROW_HEIGHT);
+        }
 
         let col_widths: Vec<f64> = (0..cols)
             .map(|c| block.columns.get(c).copied().unwrap_or(100.0).max(40.0))
@@ -1051,39 +1452,33 @@ impl EditableTableCard {
 
         clear_grid_children(&self.inner.grid);
         let frame_widths = self.effective_frame_widths(&col_widths);
-        let mut all_cells: Vec<Vec<CellSlotEntry>> = Vec::with_capacity(rows);
+        let mut all_cells: Vec<Option<Vec<CellSlotEntry>>> = (0..rows).map(|_| None).collect();
 
-        for r in 0..rows {
-            let is_header = r == 0;
-            let mut row_entries = Vec::with_capacity(cols);
+        if rows > 0 {
+            let mut header_entries = Vec::with_capacity(cols);
             for c in 0..cols {
-                let cell_idx = r * cols + c;
                 let fallback_cell = LocalTableCell {
                     source: String::new(),
                     text: String::new(),
                     runs: Vec::new(),
                     math: Vec::new(),
                 };
-                let cell = block.cells.get(cell_idx).unwrap_or(&fallback_cell);
+                let cell = block.cells.get(c).unwrap_or(&fallback_cell);
                 let col_w = col_widths[c];
                 let frame_w = frame_widths
                     .get(c)
                     .copied()
                     .unwrap_or((col_w + 20.0).round() as i32);
                 let align = alignments[c];
-                let math_list = media
-                    .cell_math
-                    .get(cell_idx)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
+                let math_list = media.cell_math.get(c).map(Vec::as_slice).unwrap_or(&[]);
 
-                let frame = build_cell_frame(r, rows, is_header, frame_w);
+                let frame = build_cell_frame(0, rows, true, frame_w);
                 let content = build_table_cell_content_widget(
                     cell,
                     math_list,
                     col_w,
                     align.to_u8(),
-                    is_header,
+                    true,
                     false,
                     true,
                     on_link.clone(),
@@ -1091,17 +1486,26 @@ impl EditableTableCard {
                     &mut shared_cache,
                 );
                 frame.append(&content);
-                self.attach_cell_gestures(&frame, r, c);
-                self.inner.grid.attach(&frame, c as i32, r as i32, 1, 1);
-                row_entries.push(CellSlotEntry {
+                self.attach_cell_gestures(&frame, 0, c);
+                self.inner.grid.attach(&frame, c as i32, 0, 1, 1);
+                header_entries.push(CellSlotEntry {
                     frame,
                     col_w,
                     has_links: cell_has_links(cell),
                 });
             }
-            all_cells.push(row_entries);
+            all_cells[0] = Some(header_entries);
         }
         *self.inner.cells.borrow_mut() = all_cells;
+        self.ensure_spacers(cols);
+        if rows > 1 {
+            let init_end = if virtualized {
+                (1 + TABLE_VIRTUAL_INITIAL_DATA_ROWS).min(rows)
+            } else {
+                rows
+            };
+            self.remount_body_window(1, init_end);
+        }
     }
 
     fn attach_cell_gestures(&self, frame: &gtk4::Box, row: usize, col: usize) {
@@ -1134,6 +1538,7 @@ impl EditableTableCard {
                     .cells
                     .borrow()
                     .get(row)
+                    .and_then(|r| r.as_ref())
                     .and_then(|r| r.get(col))
                     .is_some_and(|e| e.has_links)
             {

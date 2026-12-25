@@ -213,13 +213,6 @@ impl EmbedCard {
                 parent.queue_draw();
             }
         }
-        for card in &refs.code_cards {
-            crate::platform::style::apply_tag_table_monospace_family(
-                &card.buffer().tag_table(),
-                family,
-            );
-            card.text_view().queue_draw();
-        }
         for nested in &refs.nested_embeds {
             nested.apply_code_font(family);
         }

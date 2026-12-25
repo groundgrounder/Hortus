@@ -778,7 +778,6 @@ impl WindowInner {
                 anchor_char,
                 anchor,
                 scroll_gen,
-                16,
             );
             self.sync_active_outline_highlight();
             self.persist_window_session();
