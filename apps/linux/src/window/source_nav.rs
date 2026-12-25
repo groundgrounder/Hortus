@@ -335,6 +335,11 @@ fn link_at_point(view: &gtk4::TextView, x: f64, y: f64) -> Option<SourceLink> {
     link_at_iter(&view.buffer(), &iter)
 }
 
+#[cfg(test)]
+pub(crate) fn link_at_point_for_test(view: &gtk4::TextView, x: f64, y: f64) -> Option<SourceLink> {
+    link_at_point(view, x, y)
+}
+
 pub(crate) fn bind_text_source_links(
     view: &gtk4::TextView,
     ctrl: bool,

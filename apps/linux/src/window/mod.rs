@@ -89,5 +89,7 @@ mod l33b_agent_history_management_tests;
 mod l34a_agent_api_settings_tests;
 #[cfg(test)]
 mod l34b_agent_api_panel_tests;
+#[cfg(test)]
+mod lnx_160a_regression_tests;
 
 pub use shell::HortusWindow;

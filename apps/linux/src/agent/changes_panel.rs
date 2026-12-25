@@ -1462,6 +1462,12 @@ impl ChangesPanel {
         Self::delete_session_impl(&self.inner, id.to_string());
     }
 
+    #[cfg(any(test, feature = "automation"))]
+    pub fn select_session(&self, id: &str) {
+        self.inner.state.borrow_mut().selected_session_id = Some(id.to_string());
+        ChangesPanel::review_selected_session(&self.inner, id);
+    }
+
     #[cfg(test)]
     #[allow(dead_code)]
     pub fn test_last_error(&self) -> Option<String> {
@@ -1473,11 +1479,6 @@ impl ChangesPanel {
 impl ChangesPanel {
     pub fn sessions(&self) -> Vec<Arc<AgentSessionInfo>> {
         self.inner.state.borrow().sessions.clone()
-    }
-
-    pub fn select_session(&self, id: &str) {
-        self.inner.state.borrow_mut().selected_session_id = Some(id.to_string());
-        ChangesPanel::review_selected_session(&self.inner, id);
     }
 
     pub fn summary_snapshot(&self) -> Option<Arc<SessionReviewSummary>> {

@@ -139,7 +139,7 @@ pub fn format_contrast_report(ctx: ThemeContext) -> String {
     )
 }
 
-fn create_code_tag_table(ctx: ThemeContext) -> gtk4::TextTagTable {
+pub(crate) fn create_code_tag_table(ctx: ThemeContext) -> gtk4::TextTagTable {
     let table = gtk4::TextTagTable::new();
     table.add(&gtk4::TextTag::builder().name("syn_plain").build());
     table.add(

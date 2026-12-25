@@ -330,6 +330,16 @@ impl SettingsDialog {
     }
 
     #[cfg(test)]
+    pub(crate) fn trigger_cli_probe_for_test(&self) {
+        Self::probe_agent_async(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_row_visible_for_test(&self) -> bool {
+        self.inner.probe_row.is_visible()
+    }
+
+    #[cfg(test)]
     pub(crate) fn last_conflict_for_test(&self) -> bool {
         self.inner.state.borrow().last_conflict
     }

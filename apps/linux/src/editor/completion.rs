@@ -279,7 +279,7 @@ impl LinkCompletion {
         self.inner.state.borrow().items.len()
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn first_insert_target(&self) -> Option<String> {
         self.inner
             .state

@@ -556,7 +556,7 @@ impl AgentPanel {
                 Ok(res.models)
             })
             .await
-            .unwrap_or_else(|_| Err((Key::AgentApiErrNetworkError, true)));
+            .unwrap_or(Err((Key::AgentApiErrNetworkError, true)));
 
             let Some(inner) = weak.upgrade() else {
                 return;
