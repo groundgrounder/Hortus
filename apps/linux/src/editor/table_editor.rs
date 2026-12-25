@@ -236,6 +236,11 @@ impl EditableTableCard {
             .count()
     }
 
+    #[cfg(test)]
+    pub fn mounted_range(&self) -> (usize, usize) {
+        self.inner.window_range.get()
+    }
+
     pub fn update_viewport_window(&self, viewport_top: f64, viewport_height: f64) {
         if !self.inner.virtualized.get() {
             return;
@@ -333,12 +338,18 @@ impl EditableTableCard {
             return;
         }
         let (ws, we) = self.inner.window_range.get();
-        if row >= ws && row < we {
-            return;
+        if row < ws || row >= we {
+            let (ns, ne) = self.window_for_row(row, total);
+            self.remount_body_window(ns, ne);
         }
-        let (ns, ne) = self.window_for_row(row, total);
-        self.remount_body_window(ns, ne);
         self.scroll_row_into_outer_view(row);
+        // scroll_row_into_outer_view 同步触发外层 value-changed 时 active_editor 可能尚为空，
+        // 兜底确保目标行仍落在当前挂载窗口内。
+        let (ws2, we2) = self.inner.window_range.get();
+        if row < ws2 || row >= we2 {
+            let (ns, ne) = self.window_for_row(row, total);
+            self.remount_body_window(ns, ne);
+        }
     }
 
     fn scroll_row_into_outer_view(&self, row: usize) {
@@ -396,11 +407,8 @@ impl EditableTableCard {
     fn remount_body_window(&self, start: usize, end: usize) {
         let total_rows = self.inner.total_rows.get();
         let active_row = self.inner.active_editor.borrow().as_ref().map(|e| e.row);
-        if let Some(ar) = active_row
-            && ar > 0
-            && (ar < start || ar >= end)
-        {
-            // 若当前正在编辑的数据行将被滚出窗口，先保留窗口不拆毁活动编辑器
+        if active_row.is_some_and(|ar| ar > 0) {
+            // 若当前存在活动数据行编辑器，先保留窗口不拆毁正在编辑的格内 TextView
             return;
         }
 
@@ -536,7 +544,16 @@ impl EditableTableCard {
                 if let Some(child) = outer.child()
                     && let Some(pt) = sc.compute_point(&child, &graphene::Point::new(0.0, 0.0))
                 {
-                    let local_top = (a.value() - f64::from(pt.y())).max(0.0);
+                    let local_top = if child.is::<gtk4::TextView>() {
+                        (-f64::from(pt.y())).max(0.0)
+                    } else {
+                        let doc_root = match child.downcast::<gtk4::Viewport>() {
+                            Ok(vp) => vp.child().unwrap_or_else(|| vp.upcast()),
+                            Err(other) => other,
+                        };
+                        sc.compute_point(&doc_root, &graphene::Point::new(0.0, 0.0))
+                            .map_or(0.0, |p| (a.value() - f64::from(p.y())).max(0.0))
+                    };
                     let card = EditableTableCard { inner };
                     card.update_viewport_window(local_top, a.page_size().max(240.0));
                 }

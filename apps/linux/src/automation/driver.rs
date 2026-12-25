@@ -152,21 +152,9 @@ pub fn capture_rounded_window_png<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
 
     // 使用与 .solid-csd 一致的不透明 1 逻辑 px 细边覆盖外缘并在四角圆弧无缝闭合，
     // 避免半透明边框叠加在直边上造成直边与圆弧色差。
-    let border_rgba = if libadwaita::StyleManager::default().is_dark() {
-        gtk4::gdk::RGBA::new(
-            f32::from(0x4Du8) / 255.0,
-            f32::from(0x4Du8) / 255.0,
-            f32::from(0x51u8) / 255.0,
-            1.0,
-        )
-    } else {
-        gtk4::gdk::RGBA::new(
-            f32::from(0xE1u8) / 255.0,
-            f32::from(0xE1u8) / 255.0,
-            f32::from(0xE1u8) / 255.0,
-            1.0,
-        )
-    };
+    let border_rgba = crate::platform::style::screenshot_csd_border_color(
+        libadwaita::StyleManager::default().is_dark(),
+    );
     snapshot.append_border(&rrect, &[1.0; 4], &[border_rgba; 4]);
 
     let node = snapshot

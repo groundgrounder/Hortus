@@ -1073,6 +1073,19 @@ impl LivePreviewBlocksController {
             .count()
     }
 
+    /// 当前已实际构建 GTK 卡片控件的块索引集合（视口懒物化核验接口）。
+    #[cfg(test)]
+    pub fn materialized_block_indices(&self) -> Vec<usize> {
+        self.inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| b.slot.is_some().then_some(idx))
+            .collect()
+    }
+
     /// 检查给定源码行是否落在已准备好的可原位编辑围栏代码块内（排除 4 空格缩进与嵌套代码块）。
     pub fn has_editable_code_block_at_line(&self, line_idx: usize) -> bool {
         let st = self.inner.state.borrow();

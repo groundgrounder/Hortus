@@ -678,6 +678,11 @@ impl FocusController {
         ))
     }
 
+    #[cfg(test)]
+    pub(crate) fn drawing_area_for_test(&self) -> gtk4::DrawingArea {
+        self.inner.drawing.clone()
+    }
+
     pub fn root(&self) -> &gtk4::Overlay {
         &self.inner.root
     }

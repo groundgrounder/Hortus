@@ -339,6 +339,16 @@ pub fn focus_canvas_bg(ctx: ThemeContext) -> gdk::RGBA {
     }
 }
 
+/// 自动化圆角截图外缘 1px 闭合边框颜色（与 `.solid-csd` 深浅色边线一致）。
+#[cfg(feature = "automation")]
+pub fn screenshot_csd_border_color(is_dark: bool) -> gdk::RGBA {
+    if is_dark {
+        gdk::RGBA::new(77.0 / 255.0, 77.0 / 255.0, 81.0 / 255.0, 1.0)
+    } else {
+        gdk::RGBA::new(225.0 / 255.0, 225.0 / 255.0, 225.0 / 255.0, 1.0)
+    }
+}
+
 /// 图表悬停高亮叠层 `(fill, border)` 配色（同时响应强调色与高对比度）。
 pub fn diagram_hover_colors(ctx: ThemeContext) -> (gdk::RGBA, gdk::RGBA) {
     let accent_opaque = with_alpha(&ctx.accent, 1.0);

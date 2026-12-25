@@ -3,24 +3,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! LNX-160B 专项隔离 Xvfb 回归测试套件（`A1`）：
-//! 1. M1：CSS 零硬编码色值 / 零 `@media` / 五档圆角、生产 `.rs` 零散落色值字面量、高对比度响应；
-//! 2. M2：共享 `crate::ui` 原语、`agent/cards.rs` 符号状态图标、全局 `:focus-visible` 与 Mermaid 键盘/AT-SPI 无障碍 + 静态图层缓存；
-//! 3. M3：500 行 × 8 列大表阅读态/编辑态行窗口虚拟化（窄栏 280 px 与宽栏零告警）、>= 1.5 MB + 120 混合块文档懒物化与 `FormatToolbar` 零拷贝查询；
-//! 4. M4：`ActiveInlineSession` 互斥/失焦写回/单步撤销、`ui_prefs` `toml_edit` 多行/注释保留/损坏不覆写、`XDG_CONFIG_HOME` 同源解析与双真实目录写保护。
+//! 1. M1：CSS 零硬编码色值 / 零 `@media` / 五档圆角、生产与自动化 `.rs` 零散落色值字面量、真实对比度阈值与亮/暗/高对比度/强调色实时响应；
+//! 2. M2：真实业务面板共享 `crate::ui` / 原生 Adwaita 原语挂载、`agent/cards.rs` 符号状态图标、全局 `:focus-visible` 与 Mermaid 键盘/AT-SPI 无障碍 + 静态图层缓存失效；
+//! 3. M3：500 行 × 8 列大表阅读态真实滚动与编辑态键盘导航自动跟滚写回（窄栏 280 px 与宽栏零告警）、>= 1.5 MB + 120 混合块文档视口对应懒物化与 `FormatToolbar` 零拷贝查询；
+//! 4. M4：`ActiveInlineSession` 互斥/失焦写回/单步撤销、`ui_prefs` `toml_edit` 多行/注释保留/损坏拒绝覆写、`XDG_CONFIG_HOME` 同源解析与双真实目录写保护。
 
 use crate::agent::cards::ToolCard;
+use crate::agent::history_popover::HistoryPopover;
 use crate::core::{CliOptions, ColorSchemeChoice};
 use crate::editor::l19a_xtest_helper::GtkLogGuard;
+use crate::editor::table_editor::TableCellKeyAction;
 use crate::i18n::{Key, tr};
-use crate::platform::format_icons::FormatActionSymbolicIcon;
-use crate::platform::icons::{TableActionSymbolicIcon, TableIconKind};
-use crate::platform::style::{
-    BASE_CSS, DEFAULT_ACCENT_RGBA, ThemeContext, callout_palette_tokens, contrast_ratio,
-    diagram_hover_colors, focus_canvas_bg, math_fallback_colors, palette_for_theme_with,
-    run_on_gtk_test_thread,
+use crate::platform::format_icons::{FormatActionSymbolicIcon, FormatIconKind};
+use crate::platform::icons::{
+    TableActionSymbolicIcon, TableIconKind, bind_paintable_theme_invalidation,
 };
+use crate::platform::style::{
+    ADWAITA_DARK_BG, ADWAITA_LIGHT_BG, BASE_CSS, DEFAULT_ACCENT_RGBA, ThemeContext,
+    callout_palette_tokens, composite_over, contrast_ratio, diagram_hover_colors, focus_canvas_bg,
+    math_fallback_colors, palette_for_theme_with, relative_luminance, run_on_gtk_test_thread,
+};
+use crate::reading::focus::{FocusCallbacks, FocusController, FocusRequest};
+use crate::reading::prepare::{PrepareInlineMarkdownRequest, prepare_inline_markdown_bg};
+use crate::reading::surface::{ReadingEnv, build_inline_markdown_body};
 use crate::render::diagram::{RenderedDiagram, render_block_with_engine};
 use crate::render::diagram_card::{DiagramCallbacks, build_diagram_card};
+use crate::render::embed::EmbedCallbacks;
+use crate::render::math::MathRenderService;
 use crate::services::AppServices;
 use crate::services::ui_prefs::{
     AgentChoices, linux_prefs_path_with, linux_prefs_path_with_core, load_agent_choices,
@@ -34,9 +43,13 @@ use crate::ui::{
 };
 use crate::window::HortusWindow;
 use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
+use gtk4::gdk;
+use gtk4::pango;
 use gtk4::prelude::*;
 use hortus_ffi::{DiagramEngine, DiagramIdentity, MarkdownFormatAction, WorkspaceCore};
 use libadwaita as adw;
+use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt};
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,11 +86,11 @@ fn with_isolated_window(
         .application_id(app_id)
         .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    let f_cell = std::cell::RefCell::new(Some(f));
-    let panic_cell: std::rc::Rc<std::cell::RefCell<Option<Box<dyn std::any::Any + Send>>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
-    let panic_slot = std::rc::Rc::clone(&panic_cell);
-    let core_cell = std::cell::RefCell::new(Some(core));
+    let f_cell = RefCell::new(Some(f));
+    let panic_cell: Rc<RefCell<Option<Box<dyn std::any::Any + Send>>>> =
+        Rc::new(RefCell::new(None));
+    let panic_slot = Rc::clone(&panic_cell);
+    let core_cell = RefCell::new(Some(core));
     app.connect_activate(move |app| {
         let Some(f) = f_cell.borrow_mut().take() else {
             return;
@@ -117,6 +130,92 @@ fn close_test_window(win: HortusWindow) {
     win.inner.state.borrow_mut().close_approved = true;
     win.inner.window.close();
     pump_ms(80);
+}
+
+fn contains_hex_color_literal(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            i = start;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    let inner = &line[start..i];
+                    if let Some(hex) = inner.strip_prefix('#')
+                        && (3..=8).contains(&hex.len())
+                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return true;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_descendant(
+    root: &gtk4::Widget,
+    pred: &impl Fn(&gtk4::Widget) -> bool,
+) -> Option<gtk4::Widget> {
+    if pred(root) {
+        return Some(root.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_descendant(&c, pred) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn render_symbolic_rgba_bytes(
+    renderer: &gtk4::gsk::Renderer,
+    icon: &impl IsA<gtk4::SymbolicPaintable>,
+    size: i32,
+    fg: gdk::RGBA,
+) -> Vec<u8> {
+    let snap = gtk4::Snapshot::new();
+    icon.snapshot_symbolic(
+        snap.upcast_ref::<gdk::Snapshot>(),
+        f64::from(size),
+        f64::from(size),
+        &[fg],
+    );
+    let node = snap.to_node().expect("symbolic icon render node");
+    let bounds = gtk4::graphene::Rect::new(0.0, 0.0, size as f32, size as f32);
+    let tex = renderer.render_texture(&node, Some(&bounds));
+    let stride = (size * 4) as usize;
+    let mut buf = vec![0u8; stride * size as usize];
+    tex.download(&mut buf, stride);
+    buf
+}
+
+fn render_widget_rgba_bytes(widget: &gtk4::Widget) -> (i32, i32, Vec<u8>) {
+    let w = widget.width().max(1);
+    let h = widget.height().max(1);
+    let renderer = gtk4::prelude::NativeExt::renderer(&widget.native().expect("widget native"))
+        .expect("renderer");
+    let paintable = gtk4::WidgetPaintable::new(Some(widget));
+    let snap = gtk4::Snapshot::new();
+    paintable.snapshot(&snap, f64::from(w), f64::from(h));
+    let node = snap.to_node().expect("widget render node");
+    let bounds = gtk4::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+    let tex = renderer.render_texture(&node, Some(&bounds));
+    let stride = (w * 4) as usize;
+    let mut buf = vec![0u8; stride * h as usize];
+    tex.download(&mut buf, stride);
+    (w, h, buf)
 }
 
 #[test]
@@ -184,14 +283,15 @@ fn m1_css_and_rust_color_radius_and_hc_contracts() {
         "BASE_CSS must include global :focus-visible focus ring rules"
     );
 
-    // 生产 .rs 除 palette.rs 与 terminal/theme.rs ANSI 对比极点外不得散落颜色字面量
+    // 生产与自动化 .rs（不再跳过 automation/）除 palette.rs 与 terminal/theme.rs ANSI 色表外
+    // 不得散落 RGBA 字面量或 "#hex" 色值字符串字面量
     let src_dir = manifest_dir.join("src");
     fn scan_rs(dir: &Path) {
         for entry in fs::read_dir(dir).expect("read src dir") {
             let path = entry.expect("dir entry").path();
             if path.is_dir() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if matches!(name, "test_support" | "automation") {
+                if name == "test_support" {
                     continue;
                 }
                 scan_rs(&path);
@@ -225,15 +325,30 @@ fn m1_css_and_rust_color_radius_and_hc_contracts() {
                     path.display(),
                     idx + 1
                 );
+                assert!(
+                    !contains_hex_color_literal(s),
+                    "hardcoded hex color literal outside palette.rs at {}:{}: {s}",
+                    path.display(),
+                    idx + 1
+                );
             }
         }
     }
     scan_rs(&src_dir);
 
-    // 亮/暗/高对比度语义色板契约
+    // 亮/暗/高对比度与自定义强调色语义色板真实对比度阈值契约
+    let orange_accent = gdk::RGBA::new(0.92, 0.38, 0.0, 1.0);
     for dark in [false, true] {
+        let page_bg = if dark {
+            ADWAITA_DARK_BG
+        } else {
+            ADWAITA_LIGHT_BG
+        };
         let normal = palette_for_theme_with(dark, DEFAULT_ACCENT_RGBA, false);
         let hc = palette_for_theme_with(dark, DEFAULT_ACCENT_RGBA, true);
+        let normal_orange = palette_for_theme_with(dark, orange_accent, false);
+        let hc_orange = palette_for_theme_with(dark, orange_accent, true);
+
         assert_ne!(
             normal.find_match_bg, normal.find_current_bg,
             "find_match and find_current must differ"
@@ -246,6 +361,23 @@ fn m1_css_and_rust_color_radius_and_hc_contracts() {
             normal.find_match_bg, hc.find_match_bg,
             "find_match_bg must respond to high_contrast"
         );
+        assert!(
+            hc.find_current_bg.alpha() > normal.find_current_bg.alpha(),
+            "HC find_current_bg alpha must exceed normal (dark={dark})"
+        );
+        assert!(
+            contrast_ratio(&normal_orange.link, &page_bg) >= 4.5,
+            "orange accent link contrast must be >= 4.5 (dark={dark})"
+        );
+        assert!(
+            contrast_ratio(&hc_orange.link, &page_bg) >= 6.5,
+            "HC orange accent link contrast must be >= 6.5 (dark={dark})"
+        );
+        assert_ne!(
+            normal.link, normal_orange.link,
+            "link color must react to custom accent color (dark={dark})"
+        );
+
         let n_ctx = ThemeContext {
             is_dark: dark,
             high_contrast: false,
@@ -256,29 +388,328 @@ fn m1_css_and_rust_color_radius_and_hc_contracts() {
             high_contrast: true,
             accent: DEFAULT_ACCENT_RGBA,
         };
-        let (_, normal_math) = math_fallback_colors(n_ctx);
-        let (_, hc_math) = math_fallback_colors(hc_ctx);
-        assert_ne!(normal_math, hc_math, "math fallback fg must respond to HC");
-        assert_ne!(
-            diagram_hover_colors(n_ctx),
-            diagram_hover_colors(hc_ctx),
-            "diagram hover colors must respond to HC"
+        let (n_math_bg, n_math_fg) = math_fallback_colors(n_ctx);
+        let (hc_math_bg, hc_math_fg) = math_fallback_colors(hc_ctx);
+        let n_math_eff = composite_over(&n_math_bg, &page_bg);
+        let hc_math_eff = composite_over(&hc_math_bg, &page_bg);
+        assert_ne!(n_math_fg, hc_math_fg, "math fallback fg must respond to HC");
+        assert!(
+            contrast_ratio(&n_math_fg, &n_math_eff) >= 4.5,
+            "math fallback contrast must be >= 4.5 (dark={dark}): {}",
+            contrast_ratio(&n_math_fg, &n_math_eff)
         );
-        let _ = callout_palette_tokens(Some(255.0), hc_ctx);
-        let bg = focus_canvas_bg(hc_ctx);
-        assert!(contrast_ratio(&hc.find_current_bg, &bg) >= 1.0);
+        assert!(
+            contrast_ratio(&hc_math_fg, &hc_math_eff) >= 6.5,
+            "HC math fallback contrast must be >= 6.5 (dark={dark}): {}",
+            contrast_ratio(&hc_math_fg, &hc_math_eff)
+        );
+
+        let (n_fill, n_border) = diagram_hover_colors(n_ctx);
+        let (hc_fill, hc_border) = diagram_hover_colors(hc_ctx);
+        assert!(
+            hc_fill.alpha() > n_fill.alpha() && hc_border.alpha() > n_border.alpha(),
+            "diagram hover HC fill/border alpha must exceed normal (dark={dark})"
+        );
+
+        let (_, _, _, callout_title, _, callout_surface) =
+            callout_palette_tokens(Some(255.0), hc_ctx);
+        assert!(
+            contrast_ratio(&callout_title, &callout_surface) >= 6.5,
+            "HC callout title contrast must be >= 6.5 (dark={dark})"
+        );
+        let n_focus = focus_canvas_bg(n_ctx);
+        let hc_focus = focus_canvas_bg(hc_ctx);
+        assert_ne!(n_focus, hc_focus, "focus canvas bg must respond to HC");
+        if dark {
+            assert!(relative_luminance(&hc_focus) < 0.05);
+        } else {
+            assert!(relative_luminance(&hc_focus) > 0.95);
+        }
     }
 
-    run_on_gtk_test_thread("lnx160b_m1_symbolic_icons", || {
+    run_on_gtk_test_thread("lnx160b_m1_live_theme_updates", move || {
         let guard = GtkLogGuard::install();
+        let sm = adw::StyleManager::default();
+        let prev_scheme = sm.color_scheme();
+        sm.set_color_scheme(adw::ColorScheme::ForceLight);
+
+        // 1. FormatActionSymbolicIcon 与 TableActionSymbolicIcon：像素差异 + invalidate-contents 实时通知
         let fmt_icon = FormatActionSymbolicIcon::with_size(
-            crate::platform::format_icons::FormatIconKind::for_action(MarkdownFormatAction::Bold),
+            FormatIconKind::for_action(MarkdownFormatAction::Bold),
             16,
         );
         let tbl_icon = TableActionSymbolicIcon::new(TableIconKind::RowBelow);
-        assert!(fmt_icon.intrinsic_width() > 0);
-        assert!(tbl_icon.intrinsic_width() > 0);
-        guard.assert_zero_warnings("m1_symbolic_icons");
+        assert!(fmt_icon.intrinsic_width() > 0 && tbl_icon.intrinsic_width() > 0);
+
+        let fmt_invalidated = Rc::new(Cell::new(0usize));
+        let tbl_invalidated = Rc::new(Cell::new(0usize));
+        {
+            let fi = Rc::clone(&fmt_invalidated);
+            fmt_icon.connect_invalidate_contents(move |_| fi.set(fi.get() + 1));
+            let ti = Rc::clone(&tbl_invalidated);
+            tbl_icon.connect_invalidate_contents(move |_| ti.set(ti.get() + 1));
+        }
+        let fmt_img = gtk4::Image::from_paintable(Some(&fmt_icon));
+        let tbl_img = gtk4::Image::from_paintable(Some(&tbl_icon));
+        bind_paintable_theme_invalidation(&fmt_img, &fmt_icon);
+        bind_paintable_theme_invalidation(&tbl_img, &tbl_icon);
+
+        let host_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        host_box.append(&fmt_img);
+        host_box.append(&tbl_img);
+        let icon_win = gtk4::Window::new();
+        icon_win.set_default_size(240, 120);
+        icon_win.set_child(Some(&host_box));
+        icon_win.present();
+        pump_ms(80);
+
+        let renderer = gtk4::prelude::NativeExt::renderer(&icon_win).expect("icon_win renderer");
+        let fg_dark = gdk::RGBA::new(0.10, 0.12, 0.16, 1.0);
+        let fg_orange = orange_accent;
+        assert_ne!(
+            render_symbolic_rgba_bytes(&renderer, &fmt_icon, 16, fg_dark),
+            render_symbolic_rgba_bytes(&renderer, &fmt_icon, 16, fg_orange),
+            "FormatActionSymbolicIcon rendered pixels must update with foreground color"
+        );
+        assert_ne!(
+            render_symbolic_rgba_bytes(&renderer, &tbl_icon, 16, fg_dark),
+            render_symbolic_rgba_bytes(&renderer, &tbl_icon, 16, fg_orange),
+            "TableActionSymbolicIcon rendered pixels must update with foreground color"
+        );
+
+        let fmt_before = fmt_invalidated.get();
+        let tbl_before = tbl_invalidated.get();
+        sm.set_color_scheme(adw::ColorScheme::ForceDark);
+        pump_ms(60);
+        assert!(
+            fmt_invalidated.get() > fmt_before,
+            "FormatActionSymbolicIcon must fire invalidate-contents on dark mode switch"
+        );
+        assert!(
+            tbl_invalidated.get() > tbl_before,
+            "TableActionSymbolicIcon must fire invalidate-contents on dark mode switch"
+        );
+        sm.set_color_scheme(adw::ColorScheme::ForceLight);
+        pump_ms(40);
+        icon_win.close();
+        pump_ms(40);
+
+        // 2. InlineMarkdownSurface::apply_theme：切换亮/暗、high_contrast 与自定义强调色实时更新 link 标签色与下划线
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = tmp.path().join("cfg");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&cfg).expect("mkdir cfg");
+        fs::create_dir_all(&cache).expect("mkdir cache");
+        let core = WorkspaceCore::in_directories(
+            cfg.to_string_lossy().into_owned(),
+            cache.to_string_lossy().into_owned(),
+        )
+        .expect("core");
+        let engine = DiagramEngine::new().expect("DiagramEngine::new");
+        let math_svc = Arc::new(MathRenderService::new());
+        let req = PrepareInlineMarkdownRequest {
+            markdown: "see [[Alpha]] note".into(),
+            virtual_doc_id: "inline-theme.md".into(),
+            vault_root: None,
+            handle: None,
+            diagram_engine: Arc::clone(&engine),
+            math_service: Arc::clone(&math_svc),
+            content_width: 480.0,
+            font_size: 14.0,
+            dark: false,
+            request_generation: 1,
+            main_thread: std::thread::current().id(),
+        };
+        let prepared = std::thread::spawn(move || prepare_inline_markdown_bg(&req))
+            .join()
+            .expect("join prepare")
+            .expect("prepare inline markdown");
+        let env = ReadingEnv {
+            note_path: "inline-theme.md".into(),
+            shared_note_path: Rc::new(RefCell::new("inline-theme.md".into())),
+            vault_root: String::new(),
+            core: Arc::clone(&core),
+            handle: None,
+            diagram_engine: Arc::clone(&engine),
+            math_service: Arc::clone(&math_svc),
+            font_size: 14.0,
+            content_width: 480.0,
+            ancestors: Vec::new(),
+            parent_window: None,
+            scrolled: None,
+            callbacks: EmbedCallbacks {
+                on_open_note: Rc::new(|_, _| {}),
+                on_open_external: Rc::new(|_| {}),
+                on_open_tag: Rc::new(|_| {}),
+                on_export_diagram: Rc::new(|_, _| {}),
+                on_open_focus: Rc::new(|_, _| {}),
+            },
+            on_double_click: None,
+            on_open_tag: Rc::new(|_| {}),
+        };
+        let surface = build_inline_markdown_body(&prepared, &env, None);
+        let (_, buf) = surface
+            .text_views()
+            .into_iter()
+            .next()
+            .expect("inline surface text view");
+        let tag_table = buf.tag_table();
+        let link_tag = tag_table
+            .lookup("link")
+            .expect("link tag in inline surface");
+
+        let light_default_ctx = ThemeContext {
+            is_dark: false,
+            high_contrast: false,
+            accent: DEFAULT_ACCENT_RGBA,
+        };
+        let light_orange_hc_ctx = ThemeContext {
+            is_dark: false,
+            high_contrast: true,
+            accent: orange_accent,
+        };
+        let dark_default_ctx = ThemeContext {
+            is_dark: true,
+            high_contrast: false,
+            accent: DEFAULT_ACCENT_RGBA,
+        };
+        surface.apply_theme(light_default_ctx);
+        let fg_light_default = link_tag.foreground_rgba().expect("link fg light");
+        assert_eq!(link_tag.underline(), pango::Underline::None);
+        surface.apply_theme(light_orange_hc_ctx);
+        let fg_light_orange_hc = link_tag.foreground_rgba().expect("link fg orange hc");
+        assert_eq!(link_tag.underline(), pango::Underline::Single);
+        assert_ne!(
+            fg_light_default, fg_light_orange_hc,
+            "InlineMarkdownSurface link color must update for custom accent + HC"
+        );
+        surface.apply_theme(dark_default_ctx);
+        let fg_dark = link_tag.foreground_rgba().expect("link fg dark");
+        assert_eq!(link_tag.underline(), pango::Underline::None);
+        assert_ne!(
+            fg_light_default, fg_dark,
+            "InlineMarkdownSurface link color must update for dark theme"
+        );
+        surface.teardown();
+
+        // 3. DiagramCard 静态缓存随主题切换失效重建 + FocusController 画布底色随亮/暗实时切换
+        let d_src: Arc<str> = Arc::from("flowchart LR\n  A[One] --> B[Two]\n");
+        let scene = render_block_with_engine(
+            &engine,
+            &d_src,
+            true,
+            520.0,
+            &[],
+            DiagramIdentity {
+                document: "theme.md".into(),
+                block: 1,
+                revision: 1,
+                dark: false,
+                font_generation: 0,
+                request_generation: 1,
+            },
+            None,
+        )
+        .expect("render diagram");
+        let card = build_diagram_card(
+            "theme.md".into(),
+            Arc::clone(&d_src),
+            true,
+            RenderedDiagram {
+                ordinal: 1,
+                source_start: 0,
+                source_end: d_src.len() as u64,
+                previous: scene.previous.clone(),
+                scene: Some(scene.clone()),
+                failure: None,
+                collapsed: Vec::new(),
+            },
+            Arc::clone(&engine),
+            DiagramCallbacks {
+                on_collapse_changed: Rc::new(|_, _, _| {}),
+                on_scene_updated: Rc::new(|_, _| {}),
+                on_open_link: Rc::new(|_, _| {}),
+                on_focus: Rc::new(|_| {}),
+                on_export: Rc::new(|_, _| {}),
+            },
+            520.0,
+        );
+        let d_win = gtk4::Window::new();
+        d_win.set_default_size(640, 320);
+        d_win.set_child(Some(card.widget()));
+        d_win.present();
+        pump_ms(120);
+        let (builds_light, _) = card
+            .static_cache_stats_for_test()
+            .expect("cache stats light");
+        assert!(builds_light >= 1, "expected initial static cache build");
+        sm.set_color_scheme(adw::ColorScheme::ForceDark);
+        pump_ms(140);
+        let (builds_dark, _) = card
+            .static_cache_stats_for_test()
+            .expect("cache stats dark");
+        assert!(
+            builds_dark > builds_light,
+            "DiagramCard static cache must invalidate and rebuild on dark mode switch ({builds_light} -> {builds_dark})"
+        );
+        d_win.close();
+        pump_ms(40);
+
+        let focus = FocusController::new();
+        let f_win = gtk4::Window::new();
+        f_win.set_default_size(480, 320);
+        f_win.set_child(Some(focus.root()));
+        f_win.present();
+        focus.open(
+            FocusRequest {
+                vault_root: String::new(),
+                note_path: "theme.md".into(),
+                ordinal: 1,
+                source: d_src.to_string(),
+                mmd: true,
+                collapsed: Vec::new(),
+                scene,
+                core,
+                engine,
+                persist_state: false,
+            },
+            FocusCallbacks {
+                on_collapse_changed: Rc::new(|_, _, _| {}),
+                on_open_link: Rc::new(|_, _| {}),
+                on_source: None,
+                on_export: Rc::new(|_, _| {}),
+                on_exit: Rc::new(|| {}),
+            },
+        );
+        sm.set_color_scheme(adw::ColorScheme::ForceLight);
+        pump_ms(100);
+        let f_da = focus.drawing_area_for_test();
+        let (fw_l, _, light_bytes) = render_widget_rgba_bytes(f_da.upcast_ref());
+        let light_corner = (
+            light_bytes[(2 * fw_l as usize + 2) * 4],
+            light_bytes[(2 * fw_l as usize + 2) * 4 + 1],
+            light_bytes[(2 * fw_l as usize + 2) * 4 + 2],
+        );
+        sm.set_color_scheme(adw::ColorScheme::ForceDark);
+        pump_ms(100);
+        let (fw_d, _, dark_bytes) = render_widget_rgba_bytes(f_da.upcast_ref());
+        let dark_corner = (
+            dark_bytes[(2 * fw_d as usize + 2) * 4],
+            dark_bytes[(2 * fw_d as usize + 2) * 4 + 1],
+            dark_bytes[(2 * fw_d as usize + 2) * 4 + 2],
+        );
+        assert_ne!(
+            light_corner, dark_corner,
+            "FocusController canvas background must switch live between light and dark"
+        );
+        assert!(
+            light_corner.0 > 200 && dark_corner.0 < 60,
+            "FocusController canvas bg luminance mismatch: light={light_corner:?} dark={dark_corner:?}"
+        );
+        f_win.close();
+        sm.set_color_scheme(prev_scheme);
+        pump_ms(40);
+        guard.assert_zero_warnings("m1_live_theme_updates");
     });
 }
 
@@ -287,7 +718,7 @@ fn m2_shared_ui_primitives_symbolic_status_and_diagram_a11y_and_cache() {
     run_on_gtk_test_thread("lnx160b_m2_ui_a11y", || {
         let guard = GtkLogGuard::install();
 
-        // 1. 共享 ui/ 原语
+        // 1. 共享 ui/ 原语基线
         let banner = InlineBanner::new(
             "hortus-test-banner",
             Some("dialog-warning-symbolic"),
@@ -323,7 +754,132 @@ fn m2_shared_ui_primitives_symbolic_status_and_diagram_a11y_and_cache() {
             "tool status label must not use raw Unicode glyphs: {status_txt:?}"
         );
 
-        // 3. DiagramCard 键盘可聚焦、AT-SPI 角色/标签、以及静态 Cairo 图层缓存命中
+        // 3. HistoryPopover 实际挂载共享筛选输入框与内联横幅
+        let history = HistoryPopover::new();
+        let history_child = history
+            .popover()
+            .child()
+            .expect("history popover must have child widget");
+        assert!(
+            find_descendant(&history_child, &|w| {
+                w.is::<gtk4::SearchEntry>()
+                    && w.has_css_class("hortus-filter-entry")
+                    && w.has_css_class("hortus-agent-history-search")
+            })
+            .is_some(),
+            "HistoryPopover must mount crate::ui::build_filter_entry"
+        );
+        assert!(
+            find_descendant(&history_child, &|w| {
+                w.has_css_class("hortus-inline-banner")
+                    && w.has_css_class("hortus-agent-history-banner")
+            })
+            .is_some(),
+            "HistoryPopover must mount crate::ui::InlineBanner"
+        );
+
+        // 4. 真实隔离窗口验证 AgentPanel / ToolDock / Knowledge / files/dialogs.rs 原生原语挂载
+        with_isolated_window(
+            "io.github.groundgrounder.Hortus.TestLnx160b.Panels",
+            &[("Solo.md", "# Solo\n\nNo backlinks here.\n".into())],
+            960,
+            700,
+            |win, _svcs, _vault| {
+                win.inner.open_note_at("Solo.md", None);
+                assert!(pump_until(4000, || {
+                    win.inner.state.borrow().tabs.contains_key("Solo.md")
+                }));
+                let panels = win.inner.panels();
+
+                // AgentPanel: adw::StatusPage 欢迎空态 + InlineBanner 错误横幅
+                let agent_root: gtk4::Widget = panels.agent_panel.root().clone().upcast();
+                assert!(
+                    find_descendant(&agent_root, &|w| {
+                        w.is::<adw::StatusPage>()
+                            && w.has_css_class("hortus-empty-state")
+                            && w.has_css_class("hortus-agent-welcome")
+                    })
+                    .is_some(),
+                    "AgentPanel must mount adw::StatusPage welcome state via crate::ui"
+                );
+                assert!(
+                    find_descendant(&agent_root, &|w| {
+                        w.has_css_class("hortus-inline-banner")
+                            && w.has_css_class("hortus-agent-error-banner")
+                    })
+                    .is_some(),
+                    "AgentPanel must mount InlineBanner error banner via crate::ui"
+                );
+
+                // ToolDock: 共享空态 adw::StatusPage
+                let dock_empty = find_descendant(win.inner.window.upcast_ref(), &|w| {
+                    w.is::<adw::StatusPage>()
+                        && w.has_css_class("hortus-empty-state")
+                        && w.has_css_class("hortus-tool-empty")
+                });
+                assert!(
+                    dock_empty.is_some(),
+                    "ToolDock must mount crate::ui::build_empty_status_page"
+                );
+
+                // Knowledge: SearchPanel 共享筛选框 + BacklinksPanel 紧凑空态提示
+                let search_root: gtk4::Widget = panels.search_panel.root().clone().upcast();
+                assert!(
+                    find_descendant(&search_root, &|w| {
+                        w.is::<gtk4::SearchEntry>() && w.has_css_class("hortus-filter-entry")
+                    })
+                    .is_some(),
+                    "SearchPanel must mount crate::ui::build_filter_entry"
+                );
+                let backlinks_root: gtk4::Widget = panels.backlinks_panel.root().clone().upcast();
+                assert!(
+                    pump_until(4000, || {
+                        find_descendant(&backlinks_root, &|w| {
+                            w.is::<gtk4::Label>() && w.has_css_class("hortus-empty-state-hint")
+                        })
+                        .is_some()
+                    }),
+                    "BacklinksPanel must mount crate::ui::build_compact_empty_hint for empty backlinks"
+                );
+                let tags_root: gtk4::Widget = panels.tags_panel.root().clone().upcast();
+                assert!(
+                    find_descendant(&tags_root, &|w| { w.is::<gtk4::SearchEntry>() }).is_some(),
+                    "TagsPanel must mount search entry"
+                );
+
+                // files/dialogs.rs: 重命名对话框包含原生 adw::SwitchRow
+                let handle = win
+                    .inner
+                    .state
+                    .borrow()
+                    .vault_handle()
+                    .expect("vault handle");
+                crate::files::dialogs::prompt_rename(
+                    &win.inner.window,
+                    handle,
+                    "Solo.md".into(),
+                    false,
+                    None,
+                    Rc::new(|_, _| {}),
+                );
+                pump_ms(120);
+                let dlg = win
+                    .inner
+                    .window
+                    .visible_dialog()
+                    .expect("rename dialog must be presented");
+                assert!(
+                    find_descendant(dlg.upcast_ref(), &|w| w.is::<adw::SwitchRow>()).is_some(),
+                    "files/dialogs.rs rename dialog must use native adw::SwitchRow"
+                );
+                dlg.force_close();
+                pump_ms(60);
+
+                close_test_window(win);
+            },
+        );
+
+        // 5. DiagramCard 键盘可聚焦、AT-SPI 角色/标签文本、以及静态 Cairo 图层缓存命中
         let engine = DiagramEngine::new().expect("DiagramEngine::new");
         let src: Arc<str> = Arc::from("flowchart LR\n  A[Start] --> B[End]\n  B --> C[Done]\n");
         let scene = render_block_with_engine(
@@ -343,7 +899,7 @@ fn m2_shared_ui_primitives_symbolic_status_and_diagram_a11y_and_cache() {
             None,
         )
         .expect("render diagram");
-        let focus_hits = Rc::new(std::cell::Cell::new(0usize));
+        let focus_hits = Rc::new(Cell::new(0usize));
         let focus_hits_cb = Rc::clone(&focus_hits);
         let card = build_diagram_card(
             "cache.md".into(),
@@ -371,6 +927,11 @@ fn m2_shared_ui_primitives_symbolic_status_and_diagram_a11y_and_cache() {
         let da = card.drawing_area_for_test().expect("diagram drawing area");
         assert!(da.is_focusable(), "DiagramCard canvas must be focusable");
         assert_eq!(da.accessible_role(), gtk4::AccessibleRole::Group);
+        assert_eq!(
+            card.accessible_label_for_test(),
+            Some(tr(Key::DiagramFocusBtnTooltip)),
+            "DiagramCard AT-SPI Label must match DiagramFocusBtnTooltip"
+        );
 
         let win = gtk4::Window::new();
         win.set_default_size(820, 400);
@@ -386,17 +947,17 @@ fn m2_shared_ui_primitives_symbolic_status_and_diagram_a11y_and_cache() {
         let handled_ret = key_ctrl.emit_by_name::<bool>(
             "key-pressed",
             &[
-                &gtk4::glib::translate::IntoGlib::into_glib(gtk4::gdk::Key::Return),
+                &gtk4::glib::translate::IntoGlib::into_glib(gdk::Key::Return),
                 &0u32,
-                &gtk4::gdk::ModifierType::empty(),
+                &gdk::ModifierType::empty(),
             ],
         );
         let handled_space = key_ctrl.emit_by_name::<bool>(
             "key-pressed",
             &[
-                &gtk4::glib::translate::IntoGlib::into_glib(gtk4::gdk::Key::space),
+                &gtk4::glib::translate::IntoGlib::into_glib(gdk::Key::space),
                 &0u32,
-                &gtk4::gdk::ModifierType::empty(),
+                &gdk::ModifierType::empty(),
             ],
         );
         assert!(handled_ret && handled_space, "Enter/Space must be handled");
@@ -454,16 +1015,18 @@ fn m3_virtualized_500_row_table_reading_and_editing_narrow_and_wide() {
                 }));
                 pump_ms(160);
 
-                let tbl = {
+                let (tbl, reading_scrolled) = {
                     let st = win.inner.state.borrow();
                     let tab = st.tabs.get("BigTable.md").expect("tab");
-                    tab.reading
+                    let tbl = tab
+                        .reading
                         .as_ref()
                         .expect("reading")
                         .table_blocks_for_test()
                         .into_iter()
                         .next()
-                        .expect("reading table block")
+                        .expect("reading table block");
+                    (tbl, tab.reading_scrolled.clone())
                 };
                 assert!(
                     tbl.is_virtualized(),
@@ -476,20 +1039,38 @@ fn m3_virtualized_500_row_table_reading_and_editing_narrow_and_wide() {
                     tbl.mounted_data_row_count()
                 );
 
-                // 常规宽栏滚动至中部与底部 + 280px 窄栏复测
+                // 驱动真实 ScrolledWindow vadjustment 滚至中部与底部（宽栏与 280px 窄栏）
                 for width in [820.0, 280.0] {
                     tbl.relayout_to_width(width);
                     pump_ms(80);
-                    tbl.update_viewport_window(9000.0, 600.0);
-                    pump_ms(60);
+                    let adj = reading_scrolled.vadjustment();
+                    let max_v = (adj.upper() - adj.page_size()).max(0.0);
+                    assert!(
+                        max_v > 500.0,
+                        "reading table must be scrollable (max={max_v})"
+                    );
+                    adj.set_value(0.0);
+                    pump_ms(80);
+                    let top_range = tbl.mounted_range();
+
+                    adj.set_value(max_v * 0.5);
+                    pump_ms(100);
                     let mid_range = tbl.mounted_range();
-                    assert!(mid_range.0 > 1 && tbl.mounted_data_row_count() <= 64);
-                    tbl.update_viewport_window(20000.0, 600.0);
-                    pump_ms(60);
-                    assert!(tbl.mounted_data_row_count() <= 64);
+                    assert!(
+                        mid_range.0 > top_range.0 && tbl.mounted_data_row_count() <= 64,
+                        "reading mid scroll must advance window (w={width}): {top_range:?} -> {mid_range:?}"
+                    );
+
+                    adj.set_value(max_v);
+                    pump_ms(100);
+                    let bot_range = tbl.mounted_range();
+                    assert!(
+                        bot_range.0 > mid_range.0 && tbl.mounted_data_row_count() <= 64,
+                        "reading bottom scroll must advance window (w={width}): {mid_range:?} -> {bot_range:?}"
+                    );
                 }
 
-                // 切入实时预览编辑态并测试离屏行 450 激活与写回
+                // 切入实时预览编辑态：从首屏格通过键盘导航跨越可见视口并进入第 60 行，断言外层自动滚动与文档写回
                 win.inner.switch_edit_mode();
                 assert!(pump_until(8000, || {
                     win.inner
@@ -500,16 +1081,18 @@ fn m3_virtualized_500_row_table_reading_and_editing_narrow_and_wide() {
                         .is_some_and(|t| !t.live_preview_blocks.table_cards().is_empty())
                 }));
                 pump_ms(200);
-                let edit_card = win
-                    .inner
-                    .state
-                    .borrow()
-                    .tabs
-                    .get("BigTable.md")
-                    .unwrap()
-                    .live_preview_blocks
-                    .table_cards()[0]
-                    .clone();
+                let (blocks, edit_scrolled, edit_buf, edit_view, session) = {
+                    let st = win.inner.state.borrow();
+                    let tab = st.tabs.get("BigTable.md").unwrap();
+                    (
+                        tab.live_preview_blocks.clone(),
+                        tab.edit_scrolled.clone(),
+                        tab.edit_buffer.clone(),
+                        tab.edit_view.clone(),
+                        tab.session.clone().expect("document session"),
+                    )
+                };
+                let edit_card = blocks.table_cards()[0].clone();
                 assert!(
                     edit_card.is_virtualized(),
                     "500-row editing table must virtualize"
@@ -519,14 +1102,82 @@ fn m3_virtualized_500_row_table_reading_and_editing_narrow_and_wide() {
                     "editing table mounted rows too high: {}",
                     edit_card.mounted_data_row_count()
                 );
-                assert!(edit_card.activate_cell(
-                    450,
-                    2,
-                    "val_449_2",
-                    crate::editor::table_editor_model::TableAlign::Left
-                ));
-                pump_ms(80);
-                assert!(edit_card.mounted_data_row_count() <= 64);
+
+                // 激活首屏 (1, 2) 并通过键盘 Return/DownEdge 逐行下移至第 60 行
+                assert!(blocks.activate_table_cell_by_table_index(0, 1, 2));
+                pump_ms(120);
+                // 若大表超过编辑视口高度被 LiveBlockSlot 纵向容器限高，则该容器即为真实外层纵向 ScrolledWindow
+                let table_vscroll = {
+                    let mut cur = edit_card.grid_widget().parent();
+                    let mut found = edit_scrolled.clone();
+                    while let Some(w) = cur {
+                        if let Ok(sw) = w.clone().downcast::<gtk4::ScrolledWindow>() {
+                            let (_, vpol) = sw.policy();
+                            if vpol != gtk4::PolicyType::Never {
+                                found = sw;
+                                break;
+                            }
+                        }
+                        cur = w.parent();
+                    }
+                    found
+                };
+                let initial_v = table_vscroll.vadjustment().value();
+                for step in 0..59 {
+                    let action = if step % 2 == 0 {
+                        TableCellKeyAction::ReturnNextRow
+                    } else {
+                        TableCellKeyAction::DownEdge
+                    };
+                    assert!(
+                        blocks.dispatch_table_key_for_test(action),
+                        "keyboard navigation failed at step {step}"
+                    );
+                    if step % 10 == 9 || step == 58 {
+                        pump_ms(40);
+                    }
+                }
+                pump_ms(120);
+                let after_v = table_vscroll.vadjustment().value();
+                assert!(
+                    after_v > initial_v + 100.0,
+                    "keyboard navigation to row 60 must auto-scroll table vertical ScrolledWindow: {initial_v} -> {after_v}"
+                );
+                assert!(
+                    edit_card.mounted_data_row_count() <= 64,
+                    "editing table mounted rows exceeded cap after keyboard nav: {}",
+                    edit_card.mounted_data_row_count()
+                );
+                let (ws, we) = edit_card.mounted_range();
+                assert!(
+                    (ws..we).contains(&60),
+                    "mounted window {ws}..{we} must contain keyboard-navigated row 60"
+                );
+
+                // 在活动格 TextView 写入新文本并失焦收口，核验 edit_buffer 与 DocumentSession 同步写回
+                let tv = blocks.active_table_text_view().expect("row 60 text view");
+                tv.buffer().set_text("kbd_row60_ok");
+                edit_view.grab_focus();
+                assert!(
+                    pump_until(3000, || !blocks.is_inline_editing()),
+                    "focusing outer edit_view must close inline table session"
+                );
+                let buf_text = edit_buf
+                    .text(&edit_buf.start_iter(), &edit_buf.end_iter(), true)
+                    .to_string();
+                assert!(
+                    buf_text.contains("kbd_row60_ok"),
+                    "edit_buffer must contain keyboard-edited row 60 cell text"
+                );
+                assert!(
+                    pump_until(3000, || {
+                        session
+                            .snapshot()
+                            .ok()
+                            .is_some_and(|s| s.text.contains("kbd_row60_ok"))
+                    }),
+                    "DocumentSession must contain keyboard-edited row 60 cell text"
+                );
 
                 close_test_window(win);
             },
@@ -624,7 +1275,7 @@ fn m3_large_doc_lazy_reading_lazy_edit_blocks_and_format_context_zero_copy() {
                     "scrolling to bottom must lazily materialize additional segments"
                 );
 
-                // 2. 切入实时预览后仅物化视口窗口内块，并核验 FormatToolbar 后台零拷贝查询
+                // 2. 切入实时预览：断言顶部物化块含首屏且不含尾部 >=100，滚至底部后尾部已物化且总数保持有界
                 win.inner.switch_edit_mode();
                 assert!(pump_until(8000, || {
                     win.inner
@@ -635,18 +1286,58 @@ fn m3_large_doc_lazy_reading_lazy_edit_blocks_and_format_context_zero_copy() {
                         .is_some_and(|t| t.live_preview_blocks.materialized_block_count() > 0)
                 }));
                 pump_ms(200);
-                let edit_mat_after = win
-                    .inner
-                    .state
-                    .borrow()
-                    .tabs
-                    .get("Large.md")
-                    .unwrap()
-                    .live_preview_blocks
-                    .materialized_block_count();
+                let (blocks, edit_scrolled) = {
+                    let st = win.inner.state.borrow();
+                    let tab = st.tabs.get("Large.md").unwrap();
+                    (tab.live_preview_blocks.clone(), tab.edit_scrolled.clone())
+                };
+                let top_indices = blocks.materialized_block_indices();
                 assert!(
-                    edit_mat_after > 0 && edit_mat_after < 120,
-                    "live preview must lazily materialize only viewport blocks, got {edit_mat_after}/120"
+                    !top_indices.is_empty() && top_indices.len() < 120,
+                    "live preview must lazily materialize only viewport blocks, got {}/120",
+                    top_indices.len()
+                );
+                assert!(
+                    top_indices.iter().any(|&i| i < 10),
+                    "top viewport must materialize initial blocks: {top_indices:?}"
+                );
+                assert!(
+                    top_indices.iter().all(|&i| i < 100),
+                    "top viewport must NOT materialize tail blocks >= 100: {top_indices:?}"
+                );
+
+                let adj = edit_scrolled.vadjustment();
+                let max_v = (adj.upper() - adj.page_size()).max(0.0);
+                assert!(max_v > 1000.0, "large doc edit_scrolled must be scrollable");
+                let last_block_line = blocks
+                    .debug_snapshots()
+                    .last()
+                    .expect("expected 120 blocks")
+                    .first_line;
+                let tail_y = {
+                    let st = win.inner.state.borrow();
+                    let tab = st.tabs.get("Large.md").unwrap();
+                    let it = tab
+                        .edit_buffer
+                        .iter_at_line(last_block_line as i32)
+                        .expect("last block line iter");
+                    f64::from(tab.edit_view.line_yrange(&it).0)
+                };
+                adj.set_value(tail_y.clamp(0.0, max_v));
+                assert!(
+                    pump_until(4000, || {
+                        blocks
+                            .materialized_block_indices()
+                            .iter()
+                            .any(|&i| i >= 100)
+                    }),
+                    "scrolling live preview to bottom must materialize tail blocks >= 100"
+                );
+                let bot_indices = blocks.materialized_block_indices();
+                assert!(
+                    bot_indices.len() < 120,
+                    "total materialized blocks after bottom scroll must remain bounded (<120), got {}",
+                    bot_indices.len()
                 );
 
                 let sync_handle = win
@@ -740,14 +1431,27 @@ note = \"stay\"
         }
     );
 
-    // 2. 损坏 TOML 回退默认值且不改写原盘字节
+    // 2. 损坏 TOML 回退默认值，且调用保存接口必须拒绝覆写、磁盘原字节 100% 不变
     let corrupt = "[[[ broken ==\nshow_format_toolbar = false\n";
     fs::write(&prefs_path, corrupt).expect("write corrupt");
     assert!(parse_show_format_toolbar_toml(corrupt).is_err());
     assert!(load_show_format_toolbar_from(&prefs_path));
+    assert!(
+        save_show_format_toolbar_to(&prefs_path, true).is_err(),
+        "save_show_format_toolbar_to must refuse to overwrite corrupt TOML"
+    );
+    assert!(
+        save_agent_choices(&prefs_path, "profile-1", &AgentChoices::default()).is_err(),
+        "save_agent_choices must refuse to overwrite corrupt TOML"
+    );
+    assert!(
+        save_group_weights(&prefs_path, &next_weights).is_err(),
+        "save_group_weights must refuse to overwrite corrupt TOML"
+    );
     assert_eq!(
-        fs::read_to_string(&prefs_path).expect("read corrupt"),
-        corrupt
+        fs::read(&prefs_path).expect("read corrupt bytes"),
+        corrupt.as_bytes(),
+        "corrupt linux-prefs.toml bytes must remain 100% unchanged after rejected saves"
     );
     let _ = ColorSchemeChoice::System;
 

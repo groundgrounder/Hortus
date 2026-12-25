@@ -1073,21 +1073,6 @@ impl TableBlock {
         self.state.window_range.get()
     }
 
-    #[cfg(test)]
-    pub fn update_viewport_window(&self, viewport_top: f64, viewport_height: f64) {
-        if !self.state.virtualized {
-            return;
-        }
-        self.state.record_allocated_row_heights();
-        let (next_start, next_end) = {
-            let heights = self.state.row_heights.borrow();
-            compute_table_row_window(&heights, viewport_top, viewport_height)
-        };
-        if (next_start, next_end) != self.state.window_range.get() {
-            self.state.mount_window(next_start, next_end);
-        }
-    }
-
     pub fn relayout_to_width(&self, width: f64) {
         let width = width.round().max(160.0) as i32;
         if self.grid.width_request() == width {
@@ -1504,7 +1489,11 @@ pub fn build_table_widget(
                 else {
                     return;
                 };
-                if let Some(child) = outer.child()
+                let doc_root = outer.child().map(|c| match c.downcast::<gtk4::Viewport>() {
+                    Ok(vp) => vp.child().unwrap_or_else(|| vp.upcast()),
+                    Err(other) => other,
+                });
+                if let Some(child) = doc_root
                     && let Some(pt) =
                         sc.compute_point(&child, &gtk4::graphene::Point::new(0.0, 0.0))
                 {

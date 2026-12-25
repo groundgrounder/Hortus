@@ -62,6 +62,8 @@ struct DiagramCardState {
     pending_relayouts: Cell<u32>,
     pending_collapse_persist: Cell<bool>,
     drawing: gtk4::DrawingArea,
+    #[cfg(test)]
+    accessible_label: &'static str,
     engine: Arc<DiagramEngine>,
     callbacks: DiagramCallbacks,
     on_source: RefCell<Option<DiagramSourceCallback>>,
@@ -106,6 +108,11 @@ impl DiagramCard {
     #[cfg(test)]
     pub(crate) fn drawing_area_for_test(&self) -> Option<gtk4::DrawingArea> {
         self.state.as_ref().map(|st| st.drawing.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accessible_label_for_test(&self) -> Option<&'static str> {
+        self.state.as_ref().map(|st| st.accessible_label)
     }
 
     #[cfg(test)]
@@ -424,9 +431,8 @@ pub fn build_diagram_card(
     drawing.set_halign(gtk4::Align::Fill);
     drawing.set_focusable(true);
     drawing.set_accessible_role(gtk4::AccessibleRole::Group);
-    drawing.update_property(&[gtk4::accessible::Property::Label(crate::i18n::tr(
-        crate::i18n::Key::DiagramFocusBtnTooltip,
-    ))]);
+    let a11y_label = crate::i18n::tr(crate::i18n::Key::DiagramFocusBtnTooltip);
+    drawing.update_property(&[gtk4::accessible::Property::Label(a11y_label)]);
 
     {
         let sm_handlers: Rc<RefCell<Option<(glib::SignalHandlerId, glib::SignalHandlerId)>>> =
@@ -485,6 +491,8 @@ pub fn build_diagram_card(
         pending_relayouts: Cell::new(0),
         pending_collapse_persist: Cell::new(false),
         drawing: drawing.clone(),
+        #[cfg(test)]
+        accessible_label: a11y_label,
         engine,
         callbacks,
         on_source: RefCell::new(None),
