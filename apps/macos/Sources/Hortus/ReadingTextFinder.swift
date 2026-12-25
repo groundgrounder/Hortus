@@ -24,11 +24,26 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
         }
     }
 
+    private struct TextSnapshot: Sendable {
+        var text: String
+        var utf16Length: Int
+    }
+
     @MainActor weak var textView: DiagramTextView?
     @MainActor let finder = NSTextFinder()
-    private let textLock = OSAllocatedUnfairLock<String>(initialState: "")
+    private let textLock = OSAllocatedUnfairLock<TextSnapshot>(initialState: TextSnapshot(text: "", utf16Length: 0))
     @MainActor private var segments: [Segment] = []
     @MainActor private var dirty = true
+
+    @MainActor
+    private var isFindBarVisible: Bool {
+        finder.findBarContainer?.isFindBarVisible == true
+    }
+
+    #if DEBUG
+    @MainActor
+    var hasMaterializedIndex: Bool { !dirty }
+    #endif
 
     @MainActor
     init(textView: DiagramTextView) {
@@ -45,15 +60,25 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
         finder.noteClientStringWillChange()
     }
 
+    /// 查找栏未显示时仅标记 dirty 并释放旧虚拟文本缓冲，绝不在每轮阅读刷新常驻数 MB 副本。
     @MainActor
     func didUpdateContent() {
         dirty = true
-        ensureIndex()
+        if isFindBarVisible {
+            ensureIndex()
+        } else {
+            segments = []
+            textLock.withLock { $0 = TextSnapshot(text: "", utf16Length: 0) }
+        }
     }
 
     @MainActor
     func invalidate() {
         willChangeContent()
+        if !isFindBarVisible {
+            segments = []
+            textLock.withLock { $0 = TextSnapshot(text: "", utf16Length: 0) }
+        }
     }
 
     @MainActor
@@ -85,9 +110,63 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
     }
 
     @MainActor
+    private func firstSegmentIndex(endingAfterVirtual offset: Int) -> Int {
+        var low = 0, high = segments.count
+        while low < high {
+            let mid = (low + high) / 2
+            if NSMaxRange(segments[mid].virtualRange) <= offset {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+
+    @MainActor
+    private func firstSegmentIndex(endingAfterReal offset: Int) -> Int {
+        var low = 0, high = segments.count
+        while low < high {
+            let mid = (low + high) / 2
+            if NSMaxRange(segments[mid].realRange) <= offset {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+
+    @MainActor
+    private func overlappingVirtualSegments(for range: NSRange) -> ArraySlice<Segment> {
+        guard !segments.isEmpty, range.length > 0 else { return [] }
+        let startIdx = firstSegmentIndex(endingAfterVirtual: range.location)
+        guard startIdx < segments.count else { return [] }
+        let rangeEnd = NSMaxRange(range)
+        var endIdx = startIdx
+        while endIdx < segments.count && segments[endIdx].virtualRange.location < rangeEnd {
+            endIdx += 1
+        }
+        return segments[startIdx..<endIdx]
+    }
+
+    @MainActor
+    private func overlappingRealSegments(for range: NSRange) -> ArraySlice<Segment> {
+        guard !segments.isEmpty, range.length > 0 else { return [] }
+        let startIdx = firstSegmentIndex(endingAfterReal: range.location)
+        guard startIdx < segments.count else { return [] }
+        let rangeEnd = NSMaxRange(range)
+        var endIdx = startIdx
+        while endIdx < segments.count && segments[endIdx].realRange.location < rangeEnd {
+            endIdx += 1
+        }
+        return segments[startIdx..<endIdx]
+    }
+
+    @MainActor
     func matches(for query: String) -> [(virtualRange: NSRange, realRange: NSRange, isFormula: Bool)] {
         ensureIndex()
-        let snapshot = textLock.withLock { $0 } as NSString
+        let snapshot = textLock.withLock { $0.text } as NSString
         guard !query.isEmpty else { return [] }
         var results: [(NSRange, NSRange, Bool)] = []
         var searchRange = NSRange(location: 0, length: snapshot.length)
@@ -95,7 +174,7 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
             let found = snapshot.range(of: query, options: [.caseInsensitive], range: searchRange)
             guard found.location != NSNotFound else { break }
             let real = realRange(for: found)
-            let isFormula = segments.contains { seg in
+            let isFormula = overlappingVirtualSegments(for: found).contains { seg in
                 seg.formulaItem != nil && NSIntersectionRange(seg.virtualRange, found).length > 0
             }
             results.append((found, real, isFormula))
@@ -147,18 +226,21 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
             nextSegments.append(.text(virtual: NSRange(location: vStart, length: built.length - vStart),
                                       real: realRange))
         }
+        let utf16Len = built.length
         let immutable = built as String
-        textLock.withLock { $0 = immutable }
+        textLock.withLock { $0 = TextSnapshot(text: immutable, utf16Length: utf16Len) }
         segments = nextSegments
     }
 
     @MainActor
     private func virtualRange(for realRange: NSRange) -> NSRange {
         ensureIndex()
-        let length = textLock.withLock { $0.utf16.count }
+        let length = textLock.withLock { $0.utf16Length }
         guard realRange.location != NSNotFound else { return NSRange(location: 0, length: 0) }
         if realRange.length == 0 {
-            for seg in segments {
+            let idx = firstSegmentIndex(endingAfterReal: realRange.location)
+            if idx < segments.count {
+                let seg = segments[idx]
                 let r = seg.realRange
                 if realRange.location >= r.location && realRange.location <= NSMaxRange(r) {
                     if case .text(let v, _) = seg {
@@ -167,11 +249,20 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
                     return NSRange(location: seg.virtualRange.location, length: 0)
                 }
             }
+            if idx > 0 {
+                let prev = segments[idx - 1]
+                if realRange.location == NSMaxRange(prev.realRange) {
+                    if case .text(let v, _) = prev {
+                        return NSRange(location: NSMaxRange(v), length: 0)
+                    }
+                    return NSRange(location: prev.virtualRange.location, length: 0)
+                }
+            }
             return NSRange(location: length, length: 0)
         }
         var start: Int?
         var end = 0
-        for seg in segments {
+        for seg in overlappingRealSegments(for: realRange) {
             let inter = NSIntersectionRange(seg.realRange, realRange)
             guard inter.length > 0 else { continue }
             let mapped: NSRange
@@ -192,7 +283,9 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
         ensureIndex()
         guard vRange.location != NSNotFound else { return NSRange(location: 0, length: 0) }
         if vRange.length == 0 {
-            for seg in segments {
+            let idx = firstSegmentIndex(endingAfterVirtual: vRange.location)
+            if idx < segments.count {
+                let seg = segments[idx]
                 let v = seg.virtualRange
                 if vRange.location >= v.location && vRange.location <= NSMaxRange(v) {
                     if case .text(_, let r) = seg {
@@ -201,11 +294,20 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
                     return NSRange(location: seg.realRange.location, length: 0)
                 }
             }
+            if idx > 0 {
+                let prev = segments[idx - 1]
+                if vRange.location == NSMaxRange(prev.virtualRange) {
+                    if case .text(_, let r) = prev {
+                        return NSRange(location: NSMaxRange(r), length: 0)
+                    }
+                    return NSRange(location: prev.realRange.location, length: 0)
+                }
+            }
             return NSRange(location: textView?.sourceUTF16Length ?? 0, length: 0)
         }
         var start: Int?
         var end = 0
-        for seg in segments {
+        for seg in overlappingVirtualSegments(for: vRange) {
             let inter = NSIntersectionRange(seg.virtualRange, vRange)
             guard inter.length > 0 else { continue }
             let mapped: NSRange
@@ -231,7 +333,7 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
         if Thread.isMainThread {
             MainActor.assumeIsolated { ensureIndex() }
         }
-        return textLock.withLock { $0.utf16.count }
+        return textLock.withLock { $0.utf16Length }
     }
 
     func string(at characterIndex: Int, effectiveRange outRange: NSRangePointer, endsWithSearchBoundary outFlag: UnsafeMutablePointer<ObjCBool>) -> String {
@@ -239,9 +341,9 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
             MainActor.assumeIsolated { ensureIndex() }
         }
         let snapshot = textLock.withLock { $0 }
-        outRange.pointee = NSRange(location: 0, length: snapshot.utf16.count)
+        outRange.pointee = NSRange(location: 0, length: snapshot.utf16Length)
         outFlag.pointee = true
-        return snapshot
+        return snapshot.text
     }
 
     var firstSelectedRange: NSRange {
@@ -274,7 +376,7 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
             ensureIndex()
             let real = realRange(for: range)
             textView.revealCharacter(at: real.location)
-            if let mathSegment = segments.first(where: { $0.formulaItem != nil && NSIntersectionRange($0.virtualRange, range).length > 0 }),
+            if let mathSegment = overlappingVirtualSegments(for: range).first(where: { $0.formulaItem != nil && NSIntersectionRange($0.virtualRange, range).length > 0 }),
                let item = mathSegment.formulaItem {
                 if let blockView = textView.mathViews.first(where: { $0.item.identity == item.identity }), !blockView.frame.isEmpty {
                     _ = textView.scrollToVisible(blockView.frame.insetBy(dx: 0, dy: -12))
@@ -289,7 +391,7 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
     func contentView(at index: Int, effectiveCharacterRange outRange: NSRangePointer) -> NSView {
         let (view, length): (NSView, Int) = MainActor.assumeIsolated {
             ensureIndex()
-            let length = textLock.withLock { $0.utf16.count }
+            let length = textLock.withLock { $0.utf16Length }
             return (textView ?? NSView(), length)
         }
         outRange.pointee = NSRange(location: 0, length: length)
@@ -301,7 +403,7 @@ final class ReadingTextFinderClient: NSObject, NSTextFinderClient, @unchecked Se
             guard let textView, let window = textView.window else { return [] }
             ensureIndex()
             var rects: [CGRect] = []
-            for seg in segments {
+            for seg in overlappingVirtualSegments(for: range) {
                 let inter = NSIntersectionRange(seg.virtualRange, range)
                 guard inter.length > 0 else { continue }
                 switch seg {

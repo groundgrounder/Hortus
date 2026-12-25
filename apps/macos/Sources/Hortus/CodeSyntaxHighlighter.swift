@@ -213,31 +213,106 @@ enum CodeSyntaxPalette {
     }
 }
 
-/// 按代码块切片缓存词法高亮结果，保证大文档增量编辑 O(1) 命中未修改块。
+/// 按块范围/版本快路径 + 字节预算 LRU 二级缓存词法高亮结果：
+/// - 同一文档修订下相交多段落 O(1) 命中范围缓存，零重复切片与哈希；
+/// - 跨修订未修改块经内容 LRU 复用，且严格受字节上限与条数上限约束。
 @MainActor
 final class CodeSyntaxCache {
-    private struct Key: Hashable {
+    private struct RangeKey: Hashable {
+        let location: Int
+        let length: Int
+        let language: String?
+    }
+
+    private struct ContentKey: Hashable {
         let body: String
         let language: String?
     }
 
-    private var entries: [Key: [CodeSyntaxSpan]] = [:]
-    private let maxEntries = 256
+    private struct ContentEntry {
+        let spans: [CodeSyntaxSpan]
+        let bytes: Int
+    }
+
+    private var rangeGeneration: UInt64 = 0
+    private var rangeEntries: [RangeKey: [CodeSyntaxSpan]] = [:]
+    private var contentEntries: [ContentKey: ContentEntry] = [:]
+    private var contentOrder: [ContentKey] = []
+    private var contentBytes = 0
+    private let maxContentEntries = 128
+    private let maxContentBytes = 2 * 1024 * 1024
+    private let maxSingleBlockBytes = 512 * 1024
+
+    #if DEBUG
+    private(set) var bodySliceCount = 0
+    #endif
+
+    func spans(
+        generation: UInt64,
+        bodyRange: NSRange,
+        language: String?,
+        extractBody: () -> String
+    ) -> [CodeSyntaxSpan] {
+        guard bodyRange.length > 0 else { return [] }
+        if rangeGeneration != generation {
+            rangeGeneration = generation
+            rangeEntries.removeAll(keepingCapacity: true)
+        }
+        let rangeKey = RangeKey(location: bodyRange.location, length: bodyRange.length, language: language)
+        if let hit = rangeEntries[rangeKey] {
+            return hit
+        }
+        #if DEBUG
+        bodySliceCount += 1
+        #endif
+        let body = extractBody()
+        let computed = spans(for: body, language: language)
+        if rangeEntries.count >= maxContentEntries * 2 {
+            rangeEntries.removeAll(keepingCapacity: true)
+        }
+        rangeEntries[rangeKey] = computed
+        return computed
+    }
 
     func spans(for body: String, language: String?) -> [CodeSyntaxSpan] {
         guard !body.isEmpty else { return [] }
-        let key = Key(body: body, language: language)
-        if let cached = entries[key] { return cached }
-        let computed = CodeSyntaxHighlighter.highlight(code: body, language: language)
-        if entries.count >= maxEntries {
-            entries.removeAll(keepingCapacity: true)
+        let bodyBytes = body.utf8.count
+        if bodyBytes > maxSingleBlockBytes {
+            return CodeSyntaxHighlighter.highlight(code: body, language: language)
         }
-        entries[key] = computed
+        let key = ContentKey(body: body, language: language)
+        if let cached = contentEntries[key] {
+            if contentOrder.last != key {
+                contentOrder.removeAll { $0 == key }
+                contentOrder.append(key)
+            }
+            return cached.spans
+        }
+        let computed = CodeSyntaxHighlighter.highlight(code: body, language: language)
+        let entryBytes = bodyBytes + computed.count * MemoryLayout<CodeSyntaxSpan>.stride
+        contentEntries[key] = ContentEntry(spans: computed, bytes: entryBytes)
+        contentOrder.append(key)
+        contentBytes += entryBytes
+        while (contentEntries.count > maxContentEntries || contentBytes > maxContentBytes),
+              contentOrder.count > 1 {
+            let oldest = contentOrder.removeFirst()
+            if oldest == key {
+                contentOrder.append(oldest)
+                break
+            }
+            if let removed = contentEntries.removeValue(forKey: oldest) {
+                contentBytes = max(0, contentBytes - removed.bytes)
+            }
+        }
         return computed
     }
 
     func clear() {
-        entries.removeAll(keepingCapacity: false)
+        rangeGeneration &+= 1
+        rangeEntries.removeAll(keepingCapacity: false)
+        contentEntries.removeAll(keepingCapacity: false)
+        contentOrder.removeAll(keepingCapacity: false)
+        contentBytes = 0
     }
 }
 

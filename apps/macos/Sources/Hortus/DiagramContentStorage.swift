@@ -4,18 +4,88 @@ import AppKit
 final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextContentStorageDelegate {
     weak var editor: DiagramTextView?
     var diagrams: [NSRange] = [] {
-        didSet { if oldValue != diagrams { projections = [:] } }
+        didSet {
+            if oldValue != diagrams {
+                projections = [:]
+                mergedDiagrams = Self.mergeSorted(diagrams)
+            }
+        }
     }
     var inlineMedia: [NSRange] = [] {
-        didSet { if oldValue != inlineMedia { projections = [:] } }
+        didSet {
+            if oldValue != inlineMedia {
+                projections = [:]
+                sortedInlineMedia = inlineMedia.filter { $0.length > 0 }.sorted { $0.location < $1.location }
+            }
+        }
     }
+    private var mergedDiagrams: [NSRange] = []
+    private var sortedInlineMedia: [NSRange] = []
     private var projections: [NSRange: NSTextParagraph] = [:]
     override init() { super.init(); delegate = self }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    private static func mergeSorted(_ ranges: [NSRange]) -> [NSRange] {
+        let nonEmpty = ranges.filter { $0.length > 0 }
+        guard nonEmpty.count > 1 else { return nonEmpty }
+        let sorted = nonEmpty.sorted {
+            $0.location != $1.location ? $0.location < $1.location : $0.length < $1.length
+        }
+        var merged: [NSRange] = []
+        merged.reserveCapacity(sorted.count)
+        for range in sorted {
+            if let last = merged.last, range.location <= NSMaxRange(last) {
+                let end = max(NSMaxRange(last), NSMaxRange(range))
+                merged[merged.count - 1] = NSRange(location: last.location, length: end - last.location)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+
+    private func diagramContaining(_ location: Int) -> NSRange? {
+        guard !mergedDiagrams.isEmpty else { return nil }
+        var low = 0, high = mergedDiagrams.count
+        while low < high {
+            let mid = (low + high) / 2
+            if NSMaxRange(mergedDiagrams[mid]) <= location {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        guard low < mergedDiagrams.count, NSLocationInRange(location, mergedDiagrams[low]) else { return nil }
+        return mergedDiagrams[low]
+    }
+
+    private func overlappingInlineMedia(for range: NSRange) -> [NSRange] {
+        guard !sortedInlineMedia.isEmpty, range.length > 0 else { return [] }
+        var low = 0, high = sortedInlineMedia.count
+        while low < high {
+            let mid = (low + high) / 2
+            if NSMaxRange(sortedInlineMedia[mid]) <= range.location {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let rangeEnd = NSMaxRange(range)
+        var result: [NSRange] = []
+        var idx = low
+        while idx < sortedInlineMedia.count && sortedInlineMedia[idx].location < rangeEnd {
+            let inter = NSIntersectionRange(sortedInlineMedia[idx], range)
+            if inter.length > 0 {
+                result.append(inter)
+            }
+            idx += 1
+        }
+        return result
+    }
+
     @MainActor
     func textContentStorage(_ storage: NSTextContentStorage, textParagraphWith range: NSRange) -> NSTextParagraph? {
-        guard diagrams.contains(where: { NSLocationInRange(range.location, $0) }) else {
+        guard diagramContaining(range.location) != nil else {
             guard let view = editor, let styling = view.sourceStyling, let storage = textStorage,
                   NSMaxRange(range) <= storage.length else { return nil }
             if view.isPlainTextDocument {
@@ -60,7 +130,7 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
                 dark: dark,
                 increasedContrast: increasedContrast
             )
-            let hidden = inlineMedia.map { NSIntersectionRange($0, range) }.filter { $0.length > 0 }
+            let hidden = overlappingInlineMedia(for: range)
             guard !hidden.isEmpty else { return NSTextParagraph(attributedString: laidOut) }
             let projected = NSMutableAttributedString(attributedString: laidOut)
             for item in hidden {
@@ -80,7 +150,7 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
     /// 枚举直接越过图内源码；反向枚举仍返回图块首段，边界覆盖被跳过的范围。
     override func enumerateTextElements(from location: (any NSTextLocation)?, options: NSTextContentManager.EnumerationOptions = [],
                                         using block: (NSTextElement) -> Bool) -> (any NSTextLocation)? {
-        guard !diagrams.isEmpty else { return super.enumerateTextElements(from: location, options: options, using: block) }
+        guard !mergedDiagrams.isEmpty else { return super.enumerateTextElements(from: location, options: options, using: block) }
         let reverse = options.contains(.reverse)
         var position = location ?? (reverse ? documentRange.endLocation : documentRange.location)
         var edge: (any NSTextLocation)?
@@ -90,7 +160,7 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
             let currentEdge = super.enumerateTextElements(from: position, options: options) { element in
                 guard let range = element.elementRange else { return block(element) }
                 let offset = self.offset(from: self.documentRange.location, to: range.location)
-                if let diagram = self.diagrams.first(where: { offset > $0.location && offset < NSMaxRange($0) }) {
+                if let diagram = self.diagramContaining(offset), offset > diagram.location {
                     let target: Int
                     if reverse, let text = self.textStorage?.string as NSString? {
                         target = NSMaxRange(text.paragraphRange(for: NSRange(location: diagram.location, length: 0)))

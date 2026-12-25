@@ -18,7 +18,7 @@ final class LinkCompletion {
 
         @MainActor init?(view: DiagramTextView) {
             let selection = view.selectedRange()
-            let text = view.string as NSString
+            let text = view.textStorage?.mutableString ?? (view.string as NSString)
             guard selection.length == 0, selection.location >= 2, selection.location <= text.length else { return nil }
             let line = text.lineRange(for: NSRange(location: selection.location, length: 0))
             let prefix = NSRange(location: line.location, length: selection.location - line.location)
@@ -49,6 +49,9 @@ final class LinkCompletion {
     private var work: Task<Void, Never>?
     private(set) var results: [LinkCompletionInfo] = []
     private(set) var selected = 0
+    #if DEBUG
+    private(set) var lastCompletionWindowUTF16Length = 0
+    #endif
     var onScreen: Bool { panel?.isVisible == true }
     /// 只读暴露当前补全浮窗，供测试校验非激活面板属性（`canBecomeKey == false`）。
     var activePanel: NSPanel? { panel }
@@ -68,20 +71,42 @@ final class LinkCompletion {
         view.onLinkCompletionState?(true)
         work?.cancel()
         hidePanel()
-        let candidate = NSMutableString(string: view.string)
-        if !next.hasCloser {
-            candidate.insert(next.query.isEmpty ? "x]]" : "]]", at: next.caret)
-        } else if next.query.isEmpty {
-            candidate.insert("x", at: next.caret)
-        }
-        let text = candidate as String
-        let start = UInt64(next.start - (next.embed ? 1 : 0))
         work = Task { [weak self, weak view] in
             do { try await Task.sleep(for: .milliseconds(35)) } catch { return }
+            guard let self, let view, !Task.isCancelled, request == next,
+                  !view.compositionActive, view.isEditable, Request(view: view) == next,
+                  view.window?.firstResponder === view else { return }
+            let backing: NSString = view.textStorage?.mutableString ?? (view.string as NSString)
+            let globalLinkStart = max(0, next.start - (next.embed ? 1 : 0))
+            let targetSpan = NSRange(
+                location: globalLinkStart,
+                length: max(0, next.caret - globalLinkStart)
+            )
+            let window = BoundedMarkdownContextWindow.extract(
+                from: backing,
+                targetRange: targetSpan,
+                styling: view.sourceStyling,
+                editingTypography: view.editingTypography,
+                diagramRanges: view.blocks.map(\.range),
+                mathBlockRanges: view.editingMathBlocks.map(\.paragraphRange)
+            )
+            let candidate = NSMutableString(string: window.text)
+            let localLinkStart = window.localRange.location
+            let localCaret = min(candidate.length, NSMaxRange(window.localRange))
+            if !next.hasCloser {
+                candidate.insert(next.query.isEmpty ? "x]]" : "]]", at: localCaret)
+            } else if next.query.isEmpty {
+                candidate.insert("x", at: localCaret)
+            }
+            let text = candidate as String
+            #if DEBUG
+            self.lastCompletionWindowUTF16Length = candidate.length
+            #endif
+            let start = UInt64(localLinkStart)
             let hits = await Task.detached {
                 handle.linkCompletionsAt(text: text, linkStart: start, query: next.query, limit: 7)
             }.value
-            guard let self, let view, !Task.isCancelled, request == next,
+            guard !Task.isCancelled, self.request == next,
                   !view.compositionActive, view.isEditable, Request(view: view) == next,
                   view.window?.firstResponder === view else { return }
             results = hits.filter { !$0.insertTarget.contains(where: { "[]#|".contains($0) }) }

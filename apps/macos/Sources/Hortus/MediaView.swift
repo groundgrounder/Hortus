@@ -81,6 +81,115 @@ enum TableVisualStyle {
     static let bodyDividerWidth: CGFloat = 0.5
 }
 
+/// 按规范路径共享去重的后台文件系统监听中心：
+/// - 同一目录/文件下的多张 `MediaView` 仅持有唯一后台 `DispatchSourceFileSystemObject` 与文件描述符；
+/// - `open(..., O_EVTONLY)` 与事件派发全部在专用后台队列执行，不阻塞 `@MainActor`；
+/// - 最后一个订阅者退订后自动取消 `DispatchSource` 并关闭描述符。
+final class MediaFileWatchHub: @unchecked Sendable {
+    static let shared = MediaFileWatchHub()
+
+    struct Subscription: Sendable {
+        let path: String
+        let token: UUID
+    }
+
+    private struct WatchEntry {
+        var source: DispatchSourceFileSystemObject?
+        var mask: DispatchSource.FileSystemEvent
+        var handlers: [UUID: @MainActor @Sendable () -> Void]
+    }
+
+    private let queue = DispatchQueue(label: "hortus.media.watch", qos: .utility)
+    private var entries: [String: WatchEntry] = [:]
+
+    private init() {}
+
+    nonisolated static func canonicalPath(_ rawPath: String) -> String {
+        URL(fileURLWithPath: rawPath).standardizedFileURL.path
+    }
+
+    func subscribe(
+        path rawPath: String,
+        mask: DispatchSource.FileSystemEvent,
+        handler: @escaping @MainActor @Sendable () -> Void
+    ) -> Subscription {
+        let path = Self.canonicalPath(rawPath)
+        let token = UUID()
+        let maskRaw = mask.rawValue
+        queue.async { [self] in
+            let eventMask = DispatchSource.FileSystemEvent(rawValue: maskRaw)
+            if var existing = entries[path] {
+                existing.handlers[token] = handler
+                if !existing.mask.isSuperset(of: eventMask) {
+                    let mergedMask = existing.mask.union(eventMask)
+                    existing.source?.cancel()
+                    existing.source = makeSource(path: path, mask: mergedMask)
+                    existing.mask = mergedMask
+                }
+                entries[path] = existing
+                return
+            }
+            let source = makeSource(path: path, mask: eventMask)
+            entries[path] = WatchEntry(source: source, mask: eventMask, handlers: [token: handler])
+        }
+        return Subscription(path: path, token: token)
+    }
+
+    func unsubscribe(_ subscriptions: [Subscription]) {
+        guard !subscriptions.isEmpty else { return }
+        queue.async { [self] in
+            for sub in subscriptions {
+                guard var existing = entries[sub.path] else { continue }
+                existing.handlers.removeValue(forKey: sub.token)
+                if existing.handlers.isEmpty {
+                    existing.source?.cancel()
+                    entries.removeValue(forKey: sub.path)
+                } else {
+                    entries[sub.path] = existing
+                }
+            }
+        }
+    }
+
+    private func makeSource(path: String, mask: DispatchSource.FileSystemEvent) -> DispatchSourceFileSystemObject? {
+        let fd = open(path, O_EVTONLY)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: queue)
+        source.setEventHandler { [weak self] in
+            guard let self, let current = self.entries[path] else { return }
+            let callbacks = Array(current.handlers.values)
+            guard !callbacks.isEmpty else { return }
+            Task { @MainActor in
+                for callback in callbacks {
+                    callback()
+                }
+            }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return source
+    }
+
+    #if DEBUG
+    func activeWatchedPathsSnapshot() -> Set<String> {
+        queue.sync { Set(entries.keys) }
+    }
+
+    func activeSourceCount(for rawPath: String) -> Int {
+        let canonical = Self.canonicalPath(rawPath)
+        return queue.sync {
+            guard let entry = entries[canonical] else { return 0 }
+            return entry.source != nil ? 1 : 0
+        }
+    }
+
+    func activeSubscriberCount(for rawPath: String) -> Int {
+        let canonical = Self.canonicalPath(rawPath)
+        return queue.sync { entries[canonical]?.handlers.count ?? 0 }
+    }
+    #endif
+}
+
 @MainActor
 final class TableCanvas: NSView {
     override var isFlipped: Bool { true }
@@ -794,17 +903,27 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     }
     var onSizeChange: (() -> Void)?
     private var embeddedCard: EmbeddedNoteView?
-    var onRefresh: (() -> Void)?
+    var onRefresh: (() -> Void)? {
+        didSet { syncWatchRegistration() }
+    }
     var onImageDisplayed: (() -> Void)?
     private var image: CGImage?
     private var decoding: Task<Void, Never>?
-    private var watchers: [DispatchSourceFileSystemObject] = []
+    nonisolated(unsafe) private var watchSubscriptions: [MediaFileWatchHub.Subscription] = []
     private var previewItem: NSURL?
     private var decodeFailed = false
     private(set) var tableCanvas: TableCanvas?
     private var tableScroll: FormulaScrollView?
     var imagePending: Bool { decoding != nil }
     var hasDecodedImage: Bool { image != nil }
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden {
+                becameHidden()
+            }
+        }
+    }
 
     init(_ prepared: PreparedMedia, width: Double, size: Double, vault: String,
          knowledge: KnowledgeMarkupInfo? = nil, knowledgeVersion: Int = 0,
@@ -863,10 +982,14 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
             setAccessibilityRole(prepared.reason.hasPrefix("embed.") ? .staticText : .image)
             setAccessibilityLabel(prepared.reason.hasPrefix("embed.") ? L10n.string(prepared.reason, block.imageTarget) : block.imageAlt)
         }
-        if !block.imagePath.isEmpty { watch() }
-        else if prepared.reason == "image.missing" { watchVaultForMissingImage() }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit {
+        if !watchSubscriptions.isEmpty {
+            MediaFileWatchHub.shared.unsubscribe(watchSubscriptions)
+        }
+    }
 
     func canReuse(for next: PreparedMedia, width: Double, size: Double, vault: String,
                   knowledgeVersion: Int, dark: Bool = false, increasedContrast: Bool = false,
@@ -1044,9 +1167,10 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
 
     func detach() {
         decoding?.cancel(); decoding = nil
+        image = nil
         embeddedCard?.tearDown()
         embeddedCard = nil
-        watchers.forEach { $0.cancel() }; watchers = []
+        clearWatches()
         onEdit = nil
         onSelectTableCell = nil
         onDoubleClickTableCell = nil
@@ -1104,50 +1228,86 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         decoding = Task { [weak self] in
             let decoded = await LocalImageCache.shared.decode(path, vault: vault)
             guard let self, !Task.isCancelled else { return }
-            image = decoded; decodeFailed = decoded == nil; decoding = nil; needsDisplay = true
+            decoding = nil
+            guard !self.isHidden else { return }
+            image = decoded; decodeFailed = decoded == nil; needsDisplay = true
             displayIfNeeded()
             onImageDisplayed?()
         }
     }
-    private func watch() {
-        let url = URL(fileURLWithPath: prepared.block.imagePath)
-        for path in [url.path, url.deletingLastPathComponent().path] {
-            let fd = open(path, O_EVTONLY)
-            guard fd >= 0 else { continue }
-            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
-                eventMask: [.write, .delete, .rename, .attrib, .extend], queue: .main)
-            source.setEventHandler { [weak self] in
-                guard let self else { return }
-                Task { [weak self] in
-                    guard let self else { return }
-                    let current = await LocalImageCache.shared.version(prepared.block.imagePath, vault: vault)
-                    if current != prepared.version { onRefresh?() }
-                }
-            }
-            source.setCancelHandler { close(fd) }
-            source.resume(); watchers.append(source)
+
+    /// 离屏隐藏后释放视图对 `CGImage` 的强引用（像素仍交由 `LocalImageCache` 真 LRU 管控，回滚可见时瞬时复用）。
+    func becameHidden() {
+        guard prepared.block.columns.isEmpty, embeddedCard == nil else { return }
+        decoding?.cancel()
+        decoding = nil
+        if image != nil {
+            image = nil
         }
     }
-    /// 缺失图片尚未在库中解析出实体路径时，监听库根与常见附件目录，新增图片后自动清缓存并刷新。
+
+    private func clearWatches() {
+        guard !watchSubscriptions.isEmpty else { return }
+        let subs = watchSubscriptions
+        watchSubscriptions = []
+        MediaFileWatchHub.shared.unsubscribe(subs)
+    }
+
+    private func syncWatchRegistration() {
+        // 空 refresh 回调（如 Agent 静态消息卡片或无刷新宿主）绝不注册文件/目录监听器。
+        guard onRefresh != nil else {
+            clearWatches()
+            return
+        }
+        guard watchSubscriptions.isEmpty else { return }
+        if !prepared.block.imagePath.isEmpty {
+            watch()
+        } else if prepared.reason == "image.missing" {
+            watchVaultForMissingImage()
+        }
+    }
+
+    private func watch() {
+        let imagePath = prepared.block.imagePath
+        let parentDir = URL(fileURLWithPath: imagePath).deletingLastPathComponent().path
+        let vaultPath = vault
+        let expectedVersion = prepared.version
+        let mask: DispatchSource.FileSystemEvent = [.write, .delete, .rename, .attrib, .extend]
+        var seen = Set<String>()
+        for rawPath in [imagePath, parentDir] {
+            let canonical = MediaFileWatchHub.canonicalPath(rawPath)
+            guard seen.insert(canonical).inserted else { continue }
+            let sub = MediaFileWatchHub.shared.subscribe(path: canonical, mask: mask) { [weak self] in
+                guard let self, self.onRefresh != nil else { return }
+                Task { [weak self] in
+                    guard let self else { return }
+                    let current = await LocalImageCache.shared.version(imagePath, vault: vaultPath)
+                    if current != expectedVersion { self.onRefresh?() }
+                }
+            }
+            watchSubscriptions.append(sub)
+        }
+    }
+
+    /// 缺失图片尚未在库中解析出实体路径时，通过共享中心监听库根与常见附件目录，新增图片后自动清缓存并刷新。
     private func watchVaultForMissingImage() {
         guard !vault.isEmpty else { return }
         var directories = [vault]
         let attachments = URL(fileURLWithPath: vault).appendingPathComponent("attachments").path
         if FileManager.default.fileExists(atPath: attachments) { directories.append(attachments) }
-        for path in directories {
-            let fd = open(path, O_EVTONLY)
-            guard fd >= 0 else { continue }
-            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
-                eventMask: [.write, .rename, .extend], queue: .main)
-            source.setEventHandler { [weak self] in
-                guard let self else { return }
+        let mask: DispatchSource.FileSystemEvent = [.write, .rename, .extend]
+        var seen = Set<String>()
+        for rawPath in directories {
+            let canonical = MediaFileWatchHub.canonicalPath(rawPath)
+            guard seen.insert(canonical).inserted else { continue }
+            let sub = MediaFileWatchHub.shared.subscribe(path: canonical, mask: mask) { [weak self] in
+                guard let self, self.onRefresh != nil else { return }
                 Task { [weak self] in
                     await LocalImageCache.shared.invalidateFailed()
                     self?.onRefresh?()
                 }
             }
-            source.setCancelHandler { close(fd) }
-            source.resume(); watchers.append(source)
+            watchSubscriptions.append(sub)
         }
     }
     override func draw(_ dirtyRect: NSRect) {
@@ -1281,7 +1441,6 @@ extension DiagramTextView {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let contrast = increasedContrast
         let scrollerStyle = formulaScrollerStyle
-        var reusable = mediaViews
         let activeTableView = !isReading ? tableEditor.activeMediaView : nil
         let activeTableRange = !isReading ? tableEditor.activeProjectedRange : nil
         let activeItemIndex: Int? = {
@@ -1298,32 +1457,106 @@ extension DiagramTextView {
             }
             return nil
         }()
+
+        // 字典/队列 O(1) 配对复用池，替代 O(M²) `firstIndex + remove(at:)`。
+        struct MediaReuseBucketKey: Hashable {
+            let imagePath: String
+            let imageTarget: String
+            let reason: String
+            let version: String
+            let isTable: Bool
+            let blockId: UInt64
+        }
+        var activeTablePool: MediaView?
+        var exactBuckets: [MediaReuseBucketKey: [MediaView]] = [:]
+        var tableBuckets: [UInt64: [MediaView]] = [:]
+        var consumedIDs = Set<ObjectIdentifier>()
+        for existing in mediaViews {
+            if existing === activeTableView {
+                activeTablePool = existing
+                continue
+            }
+            let b = existing.prepared.block
+            let key = MediaReuseBucketKey(
+                imagePath: b.imagePath,
+                imageTarget: b.imageTarget,
+                reason: existing.prepared.reason,
+                version: existing.prepared.version,
+                isTable: !b.columns.isEmpty,
+                blockId: b.columns.isEmpty ? 0 : b.blockId
+            )
+            exactBuckets[key, default: []].append(existing)
+            if existing.tableCanvas != nil {
+                tableBuckets[b.blockId, default: []].append(existing)
+            }
+        }
+
+        func takeExactReusable(for prepared: PreparedMedia) -> MediaView? {
+            let b = prepared.block
+            let key = MediaReuseBucketKey(
+                imagePath: b.imagePath,
+                imageTarget: b.imageTarget,
+                reason: prepared.reason,
+                version: prepared.version,
+                isTable: !b.columns.isEmpty,
+                blockId: b.columns.isEmpty ? 0 : b.blockId
+            )
+            guard var bucket = exactBuckets[key], !bucket.isEmpty else { return nil }
+            for idx in bucket.indices {
+                let candidate = bucket[idx]
+                let id = ObjectIdentifier(candidate)
+                if consumedIDs.contains(id) { continue }
+                if candidate.canReuse(
+                    for: prepared, width: width, size: size, vault: vault,
+                    knowledgeVersion: knowledgeVersion, dark: dark, increasedContrast: contrast,
+                    scrollerStyle: scrollerStyle, bodyFont: bodyFont, codeFont: codeFont
+                ) {
+                    bucket.remove(at: idx)
+                    exactBuckets[key] = bucket
+                    consumedIDs.insert(id)
+                    return candidate
+                }
+            }
+            return nil
+        }
+
+        func takeTableReusable(blockId: UInt64) -> MediaView? {
+            guard var bucket = tableBuckets[blockId], !bucket.isEmpty else { return nil }
+            for idx in bucket.indices {
+                let candidate = bucket[idx]
+                let id = ObjectIdentifier(candidate)
+                if consumedIDs.contains(id) { continue }
+                if candidate.vault == vault && candidate.renderSize == size
+                    && candidate.renderBodyFont == bodyFont && candidate.renderCodeFont == codeFont {
+                    bucket.remove(at: idx)
+                    tableBuckets[blockId] = bucket
+                    consumedIDs.insert(id)
+                    return candidate
+                }
+            }
+            return nil
+        }
+
         var syncedActiveTable: (range: NSRange, media: MediaView)?
         mediaPaintedAt = 0
+        let previousViews = mediaViews
         mediaBlocks = next
         mediaViews = next.enumerated().map { itemIndex, item in
             let media: MediaView
-            if itemIndex == activeItemIndex,
-               let activeTableView,
-               let activeIdx = reusable.firstIndex(where: { $0 === activeTableView }) {
-                media = reusable.remove(at: activeIdx)
+            if itemIndex == activeItemIndex, let active = activeTablePool {
+                activeTablePool = nil
+                consumedIDs.insert(ObjectIdentifier(active))
+                media = active
                 media.updateTable(item.prepared, width: width, size: size,
                                   knowledge: knowledge, knowledgeVersion: knowledgeVersion,
                                   dark: dark, increasedContrast: contrast, scrollerStyle: scrollerStyle,
                                   bodyFont: bodyFont, codeFont: codeFont)
                 syncedActiveTable = (item.range, media)
-            } else if let matchIndex = reusable.firstIndex(where: {
-                $0 !== activeTableView && $0.canReuse(for: item.prepared, width: width, size: size, vault: vault,
-                            knowledgeVersion: knowledgeVersion, dark: dark, increasedContrast: contrast,
-                            scrollerStyle: scrollerStyle, bodyFont: bodyFont, codeFont: codeFont)
-            }) {
-                media = reusable.remove(at: matchIndex)
+            } else if let reused = takeExactReusable(for: item.prepared) {
+                media = reused
             } else if !item.prepared.block.columns.isEmpty,
-                      let tableIndex = reusable.firstIndex(where: {
-                          $0 !== activeTableView && $0.tableCanvas != nil && $0.prepared.block.blockId == item.prepared.block.blockId
-                              && $0.vault == vault && $0.renderSize == size && $0.renderBodyFont == bodyFont && $0.renderCodeFont == codeFont
-                      }) {
-                media = reusable.remove(at: tableIndex)
+                      let reusedTable = takeTableReusable(blockId: item.prepared.block.blockId) {
+                media = reusedTable
                 media.updateTable(item.prepared, width: width, size: size,
                                   knowledge: knowledge, knowledgeVersion: knowledgeVersion,
                                   dark: dark, increasedContrast: contrast, scrollerStyle: scrollerStyle,
@@ -1406,10 +1639,11 @@ extension DiagramTextView {
         } else if activeTableView != nil {
             tableEditor.endSession(commit: false, moveCaretTo: nil, restoreFocus: false)
         }
+        let leftover = previousViews.filter { !consumedIDs.contains(ObjectIdentifier($0)) }
         let viewsChanged = mediaViews.count != oldMediaCount
             || mediaViews.contains { oldSizeByView[ObjectIdentifier($0)] == nil }
-            || !reusable.isEmpty
-        reusable.forEach { $0.detach(); $0.removeFromSuperview() }
+            || !leftover.isEmpty
+        leftover.forEach { $0.detach(); $0.removeFromSuperview() }
         updateMediaProjection()
         var sizeInvalidated = false
         if oldProjection == mediaProjection {

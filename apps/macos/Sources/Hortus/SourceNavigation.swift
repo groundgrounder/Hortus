@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import HortusApple
 import HortusCore
+import os
 
 /// 目标行号定位请求（1-based 闭区间 `startLine...endLine`，可选列号）。
 struct SourceLineReveal: Equatable, Sendable {
@@ -19,52 +20,111 @@ struct SourceLineReveal: Equatable, Sendable {
 }
 
 /// 纯函数行号换算：将 1-based 行号区间安全钳位至文档总行数并换算为 UTF-16 `NSRange`。
+/// 对重复查询缓存行首偏移数组（按文本长度与内容校验，支持二分反查行号），避免 5 MB 长文反复全量扫行。
 enum SourceLineUtilities {
+    private struct CachedLineIndex: Sendable {
+        let text: String
+        let totalLength: Int
+        /// 每行的起止范围 `(start, contentEnd)`（UTF-16 单元，不含末尾换行符）。
+        let lineStarts: [Int]
+        let lineContentEnds: [Int]
+    }
+
+    private nonisolated static let cacheLock = OSAllocatedUnfairLock<[CachedLineIndex]>(initialState: [])
+    private nonisolated static let maxCachedDocuments = 4
+
+    private nonisolated static func lineIndex(for text: String) -> CachedLineIndex {
+        if let hit = cacheLock.withLock({ entries -> CachedLineIndex? in
+            entries.first(where: { $0.text == text })
+        }) {
+            return hit
+        }
+
+        let ns = text as NSString
+        let totalLength = ns.length
+        var starts: [Int] = []
+        var contentEnds: [Int] = []
+        if totalLength == 0 {
+            starts = [0]
+            contentEnds = [0]
+        } else {
+            starts.reserveCapacity(max(16, totalLength / 48))
+            contentEnds.reserveCapacity(max(16, totalLength / 48))
+            var offset = 0
+            while offset < totalLength {
+                var lineStart = 0
+                var lineEnd = 0
+                var contentsEnd = 0
+                ns.getLineStart(&lineStart, end: &lineEnd, contentsEnd: &contentsEnd,
+                                for: NSRange(location: offset, length: 0))
+                starts.append(lineStart)
+                contentEnds.append(max(lineStart, contentsEnd))
+                if lineEnd <= offset { break }
+                offset = lineEnd
+            }
+            let lastUnit = ns.character(at: totalLength - 1)
+            if lastUnit == 0x0A || lastUnit == 0x0D {
+                starts.append(totalLength)
+                contentEnds.append(totalLength)
+            }
+            if starts.isEmpty {
+                starts = [0]
+                contentEnds = [totalLength]
+            }
+        }
+        let built = CachedLineIndex(
+            text: text,
+            totalLength: totalLength,
+            lineStarts: starts,
+            lineContentEnds: contentEnds
+        )
+        cacheLock.withLock { entries in
+            entries.removeAll { $0.text == text }
+            entries.append(built)
+            if entries.count > maxCachedDocuments {
+                entries.removeFirst(entries.count - maxCachedDocuments)
+            }
+        }
+        return built
+    }
+
     nonisolated static func utf16Range(
         for reveal: SourceLineReveal,
         in text: String
     ) -> (range: NSRange, clampedStartLine: Int, clampedEndLine: Int, totalLines: Int) {
-        let ns = text as NSString
-        let totalLength = ns.length
-        if totalLength == 0 {
+        if text.isEmpty {
             return (NSRange(location: 0, length: 0), 1, 1, 1)
         }
-
-        // 收集每一行的 UTF-16 起止范围（不含末尾换行符）。
-        var lineRanges: [NSRange] = []
-        var offset = 0
-        while offset < totalLength {
-            var lineStart = 0
-            var lineEnd = 0
-            var contentsEnd = 0
-            ns.getLineStart(&lineStart, end: &lineEnd, contentsEnd: &contentsEnd,
-                            for: NSRange(location: offset, length: 0))
-            lineRanges.append(NSRange(location: lineStart, length: max(0, contentsEnd - lineStart)))
-            if lineEnd <= offset { break }
-            offset = lineEnd
-        }
-        // 文档以换行符结尾时保留末尾空行。
-        if totalLength > 0 {
-            let lastUnit = ns.character(at: totalLength - 1)
-            if lastUnit == 0x0A || lastUnit == 0x0D {
-                lineRanges.append(NSRange(location: totalLength, length: 0))
-            }
-        }
-        if lineRanges.isEmpty {
-            lineRanges.append(NSRange(location: 0, length: totalLength))
-        }
-
-        let totalLines = lineRanges.count
+        let index = lineIndex(for: text)
+        let totalLines = index.lineStarts.count
         let startIdx = min(max(0, reveal.startLine - 1), totalLines - 1)
         let endIdx = min(max(startIdx, reveal.endLine - 1), totalLines - 1)
-        let startLoc = lineRanges[startIdx].location
-        let endLoc = NSMaxRange(lineRanges[endIdx])
+        let startLoc = index.lineStarts[startIdx]
+        let endLoc = index.lineContentEnds[endIdx]
         return (
             NSRange(location: startLoc, length: max(0, endLoc - startLoc)),
             startIdx + 1,
             endIdx + 1,
             totalLines
         )
+    }
+
+    /// 1-based 行号二分反查（O(log L)），复用缓存的行首偏移数组。
+    nonisolated static func oneBasedLineNumber(atUTF16Offset offset: Int, in text: String) -> Int {
+        guard !text.isEmpty else { return 1 }
+        let index = lineIndex(for: text)
+        let clamped = min(max(0, offset), index.totalLength)
+        var low = 0
+        var high = index.lineStarts.count
+        while low + 1 < high {
+            let mid = (low + high) / 2
+            if index.lineStarts[mid] <= clamped {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        return low + 1
     }
 }
 

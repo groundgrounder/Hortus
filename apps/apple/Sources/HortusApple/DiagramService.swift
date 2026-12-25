@@ -2,25 +2,310 @@ import CoreText
 import Foundation
 import HortusCore
 
-/// 按 Unicode scalar 边界一次建立映射；同一 revision 的所有节点和边共用。
-public struct DiagramSourceOffsets {
-    public let utf16: [Int]
-    public init(_ source: String) {
-        var values = [Int](repeating: -1, count: source.utf8.count + 1)
-        var byte = 0, unit = 0
-        values[0] = 0
-        for scalar in source.unicodeScalars {
-            let value = scalar.value
-            byte += value < 0x80 ? 1 : (value < 0x800 ? 2 : (value < 0x10000 ? 3 : 4))
-            unit += value < 0x10000 ? 1 : 2
-            values[byte] = unit
-        }
-        utf16 = values
+/// 稀疏检查点双向偏移索引（每 1 KiB 记录一个 Unicode scalar 边界检查点）：
+/// - 5.3 MB 文档索引占用仅约 ~62 KB（严守 `< 256 KB`），取代 42.4 MB 逐字节 `[Int]` 数组；
+/// - 精确校验每一个 UTF-8/UTF-16 Unicode scalar 边界，并支持 UTF-8 <-> UTF-16 与行列双向换算。
+public struct DiagramSourceOffsets: Sendable {
+    private struct Checkpoint: Sendable {
+        let utf8: UInt32
+        let utf16: UInt32
+        let line: UInt32
     }
+
+    private static let checkpointStride = 1024
+
+    private let source: String
+    private let checkpoints: [Checkpoint]
+    public let utf8Count: Int
+    public let utf16Count: Int
+    public let lineCount: Int
+
+    /// 稀疏检查点数组本身的常驻内存字节数（不含与调用方 CoW 共享的原文缓冲）。
+    public var indexMemoryBytes: Int {
+        checkpoints.count * MemoryLayout<Checkpoint>.stride
+    }
+
+    public init(_ source: String) {
+        self.source = source
+        let totalUtf8 = source.utf8.count
+        var points: [Checkpoint] = []
+        points.reserveCapacity((totalUtf8 / Self.checkpointStride) + 2)
+        points.append(Checkpoint(utf8: 0, utf16: 0, line: 0))
+
+        var byte = 0
+        var unit = 0
+        var line = 0
+        var lastCheckpointByte = 0
+
+        var copy = source
+        copy.withUTF8 { buffer in
+            let count = buffer.count
+            var i = 0
+            while i < count {
+                if i - lastCheckpointByte >= Self.checkpointStride {
+                    points.append(Checkpoint(
+                        utf8: UInt32(truncatingIfNeeded: i),
+                        utf16: UInt32(truncatingIfNeeded: unit),
+                        line: UInt32(truncatingIfNeeded: line)
+                    ))
+                    lastCheckpointByte = i
+                }
+                let b = buffer[i]
+                if b < 0x80 {
+                    if b == 0x0A {
+                        line += 1
+                    }
+                    i += 1
+                    unit += 1
+                } else if (b & 0xE0) == 0xC0 {
+                    i += 2
+                    unit += 1
+                } else if (b & 0xF0) == 0xE0 {
+                    i += 3
+                    unit += 1
+                } else {
+                    i += 4
+                    unit += 2
+                }
+            }
+            byte = count
+        }
+
+        self.checkpoints = points
+        self.utf8Count = byte
+        self.utf16Count = unit
+        self.lineCount = line + 1
+    }
+
+    /// 精确换算 UTF-8 字节偏移到 UTF-16 单元偏移；若落入多字节 scalar 内部或越界则返回 `nil`。
+    public func utf16Offset(forUtf8 target: Int) -> Int? {
+        guard target >= 0, target <= utf8Count else { return nil }
+        if target == 0 { return 0 }
+        if target == utf8Count { return utf16Count }
+
+        var low = 0
+        var high = checkpoints.count
+        while low + 1 < high {
+            let mid = (low + high) / 2
+            if Int(checkpoints[mid].utf8) <= target {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        let cp = checkpoints[low]
+        var byte = Int(cp.utf8)
+        var unit = Int(cp.utf16)
+        if byte == target { return unit }
+
+        var copy = source
+        return copy.withUTF8 { buffer -> Int? in
+            let count = buffer.count
+            while byte < target && byte < count {
+                let b = buffer[byte]
+                if b < 0x80 {
+                    byte += 1
+                    unit += 1
+                } else if (b & 0xE0) == 0xC0 {
+                    byte += 2
+                    unit += 1
+                } else if (b & 0xF0) == 0xE0 {
+                    byte += 3
+                    unit += 1
+                } else {
+                    byte += 4
+                    unit += 2
+                }
+            }
+            return byte == target ? unit : nil
+        }
+    }
+
+    /// 精确换算 UTF-16 单元偏移到 UTF-8 字节偏移；若落入代理对中间或越界则返回 `nil`。
+    public func utf8Offset(forUtf16 target: Int) -> Int? {
+        guard target >= 0, target <= utf16Count else { return nil }
+        if target == 0 { return 0 }
+        if target == utf16Count { return utf8Count }
+
+        var low = 0
+        var high = checkpoints.count
+        while low + 1 < high {
+            let mid = (low + high) / 2
+            if Int(checkpoints[mid].utf16) <= target {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        let cp = checkpoints[low]
+        var byte = Int(cp.utf8)
+        var unit = Int(cp.utf16)
+        if unit == target { return byte }
+
+        var copy = source
+        return copy.withUTF8 { buffer -> Int? in
+            let count = buffer.count
+            while unit < target && byte < count {
+                let b = buffer[byte]
+                if b < 0x80 {
+                    byte += 1
+                    unit += 1
+                } else if (b & 0xE0) == 0xC0 {
+                    byte += 2
+                    unit += 1
+                } else if (b & 0xF0) == 0xE0 {
+                    byte += 3
+                    unit += 1
+                } else {
+                    byte += 4
+                    unit += 2
+                }
+            }
+            return unit == target ? byte : nil
+        }
+    }
+
+    /// 精确换算 0-based 行号与 0-based UTF-16 列号（用于双向行列映射验证）。
+    public func lineAndUTF16Column(forUtf8 target: Int) -> (line: Int, column: Int)? {
+        guard let targetUnit = utf16Offset(forUtf8: target) else { return nil }
+        return lineAndUTF16Column(forUtf16: targetUnit)
+    }
+
+    public func lineAndUTF16Column(forUtf16 target: Int) -> (line: Int, column: Int)? {
+        guard target >= 0, target <= utf16Count else { return nil }
+        var low = 0
+        var high = checkpoints.count
+        while low + 1 < high {
+            let mid = (low + high) / 2
+            if Int(checkpoints[mid].utf16) <= target {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        var cpIndex = low
+        let targetLineHint = checkpoints[cpIndex].line
+        while cpIndex > 0 && checkpoints[cpIndex].line == targetLineHint {
+            cpIndex -= 1
+        }
+        let cp = checkpoints[cpIndex]
+        var byte = Int(cp.utf8)
+        var unit = Int(cp.utf16)
+        var line = Int(cp.line)
+        var lineStartUnit = cpIndex == 0 ? 0 : unit
+        // 若起点检查点未位于行首，回退至其所在行首，确保列号准确。
+        if cpIndex > 0 {
+            var copy = source
+            copy.withUTF8 { buffer in
+                var scan = byte
+                var unitsBack = 0
+                while scan > 0 {
+                    scan -= 1
+                    let b = buffer[scan]
+                    if b == 0x0A { break }
+                    if (b & 0xC0) != 0x80 {
+                        unitsBack += (b & 0xF8) == 0xF0 ? 2 : 1
+                    }
+                }
+                lineStartUnit = unit - unitsBack
+            }
+        }
+        var copy = source
+        return copy.withUTF8 { buffer -> (Int, Int)? in
+            let count = buffer.count
+            while unit < target && byte < count {
+                let b = buffer[byte]
+                if b < 0x80 {
+                    byte += 1
+                    unit += 1
+                    if b == 0x0A {
+                        line += 1
+                        lineStartUnit = unit
+                    }
+                } else if (b & 0xE0) == 0xC0 {
+                    byte += 2
+                    unit += 1
+                } else if (b & 0xF0) == 0xE0 {
+                    byte += 3
+                    unit += 1
+                } else {
+                    byte += 4
+                    unit += 2
+                }
+            }
+            guard unit == target else { return nil }
+            return (line, unit - lineStartUnit)
+        }
+    }
+
+    /// 精确换算 0-based 行号 + 0-based UTF-16 列号为 UTF-8 与 UTF-16 偏移。
+    public func offsets(forLine targetLine: Int, utf16Column: Int = 0) -> (utf8: Int, utf16: Int)? {
+        guard targetLine >= 0, targetLine < lineCount, utf16Column >= 0 else { return nil }
+        var low = 0
+        var high = checkpoints.count
+        while low + 1 < high {
+            let mid = (low + high) / 2
+            if Int(checkpoints[mid].line) < targetLine {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        let cp = checkpoints[low]
+        var byte = Int(cp.utf8)
+        var unit = Int(cp.utf16)
+        var line = Int(cp.line)
+        var copy = source
+        return copy.withUTF8 { buffer -> (Int, Int)? in
+            let count = buffer.count
+            if targetLine > 0 {
+                while line < targetLine && byte < count {
+                    let b = buffer[byte]
+                    if b < 0x80 {
+                        byte += 1
+                        unit += 1
+                        if b == 0x0A { line += 1 }
+                    } else if (b & 0xE0) == 0xC0 {
+                        byte += 2
+                        unit += 1
+                    } else if (b & 0xF0) == 0xE0 {
+                        byte += 3
+                        unit += 1
+                    } else {
+                        byte += 4
+                        unit += 2
+                    }
+                }
+                guard line == targetLine else { return nil }
+            }
+            let targetUnit = unit + utf16Column
+            while unit < targetUnit && byte < count {
+                let b = buffer[byte]
+                if b == 0x0A { return nil }
+                if b < 0x80 {
+                    byte += 1
+                    unit += 1
+                } else if (b & 0xE0) == 0xC0 {
+                    byte += 2
+                    unit += 1
+                } else if (b & 0xF0) == 0xE0 {
+                    byte += 3
+                    unit += 1
+                } else {
+                    byte += 4
+                    unit += 2
+                }
+            }
+            guard unit == targetUnit else { return nil }
+            return (byte, unit)
+        }
+    }
+
     public func range(start: UInt64, end: UInt64) -> NSRange? {
-        guard start <= end, end < utf16.count else { return nil }
-        let a = utf16[Int(start)], b = utf16[Int(end)]
-        guard a >= 0, b >= a else { return nil }
+        guard start <= end, end <= UInt64(utf8Count) else { return nil }
+        guard let a = utf16Offset(forUtf8: Int(start)),
+              let b = utf16Offset(forUtf8: Int(end)),
+              b >= a else { return nil }
         return NSRange(location: a, length: b - a)
     }
 }

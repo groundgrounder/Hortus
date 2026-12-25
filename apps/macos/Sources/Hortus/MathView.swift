@@ -338,22 +338,61 @@ extension DiagramTextView {
         let oldProjection = diagramStorage?.diagrams
         let nextExpanded = computeExpandedMath(for: nextBlocks)
 
-        var unused = oldViews
+        struct MathReuseKey: Hashable {
+            let blockId: UInt64
+            let latex: String
+            let hasMath: Bool
+            let reason: String?
+            let size: Double
+            let prefixBucket: Int
+        }
+        func makeMathReuseKey(blockId: UInt64, latex: String, hasMath: Bool, reason: String?, size: Double, prefixWidth: Double) -> MathReuseKey {
+            MathReuseKey(
+                blockId: blockId,
+                latex: latex,
+                hasMath: hasMath,
+                reason: reason,
+                size: size,
+                prefixBucket: Int((prefixWidth * 4).rounded())
+            )
+        }
+        var reuseBuckets: [MathReuseKey: [MathBlockView]] = [:]
+        var consumedIDs = Set<ObjectIdentifier>()
+        for view in oldViews {
+            let k = makeMathReuseKey(
+                blockId: view.item.prepared.block.blockId,
+                latex: view.item.prepared.block.latex,
+                hasMath: view.item.prepared.math != nil,
+                reason: view.item.prepared.reason,
+                size: view.bodySize,
+                prefixWidth: view.reservedPrefixWidth
+            )
+            reuseBuckets[k, default: []].append(view)
+        }
         let scrollerStyle = formulaScrollerStyle
         var changedRanges: [NSRange] = []
 
         let nextViews: [MathBlockView] = nextBlocks.map { block in
             let item = block.item
             let prefixWidth = block.prefixWidth
-            let oldIndex = unused.firstIndex {
-                $0.item.prepared.block.blockId == item.prepared.block.blockId
-                    && $0.item.prepared.block.latex == item.prepared.block.latex
-                    && ($0.item.prepared.math != nil) == (item.prepared.math != nil)
-                    && $0.item.prepared.reason == item.prepared.reason
-                    && $0.bodySize == size
-                    && abs($0.reservedPrefixWidth - prefixWidth) < 0.25
+            let key = makeMathReuseKey(
+                blockId: item.prepared.block.blockId,
+                latex: item.prepared.block.latex,
+                hasMath: item.prepared.math != nil,
+                reason: item.prepared.reason,
+                size: size,
+                prefixWidth: prefixWidth
+            )
+            var reused: MathBlockView?
+            if var bucket = reuseBuckets[key], !bucket.isEmpty {
+                for idx in bucket.indices where abs(bucket[idx].reservedPrefixWidth - prefixWidth) < 0.25 {
+                    let candidate = bucket.remove(at: idx)
+                    reuseBuckets[key] = bucket
+                    consumedIDs.insert(ObjectIdentifier(candidate))
+                    reused = candidate
+                    break
+                }
             }
-            let reused = oldIndex.map { unused.remove(at: $0) }
             let math = reused ?? MathBlockView(item, width: width, size: size, prefixWidth: prefixWidth, scrollerStyle: scrollerStyle)
             let oldPreferred = math.preferredSize
             math.item = item
@@ -383,7 +422,7 @@ extension DiagramTextView {
             return math
         }
 
-        for removed in unused {
+        for removed in oldViews where !consumedIDs.contains(ObjectIdentifier(removed)) {
             removed.removeFromSuperview()
         }
         let nextIdentities = Set(nextBlocks.map(\.item.identity))
@@ -540,7 +579,27 @@ extension DiagramTextView {
     func installMath(_ items: [NoteMath], width: Double, size: Double) {
         guard !items.isEmpty || !mathViews.isEmpty || !inlineMath.isEmpty else { return }
         let old = mathViews
-        var unused = old
+        struct ReadingMathReuseKey: Hashable {
+            let blockId: UInt64
+            let latex: String
+            let hasMath: Bool
+            let reason: String?
+            let size: Double
+            let prefixBucket: Int
+        }
+        var reuseBuckets: [ReadingMathReuseKey: [MathBlockView]] = [:]
+        var consumedIDs = Set<ObjectIdentifier>()
+        for view in old {
+            let k = ReadingMathReuseKey(
+                blockId: view.item.prepared.block.blockId,
+                latex: view.item.prepared.block.latex,
+                hasMath: view.item.prepared.math != nil,
+                reason: view.item.prepared.reason,
+                size: view.bodySize,
+                prefixBucket: Int((view.reservedPrefixWidth * 4).rounded())
+            )
+            reuseBuckets[k, default: []].append(view)
+        }
         var changed: [NSRange] = []
         let scrollerStyle = formulaScrollerStyle
         let storage = textStorage?.string as NSString?
@@ -558,13 +617,24 @@ extension DiagramTextView {
             } else {
                 prefixWidth = 0
             }
-            let oldIndex = unused.firstIndex { $0.item.prepared.block.blockId == item.prepared.block.blockId
-                && $0.item.prepared.block.latex == item.prepared.block.latex
-                && ($0.item.prepared.math != nil) == (item.prepared.math != nil)
-                && $0.item.prepared.reason == item.prepared.reason
-                && $0.bodySize == size
-                && abs($0.reservedPrefixWidth - prefixWidth) < 0.25 }
-            let reused = oldIndex.map { unused.remove(at: $0) }
+            let key = ReadingMathReuseKey(
+                blockId: item.prepared.block.blockId,
+                latex: item.prepared.block.latex,
+                hasMath: item.prepared.math != nil,
+                reason: item.prepared.reason,
+                size: size,
+                prefixBucket: Int((prefixWidth * 4).rounded())
+            )
+            var reused: MathBlockView?
+            if var bucket = reuseBuckets[key], !bucket.isEmpty {
+                for idx in bucket.indices where abs(bucket[idx].reservedPrefixWidth - prefixWidth) < 0.25 {
+                    let candidate = bucket.remove(at: idx)
+                    reuseBuckets[key] = bucket
+                    consumedIDs.insert(ObjectIdentifier(candidate))
+                    reused = candidate
+                    break
+                }
+            }
             let math = reused ?? MathBlockView(item, width: width, size: size, prefixWidth: prefixWidth, scrollerStyle: scrollerStyle)
             let oldPreferred = math.preferredSize
             math.item = item
@@ -593,10 +663,11 @@ extension DiagramTextView {
             if math.superview !== self { math.isHidden = true; addSubview(math) }
             return math
         }
+        mathParagraphs.removeAll(keepingCapacity: true)
         if let storage {
             for math in mathViews { mathParagraphs[storage.paragraphRange(for: math.item.range).location] = math }
         }
-        old.filter { previous in !mathViews.contains { $0 === previous } }.forEach { $0.removeFromSuperview() }
+        old.filter { !consumedIDs.contains(ObjectIdentifier($0)) }.forEach { $0.removeFromSuperview() }
         if let manager = textLayoutManager, let content = manager.textContentManager,
            let changedRange = changed.reduce(nil as NSRange?, { current, next in current.map { NSUnionRange($0, next) } ?? next }) {
             // 一次更新可能包含很多公式；合并失效范围，避免逐式重建原生元素缓存。

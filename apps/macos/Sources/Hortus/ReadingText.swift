@@ -101,7 +101,10 @@ struct ReadingText: NSViewRepresentable {
         private var bodyFont: String?
         private var codeFont: String?
         private var scrollerStyle: NSScroller.Style?
-        private var source = ""
+        private var source = "" {
+            didSet { cachedSourceUTF16Length = (source as NSString).length }
+        }
+        private var cachedSourceUTF16Length = 0
         private var knowledge: KnowledgeMarkupInfo?
         private var installedKnowledgeVersion = 0
         private var pendingRevealLength = 0
@@ -1005,7 +1008,7 @@ struct ReadingText: NSViewRepresentable {
             }
             #endif
         }
-        var sourceLength: Int { source.utf16.count }
+        var sourceLength: Int { cachedSourceUTF16Length }
 
         /// 文末只在滚动视口确实到达底部时才是有效锚点；首次打开时视图高度尚小于内容高度。
         func atDocumentBottom() -> Bool {
@@ -1317,8 +1320,22 @@ struct ReadingText: NSViewRepresentable {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text.substring(with: NSRange(location: min(start, text.length), length: max(0, min(end, text.length) - start))), forType: .string)
         }
+        private func rangeIndex(containing position: Int) -> Int? {
+            var low = 0, high = ranges.count
+            while low < high {
+                let mid = (low + high) / 2
+                if NSMaxRange(ranges[mid]) <= position {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            guard low < ranges.count, NSLocationInRange(position, ranges[low]) else { return nil }
+            return low
+        }
+
         private func sourceEnd(at position: Int) -> Int {
-            guard let model, let i = ranges.firstIndex(where: { NSLocationInRange(position, $0) }) else { return source.utf16.count }
+            guard let model, let i = rangeIndex(containing: position) else { return sourceLength }
             let block = model.blocks[i]
             let displayedLocal = position - ranges[i].location
             if let placeholder = insertedPlaceholders[i]?.first(where: {

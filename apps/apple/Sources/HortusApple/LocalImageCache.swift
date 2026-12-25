@@ -32,11 +32,45 @@ public actor LocalImageCache {
     private var entries: [String: Entry] = [:]
     private var order: [String] = []
     private var pixelBytes = 0
+    private static let maxEntries = 512
+    private static let maxPixelBytes = 128 * 1024 * 1024
     public private(set) var decodes = 0
     public private(set) var mainThreadDecodes = 0
     public var cachedPixelBytes: Int { pixelBytes }
+    public var cachedEntryCount: Int { entries.count }
 
     public init() {}
+
+    private func touch(_ path: String) {
+        if order.last != path {
+            order.removeAll { $0 == path }
+            order.append(path)
+        }
+    }
+
+    private func enforceEntryCap(keeping protectedPath: String? = nil) {
+        while entries.count > Self.maxEntries, order.count > 1 {
+            let oldest = order.removeFirst()
+            if oldest == protectedPath {
+                order.append(oldest)
+                break
+            }
+            if let removed = entries.removeValue(forKey: oldest)?.image {
+                pixelBytes = max(0, pixelBytes - removed.bytesPerRow * removed.height)
+            }
+        }
+    }
+
+    private func enforcePixelCap(keeping protectedPath: String) {
+        guard pixelBytes > Self.maxPixelBytes else { return }
+        for key in order where key != protectedPath {
+            guard pixelBytes > Self.maxPixelBytes else { break }
+            if let removed = entries[key]?.image {
+                entries[key]?.image = nil
+                pixelBytes = max(0, pixelBytes - removed.bytesPerRow * removed.height)
+            }
+        }
+    }
 
     public func evictPixels() {
         for key in entries.keys {
@@ -165,8 +199,13 @@ public actor LocalImageCache {
     private func inspect(_ path: String, vault: String) -> Entry {
         guard let url = checkedURL(path, vault: vault) else { return Entry(stamp: "", size: .zero, reason: "image.outside") }
         guard let stamp = stamp(url) else { return Entry(stamp: "", size: .zero, reason: "image.missing") }
-        if let cached = entries[path], cached.stamp == stamp { return cached }
-        if let old = entries.removeValue(forKey: path)?.image { pixelBytes -= old.bytesPerRow * old.height }
+        if let cached = entries[path], cached.stamp == stamp {
+            touch(path)
+            return cached
+        }
+        if let old = entries.removeValue(forKey: path)?.image {
+            pixelBytes = max(0, pixelBytes - old.bytesPerRow * old.height)
+        }
         let entry: Entry
         if let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -182,7 +221,8 @@ public actor LocalImageCache {
             entry = Entry(stamp: stamp, size: .zero, reason: url.pathExtension.lowercased() == "svg" ? "image.svg_unsupported" : "image.decode_failed")
         }
         entries[path] = entry
-        order.removeAll { $0 == path }; order.append(path)
+        touch(path)
+        enforceEntryCap(keeping: path)
         return entry
     }
     public func prepare(_ blocks: [MediaBlock], vault: String, size: Double = 15, mathService: MathService? = nil,
@@ -217,7 +257,10 @@ public actor LocalImageCache {
     }
     public func decode(_ path: String, vault: String) -> CGImage? {
         var entry = inspect(path, vault: vault)
-        if let image = entry.image { return image }
+        if let image = entry.image {
+            touch(path)
+            return image
+        }
         guard entry.reason.isEmpty, let url = checkedURL(path, vault: vault) else { return nil }
         if Thread.isMainThread { mainThreadDecodes += 1 }
         var image: CGImage?
@@ -235,12 +278,10 @@ public actor LocalImageCache {
         guard let image else { return nil }
         decodes += 1
         entry.image = image; entries[path] = entry
+        touch(path)
         pixelBytes += image.bytesPerRow * image.height
-        while pixelBytes > 128 * 1024 * 1024, order.count > 1 {
-            let oldest = order.removeFirst()
-            if oldest == path { order.append(oldest); continue }
-            if let removed = entries.removeValue(forKey: oldest)?.image { pixelBytes -= removed.bytesPerRow * removed.height }
-        }
+        enforcePixelCap(keeping: path)
+        enforceEntryCap(keeping: path)
         return image
     }
 }

@@ -28,7 +28,12 @@ struct EditingTypography: Equatable, Sendable {
 
     nonisolated init() {}
 
-    nonisolated init(text: String, runs: [SourceStyleRun], reading: ReadingViewModel?) {
+    nonisolated init(
+        text: String,
+        runs: [SourceStyleRun],
+        reading: ReadingViewModel?,
+        precomputedCodeBlocks: [CodeBlockDescriptor]? = nil
+    ) {
         let source = text as NSString
         if text.hasPrefix("---\n") || text.hasPrefix("---\r\n") {
             let first = source.lineRange(for: NSRange(location: 0, length: 0))
@@ -47,7 +52,21 @@ struct EditingTypography: Equatable, Sendable {
                 offset = NSMaxRange(line)
             }
         }
-        let mask: SourceStyleMask = [.fencedCode, .comment]
+        if let precomputedCodeBlocks {
+            for descriptor in precomputedCodeBlocks
+            where descriptor.isFenced
+                && descriptor.isTopLevel
+                && descriptor.closingLine.length > 0
+                && descriptor.bodyRange.length > 0 {
+                blocks.append(Block(
+                    range: descriptor.range,
+                    hidden: [descriptor.openingLine, descriptor.closingLine],
+                    properties: nil,
+                    codeBlock: descriptor
+                ))
+            }
+        }
+        let mask: SourceStyleMask = precomputedCodeBlocks == nil ? [.fencedCode, .comment] : [.comment]
         var commentLines: [Int: [NSRange]] = [:]
         var index = 0
         while index < runs.count {

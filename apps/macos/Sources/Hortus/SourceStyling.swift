@@ -943,6 +943,10 @@ final class SourceStyling {
     private(set) var codeBlocks: [CodeBlockDescriptor] = []
     private(set) var calloutBlocks: [CalloutBlockDescriptor] = []
     private let syntaxCache = CodeSyntaxCache()
+    private var syntaxTextGeneration: UInt64 = 0
+    private var cachedRotorRevision: UInt64 = .max
+    private var cachedRotorLength = -1
+    private var cachedRotorHeadings: [(range: NSRange, level: Int)] = []
     private var attributes: [UInt32: [NSAttributedString.Key: Any]] = [:]
     private var sourceAttributes: [UInt32: [NSAttributedString.Key: Any]] = [:]
     private var fontSize = 0.0
@@ -973,17 +977,23 @@ final class SourceStyling {
     private(set) var plainTextSpans: [CodeSyntaxSpan] = []
     private(set) var plainTextDegraded = false
     private var plainTextDirtyRange: NSRange?
+    private var plainTextHighlightTask: Task<Void, Never>?
+    private var plainTextHighlightGeneration: UInt64 = 0
     #if DEBUG
     private(set) var readingModelRequestsForFootnotes = 0
     #endif
 
     func reset() {
         generation += 1; task?.cancel(); task = nil
+        plainTextHighlightGeneration &+= 1
+        plainTextHighlightTask?.cancel(); plainTextHighlightTask = nil
         typographyRevision = nil; unresolved = []
         cachedFootnoteSpans = nil; cachedFootnoteMappings = []
         plainTextCachedPath = nil; plainTextCachedText = nil
         plainTextSpans = []; plainTextDegraded = false; plainTextDirtyRange = nil
         runs = []; codeBlocks = []; calloutBlocks = []; syntaxCache.clear()
+        syntaxTextGeneration &+= 1
+        cachedRotorRevision = .max; cachedRotorLength = -1; cachedRotorHeadings = []
         attributes = [:]; sourceAttributes = [:]; bodyFontFamily = nil; codeFontFamily = nil
         isSourceMode = false
         revision = .max; force = true; requiresFullInvalidation = true; again = false; pending = false
@@ -1019,6 +1029,59 @@ final class SourceStyling {
         plainTextDegraded = result.degraded
     }
 
+    private func installPrecomputedPlainTextSyntax(
+        text: String,
+        cacheKey: String,
+        spans: [CodeSyntaxSpan],
+        degraded: Bool
+    ) {
+        plainTextCachedPath = cacheKey
+        plainTextCachedText = text
+        plainTextSpans = spans
+        plainTextDegraded = degraded
+    }
+
+    private func scheduleBackgroundPlainTextHighlight(
+        text: String,
+        cacheKey: String,
+        syntaxLanguage: String?,
+        view: DiagramTextView
+    ) {
+        guard plainTextCachedPath != cacheKey || plainTextCachedText != text else { return }
+        plainTextHighlightGeneration &+= 1
+        let highlightToken = plainTextHighlightGeneration
+        plainTextHighlightTask?.cancel()
+        plainTextHighlightTask = Task { @MainActor [weak self, weak view] in
+            let computed = await Task.detached(priority: .userInitiated) {
+                PlainTextStyling.highlight(text: text, syntaxLanguage: syntaxLanguage)
+            }.value
+            guard let self, let view, !Task.isCancelled,
+                  self.plainTextHighlightGeneration == highlightToken,
+                  !view.compositionActive, view.isPlainTextDocument,
+                  let storage = view.textStorage, storage.string == text else { return }
+            let previousSpans = self.plainTextCachedPath == cacheKey ? self.plainTextSpans : []
+            let previousDegraded = self.plainTextDegraded
+            self.installPrecomputedPlainTextSyntax(
+                text: text,
+                cacheKey: cacheKey,
+                spans: computed.spans,
+                degraded: computed.degraded
+            )
+            let target: NSRange?
+            if previousDegraded != computed.degraded || previousSpans.isEmpty {
+                target = NSRange(location: 0, length: storage.length)
+            } else {
+                target = Self.spanDiffRange(old: previousSpans, new: computed.spans, limit: storage.length)
+            }
+            guard let invalidationRange = target, invalidationRange.length > 0 else { return }
+            view.diagramStorage?.performEditingTransaction {
+                storage.edited(.editedAttributes, range: invalidationRange, changeInLength: 0)
+            }
+            view.needsLayout = true
+            view.needsDisplay = true
+        }
+    }
+
     func plainTextParagraph(_ source: NSAttributedString, range: NSRange, in view: DiagramTextView) -> NSAttributedString {
         let result = NSMutableAttributedString(attributedString: source)
         let marked = view.compositionActive ? view.markedRange() : NSRange(location: NSNotFound, length: 0)
@@ -1038,11 +1101,20 @@ final class SourceStyling {
             }
         }
         applyBase(range)
+        // 严禁在 @MainActor 布局回调中同步词法高亮；缓存未命中时异步后台计算并在完成后增量失效。
         if !view.compositionActive, let fullText = view.textStorage?.string {
             let language = view.effectivePlainTextSyntaxLanguage
-            preparePlainTextSyntax(text: fullText,
-                                   cacheKey: view.representedPath + "\u{0}" + (language ?? ""),
-                                   syntaxLanguage: language)
+            let cacheKey = view.representedPath + "\u{0}" + (language ?? "")
+            if (plainTextCachedPath != cacheKey || plainTextCachedText != fullText),
+               plainTextHighlightTask == nil,
+               language != nil {
+                scheduleBackgroundPlainTextHighlight(
+                    text: fullText,
+                    cacheKey: cacheKey,
+                    syntaxLanguage: language,
+                    view: view
+                )
+            }
         }
         if !plainTextSpans.isEmpty {
             var low = 0, high = plainTextSpans.count
@@ -1348,6 +1420,60 @@ final class SourceStyling {
                     // 切入编辑态时预计算可能先于 NSTextStorage 装入。空表面不能消费非空正文的修订。
                     if styles.revision == document.revision,
                        view.sourceUTF16Length > 0 || styles.runs.isEmpty {
+                        // 纯文本词法高亮移出 @MainActor：在后台线程完成高亮计算后再提交主线程增量失效。
+                        if view.isPlainTextDocument, let storage = view.textStorage, storage.length > 0 {
+                            let language = view.effectivePlainTextSyntaxLanguage
+                            let cacheKey = view.representedPath + "\u{0}" + (language ?? "")
+                            let fullString = storage.string
+                            if plainTextCachedPath != cacheKey || plainTextCachedText != fullString {
+                                let computed = await Task.detached(priority: .userInitiated) {
+                                    PlainTextStyling.highlight(text: fullString, syntaxLanguage: language)
+                                }.value
+                                guard token == generation, !Task.isCancelled else { return }
+                                guard !view.compositionActive else { self.force = true; return }
+                                if styles.revision != document.revision || view.textStorage?.string != fullString {
+                                    again = true
+                                    continue
+                                }
+                                plainTextHighlightGeneration &+= 1
+                                plainTextHighlightTask?.cancel()
+                                plainTextHighlightTask = nil
+                                let precomputed = (cacheKey: cacheKey, text: fullString, spans: computed.spans, degraded: computed.degraded)
+                                lastCoreMilliseconds = styles.coreMilliseconds; lastFFIMilliseconds = styles.ffiMilliseconds
+                                let applyStart = ProcessInfo.processInfo.systemUptime
+                                let invalidated: Bool = {
+                                    view.editingCoordinator?.willApplyStyles()
+                                    defer { view.editingCoordinator?.didApplyStyles(markInitialReady: false) }
+                                    return apply(styles.runs, to: view, precomputedPlainText: precomputed)
+                                }()
+                                revision = styles.revision
+                                do {
+                                    view.editingCoordinator?.willApplyStyles()
+                                    defer { view.editingCoordinator?.didApplyStyles(markInitialReady: true) }
+                                    if invalidated {
+                                        view.layoutSubtreeIfNeeded()
+                                    }
+                                }
+                                if invalidated {
+                                    view.displayIfNeeded()
+                                }
+                                lastPhases = ["queue_ms": styles.queuedMilliseconds, "core_ms": styles.coreMilliseconds,
+                                    "ffi_ms": styles.ffiMilliseconds, "main_wait_ms": (applyStart - styles.decodedAt) * 1000,
+                                    "apply_display_ms": (ProcessInfo.processInfo.systemUptime - applyStart) * 1000]
+                                lastLatencyMilliseconds = (ProcessInfo.processInfo.systemUptime - requestedAt) * 1000
+                                if openMilliseconds == 0 {
+                                    openDisplayedAt = ProcessInfo.processInfo.systemUptime
+                                    openMilliseconds = (openDisplayedAt - openedAt) * 1000
+                                    openCoreMilliseconds = lastCoreMilliseconds; openFFIMilliseconds = lastFFIMilliseconds
+                                    openPhases = lastPhases
+                                }
+                                if !again { return }
+                                again = false
+                                next = Self.request(document.io, since: revision, force: self.force)
+                                self.force = false
+                                continue
+                            }
+                        }
                         lastCoreMilliseconds = styles.coreMilliseconds; lastFFIMilliseconds = styles.ffiMilliseconds
                         let applyStart = ProcessInfo.processInfo.systemUptime
                         let invalidated: Bool = {
@@ -1358,6 +1484,7 @@ final class SourceStyling {
                         revision = styles.revision
                         if view.isLivePreviewDocument, typographyRevision != styles.revision {
                             let semanticRuns = runs
+                            let precomputedCodeBlocks = codeBlocks
                             let storageText = view.textStorage?.string
                             let beginsWithPropertiesFence = view.textStorage.map {
                                 $0.length >= 4 && $0.mutableString.substring(to: 3) == "---"
@@ -1365,7 +1492,8 @@ final class SourceStyling {
                             let hasFootnotes = semanticRuns.contains(where: { SourceStyleMask(rawValue: $0.mask).contains(.footnote) })
                             let needsAnalysis = beginsWithPropertiesFence
                                 || hasFootnotes
-                                || semanticRuns.contains(where: { SourceStyleMask(rawValue: $0.mask).containsAny([.fencedCode, .frontmatter, .comment]) })
+                                || !precomputedCodeBlocks.isEmpty
+                                || semanticRuns.contains(where: { SourceStyleMask(rawValue: $0.mask).containsAny([.frontmatter, .comment]) })
                             let analyzed: EditingTypography
                             if !needsAnalysis {
                                 cachedFootnoteSpans = nil
@@ -1374,10 +1502,15 @@ final class SourceStyling {
                             } else if let localText = storageText,
                                       (localText as NSString).length == view.sourceUTF16Length,
                                       !hasFootnotes {
-                                // 热路径：无脚注时直接复用当前 textStorage.string，无需跨文档队列复制全文。
+                                // 热路径：无脚注时直接复用已扫描 codeBlocks，零重复围栏扫描。
                                 cachedFootnoteSpans = nil
                                 cachedFootnoteMappings = []
-                                analyzed = EditingTypography(text: localText, runs: semanticRuns, reading: nil)
+                                analyzed = EditingTypography(
+                                    text: localText,
+                                    runs: semanticRuns,
+                                    reading: nil,
+                                    precomputedCodeBlocks: precomputedCodeBlocks
+                                )
                             } else if let localText = storageText,
                                       (localText as NSString).length == view.sourceUTF16Length,
                                       hasFootnotes,
@@ -1386,7 +1519,12 @@ final class SourceStyling {
                                       cached == spans.map({ CachedFootnoteSpan(length: $0.range.length, text: $0.text) }),
                                       let remapped = Self.remapCachedFootnotes(cachedFootnoteMappings, spans: spans, in: localText as NSString) {
                                 // 脚注区间内容与顺序未变化时直接按新偏移重映射缓存脚注，跳过 readingModelSince 重建。
-                                var built = EditingTypography(text: localText, runs: semanticRuns, reading: nil)
+                                var built = EditingTypography(
+                                    text: localText,
+                                    runs: semanticRuns,
+                                    reading: nil,
+                                    precomputedCodeBlocks: precomputedCodeBlocks
+                                )
                                 built.footnotes = remapped
                                 analyzed = built
                             } else {
@@ -1413,7 +1551,12 @@ final class SourceStyling {
                                     #endif
                                 }
                                 if let text = fetched.0 {
-                                    let built = EditingTypography(text: text, runs: semanticRuns, reading: fetched.1)
+                                    let built = EditingTypography(
+                                        text: text,
+                                        runs: semanticRuns,
+                                        reading: fetched.1,
+                                        precomputedCodeBlocks: precomputedCodeBlocks
+                                    )
                                     analyzed = built
                                     if hasFootnotes {
                                         let textNS = text as NSString
@@ -1590,6 +1733,8 @@ final class SourceStyling {
         }
     }
     func shift(for range: NSRange, delta: Int) {
+        syntaxTextGeneration &+= 1
+        cachedRotorLength = -1
         unresolved = unresolved.compactMap { item in
             if NSMaxRange(range) <= item.location {
                 return NSRange(location: item.location + delta, length: item.length)
@@ -1689,8 +1834,14 @@ final class SourceStyling {
         }
     }
     @discardableResult
-    func apply(_ patch: [SourceStyleRun], to view: DiagramTextView) -> Bool {
+    func apply(
+        _ patch: [SourceStyleRun],
+        to view: DiagramTextView,
+        precomputedPlainText: (cacheKey: String, text: String, spans: [CodeSyntaxSpan], degraded: Bool)? = nil
+    ) -> Bool {
         guard !view.compositionActive, let storage = view.textStorage else { return false }
+        syntaxTextGeneration &+= 1
+        cachedRotorLength = -1
         if view.isPlainTextDocument {
             let effectiveSize = fontSize > 0 ? fontSize : view.bodyFontSize
             let effectiveCodeFont = codeFontFamily ?? view.codeFontFamily
@@ -1719,7 +1870,27 @@ final class SourceStyling {
             plainTextDirtyRange = nil
             let fullString = storage.string
             let fullNS = fullString as NSString
-            preparePlainTextSyntax(text: fullString, cacheKey: cacheKey, syntaxLanguage: language)
+            if let precomputedPlainText,
+               precomputedPlainText.cacheKey == cacheKey,
+               precomputedPlainText.text == fullString {
+                installPrecomputedPlainTextSyntax(
+                    text: precomputedPlainText.text,
+                    cacheKey: precomputedPlainText.cacheKey,
+                    spans: precomputedPlainText.spans,
+                    degraded: precomputedPlainText.degraded
+                )
+            } else if plainTextCachedPath != cacheKey || plainTextCachedText != fullString {
+                if language == nil {
+                    installPrecomputedPlainTextSyntax(text: fullString, cacheKey: cacheKey, spans: [], degraded: false)
+                } else {
+                    scheduleBackgroundPlainTextHighlight(
+                        text: fullString,
+                        cacheKey: cacheKey,
+                        syntaxLanguage: language,
+                        view: view
+                    )
+                }
+            }
             let targetRange: NSRange?
             if fullInvalidate || previousDegraded != plainTextDegraded {
                 targetRange = NSRange(location: 0, length: storage.length)
@@ -1994,7 +2165,7 @@ final class SourceStyling {
            let block = codeBlock(overlapping: range),
            block.isFenced,
            !block.isEmptyPlaceholder,
-           let fullText = view.textStorage?.string as NSString?,
+           let fullText = view.textStorage?.mutableString as NSString?,
            NSMaxRange(block.bodyRange) <= fullText.length {
             let overlap = NSIntersectionRange(range, block.bodyRange)
             if overlap.length > 0 {
@@ -2013,8 +2184,13 @@ final class SourceStyling {
                                             range: NSRange(location: NSMaxRange(baseBlocked) - range.location, length: NSMaxRange(overlap) - NSMaxRange(baseBlocked)))
                     }
                 }
-                let body = fullText.substring(with: block.bodyRange)
-                let spans = syntaxCache.spans(for: body, language: block.language)
+                let spans = syntaxCache.spans(
+                    generation: syntaxTextGeneration,
+                    bodyRange: block.bodyRange,
+                    language: block.language
+                ) {
+                    fullText.substring(with: block.bodyRange)
+                }
                 if !spans.isEmpty {
                     let localStart = overlap.location - block.bodyRange.location
                     let localEnd = localStart + overlap.length
@@ -2071,11 +2247,66 @@ final class SourceStyling {
         self.contrast = contrast
         isReading = true
         isSourceMode = false
+        syntaxTextGeneration &+= 1
+        cachedRotorRevision = .max; cachedRotorLength = -1; cachedRotorHeadings = []
         attributes = [:]
         sourceAttributes = [:]
         requiresFullInvalidation = true
         runs = zip(next, next.dropFirst()).allSatisfy { pair in pair.0.start <= pair.1.start }
             ? next : next.sorted { $0.start < $1.start }
+    }
+
+    /// 供无障碍标题转子复用的按修订缓存标题行列表（按文档偏移升序），避免每次跳转线性全扫 `runs`。
+    func cachedHeadingRotorEntries(in storage: NSString) -> [(range: NSRange, level: Int)] {
+        if cachedRotorRevision == revision && cachedRotorLength == storage.length {
+            return cachedRotorHeadings
+        }
+        var headings: [(NSRange, Int)] = []
+        overlapping(NSRange(location: 0, length: storage.length)) { run, range in
+            let mask = SourceStyleMask(rawValue: run.mask)
+            guard mask.hasHeading, !mask.contains(.marker) else { return }
+            let line = storage.lineRange(for: range)
+            if headings.last?.0 != line { headings.append((line, mask.headingLevel)) }
+        }
+        cachedRotorRevision = revision
+        cachedRotorLength = storage.length
+        cachedRotorHeadings = headings
+        return headings
+    }
+
+    /// 在已排好序的 `runs` 中定位覆盖 `offset` 的连续同掩码块级范围（O(log R)），供长文局部滑窗使用。
+    func contiguousMaskSpan(containing offset: Int, matching flag: SourceStyleMask) -> NSRange? {
+        guard !runs.isEmpty, offset >= 0 else { return nil }
+        let idx = firstRun(endingAfter: UInt64(offset))
+        guard idx < runs.count else { return nil }
+        let hit = runs[idx]
+        guard hit.start <= UInt64(offset), SourceStyleMask(rawValue: hit.mask).contains(flag) else { return nil }
+        var low = idx
+        while low > 0 {
+            let prev = runs[low - 1]
+            let curr = runs[low]
+            if prev.start + prev.length == curr.start,
+               SourceStyleMask(rawValue: prev.mask).contains(flag) {
+                low -= 1
+            } else {
+                break
+            }
+        }
+        var high = idx
+        while high + 1 < runs.count {
+            let curr = runs[high]
+            let next = runs[high + 1]
+            if curr.start + curr.length == next.start,
+               SourceStyleMask(rawValue: next.mask).contains(flag) {
+                high += 1
+            } else {
+                break
+            }
+        }
+        let start = Int(runs[low].start)
+        let end = Int(runs[high].start + runs[high].length)
+        guard end > start else { return nil }
+        return NSRange(location: start, length: end - start)
     }
     func style(_ mask: UInt32, sourceMode: Bool? = nil) -> [NSAttributedString.Key: Any] {
         let useSourceMode = sourceMode ?? isSourceMode
@@ -2143,5 +2374,339 @@ final class SourceStyling {
         result[.paragraphStyle] = MacTypography.paragraphStyle(for: mask, fontSize: fontSize)
         attributes[mask] = result
         return result
+    }
+}
+
+/// 1–5 MB 大文档编辑热路径共用有界局部窗口提取器（服务 `scheduleFormatContextRefresh` 与 `LinkCompletion`）：
+/// 仅在主线程从 `NSString` 切取选区/光标附近有界行/块对齐片段（严格 `< 32 KB`），结合 `SourceStyling` 已知围栏/注释/Frontmatter/图表块状态，
+/// 保证传入 Rust FFI 的局部窗口与全文解析语义一致且避免主线程拷贝整篇数 MB 字符串。
+@MainActor
+enum BoundedMarkdownContextWindow {
+    static let defaultMaxWindowLength = 24 * 1024
+
+    struct Extracted {
+        let text: String
+        let localRange: NSRange
+        let usedBoundedWindow: Bool
+    }
+
+    static func extract(
+        from storage: NSString,
+        targetRange: NSRange,
+        styling: SourceStyling?,
+        editingTypography: EditingTypography,
+        diagramRanges: [NSRange] = [],
+        mathBlockRanges: [NSRange] = [],
+        maxWindowLength: Int = defaultMaxWindowLength
+    ) -> Extracted {
+        let totalLength = storage.length
+        let clampedStart = min(max(0, targetRange.location), totalLength)
+        let clampedEnd = min(max(clampedStart, NSMaxRange(targetRange)), totalLength)
+        let clampedTarget = NSRange(location: clampedStart, length: clampedEnd - clampedStart)
+
+        guard totalLength > maxWindowLength else {
+            return Extracted(text: storage as String, localRange: clampedTarget, usedBoundedWindow: false)
+        }
+
+        let probeOffset = clampedTarget.location < totalLength ? clampedTarget.location : max(0, totalLength - 1)
+        let probeMask = styling.map { SourceStyleMask(rawValue: $0.mask(at: probeOffset)) } ?? []
+
+        // 1. Frontmatter：若选区位于文档头部 YAML 属性区，优先整块提取；超大时合成为有界 `---` 块。
+        if probeMask.contains(.frontmatter)
+            || editingTypography.blocks.contains(where: { $0.properties != nil && NSLocationInRange(probeOffset, $0.range) }) {
+            let fmSpan = editingTypography.blocks.first(where: { $0.properties != nil && NSLocationInRange(probeOffset, $0.range) })?.range
+                ?? styling?.contiguousMaskSpan(containing: probeOffset, matching: .frontmatter)
+            if let fmSpan, fmSpan.location == 0, NSMaxRange(fmSpan) <= totalLength {
+                if fmSpan.length <= maxWindowLength {
+                    return Extracted(
+                        text: storage.substring(with: fmSpan),
+                        localRange: clampedTarget,
+                        usedBoundedWindow: true
+                    )
+                }
+                return syntheticWrappedWindow(
+                    from: storage,
+                    target: clampedTarget,
+                    prefix: "---\n",
+                    suffix: "\n---\n",
+                    maxWindowLength: maxWindowLength
+                )
+            }
+        }
+
+        // 2. 围栏代码块与 Mermaid 图块：整块 <= 上限直接切片；超大块保留开闭围栏 + 光标附近有界行窗口。
+        let containerRange: NSRange? = {
+            if let diag = diagramRanges.first(where: { NSLocationInRange(probeOffset, $0) }) {
+                return diag
+            }
+            if let block = styling?.codeBlock(containing: probeOffset)?.range {
+                return block
+            }
+            if probeMask.contains(.fencedCode),
+               let span = styling?.contiguousMaskSpan(containing: probeOffset, matching: .fencedCode) {
+                return span
+            }
+            return nil
+        }()
+
+        if let containerRange, containerRange.location >= 0, NSMaxRange(containerRange) <= totalLength {
+            let alignedStart = storage.lineRange(for: NSRange(location: containerRange.location, length: 0)).location
+            let lastInContainer = max(containerRange.location, NSMaxRange(containerRange) - 1)
+            let alignedEnd = NSMaxRange(storage.lineRange(for: NSRange(location: lastInContainer, length: 0)))
+            let aligned = NSRange(location: alignedStart, length: max(0, alignedEnd - alignedStart))
+            if aligned.length <= maxWindowLength,
+               clampedTarget.location >= aligned.location,
+               NSMaxRange(clampedTarget) <= NSMaxRange(aligned) {
+                let local = NSRange(location: clampedTarget.location - aligned.location, length: clampedTarget.length)
+                return Extracted(text: storage.substring(with: aligned), localRange: local, usedBoundedWindow: true)
+            }
+            let openLineRange = storage.lineRange(for: NSRange(location: aligned.location, length: 0))
+            var openLine = storage.substring(with: openLineRange)
+            if !openLine.hasSuffix("\n") && !openLine.hasSuffix("\r") { openLine.append("\n") }
+            let openInfo = CodeSyntaxHighlighter.parseOpeningFence(line: openLine)
+            let fenceChar: Character = openInfo?.fenceChar == 0x7E ? "~" : "`"
+            let fenceCount = max(3, openInfo?.fenceCount ?? 3)
+            let closingFence = "\n" + String(repeating: fenceChar, count: fenceCount) + "\n"
+            return syntheticWrappedWindow(
+                from: storage,
+                target: clampedTarget,
+                prefix: openLine,
+                suffix: closingFence,
+                maxWindowLength: maxWindowLength,
+                clampBounds: aligned
+            )
+        }
+
+        // 3. 多行公式块 (`$$`) 或注释块 (`<!-- ... -->` / `%% ... %%`)。
+        if probeMask.contains(.comment),
+           let span = styling?.contiguousMaskSpan(containing: probeOffset, matching: .comment) {
+            let alignedStart = storage.lineRange(for: NSRange(location: span.location, length: 0)).location
+            let alignedEnd = NSMaxRange(storage.lineRange(for: NSRange(location: max(span.location, NSMaxRange(span) - 1), length: 0)))
+            let aligned = NSRange(location: alignedStart, length: max(0, alignedEnd - alignedStart))
+            if aligned.length <= maxWindowLength,
+               clampedTarget.location >= aligned.location,
+               NSMaxRange(clampedTarget) <= NSMaxRange(aligned) {
+                let local = NSRange(location: clampedTarget.location - aligned.location, length: clampedTarget.length)
+                return Extracted(text: storage.substring(with: aligned), localRange: local, usedBoundedWindow: true)
+            }
+            return syntheticWrappedWindow(
+                from: storage,
+                target: clampedTarget,
+                prefix: "<!--\n",
+                suffix: "\n-->\n",
+                maxWindowLength: maxWindowLength
+            )
+        }
+
+        if let mathRange = mathBlockRanges.first(where: { NSLocationInRange(probeOffset, $0) }),
+           mathRange.location >= 0, NSMaxRange(mathRange) <= totalLength {
+            let alignedStart = storage.lineRange(for: NSRange(location: mathRange.location, length: 0)).location
+            let alignedEnd = NSMaxRange(storage.lineRange(for: NSRange(location: max(mathRange.location, NSMaxRange(mathRange) - 1), length: 0)))
+            let aligned = NSRange(location: alignedStart, length: max(0, alignedEnd - alignedStart))
+            if aligned.length <= maxWindowLength,
+               clampedTarget.location >= aligned.location,
+               NSMaxRange(clampedTarget) <= NSMaxRange(aligned) {
+                let local = NSRange(location: clampedTarget.location - aligned.location, length: clampedTarget.length)
+                return Extracted(text: storage.substring(with: aligned), localRange: local, usedBoundedWindow: true)
+            }
+            return syntheticWrappedWindow(
+                from: storage,
+                target: clampedTarget,
+                prefix: "$$\n",
+                suffix: "\n$$\n",
+                maxWindowLength: maxWindowLength,
+                clampBounds: aligned
+            )
+        }
+
+        // 4. 常规段落 / 标题 / 列表 / 引用 / Callout / 表格：按行向外安全扩展，遇围栏/属性/注释块即止步。
+        let coreRange = storage.lineRange(for: clampedTarget)
+        if coreRange.length > maxWindowLength - 16 {
+            return singleLineBoundedSlice(
+                from: storage,
+                lineRange: coreRange,
+                target: clampedTarget,
+                maxWindowLength: maxWindowLength
+            )
+        }
+
+        let halfBudget = max(512, (maxWindowLength - coreRange.length - 16) / 2)
+        let stopMask: SourceStyleMask = [.fencedCode, .frontmatter, .comment]
+        let hasRuns = styling?.runs.isEmpty == false
+
+        func isStopLine(_ lineRange: NSRange) -> Bool {
+            if hasRuns, let styling {
+                var mask = SourceStyleMask()
+                styling.overlapping(lineRange) { run, _ in
+                    mask.formUnion(SourceStyleMask(rawValue: run.mask))
+                }
+                if !mask.intersection(stopMask).isEmpty { return true }
+            } else {
+                let raw = storage.substring(with: lineRange)
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") || trimmed.hasPrefix("$$") {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func isBlankLine(_ lineRange: NSRange) -> Bool {
+            var pos = lineRange.location
+            let end = NSMaxRange(lineRange)
+            while pos < end {
+                let ch = storage.character(at: pos)
+                if ch != 0x20 && ch != 0x09 && ch != 0x0A && ch != 0x0D { return false }
+                pos += 1
+            }
+            return true
+        }
+
+        var windowStart = coreRange.location
+        var backwardLines = 0
+        var sawBlankBackward = false
+        while windowStart > 0 && (coreRange.location - windowStart) < halfBudget && backwardLines < 96 {
+            let prevLine = storage.lineRange(for: NSRange(location: windowStart - 1, length: 0))
+            guard prevLine.location < windowStart else { break }
+            if isStopLine(prevLine) { break }
+            if (coreRange.location - prevLine.location) > halfBudget { break }
+            let blank = isBlankLine(prevLine)
+            if blank && sawBlankBackward && backwardLines >= 4 { break }
+            if blank { sawBlankBackward = true }
+            windowStart = prevLine.location
+            backwardLines += 1
+        }
+
+        var windowEnd = NSMaxRange(coreRange)
+        var forwardLines = 0
+        var sawBlankForward = false
+        while windowEnd < totalLength && (windowEnd - NSMaxRange(coreRange)) < halfBudget && forwardLines < 96 {
+            let nextLine = storage.lineRange(for: NSRange(location: windowEnd, length: 0))
+            guard NSMaxRange(nextLine) > windowEnd else { break }
+            if isStopLine(nextLine) { break }
+            if (NSMaxRange(nextLine) - NSMaxRange(coreRange)) > halfBudget { break }
+            let blank = isBlankLine(nextLine)
+            if blank && sawBlankForward && forwardLines >= 4 { break }
+            if blank { sawBlankForward = true }
+            windowEnd = NSMaxRange(nextLine)
+            forwardLines += 1
+        }
+
+        let sliceRange = NSRange(location: windowStart, length: max(0, windowEnd - windowStart))
+        var slice = storage.substring(with: sliceRange)
+        var localStart = clampedTarget.location - sliceRange.location
+        // 中段切片若恰好以 `---` 或 `...` 开头，补前导换行防止被误判为文档头部 YAML Frontmatter。
+        if sliceRange.location > 0 && (slice.hasPrefix("---") || slice.hasPrefix("...")) {
+            slice = "\n" + slice
+            localStart += 1
+        }
+        return Extracted(
+            text: slice,
+            localRange: NSRange(location: localStart, length: clampedTarget.length),
+            usedBoundedWindow: true
+        )
+    }
+
+    private static func singleLineBoundedSlice(
+        from storage: NSString,
+        lineRange: NSRange,
+        target: NSRange,
+        maxWindowLength: Int
+    ) -> Extracted {
+        let budget = max(256, maxWindowLength - 16)
+        let lineEnd = NSMaxRange(lineRange)
+        var sliceStart: Int
+        var sliceEnd: Int
+        if target.length >= budget {
+            sliceStart = target.location
+            sliceEnd = min(lineEnd, sliceStart + budget)
+        } else {
+            let spare = budget - target.length
+            sliceStart = max(lineRange.location, target.location - spare / 2)
+            sliceEnd = min(lineEnd, sliceStart + budget)
+            sliceStart = max(lineRange.location, sliceEnd - budget)
+        }
+        // 对齐 UTF-16 代理对边界，避免切裂表情或增补平面字符。
+        if sliceStart > lineRange.location && sliceStart < lineEnd {
+            let unit = storage.character(at: sliceStart)
+            if unit >= 0xDC00 && unit <= 0xDFFF { sliceStart -= 1 }
+        }
+        if sliceEnd > sliceStart && sliceEnd < lineEnd {
+            let unit = storage.character(at: sliceEnd)
+            if unit >= 0xDC00 && unit <= 0xDFFF { sliceEnd -= 1 }
+        }
+        let sliceRange = NSRange(location: sliceStart, length: max(0, sliceEnd - sliceStart))
+        var text = storage.substring(with: sliceRange)
+        var localStart = max(0, target.location - sliceStart)
+        let localEnd = min(sliceRange.length, max(localStart, NSMaxRange(target) - sliceStart))
+        if sliceStart > 0 && (text.hasPrefix("---") || text.hasPrefix("...")) {
+            text = "\n" + text
+            localStart += 1
+        }
+        return Extracted(
+            text: text,
+            localRange: NSRange(location: localStart, length: max(0, localEnd - localStart)),
+            usedBoundedWindow: true
+        )
+    }
+
+    private static func syntheticWrappedWindow(
+        from storage: NSString,
+        target: NSRange,
+        prefix: String,
+        suffix: String,
+        maxWindowLength: Int,
+        clampBounds: NSRange? = nil
+    ) -> Extracted {
+        let prefixLen = (prefix as NSString).length
+        let suffixLen = (suffix as NSString).length
+        let innerBudget = max(256, maxWindowLength - prefixLen - suffixLen)
+        let bounds = clampBounds ?? NSRange(location: 0, length: storage.length)
+        let innerStart = max(bounds.location, target.location - innerBudget / 2)
+        let innerEnd = min(NSMaxRange(bounds), innerStart + innerBudget)
+        let clampedStart = max(bounds.location, innerEnd - innerBudget)
+        let core = storage.lineRange(for: NSRange(
+            location: min(max(clampedStart, target.location), max(bounds.location, NSMaxRange(bounds) - 1)),
+            length: 0
+        ))
+        let sliceRange: NSRange
+        if core.length <= innerBudget {
+            var s = max(bounds.location, core.location)
+            var e = min(NSMaxRange(bounds), NSMaxRange(core))
+            while s > clampedStart {
+                let prev = storage.lineRange(for: NSRange(location: s - 1, length: 0))
+                if prev.location < bounds.location || (e - prev.location) > innerBudget || prev.location >= s { break }
+                s = prev.location
+            }
+            while e < innerEnd && e < NSMaxRange(bounds) {
+                let next = storage.lineRange(for: NSRange(location: e, length: 0))
+                let nextEnd = min(NSMaxRange(bounds), NSMaxRange(next))
+                if nextEnd <= e || (nextEnd - s) > innerBudget { break }
+                e = nextEnd
+            }
+            sliceRange = NSRange(location: s, length: max(0, e - s))
+        } else {
+            var s = max(bounds.location, target.location - innerBudget / 2)
+            var e = min(NSMaxRange(bounds), s + innerBudget)
+            s = max(bounds.location, e - innerBudget)
+            if s > bounds.location && s < NSMaxRange(bounds) {
+                let u = storage.character(at: s)
+                if u >= 0xDC00 && u <= 0xDFFF { s -= 1 }
+            }
+            if e > s && e < NSMaxRange(bounds) {
+                let u = storage.character(at: e)
+                if u >= 0xDC00 && u <= 0xDFFF { e -= 1 }
+            }
+            sliceRange = NSRange(location: s, length: max(0, e - s))
+        }
+        let innerText = storage.substring(with: sliceRange)
+        let combined = prefix + innerText + suffix
+        let clampedLocalStart = min(sliceRange.length, max(0, target.location - sliceRange.location))
+        let clampedLocalEnd = min(sliceRange.length, max(clampedLocalStart, NSMaxRange(target) - sliceRange.location))
+        return Extracted(
+            text: combined,
+            localRange: NSRange(location: prefixLen + clampedLocalStart, length: clampedLocalEnd - clampedLocalStart),
+            usedBoundedWindow: true
+        )
     }
 }

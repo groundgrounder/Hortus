@@ -239,6 +239,7 @@ struct NoteText: NSViewRepresentable {
         private var formatContextGeneration = 0
         #if DEBUG
         private(set) var formatContextQueryCount = 0
+        private(set) var lastFormatContextWindowUTF16Length = 0
         #endif
         private struct PendingInitialAnchor {
             let location: Int
@@ -1322,20 +1323,35 @@ struct NoteText: NSViewRepresentable {
                 let snapshotSelection: NSRange
                 let snapshotRevision = document.revision
                 let snapshotLength: Int
+                let selStart: UInt64
+                let selEnd: UInt64
                 if isTableCell {
                     snapshotText = view.tableEditor.cellEditor.string
                     snapshotSelection = view.tableEditor.cellEditor.selectedRange()
                     snapshotLength = (snapshotText as NSString).length
+                    selStart = UInt64(min(max(0, snapshotSelection.location), snapshotLength))
+                    selEnd = UInt64(min(max(Int(selStart), NSMaxRange(snapshotSelection)), snapshotLength))
                 } else {
-                    snapshotText = view.textStorage?.string ?? view.string
                     snapshotSelection = view.selectedRange()
-                    snapshotLength = (snapshotText as NSString).length
+                    let backing: NSString = view.textStorage?.mutableString ?? (view.string as NSString)
+                    snapshotLength = backing.length
+                    let window = BoundedMarkdownContextWindow.extract(
+                        from: backing,
+                        targetRange: snapshotSelection,
+                        styling: view.sourceStyling,
+                        editingTypography: view.editingTypography,
+                        diagramRanges: view.blocks.map(\.range),
+                        mathBlockRanges: view.editingMathBlocks.map(\.paragraphRange)
+                    )
+                    snapshotText = window.text
+                    let windowLen = (window.text as NSString).length
+                    selStart = UInt64(min(max(0, window.localRange.location), windowLen))
+                    selEnd = UInt64(min(max(Int(selStart), NSMaxRange(window.localRange)), windowLen))
                 }
-                let selStart = UInt64(min(max(0, snapshotSelection.location), snapshotLength))
-                let selEnd = UInt64(min(max(Int(selStart), NSMaxRange(snapshotSelection)), snapshotLength))
 
                 #if DEBUG
                 self.formatContextQueryCount += 1
+                self.lastFormatContextWindowUTF16Length = (snapshotText as NSString).length
                 #endif
 
                 let computed = await Task.detached(priority: .userInitiated) {
