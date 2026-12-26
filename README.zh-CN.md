@@ -1,14 +1,7 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-zh-dark.svg">
-    <img src="docs/images/hero-zh-light.svg" alt="Hortus · 面向 macOS / Linux / Android 的原生 Markdown 工作区" width="100%">
-  </picture>
+  <a href="https://groundgrounder.github.io/Hortus/?lang=zh"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-zh-dark.svg"><img src="docs/images/hero-zh-light.svg" alt="Hortus · 面向 macOS / Linux / Android 的原生 Markdown 工作区 · 访问产品主页" width="100%"></picture></a>
 </p>
-
-<p align="center">
-  <a href="https://groundgrounder.github.io/Hortus/?lang=zh"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/site-pill-zh-dark.svg"><img src="docs/images/site-pill-zh-light.svg" alt="访问产品主页" height="32"></picture></a>
-</p>
-<p align="center"><sub><a href="README.md">English</a></sub></p>
+<p align="right"><sub><a href="README.md">English</a></sub></p>
 
 Hortus 是一款离线运行的原生 Markdown 应用，支持 **macOS 26.0+**、**Linux（GTK4）** 和 **Android**，直接读写本地 Markdown 文件夹，桌面端另可在独立窗口中打开单个文件。三端共用一套 Rust 内核且不含 WebView，按正文字号分栏排版 22 类 Mermaid 图表，并提供带全文件夹快照的原生 Agent 协作。
 

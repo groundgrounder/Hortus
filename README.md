@@ -1,14 +1,7 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
-    <img src="docs/images/hero-light.svg" alt="Hortus · Native Markdown workspace for macOS, Linux, and Android" width="100%">
-  </picture>
+  <a href="https://groundgrounder.github.io/Hortus/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg"><img src="docs/images/hero-light.svg" alt="Hortus · Native Markdown workspace for macOS, Linux, and Android · Visit Website" width="100%"></picture></a>
 </p>
-
-<p align="center">
-  <a href="https://groundgrounder.github.io/Hortus/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/site-pill-dark.svg"><img src="docs/images/site-pill-light.svg" alt="Visit Website" height="32"></picture></a>
-</p>
-<p align="center"><sub><a href="README.zh-CN.md">简体中文</a></sub></p>
+<p align="right"><sub><a href="README.zh-CN.md">简体中文</a></sub></p>
 
 Hortus is an offline native Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **Android** that reads and writes local Markdown folders directly, with standalone single-file windows on desktop. One Rust core drives all three clients without a WebView, laying out 22 Mermaid diagram types in readable columns at body text size and running native Agent sessions backed by full-folder snapshots.
 
