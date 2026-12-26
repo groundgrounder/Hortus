@@ -827,6 +827,209 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
             }
             win.refresh_backlinks(true);
         }
+        "site-linux-standard" | "site-linux-sidebar" => {
+            let split_right = scene == "site-linux-sidebar";
+            win.left_split.set_show_sidebar(true);
+            win.right_split.set_show_sidebar(true);
+            win.apply_sidebar_widths(240.0, 240.0);
+            win.activate_static_tool(StaticToolKind::Files);
+            win.panels()
+                .vault_tree
+                .select_path("Markdown field guide.md");
+
+            let right_dock = &win.panels().tool_dock;
+            win.activate_static_tool(StaticToolKind::Outline);
+            if split_right && right_dock.selected_tabs(PanelRegion::Right).len() < 2 {
+                let _ =
+                    right_dock.split_tab(crate::dock::DockTabId::Static(StaticToolKind::Outline));
+            }
+
+            let guide_page = win
+                .state
+                .borrow()
+                .tabs
+                .get("Markdown field guide.md")
+                .map(|tab| tab.page.clone());
+            if let Some(guide_page) = guide_page {
+                win.select_note_page(&guide_page);
+            }
+            let guide_editing = win
+                .state
+                .borrow()
+                .tabs
+                .get("Markdown field guide.md")
+                .is_some_and(|tab| tab.editing);
+            if guide_editing {
+                win.switch_edit_mode();
+            }
+            let reading = win
+                .state
+                .borrow()
+                .tabs
+                .get("Markdown field guide.md")
+                .and_then(|tab| tab.reading.clone());
+            if let Some(reading) = reading {
+                reading.scroll_fraction(0.0);
+            }
+            if split_right {
+                win.refresh_backlinks(true);
+            }
+            let weak_win = Rc::downgrade(win);
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(240), move || {
+                if let Some(w) = weak_win.upgrade() {
+                    w.apply_sidebar_widths(240.0, 240.0);
+                    if split_right {
+                        w.refresh_backlinks(true);
+                    }
+                }
+            });
+        }
+        "site-linux-split" => {
+            win.left_split.set_show_sidebar(true);
+            win.right_split.set_show_sidebar(true);
+            win.apply_sidebar_widths(240.0, 240.0);
+            win.activate_static_tool(StaticToolKind::Files);
+            win.panels()
+                .vault_tree
+                .select_path("Markdown field guide.md");
+            win.activate_static_tool(StaticToolKind::Outline);
+
+            let left_pane_id = win.center_splits.panes.borrow()[0].id;
+            let guide_page = win
+                .state
+                .borrow()
+                .tabs
+                .get("Markdown field guide.md")
+                .map(|tab| tab.page.clone());
+            let study_page = win
+                .state
+                .borrow()
+                .tabs
+                .get("Learning/Study loop.md")
+                .map(|tab| tab.page.clone());
+
+            if let Some(ref guide) = guide_page {
+                win.select_note_page(guide);
+            }
+            if let Some(ref study) = study_page {
+                let study_editing = win
+                    .state
+                    .borrow()
+                    .tabs
+                    .get("Learning/Study loop.md")
+                    .is_some_and(|tab| tab.editing);
+                if study_editing {
+                    win.select_note_page(study);
+                    win.switch_edit_mode();
+                }
+                win.split_note_page(study, left_pane_id);
+            }
+
+            win.focus_note_pane(left_pane_id);
+            if let Some(ref guide) = guide_page {
+                win.select_note_page(guide);
+            }
+            let guide_editing = win
+                .state
+                .borrow()
+                .tabs
+                .get("Markdown field guide.md")
+                .is_some_and(|tab| tab.editing);
+            if !guide_editing {
+                win.switch_edit_mode();
+            }
+            let edit_parts = win
+                .state
+                .borrow()
+                .tabs
+                .get("Markdown field guide.md")
+                .map(|tab| {
+                    (
+                        tab.edit_buffer.clone(),
+                        tab.edit_view.clone(),
+                        tab.live_preview_blocks.clone(),
+                    )
+                });
+            if let Some((buffer, view, blocks)) = edit_parts {
+                let full = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                let target_char = full
+                    .find("**bold**")
+                    .map(|b| full[..b].chars().count() + 3)
+                    .unwrap_or(0);
+                let iter = buffer.iter_at_offset(target_char as i32);
+                buffer.place_cursor(&iter);
+                view.grab_focus();
+                blocks.reposition_now();
+                win.sync_format_toolbar_for_tab("Markdown field guide.md", true);
+                let blocks_delayed = blocks.clone();
+                let weak_win = Rc::downgrade(win);
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(260),
+                    move || {
+                        blocks_delayed.reposition_now();
+                        if let Some(w) = weak_win.upgrade() {
+                            w.apply_sidebar_widths(240.0, 240.0);
+                            w.sync_format_toolbar_for_tab("Markdown field guide.md", true);
+                        }
+                    },
+                );
+            }
+        }
+        "site-linux-standalone" if win.state.borrow().standalone.is_some() => {
+            win.right_split.set_show_sidebar(false);
+            win.sync_standalone_chrome_ui();
+            let active_path = win.active_tab_path();
+            let editing = active_path.as_deref().is_some_and(|p| {
+                win.state
+                    .borrow()
+                    .tabs
+                    .get(p)
+                    .is_some_and(|tab| tab.editing)
+            });
+            if !editing {
+                win.switch_edit_mode();
+            }
+            let is_source = active_path.as_deref().is_some_and(|p| {
+                win.state
+                    .borrow()
+                    .tabs
+                    .get(p)
+                    .is_some_and(|tab| tab.source_mode)
+            });
+            if is_source {
+                win.toggle_source_mode();
+            }
+            if let Some(path) = active_path {
+                let edit_parts = win.state.borrow().tabs.get(&path).map(|t| {
+                    (
+                        t.edit_buffer.clone(),
+                        t.edit_view.clone(),
+                        t.live_preview_blocks.clone(),
+                    )
+                });
+                if let Some((buffer, view, blocks)) = edit_parts {
+                    let start = buffer.start_iter();
+                    buffer.place_cursor(&start);
+                    view.grab_focus();
+                    blocks.reposition_now();
+                    win.sync_format_toolbar_for_tab(&path, true);
+                    let blocks_delayed = blocks.clone();
+                    let weak_win = Rc::downgrade(win);
+                    let path_owned = path.clone();
+                    gtk4::glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(260),
+                        move || {
+                            blocks_delayed.reposition_now();
+                            if let Some(w) = weak_win.upgrade() {
+                                w.sync_format_toolbar_for_tab(&path_owned, true);
+                            }
+                        },
+                    );
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -864,8 +1067,18 @@ pub fn capture_scene_pngs(win: &WindowInner, output_path: &Path) -> Result<Vec<P
             }
         }
     }
-    if win.options.edit_knowledge_scene.as_deref() == Some("readme-workspace") {
+    if matches!(
+        win.options.edit_knowledge_scene.as_deref(),
+        Some(
+            "readme-workspace"
+                | "site-linux-standard"
+                | "site-linux-split"
+                | "site-linux-sidebar"
+                | "site-linux-standalone"
+        )
+    ) {
         win.capture_rounded_window_png(output_path)?;
+        return Ok(vec![output_path.to_path_buf()]);
     } else {
         win.capture_window_png(output_path)?;
     }

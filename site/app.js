@@ -21,7 +21,7 @@
       standard: { base: "linux-standard", w: 2840, h: 1640, cap: "cap_linux_standard" },
       split: { base: "linux-split", w: 2840, h: 1640, cap: "cap_linux_split" },
       sidebar: { base: "linux-sidebar", w: 2840, h: 1640, cap: "cap_linux_sidebar" },
-      fourth: { base: "linux-standalone", w: 2840, h: 1640, cap: "cap_linux_fourth" },
+      fourth: { base: "linux-standalone", w: 1940, h: 1540, cap: "cap_linux_fourth" },
     },
     android: {
       standard: { base: "android-standard", w: 2560, h: 1600, cap: "cap_android_standard" },

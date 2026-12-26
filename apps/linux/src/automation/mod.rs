@@ -39,6 +39,11 @@ pub fn maybe_schedule_automation(win: &Rc<WindowInner>) {
         if st.standalone.is_some() && st.tabs.is_empty() {
             return;
         }
+        if win.options.edit_knowledge_scene.as_deref() == Some("site-linux-standalone")
+            && st.standalone.is_none()
+        {
+            return;
+        }
         if !st
             .tabs
             .values()
@@ -242,7 +247,10 @@ pub fn run_automation(win: &Rc<WindowInner>) {
             let elapsed = started.elapsed().as_millis();
             let layout_settled = if elapsed < 1100 {
                 false
-            } else if scene_for_wait == "readme-workspace" {
+            } else if matches!(
+                scene_for_wait.as_str(),
+                "readme-workspace" | "site-linux-split"
+            ) {
                 let visible_ids = w.visible_tab_ids();
                 let panes_ready = w.center_splits.panes.borrow().len() >= 2
                     && visible_ids.len() >= 2
@@ -265,11 +273,42 @@ pub fn run_automation(win: &Rc<WindowInner>) {
                                     })
                             }
                         });
+                let backlinks_ready = if scene_for_wait == "readme-workspace" {
+                    let backlinks = w.panels().backlinks_panel.stats();
+                    !w.panels().backlinks_panel.is_loading()
+                        && backlinks.path == w.active_tab_path()
+                        && backlinks.rows > 0
+                } else {
+                    true
+                };
+                panes_ready && backlinks_ready && elapsed >= 1400
+            } else if scene_for_wait == "site-linux-sidebar" {
+                let reading_ready = w.active_tab_path().is_some_and(|active| {
+                    w.state.borrow().tabs.get(&active).is_some_and(|tab| {
+                        tab.reading_loaded
+                            && tab.reading.as_ref().is_some_and(|surface| {
+                                surface.table_widgets().iter().all(|tw| tw.height() > 0)
+                                    && surface
+                                        .diagram_widgets()
+                                        .iter()
+                                        .all(|dw| dw.width() > 0 && dw.height() > 0)
+                            })
+                    })
+                });
                 let backlinks = w.panels().backlinks_panel.stats();
                 let backlinks_ready = !w.panels().backlinks_panel.is_loading()
                     && backlinks.path == w.active_tab_path()
                     && backlinks.rows > 0;
-                panes_ready && backlinks_ready && elapsed >= 1400
+                reading_ready && backlinks_ready && elapsed >= 1400
+            } else if scene_for_wait == "site-linux-standalone" {
+                let active_ready = w.active_tab_path().is_some_and(|active| {
+                    w.state
+                        .borrow()
+                        .tabs
+                        .get(&active)
+                        .is_some_and(|tab| tab.editing && tab.source_loaded)
+                });
+                active_ready && elapsed >= 1800
             } else if let Some(active) = w.active_tab_path() {
                 w.state.borrow().tabs.get(&active).is_some_and(|tab| {
                     if tab.editing {
@@ -285,7 +324,14 @@ pub fn run_automation(win: &Rc<WindowInner>) {
             } else {
                 true
             };
-            let max_wait = if scene_for_wait == "readme-workspace" {
+            let max_wait = if matches!(
+                scene_for_wait.as_str(),
+                "readme-workspace"
+                    | "site-linux-standard"
+                    | "site-linux-split"
+                    | "site-linux-sidebar"
+                    | "site-linux-standalone"
+            ) {
                 6000
             } else {
                 3500
@@ -302,6 +348,16 @@ pub fn run_automation(win: &Rc<WindowInner>) {
                     && let Err(err) = scenes::capture_scene_pngs(&w2, screenshot_path)
                 {
                     eprintln!("screenshot failed: {err}");
+                }
+                if w2.options.edit_knowledge_scene.as_deref() == Some("site-linux-standalone")
+                    && let Some(app) = w2.window.application()
+                {
+                    let own: gtk4::Window = w2.window.clone().upcast();
+                    for other in app.windows() {
+                        if other != own {
+                            other.destroy();
+                        }
+                    }
                 }
                 w2.close_now_clean();
             });
