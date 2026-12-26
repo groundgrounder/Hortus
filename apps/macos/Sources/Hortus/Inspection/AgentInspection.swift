@@ -191,11 +191,21 @@ enum AgentInspection {
             mainWindow.layoutIfNeeded()
             mainWindow.displayIfNeeded()
             try await wait(seconds: 12, until: "文档渲染完成") {
-                guard let view = workspace.current?.document?.mountedTextView else { return false }
-                return !view.diagramPending && view.isReading == !editing
+                let activeDocs = workspace.panes.compactMap { pane -> NoteDocument? in
+                    guard let path = pane.selected else { return nil }
+                    return workspace.tabs.first(where: { $0.path == path })?.document
+                }
+                guard !activeDocs.isEmpty else { return false }
+                return activeDocs.allSatisfy { doc in
+                    guard let view = doc.mountedTextView else { return false }
+                    return !view.diagramPending && view.isReading == !editing
+                }
             }
-            if let view = workspace.current?.document?.mountedTextView {
-                scrollNoteToTop(view)
+            for pane in workspace.panes {
+                if let path = pane.selected,
+                   let view = workspace.tabs.first(where: { $0.path == path })?.document?.mountedTextView {
+                    scrollNoteToTop(view)
+                }
             }
             syncFileTree(expandAll: expandAll, selectPath: selectPath)
             try await Task.sleep(for: .milliseconds(600))
@@ -256,6 +266,110 @@ enum AgentInspection {
                 scrollNoteToTop(view)
                 view.displayIfNeeded()
             } else if let view = workspace.current?.document?.mountedTextView {
+                scrollNoteToTop(view)
+            }
+
+        case "split":
+            baseName = "macos-split"
+            expandAll = false
+            selectPath = "Markdown field guide.md"
+            editing = false
+
+            let targetHeight = min(840, (mainWindow.screen?.visibleFrame.height ?? 840) - 40)
+            mainWindow.setContentSize(NSSize(width: 1320, height: max(760, targetHeight)))
+            mainWindow.center()
+            layout.visible[.left] = true
+            layout.size[.left] = 270
+            layout.visible[.right] = true
+            layout.size[.right] = 262
+            layout.mergeGroups(in: .right)
+            workspace.showStaticTool(.outline, in: .right)
+            InspectionWindowPolicy.present(mainWindow)
+            mainWindow.layoutIfNeeded()
+
+            let notes = ["Markdown field guide.md", "Learning/Study loop.md"]
+            for note in notes { workspace.openNote(note) }
+            try await wait(seconds: 15, until: "分屏演示笔记加载完成") {
+                workspace.tabs.count == notes.count
+                    && !workspace.tabs.contains(where: \.loading)
+                    && workspace.tabs.allSatisfy { $0.document != nil }
+            }
+            for tab in workspace.tabs {
+                if let doc = tab.document {
+                    doc.sourceMode = false
+                    doc.reading = true
+                }
+            }
+            workspace.selected = "Markdown field guide.md"
+            guard workspace.splitTabRight("Learning/Study loop.md", availableWidth: 780) else {
+                throw NSError(domain: "Hortus.AgentInspection", code: 5,
+                              userInfo: [NSLocalizedDescriptionKey: "splitTabRight 失败"])
+            }
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+            try await wait(seconds: 15, until: "双分栏阅读态与图表渲染完成") {
+                let docs = workspace.panes.compactMap { pane in
+                    pane.selected.flatMap { path in workspace.tabs.first(where: { $0.path == path })?.document }
+                }
+                return docs.count == 2 && docs.allSatisfy { doc in
+                    guard let view = doc.mountedTextView else { return false }
+                    return view.isReading && !view.diagramPending
+                }
+            }
+            for pane in workspace.panes {
+                if let path = pane.selected,
+                   let view = workspace.tabs.first(where: { $0.path == path })?.document?.mountedTextView {
+                    scrollNoteToTop(view)
+                }
+            }
+
+        case "sidebar":
+            baseName = "macos-sidebar"
+            expandAll = false
+            selectPath = "Markdown field guide.md"
+            editing = false
+
+            let targetHeight = min(840, (mainWindow.screen?.visibleFrame.height ?? 840) - 40)
+            mainWindow.setContentSize(NSSize(width: 1320, height: max(760, targetHeight)))
+            mainWindow.center()
+            layout.visible[.left] = true
+            layout.size[.left] = 270
+            layout.visible[.right] = true
+            layout.size[.right] = 262
+            layout.mergeGroups(in: .right)
+            workspace.showStaticTool(.outline, in: .right)
+            InspectionWindowPolicy.present(mainWindow)
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+
+            let notes = ["Start here.md", "Learning/Learning map.md", "Markdown field guide.md"]
+            for note in notes { workspace.openNote(note) }
+            workspace.selected = selectPath
+            try await wait(seconds: 15, until: "侧栏拆分演示笔记加载完成") {
+                workspace.tabs.count == notes.count
+                    && !workspace.tabs.contains(where: \.loading)
+                    && workspace.current?.document?.mountedTextView != nil
+                    && !(workspace.current?.document?.mountedTextView?.diagramPending ?? true)
+            }
+            if let doc = workspace.current?.document {
+                doc.sourceMode = false
+                doc.reading = true
+            }
+            try await Task.sleep(for: .milliseconds(300))
+            mainWindow.layoutIfNeeded()
+            layout.split(.tool(.backlinks), to: .right)
+            if layout.groups(in: .right).count < 2 {
+                layout.splitTool(in: .right, preferredGroupIndex: 0, preferredTool: .tool(.backlinks), usableHeight: 720)
+            }
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+            try await wait(seconds: 10, until: "右侧栏双组与反链加载完成") {
+                layout.groups(in: .right).count == 2
+                    && workspace.current?.document?.mountedTextView?.isReading == true
+                    && !(workspace.current?.document?.mountedTextView?.diagramPending ?? true)
+            }
+            try await Task.sleep(for: .milliseconds(400))
+            if let view = workspace.current?.document?.mountedTextView {
                 scrollNoteToTop(view)
             }
 

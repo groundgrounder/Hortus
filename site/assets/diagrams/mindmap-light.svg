@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760.000" height="375.350" viewBox="0 0 760.000 375.350" role="img" aria-label="Mermaid tree">
+<rect x="0.000" y="0.000" width="760.000" height="375.350" rx="14.000" fill="#d9dde2"/>
+<rect x="1.000" y="1.000" width="758.000" height="373.350" rx="13.000" fill="#f9fafc"/>
+<path d="M 1.000 14.000 L 1.111 12.303 L 1.443 10.635 L 1.990 9.025 L 2.742 7.500 L 3.686 6.086 L 4.808 4.808 L 6.086 3.686 L 7.500 2.742 L 9.025 1.990 L 10.635 1.443 L 12.303 1.111 L 14.000 1.000 L 746.000 1.000 L 747.697 1.111 L 749.365 1.443 L 750.975 1.990 L 752.500 2.742 L 753.914 3.686 L 755.192 4.808 L 756.314 6.086 L 757.258 7.500 L 758.010 9.025 L 758.557 10.635 L 758.889 12.303 L 759.000 14.000 L 759.000 64.850 L 1.000 64.850 Z" fill="#ebf1f8" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<line x1="1.000" y1="64.850" x2="759.000" y2="64.850" stroke="#d5dae0" stroke-width="1.000"/>
+<text x="24.000" y="44.112" font-family="-apple-system, BlinkMacSystemFont" font-size="21.000" font-weight="650" fill="#14191f" xml:space="preserve" textLength="69.050" lengthAdjust="spacingAndGlyphs">Hortus</text>
+<rect x="25.250" y="91.850" width="3.000" height="15.000" rx="1.500" fill="#215d99"/>
+<text x="34.000" y="105.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#215d99" xml:space="preserve" textLength="90.114" lengthAdjust="spacingAndGlyphs">Workspace</text>
+<text x="41.500" y="137.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="88.315" lengthAdjust="spacingAndGlyphs">Live Preview</text>
+<text x="41.500" y="166.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="93.303" lengthAdjust="spacingAndGlyphs">Clean folders</text>
+<text x="41.500" y="195.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="129.492" lengthAdjust="spacingAndGlyphs">Single-file window</text>
+<line x1="26.750" y1="117.350" x2="26.750" y2="204.350" stroke="#bed2e8" stroke-width="1.750"/>
+<rect x="25.250" y="234.850" width="3.000" height="15.000" rx="1.500" fill="#006e6b"/>
+<text x="34.000" y="248.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#006e6b" xml:space="preserve" textLength="79.882" lengthAdjust="spacingAndGlyphs">Rust Core</text>
+<text x="41.500" y="280.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="127.500" lengthAdjust="spacingAndGlyphs">22 Mermaid types</text>
+<text x="41.500" y="309.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="96.504" lengthAdjust="spacingAndGlyphs">Wikilink index</text>
+<text x="41.500" y="338.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="81.943" lengthAdjust="spacingAndGlyphs">LaTeX math</text>
+<line x1="26.750" y1="260.350" x2="26.750" y2="347.350" stroke="#b4d8d6" stroke-width="1.750"/>
+<rect x="273.250" y="91.850" width="3.000" height="15.000" rx="1.500" fill="#574f98"/>
+<text x="282.000" y="105.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#574f98" xml:space="preserve" textLength="112.930" lengthAdjust="spacingAndGlyphs">Native Clients</text>
+<text x="289.500" y="137.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="102.524" lengthAdjust="spacingAndGlyphs">macOS AppKit</text>
+<text x="289.500" y="166.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="81.394" lengthAdjust="spacingAndGlyphs">Linux GTK4</text>
+<text x="289.500" y="195.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="126.658" lengthAdjust="spacingAndGlyphs">Android Compose</text>
+<line x1="274.750" y1="117.350" x2="274.750" y2="204.350" stroke="#cdcce8" stroke-width="1.750"/>
+<rect x="521.250" y="91.850" width="3.000" height="15.000" rx="1.500" fill="#824800"/>
+<text x="530.000" y="105.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#824800" xml:space="preserve" textLength="92.369" lengthAdjust="spacingAndGlyphs">Agent Loop</text>
+<text x="537.500" y="137.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="128.430" lengthAdjust="spacingAndGlyphs">Pre-turn snapshot</text>
+<text x="537.500" y="166.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="100.759" lengthAdjust="spacingAndGlyphs">13 folder tools</text>
+<text x="537.500" y="195.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="109.863" lengthAdjust="spacingAndGlyphs">Read-only MCP</text>
+<line x1="522.750" y1="117.350" x2="522.750" y2="204.350" stroke="#e1cbb6" stroke-width="1.750"/>
+</svg>

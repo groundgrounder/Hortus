@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780.000" height="242.500" viewBox="0 0 780.000 242.500" role="img" aria-label="Mermaid kanban board">
+<rect x="0.000" y="0.000" width="780.000" height="242.500" rx="14.000" fill="#2c2f35"/>
+<rect x="1.000" y="1.000" width="778.000" height="240.500" rx="13.000" fill="#131519"/>
+<path d="M 248.667 24.000 L 249.972 24.086 L 251.255 24.341 L 252.494 24.761 L 253.667 25.340 L 254.754 26.066 L 255.738 26.929 L 256.600 27.912 L 257.327 29.000 L 257.905 30.173 L 258.326 31.412 L 258.581 32.695 L 258.667 34.000 L 258.667 208.500 L 258.581 209.805 L 258.326 211.088 L 257.905 212.327 L 257.327 213.500 L 256.600 214.588 L 255.738 215.571 L 254.754 216.434 L 253.667 217.160 L 252.494 217.739 L 251.255 218.159 L 249.972 218.414 L 248.667 218.500 L 34.000 218.500 L 32.695 218.414 L 31.412 218.159 L 30.173 217.739 L 29.000 217.160 L 27.912 216.434 L 26.929 215.571 L 26.066 214.588 L 25.340 213.500 L 24.761 212.327 L 24.341 211.088 L 24.086 209.805 L 24.000 208.500 L 24.000 34.000 L 24.086 32.695 L 24.341 31.412 L 24.761 30.173 L 25.340 29.000 L 26.066 27.912 L 26.929 26.929 L 27.912 26.066 L 29.000 25.340 L 30.173 24.761 L 31.412 24.341 L 32.695 24.086 L 34.000 24.000 Z" fill="#181b20" stroke="#395574" stroke-width="1.150"/>
+<path d="M 24.650 34.000 L 24.730 32.780 L 24.969 31.580 L 25.362 30.422 L 25.903 29.325 L 26.582 28.308 L 27.389 27.389 L 28.308 26.582 L 29.325 25.903 L 30.422 25.362 L 31.580 24.969 L 32.780 24.730 L 34.000 24.650 L 248.667 24.650 L 249.887 24.730 L 251.087 24.969 L 252.245 25.362 L 253.342 25.903 L 254.359 26.582 L 255.278 27.389 L 256.085 28.308 L 256.764 29.325 L 257.305 30.422 L 257.698 31.580 L 257.937 32.780 L 258.017 34.000 L 258.017 60.500 L 24.650 60.500 Z" fill="#1d2938" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<line x1="24.650" y1="60.500" x2="258.017" y2="60.500" stroke="#353941" stroke-width="1.000"/>
+<rect x="36.000" y="33.250" width="3.000" height="18.000" rx="1.500" fill="#86b8f1"/>
+<text x="45.000" y="47.390" font-family="-apple-system, BlinkMacSystemFont" font-size="13.600" font-weight="600" fill="#e6eaef" xml:space="preserve" textLength="53.616" lengthAdjust="spacingAndGlyphs">Backlog</text>
+<rect x="226.667" y="32.250" width="20.000" height="20.000" rx="10.000" fill="#395574"/>
+<rect x="227.467" y="33.050" width="18.400" height="18.400" rx="9.200" fill="#1f3248"/>
+<text x="233.265" y="46.332" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="600" fill="#9accff" xml:space="preserve" textLength="6.803" lengthAdjust="spacingAndGlyphs">2</text>
+<rect x="34.000" y="72.000" width="214.667" height="64.000" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="34.000" y="70.500" width="214.667" height="64.000" rx="8.000" fill="#41474f"/>
+<rect x="35.150" y="71.650" width="212.367" height="61.700" rx="6.850" fill="#1d2025"/>
+<text x="45.000" y="93.413" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="113.560" lengthAdjust="spacingAndGlyphs">Export vector PDF</text>
+<rect x="45.000" y="105.500" width="52.043" height="20.000" rx="10.000" fill="#395574"/>
+<rect x="45.800" y="106.300" width="50.443" height="18.400" rx="9.200" fill="#1f3248"/>
+<text x="52.000" y="119.582" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="550" fill="#9accff" xml:space="preserve" textLength="38.043" lengthAdjust="spacingAndGlyphs">Normal</text>
+<rect x="34.000" y="146.000" width="214.667" height="64.000" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="34.000" y="144.500" width="214.667" height="64.000" rx="8.000" fill="#41474f"/>
+<rect x="35.150" y="145.650" width="212.367" height="61.700" rx="6.850" fill="#1d2025"/>
+<text x="45.000" y="167.413" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="143.006" lengthAdjust="spacingAndGlyphs">Check broken wikilinks</text>
+<rect x="45.000" y="179.500" width="48.161" height="20.000" rx="10.000" fill="#353941"/>
+<rect x="45.800" y="180.300" width="46.561" height="18.400" rx="9.200" fill="#181b20"/>
+<text x="52.000" y="193.582" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="550" fill="#babec4" xml:space="preserve" textLength="34.161" lengthAdjust="spacingAndGlyphs">CLI-12</text>
+<path d="M 497.333 24.000 L 498.639 24.086 L 499.922 24.341 L 501.160 24.761 L 502.333 25.340 L 503.421 26.066 L 504.404 26.929 L 505.267 27.912 L 505.994 29.000 L 506.572 30.173 L 506.993 31.412 L 507.248 32.695 L 507.333 34.000 L 507.333 208.500 L 507.248 209.805 L 506.993 211.088 L 506.572 212.327 L 505.994 213.500 L 505.267 214.588 L 504.404 215.571 L 503.421 216.434 L 502.333 217.160 L 501.160 217.739 L 499.922 218.159 L 498.639 218.414 L 497.333 218.500 L 282.667 218.500 L 281.361 218.414 L 280.078 218.159 L 278.840 217.739 L 277.667 217.160 L 276.579 216.434 L 275.596 215.571 L 274.733 214.588 L 274.006 213.500 L 273.428 212.327 L 273.007 211.088 L 272.752 209.805 L 272.667 208.500 L 272.667 34.000 L 272.752 32.695 L 273.007 31.412 L 273.428 30.173 L 274.006 29.000 L 274.733 27.912 L 275.596 26.929 L 276.579 26.066 L 277.667 25.340 L 278.840 24.761 L 280.078 24.341 L 281.361 24.086 L 282.667 24.000 Z" fill="#181b20" stroke="#205d5b" stroke-width="1.150"/>
+<path d="M 273.317 34.000 L 273.397 32.780 L 273.635 31.580 L 274.028 30.422 L 274.569 29.325 L 275.249 28.308 L 276.055 27.389 L 276.975 26.582 L 277.992 25.903 L 279.089 25.362 L 280.247 24.969 L 281.446 24.730 L 282.667 24.650 L 497.333 24.650 L 498.554 24.730 L 499.753 24.969 L 500.911 25.362 L 502.008 25.903 L 503.025 26.582 L 503.945 27.389 L 504.751 28.308 L 505.431 29.325 L 505.972 30.422 L 506.365 31.580 L 506.603 32.780 L 506.683 34.000 L 506.683 60.500 L 273.317 60.500 Z" fill="#142d2c" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<line x1="273.317" y1="60.500" x2="506.683" y2="60.500" stroke="#353941" stroke-width="1.000"/>
+<rect x="284.667" y="33.250" width="3.000" height="18.000" rx="1.500" fill="#5ec8c4"/>
+<text x="293.667" y="47.390" font-family="-apple-system, BlinkMacSystemFont" font-size="13.600" font-weight="600" fill="#e6eaef" xml:space="preserve" textLength="75.843" lengthAdjust="spacingAndGlyphs">In Progress</text>
+<rect x="475.333" y="32.250" width="20.000" height="20.000" rx="10.000" fill="#205d5b"/>
+<rect x="476.133" y="33.050" width="18.400" height="18.400" rx="9.200" fill="#0d3837"/>
+<text x="482.657" y="46.332" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="600" fill="#76dbd7" xml:space="preserve" textLength="5.353" lengthAdjust="spacingAndGlyphs">1</text>
+<rect x="282.667" y="72.000" width="214.667" height="64.000" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="282.667" y="70.500" width="214.667" height="64.000" rx="8.000" fill="#41474f"/>
+<rect x="283.817" y="71.650" width="212.367" height="61.700" rx="6.850" fill="#1d2025"/>
+<text x="293.667" y="93.413" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="142.238" lengthAdjust="spacingAndGlyphs">Review Agent line diffs</text>
+<rect x="293.667" y="105.500" width="38.490" height="20.000" rx="10.000" fill="#704449"/>
+<rect x="294.467" y="106.300" width="36.890" height="18.400" rx="9.200" fill="#45272b"/>
+<text x="300.667" y="119.582" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="550" fill="#feaeb7" xml:space="preserve" textLength="24.490" lengthAdjust="spacingAndGlyphs">High</text>
+<rect x="338.157" y="105.500" width="55.500" height="20.000" rx="10.000" fill="#205d5b"/>
+<rect x="338.957" y="106.300" width="53.900" height="18.400" rx="9.200" fill="#0d3837"/>
+<rect x="345.157" y="112.750" width="5.500" height="5.500" rx="2.750" fill="#5ec8c4"/>
+<text x="354.657" y="119.582" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="550" fill="#76dbd7" xml:space="preserve" textLength="32.500" lengthAdjust="spacingAndGlyphs">Writer</text>
+<path d="M 746.000 24.000 L 747.305 24.086 L 748.588 24.341 L 749.827 24.761 L 751.000 25.340 L 752.088 26.066 L 753.071 26.929 L 753.934 27.912 L 754.660 29.000 L 755.239 30.173 L 755.659 31.412 L 755.914 32.695 L 756.000 34.000 L 756.000 208.500 L 755.914 209.805 L 755.659 211.088 L 755.239 212.327 L 754.660 213.500 L 753.934 214.588 L 753.071 215.571 L 752.088 216.434 L 751.000 217.160 L 749.827 217.739 L 748.588 218.159 L 747.305 218.414 L 746.000 218.500 L 531.333 218.500 L 530.028 218.414 L 528.745 218.159 L 527.506 217.739 L 526.333 217.160 L 525.246 216.434 L 524.262 215.571 L 523.400 214.588 L 522.673 213.500 L 522.095 212.327 L 521.674 211.088 L 521.419 209.805 L 521.333 208.500 L 521.333 34.000 L 521.419 32.695 L 521.674 31.412 L 522.095 30.173 L 522.673 29.000 L 523.400 27.912 L 524.262 26.929 L 525.246 26.066 L 526.333 25.340 L 527.506 24.761 L 528.745 24.341 L 530.028 24.086 L 531.333 24.000 Z" fill="#181b20" stroke="#4f4d73" stroke-width="1.150"/>
+<path d="M 521.983 34.000 L 522.063 32.780 L 522.302 31.580 L 522.695 30.422 L 523.236 29.325 L 523.915 28.308 L 524.722 27.389 L 525.641 26.582 L 526.658 25.903 L 527.755 25.362 L 528.913 24.969 L 530.113 24.730 L 531.333 24.650 L 746.000 24.650 L 747.220 24.730 L 748.420 24.969 L 749.578 25.362 L 750.675 25.903 L 751.692 26.582 L 752.611 27.389 L 753.418 28.308 L 754.097 29.325 L 754.638 30.422 L 755.031 31.580 L 755.270 32.780 L 755.350 34.000 L 755.350 60.500 L 521.983 60.500 Z" fill="#272638" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<line x1="521.983" y1="60.500" x2="755.350" y2="60.500" stroke="#353941" stroke-width="1.000"/>
+<rect x="533.333" y="33.250" width="3.000" height="18.000" rx="1.500" fill="#aeabf0"/>
+<text x="542.333" y="47.390" font-family="-apple-system, BlinkMacSystemFont" font-size="13.600" font-weight="600" fill="#e6eaef" xml:space="preserve" textLength="52.069" lengthAdjust="spacingAndGlyphs">Verified</text>
+<rect x="724.000" y="32.250" width="20.000" height="20.000" rx="10.000" fill="#4f4d73"/>
+<rect x="724.800" y="33.050" width="18.400" height="18.400" rx="9.200" fill="#2f2d47"/>
+<text x="730.599" y="46.332" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="600" fill="#c1bfff" xml:space="preserve" textLength="6.803" lengthAdjust="spacingAndGlyphs">2</text>
+<rect x="531.333" y="72.000" width="214.667" height="64.000" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="531.333" y="70.500" width="214.667" height="64.000" rx="8.000" fill="#41474f"/>
+<rect x="532.483" y="71.650" width="212.367" height="61.700" rx="6.850" fill="#1d2025"/>
+<text x="542.333" y="93.413" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="146.929" lengthAdjust="spacingAndGlyphs">Pre-turn CoW snapshot</text>
+<rect x="542.333" y="105.500" width="38.490" height="20.000" rx="10.000" fill="#704449"/>
+<rect x="543.133" y="106.300" width="36.890" height="18.400" rx="9.200" fill="#45272b"/>
+<text x="549.333" y="119.582" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="550" fill="#feaeb7" xml:space="preserve" textLength="24.490" lengthAdjust="spacingAndGlyphs">High</text>
+<rect x="586.823" y="105.500" width="58.998" height="20.000" rx="10.000" fill="#353941"/>
+<rect x="587.623" y="106.300" width="57.398" height="18.400" rx="9.200" fill="#181b20"/>
+<text x="593.823" y="119.582" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="550" fill="#babec4" xml:space="preserve" textLength="44.998" lengthAdjust="spacingAndGlyphs">SAFE-01</text>
+<rect x="531.333" y="146.000" width="214.667" height="64.000" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="531.333" y="144.500" width="214.667" height="64.000" rx="8.000" fill="#41474f"/>
+<rect x="532.483" y="145.650" width="212.367" height="61.700" rx="6.850" fill="#1d2025"/>
+<text x="542.333" y="167.413" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="145.444" lengthAdjust="spacingAndGlyphs">Zero hidden folder files</text>
+<rect x="542.333" y="179.500" width="52.043" height="20.000" rx="10.000" fill="#395574"/>
+<rect x="543.133" y="180.300" width="50.443" height="18.400" rx="9.200" fill="#1f3248"/>
+<text x="549.333" y="193.582" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="550" fill="#9accff" xml:space="preserve" textLength="38.043" lengthAdjust="spacingAndGlyphs">Normal</text>
+</svg>

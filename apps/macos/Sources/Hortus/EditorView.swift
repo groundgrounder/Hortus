@@ -199,25 +199,23 @@ private struct EditorTabsContent: View {
         let increased = contrast == .increased || contrastOverride
         if workspace.isMultiPane, !tabs.isEmpty {
             let slots = resolvedPaneSlots()
-            GlassEffectContainer(spacing: 8) {
-                ZStack(alignment: .leading) {
-                    ForEach(slots) { slot in
-                        if let pane = workspace.pane(id: slot.paneID) {
-                            let paneTabs = workspace.tabs(in: pane.id)
-                            if !paneTabs.isEmpty, slot.localWidth > 1 {
-                                PaneEditorTabsRail(
-                                    pane: pane,
-                                    tabs: paneTabs,
-                                    isFocused: pane.id == workspace.focusedPaneID,
-                                    isDropTargeted: workspace.activeTabDropTarget == .mergeIntoPane(paneID: pane.id),
-                                    slotWidth: slot.localWidth,
-                                    dark: dark,
-                                    increasedContrast: increased,
-                                    windowActive: windowActive
-                                )
-                                .frame(width: slot.localWidth, height: ChromeMetrics.topbarTabHeight, alignment: .center)
-                                .offset(x: slot.localMinX)
-                            }
+            ZStack(alignment: .leading) {
+                ForEach(slots) { slot in
+                    if let pane = workspace.pane(id: slot.paneID) {
+                        let paneTabs = workspace.tabs(in: pane.id)
+                        if !paneTabs.isEmpty, slot.localWidth > 1 {
+                            PaneEditorTabsRail(
+                                pane: pane,
+                                tabs: paneTabs,
+                                isFocused: pane.id == workspace.focusedPaneID,
+                                isDropTargeted: workspace.activeTabDropTarget == .mergeIntoPane(paneID: pane.id),
+                                slotWidth: slot.localWidth,
+                                dark: dark,
+                                increasedContrast: increased,
+                                windowActive: windowActive
+                            )
+                            .frame(width: slot.localWidth, height: ChromeMetrics.topbarTabHeight, alignment: .center)
+                            .offset(x: slot.localMinX)
                         }
                     }
                 }

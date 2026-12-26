@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="740.000" height="421.680" viewBox="0 0 740.000 421.680" role="img" aria-label="Mermaid treemap">
+<rect x="0.000" y="0.000" width="740.000" height="421.680" rx="14.000" fill="#d9dde2"/>
+<rect x="1.000" y="1.000" width="738.000" height="419.680" rx="13.000" fill="#f9fafc"/>
+<rect x="26.500" y="26.500" width="687.000" height="368.680" rx="8.000" fill="#a4c1e1"/>
+<rect x="27.500" y="27.500" width="685.000" height="366.680" rx="7.000" fill="#ebf3fd"/>
+<rect x="27.500" y="27.500" width="685.000" height="23.000" rx="7.000" fill="#deebfb"/>
+<rect x="33.500" y="31.500" width="2.800" height="14.000" rx="1.400" fill="#215d99"/>
+<text x="40.500" y="43.111" font-family="-apple-system, BlinkMacSystemFont" font-size="12.200" font-weight="600" fill="#215d99" xml:space="preserve" textLength="110.968" lengthAdjust="spacingAndGlyphs">Hortus Workspace</text>
+<text x="677.479" y="42.506" font-family="-apple-system, BlinkMacSystemFont" font-size="10.600" font-weight="500" fill="#61676e" xml:space="preserve" textLength="29.021" lengthAdjust="spacingAndGlyphs">100%</text>
+<rect x="32.000" y="56.000" width="369.055" height="333.680" rx="6.000" fill="#a4c1e1"/>
+<rect x="33.000" y="57.000" width="367.055" height="331.680" rx="5.000" fill="#ebf3fd"/>
+<rect x="33.000" y="57.000" width="367.055" height="19.000" rx="5.000" fill="#deebfb"/>
+<rect x="39.000" y="61.000" width="2.800" height="10.000" rx="1.400" fill="#215d99"/>
+<text x="46.000" y="70.611" font-family="-apple-system, BlinkMacSystemFont" font-size="12.200" font-weight="600" fill="#215d99" xml:space="preserve" textLength="59.064" lengthAdjust="spacingAndGlyphs">Rust Core</text>
+<text x="359.874" y="70.006" font-family="-apple-system, BlinkMacSystemFont" font-size="10.600" font-weight="500" fill="#61676e" xml:space="preserve" textLength="34.181" lengthAdjust="spacingAndGlyphs">54.8%</text>
+<rect x="37.500" y="81.500" width="168.501" height="302.680" rx="6.000" fill="#9cb9d9"/>
+<rect x="38.500" y="82.500" width="166.501" height="300.680" rx="5.000" fill="#d6e9ff"/>
+<text x="73.888" y="228.776" font-family="-apple-system, BlinkMacSystemFont" font-size="12.400" font-weight="600" fill="#14191f" xml:space="preserve" textLength="95.725" lengthAdjust="spacingAndGlyphs">hortus-diagram</text>
+<text x="97.039" y="246.478" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="16.975" lengthAdjust="spacingAndGlyphs">38 </text>
+<text x="114.014" y="246.478" font-family="PingFang SC" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="5.400" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="119.414" y="246.478" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="27.047" lengthAdjust="spacingAndGlyphs"> 26%</text>
+<rect x="209.001" y="81.500" width="186.554" height="200.787" rx="6.000" fill="#9cb9d9"/>
+<rect x="210.001" y="82.500" width="184.554" height="198.787" rx="5.000" fill="#d3e5fb"/>
+<text x="265.826" y="177.830" font-family="-apple-system, BlinkMacSystemFont" font-size="12.400" font-weight="600" fill="#14191f" xml:space="preserve" textLength="72.904" lengthAdjust="spacingAndGlyphs">hortus-core</text>
+<text x="273.643" y="195.531" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="16.712" lengthAdjust="spacingAndGlyphs">28 </text>
+<text x="290.355" y="195.531" font-family="PingFang SC" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="5.400" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="295.755" y="195.531" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="35.158" lengthAdjust="spacingAndGlyphs"> 19.2%</text>
+<rect x="209.001" y="285.287" width="186.554" height="98.893" rx="6.000" fill="#9cb9d9"/>
+<rect x="210.001" y="286.287" width="184.554" height="96.893" rx="5.000" fill="#cfe2f7"/>
+<text x="272.334" y="330.670" font-family="-apple-system, BlinkMacSystemFont" font-size="12.400" font-weight="600" fill="#14191f" xml:space="preserve" textLength="59.887" lengthAdjust="spacingAndGlyphs">hortus-cli</text>
+<text x="277.000" y="348.371" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="15.246" lengthAdjust="spacingAndGlyphs">14 </text>
+<text x="292.245" y="348.371" font-family="PingFang SC" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="5.400" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="297.645" y="348.371" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="29.911" lengthAdjust="spacingAndGlyphs"> 9.6%</text>
+<rect x="404.055" y="56.000" width="303.945" height="333.680" rx="6.000" fill="#94cac7"/>
+<rect x="405.055" y="57.000" width="301.945" height="331.680" rx="5.000" fill="#e8f6f5"/>
+<rect x="405.055" y="57.000" width="301.945" height="19.000" rx="5.000" fill="#d7f0ee"/>
+<rect x="411.055" y="61.000" width="2.800" height="10.000" rx="1.400" fill="#006e6b"/>
+<text x="418.055" y="70.611" font-family="-apple-system, BlinkMacSystemFont" font-size="12.200" font-weight="600" fill="#006e6b" xml:space="preserve" textLength="78.031" lengthAdjust="spacingAndGlyphs">Native Shells</text>
+<text x="667.249" y="70.006" font-family="-apple-system, BlinkMacSystemFont" font-size="10.600" font-weight="500" fill="#61676e" xml:space="preserve" textLength="33.751" lengthAdjust="spacingAndGlyphs">45.2%</text>
+<rect x="409.555" y="81.500" width="151.406" height="210.050" rx="6.000" fill="#8cc2bf"/>
+<rect x="410.555" y="82.500" width="149.406" height="208.050" rx="5.000" fill="#cdefed"/>
+<text x="439.494" y="182.461" font-family="-apple-system, BlinkMacSystemFont" font-size="12.400" font-weight="600" fill="#14191f" xml:space="preserve" textLength="91.529" lengthAdjust="spacingAndGlyphs">macOS SwiftUI</text>
+<text x="456.294" y="200.163" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="16.458" lengthAdjust="spacingAndGlyphs">24 </text>
+<text x="472.752" y="200.163" font-family="PingFang SC" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="5.400" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="478.152" y="200.163" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="36.070" lengthAdjust="spacingAndGlyphs"> 16.4%</text>
+<rect x="563.961" y="81.500" width="138.539" height="210.050" rx="6.000" fill="#8cc2bf"/>
+<rect x="564.961" y="82.500" width="136.539" height="208.050" rx="5.000" fill="#c9ebe9"/>
+<text x="598.225" y="182.461" font-family="-apple-system, BlinkMacSystemFont" font-size="12.400" font-weight="600" fill="#14191f" xml:space="preserve" textLength="70.010" lengthAdjust="spacingAndGlyphs">Linux GTK4</text>
+<text x="605.635" y="200.163" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="16.274" lengthAdjust="spacingAndGlyphs">22 </text>
+<text x="621.908" y="200.163" font-family="PingFang SC" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="5.400" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="627.308" y="200.163" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="33.518" lengthAdjust="spacingAndGlyphs"> 15.1%</text>
+<rect x="409.555" y="294.550" width="292.945" height="89.630" rx="6.000" fill="#8cc2bf"/>
+<rect x="410.555" y="295.550" width="290.945" height="87.630" rx="5.000" fill="#c5e7e5"/>
+<text x="501.472" y="335.301" font-family="-apple-system, BlinkMacSystemFont" font-size="12.400" font-weight="600" fill="#14191f" xml:space="preserve" textLength="109.112" lengthAdjust="spacingAndGlyphs">Android Compose</text>
+<text x="527.815" y="353.003" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="16.611" lengthAdjust="spacingAndGlyphs">20 </text>
+<text x="544.426" y="353.003" font-family="PingFang SC" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="5.400" lengthAdjust="spacingAndGlyphs">·</text>
+<text x="549.826" y="353.003" font-family="-apple-system, BlinkMacSystemFont" font-size="10.800" font-weight="500" fill="#3d434a" xml:space="preserve" textLength="34.414" lengthAdjust="spacingAndGlyphs"> 13.7%</text>
+</svg>

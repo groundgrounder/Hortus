@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760.000" height="725.400" viewBox="0 0 760.000 725.400" role="img" aria-label="Mermaid user journey">
+<rect x="0.000" y="0.000" width="760.000" height="725.400" rx="14.000" fill="#2c2f35"/>
+<rect x="1.000" y="1.000" width="758.000" height="723.400" rx="13.000" fill="#131519"/>
+<text x="220.491" y="41.236" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#e6eaef" xml:space="preserve" textLength="319.019" lengthAdjust="spacingAndGlyphs">Writing and Reviewing a Technical Note</text>
+<path d="M 331.154 70.000 L 330.901 71.436 L 330.172 72.700 L 329.054 73.637 L 327.684 74.136 L 326.225 74.136 L 324.854 73.637 L 323.737 72.700 L 323.008 71.436 L 322.754 70.000 L 323.008 68.564 L 323.737 67.300 L 324.854 66.363 L 326.225 65.864 L 327.684 65.864 L 329.054 66.363 L 330.172 67.300 L 330.901 68.564 Z" fill="#5996d8" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<text x="337.154" y="74.080" font-family="-apple-system, BlinkMacSystemFont" font-size="12.000" font-weight="500" fill="#babec4" xml:space="preserve" textLength="35.561" lengthAdjust="spacingAndGlyphs">Writer</text>
+<path d="M 397.115 70.000 L 396.862 71.436 L 396.132 72.700 L 395.015 73.637 L 393.644 74.136 L 392.186 74.136 L 390.815 73.637 L 389.697 72.700 L 388.968 71.436 L 388.715 70.000 L 388.968 68.564 L 389.697 67.300 L 390.815 66.363 L 392.186 65.864 L 393.644 65.864 L 395.015 66.363 L 396.132 67.300 L 396.862 68.564 Z" fill="#00a8a5" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<text x="403.115" y="74.080" font-family="-apple-system, BlinkMacSystemFont" font-size="12.000" font-weight="500" fill="#babec4" xml:space="preserve" textLength="34.131" lengthAdjust="spacingAndGlyphs">Agent</text>
+<rect x="24.000" y="100.000" width="3.500" height="14.000" rx="1.750" fill="#86b8f1"/>
+<text x="35.000" y="112.064" font-family="-apple-system, BlinkMacSystemFont" font-size="13.400" font-weight="600" fill="#86b8f1" xml:space="preserve" textLength="33.768" lengthAdjust="spacingAndGlyphs">Draft</text>
+<line x1="80.768" y1="107.000" x2="736.000" y2="107.000" stroke="#353941" stroke-width="1.000"/>
+<rect x="24.000" y="129.500" width="350.000" height="95.800" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="24.000" y="128.000" width="350.000" height="95.800" rx="10.000" fill="#41474f"/>
+<rect x="25.150" y="129.150" width="347.700" height="93.500" rx="8.850" fill="#1d2025"/>
+<rect x="34.000" y="129.000" width="330.000" height="2.600" rx="1.300" fill="#4aa86e" fill-opacity="0.850"/>
+<text x="35.000" y="153.813" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="106.901" lengthAdjust="spacingAndGlyphs">Open local folder</text>
+<rect x="35.000" y="168.800" width="36.000" height="19.000" rx="6.000" fill="#365d43"/>
+<rect x="35.800" y="169.600" width="34.400" height="17.400" rx="5.200" fill="#1d3826"/>
+<text x="44.081" y="182.480" font-family="-apple-system, BlinkMacSystemFont" font-size="11.000" font-weight="600" fill="#96daab" xml:space="preserve" textLength="17.837" lengthAdjust="spacingAndGlyphs">5/5</text>
+<rect x="79.000" y="175.550" width="284.000" height="5.500" rx="2.750" fill="#353941"/>
+<rect x="79.000" y="175.550" width="284.000" height="5.500" rx="2.750" fill="#4aa86e"/>
+<path d="M 44.200 202.800 L 43.804 204.790 L 42.677 206.477 L 40.990 207.604 L 39.000 208.000 L 37.010 207.604 L 35.323 206.477 L 34.196 204.790 L 33.800 202.800 L 34.196 200.810 L 35.323 199.123 L 37.010 197.996 L 39.000 197.600 L 40.990 197.996 L 42.677 199.123 L 43.804 200.810 Z" fill="#1d2025" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 43.000 202.800 L 42.696 204.331 L 41.828 205.628 L 40.531 206.496 L 39.000 206.800 L 37.469 206.496 L 36.172 205.628 L 35.304 204.331 L 35.000 202.800 L 35.304 201.269 L 36.172 199.972 L 37.469 199.104 L 39.000 198.800 L 40.531 199.104 L 41.828 199.972 L 42.696 201.269 Z" fill="#5996d8" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<rect x="386.000" y="129.500" width="350.000" height="95.800" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="386.000" y="128.000" width="350.000" height="95.800" rx="10.000" fill="#41474f"/>
+<rect x="387.150" y="129.150" width="347.700" height="93.500" rx="8.850" fill="#1d2025"/>
+<rect x="396.000" y="129.000" width="330.000" height="2.600" rx="1.300" fill="#4aa86e" fill-opacity="0.850"/>
+<text x="397.000" y="153.813" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="155.879" lengthAdjust="spacingAndGlyphs">Edit table in Live Preview</text>
+<rect x="397.000" y="168.800" width="36.000" height="19.000" rx="6.000" fill="#365d43"/>
+<rect x="397.800" y="169.600" width="34.400" height="17.400" rx="5.200" fill="#1d3826"/>
+<text x="406.081" y="182.480" font-family="-apple-system, BlinkMacSystemFont" font-size="11.000" font-weight="600" fill="#96daab" xml:space="preserve" textLength="17.837" lengthAdjust="spacingAndGlyphs">5/5</text>
+<rect x="441.000" y="175.550" width="284.000" height="5.500" rx="2.750" fill="#353941"/>
+<rect x="441.000" y="175.550" width="284.000" height="5.500" rx="2.750" fill="#4aa86e"/>
+<path d="M 406.200 202.800 L 405.804 204.790 L 404.677 206.477 L 402.990 207.604 L 401.000 208.000 L 399.010 207.604 L 397.323 206.477 L 396.196 204.790 L 395.800 202.800 L 396.196 200.810 L 397.323 199.123 L 399.010 197.996 L 401.000 197.600 L 402.990 197.996 L 404.677 199.123 L 405.804 200.810 Z" fill="#1d2025" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 405.000 202.800 L 404.696 204.331 L 403.828 205.628 L 402.531 206.496 L 401.000 206.800 L 399.469 206.496 L 398.172 205.628 L 397.304 204.331 L 397.000 202.800 L 397.304 201.269 L 398.172 199.972 L 399.469 199.104 L 401.000 198.800 L 402.531 199.104 L 403.828 199.972 L 404.696 201.269 Z" fill="#5996d8" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<line x1="24.000" y1="242.800" x2="736.000" y2="242.800" stroke="#353941" stroke-opacity="0.450" stroke-width="0.850"/>
+<line x1="24.000" y1="257.200" x2="736.000" y2="257.200" stroke="#353941" stroke-opacity="0.450" stroke-width="0.850"/>
+<line x1="24.000" y1="271.600" x2="736.000" y2="271.600" stroke="#353941" stroke-opacity="0.450" stroke-width="0.850"/>
+<line x1="199.000" y1="225.800" x2="199.000" y2="236.800" stroke="#353941" stroke-opacity="0.600" stroke-width="0.900"/>
+<line x1="561.000" y1="225.800" x2="561.000" y2="236.800" stroke="#353941" stroke-opacity="0.600" stroke-width="0.900"/>
+<g data-edge-id="0" data-source-start="0" data-source-end="355"><path d="M 199.000 242.800 L 561.000 242.800" fill="none" stroke="#8993a1" stroke-width="1.850" stroke-linejoin="round" stroke-linecap="round"/></g>
+<path d="M 205.400 242.800 L 205.087 244.778 L 204.178 246.562 L 202.762 247.978 L 200.978 248.887 L 199.000 249.200 L 197.022 248.887 L 195.238 247.978 L 193.822 246.562 L 192.913 244.778 L 192.600 242.800 L 192.913 240.822 L 193.822 239.038 L 195.238 237.622 L 197.022 236.713 L 199.000 236.400 L 200.978 236.713 L 202.762 237.622 L 204.178 239.038 L 205.087 240.822 Z" fill="#131519" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 203.400 242.800 L 203.185 244.160 L 202.560 245.386 L 201.586 246.360 L 200.360 246.985 L 199.000 247.200 L 197.640 246.985 L 196.414 246.360 L 195.440 245.386 L 194.815 244.160 L 194.600 242.800 L 194.815 241.440 L 195.440 240.214 L 196.414 239.240 L 197.640 238.615 L 199.000 238.400 L 200.360 238.615 L 201.586 239.240 L 202.560 240.214 L 203.185 241.440 Z" fill="#4aa86e" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 567.400 242.800 L 567.087 244.778 L 566.178 246.562 L 564.762 247.978 L 562.978 248.887 L 561.000 249.200 L 559.022 248.887 L 557.238 247.978 L 555.822 246.562 L 554.913 244.778 L 554.600 242.800 L 554.913 240.822 L 555.822 239.038 L 557.238 237.622 L 559.022 236.713 L 561.000 236.400 L 562.978 236.713 L 564.762 237.622 L 566.178 239.038 L 567.087 240.822 Z" fill="#131519" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 565.400 242.800 L 565.185 244.160 L 564.560 245.386 L 563.586 246.360 L 562.360 246.985 L 561.000 247.200 L 559.640 246.985 L 558.414 246.360 L 557.440 245.386 L 556.815 244.160 L 556.600 242.800 L 556.815 241.440 L 557.440 240.214 L 558.414 239.240 L 559.640 238.615 L 561.000 238.400 L 562.360 238.615 L 563.586 239.240 L 564.560 240.214 L 565.185 241.440 Z" fill="#4aa86e" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<rect x="24.000" y="307.800" width="3.500" height="14.000" rx="1.750" fill="#5ec8c4"/>
+<text x="35.000" y="319.864" font-family="-apple-system, BlinkMacSystemFont" font-size="13.400" font-weight="600" fill="#5ec8c4" xml:space="preserve" textLength="55.262" lengthAdjust="spacingAndGlyphs">Diagram</text>
+<line x1="102.262" y1="314.800" x2="736.000" y2="314.800" stroke="#353941" stroke-width="1.000"/>
+<rect x="24.000" y="337.300" width="350.000" height="95.800" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="24.000" y="335.800" width="350.000" height="95.800" rx="10.000" fill="#41474f"/>
+<rect x="25.150" y="336.950" width="347.700" height="93.500" rx="8.850" fill="#1d2025"/>
+<rect x="34.000" y="336.800" width="330.000" height="2.600" rx="1.300" fill="#4aa86e" fill-opacity="0.850"/>
+<text x="35.000" y="361.613" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="190.188" lengthAdjust="spacingAndGlyphs">Preview Mermaid spline layout</text>
+<rect x="35.000" y="376.600" width="36.000" height="19.000" rx="6.000" fill="#365d43"/>
+<rect x="35.800" y="377.400" width="34.400" height="17.400" rx="5.200" fill="#1d3826"/>
+<text x="44.081" y="390.280" font-family="-apple-system, BlinkMacSystemFont" font-size="11.000" font-weight="600" fill="#96daab" xml:space="preserve" textLength="17.837" lengthAdjust="spacingAndGlyphs">5/5</text>
+<rect x="79.000" y="383.350" width="284.000" height="5.500" rx="2.750" fill="#353941"/>
+<rect x="79.000" y="383.350" width="284.000" height="5.500" rx="2.750" fill="#4aa86e"/>
+<path d="M 44.200 410.600 L 43.804 412.590 L 42.677 414.277 L 40.990 415.404 L 39.000 415.800 L 37.010 415.404 L 35.323 414.277 L 34.196 412.590 L 33.800 410.600 L 34.196 408.610 L 35.323 406.923 L 37.010 405.796 L 39.000 405.400 L 40.990 405.796 L 42.677 406.923 L 43.804 408.610 Z" fill="#1d2025" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 43.000 410.600 L 42.696 412.131 L 41.828 413.428 L 40.531 414.296 L 39.000 414.600 L 37.469 414.296 L 36.172 413.428 L 35.304 412.131 L 35.000 410.600 L 35.304 409.069 L 36.172 407.772 L 37.469 406.904 L 39.000 406.600 L 40.531 406.904 L 41.828 407.772 L 42.696 409.069 Z" fill="#5996d8" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<rect x="386.000" y="337.300" width="350.000" height="95.800" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="386.000" y="335.800" width="350.000" height="95.800" rx="10.000" fill="#41474f"/>
+<rect x="387.150" y="336.950" width="347.700" height="93.500" rx="8.850" fill="#1d2025"/>
+<rect x="396.000" y="336.800" width="330.000" height="2.600" rx="1.300" fill="#4aa86e" fill-opacity="0.850"/>
+<text x="397.000" y="361.613" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="140.899" lengthAdjust="spacingAndGlyphs">Inspect in Focus Mode</text>
+<rect x="397.000" y="376.600" width="36.000" height="19.000" rx="6.000" fill="#365d43"/>
+<rect x="397.800" y="377.400" width="34.400" height="17.400" rx="5.200" fill="#1d3826"/>
+<text x="405.950" y="390.280" font-family="-apple-system, BlinkMacSystemFont" font-size="11.000" font-weight="600" fill="#96daab" xml:space="preserve" textLength="18.101" lengthAdjust="spacingAndGlyphs">4/5</text>
+<rect x="441.000" y="383.350" width="284.000" height="5.500" rx="2.750" fill="#353941"/>
+<rect x="441.000" y="383.350" width="227.200" height="5.500" rx="2.750" fill="#4aa86e"/>
+<path d="M 406.200 410.600 L 405.804 412.590 L 404.677 414.277 L 402.990 415.404 L 401.000 415.800 L 399.010 415.404 L 397.323 414.277 L 396.196 412.590 L 395.800 410.600 L 396.196 408.610 L 397.323 406.923 L 399.010 405.796 L 401.000 405.400 L 402.990 405.796 L 404.677 406.923 L 405.804 408.610 Z" fill="#1d2025" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 405.000 410.600 L 404.696 412.131 L 403.828 413.428 L 402.531 414.296 L 401.000 414.600 L 399.469 414.296 L 398.172 413.428 L 397.304 412.131 L 397.000 410.600 L 397.304 409.069 L 398.172 407.772 L 399.469 406.904 L 401.000 406.600 L 402.531 406.904 L 403.828 407.772 L 404.696 409.069 Z" fill="#5996d8" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<line x1="24.000" y1="450.600" x2="736.000" y2="450.600" stroke="#353941" stroke-opacity="0.450" stroke-width="0.850"/>
+<line x1="24.000" y1="465.000" x2="736.000" y2="465.000" stroke="#353941" stroke-opacity="0.450" stroke-width="0.850"/>
+<line x1="24.000" y1="479.400" x2="736.000" y2="479.400" stroke="#353941" stroke-opacity="0.450" stroke-width="0.850"/>
+<line x1="199.000" y1="433.600" x2="199.000" y2="444.600" stroke="#353941" stroke-opacity="0.600" stroke-width="0.900"/>
+<line x1="561.000" y1="433.600" x2="561.000" y2="451.800" stroke="#353941" stroke-opacity="0.600" stroke-width="0.900"/>
+<g data-edge-id="0" data-source-start="0" data-source-end="355"><path d="M 199.000 450.600 L 561.000 457.800" fill="none" stroke="#8993a1" stroke-width="1.850" stroke-linejoin="round" stroke-linecap="round"/></g>
+<path d="M 205.400 450.600 L 205.087 452.578 L 204.178 454.362 L 202.762 455.778 L 200.978 456.687 L 199.000 457.000 L 197.022 456.687 L 195.238 455.778 L 193.822 454.362 L 192.913 452.578 L 192.600 450.600 L 192.913 448.622 L 193.822 446.838 L 195.238 445.422 L 197.022 444.513 L 199.000 444.200 L 200.978 444.513 L 202.762 445.422 L 204.178 446.838 L 205.087 448.622 Z" fill="#131519" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 203.400 450.600 L 203.185 451.960 L 202.560 453.186 L 201.586 454.160 L 200.360 454.785 L 199.000 455.000 L 197.640 454.785 L 196.414 454.160 L 195.440 453.186 L 194.815 451.960 L 194.600 450.600 L 194.815 449.240 L 195.440 448.014 L 196.414 447.040 L 197.640 446.415 L 199.000 446.200 L 200.360 446.415 L 201.586 447.040 L 202.560 448.014 L 203.185 449.240 Z" fill="#4aa86e" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 567.400 457.800 L 567.087 459.778 L 566.178 461.562 L 564.762 462.978 L 562.978 463.887 L 561.000 464.200 L 559.022 463.887 L 557.238 462.978 L 555.822 461.562 L 554.913 459.778 L 554.600 457.800 L 554.913 455.822 L 555.822 454.038 L 557.238 452.622 L 559.022 451.713 L 561.000 451.400 L 562.978 451.713 L 564.762 452.622 L 566.178 454.038 L 567.087 455.822 Z" fill="#131519" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 565.400 457.800 L 565.185 459.160 L 564.560 460.386 L 563.586 461.360 L 562.360 461.985 L 561.000 462.200 L 559.640 461.985 L 558.414 461.360 L 557.440 460.386 L 556.815 459.160 L 556.600 457.800 L 556.815 456.440 L 557.440 455.214 L 558.414 454.240 L 559.640 453.615 L 561.000 453.400 L 562.360 453.615 L 563.586 454.240 L 564.560 455.214 L 565.185 456.440 Z" fill="#4aa86e" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<rect x="24.000" y="515.600" width="3.500" height="14.000" rx="1.750" fill="#aeabf0"/>
+<text x="35.000" y="527.664" font-family="-apple-system, BlinkMacSystemFont" font-size="13.400" font-weight="600" fill="#aeabf0" xml:space="preserve" textLength="89.442" lengthAdjust="spacingAndGlyphs">Agent Review</text>
+<line x1="136.442" y1="522.600" x2="736.000" y2="522.600" stroke="#353941" stroke-width="1.000"/>
+<rect x="24.000" y="545.100" width="350.000" height="95.800" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="24.000" y="543.600" width="350.000" height="95.800" rx="10.000" fill="#41474f"/>
+<rect x="25.150" y="544.750" width="347.700" height="93.500" rx="8.850" fill="#1d2025"/>
+<rect x="34.000" y="544.600" width="330.000" height="2.600" rx="1.300" fill="#4aa86e" fill-opacity="0.850"/>
+<text x="35.000" y="569.413" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="153.899" lengthAdjust="spacingAndGlyphs">Verify pre-turn snapshot</text>
+<rect x="35.000" y="584.400" width="36.000" height="19.000" rx="6.000" fill="#365d43"/>
+<rect x="35.800" y="585.200" width="34.400" height="17.400" rx="5.200" fill="#1d3826"/>
+<text x="44.081" y="598.080" font-family="-apple-system, BlinkMacSystemFont" font-size="11.000" font-weight="600" fill="#96daab" xml:space="preserve" textLength="17.837" lengthAdjust="spacingAndGlyphs">5/5</text>
+<rect x="79.000" y="591.150" width="284.000" height="5.500" rx="2.750" fill="#353941"/>
+<rect x="79.000" y="591.150" width="284.000" height="5.500" rx="2.750" fill="#4aa86e"/>
+<path d="M 44.200 618.400 L 43.804 620.390 L 42.677 622.077 L 40.990 623.204 L 39.000 623.600 L 37.010 623.204 L 35.323 622.077 L 34.196 620.390 L 33.800 618.400 L 34.196 616.410 L 35.323 614.723 L 37.010 613.596 L 39.000 613.200 L 40.990 613.596 L 42.677 614.723 L 43.804 616.410 Z" fill="#1d2025" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 43.000 618.400 L 42.696 619.931 L 41.828 621.228 L 40.531 622.096 L 39.000 622.400 L 37.469 622.096 L 36.172 621.228 L 35.304 619.931 L 35.000 618.400 L 35.304 616.869 L 36.172 615.572 L 37.469 614.704 L 39.000 614.400 L 40.531 614.704 L 41.828 615.572 L 42.696 616.869 Z" fill="#5996d8" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 56.700 618.400 L 56.304 620.390 L 55.177 622.077 L 53.490 623.204 L 51.500 623.600 L 49.510 623.204 L 47.823 622.077 L 46.696 620.390 L 46.300 618.400 L 46.696 616.410 L 47.823 614.723 L 49.510 613.596 L 51.500 613.200 L 53.490 613.596 L 55.177 614.723 L 56.304 616.410 Z" fill="#1d2025" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 55.500 618.400 L 55.196 619.931 L 54.328 621.228 L 53.031 622.096 L 51.500 622.400 L 49.969 622.096 L 48.672 621.228 L 47.804 619.931 L 47.500 618.400 L 47.804 616.869 L 48.672 615.572 L 49.969 614.704 L 51.500 614.400 L 53.031 614.704 L 54.328 615.572 L 55.196 616.869 Z" fill="#00a8a5" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<rect x="386.000" y="545.100" width="350.000" height="95.800" rx="10.000" fill="#000000" fill-opacity="0.280"/>
+<rect x="386.000" y="543.600" width="350.000" height="95.800" rx="10.000" fill="#41474f"/>
+<rect x="387.150" y="544.750" width="347.700" height="93.500" rx="8.850" fill="#1d2025"/>
+<rect x="396.000" y="544.600" width="330.000" height="2.600" rx="1.300" fill="#4aa86e" fill-opacity="0.850"/>
+<text x="397.000" y="569.413" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="154.521" lengthAdjust="spacingAndGlyphs">Keep selected diff hunks</text>
+<rect x="397.000" y="584.400" width="36.000" height="19.000" rx="6.000" fill="#365d43"/>
+<rect x="397.800" y="585.200" width="34.400" height="17.400" rx="5.200" fill="#1d3826"/>
+<text x="406.081" y="598.080" font-family="-apple-system, BlinkMacSystemFont" font-size="11.000" font-weight="600" fill="#96daab" xml:space="preserve" textLength="17.837" lengthAdjust="spacingAndGlyphs">5/5</text>
+<rect x="441.000" y="591.150" width="284.000" height="5.500" rx="2.750" fill="#353941"/>
+<rect x="441.000" y="591.150" width="284.000" height="5.500" rx="2.750" fill="#4aa86e"/>
+<path d="M 406.200 618.400 L 405.804 620.390 L 404.677 622.077 L 402.990 623.204 L 401.000 623.600 L 399.010 623.204 L 397.323 622.077 L 396.196 620.390 L 395.800 618.400 L 396.196 616.410 L 397.323 614.723 L 399.010 613.596 L 401.000 613.200 L 402.990 613.596 L 404.677 614.723 L 405.804 616.410 Z" fill="#1d2025" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 405.000 618.400 L 404.696 619.931 L 403.828 621.228 L 402.531 622.096 L 401.000 622.400 L 399.469 622.096 L 398.172 621.228 L 397.304 619.931 L 397.000 618.400 L 397.304 616.869 L 398.172 615.572 L 399.469 614.704 L 401.000 614.400 L 402.531 614.704 L 403.828 615.572 L 404.696 616.869 Z" fill="#5996d8" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<line x1="24.000" y1="658.400" x2="736.000" y2="658.400" stroke="#353941" stroke-opacity="0.450" stroke-width="0.850"/>
+<line x1="24.000" y1="672.800" x2="736.000" y2="672.800" stroke="#353941" stroke-opacity="0.450" stroke-width="0.850"/>
+<line x1="24.000" y1="687.200" x2="736.000" y2="687.200" stroke="#353941" stroke-opacity="0.450" stroke-width="0.850"/>
+<line x1="199.000" y1="641.400" x2="199.000" y2="652.400" stroke="#353941" stroke-opacity="0.600" stroke-width="0.900"/>
+<line x1="561.000" y1="641.400" x2="561.000" y2="652.400" stroke="#353941" stroke-opacity="0.600" stroke-width="0.900"/>
+<g data-edge-id="0" data-source-start="0" data-source-end="355"><path d="M 199.000 658.400 L 561.000 658.400" fill="none" stroke="#8993a1" stroke-width="1.850" stroke-linejoin="round" stroke-linecap="round"/></g>
+<path d="M 205.400 658.400 L 205.087 660.378 L 204.178 662.162 L 202.762 663.578 L 200.978 664.487 L 199.000 664.800 L 197.022 664.487 L 195.238 663.578 L 193.822 662.162 L 192.913 660.378 L 192.600 658.400 L 192.913 656.422 L 193.822 654.638 L 195.238 653.222 L 197.022 652.313 L 199.000 652.000 L 200.978 652.313 L 202.762 653.222 L 204.178 654.638 L 205.087 656.422 Z" fill="#131519" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 203.400 658.400 L 203.185 659.760 L 202.560 660.986 L 201.586 661.960 L 200.360 662.585 L 199.000 662.800 L 197.640 662.585 L 196.414 661.960 L 195.440 660.986 L 194.815 659.760 L 194.600 658.400 L 194.815 657.040 L 195.440 655.814 L 196.414 654.840 L 197.640 654.215 L 199.000 654.000 L 200.360 654.215 L 201.586 654.840 L 202.560 655.814 L 203.185 657.040 Z" fill="#4aa86e" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 567.400 658.400 L 567.087 660.378 L 566.178 662.162 L 564.762 663.578 L 562.978 664.487 L 561.000 664.800 L 559.022 664.487 L 557.238 663.578 L 555.822 662.162 L 554.913 660.378 L 554.600 658.400 L 554.913 656.422 L 555.822 654.638 L 557.238 653.222 L 559.022 652.313 L 561.000 652.000 L 562.978 652.313 L 564.762 653.222 L 566.178 654.638 L 567.087 656.422 Z" fill="#131519" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<path d="M 565.400 658.400 L 565.185 659.760 L 564.560 660.986 L 563.586 661.960 L 562.360 662.585 L 561.000 662.800 L 559.640 662.585 L 558.414 661.960 L 557.440 660.986 L 556.815 659.760 L 556.600 658.400 L 556.815 657.040 L 557.440 655.814 L 558.414 654.840 L 559.640 654.215 L 561.000 654.000 L 562.360 654.215 L 563.586 654.840 L 564.560 655.814 L 565.185 657.040 Z" fill="#4aa86e" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+</svg>
