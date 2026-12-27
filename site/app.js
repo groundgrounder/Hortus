@@ -1,6 +1,7 @@
 /* Hortus Product Homepage — Zero-dependency vanilla JS
  * Top-level tabbed single-viewport folio (#workspace / #mermaid / #agent / #download),
- * bilingual EN / 简体中文 dictionary, and two-state <meta name="color-scheme"> toggle.
+ * native <dialog> specimen zoom lightbox, bilingual EN / 简体中文 dictionary,
+ * and two-state <meta name="color-scheme"> toggle.
  */
 (() => {
   "use strict";
@@ -69,10 +70,13 @@
       lang_toggle_aria: "Switch language to Simplified Chinese",
       theme_to_dark: "Switch to dark theme",
       theme_to_light: "Switch to light theme",
+      zoom_shot_aria: "Inspect full-size screenshot",
+      zoom_diag_aria: "Inspect full-size diagram",
+      btn_close: "Close",
 
       hero_title: "Native Markdown workspace",
       hero_subtitle:
-        "Offline Markdown app for macOS, Linux, and Android built on one Rust core without a WebView. Open local folders directly without hidden files, or edit individual files in standalone windows.",
+        "Offline Markdown app for macOS, Linux, and Android built on one Rust core. Open local folders directly without hidden files, or edit individual files in standalone windows.",
       hero_cta_download: "Download Hortus v1.6.0",
       hero_cta_download_os: "Download for {os} · v1.6.0",
 
@@ -202,11 +206,12 @@
       btn_copied: "Copied",
       copy_mac_aria: "Copy macOS quarantine command",
       copy_nix_aria: "Copy Nix command",
+      copy_adb_aria: "Copy ADB install command",
       announce_copied: "Copied to clipboard",
 
       dl_title: "Download Hortus",
       dl_lead:
-        "Packages and SHA-256 digests are published on GitHub Releases, with no browser engine, no telemetry, and no background service.",
+        "Packages and SHA-256 digests are published on GitHub Releases, with no telemetry and no background service.",
       dl_latest_label: "Release",
       dl_all_releases: "All assets & SHA-256 digests →",
       rec_badge: "Detected OS",
@@ -228,10 +233,12 @@
       android_desc:
         "Jetpack Compose app with tablet three-column splits and phone drawer, supporting Live Preview, 22 Mermaid types, and built-in API Agent.",
       android_btn: "Download .apk",
+      android_sha: "SHA-256 digest",
+      android_readme: "Install steps",
       android_note:
         "Signed APK. Notes work offline on local folders; network access is used only when you configure an API Agent endpoint.",
 
-      footer_tagline: "Hortus · Offline native Markdown app · One Rust core, no WebView",
+      footer_tagline: "Hortus · Offline native Markdown app · Shared Rust core",
       footer_releases: "Releases",
       footer_issues: "Issues",
     },
@@ -248,10 +255,13 @@
       lang_toggle_aria: "切换为英文界面",
       theme_to_dark: "切换至深色主题",
       theme_to_light: "切换至浅色主题",
+      zoom_shot_aria: "放大查看实机界面",
+      zoom_diag_aria: "放大查看矢量图表",
+      btn_close: "关闭",
 
       hero_title: "原生 Markdown 工作区",
       hero_subtitle:
-        "支持 macOS, Linux 和 Android 的离线 Markdown 应用，共用一套 Rust 内核，不使用 WebView。可直接打开本地文件夹而不写入隐藏文件，也支持单文件独立窗口编辑。",
+        "支持 macOS, Linux 和 Android 的离线 Markdown 应用，三端共用一套 Rust 内核。可直接打开本地文件夹而不写入隐藏文件，也支持单文件独立窗口编辑。",
       hero_cta_download: "下载 Hortus v1.6.0",
       hero_cta_download_os: "下载 {os} 版 · v1.6.0",
 
@@ -340,11 +350,12 @@
       btn_copied: "已复制",
       copy_mac_aria: "复制 macOS 首次启动放行命令",
       copy_nix_aria: "复制 Nix 运行命令",
+      copy_adb_aria: "复制 ADB 安装命令",
       announce_copied: "已复制到剪贴板",
 
       dl_title: "下载 Hortus",
       dl_lead:
-        "安装包和 SHA-256 摘要发布在 GitHub Releases，不含浏览器内核，无遥测，无需后台服务。",
+        "安装包和 SHA-256 摘要发布在 GitHub Releases，无遥测，无需后台服务。",
       dl_latest_label: "当前版本",
       dl_all_releases: "全部发布包和 SHA-256 摘要 →",
       rec_badge: "当前系统",
@@ -365,10 +376,12 @@
       android_desc:
         "Jetpack Compose 原生应用，支持平板三栏分屏和手机抽屉布局，提供实时预览、22 类 Mermaid 图表和内置 API Agent。",
       android_btn: "下载 .apk",
+      android_sha: "SHA-256 摘要",
+      android_readme: "安装步骤",
       android_note:
         "签名 APK，可离线读写本地文件夹。仅在用户主动配置 API Agent 端点时使用网络连接。",
 
-      footer_tagline: "Hortus · 离线跨平台原生 Markdown 应用 · 单核 Rust，无 WebView",
+      footer_tagline: "Hortus · 离线跨平台原生 Markdown 应用 · 共享 Rust 内核",
       footer_releases: "发布记录",
       footer_issues: "问题反馈",
     },
@@ -378,8 +391,22 @@
   let currentOsKey = "macos";
   let currentViewKey = "standard";
   let currentDiagramKey = "flowchart";
+  let activeZoomSource = null;
   let detectedPlatform = null;
   let selectFolioPage = null;
+
+  function t(key) {
+    return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
+  }
+
+  function announce(message) {
+    const el = document.getElementById("live-announcer");
+    if (!el) return;
+    el.textContent = "";
+    requestAnimationFrame(() => {
+      el.textContent = message;
+    });
+  }
 
   function renderWorkspaceStage() {
     const osMap = WORKSPACE_MATRIX[currentOsKey];
@@ -415,6 +442,9 @@
       caption.setAttribute("data-i18n", shot.cap);
       caption.textContent = captionText;
     }
+    if (activeZoomSource === "workspace") {
+      syncLightboxMedia("workspace");
+    }
   }
 
   function renderMermaidStage(diagKey) {
@@ -446,19 +476,9 @@
       caption.setAttribute("data-i18n", capKey);
       caption.textContent = t(capKey);
     }
-  }
-
-  function t(key) {
-    return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
-  }
-
-  function announce(message) {
-    const el = document.getElementById("live-announcer");
-    if (!el) return;
-    el.textContent = "";
-    requestAnimationFrame(() => {
-      el.textContent = message;
-    });
+    if (activeZoomSource === "mermaid") {
+      syncLightboxMedia("mermaid");
+    }
   }
 
   /* 1. Bilingual language toggle */
@@ -469,6 +489,10 @@
       if (q === "zh" || q === "en") return q;
       const saved = localStorage.getItem(LANG_STORAGE_KEY);
       if (saved === "zh" || saved === "en") return saved;
+      const navLangs = Array.isArray(navigator.languages) && navigator.languages.length
+        ? navigator.languages
+        : [navigator.language || ""];
+      if (navLangs.some((l) => /^zh\b/i.test(String(l)))) return "zh";
     } catch (_) {}
     return "en";
   }
@@ -510,9 +534,18 @@
           : "https://github.com/groundgrounder/Hortus#macos";
     }
 
+    const androidReadmeLink = document.getElementById("android-readme-link");
+    if (androidReadmeLink) {
+      androidReadmeLink.href =
+        currentLang === "zh"
+          ? "https://github.com/groundgrounder/Hortus/blob/main/README.zh-CN.md#android"
+          : "https://github.com/groundgrounder/Hortus#android";
+    }
+
     updateHeroCtaForPlatform();
     renderWorkspaceStage();
     renderMermaidStage(currentDiagramKey);
+    if (activeZoomSource) syncLightboxMedia(activeZoomSource);
 
     if (persist) {
       try {
@@ -633,9 +666,16 @@
         if (isFolioNav && updateHash) {
           const folioId = selectedTab.getAttribute("data-folio");
           if (folioId) {
-            try {
-              history.replaceState(null, "", folioId === "workspace" ? location.pathname + location.search : `#${folioId}`);
-            } catch (_) {}
+            const nextUrl =
+              folioId === "workspace"
+                ? location.pathname + location.search
+                : `${location.pathname}${location.search}#${folioId}`;
+            const curUrl = location.pathname + location.search + location.hash;
+            if (nextUrl !== curUrl) {
+              try {
+                history.pushState(null, "", nextUrl);
+              } catch (_) {}
+            }
           }
         }
 
@@ -692,12 +732,13 @@
       });
     });
 
-    function syncFromHash() {
+    function syncFromUrl(applyQueryOverrides) {
       const raw = (location.hash || "").replace(/^#/, "");
-      const target = raw === "features" ? "workspace" : raw;
+      const target = raw === "features" ? "workspace" : raw || "workspace";
       if (FOLIO_IDS.includes(target) && selectFolioPage) {
         selectFolioPage(target, false, false);
       }
+      if (!applyQueryOverrides) return;
       try {
         const params = new URLSearchParams(location.search);
         const qOs = params.get("os");
@@ -718,11 +759,94 @@
       } catch (_) {}
     }
 
-    syncFromHash();
-    window.addEventListener("hashchange", syncFromHash);
+    syncFromUrl(true);
+    window.addEventListener("hashchange", () => syncFromUrl(false));
+    window.addEventListener("popstate", () => syncFromUrl(false));
   }
 
-  /* 4. Copy buttons */
+  /* 4. Native <dialog> Specimen Zoom Lightbox */
+  function syncLightboxMedia(source) {
+    const lightTarget = document.getElementById("lightbox-img-light");
+    const darkTarget = document.getElementById("lightbox-img-dark");
+    const titleEl = document.getElementById("lightbox-caption");
+    if (!lightTarget || !darkTarget || !titleEl) return;
+
+    let lightSrc = null;
+    let darkSrc = null;
+    let caption = "";
+
+    if (source === "workspace") {
+      const l = document.getElementById("ws-img-light");
+      const d = document.getElementById("ws-img-dark");
+      const c = document.getElementById("ws-stage-caption");
+      lightSrc = l;
+      darkSrc = d;
+      caption = c ? c.textContent || "" : "";
+    } else if (source === "mermaid") {
+      const l = document.getElementById("mermaid-img-light");
+      const d = document.getElementById("mermaid-img-dark");
+      const c = document.getElementById("mermaid-stage-caption");
+      lightSrc = l;
+      darkSrc = d;
+      caption = c ? c.textContent || "" : "";
+    } else if (source === "agent") {
+      const l = document.getElementById("agent-img-light");
+      const d = document.getElementById("agent-img-dark");
+      const c = document.getElementById("agent-stage-caption");
+      lightSrc = l;
+      darkSrc = d;
+      caption = c ? c.textContent || "" : "";
+    }
+
+    if (lightSrc && darkSrc) {
+      lightTarget.src = lightSrc.src;
+      lightTarget.alt = lightSrc.alt;
+      lightTarget.width = lightSrc.width;
+      lightTarget.height = lightSrc.height;
+      darkTarget.src = darkSrc.src;
+      darkTarget.alt = darkSrc.alt;
+      darkTarget.width = darkSrc.width;
+      darkTarget.height = darkSrc.height;
+      titleEl.textContent = caption;
+    }
+  }
+
+  function setupSpecimenLightbox() {
+    const dialog = document.getElementById("specimen-lightbox");
+    if (!dialog || typeof dialog.showModal !== "function") return;
+
+    document.querySelectorAll("[data-zoom-source]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const source = btn.getAttribute("data-zoom-source");
+        if (!source) return;
+        activeZoomSource = source;
+        syncLightboxMedia(source);
+        dialog.showModal();
+      });
+    });
+
+    dialog.addEventListener("close", () => {
+      activeZoomSource = null;
+      dialog.returnValue = "";
+    });
+
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const sheet = dialog.querySelector(".lightbox-sheet") || dialog;
+      const outside = (e) => {
+        const r = sheet.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      dialog.addEventListener("pointerdown", (e) => {
+        pressedOutside = outside(e);
+      });
+      dialog.addEventListener("pointerup", (e) => {
+        if (pressedOutside && outside(e)) dialog.close();
+      });
+    }
+  }
+
+  /* 5. Copy buttons */
   async function writeClipboard(text) {
     if (navigator.clipboard && window.isSecureContext) {
       await navigator.clipboard.writeText(text);
@@ -776,7 +900,7 @@
     });
   }
 
-  /* 5. Platform detection & GitHub Releases latest enhancement */
+  /* 6. Platform detection & GitHub Releases latest enhancement */
   function detectPlatform() {
     const ua = navigator.userAgent || "";
     const plat =
@@ -835,12 +959,13 @@
       if (versionEl) versionEl.textContent = data.tag_name;
 
       const allLink = document.getElementById("all-releases-link");
+      const androidSha = document.getElementById("dl-android-sha");
       if (
-        allLink &&
         typeof data.html_url === "string" &&
         data.html_url.startsWith("https://github.com/")
       ) {
-        allLink.href = data.html_url;
+        if (allLink) allLink.href = data.html_url;
+        if (androidSha) androidSha.href = data.html_url;
       }
 
       const assets = Array.isArray(data.assets) ? data.assets : [];
@@ -869,6 +994,17 @@
         const anchor = document.getElementById(id);
         if (asset && anchor) {
           anchor.href = asset.browser_download_url;
+          if (id === "dl-android-apk" && /^[\w.-]+\.apk$/i.test(asset.name)) {
+            const adbCmd = document.getElementById("adb-cmd");
+            const adbBtn = document.getElementById("copy-adb-btn");
+            if (adbCmd) {
+              adbCmd.textContent = "";
+              adbCmd.append("adb install -r ", document.createElement("wbr"), asset.name);
+            }
+            if (adbBtn) {
+              adbBtn.setAttribute("data-copy-text", `adb install -r ${asset.name}`);
+            }
+          }
         }
       }
     } catch (_) {
@@ -883,6 +1019,7 @@
   setupLanguageToggle();
   setupThemeToggle();
   setupTablists();
+  setupSpecimenLightbox();
   setupCopyButtons();
   enhanceReleaseLinks();
 })();

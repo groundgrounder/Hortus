@@ -65,6 +65,9 @@
     --verdigris-ink-light: #FAF9F4;
     --verdigris-ink-dark: #0E1914;
 
+    --verdigris-fiducial-light: rgba(250, 249, 244, 0.46);
+    --verdigris-fiducial-dark: rgba(14, 25, 20, 0.44);
+
     --verdigris-wash-light: rgba(33, 81, 59, 0.09);
     --verdigris-wash-dark: rgba(127, 194, 157, 0.13);
 
@@ -84,6 +87,7 @@
     --verdigris: var(--verdigris-light);
     --verdigris-hover: var(--verdigris-hover-light);
     --verdigris-ink: var(--verdigris-ink-light);
+    --verdigris-fiducial: var(--verdigris-fiducial-light);
     --verdigris-wash: var(--verdigris-wash-light);
     --shot-drop: var(--shot-drop-light);
     --scroll-thumb: #7B877F;
@@ -116,6 +120,7 @@
       --verdigris: var(--verdigris-dark);
       --verdigris-hover: var(--verdigris-hover-dark);
       --verdigris-ink: var(--verdigris-ink-dark);
+      --verdigris-fiducial: var(--verdigris-fiducial-dark);
       --verdigris-wash: var(--verdigris-wash-dark);
       --shot-drop: var(--shot-drop-dark);
       --scroll-thumb: #596860;
@@ -138,6 +143,7 @@
       --verdigris: light-dark(var(--verdigris-light), var(--verdigris-dark));
       --verdigris-hover: light-dark(var(--verdigris-hover-light), var(--verdigris-hover-dark));
       --verdigris-ink: light-dark(var(--verdigris-ink-light), var(--verdigris-ink-dark));
+      --verdigris-fiducial: light-dark(var(--verdigris-fiducial-light), var(--verdigris-fiducial-dark));
       --verdigris-wash: light-dark(var(--verdigris-wash-light), var(--verdigris-wash-dark));
       --scroll-thumb: light-dark(#7B877F, #596860);
       --scroll-track: light-dark(#E8E5DC, #121815);
@@ -192,7 +198,7 @@
   :where(
     html, body, div, section, article, header, footer, main, nav, aside,
     figure, figcaption, h1, h2, h3, p, ul, ol, li, dl, dt, dd,
-    pre, code, button, a, input, img, svg
+    pre, code, kbd, button, a, input, img, svg, dialog, form
   ) {
     box-sizing: border-box;
   }
@@ -219,6 +225,12 @@
     overflow-x: clip;
   }
 
+  @media (min-width: 1041px) and (min-height: 760px) {
+    body {
+      block-size: 100dvh;
+    }
+  }
+
   ::selection {
     background-color: var(--verdigris);
     color: var(--verdigris-ink);
@@ -242,7 +254,8 @@
   dl,
   dd,
   figure,
-  ul {
+  ul,
+  form {
     margin: 0;
   }
 
@@ -261,7 +274,8 @@
   }
 
   code,
-  pre {
+  pre,
+  kbd {
     font-family: var(--font-mono);
   }
 
@@ -277,6 +291,7 @@
     inline-size: 100%;
     max-inline-size: var(--folio-max);
     flex: 1;
+    min-block-size: 0;
     margin-inline: auto;
     background-color: var(--sheet-ground);
     border: 1px solid var(--rule-strong);
@@ -303,9 +318,17 @@
     flex-shrink: 0;
   }
 
+  .folio-brand:hover {
+    color: var(--ink-primary);
+  }
+
+  .brand-emblem {
+    flex-shrink: 0;
+  }
+
   .brand-wordmark {
     font-family: var(--font-display);
-    font-size: 22px;
+    font-size: 22.5px;
     font-weight: 600;
     letter-spacing: -0.02em;
     line-height: 1;
@@ -386,8 +409,9 @@
   .agent-page-spread {
     flex: 1;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 396px;
+    grid-template-columns: minmax(0, 1fr) 400px;
     min-inline-size: 0;
+    min-block-size: 0;
   }
 
   .mermaid-page-spread {
@@ -405,18 +429,24 @@
     min-inline-size: 0;
   }
 
+  /* Rock-solid Specimen Mount: bottom bar stays pinned across all aspect ratios */
   .plate-mount {
     position: relative;
-    padding: clamp(18px, 2.4vw, 30px);
+    padding: clamp(18px, 2.1vw, 26px) clamp(18px, 2.3vw, 28px);
     background-color: var(--plate-vellum);
     border-inline-end: 1px solid var(--rule);
     display: flex;
     flex-direction: column;
-    justify-content: center;
+    min-block-size: 0;
   }
 
-  .mermaid-mount {
-    justify-content: center;
+  .workspace-stage,
+  .diagram-stage {
+    flex: 1;
+    inline-size: 100%;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
   }
 
   .plate-fiducial {
@@ -425,42 +455,35 @@
     block-size: 9px;
     pointer-events: none;
   }
-  .fid-tl { inset-block-start: 11px; inset-inline-start: 11px; border-block-start: 1px solid var(--rule-strong); border-inline-start: 1px solid var(--rule-strong); }
-  .fid-tr { inset-block-start: 11px; inset-inline-end: 11px; border-block-start: 1px solid var(--rule-strong); border-inline-end: 1px solid var(--rule-strong); }
-  .fid-bl { inset-block-end: 11px; inset-inline-start: 11px; border-block-end: 1px solid var(--rule-strong); border-inline-start: 1px solid var(--rule-strong); }
-  .fid-br { inset-block-end: 11px; inset-inline-end: 11px; border-block-end: 1px solid var(--rule-strong); border-inline-end: 1px solid var(--rule-strong); }
+  .fid-tl { inset-block-start: 10px; inset-inline-start: 10px; border-block-start: 1px solid var(--rule-strong); border-inline-start: 1px solid var(--rule-strong); }
+  .fid-tr { inset-block-start: 10px; inset-inline-end: 10px; border-block-start: 1px solid var(--rule-strong); border-inline-end: 1px solid var(--rule-strong); }
+  .fid-bl { inset-block-end: 10px; inset-inline-start: 10px; border-block-end: 1px solid var(--rule-strong); border-inline-start: 1px solid var(--rule-strong); }
+  .fid-br { inset-block-end: 10px; inset-inline-end: 10px; border-block-end: 1px solid var(--rule-strong); border-inline-end: 1px solid var(--rule-strong); }
 
+  /* Authored editorial vertical rhythm (no gaping space-between voids) */
   .folio-rail {
-    padding: clamp(22px, 2.6vw, 32px) clamp(20px, 2.4vw, 30px);
+    padding: clamp(20px, 2.4vw, 30px) clamp(20px, 2.3vw, 28px);
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
-    gap: 20px;
-  }
-
-  .subpanel-stack {
-    display: grid;
+    justify-content: center;
+    gap: clamp(16px, 2.1vh, 22px);
     min-block-size: 0;
-  }
-
-  .subpanel-stack > .subpanel {
-    grid-area: 1 / 1;
-    min-inline-size: 0;
   }
 
   /* Download Tab Full-Sheet Layout */
   .download-page-wrap {
     flex: 1;
-    padding: clamp(26px, 3.6vw, 44px) clamp(20px, 3.4vw, 48px);
+    padding: clamp(20px, 2.6vh, 34px) clamp(20px, 2.8vw, 38px);
     display: flex;
     flex-direction: column;
     justify-content: center;
-    gap: 26px;
+    gap: clamp(18px, 2.4vh, 24px);
     min-inline-size: 0;
+    min-block-size: 0;
   }
 
   .folio-colophon {
-    padding: 11px clamp(16px, 2.2vw, 28px);
+    padding: 10px clamp(16px, 2.2vw, 28px);
     border-block-start: 1px solid var(--rule);
     background-color: var(--taxonomy-warm);
     display: flex;
@@ -508,27 +531,40 @@
     background-color: var(--verdigris-wash);
   }
 
+  /* Copperplate Editorial Heading + Short Verdigris Specimen Rule (matches hero-*.svg) */
   .rail-heading {
     font-family: var(--font-display);
-    font-size: clamp(30px, 2.7vw, 38px);
+    font-size: clamp(29px, 2.55vw, 36px);
     font-weight: 560;
     line-height: 1.12;
     letter-spacing: -0.02em;
-    margin-block-end: 12px;
+    margin-block-end: 13px;
+  }
+
+  .rail-heading::after {
+    content: "";
+    display: block;
+    inline-size: 46px;
+    block-size: 1.5px;
+    margin-block-start: 10px;
+    background-color: var(--verdigris);
+    opacity: 0.88;
   }
 
   .rail-lead {
-    font-size: 14.5px;
-    line-height: 1.62;
+    font-size: 14.3px;
+    line-height: 1.6;
     color: var(--ink-secondary);
     max-inline-size: 60ch;
   }
 
   .rail-intro .rail-lead {
-    margin-block-end: 18px;
+    margin-block-end: 16px;
   }
 
+  /* Botanical Specimen Stamp Button with Inset Corner Fiducials */
   .stamp-btn {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -548,6 +584,26 @@
   .stamp-btn-primary {
     background-color: var(--verdigris);
     color: var(--verdigris-ink);
+    background-image:
+      linear-gradient(var(--verdigris-fiducial), var(--verdigris-fiducial)),
+      linear-gradient(var(--verdigris-fiducial), var(--verdigris-fiducial)),
+      linear-gradient(var(--verdigris-fiducial), var(--verdigris-fiducial)),
+      linear-gradient(var(--verdigris-fiducial), var(--verdigris-fiducial)),
+      linear-gradient(var(--verdigris-fiducial), var(--verdigris-fiducial)),
+      linear-gradient(var(--verdigris-fiducial), var(--verdigris-fiducial)),
+      linear-gradient(var(--verdigris-fiducial), var(--verdigris-fiducial)),
+      linear-gradient(var(--verdigris-fiducial), var(--verdigris-fiducial));
+    background-repeat: no-repeat;
+    background-size:
+      5px 1px, 1px 5px,
+      5px 1px, 1px 5px,
+      5px 1px, 1px 5px,
+      5px 1px, 1px 5px;
+    background-position:
+      4px 4px, 4px 4px,
+      calc(100% - 4px) 4px, calc(100% - 4px) 4px,
+      4px calc(100% - 4px), 4px calc(100% - 4px),
+      calc(100% - 4px) calc(100% - 4px), calc(100% - 4px) calc(100% - 4px);
   }
 
   .stamp-btn-primary:hover {
@@ -555,51 +611,103 @@
     color: var(--verdigris-ink);
   }
 
-  /* Mounted 2x Screenshot Fit-to-Viewport */
+  /* Mounted 2x Screenshot & Pure Vector Stage */
   .specimen-figure,
   .diagram-figure {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
+    flex: 1;
+    inline-size: 100%;
+    min-block-size: 0;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
     gap: 12px;
-    animation: plateSettle 220ms var(--ease-out);
+    @media (prefers-reduced-motion: no-preference) {
+      animation: plateSettle 200ms var(--ease-out);
+    }
   }
 
   @keyframes plateSettle {
-    from { opacity: 0.76; transform: translateY(2px); }
+    from { opacity: 0.78; transform: translateY(2px); }
     to { opacity: 1; transform: translateY(0); }
   }
 
-  .shot-box {
+  .stage-zoom-trigger {
+    position: relative;
     inline-size: 100%;
+    block-size: 100%;
+    min-block-size: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
     display: flex;
     justify-content: center;
     align-items: center;
+    cursor: zoom-in;
+  }
+
+  .zoom-pill {
+    position: absolute;
+    inset-block-end: 6px;
+    inset-inline-end: 6px;
+    inline-size: 26px;
+    block-size: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+    background-color: var(--sheet-ground);
+    color: var(--ink-muted);
+    opacity: 0.68;
+    transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+    pointer-events: none;
+  }
+
+  .stage-zoom-trigger:where(:hover, :focus-visible) .zoom-pill {
+    opacity: 1;
+    color: var(--ink-primary);
+    border-color: var(--verdigris);
+    background-color: var(--plate-vellum);
   }
 
   .specimen-shot {
     inline-size: auto;
+    block-size: auto;
     max-inline-size: 100%;
-    max-block-size: calc(100dvh - 250px);
+    max-block-size: min(100%, calc(100dvh - 238px));
     object-fit: contain;
     filter: var(--shot-drop);
   }
 
+  .diagram-box {
+    min-block-size: 280px;
+  }
+
+  .diagram-box img {
+    inline-size: auto;
+    block-size: auto;
+    max-inline-size: 100%;
+    max-block-size: min(100%, calc(100dvh - 238px));
+    object-fit: contain;
+  }
+
   .specimen-caption {
     inline-size: 100%;
-    padding-block-start: 11px;
+    min-block-size: 40px;
+    padding-block-start: 10px;
     border-block-start: 1px solid var(--rule);
+    display: flex;
+    align-items: center;
+    justify-content: center;
     font-size: 13px;
     color: var(--ink-muted);
     text-align: center;
   }
 
   .specimen-footer-bar {
-    display: flex;
     flex-wrap: wrap;
-    align-items: center;
     justify-content: space-between;
-    gap: 10px 16px;
+    gap: 8px 14px;
     text-align: start;
   }
 
@@ -615,6 +723,7 @@
     gap: 5px;
   }
 
+  /* Constant font-weight across states prevents horizontal chip jitter */
   .view-chip {
     flex: none;
     padding: 4px 10px;
@@ -624,7 +733,7 @@
     color: var(--ink-secondary);
     font-family: var(--font-sans);
     font-size: 12.2px;
-    font-weight: 540;
+    font-weight: 560;
     line-height: 1.3;
     cursor: pointer;
     transition: border-color 130ms ease, background-color 130ms ease, color 130ms ease;
@@ -640,7 +749,6 @@
     color: var(--verdigris-ink);
     background-color: var(--verdigris);
     border-color: var(--verdigris);
-    font-weight: 600;
   }
 
   /* 3-Platform Switcher inside Workspace Rail */
@@ -648,7 +756,7 @@
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 7px;
-    padding-block: 16px;
+    padding-block: 14px;
     border-block: 1px solid var(--rule);
   }
 
@@ -658,7 +766,7 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 2px;
-    padding: 9px 10px;
+    padding: 8px 10px;
     border: 1px solid var(--rule);
     border-radius: 4px;
     background-color: var(--plate-vellum);
@@ -703,23 +811,29 @@
     list-style: none;
     padding: 0;
     display: grid;
-    gap: 11px;
-    font-size: 13.6px;
-    line-height: 1.56;
+    gap: 10px;
+    font-size: 13.5px;
+    line-height: 1.54;
     color: var(--ink-secondary);
   }
 
   .rail-points strong {
     display: block;
     color: var(--ink-primary);
-    font-size: 13.8px;
+    font-size: 13.7px;
     font-weight: 620;
     margin-block-end: 1px;
   }
 
+  .agent-rail {
+    gap: clamp(18px, 2.4vh, 26px);
+  }
+
   .agent-points {
-    margin-block-start: 16px;
-    gap: 14px;
+    margin-block-start: 14px;
+    padding-block-end: 18px;
+    border-block-end: 1px solid var(--rule);
+    gap: 12px;
   }
 
   /* Mermaid Tab Vector Stage & Unified 22-Type Interactive Catalog */
@@ -733,14 +847,14 @@
   .inline-tablist [role="tab"] {
     position: relative;
     flex: none;
-    min-block-size: 30px;
-    padding: 4px 12px;
+    min-block-size: 29px;
+    padding: 4px 11px;
     border: 1px solid var(--rule);
     border-radius: 4px;
     background-color: var(--sheet-ground);
     color: var(--ink-secondary);
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: 11.8px;
     cursor: pointer;
     white-space: nowrap;
   }
@@ -763,36 +877,14 @@
     border-block-end: 2px solid var(--verdigris);
   }
 
-  .diagram-stage {
-    inline-size: 100%;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-  }
-
-  .diagram-box {
-    inline-size: 100%;
-    min-block-size: 340px;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-  }
-
-  .diagram-box img {
-    inline-size: auto;
-    max-inline-size: 100%;
-    max-block-size: calc(100dvh - 250px);
-    object-fit: contain;
-  }
-
   .mermaid-rail {
-    gap: 14px;
+    gap: 13px;
   }
 
   .taxonomy-catalog {
     display: grid;
-    gap: 11px;
-    padding-block: 14px;
+    gap: 10px;
+    padding-block: 13px;
     border-block: 1px solid var(--rule);
   }
 
@@ -800,10 +892,10 @@
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    font-size: 13px;
+    font-size: 12.8px;
     font-weight: 620;
     color: var(--ink-primary);
-    margin-block-end: 5px;
+    margin-block-end: 4px;
   }
 
   .cat-num {
@@ -827,6 +919,7 @@
     color: var(--ink-secondary);
     font-family: var(--font-mono);
     font-size: 11.4px;
+    font-weight: 500;
     line-height: 1.35;
     cursor: pointer;
     transition: border-color 130ms ease, background-color 130ms ease, color 130ms ease;
@@ -842,12 +935,11 @@
     color: var(--verdigris-ink);
     background-color: var(--verdigris);
     border-color: var(--verdigris);
-    font-weight: 600;
   }
 
   .rail-footnote {
-    font-size: 13.2px;
-    line-height: 1.58;
+    font-size: 13px;
+    line-height: 1.56;
     color: var(--ink-muted);
   }
 
@@ -864,7 +956,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 8px 12px;
+    padding: 7px 11px;
     border-block-end: 1px solid var(--rule);
     background-color: var(--taxonomy-warm);
   }
@@ -883,14 +975,14 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-block-size: 27px;
-    padding: 2px 9px;
+    min-block-size: 26px;
+    padding: 2px 8.5px;
     border: 1px solid var(--rule-strong);
     border-radius: 4px;
     background-color: var(--plate-vellum);
     color: var(--ink-secondary);
     font-family: var(--font-mono);
-    font-size: 11.5px;
+    font-size: 11.3px;
     cursor: pointer;
     flex-shrink: 0;
   }
@@ -906,21 +998,47 @@
     background-color: var(--verdigris-wash);
   }
 
-  /* Download Tab 3-Column Dispatch Ledger */
+  /* Download Tab Header with Copperplate Botanical Engraving Vignette */
   .download-banner-head {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
     justify-content: space-between;
-    gap: 16px 28px;
+    gap: 14px 24px;
+  }
+
+  .download-banner-copy {
+    flex: 1 1 420px;
+    min-inline-size: 0;
+  }
+
+  .download-banner-aside {
+    display: flex;
+    align-items: flex-end;
+    gap: 18px;
+    flex-shrink: 0;
+  }
+
+  .herbarium-plate-vignette {
+    inline-size: 154px;
+    block-size: 113px;
+    flex-shrink: 0;
+    opacity: 0.92;
+    pointer-events: none;
+  }
+
+  .herbarium-plate-vignette img {
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: contain;
   }
 
   .release-stamp-box {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 14px;
-    font-size: 13.5px;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    font-size: 13.2px;
   }
 
   .release-tag-chip {
@@ -940,7 +1058,9 @@
     color: var(--verdigris);
   }
 
+  /* 3-Column Dispatch Ledger with Specimen Plate Fiducials */
   .dispatch-ledger {
+    position: relative;
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     border: 1px solid var(--rule-strong);
@@ -948,11 +1068,11 @@
   }
 
   .dispatch-column {
-    padding: 24px 22px 22px;
+    padding: 22px 20px 20px;
     display: grid;
     grid-template-rows: subgrid;
     grid-row: span 3;
-    gap: 14px;
+    gap: 13px;
   }
 
   .dispatch-column:not(:last-child) {
@@ -972,13 +1092,13 @@
   .dispatch-top {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 7px;
   }
 
   .dispatch-foot {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
   }
 
   .dispatch-col-head {
@@ -990,7 +1110,7 @@
 
   .dispatch-column h3 {
     font-family: var(--font-display);
-    font-size: 26px;
+    font-size: 25px;
     font-weight: 600;
   }
 
@@ -1012,13 +1132,13 @@
 
   .dispatch-req {
     font-family: var(--font-mono);
-    font-size: 11.8px;
+    font-size: 11.6px;
     color: var(--ink-muted);
   }
 
   .dispatch-desc {
-    font-size: 13.8px;
-    line-height: 1.58;
+    font-size: 13.6px;
+    line-height: 1.56;
     color: var(--ink-secondary);
   }
 
@@ -1037,7 +1157,7 @@
     background-color: var(--sheet-ground);
     color: var(--ink-secondary);
     font-family: var(--font-mono);
-    font-size: 11.8px;
+    font-size: 11.6px;
     text-decoration: none;
   }
 
@@ -1046,13 +1166,14 @@
     border-color: var(--rule-strong);
   }
 
+  /* Zero silent truncation on shell commands: clean argument-boundary wrap */
   .cmd-snippet {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     min-inline-size: 0;
-    padding: 5px 8px 5px 10px;
+    padding: 5.5px 8px 5.5px 10px;
     border: 1px solid var(--rule);
     border-radius: 4px;
     background-color: var(--code-slip);
@@ -1061,16 +1182,16 @@
   .cmd-snippet code {
     flex: 1;
     min-inline-size: 0;
-    font-size: 11.3px;
+    font-size: 11.1px;
+    line-height: 1.42;
     color: var(--ink-secondary);
-    overflow-x: auto;
-    white-space: nowrap;
-    scrollbar-width: none;
+    white-space: normal;
+    overflow-wrap: break-word;
   }
 
   .dispatch-note {
-    font-size: 12.2px;
-    line-height: 1.52;
+    font-size: 12.1px;
+    line-height: 1.5;
     color: var(--ink-muted);
   }
 
@@ -1083,6 +1204,92 @@
     padding: 0;
     font-family: var(--font-mono);
     font-size: 12px;
+  }
+
+  /* Native Top-Layer Specimen Lightbox (<dialog>) */
+  .specimen-lightbox {
+    padding: 12px;
+    border: 0;
+    background: transparent;
+    color: var(--ink-primary);
+    inline-size: min(94vw, 1520px);
+    max-inline-size: 94vw;
+    max-block-size: 92dvh;
+    margin: auto;
+  }
+
+  .specimen-lightbox:modal {
+    overscroll-behavior: contain;
+  }
+
+  .specimen-lightbox::backdrop {
+    background-color: rgba(12, 16, 14, 0.72);
+    backdrop-filter: blur(3px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .specimen-lightbox[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .lightbox-sheet {
+    position: relative;
+    padding: 14px 18px 18px;
+    border: 1px solid var(--rule-strong);
+    border-radius: 4px;
+    background-color: var(--sheet-ground);
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 12px;
+    min-block-size: 0;
+    max-block-size: calc(92dvh - 24px);
+  }
+
+  .lightbox-bar {
+    padding-block-end: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    border-block-end: 1px solid var(--rule);
+  }
+
+  .lightbox-title {
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    font-weight: 560;
+    color: var(--ink-secondary);
+    text-wrap: pretty;
+  }
+
+  .lightbox-close-btn kbd {
+    padding: 1px 5px;
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    background-color: var(--sheet-ground);
+    font-size: 10.5px;
+    color: var(--ink-muted);
+  }
+
+  .lightbox-stage {
+    padding: clamp(16px, 2.2vw, 28px);
+    background-color: var(--plate-vellum);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: auto;
+    min-block-size: 0;
+  }
+
+  .lightbox-media {
+    inline-size: auto;
+    block-size: auto;
+    max-inline-size: 100%;
+    max-block-size: calc(92dvh - 104px);
+    object-fit: contain;
+    filter: var(--shot-drop);
   }
 }
 
@@ -1145,10 +1352,19 @@
     }
     .folio-rail {
       order: 1;
+      justify-content: flex-start;
+    }
+    .specimen-figure,
+    .diagram-figure {
+      display: flex;
+      flex-direction: column;
     }
     .specimen-shot,
     .diagram-box img {
       max-block-size: none;
+    }
+    .release-stamp-box {
+      align-items: flex-start;
     }
   }
 
@@ -1164,6 +1380,9 @@
     .dispatch-column:not(:last-child) {
       border-inline-end: 0;
       border-block-end: 1px solid var(--rule);
+    }
+    .herbarium-plate-vignette {
+      display: none;
     }
   }
 
@@ -1208,15 +1427,13 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .specimen-figure,
-    .diagram-figure,
     .stamp-btn,
     .utility-btn,
     .plate-tab,
     .catalog-chip,
     .view-chip,
-    .folio-page-tab {
-      animation: none !important;
+    .folio-page-tab,
+    .zoom-pill {
       transition: none !important;
     }
   }
@@ -1225,13 +1442,19 @@
     .folio-shell,
     .dispatch-ledger,
     .plate-tab,
-    .specimen-code-slip {
+    .specimen-code-slip,
+    .lightbox-sheet {
       border: 1px solid CanvasText;
     }
     .folio-page-tab[aria-selected="true"]::after,
     .plate-tab[aria-selected="true"]::after,
     .inline-tablist [role="tab"][aria-selected="true"]::after {
       border-block-end: 3px solid Highlight;
+    }
+    .view-chip[aria-selected="true"],
+    .catalog-chip[aria-selected="true"] {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
     }
   }
 }
