@@ -1,4 +1,5 @@
 /* Hortus Product Homepage — Tabbed Single-Viewport Herbarium Folio
+ * Typographic & hairline editorial controls (zero redundant button boxes)
  * Zero-build native CSS · Self-hosted EB Garamond (SIL OFL 1.1) + Songti CJK
  */
 
@@ -27,52 +28,64 @@
     color-scheme: light dark;
 
     --paper-outer-light: #EFECE3;
-    --paper-outer-dark: #0C100E;
+    --paper-outer-dark: #0E0F11;
 
     --sheet-ground-light: #F6F4ED;
-    --sheet-ground-dark: #111614;
+    --sheet-ground-dark: #151618;
 
     --plate-vellum-light: #FAF9F4;
-    --plate-vellum-dark: #151C19;
+    --plate-vellum-dark: #191B1E;
 
     --taxonomy-warm-light: #EDEAE0;
-    --taxonomy-warm-dark: #18211D;
+    --taxonomy-warm-dark: #121315;
 
     --code-slip-light: #F2EFE6;
-    --code-slip-dark: #0F1512;
+    --code-slip-dark: #111214;
 
     --ink-primary-light: #141B17;
-    --ink-primary-dark: #ECEFE9;
+    --ink-primary-dark: #EAE9E4;
 
     --ink-secondary-light: #38443D;
-    --ink-secondary-dark: #BAC5BD;
+    --ink-secondary-dark: #B5B4AE;
 
     --ink-muted-light: #526058;
-    --ink-muted-dark: #8E9C93;
+    --ink-muted-dark: #8A8A84;
 
-    --rule-hairline-light: rgba(20, 30, 24, 0.17);
-    --rule-hairline-dark: rgba(226, 236, 229, 0.16);
+    --rule-hairline-light: rgba(20, 30, 24, 0.16);
+    --rule-hairline-dark: rgba(234, 233, 228, 0.11);
 
     --rule-strong-light: rgba(20, 30, 24, 0.34);
-    --rule-strong-dark: rgba(226, 236, 229, 0.34);
+    --rule-strong-dark: rgba(234, 233, 228, 0.21);
 
     --verdigris-light: #21513B;
-    --verdigris-dark: #7FC29D;
+    --verdigris-dark: #8BB59E;
 
     --verdigris-hover-light: #183E2C;
-    --verdigris-hover-dark: #96D1B0;
+    --verdigris-hover-dark: #A1C6B2;
 
     --verdigris-ink-light: #FAF9F4;
-    --verdigris-ink-dark: #0E1914;
+    --verdigris-ink-dark: #0E1512;
+
+    --cta-bg-light: #21513B;
+    --cta-bg-dark: #234B37;
+
+    --cta-bg-hover-light: #183E2C;
+    --cta-bg-hover-dark: #2B5B43;
+
+    --cta-ink-light: #FAF9F4;
+    --cta-ink-dark: #F2F1EC;
+
+    --cta-border-light: transparent;
+    --cta-border-dark: rgba(139, 181, 158, 0.32);
 
     --verdigris-fiducial-light: rgba(250, 249, 244, 0.46);
-    --verdigris-fiducial-dark: rgba(14, 25, 20, 0.44);
+    --verdigris-fiducial-dark: rgba(242, 241, 236, 0.34);
 
-    --verdigris-wash-light: rgba(33, 81, 59, 0.09);
-    --verdigris-wash-dark: rgba(127, 194, 157, 0.13);
+    --verdigris-wash-light: rgba(33, 81, 59, 0.08);
+    --verdigris-wash-dark: rgba(139, 181, 158, 0.10);
 
     --shot-drop-light: drop-shadow(0 12px 26px rgba(16, 26, 20, 0.10));
-    --shot-drop-dark: drop-shadow(0 16px 32px rgba(0, 0, 0, 0.45));
+    --shot-drop-dark: drop-shadow(0 18px 36px rgba(0, 0, 0, 0.52));
 
     --paper-outer: var(--paper-outer-light);
     --sheet-ground: var(--sheet-ground-light);
@@ -87,6 +100,10 @@
     --verdigris: var(--verdigris-light);
     --verdigris-hover: var(--verdigris-hover-light);
     --verdigris-ink: var(--verdigris-ink-light);
+    --cta-bg: var(--cta-bg-light);
+    --cta-bg-hover: var(--cta-bg-hover-light);
+    --cta-ink: var(--cta-ink-light);
+    --cta-border: var(--cta-border-light);
     --verdigris-fiducial: var(--verdigris-fiducial-light);
     --verdigris-wash: var(--verdigris-wash-light);
     --shot-drop: var(--shot-drop-light);
@@ -120,11 +137,15 @@
       --verdigris: var(--verdigris-dark);
       --verdigris-hover: var(--verdigris-hover-dark);
       --verdigris-ink: var(--verdigris-ink-dark);
+      --cta-bg: var(--cta-bg-dark);
+      --cta-bg-hover: var(--cta-bg-hover-dark);
+      --cta-ink: var(--cta-ink-dark);
+      --cta-border: var(--cta-border-dark);
       --verdigris-fiducial: var(--verdigris-fiducial-dark);
       --verdigris-wash: var(--verdigris-wash-dark);
       --shot-drop: var(--shot-drop-dark);
-      --scroll-thumb: #596860;
-      --scroll-track: #121815;
+      --scroll-thumb: #585A5E;
+      --scroll-track: #141517;
     }
   }
 
@@ -143,10 +164,14 @@
       --verdigris: light-dark(var(--verdigris-light), var(--verdigris-dark));
       --verdigris-hover: light-dark(var(--verdigris-hover-light), var(--verdigris-hover-dark));
       --verdigris-ink: light-dark(var(--verdigris-ink-light), var(--verdigris-ink-dark));
+      --cta-bg: light-dark(var(--cta-bg-light), var(--cta-bg-dark));
+      --cta-bg-hover: light-dark(var(--cta-bg-hover-light), var(--cta-bg-hover-dark));
+      --cta-ink: light-dark(var(--cta-ink-light), var(--cta-ink-dark));
+      --cta-border: light-dark(var(--cta-border-light), var(--cta-border-dark));
       --verdigris-fiducial: light-dark(var(--verdigris-fiducial-light), var(--verdigris-fiducial-dark));
       --verdigris-wash: light-dark(var(--verdigris-wash-light), var(--verdigris-wash-dark));
-      --scroll-thumb: light-dark(#7B877F, #596860);
-      --scroll-track: light-dark(#E8E5DC, #121815);
+      --scroll-thumb: light-dark(#7B877F, #585A5E);
+      --scroll-track: light-dark(#E8E5DC, #141517);
     }
   }
 
@@ -282,6 +307,7 @@
   :where(a, button, input, [tabindex="0"]):focus-visible {
     outline: 2px solid var(--verdigris);
     outline-offset: 2px;
+    border-radius: 2px;
   }
 }
 
@@ -300,11 +326,12 @@
   }
 
   .folio-topbar {
-    padding: 9px clamp(16px, 2vw, 26px);
+    padding: 0 clamp(16px, 2vw, 26px);
+    min-block-size: 50px;
     display: flex;
-    align-items: center;
+    align-items: stretch;
     justify-content: space-between;
-    gap: 12px;
+    gap: 16px;
     background-color: var(--taxonomy-warm);
     border-block-end: 1px solid var(--rule);
   }
@@ -334,11 +361,11 @@
     line-height: 1;
   }
 
-  /* Primary Top-Level Page Tablist */
+  /* Borderless Typographic Page Tablist */
   .folio-page-tabs {
     display: flex;
-    align-items: center;
-    gap: 5px;
+    align-items: stretch;
+    gap: 22px;
     overflow-x: auto;
     scrollbar-width: none;
   }
@@ -352,42 +379,37 @@
     flex: none;
     display: inline-flex;
     align-items: center;
-    min-block-size: 34px;
-    padding: 6px 16px;
-    border: 1px solid transparent;
-    border-radius: 4px;
+    padding: 0 2px;
+    border: 0;
     background: transparent;
-    color: var(--ink-secondary);
+    color: var(--ink-muted);
     font-family: var(--font-sans);
     font-size: 13.8px;
     font-weight: 560;
     cursor: pointer;
     white-space: nowrap;
-    transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+    transition: color 140ms ease;
   }
 
   .folio-page-tab:hover {
     color: var(--ink-primary);
-    background-color: var(--verdigris-wash);
   }
 
   .folio-page-tab[aria-selected="true"] {
     color: var(--ink-primary);
-    background-color: var(--plate-vellum);
-    border-color: var(--rule);
   }
 
   .folio-page-tab[aria-selected="true"]::after {
     content: "";
     position: absolute;
-    inset: auto 8px -1px;
+    inset: auto 0 0;
     border-block-end: 2px solid var(--verdigris);
   }
 
   .folio-utilities {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 2px;
     flex-shrink: 0;
   }
 
@@ -460,7 +482,7 @@
   .fid-bl { inset-block-end: 10px; inset-inline-start: 10px; border-block-end: 1px solid var(--rule-strong); border-inline-start: 1px solid var(--rule-strong); }
   .fid-br { inset-block-end: 10px; inset-inline-end: 10px; border-block-end: 1px solid var(--rule-strong); border-inline-end: 1px solid var(--rule-strong); }
 
-  /* Authored editorial vertical rhythm (no gaping space-between voids) */
+  /* Authored editorial vertical rhythm */
   .folio-rail {
     padding: clamp(20px, 2.4vw, 30px) clamp(20px, 2.3vw, 28px);
     display: flex;
@@ -496,27 +518,36 @@
 }
 
 @layer components {
+  /* Borderless Quiet Top-Right Utilities */
   .utility-btn {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
+    gap: 5px;
     min-block-size: 30px;
-    padding: 0 10px;
-    border: 1px solid var(--rule);
-    border-radius: 4px;
-    background-color: var(--plate-vellum);
-    color: var(--ink-secondary);
+    padding: 0 9px;
+    border: 0;
+    background: transparent;
+    color: var(--ink-muted);
     font-family: var(--font-mono);
     font-size: 11.8px;
-    font-weight: 550;
+    font-weight: 540;
     text-decoration: none;
     cursor: pointer;
-    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+    transition: color 140ms ease;
+  }
+
+  .folio-utilities > :not(:last-child)::after {
+    content: "";
+    position: absolute;
+    inset-inline-end: 0;
+    inset-block: 9px;
+    border-inline-end: 1px solid var(--rule);
   }
 
   .utility-icon-btn {
-    inline-size: 30px;
+    inline-size: 32px;
     padding: 0;
   }
 
@@ -527,11 +558,9 @@
 
   .utility-btn:hover {
     color: var(--ink-primary);
-    border-color: var(--rule-strong);
-    background-color: var(--verdigris-wash);
   }
 
-  /* Copperplate Editorial Heading + Short Verdigris Specimen Rule (matches hero-*.svg) */
+  /* Copperplate Editorial Heading + Short Verdigris Specimen Rule */
   .rail-heading {
     font-family: var(--font-display);
     font-size: clamp(29px, 2.55vw, 36px);
@@ -562,7 +591,7 @@
     margin-block-end: 16px;
   }
 
-  /* Botanical Specimen Stamp Button with Inset Corner Fiducials */
+  /* Primary Action Button (The sole rectangular button on the page) */
   .stamp-btn {
     position: relative;
     display: inline-flex;
@@ -571,19 +600,20 @@
     inline-size: 100%;
     min-block-size: 42px;
     padding: 9px 18px;
-    border-radius: 4px;
+    border-radius: 3px;
     border: 1px solid transparent;
     font-family: var(--font-sans);
-    font-size: 14px;
-    font-weight: 600;
+    font-size: 13.8px;
+    font-weight: 590;
     text-decoration: none;
     cursor: pointer;
-    transition: background-color 150ms ease;
+    transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
   }
 
   .stamp-btn-primary {
-    background-color: var(--verdigris);
-    color: var(--verdigris-ink);
+    background-color: var(--cta-bg);
+    border-color: var(--cta-border);
+    color: var(--cta-ink);
     background-image:
       linear-gradient(var(--verdigris-fiducial), var(--verdigris-fiducial)),
       linear-gradient(var(--verdigris-fiducial), var(--verdigris-fiducial)),
@@ -607,8 +637,22 @@
   }
 
   .stamp-btn-primary:hover {
-    background-color: var(--verdigris-hover);
-    color: var(--verdigris-ink);
+    background-color: var(--cta-bg-hover);
+    color: var(--cta-ink);
+  }
+
+  /* On Download page, non-recommended platforms step back to quiet hairline links */
+  .dispatch-ledger:has(.dispatch-column[data-recommended="true"]) .dispatch-column:not([data-recommended="true"]) .stamp-btn-primary {
+    background-color: transparent;
+    background-image: none;
+    border-color: var(--rule-strong);
+    color: var(--ink-primary);
+  }
+
+  .dispatch-ledger:has(.dispatch-column[data-recommended="true"]) .dispatch-column:not([data-recommended="true"]) .stamp-btn-primary:hover {
+    background-color: var(--verdigris-wash);
+    border-color: var(--verdigris);
+    color: var(--ink-primary);
   }
 
   /* Mounted 2x Screenshot & Pure Vector Stage */
@@ -643,31 +687,6 @@
     justify-content: center;
     align-items: center;
     cursor: zoom-in;
-  }
-
-  .zoom-pill {
-    position: absolute;
-    inset-block-end: 6px;
-    inset-inline-end: 6px;
-    inline-size: 26px;
-    block-size: 26px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid var(--rule);
-    border-radius: 4px;
-    background-color: var(--sheet-ground);
-    color: var(--ink-muted);
-    opacity: 0.68;
-    transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease, background-color 140ms ease;
-    pointer-events: none;
-  }
-
-  .stage-zoom-trigger:where(:hover, :focus-visible) .zoom-pill {
-    opacity: 1;
-    color: var(--ink-primary);
-    border-color: var(--verdigris);
-    background-color: var(--plate-vellum);
   }
 
   .specimen-shot {
@@ -707,7 +726,7 @@
   .specimen-footer-bar {
     flex-wrap: wrap;
     justify-content: space-between;
-    gap: 8px 14px;
+    gap: 8px 16px;
     text-align: start;
   }
 
@@ -716,47 +735,48 @@
     color: var(--ink-muted);
   }
 
+  /* Borderless Typographic View Switcher (Standard · Split panes · Sidebar split · Single file) */
   .view-tablist {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 5px;
+    gap: 14px;
   }
 
-  /* Constant font-weight across states prevents horizontal chip jitter */
   .view-chip {
+    position: relative;
     flex: none;
-    padding: 4px 10px;
-    border: 1px solid var(--rule);
-    border-radius: 3px;
-    background-color: var(--sheet-ground);
-    color: var(--ink-secondary);
+    padding: 3px 0;
+    border: 0;
+    background: transparent;
+    color: var(--ink-muted);
     font-family: var(--font-sans);
-    font-size: 12.2px;
-    font-weight: 560;
-    line-height: 1.3;
+    font-size: 12.6px;
+    font-weight: 550;
+    line-height: 1.35;
     cursor: pointer;
-    transition: border-color 130ms ease, background-color 130ms ease, color 130ms ease;
+    transition: color 130ms ease;
   }
 
   .view-chip:hover {
     color: var(--ink-primary);
-    border-color: var(--rule-strong);
-    background-color: var(--verdigris-wash);
   }
 
   .view-chip[aria-selected="true"] {
-    color: var(--verdigris-ink);
-    background-color: var(--verdigris);
-    border-color: var(--verdigris);
+    color: var(--verdigris);
   }
 
-  /* 3-Platform Switcher inside Workspace Rail */
+  .view-chip[aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 -1px;
+    border-block-end: 1.5px solid var(--verdigris);
+  }
+
+  /* Open Hairline 3-Platform Ledger inside Workspace Rail (Zero Card Boxes) */
   .plate-tablist {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 7px;
-    padding-block: 14px;
     border-block: 1px solid var(--rule);
   }
 
@@ -766,37 +786,45 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 2px;
-    padding: 8px 10px;
-    border: 1px solid var(--rule);
-    border-radius: 4px;
-    background-color: var(--plate-vellum);
-    color: var(--ink-secondary);
+    padding: 11px 12px;
+    border: 0;
+    background: transparent;
+    color: var(--ink-muted);
     font: inherit;
     text-align: start;
     cursor: pointer;
-    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+    transition: color 140ms ease;
+  }
+
+  .plate-tab:first-child {
+    padding-inline-start: 2px;
+  }
+
+  .plate-tab:not(:last-child) {
+    border-inline-end: 1px solid var(--rule);
   }
 
   .plate-tab:hover {
-    border-color: var(--rule-strong);
     color: var(--ink-primary);
   }
 
   .plate-tab[aria-selected="true"] {
-    border-color: var(--verdigris);
-    background-color: var(--verdigris-wash);
     color: var(--ink-primary);
+  }
+
+  .plate-tab[aria-selected="true"] .plate-tab-meta {
+    color: var(--verdigris);
   }
 
   .plate-tab[aria-selected="true"]::after {
     content: "";
     position: absolute;
-    inset: auto 8px -1px;
+    inset: auto 0 -1px;
     border-block-end: 2px solid var(--verdigris);
   }
 
   .plate-tab-name {
-    font-size: 13.5px;
+    font-size: 13.6px;
     font-weight: 600;
   }
 
@@ -804,6 +832,7 @@
     font-family: var(--font-mono);
     font-size: 11px;
     color: var(--ink-muted);
+    transition: color 140ms ease;
   }
 
   /* Clean Factual Bullet Points */
@@ -836,63 +865,67 @@
     gap: 12px;
   }
 
-  /* Mermaid Tab Vector Stage & Unified 22-Type Interactive Catalog */
+  /* Borderless Inline Tabs inside Agent Code Slip */
   .inline-tablist {
     display: flex;
-    align-items: center;
-    gap: 5px;
+    align-items: stretch;
+    gap: 16px;
     overflow-x: auto;
   }
 
   .inline-tablist [role="tab"] {
     position: relative;
     flex: none;
-    min-block-size: 29px;
-    padding: 4px 11px;
-    border: 1px solid var(--rule);
-    border-radius: 4px;
-    background-color: var(--sheet-ground);
-    color: var(--ink-secondary);
+    padding: 2px 0;
+    border: 0;
+    background: transparent;
+    color: var(--ink-muted);
     font-family: var(--font-mono);
     font-size: 11.8px;
+    font-weight: 540;
     cursor: pointer;
     white-space: nowrap;
+    transition: color 130ms ease;
   }
 
   .inline-tablist [role="tab"]:hover {
     color: var(--ink-primary);
-    border-color: var(--rule-strong);
   }
 
   .inline-tablist [role="tab"][aria-selected="true"] {
     color: var(--ink-primary);
-    border-color: var(--verdigris);
-    background-color: var(--verdigris-wash);
   }
 
   .inline-tablist [role="tab"][aria-selected="true"]::after {
     content: "";
     position: absolute;
-    inset: auto 8px -1px;
+    inset: auto 0 -9px;
     border-block-end: 2px solid var(--verdigris);
   }
 
+  /* Mermaid Tab: Pure Typographic Botanical Flora Index (Zero Chiclet Boxes) */
   .mermaid-rail {
-    gap: 13px;
+    gap: 14px;
   }
 
   .taxonomy-catalog {
     display: grid;
-    gap: 10px;
-    padding-block: 13px;
     border-block: 1px solid var(--rule);
+  }
+
+  .catalog-row {
+    padding-block: 9px;
+  }
+
+  .catalog-row:not(:last-child) {
+    border-block-end: 1px solid var(--rule);
   }
 
   .catalog-group-head {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    font-size: 12.8px;
+    font-size: 12.4px;
     font-weight: 620;
     color: var(--ink-primary);
     margin-block-end: 4px;
@@ -900,41 +933,44 @@
 
   .cat-num {
     font-family: var(--font-mono);
-    font-size: 11.2px;
-    color: var(--verdigris);
+    font-size: 11px;
+    color: var(--ink-muted);
   }
 
   .catalog-chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 3px 13px;
   }
 
   .catalog-chip {
+    position: relative;
     flex: none;
-    padding: 3.5px 8.5px;
-    border: 1px solid var(--rule);
-    border-radius: 3px;
-    background-color: var(--plate-vellum);
+    padding: 2px 0;
+    border: 0;
+    background: transparent;
     color: var(--ink-secondary);
     font-family: var(--font-mono);
-    font-size: 11.4px;
+    font-size: 11.7px;
     font-weight: 500;
-    line-height: 1.35;
+    line-height: 1.4;
     cursor: pointer;
-    transition: border-color 130ms ease, background-color 130ms ease, color 130ms ease;
+    transition: color 130ms ease;
   }
 
   .catalog-chip:hover {
     color: var(--ink-primary);
-    border-color: var(--rule-strong);
-    background-color: var(--verdigris-wash);
   }
 
   .catalog-chip[aria-selected="true"] {
-    color: var(--verdigris-ink);
-    background-color: var(--verdigris);
-    border-color: var(--verdigris);
+    color: var(--verdigris);
+  }
+
+  .catalog-chip[aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    border-block-end: 1.5px solid var(--verdigris);
   }
 
   .rail-footnote {
@@ -943,20 +979,18 @@
     color: var(--ink-muted);
   }
 
-  /* Agent Code Slip */
+  /* Agent Code Slip (Single Clean Hairline Sheet, Zero Nested Button Boxes) */
   .specimen-code-slip {
     border: 1px solid var(--rule);
-    border-radius: 4px;
     background-color: var(--code-slip);
-    overflow: hidden;
   }
 
   .code-slip-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 7px 11px;
+    gap: 12px;
+    padding: 8px 14px;
     border-block-end: 1px solid var(--rule);
     background-color: var(--taxonomy-warm);
   }
@@ -971,31 +1005,34 @@
     tab-size: 2;
   }
 
+  /* Borderless Typographic Copy Trigger */
   .copy-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-block-size: 26px;
-    padding: 2px 8.5px;
-    border: 1px solid var(--rule-strong);
-    border-radius: 4px;
-    background-color: var(--plate-vellum);
-    color: var(--ink-secondary);
+    padding: 3px 0;
+    border: 0;
+    background: transparent;
+    color: var(--verdigris);
     font-family: var(--font-mono);
     font-size: 11.3px;
+    font-weight: 540;
     cursor: pointer;
     flex-shrink: 0;
+    text-decoration: underline;
+    text-decoration-color: transparent;
+    text-underline-offset: 3px;
+    transition: color 130ms ease, text-decoration-color 130ms ease;
   }
 
   .copy-btn:hover {
-    color: var(--ink-primary);
-    border-color: var(--verdigris);
+    color: var(--verdigris-hover);
+    text-decoration-color: currentColor;
   }
 
   .copy-btn[data-copied="true"] {
-    color: var(--verdigris);
-    border-color: var(--verdigris);
-    background-color: var(--verdigris-wash);
+    color: var(--ink-primary);
+    text-decoration: none;
   }
 
   /* Download Tab Header with Copperplate Botanical Engraving Vignette */
@@ -1037,28 +1074,25 @@
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: 8px;
-    font-size: 13.2px;
+    gap: 5px;
+    font-size: 13px;
   }
 
   .release-tag-chip {
     display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 5px 12px;
-    border: 1px solid var(--rule-strong);
-    border-radius: 4px;
-    background-color: var(--plate-vellum);
+    align-items: baseline;
+    gap: 6px;
     font-family: var(--font-mono);
-    font-size: 12px;
-    color: var(--ink-secondary);
+    font-size: 12.2px;
+    color: var(--ink-muted);
   }
 
   .release-tag-chip strong {
     color: var(--verdigris);
+    font-weight: 600;
   }
 
-  /* 3-Column Dispatch Ledger with Specimen Plate Fiducials */
+  /* 3-Column Dispatch Ledger (Open Hairline Columns, No Shaded Column Box) */
   .dispatch-ledger {
     position: relative;
     display: grid;
@@ -1068,19 +1102,16 @@
   }
 
   .dispatch-column {
-    padding: 22px 20px 20px;
+    position: relative;
+    padding: 24px 22px 22px;
     display: grid;
     grid-template-rows: subgrid;
     grid-row: span 3;
-    gap: 13px;
+    gap: 14px;
   }
 
   .dispatch-column:not(:last-child) {
     border-inline-end: 1px solid var(--rule);
-  }
-
-  .dispatch-column[data-recommended="true"] {
-    background-color: var(--verdigris-wash);
   }
 
   .dispatch-top,
@@ -1098,12 +1129,12 @@
   .dispatch-foot {
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 10px;
   }
 
   .dispatch-col-head {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
     gap: 8px;
   }
@@ -1114,16 +1145,23 @@
     font-weight: 600;
   }
 
+  /* Borderless Typographic Detected-OS Indicator */
   .rec-stamp {
     display: none;
-    padding: 2px 8px;
-    border: 1px solid var(--verdigris);
-    border-radius: 3px;
+    align-items: center;
+    gap: 5px;
     font-family: var(--font-mono);
-    font-size: 11px;
-    font-weight: 600;
+    font-size: 11.2px;
+    font-weight: 560;
     color: var(--verdigris);
-    background-color: var(--plate-vellum);
+  }
+
+  .rec-stamp::before {
+    content: "";
+    inline-size: 5px;
+    block-size: 5px;
+    border-radius: 50%;
+    background-color: currentColor;
   }
 
   .dispatch-column[data-recommended="true"] .rec-stamp {
@@ -1142,48 +1180,54 @@
     color: var(--ink-secondary);
   }
 
+  /* Borderless Inline Package Links separated by middle dots */
   .dispatch-sublinks {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    align-items: center;
+    gap: 4px 0;
   }
 
   .dispatch-sublinks a {
     display: inline-flex;
     align-items: center;
-    padding: 3px 9px;
-    border: 1px solid var(--rule);
-    border-radius: 4px;
-    background-color: var(--sheet-ground);
-    color: var(--ink-secondary);
+    color: var(--verdigris);
     font-family: var(--font-mono);
-    font-size: 11.6px;
+    font-size: 11.8px;
     text-decoration: none;
+    text-underline-offset: 3px;
+    transition: color 130ms ease;
   }
 
   .dispatch-sublinks a:hover {
-    color: var(--ink-primary);
-    border-color: var(--rule-strong);
+    color: var(--verdigris-hover);
+    text-decoration: underline;
   }
 
-  /* Zero silent truncation on shell commands: clean argument-boundary wrap */
+  .dispatch-sublinks a:not(:last-child)::after {
+    content: "·";
+    display: inline-block;
+    margin-inline: 8px;
+    color: var(--ink-muted);
+    text-decoration: none;
+  }
+
+  /* Open Hairline Terminal One-Liner (Zero Outer Box, Zero Inner Button Box) */
   .cmd-snippet {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
     min-inline-size: 0;
-    padding: 5.5px 8px 5.5px 10px;
-    border: 1px solid var(--rule);
-    border-radius: 4px;
-    background-color: var(--code-slip);
+    padding-block: 9px;
+    border-block: 1px solid var(--rule);
   }
 
   .cmd-snippet code {
     flex: 1;
     min-inline-size: 0;
     font-size: 11.1px;
-    line-height: 1.42;
+    line-height: 1.45;
     color: var(--ink-secondary);
     white-space: normal;
     overflow-wrap: break-word;
@@ -1238,7 +1282,6 @@
     position: relative;
     padding: 14px 18px 18px;
     border: 1px solid var(--rule-strong);
-    border-radius: 4px;
     background-color: var(--sheet-ground);
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
@@ -1264,13 +1307,31 @@
     text-wrap: pretty;
   }
 
+  .lightbox-close-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 0;
+    border: 0;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    cursor: pointer;
+    transition: color 130ms ease;
+  }
+
+  .lightbox-close-btn:hover {
+    color: var(--ink-primary);
+  }
+
   .lightbox-close-btn kbd {
-    padding: 1px 5px;
-    border: 1px solid var(--rule);
-    border-radius: 3px;
-    background-color: var(--sheet-ground);
     font-size: 10.5px;
     color: var(--ink-muted);
+  }
+
+  .lightbox-close-btn kbd::before {
+    content: "· ";
   }
 
   .lightbox-stage {
@@ -1317,7 +1378,7 @@
     inset-inline-start: 14px;
     z-index: 200;
     padding: 8px 14px;
-    border-radius: 4px;
+    border-radius: 3px;
     background-color: var(--verdigris);
     color: var(--verdigris-ink);
     font-size: 14px;
@@ -1330,15 +1391,20 @@
     .folio-topbar {
       display: grid;
       grid-template-columns: 1fr auto;
-      gap: 9px 12px;
-      padding: 10px 16px;
+      min-block-size: auto;
+      gap: 6px 12px;
+      padding: 10px 16px 0;
     }
     .folio-page-tabs {
       order: 3;
       grid-column: 1 / -1;
       inline-size: 100%;
-      padding-block-start: 8px;
+      gap: 18px;
+      padding-block-start: 4px;
       border-block-start: 1px solid var(--rule);
+    }
+    .folio-page-tab {
+      min-block-size: 38px;
     }
     .workspace-spread,
     .mermaid-page-spread,
@@ -1398,8 +1464,7 @@
       display: none;
     }
     .folio-page-tab {
-      padding: 6px 12px;
-      font-size: 13.2px;
+      font-size: 13.3px;
     }
     .folio-colophon {
       flex-direction: column;
@@ -1418,11 +1483,11 @@
     }
     .catalog-chip,
     .view-chip {
-      min-block-size: 34px;
-      padding: 6px 10px;
+      min-block-size: 32px;
+      padding-block: 6px;
     }
     .utility-icon-btn {
-      inline-size: 40px;
+      inline-size: 38px;
     }
   }
 
@@ -1430,10 +1495,12 @@
     .stamp-btn,
     .utility-btn,
     .plate-tab,
+    .plate-tab-meta,
     .catalog-chip,
     .view-chip,
     .folio-page-tab,
-    .zoom-pill {
+    .copy-btn,
+    .lightbox-close-btn {
       transition: none !important;
     }
   }
@@ -1441,20 +1508,16 @@
   @media (forced-colors: active) {
     .folio-shell,
     .dispatch-ledger,
-    .plate-tab,
     .specimen-code-slip,
     .lightbox-sheet {
       border: 1px solid CanvasText;
     }
     .folio-page-tab[aria-selected="true"]::after,
     .plate-tab[aria-selected="true"]::after,
+    .view-chip[aria-selected="true"]::after,
+    .catalog-chip[aria-selected="true"]::after,
     .inline-tablist [role="tab"][aria-selected="true"]::after {
       border-block-end: 3px solid Highlight;
-    }
-    .view-chip[aria-selected="true"],
-    .catalog-chip[aria-selected="true"] {
-      outline: 2px solid Highlight;
-      outline-offset: -2px;
     }
   }
 }
