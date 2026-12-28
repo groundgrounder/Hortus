@@ -3,7 +3,7 @@
 </p>
 <p align="right"><sub><a href="README.md">English</a></sub></p>
 
-Hortus 是一款离线运行的原生 Markdown 应用，支持 **macOS 26.0+**、**Linux（GTK4）** 和 **Android**，直接读写本地 Markdown 文件夹，桌面端另可在独立窗口中打开单个文件。三端共用一套 Rust 内核且不含 WebView，按正文字号分栏排版 22 类 Mermaid 图表，并提供带全文件夹快照的原生 Agent 协作。
+Hortus 是一款离线运行的原生 Markdown 应用，提供 **macOS 26.0+**（AppKit + SwiftUI）、**Linux**（GTK4 + libadwaita）和 **Android**（Jetpack Compose）三套原生前端，直接读写本地 Markdown 文件夹，桌面端另可在独立窗口中打开单个文件。一套 Rust 内核驱动三端且不含 WebView，按正文字号分栏排版 22 类 Mermaid 图表，并提供带全文件夹快照的原生 Agent 协作。
 
 ## 安装
 

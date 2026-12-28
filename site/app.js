@@ -76,7 +76,7 @@
 
       hero_title: "Native Markdown workspace",
       hero_subtitle:
-        "Offline Markdown app for macOS, Linux, and Android built on one Rust core. Open local folders directly without hidden files, or edit individual files in standalone windows.",
+        "Offline Markdown app built on one Rust core and three native frontends: macOS (AppKit + SwiftUI), Linux (GTK4 + libadwaita), and Android (Jetpack Compose). Open local folders directly without hidden files, or edit individual files in standalone windows.",
       hero_cta_download: "Download Hortus v1.6.0",
       hero_cta_download_os: "Download for {os} · v1.6.0",
 
@@ -261,7 +261,7 @@
 
       hero_title: "原生 Markdown 工作区",
       hero_subtitle:
-        "支持 macOS, Linux 和 Android 的离线 Markdown 应用，三端共用一套 Rust 内核。可直接打开本地文件夹而不写入隐藏文件，也支持单文件独立窗口编辑。",
+        "离线运行的 Markdown 应用，由一套 Rust 内核驱动 macOS（AppKit + SwiftUI）、Linux（GTK4 + libadwaita）和 Android（Jetpack Compose）三套原生前端。可直接打开本地文件夹而不写入隐藏文件，也支持单文件独立窗口编辑。",
       hero_cta_download: "下载 Hortus v1.6.0",
       hero_cta_download_os: "下载 {os} 版 · v1.6.0",
 

@@ -3,7 +3,7 @@
 </p>
 <p align="right"><sub><a href="README.zh-CN.md">简体中文</a></sub></p>
 
-Hortus is an offline native Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **Android** that reads and writes local Markdown folders directly, with standalone single-file windows on desktop. One Rust core drives all three clients without a WebView, laying out 22 Mermaid diagram types in readable columns at body text size and running native Agent sessions backed by full-folder snapshots.
+Hortus is an offline native Markdown app with three native frontends for **macOS 26.0+** (AppKit + SwiftUI), **Linux** (GTK4 + libadwaita), and **Android** (Jetpack Compose), reading and writing local Markdown folders directly with standalone single-file windows on desktop. One Rust core drives all three clients without a WebView, laying out 22 Mermaid diagram types in readable columns at body text size and running native Agent sessions backed by full-folder snapshots.
 
 ## Install
 
