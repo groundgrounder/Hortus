@@ -14,6 +14,7 @@ hortus-config = { path = "../hortus-config" }
 hortus-document = { path = "../hortus-document" }
 hortus-links = { path = "../hortus-links" }
 hortus-search = { path = "../hortus-search" }
+hortus-tui = { path = "../hortus-tui" }
 hortus-vault = { path = "../hortus-vault" }
 serde_json.workspace = true
 

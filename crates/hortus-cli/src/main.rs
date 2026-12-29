@@ -25,7 +25,8 @@ const USAGE: &str = "Usage: hortus --version
        hortus tags [tag] [--vault DIR]
        hortus outline <note> [--vault DIR]
        hortus orphans [--vault DIR]
-       hortus broken-links [--vault DIR]";
+       hortus broken-links [--vault DIR]
+       hortus tui [FILE_OR_DIR] [--mode read|edit|source] [--proto auto|kitty|ascii] [--lang en|zh]";
 
 enum Command {
     Usage,
@@ -62,6 +63,7 @@ enum Command {
     BrokenLinks {
         vault: Option<PathBuf>,
     },
+    Tui(hortus_tui::TuiArgs),
     MermaidCheck {
         input: PathBuf,
         block: Option<usize>,
@@ -122,6 +124,9 @@ fn arguments() -> Result<Command, String> {
         }
         "search" | "backlinks" | "links" | "tags" | "outline" | "orphans" | "broken-links" => {
             return query_command(first.as_str(), args.collect());
+        }
+        "tui" => {
+            return hortus_tui::parse_args(args.collect()).map(Command::Tui);
         }
         other => return Err(format!("unknown command {other}")),
     }
@@ -506,6 +511,7 @@ fn main() -> std::process::ExitCode {
         }
         Ok(Command::Orphans { vault }) => finish(crate::query::orphans(vault.as_deref())),
         Ok(Command::BrokenLinks { vault }) => finish(crate::query::broken_links(vault.as_deref())),
+        Ok(Command::Tui(args)) => finish(hortus_tui::run(args)),
         Ok(Command::MermaidCheck { input, block }) => match mermaid_check::run(&input, block) {
             Ok(true) => std::process::ExitCode::SUCCESS,
             Ok(false) => std::process::ExitCode::FAILURE,
