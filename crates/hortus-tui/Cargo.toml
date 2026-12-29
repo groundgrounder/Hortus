@@ -1,0 +1,24 @@
+[package]
+name = "hortus-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Terminal native workspace frontend for Hortus"
+
+[dependencies]
+base64 = "=0.23.1"
+crossterm = "=0.29.0"
+fontdb.workspace = true
+hortus-diagram = { path = "../hortus-diagram" }
+hortus-document = { path = "../hortus-document" }
+hortus-math = { path = "../hortus-math" }
+hortus-vault = { path = "../hortus-vault" }
+png = "=0.18.1"
+ratatui-core = { version = "=0.1.2", default-features = false, features = ["std", "layout-cache", "underline-color"] }
+ratatui-crossterm = { version = "=0.1.2", default-features = false, features = ["crossterm_0_29", "underline-color"] }
+rustybuzz.workspace = true
+tempfile = "=3.27.0"
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd", "png-format"] }
+ttf-parser = "=0.25.1"
+unicode-segmentation.workspace = true
+unicode-width = "=0.2.2"
