@@ -641,13 +641,14 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             let w = display_width(inner);
             // Enable 2x OSC 66 only when doubled width fits cleanly inside `content_width`.
             if w > 0 && w.saturating_mul(2) <= content_width {
+                let scaled_w = w.saturating_mul(2);
                 let mut row = VisualRow::new(
                     RowKind::ScaledHeading {
                         text: inner.to_owned(),
                         level,
                     },
                     Some(line_idx),
-                    w,
+                    scaled_w,
                 );
                 row.spans.push(StyledSpan {
                     text: inner.to_owned(),
@@ -659,7 +660,7 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
                     width: w,
                     inline_image_idx: None,
                 });
-                row.slots = build_plain_slots(line_idx, line_text, prefix_len);
+                row.slots = build_plain_slots(line_idx, line_text, prefix_len, 2);
                 rows.push(row);
                 rows.push(VisualRow::new(
                     RowKind::ScaledHeadingContinuation,

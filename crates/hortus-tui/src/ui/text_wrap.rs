@@ -8,14 +8,14 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub fn grapheme_width(g: &str) -> usize {
-    if g.contains('\u{200d}') || g.chars().any(is_emoji_base) {
+    if g.contains('\u{200d}') || g.contains('\u{fe0f}') || g.chars().any(is_emoji_base) {
         return 2;
     }
     UnicodeWidthStr::width(g)
 }
 
 fn is_emoji_base(ch: char) -> bool {
-    matches!(ch as u32, 0x1F300..=0x1FAFF | 0x2600..=0x27BF)
+    matches!(ch as u32, 0x1F300..=0x1FAFF)
 }
 
 pub fn display_width(text: &str) -> usize {

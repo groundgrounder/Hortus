@@ -13,10 +13,13 @@ use crate::tty::{
 };
 use base64::Engine as _;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use ratatui_core::backend::Backend as _;
+use ratatui_core::buffer::{Cell, CellDiffOption};
 use ratatui_core::layout::{Position, Rect};
 use ratatui_core::terminal::{Frame, Terminal, TerminalOptions, Viewport};
 use ratatui_crossterm::CrosstermBackend;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::rc::Rc;
 
@@ -64,6 +67,7 @@ pub struct TerminalGuard {
     bracketed_paste: bool,
     keyboard_enhanced: bool,
     cursor_hidden: bool,
+    cursor_shape_modified: bool,
     sync_active: bool,
     drop_to_stdout: bool,
     pub registry: ImageRegistry,
@@ -84,6 +88,7 @@ impl TerminalGuard {
             bracketed_paste: false,
             keyboard_enhanced: false,
             cursor_hidden: false,
+            cursor_shape_modified: false,
             sync_active: false,
             drop_to_stdout: true,
             registry: ImageRegistry::default(),
@@ -122,6 +127,7 @@ impl TerminalGuard {
             bracketed_paste: false,
             keyboard_enhanced: false,
             cursor_hidden: false,
+            cursor_shape_modified: false,
             sync_active: false,
             drop_to_stdout: false,
             registry: ImageRegistry::default(),
@@ -142,6 +148,7 @@ impl TerminalGuard {
 
     /// Writes the exact teardown sequence into `out` (also used by unit tests).
     pub fn write_teardown_into(&mut self, out: &mut impl Write) {
+        let guard_alt_screen = self.alt_screen;
         if self.sync_active || self.alt_screen {
             let _ = out.write_all(SYNC_END.as_bytes());
             self.sync_active = false;
@@ -150,7 +157,10 @@ impl TerminalGuard {
             let _ = out.write_all(KEYBOARD_ENHANCE_DISABLE.as_bytes());
             self.keyboard_enhanced = false;
         }
-        let _ = out.write_all(CURSOR_RESET_SHAPE.as_bytes());
+        if guard_alt_screen || self.cursor_shape_modified {
+            let _ = out.write_all(CURSOR_RESET_SHAPE.as_bytes());
+            self.cursor_shape_modified = false;
+        }
         let _ = out.write_all(SGR_RESET.as_bytes());
         for id in self.registry.all_uploaded_ids() {
             let _ = out.write_all(encode_virtual_delete(id).as_bytes());
@@ -236,6 +246,8 @@ pub struct FrameWriter {
     frame_buf: Vec<u8>,
     last_cursor_shape: Option<CursorShape>,
     pending_clear_screen: bool,
+    last_osc66: Vec<(u16, u16, u8, String)>,
+    pending_osc_rows: Vec<(u16, Vec<Cell>)>,
 }
 
 impl FrameWriter {
@@ -256,6 +268,8 @@ impl FrameWriter {
             frame_buf: Vec::with_capacity(32 * 1024),
             last_cursor_shape: None,
             pending_clear_screen: false,
+            last_osc66: Vec::new(),
+            pending_osc_rows: Vec::new(),
         })
     }
 
@@ -273,6 +287,8 @@ impl FrameWriter {
         self.last_area = area;
         self.last_cursor_shape = None;
         self.pending_clear_screen = true;
+        self.last_osc66.clear();
+        self.pending_osc_rows.clear();
         Ok(())
     }
 
@@ -288,11 +304,30 @@ impl FrameWriter {
             self.last_area = area;
         }
         self.diff_buf.0.borrow_mut().clear();
+        self.pending_osc_rows.clear();
+        let osc_rows_to_capture: BTreeSet<u16> = self
+            .last_osc66
+            .iter()
+            .flat_map(|(r, _, scale, _)| {
+                let end = r.saturating_add(u16::from((*scale).max(2))).min(area.bottom());
+                *r..end
+            })
+            .collect();
         let (rendered, cursor) = {
             let mut frame = self.terminal.get_frame();
             let (rendered, cursor) = render_fn(&mut frame, registry);
             if let Some((cx, cy)) = cursor {
                 frame.set_cursor_position((cx, cy));
+            }
+            for row_y in osc_rows_to_capture {
+                let buf = frame.buffer_mut();
+                let mut cells = Vec::with_capacity(area.width as usize);
+                for x in area.x..area.right() {
+                    if let Some(cell) = buf.cell((x, row_y)) {
+                        cells.push(cell.clone());
+                    }
+                }
+                self.pending_osc_rows.push((row_y, cells));
             }
             (rendered, cursor)
         };
@@ -324,6 +359,7 @@ impl FrameWriter {
             self.frame_buf
                 .extend_from_slice(commit.cursor_shape.decscusr().as_bytes());
             self.last_cursor_shape = Some(commit.cursor_shape);
+            guard.cursor_shape_modified = true;
         }
 
         // 1. Emit deletes, LRU evictions, `a=t` uploads, and `a=p,U=1` placements BEFORE diffs.
@@ -334,8 +370,49 @@ impl FrameWriter {
         // 2. Append Ratatui's cell diff (sole writer of `U+10EEEE` placeholders) and cursor update.
         self.frame_buf.extend_from_slice(&self.diff_buf.0.borrow());
 
-        // 3. Emit optional `OSC 66` scaled headings and `OSC 52` clipboard write.
+        // 3. Force-clear and repaint any 2-row region whose previous `OSC 66` heading changed.
         let mut touched_cursor = false;
+        let cur_osc66: Vec<(u16, u16, u8, String)> = if commit.proto == Proto::Kitty {
+            commit
+                .osc66
+                .iter()
+                .map(|r| (r.screen_row, r.screen_col, r.scale, r.text.to_owned()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let stale_rows: BTreeSet<u16> = self
+            .last_osc66
+            .iter()
+            .filter(|prev| !cur_osc66.contains(prev))
+            .flat_map(|(r, _, scale, _)| {
+                let end = r
+                    .saturating_add(u16::from((*scale).max(2)))
+                    .min(self.last_area.bottom());
+                *r..end
+            })
+            .collect();
+        if !stale_rows.is_empty() {
+            let mut repaint_buf = Vec::with_capacity(stale_rows.len() * 256);
+            for &row_y in &stale_rows {
+                let _ = write!(self.frame_buf, "\x1b[{};1H\x1b[2K", row_y + 1);
+                if let Some((_, cells)) = self.pending_osc_rows.iter().find(|(y, _)| *y == row_y) {
+                    repaint_buf.clear();
+                    let mut backend = CrosstermBackend::new(&mut repaint_buf);
+                    let updates = cells.iter().enumerate().filter_map(|(dx, cell)| {
+                        (cell.diff_option != CellDiffOption::Skip)
+                            .then_some((self.last_area.x + dx as u16, row_y, cell))
+                    });
+                    let _ = backend.draw(updates);
+                    let _ = ratatui_core::backend::Backend::flush(&mut backend);
+                    self.frame_buf.extend_from_slice(&repaint_buf);
+                }
+            }
+            touched_cursor = true;
+        }
+        self.pending_osc_rows.clear();
+
+        // 4. Emit optional `OSC 66` scaled headings and `OSC 52` clipboard write.
         if commit.proto == Proto::Kitty {
             for run in &commit.osc66 {
                 let seq = encode_osc66_heading(
@@ -351,13 +428,14 @@ impl FrameWriter {
                 touched_cursor = true;
             }
         }
+        self.last_osc66 = cur_osc66;
         if let Some(clip) = commit.clipboard_osc52 {
             let b64 = base64::engine::general_purpose::STANDARD.encode(clip.as_bytes());
             let _ = write!(self.frame_buf, "\x1b]52;c;{b64}\x07");
             touched_cursor = true;
         }
 
-        // 4. Restore hardware cursor position inside the sync block if OSC moved it.
+        // 5. Restore hardware cursor position inside the sync block if OSC or repaint moved it.
         if touched_cursor && let Some((cx, cy)) = commit.cursor {
             let _ = write!(self.frame_buf, "\x1b[{};{}H", cy + 1, cx + 1);
         }
@@ -403,6 +481,7 @@ mod tests {
             bracketed_paste: true,
             keyboard_enhanced: true,
             cursor_hidden: true,
+            cursor_shape_modified: false,
             sync_active: false,
             drop_to_stdout: false,
             registry: ImageRegistry::default(),

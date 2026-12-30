@@ -152,41 +152,67 @@ impl Proto {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalCaps {
+    pub proto: Proto,
+    pub default_osc66: bool,
+}
+
 pub fn detect_kitty_from_env() -> Proto {
-    detect_kitty_with(|k| std::env::var(k).ok())
+    detect_terminal_caps_from_env().proto
+}
+
+pub fn detect_terminal_caps_from_env() -> TerminalCaps {
+    detect_terminal_caps_with(|k| std::env::var(k).ok())
+}
+
+pub fn detect_terminal_caps_with(lookup: impl Fn(&str) -> Option<String>) -> TerminalCaps {
+    // Follow no-color.org: a non-empty NO_COLOR disables color-capable auto protocol.
+    if lookup("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return TerminalCaps {
+            proto: Proto::Ascii,
+            default_osc66: false,
+        };
+    }
+    let is_kitty = lookup("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty())
+        || lookup("TERM_PROGRAM").is_some_and(|v| v.to_ascii_lowercase().contains("kitty"))
+        || lookup("TERM").is_some_and(|v| v.to_ascii_lowercase().contains("kitty"));
+    let is_ghostty_or_wezterm = lookup("GHOSTTY_RESOURCES_DIR").is_some_and(|v| !v.is_empty())
+        || lookup("WEZTERM_EXECUTABLE").is_some_and(|v| !v.is_empty())
+        || lookup("TERM_PROGRAM").is_some_and(|v| {
+            let lower = v.to_ascii_lowercase();
+            lower.contains("ghostty") || lower.contains("wezterm")
+        })
+        || lookup("TERM").is_some_and(|v| v.to_ascii_lowercase().contains("ghostty"));
+    if (lookup("SSH_TTY").is_some() || lookup("SSH_CONNECTION").is_some())
+        && !is_kitty
+        && !is_ghostty_or_wezterm
+    {
+        return TerminalCaps {
+            proto: Proto::Ascii,
+            default_osc66: false,
+        };
+    }
+    if is_kitty {
+        TerminalCaps {
+            proto: Proto::Kitty,
+            default_osc66: true,
+        }
+    } else if is_ghostty_or_wezterm {
+        TerminalCaps {
+            proto: Proto::Kitty,
+            default_osc66: false,
+        }
+    } else {
+        TerminalCaps {
+            proto: Proto::Ascii,
+            default_osc66: false,
+        }
+    }
 }
 
 pub fn detect_kitty_with(lookup: impl Fn(&str) -> Option<String>) -> Proto {
-    // Follow no-color.org: a non-empty NO_COLOR disables color-capable auto protocol.
-    if lookup("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-        return Proto::Ascii;
-    }
-    if (lookup("SSH_TTY").is_some() || lookup("SSH_CONNECTION").is_some())
-        && lookup("KITTY_WINDOW_ID").is_none()
-        && !lookup("TERM_PROGRAM")
-            .is_some_and(|v| v.eq_ignore_ascii_case("ghostty") || v.eq_ignore_ascii_case("wezterm"))
-    {
-        return Proto::Ascii;
-    }
-    if lookup("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty())
-        || lookup("GHOSTTY_RESOURCES_DIR").is_some_and(|v| !v.is_empty())
-        || lookup("WEZTERM_EXECUTABLE").is_some_and(|v| !v.is_empty())
-    {
-        return Proto::Kitty;
-    }
-    if let Some(prog) = lookup("TERM_PROGRAM") {
-        let lower = prog.to_ascii_lowercase();
-        if lower.contains("ghostty") || lower.contains("kitty") || lower.contains("wezterm") {
-            return Proto::Kitty;
-        }
-    }
-    if let Some(term) = lookup("TERM") {
-        let lower = term.to_ascii_lowercase();
-        if lower.contains("kitty") || lower.contains("ghostty") {
-            return Proto::Kitty;
-        }
-    }
-    Proto::Ascii
+    detect_terminal_caps_with(lookup).proto
 }
 
 #[cfg(test)]
@@ -196,39 +222,89 @@ mod tests {
 
     #[test]
     fn env_detection_handles_kitty_ghostty_wezterm_and_ssh() {
-        let with = |pairs: &[(&str, &str)]| {
+        let caps = |pairs: &[(&str, &str)]| {
             let map: HashMap<String, String> = pairs
                 .iter()
                 .map(|(k, v)| ((*k).into(), (*v).into()))
                 .collect();
-            detect_kitty_with(|k| map.get(k).cloned())
+            detect_terminal_caps_with(|k| map.get(k).cloned())
         };
-        assert_eq!(with(&[("TERM_PROGRAM", "ghostty")]), Proto::Kitty);
-        assert_eq!(with(&[("KITTY_WINDOW_ID", "7")]), Proto::Kitty);
         assert_eq!(
-            with(&[("WEZTERM_EXECUTABLE", "/usr/bin/wezterm")]),
-            Proto::Kitty
-        );
-        assert_eq!(with(&[("TERM", "xterm-256color")]), Proto::Ascii);
-        assert_eq!(
-            with(&[("SSH_TTY", "/dev/pts/1"), ("TERM", "xterm-256color")]),
-            Proto::Ascii
+            caps(&[("TERM_PROGRAM", "ghostty")]),
+            TerminalCaps {
+                proto: Proto::Kitty,
+                default_osc66: false,
+            }
         );
         assert_eq!(
-            with(&[("SSH_TTY", "/dev/pts/1"), ("TERM_PROGRAM", "ghostty")]),
-            Proto::Kitty
+            caps(&[("GHOSTTY_RESOURCES_DIR", "/Applications/Ghostty.app")]),
+            TerminalCaps {
+                proto: Proto::Kitty,
+                default_osc66: false,
+            }
         );
         assert_eq!(
-            with(&[("TERM_PROGRAM", "ghostty"), ("NO_COLOR", "1")]),
-            Proto::Ascii
+            caps(&[("KITTY_WINDOW_ID", "7")]),
+            TerminalCaps {
+                proto: Proto::Kitty,
+                default_osc66: true,
+            }
         );
         assert_eq!(
-            with(&[("KITTY_WINDOW_ID", "7"), ("NO_COLOR", "1")]),
-            Proto::Ascii
+            caps(&[("TERM", "xterm-kitty")]),
+            TerminalCaps {
+                proto: Proto::Kitty,
+                default_osc66: true,
+            }
         );
         assert_eq!(
-            with(&[("KITTY_WINDOW_ID", "7"), ("NO_COLOR", "")]),
-            Proto::Kitty
+            caps(&[("WEZTERM_EXECUTABLE", "/usr/bin/wezterm")]),
+            TerminalCaps {
+                proto: Proto::Kitty,
+                default_osc66: false,
+            }
+        );
+        assert_eq!(
+            caps(&[("TERM", "xterm-256color")]),
+            TerminalCaps {
+                proto: Proto::Ascii,
+                default_osc66: false,
+            }
+        );
+        assert_eq!(
+            caps(&[("SSH_TTY", "/dev/pts/1"), ("TERM", "xterm-256color")]),
+            TerminalCaps {
+                proto: Proto::Ascii,
+                default_osc66: false,
+            }
+        );
+        assert_eq!(
+            caps(&[("SSH_TTY", "/dev/pts/1"), ("TERM_PROGRAM", "ghostty")]),
+            TerminalCaps {
+                proto: Proto::Kitty,
+                default_osc66: false,
+            }
+        );
+        assert_eq!(
+            caps(&[("TERM_PROGRAM", "ghostty"), ("NO_COLOR", "1")]),
+            TerminalCaps {
+                proto: Proto::Ascii,
+                default_osc66: false,
+            }
+        );
+        assert_eq!(
+            caps(&[("KITTY_WINDOW_ID", "7"), ("NO_COLOR", "1")]),
+            TerminalCaps {
+                proto: Proto::Ascii,
+                default_osc66: false,
+            }
+        );
+        assert_eq!(
+            caps(&[("KITTY_WINDOW_ID", "7"), ("NO_COLOR", "")]),
+            TerminalCaps {
+                proto: Proto::Kitty,
+                default_osc66: true,
+            }
         );
     }
 }

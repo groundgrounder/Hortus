@@ -31,10 +31,15 @@ pub fn latex_to_unicode(input: &str) -> String {
                 }
                 let cmd: String = chars[start..i].iter().collect();
                 match cmd.as_str() {
-                    "text" | "mathrm" | "mathbf" | "mathit" | "mathcal" | "mathbb"
-                    | "operatorname" => {
+                    "text" | "operatorname" => {
                         if let Some((group, next)) = take_brace_group(&chars, i) {
                             out.push_str(&group);
+                            i = next;
+                        }
+                    }
+                    "mathrm" | "mathbf" | "mathit" | "mathcal" | "mathbb" => {
+                        if let Some((group, next)) = take_brace_group(&chars, i) {
+                            out.push_str(&latex_to_unicode(&group));
                             i = next;
                         }
                     }
@@ -121,7 +126,8 @@ pub fn latex_to_unicode(input: &str) -> String {
                     "Phi" => out.push('Φ'),
                     "Psi" => out.push('Ψ'),
                     "Omega" => out.push('Ω'),
-                    "quad" | "qquad" => out.push_str("  "),
+                    "quad" => out.push('\u{001F}'),
+                    "qquad" => out.push_str("\u{001F}\u{001F}"),
                     other => out.push_str(other),
                 }
                 if matches!(
@@ -199,7 +205,10 @@ pub fn latex_to_unicode(input: &str) -> String {
             }
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('\u{001F}', "  ")
 }
 
 fn take_brace_group(chars: &[char], mut i: usize) -> Option<(String, usize)> {

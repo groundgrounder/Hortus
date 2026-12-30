@@ -8,7 +8,8 @@ use hortus_diagram::{Diagram, Graph, Tree, parse_diagram_at};
 use std::collections::{HashMap, HashSet};
 
 pub fn render_mermaid_ascii(source: &str) -> Result<Vec<String>, String> {
-    let diagram = parse_diagram_at(source, 0).map_err(|e| e.to_string())?;
+    let body = strip_yaml_frontmatter(source);
+    let diagram = parse_diagram_at(body, 0).map_err(|e| e.to_string())?;
     Ok(match diagram {
         Diagram::Tree(tree) => {
             let mut lines = Vec::new();
@@ -17,8 +18,37 @@ pub fn render_mermaid_ascii(source: &str) -> Result<Vec<String>, String> {
             lines
         }
         Diagram::Graph(graph) => render_graph_ascii(&graph),
-        other => render_fallback_lines(source, diagram_label(&other)),
+        other => render_fallback_lines(body, diagram_label(&other)),
     })
+}
+
+fn strip_yaml_frontmatter(source: &str) -> &str {
+    let rest = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut scan = 0usize;
+    let first_non_empty = loop {
+        if scan >= rest.len() {
+            return rest;
+        }
+        let next = rest[scan..].find('\n').map_or(rest.len(), |r| scan + r + 1);
+        let line = rest[scan..next].trim_end_matches(['\r', '\n']);
+        if !line.trim().is_empty() {
+            break (scan, next, line.trim());
+        }
+        scan = next;
+    };
+    if first_non_empty.2 != "---" {
+        return rest;
+    }
+    scan = first_non_empty.1;
+    while scan < rest.len() {
+        let next = rest[scan..].find('\n').map_or(rest.len(), |r| scan + r + 1);
+        let line = rest[scan..next].trim_end_matches(['\r', '\n']).trim();
+        if line == "---" || line == "..." {
+            return &rest[next..];
+        }
+        scan = next;
+    }
+    rest
 }
 
 fn render_tree_node(

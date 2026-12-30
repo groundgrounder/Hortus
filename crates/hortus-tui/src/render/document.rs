@@ -124,8 +124,15 @@ pub(super) fn render_document_stream(
             session.pending_table_space,
         );
         if cv.vrow >= top && cv.vrow < end {
-            let cx = (origin_x + cv.col as u16).min(viewport_rect.right().saturating_sub(1));
+            let mut cx = (origin_x + cv.col as u16).min(viewport_rect.right().saturating_sub(1));
             let cy = viewport_rect.y + (cv.vrow - top) as u16;
+            if cx > viewport_rect.x
+                && buf.cell((cx, cy)).is_some_and(|c| {
+                    c.diff_option == CellDiffOption::Skip || c.symbol().is_empty()
+                })
+            {
+                cx -= 1;
+            }
             overlay.cursor_screen = Some((cx, cy));
         }
     }

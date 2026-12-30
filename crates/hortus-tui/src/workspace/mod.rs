@@ -405,7 +405,7 @@ impl Workspace {
         }
         let palette = resolved_theme.palette;
         let proto = resolve_effective_proto(opts.proto_arg, &tui_config);
-        let osc66_enabled = tui_config.effective_osc66();
+        let osc66_enabled = resolve_effective_osc66(opts.proto_arg, &tui_config);
         let default_mode = effective_mode(opts.mode, &tui_config, is_dir);
 
         let (
@@ -723,6 +723,16 @@ impl Workspace {
     pub fn default_note_mode(&self) -> Mode {
         effective_mode(self.cli_mode_override, &self.tui_config, self.is_folder())
     }
+
+    pub fn configured_default_mode(&self) -> Mode {
+        effective_mode(None, &self.tui_config, self.is_folder())
+    }
+
+    pub fn clear_pending_confirms(&mut self) {
+        self.pending_quit_confirm = None;
+        self.pending_close_tab = None;
+        self.pending_restore_confirm = None;
+    }
 }
 
 impl Drop for Workspace {
@@ -759,5 +769,20 @@ pub(crate) fn resolve_effective_proto(cli: Option<ProtoArg>, tui_cfg: &TuiConfig
         Some("kitty_unicode" | "kitty") => Proto::Kitty,
         Some("ascii") => Proto::Ascii,
         _ => Proto::resolve(ProtoArg::Auto),
+    }
+}
+
+pub(crate) fn resolve_effective_osc66(cli: Option<ProtoArg>, tui_cfg: &TuiConfig) -> bool {
+    if let Some(explicit) = tui_cfg.osc66_heading_scale {
+        return explicit;
+    }
+    match cli {
+        Some(ProtoArg::Kitty) => true,
+        Some(ProtoArg::Ascii) => false,
+        Some(ProtoArg::Auto) | None => match tui_cfg.graphics_protocol.as_deref() {
+            Some("ascii") => false,
+            Some("kitty_unicode" | "kitty") => true,
+            _ => crate::tty::detect_terminal_caps_from_env().default_osc66,
+        },
     }
 }

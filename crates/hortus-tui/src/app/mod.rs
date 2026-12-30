@@ -163,7 +163,6 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
 
         let mut should_quit = false;
         let mut first = Some(event::read().map_err(|e| e.to_string())?);
-        let mut pending_resize: Option<(u16, u16)> = None;
 
         while let Some(ev) = first.take().or_else(|| {
             event::poll(Duration::ZERO)
@@ -172,6 +171,17 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                 .and_then(|_| event::read().ok())
         }) {
             match ev {
+                Event::Resize(w, h) => {
+                    let next_area = Rect::new(0, 0, w, h);
+                    let metrics_changed = guard.refresh_cell_metrics();
+                    if next_area != current_area || metrics_changed {
+                        current_area = next_area;
+                        ws.last_frame_width = w;
+                        ws.clamp_focus_for_width(w);
+                        last_geom = workspace_geometry(current_area, &ws);
+                        dirty = true;
+                    }
+                }
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     if let Some(layout) = last_layout.as_ref() {
                         if handle_workspace_key(
@@ -193,9 +203,6 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                     }
                 }
                 Event::Key(_) | Event::FocusGained | Event::FocusLost => {}
-                Event::Resize(w, h) => {
-                    pending_resize = Some((w, h));
-                }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Moved
                     | MouseEventKind::Up(_)
@@ -259,15 +266,6 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                 crossterm::terminal::size().unwrap_or((current_area.width, current_area.height));
             current_area = Rect::new(0, 0, cols, rows);
             dirty = true;
-        }
-        if let Some((w, h)) = pending_resize {
-            let next_area = Rect::new(0, 0, w, h);
-            let metrics_changed = guard.refresh_cell_metrics();
-            if next_area != current_area || metrics_changed {
-                current_area = next_area;
-                ws.clamp_focus_for_width(w);
-                dirty = true;
-            }
         }
     }
     Ok(())

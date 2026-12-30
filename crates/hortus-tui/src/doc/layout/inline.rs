@@ -435,7 +435,13 @@ pub(super) fn heading_prefix(line: &str) -> Option<(u8, usize)> {
         .then_some((hashes as u8, hashes + 1))
 }
 
-pub(super) fn build_plain_slots(line_idx: usize, line_text: &str, start_byte: usize) -> Vec<Slot> {
+pub(super) fn build_plain_slots(
+    line_idx: usize,
+    line_text: &str,
+    start_byte: usize,
+    scale: usize,
+) -> Vec<Slot> {
+    let scale = scale.max(1);
     let mut slots = Vec::new();
     let mut col = 0usize;
     for (b, g) in line_text.grapheme_indices(true) {
@@ -452,7 +458,7 @@ pub(super) fn build_plain_slots(line_idx: usize, line_text: &str, start_byte: us
                 is_cell_pad: false,
             });
         } else {
-            let w = grapheme_width(g);
+            let w = grapheme_width(g).saturating_mul(scale);
             slots.push(Slot {
                 source_line: line_idx,
                 byte_start: b,

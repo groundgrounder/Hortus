@@ -10,6 +10,7 @@ use crate::doc::session::DocSession;
 use crate::doc::{DrawerId, Mode, SourcePos, WrapAffinity};
 use crate::graphics::Rasterizer;
 use crate::tty::{CellMetrics, ImageRegistry};
+use crate::ui::text_input::has_shortcut_modifier;
 use crate::workspace::Workspace;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -58,7 +59,7 @@ pub(super) fn handle_document_key(
     layout: &VisualLayout,
     viewport_rows: usize,
 ) {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shortcut = has_shortcut_modifier(key.modifiers);
     let mut clear_toast = false;
     {
         let session = ws.active_session_mut();
@@ -126,7 +127,7 @@ pub(super) fn handle_document_key(
             KeyCode::Right if session.mode != Mode::Read => session.move_right(),
             KeyCode::Home if session.mode != Mode::Read => session.move_home(),
             KeyCode::End if session.mode != Mode::Read => session.move_end(),
-            KeyCode::Enter if session.mode != Mode::Read => {
+            KeyCode::Enter if session.mode != Mode::Read && !shortcut => {
                 session.free_scroll = false;
                 if session.table_enter() {
                     ws.toast = None;
@@ -151,7 +152,7 @@ pub(super) fn handle_document_key(
                 session.delete_forward();
                 clear_toast = true;
             }
-            KeyCode::Char(ch) if session.mode != Mode::Read && !ctrl => {
+            KeyCode::Char(ch) if session.mode != Mode::Read && !shortcut => {
                 let mut buf = [0u8; 4];
                 session.insert_text(ch.encode_utf8(&mut buf));
                 clear_toast = true;

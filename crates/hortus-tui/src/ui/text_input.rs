@@ -13,6 +13,16 @@ use ratatui_core::style::{Color, Style};
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 
+pub fn has_shortcut_modifier(mods: KeyModifiers) -> bool {
+    mods.intersects(
+        KeyModifiers::CONTROL
+            | KeyModifiers::ALT
+            | KeyModifiers::SUPER
+            | KeyModifiers::HYPER
+            | KeyModifiers::META,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputAction {
     Ignored,
@@ -147,10 +157,10 @@ impl SingleLineInput {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> InputAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shortcut = has_shortcut_modifier(key.modifiers);
         match key.code {
             KeyCode::Esc => InputAction::Cancel,
-            KeyCode::Enter => InputAction::Submit,
+            KeyCode::Enter if !shortcut => InputAction::Submit,
             KeyCode::Left => {
                 self.move_left();
                 InputAction::Ignored
@@ -188,7 +198,7 @@ impl SingleLineInput {
                     InputAction::Ignored
                 }
             }
-            KeyCode::Char(ch) if !ctrl && !alt => {
+            KeyCode::Char(ch) if !shortcut => {
                 if self.insert_char(ch) {
                     InputAction::Changed
                 } else {
