@@ -15,6 +15,7 @@ pub struct TuiConfig {
     pub graphics_protocol: Option<String>,
     pub osc66_heading_scale: Option<bool>,
     pub language: Option<String>,
+    pub keymap: Option<String>,
 }
 
 impl TuiConfig {
@@ -32,6 +33,7 @@ pub struct TuiConfigPatch {
     pub graphics_protocol: Option<String>,
     pub osc66_heading_scale: Option<bool>,
     pub language: Option<String>,
+    pub keymap: Option<String>,
 }
 
 fn normalize_tui_theme(raw: &str) -> io::Result<String> {
@@ -65,6 +67,14 @@ fn normalize_tui_language(raw: &str) -> io::Result<&'static str> {
         "en" | "en-us" | "en_us" => Ok("en"),
         "zh" | "zh-cn" | "zh_cn" | "zh-hans" => Ok("zh"),
         _ => Err(io::Error::other("config.tui_language_invalid")),
+    }
+}
+
+fn normalize_tui_keymap(raw: &str) -> io::Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" | "standard" => Ok("default"),
+        "vim" => Ok("vim"),
+        _ => Err(io::Error::other("config.tui_keymap_invalid")),
     }
 }
 
@@ -136,12 +146,26 @@ pub(crate) fn read_tui_config_from_document(doc: &DocumentMut) -> io::Result<Tui
             }
         }
     };
+    let keymap = match table.get("keymap") {
+        None => None,
+        Some(item) => {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| io::Error::other("config.tui_keymap_invalid"))?;
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(normalize_tui_keymap(raw)?.to_owned())
+            }
+        }
+    };
     Ok(TuiConfig {
         theme,
         default_mode,
         graphics_protocol,
         osc66_heading_scale,
         language,
+        keymap,
     })
 }
 
@@ -170,12 +194,18 @@ pub(crate) fn apply_tui_config_patch(
         .as_deref()
         .map(normalize_tui_language)
         .transpose()?;
+    let keymap = patch
+        .keymap
+        .as_deref()
+        .map(normalize_tui_keymap)
+        .transpose()?;
 
     if theme.is_none()
         && default_mode.is_none()
         && graphics_protocol.is_none()
         && patch.osc66_heading_scale.is_none()
         && language.is_none()
+        && keymap.is_none()
     {
         return Ok(());
     }
@@ -211,6 +241,9 @@ pub(crate) fn apply_tui_config_patch(
     }
     if let Some(language) = language {
         set_value(table, "language", Value::from(language));
+    }
+    if let Some(keymap) = keymap {
+        set_value(table, "keymap", Value::from(keymap));
     }
     Ok(())
 }
@@ -495,6 +528,7 @@ bad = 123
                 graphics_protocol: Some("kitty".into()),
                 osc66_heading_scale: Some(false),
                 language: Some("zh-CN".into()),
+                keymap: Some("vim".into()),
             })
             .unwrap();
         assert_eq!(saved.theme.as_deref(), Some("gruvbox_dark_medium"));
@@ -502,6 +536,7 @@ bad = 123
         assert_eq!(saved.graphics_protocol.as_deref(), Some("kitty_unicode"));
         assert_eq!(saved.osc66_heading_scale, Some(false));
         assert_eq!(saved.language.as_deref(), Some("zh"));
+        assert_eq!(saved.keymap.as_deref(), Some("vim"));
         assert!(!saved.effective_osc66());
 
         let updated = fs::read_to_string(store.directories.config.join("config.toml")).unwrap();
@@ -699,6 +734,71 @@ api_key = "sk-api-leak"
             );
         }
         assert!(!updated.contains("zh"));
+    }
+
+    #[test]
+    fn tui_keymap_normalizes_aliases_rejects_invalid_and_preserves_comments() {
+        for (raw, expected) in [
+            ("default", "default"),
+            ("standard", "default"),
+            ("DEFAULT", "default"),
+            ("vim", "vim"),
+            ("VIM", "vim"),
+        ] {
+            assert_eq!(normalize_tui_keymap(raw).unwrap(), expected);
+        }
+        for raw in ["", "emacs", "helix", "nvim"] {
+            let err = normalize_tui_keymap(raw).unwrap_err();
+            assert_eq!(err.to_string(), "config.tui_keymap_invalid");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        fs::write(&cfg_path, "# keep comment\n[tui]\nkeymap = \"\"\n").unwrap();
+        assert_eq!(
+            read_tui_config_from_config(tmp.path()).unwrap().keymap,
+            None
+        );
+        fs::write(&cfg_path, "[tui]\nkeymap = \"emacs\"\n").unwrap();
+        assert_eq!(
+            read_tui_config_from_config(tmp.path())
+                .unwrap_err()
+                .to_string(),
+            "config.tui_keymap_invalid"
+        );
+        fs::write(
+            &cfg_path,
+            "font_size = 15.0\ndefault_view = \"reading\"\n# top comment\n[tui]\n# keymap comment\nkeymap = \"standard\" # inline\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_tui_config_from_config(tmp.path())
+                .unwrap()
+                .keymap
+                .as_deref(),
+            Some("default")
+        );
+
+        let store = Store::open(Directories {
+            config: tmp.path().to_path_buf(),
+            cache: tmp.path().join("cache"),
+            data: tmp.path().join("data"),
+        })
+        .unwrap();
+        let saved = store
+            .save_tui_config(&TuiConfigPatch {
+                keymap: Some("vim".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.keymap.as_deref(), Some("vim"));
+        let updated = fs::read_to_string(&cfg_path).unwrap();
+        for expected in ["# top comment", "# keymap comment", "keymap = \"vim\""] {
+            assert!(
+                updated.contains(expected),
+                "missing {expected:?} in:\n{updated}"
+            );
+        }
     }
 
     #[test]
