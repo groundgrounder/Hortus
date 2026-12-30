@@ -1,9 +1,226 @@
-//! Read-only helpers for `[tui]` theme selection and Helix-compatible `themes/*.toml` parsing.
+//! Helpers for `[tui]` configuration, theme selection, and Helix-compatible `themes/*.toml` parsing.
 
+use crate::set_value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use toml_edit::{DocumentMut, Item, Table, Value};
+
+/// Structured `[tui]` configuration read from `config.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiConfig {
+    pub theme: Option<String>,
+    pub default_mode: Option<String>,
+    pub graphics_protocol: Option<String>,
+    pub osc66_heading_scale: Option<bool>,
+}
+
+impl TuiConfig {
+    /// Returns the effective heading scaling setting (enabled by default).
+    pub fn effective_osc66(&self) -> bool {
+        self.osc66_heading_scale.unwrap_or(true)
+    }
+}
+
+/// Partial update applied in place to `[tui]` without erasing unspecified keys or comments.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiConfigPatch {
+    pub theme: Option<String>,
+    pub default_mode: Option<String>,
+    pub graphics_protocol: Option<String>,
+    pub osc66_heading_scale: Option<bool>,
+}
+
+fn normalize_tui_theme(raw: &str) -> io::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+        return Err(io::Error::other("config.tui_theme_invalid"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_tui_default_mode(raw: &str) -> io::Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read" | "reading" => Ok("read"),
+        "edit" | "live" => Ok("edit"),
+        "source" | "src" => Ok("source"),
+        _ => Err(io::Error::other("config.tui_default_mode_invalid")),
+    }
+}
+
+fn normalize_tui_graphics_protocol(raw: &str) -> io::Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto"),
+        "kitty_unicode" | "kitty" => Ok("kitty_unicode"),
+        "ascii" => Ok("ascii"),
+        _ => Err(io::Error::other("config.tui_graphics_protocol_invalid")),
+    }
+}
+
+/// Reads structured `[tui]` settings from an already-parsed TOML document.
+pub(crate) fn read_tui_config_from_document(doc: &DocumentMut) -> io::Result<TuiConfig> {
+    let Some(tui_item) = doc.get("tui") else {
+        return Ok(TuiConfig::default());
+    };
+    let Some(table) = tui_item.as_table_like() else {
+        return Err(io::Error::other("config.tui_invalid"));
+    };
+    let theme = match table.get("theme") {
+        None => None,
+        Some(item) => {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| io::Error::other("config.tui_theme_invalid"))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(normalize_tui_theme(trimmed)?)
+            }
+        }
+    };
+    let default_mode = match table.get("default_mode") {
+        None => None,
+        Some(item) => {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| io::Error::other("config.tui_default_mode_invalid"))?;
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(normalize_tui_default_mode(raw)?.to_owned())
+            }
+        }
+    };
+    let graphics_protocol = match table.get("graphics_protocol") {
+        None => None,
+        Some(item) => {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| io::Error::other("config.tui_graphics_protocol_invalid"))?;
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(normalize_tui_graphics_protocol(raw)?.to_owned())
+            }
+        }
+    };
+    let osc66_heading_scale = match table.get("osc66_heading_scale") {
+        None => None,
+        Some(item) => Some(
+            item.as_bool()
+                .ok_or_else(|| io::Error::other("config.tui_osc66_invalid"))?,
+        ),
+    };
+    Ok(TuiConfig {
+        theme,
+        default_mode,
+        graphics_protocol,
+        osc66_heading_scale,
+    })
+}
+
+/// Applies a `[tui]` patch in place with pure-English comments when creating `[tui]`.
+pub(crate) fn apply_tui_config_patch(
+    doc: &mut DocumentMut,
+    patch: &TuiConfigPatch,
+) -> io::Result<()> {
+    let theme = patch
+        .theme
+        .as_deref()
+        .map(normalize_tui_theme)
+        .transpose()?;
+    let default_mode = patch
+        .default_mode
+        .as_deref()
+        .map(normalize_tui_default_mode)
+        .transpose()?;
+    let graphics_protocol = patch
+        .graphics_protocol
+        .as_deref()
+        .map(normalize_tui_graphics_protocol)
+        .transpose()?;
+
+    if theme.is_none()
+        && default_mode.is_none()
+        && graphics_protocol.is_none()
+        && patch.osc66_heading_scale.is_none()
+    {
+        return Ok(());
+    }
+
+    if doc.get("tui").is_none() {
+        let mut table = Table::new();
+        table.set_implicit(false);
+        let prefix = if doc.is_empty() {
+            "# Terminal workspace settings.\n"
+        } else {
+            "\n# Terminal workspace settings.\n"
+        };
+        table.decor_mut().set_prefix(prefix);
+        doc.insert("tui", Item::Table(table));
+    }
+
+    let table = doc
+        .get_mut("tui")
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| io::Error::other("config.tui_invalid"))?;
+
+    if let Some(theme) = theme {
+        set_value(table, "theme", Value::from(theme));
+    }
+    if let Some(mode) = default_mode {
+        set_value(table, "default_mode", Value::from(mode));
+    }
+    if let Some(proto) = graphics_protocol {
+        set_value(table, "graphics_protocol", Value::from(proto));
+    }
+    if let Some(osc66) = patch.osc66_heading_scale {
+        set_value(table, "osc66_heading_scale", Value::from(osc66));
+    }
+    Ok(())
+}
+
+/// Reads structured `[tui]` settings from `<config_dir>/config.toml` without creating files.
+pub fn read_tui_config_from_config(config_dir: &Path) -> io::Result<TuiConfig> {
+    let path = config_dir.join("config.toml");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(TuiConfig::default()),
+        Err(err) => return Err(err),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| io::Error::other("config.invalid_utf8"))?;
+    let doc = text
+        .parse::<DocumentMut>()
+        .map_err(|_| io::Error::other("config.invalid_toml"))?;
+    read_tui_config_from_document(&doc)
+}
+
+/// Builds a pure-English Helix-compatible custom theme TOML template.
+pub fn custom_theme_template(inherits: &str, palette_entries: &[(&str, &str)]) -> String {
+    let inherits_literal = Value::from(inherits).to_string();
+    let mut out = String::new();
+    out.push_str("# Custom theme for hortus tui (Helix-compatible format).\n");
+    out.push_str(
+        "# Place under <config_dir>/themes/custom.toml and set theme = \"custom\" in [tui].\n",
+    );
+    out.push_str(&format!("inherits = {inherits_literal}\n\n"));
+    out.push_str("\"ui.background\" = { bg = \"bg\" }\n");
+    out.push_str("\"ui.panel\" = { bg = \"mantle\" }\n");
+    out.push_str("\"ui.text\" = \"fg\"\n");
+    out.push_str("\"ui.selection\" = { fg = \"accent\" }\n");
+    out.push_str("\"markup.heading\" = { fg = \"heading\", modifiers = [\"bold\"] }\n");
+    out.push_str("\"markup.link.url\" = { fg = \"link\" }\n");
+    out.push_str("\"keyword\" = \"keyword\"\n");
+    out.push_str("\"constant.numeric\" = \"constant\"\n\n");
+    out.push_str("[palette]\n");
+    for (key, hex) in palette_entries {
+        let hex_literal = Value::from(*hex).to_string();
+        out.push_str(&format!("{key} = {hex_literal}\n"));
+    }
+    out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TuiThemeValue {
@@ -216,5 +433,164 @@ bad = 123
         assert_eq!(parsed.warnings.len(), 2);
 
         assert!(parse_tui_theme_toml("inherits = [unclosed").is_err());
+    }
+
+    #[test]
+    fn default_config_and_custom_theme_template_use_english_comments_only() {
+        let has_cjk = |text: &str| text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        assert!(!has_cjk(crate::DEFAULT_CONFIG), "DEFAULT_CONFIG has CJK");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(Directories {
+            config: tmp.path().join("config"),
+            cache: tmp.path().join("cache"),
+            data: tmp.path().join("data"),
+        })
+        .unwrap();
+        let initial = fs::read_to_string(store.directories.config.join("config.toml")).unwrap();
+        assert!(!has_cjk(&initial), "initial config.toml has CJK");
+        assert!(initial.contains("font_size = 15.0"));
+        assert!(initial.contains("default_view = \"reading\""));
+
+        let saved = store
+            .save_tui_config(&TuiConfigPatch {
+                theme: Some("gruvbox_dark_medium".into()),
+                default_mode: Some("edit".into()),
+                graphics_protocol: Some("kitty".into()),
+                osc66_heading_scale: Some(false),
+            })
+            .unwrap();
+        assert_eq!(saved.theme.as_deref(), Some("gruvbox_dark_medium"));
+        assert_eq!(saved.default_mode.as_deref(), Some("edit"));
+        assert_eq!(saved.graphics_protocol.as_deref(), Some("kitty_unicode"));
+        assert_eq!(saved.osc66_heading_scale, Some(false));
+        assert!(!saved.effective_osc66());
+
+        let updated = fs::read_to_string(store.directories.config.join("config.toml")).unwrap();
+        assert!(
+            !has_cjk(&updated),
+            "updated config.toml has CJK:\n{updated}"
+        );
+
+        let tpl = custom_theme_template("catppuccin_mocha", &[("bg", "#1E1E2E")]);
+        assert!(!has_cjk(&tpl), "custom theme template has CJK:\n{tpl}");
+        assert!(tpl.contains("inherits = \"catppuccin_mocha\""));
+        assert!(tpl.contains("[palette]"));
+    }
+
+    #[test]
+    fn save_tui_config_and_api_profiles_preserve_comments_unknown_keys_and_strip_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            r#"# Top header comment
+font_size = 15.0 # keep inline
+default_view = "reading"
+custom_top_key = "preserve-me"
+api_key = "sk-top-leak"
+
+[[vault]]
+path = "/notes/alpha" # keep vault comment
+
+[tui]
+# Keep tui comment
+theme = "catppuccin_mocha" # keep theme inline
+graphics_protocol = "kitty"
+unknown_tui_flag = true
+
+[agent]
+default_profile = "cli-1"
+
+[[agent.profiles]]
+id = "cli-1"
+name = "CLI One"
+command = "codex"
+args = ["{guide}"]
+api_key = "sk-cli-leak"
+
+[[agent.api_profiles]]
+id = "anthropic"
+name = "Anthropic"
+format = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+model = "claude-sonnet-4-6"
+api_key = "sk-api-leak"
+"#,
+        )
+        .unwrap();
+
+        let store = Store::open(Directories {
+            config: cfg_dir,
+            cache: tmp.path().join("cache"),
+            data: tmp.path().join("data"),
+        })
+        .unwrap();
+
+        // Reading normalizes legacy "kitty" to "kitty_unicode" and defaults osc66 to true.
+        let loaded = store.tui_config().unwrap();
+        assert_eq!(loaded.graphics_protocol.as_deref(), Some("kitty_unicode"));
+        assert_eq!(loaded.osc66_heading_scale, None);
+        assert!(loaded.effective_osc66());
+
+        // Consecutive updates preserve all comments, unknown keys, vaults, and CLI profiles.
+        store
+            .save_tui_config(&TuiConfigPatch {
+                theme: Some("tokyonight_night".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .save_tui_config(&TuiConfigPatch {
+                default_mode: Some("source".into()),
+                graphics_protocol: Some("ascii".into()),
+                osc66_heading_scale: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_api_agent_profile(&crate::ApiAgentProfile {
+                id: "anthropic".into(),
+                name: "Anthropic".into(),
+                format: "anthropic".into(),
+                base_url: "https://proxy.example.com/v1".into(),
+                model: "claude-sonnet-4-6".into(),
+                proxy: None,
+                reasoning_effort: None,
+                temperature: None,
+                max_tokens: None,
+                max_steps: None,
+            })
+            .unwrap();
+
+        let final_text = fs::read_to_string(&cfg_path).unwrap();
+        for expected in [
+            "# Top header comment",
+            "# keep inline",
+            "custom_top_key = \"preserve-me\"",
+            "[[vault]]",
+            "# keep vault comment",
+            "# Keep tui comment",
+            "# keep theme inline",
+            "unknown_tui_flag = true",
+            "theme = \"tokyonight_night\"",
+            "default_mode = \"source\"",
+            "graphics_protocol = \"ascii\"",
+            "osc66_heading_scale = false",
+            "[[agent.profiles]]",
+            "id = \"cli-1\"",
+            "base_url = \"https://proxy.example.com/v1\"",
+        ] {
+            assert!(
+                final_text.contains(expected),
+                "missing {expected:?} in:\n{final_text}"
+            );
+        }
+        assert!(!final_text.contains("api_key"));
+        assert!(!final_text.contains("sk-top-leak"));
+        assert!(!final_text.contains("sk-cli-leak"));
+        assert!(!final_text.contains("sk-api-leak"));
     }
 }

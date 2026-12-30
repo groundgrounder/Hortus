@@ -1,9 +1,11 @@
 //! 配置、布局和可删除的会话缓存；所有写入都在目标目录原子替换。
 mod api_agent;
+mod api_secret_store;
 mod external_editor;
 mod sha256;
 pub mod tui_theme;
 pub use api_agent::*;
+pub use api_secret_store::*;
 pub use external_editor::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,7 +16,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub use tui_theme::*;
 
-pub const DEFAULT_CONFIG: &str = "# Hortus 通用设置；布局与会话分别保存在 layout.toml 和系统缓存目录。\n# 正文字号（单位：pt）。\nfont_size = 15.0\ndefault_view = \"reading\"\n\n# body_font = \"Serif\"\n# code_font = \"Monospace\"\n# 终端等宽字体族；留空或删除跟随系统 SF Mono。\n# terminal_font = \"Menlo\"\n\n# Agent 启动模板（当前不启用）。command 是可执行文件；裸命令名按应用启动时的 PATH 查找。\n# args 的每个元素是一个 argv 元素，不做 shell 拆分；\"{guide}\" 会替换成完整的内置指南。\n# 含路径分隔符的 command 必须是绝对路径。\n# [agent]\n# command = \"codex\"\n# args = [\"{guide}\"]\n";
+pub const DEFAULT_CONFIG: &str = "\
+# Hortus general settings. Layout and session state live in layout.toml and the system cache directory.
+# Body font size in points.
+font_size = 15.0
+default_view = \"reading\"
+
+# body_font = \"Serif\"
+# code_font = \"Monospace\"
+# Terminal monospace font family. Leave unset or remove to follow the system SF Mono font.
+# terminal_font = \"Menlo\"
+
+# Optional Agent launch template (disabled by default). `command` is the executable;
+# bare command names are resolved via PATH at app launch. Each entry in `args` is passed
+# as a single argv element without shell splitting; \"{guide}\" expands to the built-in guide.
+# Any `command` containing a path separator must be an absolute path.
+# [agent]
+# command = \"codex\"
+# args = [\"{guide}\"]
+";
 
 /// 内置 Agent 指南；CLI 与 FFI 共用同一份文本。
 pub const AGENT_GUIDE: &str = include_str!("../agent-guide.md");
@@ -1361,6 +1381,114 @@ impl Store {
     /// Reads optional `[tui].theme` without rewriting `config.toml`.
     pub fn tui_theme(&self) -> io::Result<Option<String>> {
         tui_theme::read_tui_theme_from_config(&self.directories.config)
+    }
+
+    /// Reads structured `[tui]` settings without creating or rewriting `config.toml`.
+    pub fn tui_config(&self) -> io::Result<TuiConfig> {
+        tui_theme::read_tui_config_from_config(&self.directories.config)
+    }
+
+    /// Ensures `config.toml` exists with pure-English default comments and returns its path.
+    pub fn ensure_config_file(&self) -> io::Result<PathBuf> {
+        let _guard = config_write_guard();
+        let _flock = acquire_file_lock(&self.directories.config, ".config.lock")?;
+        let path = self.config_path();
+        if !path.exists() {
+            atomic_write(&path, DEFAULT_CONFIG.as_bytes())?;
+        }
+        Ok(path)
+    }
+
+    /// Updates `[tui]` keys in place while preserving existing comments, unknown keys,
+    /// `[[vault]]`, `[agent]`, `[[agent.profiles]]`, and `[[agent.api_profiles]]`.
+    pub fn save_tui_config(&self, patch: &TuiConfigPatch) -> io::Result<TuiConfig> {
+        let _guard = config_write_guard();
+        let _flock = acquire_file_lock(&self.directories.config, ".config.lock")?;
+        let path = self.config_path();
+        let text = match fs::read(&path) {
+            Ok(bytes) => {
+                String::from_utf8(bytes).map_err(|_| io::Error::other("config.invalid_utf8"))?
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => DEFAULT_CONFIG.to_owned(),
+            Err(err) => return Err(err),
+        };
+        let mut document = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| io::Error::other("config.invalid_toml"))?;
+        tui_theme::apply_tui_config_patch(&mut document, patch)?;
+        api_agent::strip_api_keys(&mut document);
+        atomic_write(&path, document.to_string().as_bytes())?;
+        tui_theme::read_tui_config_from_document(&document)
+    }
+
+    /// Inserts or updates one `[[agent.api_profiles]]` entry in place while preserving
+    /// all comments, unknown keys, `[[vault]]`, and `[[agent.profiles]]`.
+    pub fn upsert_api_agent_profile(&self, profile: &ApiAgentProfile) -> io::Result<()> {
+        let normalized = profile.normalized()?;
+        let _guard = config_write_guard();
+        let _flock = acquire_file_lock(&self.directories.config, ".config.lock")?;
+        let path = self.config_path();
+        let text = match fs::read(&path) {
+            Ok(bytes) => {
+                String::from_utf8(bytes).map_err(|_| io::Error::other("config.invalid_utf8"))?
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => DEFAULT_CONFIG.to_owned(),
+            Err(err) => return Err(err),
+        };
+        let mut document = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| io::Error::other("config.invalid_toml"))?;
+        if let Some(agent) = document
+            .get("agent")
+            .and_then(toml_edit::Item::as_table_like)
+            && let Some(cli_profiles) = agent
+                .get("profiles")
+                .and_then(toml_edit::Item::as_array_of_tables)
+            && cli_profiles.iter().any(|t| {
+                t.get("id").and_then(toml_edit::Item::as_str).map(str::trim)
+                    == Some(normalized.id.as_str())
+            })
+        {
+            return Err(io::Error::other("agent.profile_invalid"));
+        }
+        let mut existing: Vec<ApiAgentProfile> = match document
+            .get("agent")
+            .and_then(|agent| agent.get("api_profiles"))
+        {
+            None => Vec::new(),
+            Some(item) if item.as_array().is_some_and(toml_edit::Array::is_empty) => Vec::new(),
+            Some(item) => item
+                .as_array_of_tables()
+                .ok_or_else(|| io::Error::other("agent.invalid_config"))?
+                .iter()
+                .map(|table| {
+                    let mut table = table.clone();
+                    if table
+                        .get("proxy")
+                        .and_then(toml_edit::Item::as_table_like)
+                        .is_some_and(|proxy| {
+                            ["mode", "url", "profile"]
+                                .iter()
+                                .all(|key| !proxy.contains_key(key))
+                        })
+                    {
+                        table.remove("proxy");
+                    }
+                    let parsed: ApiAgentProfile =
+                        toml_edit::de::from_document(toml_edit::DocumentMut::from(table))
+                            .map_err(|_| io::Error::other("agent.invalid_config"))?;
+                    parsed.normalized()
+                })
+                .collect::<io::Result<Vec<_>>>()?,
+        };
+        if let Some(slot) = existing.iter_mut().find(|p| p.id == normalized.id) {
+            *slot = normalized;
+        } else {
+            existing.push(normalized);
+        }
+        api_agent::update_api_profiles(&mut document, &existing)?;
+        api_agent::strip_api_keys(&mut document);
+        atomic_write(&path, document.to_string().as_bytes())
     }
 
     /// 读取设置界面的完整快照；语法损坏以外的字段问题返回诊断而不是整体失败。
