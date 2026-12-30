@@ -193,7 +193,7 @@ enum MissingComponent {
 
 /// 规范化可能尚不存在的路径：canonicalize 最近已存在的祖先，再拼接剩余部分。
 /// 符号链接祖先按真实目标判断，库内不存在的持久数据根不能借“不存在”绕过。
-pub(crate) fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
+pub fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
     if let Ok(resolved) = fs::canonicalize(path) {
         return Ok(resolved);
     }

@@ -19,7 +19,6 @@ pub use settings::*;
 pub use tui_theme::*;
 
 use crate::atomic_io::{acquire_file_lock, config_write_guard, set_value};
-use crate::directories::canonicalize_allow_missing;
 use crate::settings::{invalid_font_size, normalize_color_scheme, normalized_font};
 use std::fs;
 use std::io;

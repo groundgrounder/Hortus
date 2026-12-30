@@ -18,13 +18,6 @@ pub struct TuiConfig {
     pub keymap: Option<String>,
 }
 
-impl TuiConfig {
-    /// Returns the effective heading scaling setting (enabled by default).
-    pub fn effective_osc66(&self) -> bool {
-        self.osc66_heading_scale.unwrap_or(true)
-    }
-}
-
 /// Partial update applied in place to `[tui]` without erasing unspecified keys or comments.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TuiConfigPatch {
@@ -537,7 +530,7 @@ bad = 123
         assert_eq!(saved.osc66_heading_scale, Some(false));
         assert_eq!(saved.language.as_deref(), Some("zh"));
         assert_eq!(saved.keymap.as_deref(), Some("vim"));
-        assert!(!saved.effective_osc66());
+        assert_eq!(saved.osc66_heading_scale, Some(false));
 
         let updated = fs::read_to_string(store.directories.config.join("config.toml")).unwrap();
         assert!(
@@ -606,7 +599,6 @@ api_key = "sk-api-leak"
         let loaded = store.tui_config().unwrap();
         assert_eq!(loaded.graphics_protocol.as_deref(), Some("kitty_unicode"));
         assert_eq!(loaded.osc66_heading_scale, None);
-        assert!(loaded.effective_osc66());
 
         // Consecutive updates preserve all comments, unknown keys, vaults, and CLI profiles.
         store
