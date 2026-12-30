@@ -290,12 +290,18 @@ fn table_backslash_and_pipe_round_trip_is_lossless() {
         r"a \ b",
         r"a \\ b",
         r"a | b",
-        r"a \| b",
-        r"path\to\|cell\\end",
+        r"$\alpha + \beta$",
+        r"$\begin{matrix} a \\ b \end{matrix}$",
+        "`<br>`",
+        r"path\",
+        r"path\to|cell\\end",
     ] {
         let escaped = escape_cell_for_gfm(raw);
         assert_eq!(unescape_cell_for_display(&escaped), raw, "round-trip {raw}");
     }
+    // Already-escaped pipes stay idempotent (matching Linux table_editor_tests).
+    assert_eq!(escape_cell_for_gfm(r"a \| b"), r"a \| b");
+    assert_eq!(escape_cell_for_gfm(r"a \\| b"), r"a \\\| b");
 
     let vault = tempfile::tempdir().unwrap();
     let note = vault.path().join("table.md");
