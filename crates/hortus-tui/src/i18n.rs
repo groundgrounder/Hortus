@@ -4,7 +4,7 @@
 
 //! Centralized bilingual copy for the terminal frontend.
 
-use hortus_agent::api::ApiError;
+pub use crate::i18n_format::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Lang {
@@ -236,6 +236,29 @@ pub enum Key {
     StatusVimSaveFirstToQuit,
     StatusVimSaveFirstToClose,
     StatusVimNoPreviousSearch,
+    ViewportTooSmall,
+    DiagramKindMindmap,
+    DiagramKindFlowchart,
+    DiagramKindSequence,
+    DiagramKindState,
+    DiagramKindClass,
+    DiagramKindEr,
+    DiagramKindPie,
+    DiagramKindTimeline,
+    DiagramKindQuadrant,
+    DiagramKindGantt,
+    DiagramKindGitGraph,
+    DiagramKindXyChart,
+    DiagramKindJourney,
+    DiagramKindKanban,
+    DiagramKindRadar,
+    DiagramKindSankey,
+    DiagramKindTreemap,
+    DiagramKindPacket,
+    DiagramKindBlock,
+    DiagramKindRequirement,
+    DiagramKindArchitecture,
+    DiagramKindC4,
 }
 
 pub fn tr(lang: Lang, key: Key) -> &'static str {
@@ -287,7 +310,7 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::En, Key::StatusRestoreDirtyPrompt) => {
             "Unsaved changes · press Restore again to replace"
         }
-        (Lang::Zh, Key::StatusRestoreDirtyPrompt) => "有未保存内容 · 再按恢复以覆盖",
+        (Lang::Zh, Key::StatusRestoreDirtyPrompt) => "有未保存内容 · 再按「恢复」以覆盖",
         (Lang::En, Key::StatusReloadedConfig) => "Reloaded config.toml",
         (Lang::Zh, Key::StatusReloadedConfig) => "已重载 config.toml",
         (Lang::En, Key::StatusReloadedTheme) => "Reloaded custom theme",
@@ -374,7 +397,7 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::QuickOpenCmdConfig) => "编辑 config.toml",
         (Lang::En, Key::QuickOpenCmdConfigHint) => "config.toml",
         (Lang::Zh, Key::QuickOpenCmdConfigHint) => "config.toml",
-        (Lang::En, Key::QuickOpenCmdExternal) => "Edit in External Editor",
+        (Lang::En, Key::QuickOpenCmdExternal) => "Edit in external editor",
         (Lang::Zh, Key::QuickOpenCmdExternal) => "用外部编辑器打开",
         (Lang::En, Key::QuickOpenCmdExternalHint) => "Ctrl+G",
         (Lang::Zh, Key::QuickOpenCmdExternalHint) => "Ctrl+G",
@@ -419,11 +442,11 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::En, Key::SettingsLabelCustomTheme) => "Custom theme",
         (Lang::Zh, Key::SettingsLabelCustomTheme) => "自定义主题",
         (Lang::En, Key::SettingsCustomizeAction) => "Edit theme file",
-        (Lang::Zh, Key::SettingsCustomizeAction) => "自定义配色",
+        (Lang::Zh, Key::SettingsCustomizeAction) => "编辑主题文件",
         (Lang::En, Key::SettingsFootAppearance) => {
             "Changes apply right away and save to config.toml."
         }
-        (Lang::Zh, Key::SettingsFootAppearance) => "修改立即生效，保留原有注释写回 config.toml。",
+        (Lang::Zh, Key::SettingsFootAppearance) => "修改立即生效并写回 config.toml。",
         (Lang::En, Key::SettingsLabelDefaultView) => "Default view",
         (Lang::Zh, Key::SettingsLabelDefaultView) => "默认视图",
         (Lang::En, Key::SettingsLabelGraphics) => "Diagrams",
@@ -570,10 +593,10 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::AgentModelKindLocal) => "本地端点",
         (Lang::En, Key::AgentModelKindAnthropic) => "Anthropic",
         (Lang::Zh, Key::AgentModelKindAnthropic) => "Anthropic",
-        (Lang::En, Key::AgentModelKindOpenAi) => "OpenAI",
+        (Lang::En, Key::AgentModelKindOpenAi) => "OpenAI compatible",
         (Lang::Zh, Key::AgentModelKindOpenAi) => "OpenAI 兼容",
-        (Lang::En, Key::AgentModelKindAcp) => "ACP",
-        (Lang::Zh, Key::AgentModelKindAcp) => "ACP",
+        (Lang::En, Key::AgentModelKindAcp) => "External tool",
+        (Lang::Zh, Key::AgentModelKindAcp) => "外部工具",
         (Lang::En, Key::AgentModelKindCodex) => "Codex",
         (Lang::Zh, Key::AgentModelKindCodex) => "Codex",
         (Lang::En, Key::AgentModelKindCli) => "Command tool",
@@ -670,71 +693,51 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::StatusVimSaveFirstToClose) => "有未保存内容 · 可用 :q! 关闭",
         (Lang::En, Key::StatusVimNoPreviousSearch) => "No previous search",
         (Lang::Zh, Key::StatusVimNoPreviousSearch) => "没有上次查找记录",
-    }
-}
-
-pub fn format_agent_role(_lang: Lang, model_short: &str) -> String {
-    format!("Agent · {model_short}")
-}
-
-pub fn format_effort_indicator(lang: Lang, effort_label: &str) -> String {
-    match lang {
-        Lang::En => format!("{}: {effort_label}", tr(lang, Key::AgentEffortLabel)),
-        Lang::Zh => format!("{}：{effort_label}", tr(lang, Key::AgentEffortLabel)),
-    }
-}
-
-pub fn format_thought_header(lang: Lang, open: bool, effort_label: &str, secs: f32) -> String {
-    let tri = if open { "▾" } else { "▸" };
-    match lang {
-        Lang::En => format!("{tri} Thinking · {effort_label} · {secs:.1}s"),
-        Lang::Zh => format!("{tri} 思考 · {effort_label} · {secs:.1} 秒"),
-    }
-}
-
-pub fn format_model_switched(lang: Lang, model_full: &str) -> String {
-    match lang {
-        Lang::En => format!("Switched model to {model_full}"),
-        Lang::Zh => format!("模型已切换为 {model_full}"),
-    }
-}
-
-pub fn format_effort_switched(lang: Lang, effort_label: &str) -> String {
-    match lang {
-        Lang::En => format!("Thinking effort set to {effort_label}"),
-        Lang::Zh => format!("思考强度已设为「{effort_label}」"),
-    }
-}
-
-pub fn format_perm_switched(lang: Lang, perm_label: &str) -> String {
-    match lang {
-        Lang::En => format!("Permission mode set to {perm_label}"),
-        Lang::Zh => format!("权限已切换为「{perm_label}」"),
-    }
-}
-
-pub fn format_models_ok(lang: Lang, count: usize) -> String {
-    match lang {
-        Lang::En if count == 0 => "Connected · endpoint reachable".into(),
-        Lang::Zh if count == 0 => "连接正常 · 接口可达".into(),
-        Lang::En => format!("Connected · {count} models"),
-        Lang::Zh => format!("连接正常 · {count} 个模型"),
-    }
-}
-
-pub fn localized_api_error(lang: Lang, err: ApiError) -> &'static str {
-    match err {
-        ApiError::AuthRequired => tr(lang, Key::AgentErrAuthRequired),
-        ApiError::RateLimited => tr(lang, Key::AgentErrRateLimited),
-        ApiError::NetworkError => tr(lang, Key::AgentErrNetwork),
-        ApiError::Timeout => tr(lang, Key::AgentErrTimeout),
-        ApiError::InvalidConfig => tr(lang, Key::AgentErrInvalidConfig),
-        ApiError::ToolsUnsupported => tr(lang, Key::AgentErrToolsUnsupported),
-        ApiError::ProtocolError => tr(lang, Key::AgentErrProtocol),
-        ApiError::TurnBusy => tr(lang, Key::AgentErrTurnBusy),
-        ApiError::ApprovalExpired => tr(lang, Key::AgentErrApprovalExpired),
-        ApiError::Cancelled => tr(lang, Key::AgentTurnCancelled),
-        ApiError::Closed => tr(lang, Key::AgentErrClosed),
-        ApiError::StepLimit => tr(lang, Key::AgentErrStepLimit),
+        (Lang::En, Key::ViewportTooSmall) => "Window too small",
+        (Lang::Zh, Key::ViewportTooSmall) => "窗口过小",
+        (Lang::En, Key::DiagramKindMindmap) => "Mindmap",
+        (Lang::Zh, Key::DiagramKindMindmap) => "思维导图",
+        (Lang::En, Key::DiagramKindFlowchart) => "Flowchart",
+        (Lang::Zh, Key::DiagramKindFlowchart) => "流程图",
+        (Lang::En, Key::DiagramKindSequence) => "Sequence diagram",
+        (Lang::Zh, Key::DiagramKindSequence) => "时序图",
+        (Lang::En, Key::DiagramKindState) => "State diagram",
+        (Lang::Zh, Key::DiagramKindState) => "状态图",
+        (Lang::En, Key::DiagramKindClass) => "Class diagram",
+        (Lang::Zh, Key::DiagramKindClass) => "类图",
+        (Lang::En, Key::DiagramKindEr) => "Entity relationship",
+        (Lang::Zh, Key::DiagramKindEr) => "实体关系图",
+        (Lang::En, Key::DiagramKindPie) => "Pie chart",
+        (Lang::Zh, Key::DiagramKindPie) => "饼图",
+        (Lang::En, Key::DiagramKindTimeline) => "Timeline",
+        (Lang::Zh, Key::DiagramKindTimeline) => "时间线",
+        (Lang::En, Key::DiagramKindQuadrant) => "Quadrant chart",
+        (Lang::Zh, Key::DiagramKindQuadrant) => "象限图",
+        (Lang::En, Key::DiagramKindGantt) => "Gantt chart",
+        (Lang::Zh, Key::DiagramKindGantt) => "甘特图",
+        (Lang::En, Key::DiagramKindGitGraph) => "Branch history",
+        (Lang::Zh, Key::DiagramKindGitGraph) => "分支图",
+        (Lang::En, Key::DiagramKindXyChart) => "XY chart",
+        (Lang::Zh, Key::DiagramKindXyChart) => "XY 图表",
+        (Lang::En, Key::DiagramKindJourney) => "User journey",
+        (Lang::Zh, Key::DiagramKindJourney) => "用户旅程",
+        (Lang::En, Key::DiagramKindKanban) => "Kanban",
+        (Lang::Zh, Key::DiagramKindKanban) => "看板",
+        (Lang::En, Key::DiagramKindRadar) => "Radar chart",
+        (Lang::Zh, Key::DiagramKindRadar) => "雷达图",
+        (Lang::En, Key::DiagramKindSankey) => "Sankey diagram",
+        (Lang::Zh, Key::DiagramKindSankey) => "桑基图",
+        (Lang::En, Key::DiagramKindTreemap) => "Treemap",
+        (Lang::Zh, Key::DiagramKindTreemap) => "矩形树图",
+        (Lang::En, Key::DiagramKindPacket) => "Packet layout",
+        (Lang::Zh, Key::DiagramKindPacket) => "数据包图",
+        (Lang::En, Key::DiagramKindBlock) => "Block diagram",
+        (Lang::Zh, Key::DiagramKindBlock) => "框图",
+        (Lang::En, Key::DiagramKindRequirement) => "Requirements",
+        (Lang::Zh, Key::DiagramKindRequirement) => "需求图",
+        (Lang::En, Key::DiagramKindArchitecture) => "Architecture",
+        (Lang::Zh, Key::DiagramKindArchitecture) => "架构图",
+        (Lang::En, Key::DiagramKindC4) => "System context",
+        (Lang::Zh, Key::DiagramKindC4) => "C4 图",
     }
 }

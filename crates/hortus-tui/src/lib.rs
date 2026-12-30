@@ -12,6 +12,7 @@ pub mod doc;
 pub mod dump;
 pub mod graphics;
 pub mod i18n;
+mod i18n_format;
 pub mod render;
 pub mod theme;
 pub mod tty;
