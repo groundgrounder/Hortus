@@ -339,11 +339,13 @@ fn exports_and_validates_workspace_snapshots_when_evidence_dir_is_set() {
                 model_short: "Sonnet 4.6".into(),
             },
             thought: "先读取 beta.md 并定位核心接口段落。".into(),
+            thought_tail: String::new(),
             thought_open: true,
             thought_effort: EffortLevel::High,
             thought_started: None,
             thought_elapsed_fixed: Some(1.2),
             text: "已整理 beta.md 的检索关键词与引用关系。".into(),
+            text_tail: String::new(),
             traces: vec![AgentToolTrace {
                 item_id: 1,
                 title: "read_note beta.md".into(),

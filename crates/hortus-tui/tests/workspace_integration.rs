@@ -264,6 +264,11 @@ fn three_pane_layout_narrow_collapse_and_standalone_upgrade() {
     );
     assert!(solo_text.contains("打开所在文件夹"), "{solo_text}");
 
+    // Move onto body text (line 0 is protected frontmatter fence `---`).
+    sh.ws.active_session_mut().cursor = SourcePos {
+        line: 5,
+        byte_col: 0,
+    };
     sh.type_str("UNSAVED_");
     let cursor_before = sh.ws.active_session().cursor;
     let text_before = sh.ws.active_session().text();

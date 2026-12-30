@@ -334,10 +334,9 @@ fn tui_i18n_conforms_to_copy_glossary_and_has_no_dead_keys() {
         other_sources.push_str(&fs::read_to_string(&path).unwrap());
         other_sources.push('\n');
     }
-    let i18n_tail_start = i18n_src
-        .find("pub fn format_agent_role")
-        .expect("format helpers after tr");
-    other_sources.push_str(&i18n_src[i18n_tail_start..]);
+    if let Some(i18n_tail_start) = i18n_src.find("pub fn format_agent_role") {
+        other_sources.push_str(&i18n_src[i18n_tail_start..]);
+    }
 
     for key in &variants {
         let needle = format!("Key::{key}");

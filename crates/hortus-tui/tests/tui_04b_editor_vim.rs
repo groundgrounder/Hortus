@@ -359,13 +359,16 @@ fn pending_table_space_undo_resets_dirty_and_pending_state() {
     h.press(KeyCode::Char(' '), KeyModifiers::NONE);
     h.frame();
     assert!(h.ws.active_session().pending_table_space.is_some());
-    assert!(h.ws.active_session().dirty);
-    h.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert!(
+        !h.ws.active_session().dirty,
+        "transient PendingTableSpace must not mark unchanged serialized text dirty"
+    );
+    h.press(KeyCode::Backspace, KeyModifiers::NONE);
     h.frame();
     assert!(h.ws.active_session().pending_table_space.is_none());
     assert!(!h.ws.active_session().dirty);
 
-    // Vim keymap: i Space Esc u
+    // Vim keymap: i Space Esc does not leave phantom dirty flag
     let (_t2, mut h2) = open_ws(&note, Mode::Edit, Keymap::Vim, 100, 30);
     h2.ws.active_session_mut().cursor = SourcePos {
         line: 2,
@@ -377,7 +380,7 @@ fn pending_table_space_undo_resets_dirty_and_pending_state() {
     h2.press(KeyCode::Char(' '), KeyModifiers::NONE);
     h2.press(KeyCode::Esc, KeyModifiers::NONE);
     h2.frame();
-    assert!(h2.ws.active_session().dirty);
+    assert!(!h2.ws.active_session().dirty);
     h2.press(KeyCode::Char('u'), KeyModifiers::NONE);
     h2.frame();
     assert!(h2.ws.active_session().pending_table_space.is_none());

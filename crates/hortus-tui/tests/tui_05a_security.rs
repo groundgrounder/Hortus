@@ -179,7 +179,7 @@ fn cli_permission_switch_in_and_out_of_readonly_closes_backend_and_restarts() {
     ws.set_agent_permission_mode(PermissionMode::AutoApprove);
     assert!(ws.send_agent_message("first".into()));
     poll_until(&mut ws, "first turn completes", |w| {
-        w.agent.active_turn.is_none()
+        w.agent.active_turn.is_none() && !w.agent.starting_cli()
     });
     assert!(ws.agent.has_active_backend());
     assert_eq!(
@@ -198,7 +198,7 @@ fn cli_permission_switch_in_and_out_of_readonly_closes_backend_and_restarts() {
         ws.toast
     );
     poll_until(&mut ws, "second turn completes", |w| {
-        w.agent.active_turn.is_none()
+        w.agent.active_turn.is_none() && !w.agent.starting_cli()
     });
     assert!(ws.agent.has_active_backend());
     assert_eq!(
@@ -211,7 +211,7 @@ fn cli_permission_switch_in_and_out_of_readonly_closes_backend_and_restarts() {
     assert!(!ws.agent.has_active_backend());
     assert!(ws.send_agent_message("third".into()));
     poll_until(&mut ws, "third turn completes", |w| {
-        w.agent.active_turn.is_none()
+        w.agent.active_turn.is_none() && !w.agent.starting_cli()
     });
     assert_eq!(
         *seen_modes.lock().unwrap(),
