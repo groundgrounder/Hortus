@@ -8,7 +8,9 @@ use crate::i18n::Lang;
 use crate::layout::{LayoutParams, build_visual_layout, ensure_cursor_visible};
 use crate::protocol::{PLACEHOLDER_CHAR, Proto};
 use crate::raster::Rasterizer;
-use crate::render::{FileSwitcherState, RenderOverlay, content_geometry, render_frame};
+use crate::render::{
+    FileSwitcherState, RenderOverlay, UploadedImages, content_geometry, render_frame,
+};
 use crate::session::{DocSession, Mode};
 use crate::theme::Palette;
 use base64::Engine as _;
@@ -82,7 +84,7 @@ pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
 
-    let mut uploaded = std::collections::HashSet::new();
+    let mut uploaded = UploadedImages::default();
     let proto_stream =
         overlay.encode_protocol_stream(&layout, opts.proto, opts.palette, &mut uploaded);
 

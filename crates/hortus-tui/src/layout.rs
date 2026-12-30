@@ -1724,16 +1724,16 @@ fn find_delimited_pairs(
             i += 1;
             continue;
         }
-        if line[i..].starts_with(open) {
-            if let Some(rel) = line[i + open.len()..].find(close) {
-                let inner_start = i + open.len();
-                let inner_end = inner_start + rel;
-                let end = inner_end + close.len();
-                if inner_end > inner_start && !protected[i..end].iter().any(|&p| p) {
-                    pairs.push((i, end));
-                    i = end;
-                    continue;
-                }
+        if line[i..].starts_with(open)
+            && let Some(rel) = line[i + open.len()..].find(close)
+        {
+            let inner_start = i + open.len();
+            let inner_end = inner_start + rel;
+            let end = inner_end + close.len();
+            if inner_end > inner_start && !protected[i..end].iter().any(|&p| p) {
+                pairs.push((i, end));
+                i = end;
+                continue;
             }
         }
         i += line[i..].chars().next().map_or(1, char::len_utf8);

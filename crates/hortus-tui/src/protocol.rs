@@ -163,19 +163,12 @@ pub fn placement_id_underline(placement_id: u32) -> Color {
     )
 }
 
-/// Encodes chunked PNG upload + virtual placement (`U=1`) sequences in quiet mode (`q=2`).
-pub fn encode_virtual_upload(
-    image_id: u32,
-    placement_id: u32,
-    cols: u16,
-    rows: u16,
-    png_bytes: &[u8],
-) -> String {
+/// Encodes a chunked PNG image transfer (`a=t,f=100`) in quiet mode (`q=2`).
+pub fn encode_image_upload(image_id: u32, png_bytes: &[u8]) -> String {
     let id = image_id.max(1);
-    let pid = placement_id.max(1);
     let encoded = base64::engine::general_purpose::STANDARD.encode(png_bytes);
     const CHUNK: usize = 4096;
-    let mut out = String::with_capacity(encoded.len() + 192);
+    let mut out = String::with_capacity(encoded.len() + 64);
     if encoded.len() <= CHUNK {
         let _ = write!(out, "\x1b_Ga=t,f=100,i={id},q=2,m=0;{encoded}\x1b\\");
     } else {
@@ -194,10 +187,31 @@ pub fn encode_virtual_upload(
             offset = end;
         }
     }
-    let _ = write!(
-        out,
-        "\x1b_Ga=p,U=1,i={id},p={pid},c={cols},r={rows},q=2\x1b\\"
-    );
+    out
+}
+
+/// Encodes a virtual placement (`a=p,U=1`) binding an image ID and placement ID to a cell grid.
+pub fn encode_virtual_placement(image_id: u32, placement_id: u32, cols: u16, rows: u16) -> String {
+    let id = image_id.max(1);
+    let pid = placement_id.max(1);
+    format!("\x1b_Ga=p,U=1,i={id},p={pid},c={cols},r={rows},q=2\x1b\\")
+}
+
+/// Encodes chunked PNG upload + virtual placement (`U=1`) sequences in quiet mode (`q=2`).
+pub fn encode_virtual_upload(
+    image_id: u32,
+    placement_id: u32,
+    cols: u16,
+    rows: u16,
+    png_bytes: &[u8],
+) -> String {
+    let mut out = encode_image_upload(image_id, png_bytes);
+    out.push_str(&encode_virtual_placement(
+        image_id,
+        placement_id,
+        cols,
+        rows,
+    ));
     out
 }
 

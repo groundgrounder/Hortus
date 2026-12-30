@@ -42,7 +42,6 @@ pub enum Key {
     ModeEdit,
     ModeSource,
     EncodingUtf8,
-    EncodingAscii,
     DrawerCloseHint,
     DrawerHeaderDiagram,
     DrawerHeaderMath,
@@ -75,9 +74,6 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
 
         (Lang::En, Key::EncodingUtf8) => "UTF-8",
         (Lang::Zh, Key::EncodingUtf8) => "UTF-8",
-
-        (Lang::En, Key::EncodingAscii) => "Text",
-        (Lang::Zh, Key::EncodingAscii) => "纯字符",
 
         (Lang::En, Key::DrawerCloseHint) => "Esc to collapse",
         (Lang::Zh, Key::DrawerCloseHint) => "按 Esc 收起",
@@ -141,7 +137,6 @@ mod tests {
         Key::ModeEdit,
         Key::ModeSource,
         Key::EncodingUtf8,
-        Key::EncodingAscii,
         Key::DrawerCloseHint,
         Key::DrawerHeaderDiagram,
         Key::DrawerHeaderMath,

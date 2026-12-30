@@ -64,6 +64,9 @@ $$
     );
     let txt = fs::read_to_string(&read_txt).unwrap();
     assert!(txt.contains("阅读"), "{txt}");
+    assert!(txt.contains("catppuccin_mocha  UTF-8  "), "{txt}");
+    assert!(!txt.contains("纯字符"), "{txt}");
+    assert!(!txt.contains("  Text  "), "{txt}");
     for forbidden in ["实时预览", "U+10EEEE", "OSC 66", "Vault"] {
         assert!(!txt.contains(forbidden), "leaked {forbidden} in {txt}");
     }
@@ -99,6 +102,8 @@ $$
     assert!(svg.contains("data:image/png;base64,"));
     assert!(svg.contains("图表源码"));
     assert!(svg.contains("编辑"));
+    assert!(svg.contains("UTF-8"));
+    assert!(!svg.contains("纯字符"));
 
     // Source mode (ascii fallback) - zero graphics escapes
     let src_txt = dir.path().join("source.txt");
@@ -129,5 +134,8 @@ $$
     let stxt = fs::read_to_string(&src_txt).unwrap();
     assert!(stxt.contains("源码"), "{stxt}");
     assert!(stxt.contains("proto_bytes=0"), "{stxt}");
+    assert!(stxt.contains("catppuccin_mocha  UTF-8  "), "{stxt}");
+    assert!(!stxt.contains("纯字符"), "{stxt}");
+    assert!(!stxt.contains("  Text  "), "{stxt}");
     assert!(!stxt.contains('\x1b'));
 }

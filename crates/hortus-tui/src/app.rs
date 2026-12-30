@@ -11,8 +11,10 @@ use crate::layout::{
 };
 use crate::protocol::{Proto, encode_virtual_delete};
 use crate::raster::Rasterizer;
-use crate::render::{FileSwitcherState, RenderOverlay, content_geometry, render_frame};
-use crate::session::{DocSession, Mode, SaveError};
+use crate::render::{
+    FileSwitcherState, RenderOverlay, UploadedImages, content_geometry, render_frame,
+};
+use crate::session::{DocSession, Mode, SaveError, SourcePos};
 use crate::theme::Palette;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -25,7 +27,6 @@ use crossterm::terminal::{
 use ratatui_core::layout::Rect;
 use ratatui_core::terminal::Terminal;
 use ratatui_crossterm::CrosstermBackend;
-use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -39,7 +40,7 @@ pub struct RunOptions<'a> {
 }
 
 struct TerminalGuard {
-    uploaded: HashSet<(u32, u16, u16)>,
+    uploaded: UploadedImages,
     proto: Proto,
 }
 
@@ -47,8 +48,8 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut out = io::stdout();
         if self.proto == Proto::Kitty {
-            for (id, _, _) in &self.uploaded {
-                let _ = out.write_all(encode_virtual_delete(*id).as_bytes());
+            for id in self.uploaded.image_ids() {
+                let _ = out.write_all(encode_virtual_delete(id).as_bytes());
             }
         }
         let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen);
@@ -63,7 +64,7 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture).map_err(|e| e.to_string())?;
     let mut guard = TerminalGuard {
-        uploaded: HashSet::new(),
+        uploaded: UploadedImages::default(),
         proto: opts.proto,
     };
 
@@ -77,23 +78,13 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
         let size = terminal.size().map_err(|e| e.to_string())?;
         let area = Rect::new(0, 0, size.width, size.height);
         let (_, content_w, viewport_rows) = content_geometry(area);
-        let text = session.text();
-        let layout = build_visual_layout(LayoutParams {
-            text: &text,
-            mode: session.mode,
-            proto: opts.proto,
-            lang: opts.lang,
-            cursor: session.cursor,
-            is_mmd: session.is_mmd,
-            content_width: content_w as usize,
-            diagram_drawer_collapsed: session.diagram_drawer_collapsed,
-            palette: opts.palette,
-            rasterizer: &mut rasterizer,
-        });
-        ensure_cursor_visible(
-            &layout,
-            session.cursor,
-            &mut session.scroll_row,
+        let layout = build_frame_layout(
+            &mut session,
+            opts.proto,
+            opts.lang,
+            opts.palette,
+            &mut rasterizer,
+            content_w as usize,
             viewport_rows as usize,
         );
 
@@ -166,11 +157,9 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                     viewport_rows as usize,
                 );
             }
-            Event::Paste(pasted) => {
-                if !switcher.open && session.mode != Mode::Read {
-                    session.insert_text(&pasted);
-                    toast = None;
-                }
+            Event::Paste(pasted) if !switcher.open && session.mode != Mode::Read => {
+                session.insert_text(&pasted);
+                toast = None;
             }
             _ => {}
         }
@@ -178,8 +167,48 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
     Ok(())
 }
 
+pub fn build_frame_layout(
+    session: &mut DocSession,
+    proto: Proto,
+    lang: Lang,
+    palette: &Palette,
+    rasterizer: &mut Rasterizer,
+    content_width: usize,
+    viewport_rows: usize,
+) -> VisualLayout {
+    let text = session.text();
+    let layout = build_visual_layout(LayoutParams {
+        text: &text,
+        mode: session.mode,
+        proto,
+        lang,
+        cursor: session.cursor,
+        is_mmd: session.is_mmd,
+        content_width,
+        diagram_drawer_collapsed: session.diagram_drawer_collapsed,
+        palette,
+        rasterizer,
+    });
+    sync_scroll_for_mode(&layout, session, viewport_rows);
+    layout
+}
+
+fn sync_scroll_for_mode(layout: &VisualLayout, session: &mut DocSession, viewport_rows: usize) {
+    if session.mode == Mode::Read {
+        let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
+        session.scroll_row = session.scroll_row.min(max_scroll);
+    } else {
+        ensure_cursor_visible(
+            layout,
+            session.cursor,
+            &mut session.scroll_row,
+            viewport_rows,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn handle_key(
+pub fn handle_key(
     key: KeyEvent,
     session: &mut DocSession,
     layout: &VisualLayout,
@@ -361,9 +390,13 @@ fn handle_key(
         KeyCode::Home if session.mode != Mode::Read => session.move_home(),
         KeyCode::End if session.mode != Mode::Read => session.move_end(),
         KeyCode::Enter if session.mode != Mode::Read => {
-            if session.diagram_drawer_collapsed.is_some() {
-                session.diagram_drawer_collapsed = None;
-            } else {
+            let reopen_drawer = session.diagram_drawer_collapsed.is_some_and(|diag_idx| {
+                layout.diagrams.get(diag_idx).is_some_and(|block| {
+                    session.cursor.line >= block.start_line && session.cursor.line <= block.end_line
+                })
+            });
+            session.diagram_drawer_collapsed = None;
+            if !reopen_drawer {
                 session.insert_newline();
                 *toast = None;
             }
@@ -428,7 +461,8 @@ fn switch_mode(
     content_w: usize,
     viewport_rows: usize,
 ) {
-    let anchor_line = if session.mode == Mode::Read {
+    let from_read = session.mode == Mode::Read;
+    let anchor_line = if from_read {
         old_layout
             .rows
             .get(session.scroll_row)
@@ -437,6 +471,17 @@ fn switch_mode(
     } else {
         session.cursor.line
     };
+    if from_read {
+        let cursor_vrow = old_layout.source_to_visual(session.cursor).vrow;
+        let visible_end = session.scroll_row.saturating_add(viewport_rows);
+        if cursor_vrow < session.scroll_row || cursor_vrow >= visible_end {
+            session.cursor = SourcePos {
+                line: anchor_line,
+                byte_col: 0,
+            };
+            session.preferred_col = None;
+        }
+    }
     session.mode = next_mode;
     session.diagram_drawer_collapsed = None;
     let text = session.text();
@@ -459,4 +504,5 @@ fn switch_mode(
         &new_layout,
         viewport_rows,
     );
+    sync_scroll_for_mode(&new_layout, session, viewport_rows);
 }

@@ -9,8 +9,8 @@ use crate::layout::{
     ImagePlacement, RowKind, SpanStyle, VisualLayout, VisualRow, display_width, grapheme_width,
 };
 use crate::protocol::{
-    Proto, encode_osc66_heading, encode_placeholder_slice, encode_virtual_upload, image_id_fg,
-    placeholder_symbol, placement_id_underline,
+    Proto, encode_image_upload, encode_osc66_heading, encode_placeholder_slice,
+    encode_virtual_placement, image_id_fg, placeholder_symbol, placement_id_underline,
 };
 use crate::session::{DocSession, Mode};
 use crate::theme::Palette;
@@ -41,6 +41,18 @@ pub struct VisibleSlice {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct UploadedImages {
+    data: std::collections::HashSet<u32>,
+    placements: std::collections::HashSet<(u32, u32, u16, u16)>,
+}
+
+impl UploadedImages {
+    pub fn image_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.data.iter().copied()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RenderOverlay {
     pub visible_slices: Vec<VisibleSlice>,
     pub osc66_runs: Vec<Osc66Run>,
@@ -59,7 +71,7 @@ impl RenderOverlay {
         layout: &VisualLayout,
         proto: Proto,
         palette: &Palette,
-        uploaded: &mut std::collections::HashSet<(u32, u16, u16)>,
+        uploaded: &mut UploadedImages,
     ) -> String {
         if proto != Proto::Kitty {
             return String::new();
@@ -69,14 +81,24 @@ impl RenderOverlay {
             let Some(placement) = layout.placements.get(slice.placement_idx) else {
                 continue;
             };
-            let key = (placement.image_id, placement.cols, placement.rows);
-            if uploaded.insert(key) {
-                out.push_str(&encode_virtual_upload(
+            if uploaded.data.insert(placement.image_id) {
+                out.push_str(&encode_image_upload(
+                    placement.image_id,
+                    &placement.image.png,
+                ));
+            }
+            let placement_key = (
+                placement.image_id,
+                placement.placement_id,
+                placement.cols,
+                placement.rows,
+            );
+            if uploaded.placements.insert(placement_key) {
+                out.push_str(&encode_virtual_placement(
                     placement.image_id,
                     placement.placement_id,
                     placement.cols,
                     placement.rows,
-                    &placement.image.png,
                 ));
             }
             out.push_str(&encode_placeholder_slice(
@@ -104,20 +126,11 @@ impl RenderOverlay {
     }
 }
 
+#[derive(Default)]
 pub struct FileSwitcherState {
     pub open: bool,
     pub query: String,
     pub selected: usize,
-}
-
-impl Default for FileSwitcherState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            query: String::new(),
-            selected: 0,
-        }
-    }
 }
 
 impl FileSwitcherState {
@@ -232,7 +245,7 @@ pub fn render_frame(
         render_file_switcher(buf, area, session, switcher, palette, lang);
     }
 
-    render_statusline(buf, area, session, palette, lang, proto, toast);
+    render_statusline(buf, area, session, palette, lang, toast);
     overlay
 }
 
@@ -463,7 +476,6 @@ fn render_statusline(
     session: &DocSession,
     palette: &Palette,
     lang: Lang,
-    proto: Proto,
     toast: Option<&str>,
 ) {
     if area.height == 0 {
@@ -519,11 +531,7 @@ fn render_statusline(
     }
 
     let (line_1, col_1) = session.cursor_1based_display();
-    let enc = if proto.supports_images() {
-        tr(lang, Key::EncodingUtf8)
-    } else {
-        tr(lang, Key::EncodingAscii)
-    };
+    let enc = tr(lang, Key::EncodingUtf8);
     let right_text = format!("{}  {}  {line_1}:{col_1} ", palette.slug, enc);
     let right_w = display_width(&right_text) as u16;
     if area.width > right_w + 4 {
@@ -784,7 +792,7 @@ mod tests {
             );
         })
         .unwrap();
-        let mut uploaded = std::collections::HashSet::new();
+        let mut uploaded = UploadedImages::default();
         let stream_ascii = overlay_ascii.encode_protocol_stream(
             &lyt_ascii,
             Proto::Ascii,
@@ -814,6 +822,8 @@ mod tests {
         assert!(!buf_text.contains("\x1b_G"));
         assert!(!buf_text.contains("\x1b]66;"));
         assert!(buf_text.contains("阅读"));
+        assert!(buf_text.contains("catppuccin_mocha  UTF-8  "));
+        assert!(!buf_text.contains("纯字符"));
 
         // 2. Kitty mode with partial scroll clipping
         let mut session_kitty = DocSession::open(&file, Some(Mode::Read)).unwrap();
@@ -867,5 +877,124 @@ mod tests {
         );
         assert!(stream_k.contains("U=1"));
         assert!(stream_k.contains(PLACEHOLDER_CHAR));
+    }
+
+    #[test]
+    fn repeated_images_upload_once_and_emit_each_placement() {
+        let md = "\
+$x^2+1$
+
+$y$
+
+$x^2+1$
+
+```mermaid
+flowchart LR
+  A[Shared] --> B[Formula]
+```
+
+```mermaid
+flowchart LR
+  A[Shared] --> B[Formula]
+```
+";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("repeat.md");
+        std::fs::write(&file, md).unwrap();
+        let session = DocSession::open(&file, Some(Mode::Read)).unwrap();
+        let mut raster = Rasterizer::new();
+        let layout = build_visual_layout(LayoutParams {
+            text: &session.text(),
+            mode: session.mode,
+            proto: Proto::Kitty,
+            lang: Lang::Zh,
+            cursor: SourcePos::default(),
+            is_mmd: false,
+            content_width: 80,
+            diagram_drawer_collapsed: None,
+            palette: &CATPPUCCIN_MOCHA,
+            rasterizer: &mut raster,
+        });
+
+        let inline_count = layout
+            .placements
+            .iter()
+            .filter(|p| p.kind == crate::layout::PlacementKind::InlineMath)
+            .count();
+        assert_eq!(inline_count, 3, "expected three inline placements");
+        let repeated_inline: Vec<_> = layout
+            .placements
+            .iter()
+            .filter(|p| p.kind == crate::layout::PlacementKind::InlineMath && p.label == "x^2+1")
+            .collect();
+        assert_eq!(repeated_inline.len(), 2);
+        assert_eq!(repeated_inline[0].image_id, repeated_inline[1].image_id);
+        assert_ne!(
+            repeated_inline[0].placement_id,
+            repeated_inline[1].placement_id
+        );
+
+        let diagrams: Vec<_> = layout
+            .placements
+            .iter()
+            .filter(|p| p.kind == crate::layout::PlacementKind::Mermaid)
+            .collect();
+        assert_eq!(diagrams.len(), 2);
+        assert_eq!(diagrams[0].image_id, diagrams[1].image_id);
+        assert_ne!(diagrams[0].placement_id, diagrams[1].placement_id);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+        let mut overlay = RenderOverlay::default();
+        terminal
+            .draw(|f| {
+                overlay = render_frame(
+                    f,
+                    &session,
+                    &layout,
+                    &CATPPUCCIN_MOCHA,
+                    Lang::Zh,
+                    Proto::Kitty,
+                    None,
+                    &FileSwitcherState::default(),
+                );
+            })
+            .unwrap();
+
+        let mut uploaded = UploadedImages::default();
+        let stream =
+            overlay.encode_protocol_stream(&layout, Proto::Kitty, &CATPPUCCIN_MOCHA, &mut uploaded);
+        for (image_id, placements) in [
+            (repeated_inline[0].image_id, &repeated_inline),
+            (diagrams[0].image_id, &diagrams),
+        ] {
+            let uploads = stream.matches(&format!("a=t,f=100,i={image_id},")).count();
+            assert_eq!(uploads, 1, "image {image_id} must upload exactly once");
+            for placement in placements {
+                let virtual_seq = format!(
+                    "\x1b_Ga=p,U=1,i={},p={},c={},r={},q=2\x1b\\",
+                    placement.image_id, placement.placement_id, placement.cols, placement.rows
+                );
+                assert!(
+                    stream.contains(&virtual_seq),
+                    "missing virtual placement for p={}: {virtual_seq:?}",
+                    placement.placement_id
+                );
+                let underline = placement_id_underline(placement.placement_id);
+                let ratatui_core::style::Color::Rgb(r, g, b) = underline else {
+                    panic!("placement underline must be RGB");
+                };
+                assert!(
+                    stream.contains(&format!("\x1b[58;2;{r};{g};{b}m")),
+                    "missing placeholder slice underline color for p={}",
+                    placement.placement_id
+                );
+            }
+        }
+
+        let second =
+            overlay.encode_protocol_stream(&layout, Proto::Kitty, &CATPPUCCIN_MOCHA, &mut uploaded);
+        assert!(!second.contains("a=t,f=100"));
+        assert!(!second.contains("a=p,U=1"));
+        assert!(second.contains(PLACEHOLDER_CHAR));
     }
 }
