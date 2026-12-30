@@ -5,7 +5,7 @@
 //! Session snapshots, change review, dirty-buffer-safe restore, and vault-isolated rollback temps.
 
 use crate::doc::session::DocSession;
-use crate::i18n::{Key, tr};
+use crate::i18n::{Key, format_restored_file, tr};
 use crate::workspace::{BufferTab, TabKind, Workspace};
 use hortus_config::Store;
 use hortus_history::HistoryStore;
@@ -154,11 +154,7 @@ impl Workspace {
                 self.refresh_changes();
                 self.rebuild_quick_open_entries();
                 self.toast = Some(if reloaded {
-                    format!(
-                        "{} {}",
-                        tr(self.lang, Key::StatusRestoredFile),
-                        item.entry.id
-                    )
+                    format_restored_file(self.lang, &item.entry.id)
                 } else {
                     tr(self.lang, Key::StatusReloadFailed).to_owned()
                 });

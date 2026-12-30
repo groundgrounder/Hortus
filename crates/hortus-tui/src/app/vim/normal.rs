@@ -2,28 +2,32 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Vim Normal, Insert, Visual, and operator-pending key dispatch.
+//! Vim Normal and Insert mode key dispatch.
 
 use super::edits::{
-    delete_graphemes_at_cursor, join_lines, open_line, operate_byte_range, operate_line_range,
-    paste_register, replace_grapheme_at_cursor,
+    delete_graphemes_at_cursor, join_lines, open_line, paste_register, replace_grapheme_at_cursor,
 };
 use super::motions::{
     editable_line_text, first_non_blank_col, motion_word_backward, motion_word_end,
     motion_word_forward,
 };
+use super::operators::{
+    apply_find_motion_or_op, apply_line_operator, apply_to_line_end, apply_word_object_op,
+    handle_operator_pending,
+};
 use super::table::{
     table_apply_to_end, table_clear_cell, table_delete_graphemes, table_delete_or_yank_row,
-    table_first_non_blank, table_open_row, table_operator_motion, table_paste_register,
-    table_replace_grapheme, table_word_move,
+    table_first_non_blank, table_open_row, table_paste_register, table_replace_grapheme,
+    table_word_move,
 };
+use super::text_obj::{VimFind, last_grapheme_col};
 use super::{
     VimMode, VimOperator, VimPrompt, VimPromptKind, is_escape_key, is_redo_key, jump_to_line_edit,
     repeat_search, store_register, target_editable_line,
 };
 use crate::app::doc_keys::{handle_document_key, move_vertical_doc};
 use crate::doc::layout::VisualLayout;
-use crate::doc::{Mode, next_grapheme_boundary, prev_grapheme_boundary, snap_to_grapheme_boundary};
+use crate::doc::{Mode, next_grapheme_boundary, prev_grapheme_boundary};
 use crate::ui::SingleLineInput;
 use crate::workspace::Workspace;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -42,7 +46,11 @@ pub(super) fn handle_insert_key(
         ws.vim.reset_to_normal();
         return;
     }
-    if ctrl && key.code == KeyCode::Char('z') && !key.modifiers.contains(KeyModifiers::SHIFT) {
+    if ctrl
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && key.code == KeyCode::Char('z')
+        && !key.modifiers.contains(KeyModifiers::SHIFT)
+    {
         if ws.active_session_mut().undo() {
             ws.toast = None;
         }
@@ -57,7 +65,7 @@ pub(super) fn handle_insert_key(
     handle_document_key(key, ws, layout, viewport_rows);
 }
 
-fn step_back_on_insert_exit(session: &mut crate::doc::session::DocSession) {
+pub(crate) fn step_back_on_insert_exit(session: &mut crate::doc::session::DocSession) {
     if let Some((block, row, col)) = session.table_at_cursor() {
         let (_disp, disp_cur) = session.current_table_cell_display(&block, row, col);
         let lead = session.active_pending_spaces(block.start_line, row, col).0;
@@ -68,8 +76,10 @@ fn step_back_on_insert_exit(session: &mut crate::doc::session::DocSession) {
     }
     let parsed = session.parsed();
     let line_text = parsed.line_str(session.cursor.line);
-    if session.cursor.byte_col > 0 {
-        session.cursor.byte_col = prev_grapheme_boundary(line_text, session.cursor.byte_col);
+    let min_col = parsed.code_body_indent_len(session.cursor.line);
+    if session.cursor.byte_col > min_col {
+        session.cursor.byte_col =
+            prev_grapheme_boundary(line_text, session.cursor.byte_col).max(min_col);
     }
 }
 
@@ -80,6 +90,9 @@ pub(super) fn handle_normal_key(
     viewport_rows: usize,
 ) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let bad_mod = key.modifiers.intersects(
+        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+    );
     if is_escape_key(key) {
         if ws.vim.has_pending() {
             ws.vim.clear_pending();
@@ -96,7 +109,11 @@ pub(super) fn handle_normal_key(
     if ws.vim.pending_replace {
         ws.vim.pending_replace = false;
         let count = ws.vim.take_total_count();
-        if !ctrl && let KeyCode::Char(ch) = key.code {
+        if !ctrl
+            && !bad_mod
+            && let KeyCode::Char(ch) = key.code
+            && !ch.is_control()
+        {
             let ok = if ws.active_session().table_at_cursor().is_some() {
                 table_replace_grapheme(ws.active_session_mut(), ch, count)
             } else {
@@ -109,7 +126,38 @@ pub(super) fn handle_normal_key(
         return false;
     }
 
+    if let Some(find) = ws.vim.pending_find.take() {
+        let op = ws.vim.pending_op.take();
+        let count = ws.vim.take_total_count();
+        if !ctrl
+            && !bad_mod
+            && let KeyCode::Char(ch) = key.code
+            && !ch.is_control()
+        {
+            apply_find_motion_or_op(ws, ch, count, find, op);
+        } else {
+            ws.vim.clear_pending();
+        }
+        return false;
+    }
+
+    if let Some(inner) = ws.vim.pending_text_obj.take() {
+        let op = ws.vim.pending_op.take();
+        ws.vim.clear_pending();
+        if let Some(op) = op
+            && !ctrl
+            && !bad_mod
+            && key.code == KeyCode::Char('w')
+        {
+            apply_word_object_op(ws, op, inner);
+        }
+        return false;
+    }
+
     if ctrl {
+        if bad_mod {
+            return false;
+        }
         match key.code {
             KeyCode::Char('r') => {
                 let count = ws.vim.take_total_count();
@@ -133,6 +181,10 @@ pub(super) fn handle_normal_key(
             }
             _ => return false,
         }
+    }
+
+    if bad_mod {
+        return false;
     }
 
     // Handle `pending_g` (`gg`, `[count]gg`, `[count]gj`, `[count]gk`).
@@ -228,9 +280,19 @@ pub(super) fn handle_normal_key(
                     }
                 }
             } else {
+                let parsed = s.parsed();
+                let line = editable_line_text(&parsed, s.cursor.line);
+                let max_col = last_grapheme_col(line);
                 for _ in 0..count {
-                    s.move_right();
+                    if s.cursor.byte_col < max_col {
+                        s.cursor.byte_col =
+                            next_grapheme_boundary(line, s.cursor.byte_col).min(max_col);
+                    } else {
+                        break;
+                    }
                 }
+                s.preferred_col = None;
+                s.break_undo_group();
             }
         }
         KeyCode::Tab if ws.active_session().mode == Mode::Edit => {
@@ -312,7 +374,41 @@ pub(super) fn handle_normal_key(
         }
         KeyCode::Char('$') | KeyCode::End => {
             ws.vim.clear_pending();
-            ws.active_session_mut().move_end();
+            let s = ws.active_session_mut();
+            if let Some((block, row, col)) = s.table_at_cursor() {
+                let (disp, _) = s.current_table_cell_display(&block, row, col);
+                s.focus_table_cell_display_byte(&block, row, col, last_grapheme_col(&disp));
+            } else {
+                let parsed = s.parsed();
+                let line = editable_line_text(&parsed, s.cursor.line);
+                s.cursor.byte_col = last_grapheme_col(line);
+                s.preferred_col = None;
+                s.break_undo_group();
+            }
+        }
+        KeyCode::Char('f') => {
+            ws.vim.pending_find = Some(VimFind {
+                forward: true,
+                till: false,
+            });
+        }
+        KeyCode::Char('t') => {
+            ws.vim.pending_find = Some(VimFind {
+                forward: true,
+                till: true,
+            });
+        }
+        KeyCode::Char('F') => {
+            ws.vim.pending_find = Some(VimFind {
+                forward: false,
+                till: false,
+            });
+        }
+        KeyCode::Char('T') => {
+            ws.vim.pending_find = Some(VimFind {
+                forward: false,
+                till: true,
+            });
         }
         KeyCode::Char('i') => {
             ws.vim.clear_pending();
@@ -364,6 +460,7 @@ pub(super) fn handle_normal_key(
                 open_line(ws.active_session_mut(), false)
             };
             if ok {
+                ws.active_session_mut().undo.begin_compound_group();
                 ws.vim.mode = VimMode::Insert;
                 ws.toast = None;
             }
@@ -376,6 +473,7 @@ pub(super) fn handle_normal_key(
                 open_line(ws.active_session_mut(), true)
             };
             if ok {
+                ws.active_session_mut().undo.begin_compound_group();
                 ws.vim.mode = VimMode::Insert;
                 ws.toast = None;
             }
@@ -430,6 +528,7 @@ pub(super) fn handle_normal_key(
             };
             if let Some(reg) = reg {
                 store_register(ws, reg);
+                ws.active_session_mut().undo.begin_compound_group();
                 ws.toast = None;
             }
             ws.vim.mode = VimMode::Insert;
@@ -468,9 +567,7 @@ pub(super) fn handle_normal_key(
                 apply_line_operator(ws, VimOperator::Yank, cur_line + count.saturating_sub(1));
             }
         }
-        KeyCode::Char('r') => {
-            ws.vim.pending_replace = true;
-        }
+        KeyCode::Char('r') => ws.vim.pending_replace = true,
         KeyCode::Char('J') => {
             let count = ws.vim.take_total_count();
             if !in_table && join_lines(ws.active_session_mut(), count) {
@@ -551,206 +648,4 @@ pub(super) fn handle_normal_key(
         _ => ws.vim.clear_pending(),
     }
     false
-}
-
-fn handle_operator_pending(
-    op: VimOperator,
-    code: KeyCode,
-    ws: &mut Workspace,
-    layout: &VisualLayout,
-) -> bool {
-    if code == KeyCode::Char('g') {
-        ws.vim.pending_g = true;
-        return true;
-    }
-    if code == KeyCode::Char('G') {
-        let raw_count = ws.vim.take_raw_count();
-        ws.vim.pending_op = None;
-        let target = target_editable_line(ws.active_session(), raw_count, false);
-        apply_line_operator(ws, op, target);
-        return true;
-    }
-    let count = ws.vim.take_total_count();
-    ws.vim.pending_op = None;
-    if ws.active_session().table_at_cursor().is_some() && table_operator_motion(op, code, count, ws)
-    {
-        return true;
-    }
-    let cur_line = ws.active_session().cursor.line;
-    match (op, code) {
-        (VimOperator::Delete, KeyCode::Char('d'))
-        | (VimOperator::Change, KeyCode::Char('c'))
-        | (VimOperator::Yank, KeyCode::Char('y')) => {
-            apply_line_operator(ws, op, cur_line + count.saturating_sub(1));
-        }
-        (_, KeyCode::Char('j')) | (_, KeyCode::Down) => {
-            apply_line_operator(ws, op, cur_line.saturating_add(count));
-        }
-        (_, KeyCode::Char('k')) | (_, KeyCode::Up) => {
-            apply_line_operator(ws, op, cur_line.saturating_sub(count));
-        }
-        (_, KeyCode::Char('h')) | (_, KeyCode::Left) => apply_horiz_op(ws, op, count, true),
-        (_, KeyCode::Char('l')) | (_, KeyCode::Right) => apply_horiz_op(ws, op, count, false),
-        (_, KeyCode::Char('$')) | (_, KeyCode::End) => apply_to_line_end(ws, op),
-        (_, KeyCode::Char('0')) | (_, KeyCode::Home) => apply_to_line_start(ws, op, false),
-        (_, KeyCode::Char('^')) => apply_to_line_start(ws, op, true),
-        (_, KeyCode::Char('w')) => {
-            let parsed = ws.active_session().parsed();
-            let cur = ws.active_session().cursor;
-            let end_pos = if op == VimOperator::Change {
-                let mut e = motion_word_end(&parsed, cur, count);
-                let el = parsed.line_str(e.line);
-                if e.line == cur.line && e.byte_col < el.len() {
-                    e.byte_col = next_grapheme_boundary(el, e.byte_col);
-                }
-                e
-            } else {
-                motion_word_forward(&parsed, cur, count, true)
-            };
-            let s_b = parsed.pos_to_byte(cur);
-            let e_b = parsed.pos_to_byte(end_pos);
-            let delete = op != VimOperator::Yank;
-            if let Some(reg) = operate_byte_range(ws.active_session_mut(), s_b, e_b, delete) {
-                store_register(ws, reg);
-                ws.toast = None;
-            }
-            if op == VimOperator::Change {
-                ws.vim.mode = VimMode::Insert;
-            }
-        }
-        (_, KeyCode::Char('b')) => {
-            let parsed = ws.active_session().parsed();
-            let cur = ws.active_session().cursor;
-            let start_pos = motion_word_backward(&parsed, cur, count);
-            let s_b = parsed.pos_to_byte(start_pos);
-            let e_b = parsed.pos_to_byte(cur);
-            let delete = op != VimOperator::Yank;
-            if let Some(reg) = operate_byte_range(ws.active_session_mut(), s_b, e_b, delete) {
-                store_register(ws, reg);
-                ws.toast = None;
-            }
-            if op == VimOperator::Change {
-                ws.vim.mode = VimMode::Insert;
-            }
-        }
-        (_, KeyCode::Char('e')) => {
-            let parsed = ws.active_session().parsed();
-            let cur = ws.active_session().cursor;
-            let mut end_pos = motion_word_end(&parsed, cur, count);
-            let el = parsed.line_str(end_pos.line);
-            end_pos.byte_col =
-                next_grapheme_boundary(el, snap_to_grapheme_boundary(el, end_pos.byte_col));
-            let s_b = parsed.pos_to_byte(cur);
-            let e_b = parsed.pos_to_byte(end_pos);
-            let delete = op != VimOperator::Yank;
-            if let Some(reg) = operate_byte_range(ws.active_session_mut(), s_b, e_b, delete) {
-                store_register(ws, reg);
-                ws.toast = None;
-            }
-            if op == VimOperator::Change {
-                ws.vim.mode = VimMode::Insert;
-            }
-        }
-        _ => {
-            let _ = layout;
-            ws.vim.clear_pending();
-        }
-    }
-    true
-}
-
-fn apply_line_operator(ws: &mut Workspace, op: VimOperator, target_line: usize) {
-    let cur_line = ws.active_session().cursor.line;
-    let delete = op != VimOperator::Yank;
-    let clear_for_change = op == VimOperator::Change;
-    if let Some(reg) = operate_line_range(
-        ws.active_session_mut(),
-        cur_line,
-        target_line,
-        delete,
-        clear_for_change,
-    ) {
-        store_register(ws, reg);
-        ws.toast = None;
-        if op == VimOperator::Change {
-            ws.vim.mode = VimMode::Insert;
-        }
-    }
-}
-
-fn apply_to_line_end(ws: &mut Workspace, op: VimOperator) {
-    let parsed = ws.active_session().parsed();
-    let cur = ws.active_session().cursor;
-    let line_len = parsed.line_str(cur.line).len();
-    let s_b = parsed.pos_to_byte(cur);
-    let e_b = parsed.line_starts[cur.line.min(parsed.line_starts.len() - 1)] + line_len;
-    let delete = op != VimOperator::Yank;
-    if let Some(reg) = operate_byte_range(ws.active_session_mut(), s_b, e_b, delete) {
-        store_register(ws, reg);
-        ws.toast = None;
-    }
-    if op == VimOperator::Change {
-        ws.vim.mode = VimMode::Insert;
-    }
-}
-
-fn apply_to_line_start(ws: &mut Workspace, op: VimOperator, non_blank: bool) {
-    let parsed = ws.active_session().parsed();
-    let cur = ws.active_session().cursor;
-    let col = if non_blank {
-        first_non_blank_col(parsed.line_str(cur.line))
-    } else {
-        0
-    };
-    let s_b = parsed.line_starts[cur.line.min(parsed.line_starts.len() - 1)] + col;
-    let e_b = parsed.pos_to_byte(cur);
-    let (lo, hi) = if s_b <= e_b { (s_b, e_b) } else { (e_b, s_b) };
-    let delete = op != VimOperator::Yank;
-    if let Some(reg) = operate_byte_range(ws.active_session_mut(), lo, hi, delete) {
-        store_register(ws, reg);
-        ws.toast = None;
-    }
-    if op == VimOperator::Change {
-        ws.vim.mode = VimMode::Insert;
-    }
-}
-
-fn apply_horiz_op(ws: &mut Workspace, op: VimOperator, count: usize, backward: bool) {
-    let parsed = ws.active_session().parsed();
-    let cur = ws.active_session().cursor;
-    let line_text = parsed.line_str(cur.line);
-    let col = snap_to_grapheme_boundary(line_text, cur.byte_col);
-    let (lo_col, hi_col) = if backward {
-        let mut s = col;
-        for _ in 0..count.max(1) {
-            if s == 0 {
-                break;
-            }
-            s = prev_grapheme_boundary(line_text, s);
-        }
-        (s, col)
-    } else {
-        let mut e = col;
-        for _ in 0..count.max(1) {
-            if e >= line_text.len() {
-                break;
-            }
-            e = next_grapheme_boundary(line_text, e);
-        }
-        (col, e)
-    };
-    let line_start = parsed.line_starts[cur.line.min(parsed.line_starts.len() - 1)];
-    let delete = op != VimOperator::Yank;
-    if let Some(reg) = operate_byte_range(
-        ws.active_session_mut(),
-        line_start + lo_col,
-        line_start + hi_col,
-        delete,
-    ) {
-        store_register(ws, reg);
-        ws.toast = None;
-    }
-    if op == VimOperator::Change {
-        ws.vim.mode = VimMode::Insert;
-    }
 }

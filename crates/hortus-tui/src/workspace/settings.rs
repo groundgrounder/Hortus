@@ -169,6 +169,7 @@ pub fn current_family_variant(slug: &str, dark: bool) -> &'static str {
 
 impl Workspace {
     pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.vim.reset_to_normal();
         self.settings.open = true;
         self.settings.tab = tab;
         self.settings.selected_row = 0;
@@ -178,9 +179,13 @@ impl Workspace {
     }
 
     pub fn switch_settings_tab(&mut self, tab: SettingsTab) {
+        match self.settings.editing_field.take() {
+            Some(AgentField::BaseUrl) => self.settings.base_url_draft.rollback_edit(),
+            Some(AgentField::ApiKey) => self.settings.api_key_draft.rollback_edit(),
+            None => {}
+        }
         self.settings.tab = tab;
         self.settings.selected_row = 0;
-        self.settings.editing_field = None;
         self.settings.feedback = None;
         if self.settings.open && tab == SettingsTab::Agent {
             self.load_active_profile_drafts();
@@ -304,9 +309,13 @@ impl Workspace {
 
     pub fn select_settings_profile(&mut self, idx: usize) {
         if idx < self.settings.profiles.len() {
+            match self.settings.editing_field.take() {
+                Some(AgentField::BaseUrl) => self.settings.base_url_draft.rollback_edit(),
+                Some(AgentField::ApiKey) => self.settings.api_key_draft.rollback_edit(),
+                None => {}
+            }
             self.settings.cancel_connection_test();
             self.settings.active_profile_idx = idx;
-            self.settings.editing_field = None;
             self.settings.feedback = None;
             self.load_active_profile_drafts();
         }
@@ -355,12 +364,19 @@ impl Workspace {
         };
         self.cli_mode_override = None;
         self.vim.reset_to_normal();
-        let s = self.active_session_mut();
-        s.mode = mode;
-        s.collapsed_drawer = None;
-        s.active_table_cell = None;
-        s.free_scroll = false;
-        s.pending_table_space = None;
+        let is_raw_config = matches!(
+            self.active_tab_ref().kind,
+            crate::workspace::TabKind::ConfigToml { .. }
+                | crate::workspace::TabKind::CustomThemeToml { .. }
+        );
+        if !is_raw_config {
+            let s = self.active_session_mut();
+            s.mode = mode;
+            s.collapsed_drawer = None;
+            s.active_table_cell = None;
+            s.free_scroll = false;
+            s.pending_table_space = None;
+        }
         self.tui_config.default_mode = Some(key.to_owned());
         self.patch_tui_config(TuiConfigPatch {
             default_mode: Some(key.to_owned()),

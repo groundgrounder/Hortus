@@ -8,6 +8,8 @@ mod doc_keys;
 pub mod external_editor;
 mod keys;
 mod mouse;
+mod rail_keys;
+mod settings_keys;
 pub mod vim;
 
 pub use keys::handle_workspace_key;
@@ -61,7 +63,11 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
     let (init_w, init_h) = crossterm::terminal::size().map_err(|e| e.to_string())?;
     let mut current_area = Rect::new(0, 0, init_w, init_h);
     let mut writer = FrameWriter::new(current_area)?;
+    if ws.proto.supports_images() {
+        Rasterizer::warm_fonts_async();
+    }
     let mut rasterizer = Rasterizer::new();
+    let mut last_thought_tick: Option<u64> = None;
 
     let mut dirty = true;
     let mut last_layout: Option<VisualLayout> = None;
@@ -74,6 +80,13 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
         }
         if ws.poll_settings_connection() {
             dirty = true;
+        }
+        let thought_tick = ws.agent.active_thought_tenth_sec();
+        if thought_tick != last_thought_tick {
+            last_thought_tick = thought_tick;
+            if thought_tick.is_some() {
+                dirty = true;
+            }
         }
 
         if dirty {
@@ -152,10 +165,12 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
             dirty = false;
         }
 
-        let poll_timeout = if ws.agent.is_busy() || ws.settings.is_testing_connection() {
-            Duration::from_millis(16)
+        let poll_timeout = if ws.agent.active_thought_tenth_sec().is_some() {
+            Duration::from_millis(100)
+        } else if ws.agent.is_busy() || ws.settings.is_testing_connection() {
+            Duration::from_millis(32)
         } else {
-            Duration::from_millis(250)
+            Duration::from_millis(500)
         };
         if !event::poll(poll_timeout).map_err(|e| e.to_string())? {
             continue;
@@ -180,6 +195,7 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                         ws.clamp_focus_for_width(w);
                         last_geom = workspace_geometry(current_area, &ws);
                         dirty = true;
+                        break;
                     }
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -221,9 +237,10 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                             )
                         {
                             dirty = true;
+                            break;
                         }
                     }
-                    MouseEventKind::Down(_) => {
+                    MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                         if let Some(layout) = last_layout.as_ref()
                             && handle_workspace_mouse(
                                 mouse,
@@ -238,6 +255,7 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                             break;
                         }
                     }
+                    MouseEventKind::Down(_) => {}
                 },
                 Event::Paste(pasted) => {
                     if apply_paste_event(&mut ws, &pasted) {
@@ -255,13 +273,15 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
             let (cols, rows) =
                 crossterm::terminal::size().unwrap_or((current_area.width, current_area.height));
             current_area = Rect::new(0, 0, cols, rows);
-            let _ = external_editor::launch_external_editor_on_tty(
+            if let Err(err) = external_editor::launch_external_editor_on_tty(
                 &mut guard,
                 &mut writer,
                 &mut ws,
                 &req,
                 current_area,
-            );
+            ) {
+                ws.toast = Some(err);
+            }
             let (cols, rows) =
                 crossterm::terminal::size().unwrap_or((current_area.width, current_area.height));
             current_area = Rect::new(0, 0, cols, rows);

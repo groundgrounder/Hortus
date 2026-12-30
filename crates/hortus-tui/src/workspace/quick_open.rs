@@ -88,6 +88,7 @@ impl DiagramViewerState {
 
 impl Workspace {
     pub fn open_quick_open(&mut self, initial_query: &str) {
+        self.vim.reset_to_normal();
         self.quick_open.open = true;
         self.quick_open.query.set(initial_query);
         self.quick_open.selected = 0;
@@ -200,6 +201,7 @@ impl Workspace {
     }
 
     pub fn open_diagram_viewer(&mut self, diagram_idx: usize, source: String) {
+        self.vim.reset_to_normal();
         self.diagram_viewer = DiagramViewerState {
             open: true,
             diagram_idx,

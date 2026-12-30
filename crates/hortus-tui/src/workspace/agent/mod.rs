@@ -7,6 +7,7 @@
 mod catalog;
 mod controller;
 mod events;
+mod lifecycle;
 mod slash;
 
 pub use catalog::{
@@ -59,15 +60,6 @@ impl EffortLevel {
             Self::Low => Some("low"),
             Self::Medium => Some("medium"),
             Self::High => Some("high"),
-        }
-    }
-
-    pub fn id_label(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
         }
     }
 
@@ -231,11 +223,13 @@ pub struct AgentToolTrace {
 pub struct AgentMessage {
     pub role: AgentRole,
     pub thought: String,
+    pub thought_tail: String,
     pub thought_open: bool,
     pub thought_effort: EffortLevel,
     pub thought_started: Option<Instant>,
     pub thought_elapsed_fixed: Option<f32>,
     pub text: String,
+    pub text_tail: String,
     pub traces: Vec<AgentToolTrace>,
     pub turn_id: Option<u64>,
     pub error_note: Option<String>,
@@ -247,11 +241,13 @@ impl AgentMessage {
         Self {
             role: AgentRole::User,
             thought: String::new(),
+            thought_tail: String::new(),
             thought_open: false,
             thought_effort: EffortLevel::Default,
             thought_started: None,
             thought_elapsed_fixed: None,
             text,
+            text_tail: String::new(),
             traces: Vec::new(),
             turn_id: None,
             error_note: None,
@@ -263,11 +259,13 @@ impl AgentMessage {
         Self {
             role: AgentRole::Assistant { model_short },
             thought: String::new(),
+            thought_tail: String::new(),
             thought_open: true,
             thought_effort: effort,
             thought_started: None,
             thought_elapsed_fixed: None,
             text: String::new(),
+            text_tail: String::new(),
             traces: Vec::new(),
             turn_id,
             error_note: None,
@@ -281,11 +279,13 @@ impl AgentMessage {
                 model_short: String::new(),
             },
             thought: String::new(),
+            thought_tail: String::new(),
             thought_open: false,
             thought_effort: EffortLevel::Default,
             thought_started: None,
             thought_elapsed_fixed: None,
             text: String::new(),
+            text_tail: String::new(),
             traces: Vec::new(),
             turn_id: None,
             error_note: Some(text),
@@ -405,6 +405,13 @@ impl ActiveBackend {
     }
 }
 
+pub(crate) struct PendingCliStart {
+    pub(crate) profile_id: String,
+    pub(crate) prompt_text: String,
+    pub(crate) cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) rx: Receiver<Result<SessionHandle, hortus_agent::RuntimeError>>,
+}
+
 pub struct AgentPanelState {
     pub profiles: Vec<ConfiguredProfile>,
     pub model_options: Vec<AgentModelOption>,
@@ -423,7 +430,9 @@ pub struct AgentPanelState {
     pub active_turn: Option<TurnId>,
     pub history_turn_running: bool,
     pub(crate) backend: Option<ActiveBackend>,
+    pub(crate) cli_start: Option<PendingCliStart>,
     pub(crate) refresh_rx: Option<Receiver<ModelsRefreshOutcome>>,
+    pub(crate) refresh_cancel: Option<ApiCancellation>,
     pub(crate) cli_controls: BTreeMap<String, SessionControls>,
     pub(crate) session_secrets: BTreeSet<String>,
 }
@@ -448,16 +457,53 @@ impl Default for AgentPanelState {
             active_turn: None,
             history_turn_running: false,
             backend: None,
+            cli_start: None,
             refresh_rx: None,
+            refresh_cancel: None,
             cli_controls: BTreeMap::new(),
             session_secrets: BTreeSet::new(),
         }
     }
 }
 
+impl Drop for AgentPanelState {
+    fn drop(&mut self) {
+        self.cancel_models_refresh();
+        self.cancel_pending_cli_start();
+    }
+}
+
 impl AgentPanelState {
     pub fn has_active_backend(&self) -> bool {
         self.backend.is_some()
+    }
+
+    pub fn starting_cli(&self) -> bool {
+        self.cli_start.is_some()
+    }
+
+    pub fn cancel_models_refresh(&mut self) {
+        if let Some(cancel) = self.refresh_cancel.take() {
+            cancel.cancel();
+        }
+        self.refresh_rx = None;
+        self.refreshing_models = false;
+    }
+
+    pub fn cancel_pending_cli_start(&mut self) {
+        if let Some(pending) = self.cli_start.take() {
+            pending
+                .cancel_flag
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn active_thought_tenth_sec(&self) -> Option<u64> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.thought_started.is_some())
+            .map(|m| (m.thought_seconds() * 10.0) as u64)
     }
 
     pub fn record_secret(&mut self, secret: &str) {
@@ -477,13 +523,16 @@ impl AgentPanelState {
     }
 
     pub(crate) fn finalize_all_thought_timers(&mut self) {
+        let secrets = self.all_active_secrets();
         for msg in &mut self.messages {
+            events::flush_stream_tail(&mut msg.thought, &mut msg.thought_tail, &secrets);
+            events::flush_stream_tail(&mut msg.text, &mut msg.text_tail, &secrets);
             msg.finalize_thought_timer();
         }
     }
 
     pub fn is_busy(&self) -> bool {
-        self.active_turn.is_some() || self.refreshing_models
+        self.active_turn.is_some() || self.refreshing_models || self.cli_start.is_some()
     }
 
     pub fn current_option(&self) -> Option<&AgentModelOption> {

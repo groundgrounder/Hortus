@@ -152,6 +152,7 @@ pub(super) fn table_apply_to_end(ws: &mut Workspace, op: VimOperator) {
         ws.toast = None;
     }
     if op == VimOperator::Change {
+        ws.active_session_mut().undo.begin_compound_group();
         ws.vim.mode = VimMode::Insert;
     }
 }
@@ -179,6 +180,7 @@ pub(super) fn table_clear_cell(ws: &mut Workspace, delete: bool, enter_insert: b
         ws.toast = None;
     }
     if enter_insert {
+        ws.active_session_mut().undo.begin_compound_group();
         ws.vim.mode = VimMode::Insert;
     }
 }
@@ -340,6 +342,7 @@ pub(super) fn table_operator_motion(
         ws.toast = None;
     }
     if op == VimOperator::Change {
+        ws.active_session_mut().undo.begin_compound_group();
         ws.vim.mode = VimMode::Insert;
     }
     true

@@ -452,15 +452,37 @@ pub(super) fn find_search_match(
         matches
             .iter()
             .copied()
-            .find(|&b| b > from_byte)
-            .unwrap_or(matches[0])
+            .find(|&b| {
+                if b <= from_byte {
+                    return false;
+                }
+                let pos = byte_to_pos(text, starts, b);
+                !parsed.line_role(pos.line).is_hidden_code_fence()
+            })
+            .or_else(|| {
+                matches.iter().copied().find(|&b| {
+                    let pos = byte_to_pos(text, starts, b);
+                    !parsed.line_role(pos.line).is_hidden_code_fence()
+                })
+            })?
     } else {
         matches
             .iter()
             .rev()
             .copied()
-            .find(|&b| b < from_byte)
-            .unwrap_or(*matches.last().unwrap())
+            .find(|&b| {
+                if b >= from_byte {
+                    return false;
+                }
+                let pos = byte_to_pos(text, starts, b);
+                !parsed.line_role(pos.line).is_hidden_code_fence()
+            })
+            .or_else(|| {
+                matches.iter().rev().copied().find(|&b| {
+                    let pos = byte_to_pos(text, starts, b);
+                    !parsed.line_role(pos.line).is_hidden_code_fence()
+                })
+            })?
     };
     Some(byte_to_pos(text, starts, target_byte))
 }

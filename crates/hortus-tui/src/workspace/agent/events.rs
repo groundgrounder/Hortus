@@ -136,26 +136,87 @@ pub fn apply_cli_event(
     (fs_changed, turn_finished, controls_updated)
 }
 
+pub(super) fn flush_stream_tail(display: &mut String, tail: &mut String, secrets: &[String]) {
+    if tail.is_empty() {
+        return;
+    }
+    let chunk = std::mem::take(tail);
+    display.push_str(&chunk);
+    if !secrets.is_empty() {
+        *display = redact_secrets(display, secrets.iter().map(String::as_str));
+    }
+}
+
+fn longest_secret_prefix_len(text: &str, secrets: &[String]) -> usize {
+    let max_hold = text.len().min(
+        secrets
+            .iter()
+            .map(|s| s.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0),
+    );
+    let mut best = 0usize;
+    for secret in secrets {
+        let cap = secret.len().saturating_sub(1).min(max_hold);
+        for len in (1..=cap).rev() {
+            if len <= best {
+                break;
+            }
+            if text.len() >= len
+                && text.is_char_boundary(text.len() - len)
+                && secret.starts_with(&text[text.len() - len..])
+            {
+                best = len;
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn append_stream_redacted(
+    display: &mut String,
+    tail: &mut String,
+    delta: &str,
+    secrets: &[String],
+) {
+    if secrets.is_empty() {
+        display.push_str(delta);
+        return;
+    }
+    tail.push_str(delta);
+    let redacted = redact_secrets(tail, secrets.iter().map(String::as_str));
+    let hold = longest_secret_prefix_len(&redacted, secrets);
+    let split = redacted.len().saturating_sub(hold);
+    let split = if redacted.is_char_boundary(split) {
+        split
+    } else {
+        redacted.len()
+    };
+    display.push_str(&redacted[..split]);
+    tail.clear();
+    tail.push_str(&redacted[split..]);
+    // Also catch any secret that completed right across `display` boundary.
+    if display.len() <= 256 {
+        *display = redact_secrets(display, secrets.iter().map(String::as_str));
+    }
+}
+
 fn push_thought(agent: &mut AgentPanelState, turn: TurnId, delta: &str) {
     let secrets = agent.all_active_secrets();
     let msg = ensure_assistant_message(agent, turn);
     if msg.thought_started.is_none() && msg.thought_elapsed_fixed.is_none() {
         msg.thought_started = Some(Instant::now());
     }
-    msg.thought.push_str(delta);
-    if !secrets.is_empty() {
-        msg.thought = redact_secrets(&msg.thought, secrets.iter().map(String::as_str));
-    }
+    append_stream_redacted(&mut msg.thought, &mut msg.thought_tail, delta, &secrets);
 }
 
 fn push_text(agent: &mut AgentPanelState, turn: TurnId, delta: &str) {
     let secrets = agent.all_active_secrets();
     let msg = ensure_assistant_message(agent, turn);
+    flush_stream_tail(&mut msg.thought, &mut msg.thought_tail, &secrets);
     msg.finalize_thought_timer();
-    msg.text.push_str(delta);
-    if !secrets.is_empty() {
-        msg.text = redact_secrets(&msg.text, secrets.iter().map(String::as_str));
-    }
+    append_stream_redacted(&mut msg.text, &mut msg.text_tail, delta, &secrets);
 }
 
 fn apply_tool_update(agent: &mut AgentPanelState, update: &ToolUpdate, lang: Lang) -> bool {
@@ -196,7 +257,10 @@ fn clear_resolved_approval(agent: &mut AgentPanelState, id: hortus_agent::Approv
 }
 
 fn finish_turn(agent: &mut AgentPanelState, turn: TurnId, status: TurnStatus, lang: Lang) {
+    let secrets = agent.all_active_secrets();
     let msg = ensure_assistant_message(agent, turn);
+    flush_stream_tail(&mut msg.thought, &mut msg.thought_tail, &secrets);
+    flush_stream_tail(&mut msg.text, &mut msg.text_tail, &secrets);
     msg.finalize_thought_timer();
     if status == TurnStatus::Cancelled && msg.error_note.is_none() {
         msg.error_note = Some(tr(lang, Key::AgentTurnCancelled).to_owned());

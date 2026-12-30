@@ -4,7 +4,10 @@
 
 //! Mouse hit testing for overlays, rails, Agent controls, and viewport scrolling.
 
-use crate::app::keys::{activate_left_rail_item, activate_right_rail_item, close_settings};
+use crate::app::keys::{
+    activate_left_rail_item, activate_right_rail_item, close_settings_modal as close_settings,
+};
+use crate::app::settings_keys::cancel_settings_edit;
 use crate::doc::Mode;
 use crate::doc::layout::{VisualLayout, VisualPos};
 use crate::i18n::{Key, tr};
@@ -12,7 +15,7 @@ use crate::render::{DiagramViewerClick, RenderOverlay, SettingsClick};
 use crate::ui::SelectableList;
 use crate::workspace::agent::{AgentPicker, EffortLevel};
 use crate::workspace::{AgentField, FocusPane, LeftTab, RightTab, SettingsTab, Workspace};
-use crossterm::event::{MouseEvent, MouseEventKind};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui_core::layout::Rect;
 
 /// Handles mouse input and returns `true` only when visible workspace state changed.
@@ -38,16 +41,22 @@ pub fn handle_workspace_mouse(
             && mouse.row < rect.bottom()
     };
 
-    if matches!(mouse.kind, MouseEventKind::Down(_)) {
+    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
         let clicking_restore = overlay
             .restore_buttons
             .iter()
             .any(|&(rect, _)| contains(rect));
-        ws.pending_quit_confirm = None;
-        ws.pending_close_tab = None;
-        ws.pending_force_save = None;
-        if !clicking_restore {
-            ws.pending_restore_confirm = None;
+        let had_confirm = ws.pending_quit_confirm.is_some()
+            || ws.pending_close_tab.is_some()
+            || ws.pending_force_save.is_some()
+            || (!clicking_restore && ws.pending_restore_confirm.is_some());
+        if had_confirm {
+            let keep_restore = clicking_restore
+                .then(|| ws.pending_restore_confirm.clone())
+                .flatten();
+            ws.clear_pending_confirms();
+            ws.pending_restore_confirm = keep_restore;
+            ws.toast = None;
         }
         if ws.settings.open {
             for &(rect, tab) in &overlay.settings_tabs {
@@ -105,7 +114,9 @@ pub fn handle_workspace_mouse(
             return true;
         }
         if overlay.upgrade_folder_trigger.is_some_and(contains) {
-            let _ = ws.upgrade_standalone_to_folder();
+            if ws.upgrade_standalone_to_folder().is_err() {
+                ws.toast = Some(tr(ws.lang, Key::StatusUpgradeFailed).to_owned());
+            }
             return true;
         }
         if overlay.quick_open_trigger.is_some_and(contains) {
@@ -126,6 +137,11 @@ pub fn handle_workspace_mouse(
         }
         if overlay.clear_tag_rect.is_some_and(contains) {
             ws.active_tag_filter = None;
+            return true;
+        }
+        if ws.left_tab == LeftTab::Search && overlay.search_input_rect.is_some_and(contains) {
+            ws.focus = FocusPane::Left;
+            ws.vim.reset_to_normal();
             return true;
         }
         for &(rect, idx) in &overlay.left_rows {
@@ -314,6 +330,16 @@ pub fn handle_workspace_mouse(
     }
 
     let prev_focus = ws.focus;
+    let closed_drawer = if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+        && mouse.row >= overlay.content_origin_y
+        && mouse.row < overlay.content_origin_y + overlay.viewport_rows
+        && mouse.column >= overlay.content_origin_x
+        && mouse.column < overlay.content_origin_x + overlay.content_width
+    {
+        ws.narrow_overlay_pane.take().is_some()
+    } else {
+        false
+    };
     let session = ws.active_session_mut();
     match mouse.kind {
         MouseEventKind::ScrollUp => {
@@ -337,7 +363,7 @@ pub fn handle_workspace_mouse(
                 false
             }
         }
-        MouseEventKind::Down(_) => {
+        MouseEventKind::Down(MouseButton::Left) => {
             if mouse.row < overlay.content_origin_y
                 || mouse.row >= overlay.content_origin_y + overlay.viewport_rows
                 || mouse.column < overlay.content_origin_x
@@ -350,7 +376,8 @@ pub fn handle_workspace_mouse(
             let col = (mouse.column - overlay.content_origin_x) as usize;
             let vpos = VisualPos { vrow, col };
             let Some((target, affinity)) = layout.visual_to_source_with_affinity(vpos) else {
-                return false;
+                ws.focus = FocusPane::Center;
+                return closed_drawer || prev_focus != FocusPane::Center;
             };
             let table_cell = layout.visual_to_table_cell(vpos);
             let prev_cursor = session.cursor;
@@ -377,6 +404,7 @@ pub fn handle_workspace_mouse(
                 followed = ws.follow_wikilink_at(off);
             }
             followed
+                || closed_drawer
                 || prev_focus != FocusPane::Center
                 || prev_cursor != target
                 || prev_aff != affinity
@@ -404,11 +432,14 @@ fn apply_settings_click(ws: &mut Workspace, action: SettingsClick) {
         SettingsClick::SetKeymap(keymap) => ws.apply_keymap(keymap),
         SettingsClick::SelectProfile(idx) => ws.select_settings_profile(idx),
         SettingsClick::EditField(field) => {
-            match field {
-                AgentField::BaseUrl => ws.settings.base_url_draft.begin_edit(),
-                AgentField::ApiKey => ws.settings.api_key_draft.begin_edit(),
+            if ws.settings.editing_field != Some(field) {
+                cancel_settings_edit(ws);
+                match field {
+                    AgentField::BaseUrl => ws.settings.base_url_draft.begin_edit(),
+                    AgentField::ApiKey => ws.settings.api_key_draft.begin_edit(),
+                }
+                ws.settings.editing_field = Some(field);
             }
-            ws.settings.editing_field = Some(field);
             ws.settings.selected_row = match field {
                 AgentField::BaseUrl => 1,
                 AgentField::ApiKey => 2,

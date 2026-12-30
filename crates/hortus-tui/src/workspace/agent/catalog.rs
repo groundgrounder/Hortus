@@ -42,22 +42,33 @@ pub fn redact_secrets<'a>(text: &str, secrets: impl IntoIterator<Item = &'a str>
 }
 
 pub(super) fn collect_cli_sensitive_env_values(profile: &AgentProfile) -> Vec<String> {
-    profile
+    let is_sensitive_key = |k: &std::ffi::OsStr| {
+        let key = k.to_string_lossy().to_ascii_uppercase();
+        ["KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL"]
+            .iter()
+            .any(|needle| key.contains(needle))
+    };
+    let mut vals: Vec<String> = profile
         .environment_overrides()
         .into_iter()
         .filter_map(|(k, v)| {
-            let key = k.to_string_lossy().to_ascii_uppercase();
-            let sensitive = ["KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL"]
-                .iter()
-                .any(|needle| key.contains(needle));
-            if sensitive {
+            if is_sensitive_key(&k) {
                 let val = v?.to_string_lossy().into_owned();
                 (!val.is_empty()).then_some(val)
             } else {
                 None
             }
         })
-        .collect()
+        .collect();
+    for (k, v) in std::env::vars_os() {
+        if is_sensitive_key(&k) {
+            let val = v.to_string_lossy().into_owned();
+            if val.len() >= 8 {
+                vals.push(val);
+            }
+        }
+    }
+    vals
 }
 
 pub(super) fn json_string(value: &str) -> String {

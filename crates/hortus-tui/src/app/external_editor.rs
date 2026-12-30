@@ -111,8 +111,8 @@ fn parse_editor_spec(raw: &str) -> Option<(String, Vec<String>)> {
             }
         }
     }
-    if escaped {
-        cur.push('\\');
+    if escaped || in_single || in_double {
+        return None;
     }
     if token_started {
         parts.push(cur);
@@ -120,6 +120,16 @@ fn parse_editor_spec(raw: &str) -> Option<(String, Vec<String>)> {
     let mut iter = parts.into_iter();
     let program = iter.next().filter(|s| !s.is_empty())?;
     Some((program, iter.collect()))
+}
+
+fn editor_executable_exists(program: &str, path_env: Option<&OsStr>) -> bool {
+    if program.contains('/') {
+        return is_executable_file(Path::new(program));
+    }
+    let Some(path_val) = path_env else {
+        return false;
+    };
+    std::env::split_paths(path_val).any(|dir| is_executable_file(&dir.join(program)))
 }
 
 fn find_fallback_editor(path_env: Option<&OsStr>) -> Option<String> {
@@ -181,8 +191,41 @@ impl Workspace {
             return false;
         }
         let (line_1, col_1) = self.active_session().cursor_1based_display();
+        if let Some(cfg) = self
+            .config_store
+            .as_ref()
+            .and_then(|s| s.external_editor().ok())
+            .filter(hortus_config::ExternalEditorConfig::is_configured)
+        {
+            let abs = std::path::absolute(&open_path).unwrap_or_else(|_| open_path.clone());
+            let abs_str = abs.to_string_lossy();
+            let home = std::env::home_dir();
+            match hortus_config::prepare_external_editor_launch_in(
+                &cfg,
+                &abs_str,
+                Some(line_1.max(1) as u32),
+                None,
+                Some(col_1.max(1) as u32),
+                path_env,
+                home.as_deref(),
+            ) {
+                Ok(launch) => {
+                    self.pending_external_editor = Some(ExternalEditorCommand {
+                        program: launch.executable,
+                        args: launch.args,
+                        target_path: abs,
+                    });
+                    return true;
+                }
+                Err(_) => {
+                    self.toast = Some(tr(self.lang, Key::StatusExternalEditorMissing).to_owned());
+                    return false;
+                }
+            }
+        }
         let Some(cmd) =
             resolve_external_editor(visual, editor, path_env, &open_path, line_1, col_1)
+                .filter(|cmd| editor_executable_exists(&cmd.program, path_env))
         else {
             self.toast = Some(tr(self.lang, Key::StatusExternalEditorMissing).to_owned());
             return false;
@@ -191,14 +234,43 @@ impl Workspace {
         true
     }
 
-    /// Reloads the active tab (and other unmodified changed open tabs) from disk.
+    /// Reloads the active tab (and other unmodified changed open tabs) from disk only when bytes changed.
     pub fn reload_after_external_editor(&mut self, child_succeeded: bool) {
         let active_idx = self.active_tab;
         let kind = self.active_tab_ref().kind.clone();
         let active_is_folder_note =
             matches!(&kind, TabKind::VaultNote { rel_path } if !rel_path.is_empty());
         let active_was_clean = !self.active_session().dirty;
-        let reload_res = self.active_session_mut().reload_from_disk();
+        let active_changed_on_disk = {
+            let session = self.active_session();
+            match session.open_path.as_deref() {
+                Some(path) => match crate::doc::staging::read_file_nofollow_bounded(path) {
+                    Ok(bytes) => {
+                        let disk = hortus_vault::note::DiskVersion::new(bytes);
+                        session.baseline.as_ref().is_none_or(|b| !b.matches(&disk))
+                    }
+                    Err(_) => true,
+                },
+                None => false,
+            }
+        };
+        let reload_res = if active_changed_on_disk {
+            let res = self.active_session_mut().reload_from_disk();
+            if res.is_ok() {
+                let s = self.active_session_mut();
+                let parsed = s.parsed();
+                if let Some(target) = parsed.hidden_fence_skip_target(s.cursor.line, -1) {
+                    s.cursor = target;
+                } else if parsed.line_role(s.cursor.line).is_hidden_code_fence()
+                    && let Some(target) = parsed.hidden_fence_skip_target(s.cursor.line, 1)
+                {
+                    s.cursor = target;
+                }
+            }
+            res
+        } else {
+            Ok(())
+        };
         if let Some(root) = self.folder_root().map(Path::to_path_buf) {
             let skip = if reload_res.is_ok() || !active_is_folder_note || !active_was_clean {
                 Some(active_idx)

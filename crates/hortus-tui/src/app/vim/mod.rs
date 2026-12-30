@@ -7,8 +7,13 @@
 mod edits;
 mod motions;
 mod normal;
+mod operators;
 mod table;
+mod text_obj;
 mod visual;
+
+pub(crate) use normal::step_back_on_insert_exit;
+pub use text_obj::VimFind;
 
 use crate::app::doc_keys::switch_workspace_mode;
 use crate::doc::layout::VisualLayout;
@@ -83,6 +88,9 @@ pub struct VimState {
     pub pending_count: Option<usize>,
     pub pending_g: bool,
     pub pending_replace: bool,
+    pub pending_find: Option<VimFind>,
+    pub pending_text_obj: Option<bool>,
+    pub search_highlight_suppressed: bool,
     pub prompt: Option<VimPrompt>,
     pub register: Option<VimRegister>,
     pub last_search: Option<String>,
@@ -99,6 +107,9 @@ impl Default for VimState {
             pending_count: None,
             pending_g: false,
             pending_replace: false,
+            pending_find: None,
+            pending_text_obj: None,
+            search_highlight_suppressed: false,
             prompt: None,
             register: None,
             last_search: None,
@@ -125,6 +136,8 @@ impl VimState {
         self.pending_count = None;
         self.pending_g = false;
         self.pending_replace = false;
+        self.pending_find = None;
+        self.pending_text_obj = None;
     }
 
     pub fn has_pending(&self) -> bool {
@@ -132,6 +145,8 @@ impl VimState {
             || self.pending_count.is_some()
             || self.pending_g
             || self.pending_replace
+            || self.pending_find.is_some()
+            || self.pending_text_obj.is_some()
     }
 
     pub fn visual_selection(&self, cursor: SourcePos) -> Option<VisualSelection> {
@@ -183,6 +198,12 @@ impl VimState {
         }
         if self.pending_replace {
             out.push('r');
+        }
+        if let Some(find) = self.pending_find {
+            out.push(find.indicator());
+        }
+        if let Some(inner) = self.pending_text_obj {
+            out.push(if inner { 'i' } else { 'a' });
         }
         out
     }
@@ -327,6 +348,11 @@ fn handle_read_mode_key(
         } else {
             ws.narrow_overlay_pane = None;
         }
+        return false;
+    }
+    if key.modifiers.intersects(
+        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+    ) {
         return false;
     }
     if ctrl {
@@ -520,7 +546,21 @@ fn execute_search(ws: &mut Workspace, raw: &str, forward: bool) {
         ws.toast = Some(tr(ws.lang, Key::StatusVimPatternNotFound).to_owned());
         return;
     };
-    ws.active_session_mut().jump_to_pos(hit, true);
+    let table_cell = parsed.table_at_line(hit.line).map(|tbl| {
+        let row = if hit.line <= tbl.start_line + 1 {
+            0
+        } else {
+            (hit.line - tbl.start_line - 1).min(tbl.model.row_count().saturating_sub(1))
+        };
+        let col =
+            hortus_document::table_model::column_at_byte(parsed.line_str(hit.line), hit.byte_col)
+                .min(tbl.model.col_count().saturating_sub(1));
+        (tbl.start_line, row, col)
+    });
+    ws.vim.search_highlight_suppressed = false;
+    let s = ws.active_session_mut();
+    s.jump_to_pos(hit, true);
+    s.active_table_cell = table_cell;
     ws.toast = None;
 }
 
@@ -612,6 +652,24 @@ fn execute_ex_command(ws: &mut Workspace, raw: &str) -> bool {
                 true
             }
         }
+        "noh" | "nohlsearch" => {
+            ws.vim.search_highlight_suppressed = true;
+            ws.toast = None;
+            false
+        }
+        "qa" | "qall" => {
+            if !ws.dirty_tabs_snapshot().is_empty() {
+                ws.toast = Some(tr(ws.lang, Key::StatusVimSaveFirstToQuit).to_owned());
+                false
+            } else {
+                true
+            }
+        }
+        "qa!" | "qall!" => true,
+        "wa" | "wall" => {
+            save_all_dirty_tabs(ws);
+            false
+        }
         "e" | "edit" => {
             let _ = ws.queue_external_editor();
             false
@@ -621,12 +679,28 @@ fn execute_ex_command(ws: &mut Workspace, raw: &str) -> bool {
             false
         }
         _ => {
-            ws.toast = Some(format!(
-                "{}: {cmd}",
-                tr(ws.lang, Key::StatusVimUnknownCommand)
-            ));
+            ws.toast = Some(crate::i18n::format_vim_unknown_command(ws.lang, cmd));
             false
         }
+    }
+}
+
+fn save_all_dirty_tabs(ws: &mut Workspace) {
+    let original = ws.active_tab;
+    let mut failed = false;
+    for idx in 0..ws.tabs.len() {
+        if !ws.tabs[idx].session.dirty || ws.tabs[idx].session.open_path.is_none() {
+            continue;
+        }
+        ws.active_tab = idx;
+        if !save_with_toast(ws, false) {
+            failed = true;
+            break;
+        }
+    }
+    if !failed {
+        ws.active_tab = original.min(ws.tabs.len().saturating_sub(1));
+        ws.toast = Some(tr(ws.lang, Key::StatusSaved).to_owned());
     }
 }
 

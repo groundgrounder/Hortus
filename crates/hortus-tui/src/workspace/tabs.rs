@@ -219,10 +219,11 @@ impl Workspace {
                     match store.save_tui_config(&patch) {
                         Ok(saved) => {
                             self.tui_config = saved;
-                            let warning = self.reload_config_and_theme(false).ok().flatten();
-                            self.toast = Some(warning.unwrap_or_else(|| {
-                                tr(self.lang, Key::StatusReloadedTheme).to_owned()
-                            }));
+                            self.toast = Some(match self.reload_config_and_theme(false) {
+                                Ok(Some(warn)) => warn,
+                                Ok(None) => tr(self.lang, Key::StatusReloadedTheme).to_owned(),
+                                Err(_) => tr(self.lang, Key::StatusConfigInvalid).to_owned(),
+                            });
                         }
                         Err(_) => {
                             let resolved = resolve_theme_from_config(
@@ -258,6 +259,9 @@ impl Workspace {
                         .to_owned(),
                     );
                 }
+            }
+            TabKind::VaultNote { rel_path } if rel_path.is_empty() => {
+                self.toast = Some(tr(self.lang, Key::EmptyFolder).to_owned());
             }
             _ => {
                 self.toast = Some(tr(self.lang, Key::StatusSaved).to_owned());

@@ -189,9 +189,13 @@ pub(super) fn operate_line_range(
         return Some(reg);
     }
 
-    if safe_hi + 1 < line_count && !is_vim_guarded_line(&parsed, safe_hi + 1) {
+    if safe_hi + 1 < line_count {
         let e_byte = starts[safe_hi + 1];
-        let next_col = first_non_blank_col(parsed.line_str(safe_hi + 1));
+        let next_col = if is_vim_guarded_line(&parsed, safe_hi + 1) {
+            0
+        } else {
+            first_non_blank_col(parsed.line_str(safe_hi + 1))
+        };
         session.replace_doc_byte_range_atomic(
             slice_start,
             e_byte,

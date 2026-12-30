@@ -11,13 +11,17 @@ use super::motions::{
     editable_line_text, first_non_blank_col, motion_word_backward, motion_word_end,
     motion_word_forward,
 };
-use super::table::{table_first_non_blank, table_word_move};
+use super::table::{
+    table_first_non_blank, table_operate_cell_span, table_paste_register, table_word_move,
+};
+use super::text_obj::{VimFind, find_char_in_line, last_grapheme_col, word_object_range};
 use super::{
-    VimMode, VisualSelection, is_escape_key, jump_to_line_edit, store_register,
+    VimMode, VimRegister, VisualSelection, is_escape_key, jump_to_line_edit, store_register,
     target_editable_line,
 };
 use crate::app::doc_keys::move_vertical_doc;
 use crate::doc::layout::VisualLayout;
+use crate::doc::next_grapheme_boundary;
 use crate::workspace::Workspace;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -51,6 +55,73 @@ pub(super) fn handle_visual_key(
     if key.modifiers.intersects(
         KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
     ) {
+        return;
+    }
+    if let Some(find) = ws.vim.pending_find.take() {
+        let count = ws.vim.take_total_count();
+        if let KeyCode::Char(ch) = key.code {
+            let s = ws.active_session_mut();
+            if let Some((block, row, col)) = s.table_at_cursor() {
+                let (disp, cur) = s.current_table_cell_display(&block, row, col);
+                if let Some((land, _, _)) = find_char_in_line(&disp, cur, ch, count, find) {
+                    s.focus_table_cell_display_byte(&block, row, col, land);
+                }
+            } else {
+                let parsed = s.parsed();
+                let line = editable_line_text(&parsed, s.cursor.line);
+                if let Some((land, _, _)) =
+                    find_char_in_line(line, s.cursor.byte_col, ch, count, find)
+                {
+                    s.cursor.byte_col = land;
+                    s.preferred_col = None;
+                }
+            }
+        }
+        return;
+    }
+    if let Some(inner) = ws.vim.pending_text_obj.take() {
+        ws.vim.clear_pending();
+        if key.code != KeyCode::Char('w') {
+            ws.vim.mode = VimMode::Normal;
+            ws.vim.visual_anchor = None;
+            return;
+        }
+        if key.code == KeyCode::Char('w') {
+            let next_anchor = {
+                let s = ws.active_session_mut();
+                if let Some((block, row, col)) = s.table_at_cursor() {
+                    let (disp, cur) = s.current_table_cell_display(&block, row, col);
+                    if let Some((lo, hi)) = word_object_range(&disp, cur, inner) {
+                        s.focus_table_cell_display_byte(&block, row, col, lo);
+                        let anchor = s.cursor;
+                        let end_disp = last_grapheme_col(&disp[..hi]);
+                        s.focus_table_cell_display_byte(&block, row, col, end_disp);
+                        Some(anchor)
+                    } else {
+                        None
+                    }
+                } else {
+                    let parsed = s.parsed();
+                    let line = editable_line_text(&parsed, s.cursor.line);
+                    if let Some((lo, hi)) = word_object_range(line, s.cursor.byte_col, inner) {
+                        let line_idx = s.cursor.line;
+                        let end_col = last_grapheme_col(&line[..hi]);
+                        drop(parsed);
+                        s.cursor.byte_col = end_col;
+                        Some(crate::doc::SourcePos {
+                            line: line_idx,
+                            byte_col: lo,
+                        })
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(anchor) = next_anchor {
+                ws.vim.visual_anchor = Some(anchor);
+                ws.vim.mode = VimMode::VisualChar;
+            }
+        }
         return;
     }
     if ws.vim.pending_g {
@@ -109,8 +180,21 @@ pub(super) fn handle_visual_key(
         KeyCode::Char('l') | KeyCode::Right => {
             let count = ws.vim.take_total_count();
             let s = ws.active_session_mut();
-            for _ in 0..count {
-                s.move_right();
+            if in_table {
+                for _ in 0..count {
+                    s.move_right();
+                }
+            } else {
+                let parsed = s.parsed();
+                let line = editable_line_text(&parsed, s.cursor.line);
+                let max_col = last_grapheme_col(line);
+                for _ in 0..count {
+                    if s.cursor.byte_col < max_col {
+                        s.cursor.byte_col =
+                            next_grapheme_boundary(line, s.cursor.byte_col).min(max_col);
+                    }
+                }
+                s.preferred_col = None;
             }
         }
         KeyCode::Char('j') | KeyCode::Down => {
@@ -178,8 +262,43 @@ pub(super) fn handle_visual_key(
         }
         KeyCode::Char('$') | KeyCode::End => {
             ws.vim.clear_pending();
-            ws.active_session_mut().move_end();
+            let s = ws.active_session_mut();
+            if let Some((block, row, col)) = s.table_at_cursor() {
+                let (disp, _) = s.current_table_cell_display(&block, row, col);
+                s.focus_table_cell_display_byte(&block, row, col, last_grapheme_col(&disp));
+            } else {
+                let parsed = s.parsed();
+                let line = editable_line_text(&parsed, s.cursor.line);
+                s.cursor.byte_col = last_grapheme_col(line);
+                s.preferred_col = None;
+            }
         }
+        KeyCode::Char('f') => {
+            ws.vim.pending_find = Some(VimFind {
+                forward: true,
+                till: false,
+            });
+        }
+        KeyCode::Char('t') => {
+            ws.vim.pending_find = Some(VimFind {
+                forward: true,
+                till: true,
+            });
+        }
+        KeyCode::Char('F') => {
+            ws.vim.pending_find = Some(VimFind {
+                forward: false,
+                till: false,
+            });
+        }
+        KeyCode::Char('T') => {
+            ws.vim.pending_find = Some(VimFind {
+                forward: false,
+                till: true,
+            });
+        }
+        KeyCode::Char('i') => ws.vim.pending_text_obj = Some(true),
+        KeyCode::Char('a') => ws.vim.pending_text_obj = Some(false),
         KeyCode::Char('d') | KeyCode::Char('x') => apply_visual_op(ws, true, false, false),
         KeyCode::Char('D') => apply_visual_op(ws, true, false, true),
         KeyCode::Char('c') => apply_visual_op(ws, true, true, false),
@@ -191,42 +310,116 @@ pub(super) fn handle_visual_key(
     }
 }
 
+fn same_table_cell(
+    parsed: &crate::doc::cache::ParsedDoc,
+    sel: VisualSelection,
+) -> Option<(usize, usize, usize, usize, usize)> {
+    let VisualSelection::Char { start, end } = sel else {
+        return None;
+    };
+    if start.line != end.line {
+        return None;
+    }
+    let tbl = parsed.table_at_line(start.line)?;
+    let row = if start.line <= tbl.start_line + 1 {
+        0
+    } else {
+        (start.line - tbl.start_line - 1).min(tbl.model.row_count().saturating_sub(1))
+    };
+    let line = parsed.line_str(start.line);
+    let col_s = hortus_document::table_model::column_at_byte(line, start.byte_col);
+    let col_e = hortus_document::table_model::column_at_byte(line, end.byte_col);
+    if col_s != col_e {
+        return None;
+    }
+    let (cell_start, raw_cell) = hortus_document::table_model::source_cell_byte_span(line, col_s)?;
+    let d_s = hortus_document::table_model::source_byte_to_display_byte(
+        raw_cell,
+        start
+            .byte_col
+            .saturating_sub(cell_start)
+            .min(raw_cell.len()),
+    );
+    let disp = hortus_document::table_model::unescape_cell_for_display(raw_cell);
+    let raw_e = end.byte_col.saturating_sub(cell_start).min(raw_cell.len());
+    let d_e_raw = hortus_document::table_model::source_byte_to_display_byte(raw_cell, raw_e);
+    let d_e = if d_e_raw < disp.len() {
+        next_grapheme_boundary(&disp, d_e_raw)
+    } else {
+        disp.len()
+    };
+    Some((tbl.start_line, row, col_s, d_s, d_e))
+}
+
 fn apply_visual_op(ws: &mut Workspace, delete: bool, enter_insert: bool, force_linewise: bool) {
     let Some(sel) = ws.vim.visual_selection(ws.active_session().cursor) else {
         ws.vim.reset_to_normal();
         return;
     };
     let parsed = ws.active_session().parsed();
-    let reg = if force_linewise {
-        let (s_line, e_line) = match sel {
-            VisualSelection::Line {
-                start_line,
-                end_line,
-            } => (start_line, end_line),
-            VisualSelection::Char { start, end } => (start.line, end.line),
-        };
-        operate_line_range(
-            ws.active_session_mut(),
-            s_line,
-            e_line,
-            delete,
-            enter_insert,
-        )
-    } else {
-        match visual_selection_bytes(&parsed, sel) {
-            Some((s, e, true)) => {
-                operate_line_range(ws.active_session_mut(), s, e, delete, enter_insert)
+    let reg =
+        if !force_linewise && let Some((tbl_s, r, c, d_s, d_e)) = same_table_cell(&parsed, sel) {
+            let s = ws.active_session_mut();
+            s.active_table_cell = Some((tbl_s, r, c));
+            table_operate_cell_span(s, d_s, d_e, delete)
+        } else if force_linewise {
+            let (s_line, e_line) = match sel {
+                VisualSelection::Line {
+                    start_line,
+                    end_line,
+                } => (start_line, end_line),
+                VisualSelection::Char { start, end } => (start.line, end.line),
+            };
+            if !delete {
+                let lo = s_line
+                    .min(e_line)
+                    .min(parsed.line_starts.len().saturating_sub(1));
+                let hi = s_line
+                    .max(e_line)
+                    .min(parsed.line_starts.len().saturating_sub(1));
+                let slice_start = parsed.line_starts[lo];
+                let slice_end = parsed.line_starts[hi] + parsed.line_str(hi).len();
+                Some(VimRegister {
+                    text: format!("{}\n", &parsed.text[slice_start..slice_end]),
+                    linewise: true,
+                })
+            } else {
+                operate_line_range(ws.active_session_mut(), s_line, e_line, true, enter_insert)
             }
-            Some((s, e, false)) => operate_byte_range(ws.active_session_mut(), s, e, delete),
-            None => None,
-        }
-    };
+        } else {
+            match visual_selection_bytes(&parsed, sel) {
+                Some((s, e, true)) if !delete => {
+                    let lo = s.min(e).min(parsed.line_starts.len().saturating_sub(1));
+                    let hi = s.max(e).min(parsed.line_starts.len().saturating_sub(1));
+                    let slice_start = parsed.line_starts[lo];
+                    let slice_end = parsed.line_starts[hi] + parsed.line_str(hi).len();
+                    Some(VimRegister {
+                        text: format!("{}\n", &parsed.text[slice_start..slice_end]),
+                        linewise: true,
+                    })
+                }
+                Some((s, e, false)) if !delete => {
+                    let lo = s.min(parsed.text.len());
+                    let hi = e.min(parsed.text.len());
+                    (hi > lo).then(|| VimRegister {
+                        text: parsed.text[lo..hi].to_owned(),
+                        linewise: false,
+                    })
+                }
+                Some((s, e, true)) => {
+                    operate_line_range(ws.active_session_mut(), s, e, true, enter_insert)
+                }
+                Some((s, e, false)) => operate_byte_range(ws.active_session_mut(), s, e, true),
+                None => None,
+            }
+        };
     if let Some(reg) = reg {
         store_register(ws, reg);
         ws.toast = None;
     }
     ws.vim.reset_to_normal();
     if enter_insert {
+        ws.active_session_mut().undo.begin_compound_group();
         ws.vim.mode = VimMode::Insert;
     }
 }
@@ -241,6 +434,17 @@ fn apply_visual_paste(ws: &mut Workspace) {
         return;
     };
     let parsed = ws.active_session().parsed();
+    if let Some((tbl_s, r, c, d_s, d_e)) = same_table_cell(&parsed, sel) {
+        let s = ws.active_session_mut();
+        s.active_table_cell = Some((tbl_s, r, c));
+        if let Some(old) = table_operate_cell_span(s, d_s, d_e, true) {
+            let _ = table_paste_register(s, &new_reg, 1, false);
+            store_register(ws, old);
+            ws.toast = None;
+        }
+        ws.vim.reset_to_normal();
+        return;
+    }
     let deleted = match visual_selection_bytes(&parsed, sel) {
         Some((s, e, true)) => operate_line_range(ws.active_session_mut(), s, e, true, true),
         Some((s, e, false)) => operate_byte_range(ws.active_session_mut(), s, e, true),
