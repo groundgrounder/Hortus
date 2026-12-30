@@ -1,4 +1,9 @@
+use hortus_agent::{ApprovalId, PermissionMode};
 use hortus_config::{Directories, InMemoryApiSecretStore};
+use hortus_tui::agent_panel::{
+    AgentApprovalState, AgentMessage, AgentPicker, AgentRole, AgentToolTrace, EffortLevel,
+    ToolRunStatus,
+};
 use hortus_tui::dump::dump_workspace_frame;
 use hortus_tui::i18n::Lang;
 use hortus_tui::protocol::ProtoArg;
@@ -320,4 +325,158 @@ fn exports_and_validates_workspace_snapshots_when_evidence_dir_is_set() {
             "agent snapshot missing {expected:?}:\n{agent_txt}"
         );
     }
+
+    // 5. Agent streaming timeline: user message, expanded collapsible thought with `▏` guide,
+    //    compact tool trace, Agent reply, frameless `❯`, `<model> ▾ · 思考：高` + `询问`.
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_vault(&vault);
+    let dirs = snapshot_dirs(&tmp);
+    let env = snapshot_env(dirs, true);
+    let mut ws =
+        Workspace::open(&vault, open_options(Some(Mode::Read), ProtoArg::Kitty), env).unwrap();
+    ws.select_right_tab(RightTab::Agent, 140);
+    ws.agent.selected_profile_id = "anthropic".into();
+    ws.agent.selected_model_id = "claude-sonnet-4-6".into();
+    ws.agent.effort = EffortLevel::High;
+    ws.agent.permission_mode = PermissionMode::Interactive;
+    ws.agent.messages = vec![
+        AgentMessage::user("帮我总结 beta.md 核心接口".into()),
+        AgentMessage {
+            role: AgentRole::Assistant {
+                model_short: "Sonnet 4.6".into(),
+            },
+            thought: "先读取 beta.md 并定位核心接口段落。".into(),
+            thought_open: true,
+            thought_effort: EffortLevel::High,
+            thought_started: None,
+            thought_elapsed_fixed: Some(1.2),
+            text: "已整理 beta.md 的检索关键词与引用关系。".into(),
+            traces: vec![AgentToolTrace {
+                item_id: 1,
+                title: "read_note beta.md".into(),
+                status: ToolRunStatus::Completed,
+                output: String::new(),
+            }],
+            turn_id: Some(1),
+            error_note: None,
+            show_open_settings: false,
+        },
+    ];
+    let stream_txt = write_snapshot(
+        &evidence_dir,
+        "workspace-agent-stream-140x40",
+        "txt",
+        &mut ws,
+        140,
+        40,
+    );
+    let stream_svg = write_snapshot(
+        &evidence_dir,
+        "workspace-agent-stream-140x40",
+        "svg",
+        &mut ws,
+        140,
+        40,
+    );
+    assert_clean_snapshot(&stream_txt, "workspace-agent-stream-140x40.txt", secret);
+    assert_clean_snapshot(&stream_svg, "workspace-agent-stream-140x40.svg", secret);
+    assert_valid_svg(&stream_svg, "workspace-agent-stream-140x40.svg");
+    for expected in [
+        "用户",
+        "Agent · Sonnet 4.6",
+        "▾ 思考 · 高 · 1.2 秒",
+        "▏ ",
+        "read_note beta.md",
+        "❯",
+        "Sonnet 4.6 ▾",
+        "思考：高",
+        "询问",
+    ] {
+        assert!(
+            stream_txt.contains(expected),
+            "agent stream snapshot missing {expected:?}:\n{stream_txt}"
+        );
+    }
+
+    // 6. Agent inline model picker expanded above `❯` with refresh action.
+    ws.agent.picker = Some(AgentPicker::Model);
+    ws.agent.picker_selected = 0;
+    let picker_txt = write_snapshot(
+        &evidence_dir,
+        "workspace-agent-model-picker-140x40",
+        "txt",
+        &mut ws,
+        140,
+        40,
+    );
+    let picker_svg = write_snapshot(
+        &evidence_dir,
+        "workspace-agent-model-picker-140x40",
+        "svg",
+        &mut ws,
+        140,
+        40,
+    );
+    assert_clean_snapshot(
+        &picker_txt,
+        "workspace-agent-model-picker-140x40.txt",
+        secret,
+    );
+    assert_clean_snapshot(
+        &picker_svg,
+        "workspace-agent-model-picker-140x40.svg",
+        secret,
+    );
+    assert_valid_svg(&picker_svg, "workspace-agent-model-picker-140x40.svg");
+    for expected in ["选择模型", "刷新模型列表", "Sonnet 4.6", "❯"] {
+        assert!(
+            picker_txt.contains(expected),
+            "agent model picker snapshot missing {expected:?}:\n{picker_txt}"
+        );
+    }
+
+    // 7. Agent inline frameless approval prompt.
+    ws.agent.picker = None;
+    ws.agent.pending_approval = Some(AgentApprovalState {
+        id: ApprovalId(1),
+        title: "write_note beta.md".into(),
+        selected: 0,
+    });
+    let approval_txt = write_snapshot(
+        &evidence_dir,
+        "workspace-agent-approval-140x40",
+        "txt",
+        &mut ws,
+        140,
+        40,
+    );
+    let approval_svg = write_snapshot(
+        &evidence_dir,
+        "workspace-agent-approval-140x40",
+        "svg",
+        &mut ws,
+        140,
+        40,
+    );
+    assert_clean_snapshot(&approval_txt, "workspace-agent-approval-140x40.txt", secret);
+    assert_clean_snapshot(&approval_svg, "workspace-agent-approval-140x40.svg", secret);
+    assert_valid_svg(&approval_svg, "workspace-agent-approval-140x40.svg");
+    for expected in ["write_note beta.md", "允许一次", "始终允许", "拒绝", "❯"] {
+        assert!(
+            approval_txt.contains(expected),
+            "agent approval snapshot missing {expected:?}:\n{approval_txt}"
+        );
+    }
+}
+
+fn assert_valid_svg(svg: &str, label: &str) {
+    assert!(
+        svg.starts_with("<svg ") && svg.trim_end().ends_with("</svg>"),
+        "{label} is not a valid SVG document"
+    );
+    assert!(
+        svg.contains("xmlns=\"http://www.w3.org/2000/svg\""),
+        "{label} missing SVG namespace"
+    );
 }
