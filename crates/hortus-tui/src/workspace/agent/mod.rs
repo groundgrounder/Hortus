@@ -456,6 +456,10 @@ impl Default for AgentPanelState {
 }
 
 impl AgentPanelState {
+    pub fn has_active_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
     pub fn record_secret(&mut self, secret: &str) {
         if !secret.is_empty() {
             self.session_secrets.insert(secret.to_owned());

@@ -17,6 +17,7 @@ use hortus_tui::doc::layout::RowKind;
 use hortus_tui::graphics::diagram_ascii::render_mermaid_ascii;
 use hortus_tui::graphics::math_ascii::latex_to_unicode;
 use hortus_tui::i18n::{Key, Lang, tr};
+use hortus_tui::render::SettingsClick;
 use hortus_tui::tty::frame_writer::Osc66Payload;
 use hortus_tui::tty::{
     CellMetrics, FrameCommit, FrameWriter, Proto, ProtoArg, TerminalCaps, TerminalGuard,
@@ -24,8 +25,8 @@ use hortus_tui::tty::{
 };
 use hortus_tui::ui::grapheme_width;
 use hortus_tui::workspace::{
-    AgentField, ApiConnectionTester, LiveApiConnectionTester, OpenOptions, RightTab, SettingsTab,
-    Workspace, WorkspaceEnv,
+    AgentField, ApiConnectionTester, LeftTab, LiveApiConnectionTester, OpenOptions, RightTab,
+    SettingsProfileKind, SettingsTab, Workspace, WorkspaceEnv,
 };
 use ratatui_core::layout::Rect;
 use ratatui_core::widgets::Widget;
@@ -33,9 +34,10 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,46 +46,63 @@ fn caps_for(vars: &[(&str, &str)]) -> TerminalCaps {
     detect_terminal_caps_with(|k| map.get(k).cloned())
 }
 
+fn accept_sse_request(listener: &TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "mock SSE request timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("accept mock SSE request: {err}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut req = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut buf).expect("read mock SSE request");
+        assert!(n > 0, "incomplete mock SSE request");
+        req.extend_from_slice(&buf[..n]);
+        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&req[..pos]);
+            assert!(headers.starts_with("POST /v1/chat/completions "));
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .expect("mock SSE request body length");
+            if req.len() >= pos + 4 + content_len {
+                return stream;
+            }
+        }
+    }
+}
+
+fn write_sse_headers(stream: &mut TcpStream, body_len: usize) {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+}
+
 fn spawn_sse_server(responses: Vec<String>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
         for body in responses {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
-            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        req.extend_from_slice(&buf[..n]);
-                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let headers = String::from_utf8_lossy(&req[..pos]);
-                            let content_len = headers
-                                .lines()
-                                .find_map(|line| {
-                                    let (k, v) = line.split_once(':')?;
-                                    k.eq_ignore_ascii_case("content-length")
-                                        .then(|| v.trim().parse::<usize>().ok())?
-                                })
-                                .unwrap_or(0);
-                            if req.len() >= pos + 4 + content_len {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
+            let mut stream = accept_sse_request(&listener);
+            write_sse_headers(&mut stream, body.len());
+            stream.write_all(body.as_bytes()).unwrap();
         }
     });
     (format!("http://{addr}/v1"), handle)
@@ -428,6 +447,185 @@ fn confirm_expiry_and_ctrl_c_layering() {
     assert!(!h.ws.quick_open.open);
 }
 
+fn open_local_api_agent(
+    tmp: &tempfile::TempDir,
+    base_url: &str,
+) -> (WorkspaceHarness, Arc<InMemoryApiSecretStore>) {
+    let dirs = test_dirs(tmp);
+    let vault = tmp.path().join("notes");
+    fs::create_dir(&vault).unwrap();
+    fs::write(vault.join("alpha.md"), "# Alpha\n").unwrap();
+    Store::open(dirs.clone()).unwrap();
+    fs::write(
+        dirs.config.join("config.toml"),
+        format!(
+            r#"[agent]
+default_profile = "local"
+
+[[agent.api_profiles]]
+id = "local"
+name = "Local"
+format = "openai"
+base_url = "{base_url}"
+model = "m"
+"#
+        ),
+    )
+    .unwrap();
+    let secrets = Arc::new(InMemoryApiSecretStore::new());
+    secrets.save_key("local", "test-original-key").unwrap();
+    let ws = open_ws_with_dirs(
+        &vault,
+        dirs,
+        secrets.clone(),
+        Arc::new(LiveApiConnectionTester),
+        ProtoArg::Ascii,
+        Lang::En,
+    );
+    let mut h = WorkspaceHarness::new(ws, 120, 36);
+    h.frame();
+    h.press(KeyCode::Char('7'), KeyModifiers::NONE);
+    assert_eq!(h.ws.right_tab, RightTab::Agent);
+    assert_eq!(h.ws.agent.selected_profile_id, "local");
+    h.frame();
+    (h, secrets)
+}
+
+fn poll_agent_until(ws: &mut Workspace, message: &str, done: impl Fn(&Workspace) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(ws) {
+        assert!(Instant::now() < deadline, "{message}");
+        ws.poll_agent_events();
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn ctrl_c_cancels_a_streaming_agent_turn_without_quitting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (release, hold) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut stream = accept_sse_request(&listener);
+        let first_chunk = sse(&json!({"choices":[{"delta":{"content":"Still streaming"}}]}));
+        let end = "data: [DONE]\n\n";
+        write_sse_headers(&mut stream, first_chunk.len() + end.len());
+        stream.write_all(first_chunk.as_bytes()).unwrap();
+        hold.recv_timeout(Duration::from_secs(15))
+            .expect("keep the SSE response open through cancellation");
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, _secrets) = open_local_api_agent(&tmp, &base_url);
+    h.type_str("start a turn");
+    h.press(KeyCode::Enter, KeyModifiers::NONE);
+    poll_agent_until(
+        &mut h.ws,
+        "first SSE chunk must reach the Agent panel",
+        |ws| {
+            ws.agent
+                .messages
+                .last()
+                .is_some_and(|m| m.text == "Still streaming")
+        },
+    );
+    let turn =
+        h.ws.agent
+            .active_turn
+            .expect("SSE turn must still be active");
+    assert!(!h.press_quit(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    poll_agent_until(&mut h.ws, "Ctrl+C must clear the active turn", |ws| {
+        ws.agent.active_turn.is_none()
+    });
+    let message = h.ws.agent.messages.last().expect("cancelled turn message");
+    assert_eq!(message.turn_id, Some(turn.0));
+    assert_eq!(
+        message.error_note.as_deref(),
+        Some(tr(Lang::En, Key::AgentTurnCancelled))
+    );
+    release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn saving_agent_url_and_saving_or_deleting_api_key_close_the_active_backend() {
+    let reply = |text: &str| {
+        sse(&json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}))
+            + "data: [DONE]\n\n"
+    };
+    let (old_url, old_server) = spawn_sse_server(vec![reply("Old endpoint")]);
+    let (new_url, new_server) =
+        spawn_sse_server(vec![reply("New endpoint"), reply("New key turn")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, secrets) = open_local_api_agent(&tmp, &old_url);
+
+    for (response, field, value, feedback) in [
+        (
+            "Old endpoint",
+            AgentField::BaseUrl,
+            new_url.as_str(),
+            Key::SettingsSavedConfig,
+        ),
+        (
+            "New endpoint",
+            AgentField::ApiKey,
+            "test-replacement-key",
+            Key::SettingsSavedKey,
+        ),
+        (
+            "New key turn",
+            AgentField::ApiKey,
+            "",
+            Key::SettingsKeyCleared,
+        ),
+    ] {
+        h.type_str("send a turn");
+        h.press(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(h.ws.agent.active_turn.is_some());
+        poll_agent_until(&mut h.ws, "mock SSE turn must finish", |ws| {
+            ws.agent.active_turn.is_none()
+        });
+        assert_eq!(h.ws.agent.messages.last().unwrap().text, response);
+        assert!(h.ws.agent.has_active_backend());
+        h.ws.open_settings(SettingsTab::Agent);
+        let local_idx =
+            h.ws.settings
+                .profiles
+                .iter()
+                .position(|p| p.id == "local")
+                .expect("local API profile");
+        h.ws.select_settings_profile(local_idx);
+        h.ws.agent.models_refreshed = true;
+        assert!(
+            h.ws.agent.has_active_backend(),
+            "backend must still be open before saving"
+        );
+        match field {
+            AgentField::BaseUrl => h.ws.settings.base_url_draft.set(value),
+            AgentField::ApiKey => h.ws.settings.api_key_draft.set(value),
+        }
+        h.ws.settings.editing_field = Some(field);
+        h.press(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            h.ws.settings.feedback.as_deref(),
+            Some(tr(Lang::En, feedback))
+        );
+        assert!(
+            !h.ws.agent.has_active_backend(),
+            "{field:?} save must close the backend"
+        );
+        assert!(
+            !h.ws.agent.models_refreshed,
+            "{field:?} save must invalidate models"
+        );
+        h.press(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!h.ws.settings.open);
+    }
+    assert!(secrets.read_key("local").unwrap().is_none());
+    old_server.join().unwrap();
+    new_server.join().unwrap();
+}
+
 #[test]
 fn agent_readonly_auto_deny_chunked_secret_redaction_and_bare_keys() {
     let tmp = tempfile::tempdir().unwrap();
@@ -548,11 +746,11 @@ fn agent_readonly_auto_deny_chunked_secret_redaction_and_bare_keys() {
     h.press(KeyCode::Esc, KeyModifiers::NONE);
     assert!(!h.ws.settings.open);
     assert!(!h.ws.settings.is_testing_connection());
-    let _ = srv.join();
+    srv.join().unwrap();
 }
 
 #[test]
-fn corrupt_config_preserves_profiles_settings_80x24_presets_and_mouse() {
+fn corrupt_config_preserves_profiles_and_settings_render_at_80x24() {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = test_dirs(&tmp);
     fs::create_dir_all(&dirs.config).unwrap();
@@ -565,9 +763,26 @@ fn corrupt_config_preserves_profiles_settings_80x24_presets_and_mouse() {
         "# A\n\nline1\nline2\nline3\nline4\nline5\n",
     )
     .unwrap();
+    let cli = tmp.path().join("mock-agent");
+    fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(
         dirs.config.join("config.toml"),
-        "[[agent.api_profiles]]\nid = \"custom1\"\nname = \"Custom One\"\nformat = \"openai\"\nbase_url = \"https://example.com/v1\"\nmodel = \"m1\"\n",
+        format!(
+            r#"[[agent.profiles]]
+id = "mock-cli"
+name = "Mock CLI"
+command = {cli:?}
+adapter = "acp"
+
+[[agent.api_profiles]]
+id = "custom1"
+name = "Custom One"
+format = "openai"
+base_url = "https://example.com/v1"
+model = "m1"
+"#
+        ),
     )
     .unwrap();
     let ws = open_ws_with_dirs(
@@ -582,15 +797,31 @@ fn corrupt_config_preserves_profiles_settings_80x24_presets_and_mouse() {
     h.frame();
     h.ws.open_settings(SettingsTab::Agent);
     assert!(h.ws.settings.profiles.iter().any(|p| p.id == "custom1"));
-    assert!(
-        API_PROVIDER_PRESETS.iter().all(|preset| h
-            .ws
-            .settings
-            .profiles
+    for preset in API_PROVIDER_PRESETS {
+        let idx =
+            h.ws.settings
+                .profiles
+                .iter()
+                .position(|p| p.id == preset.id)
+                .expect(preset.display_name);
+        h.ws.select_settings_profile(idx);
+        let rendered = h.frame_text();
+        let (rect, _) = h
+            .last_overlay
+            .settings_controls
             .iter()
-            .any(|p| p.id == preset.id)),
-        "all 7 built-in API presets must be loaded"
-    );
+            .find(|(_, click)| matches!(click, SettingsClick::SelectProfile(i) if *i == idx))
+            .expect("selected preset must be in the profile window");
+        let label: String = (rect.x..rect.right())
+            .map(|x| h.buffer().cell((x, rect.y)).unwrap().symbol())
+            .collect();
+        let expected = match preset.id {
+            "anthropic" => tr(Lang::En, Key::SettingsProfileAnthropic),
+            "openai" => tr(Lang::En, Key::SettingsProfileOpenAi),
+            _ => preset.display_name,
+        };
+        assert_eq!(label, expected, "80x24 frame:\n{rendered}");
+    }
 
     // Corrupt config.toml via live save preserves custom profile & reports StatusConfigInvalid.
     h.ws.open_config_toml_tab().unwrap();
@@ -664,34 +895,113 @@ fn corrupt_config_preserves_profiles_settings_80x24_presets_and_mouse() {
         Some(tr(Lang::En, Key::SettingsAnsiColorModeHint))
     );
 
-    // CLI profile skips invisible rows 1 and 2.
+    // Down moves from Profile directly to MCP server for CLI profiles.
     h.ws.switch_settings_tab(SettingsTab::Agent);
-    if let Some(cli_idx) = h.ws.settings.profiles.iter().position(|p| {
-        matches!(
-            p.kind,
-            hortus_tui::workspace::SettingsProfileKind::Cli { .. }
-        )
-    }) {
-        h.ws.select_settings_profile(cli_idx);
-        h.ws.settings.selected_row = 0;
-        h.press(KeyCode::Down, KeyModifiers::NONE);
-        assert!(h.ws.settings.selected_row >= 3);
-    }
+    let cli_idx =
+        h.ws.settings
+            .profiles
+            .iter()
+            .position(|p| p.id == "mock-cli" && matches!(p.kind, SettingsProfileKind::Cli { .. }))
+            .expect("cli profile");
+    h.ws.select_settings_profile(cli_idx);
+    let cli_view = h.frame_text();
+    assert!(cli_view.contains("Mock CLI") && cli_view.contains("MCP server"));
+    assert_eq!(h.ws.settings.selected_row, 0, "Profile");
+    h.press(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(h.ws.settings.selected_row, 3, "MCP server");
 
     // Narrow < 52 col viewport clamps modal cleanly.
     h.resize(44, 16);
     let _ = h.frame_text();
     h.press(KeyCode::Esc, KeyModifiers::NONE);
+}
 
-    // QuickOpen mouse click works & independent left/right rail scrolling.
-    h.resize(120, 24);
-    h.frame();
-    h.press(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    h.frame();
-    if let Some((rect, _)) = h.last_overlay.quick_open_rows.first().copied() {
-        h.click_rect(rect);
+#[test]
+fn mouse_wheel_moves_each_rail_independently_and_quick_open_click_opens_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    fs::create_dir(&vault).unwrap();
+    let body: String = (0..40).map(|i| format!("## Section {i:02}\n\n")).collect();
+    fs::write(vault.join("outline.md"), body).unwrap();
+    for i in 0..40 {
+        fs::write(vault.join(format!("wheel-note-{i:02}.md")), "note\n").unwrap();
     }
-    h.press(KeyCode::Esc, KeyModifiers::NONE);
+    let mut ws = open_ws_with_dirs(
+        &vault,
+        test_dirs(&tmp),
+        Arc::new(InMemoryApiSecretStore::new()),
+        Arc::new(LiveApiConnectionTester),
+        ProtoArg::Ascii,
+        Lang::En,
+    );
+    ws.open_note_tab("outline.md", None).unwrap();
+    ws.select_left_tab(LeftTab::Files, 120);
+    ws.select_right_tab(RightTab::Outline, 120);
+    assert!(ws.filtered_files().len() > 24);
+    assert!(ws.outline_items().len() > 24);
+    let mut h = WorkspaceHarness::new(ws, 120, 24);
+    h.frame();
+    let left = h.last_overlay.left_rail_rect.expect("visible Files rail");
+    let right = h
+        .last_overlay
+        .right_rail_rect
+        .expect("visible Outline rail");
+    h.scroll(
+        h.last_overlay.content_origin_x,
+        h.last_overlay.content_origin_y,
+        false,
+    );
+    let center_row = h.ws.active_session().scroll_row;
+    assert!(center_row > 0, "the document itself must be scrollable");
+
+    // Start past the first page so wheel events also move the visible windows.
+    let left_selected = h.last_overlay.left_rows.last().expect("Files rows").1 + 1;
+    let right_selected = h.last_overlay.right_rows.last().expect("Outline rows").1 + 1;
+    h.ws.left_selected = left_selected;
+    h.ws.right_selected = right_selected;
+    h.frame();
+    let left_first = h.last_overlay.left_rows[0].1;
+    let right_first = h.last_overlay.right_rows[0].1;
+    assert!(left_first > 0 && right_first > 0);
+    for (up, offset) in [(false, 1), (true, 0)] {
+        h.scroll(left.x, left.y + 2, up);
+        h.frame();
+        assert_eq!(h.ws.left_selected, left_selected + offset);
+        assert_eq!(h.last_overlay.left_rows[0].1, left_first + offset);
+        assert_eq!(h.ws.active_session().scroll_row, center_row);
+        assert_eq!(h.ws.right_selected, right_selected);
+        assert_eq!(h.last_overlay.right_rows[0].1, right_first);
+    }
+    for (up, offset) in [(false, 1), (true, 0)] {
+        h.scroll(right.x, right.y + 2, up);
+        h.frame();
+        assert_eq!(h.ws.right_selected, right_selected + offset);
+        assert_eq!(h.last_overlay.right_rows[0].1, right_first + offset);
+        assert_eq!(h.ws.active_session().scroll_row, center_row);
+        assert_eq!(h.ws.left_selected, left_selected);
+        assert_eq!(h.last_overlay.left_rows[0].1, left_first);
+    }
+
+    h.press(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(h.ws.quick_open.open);
+    h.type_str("wheel-note");
+    h.frame();
+    assert!(h.last_overlay.quick_open_rows.len() >= 2);
+    let (second_row, index) = h.last_overlay.quick_open_rows[1];
+    assert_eq!(index, 1);
+    assert_eq!(h.ws.quick_open.selected, 0);
+    h.scroll(second_row.x, second_row.y, false);
+    assert_eq!(h.ws.quick_open.selected, 1);
+    h.scroll(second_row.x, second_row.y, true);
+    assert_eq!(h.ws.quick_open.selected, 0);
+    h.frame();
+    h.click_rect(second_row);
+    assert!(!h.ws.quick_open.open);
+    let target = vault.join("wheel-note-01.md").canonicalize().unwrap();
+    assert_eq!(
+        h.ws.active_session().open_path.as_deref(),
+        Some(target.as_path())
+    );
 }
 
 #[test]

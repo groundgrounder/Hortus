@@ -613,7 +613,7 @@ flowchart LR
         h.ws.active_session().text()
     );
 
-    // Table guards: dd on header row refused; w/x/D/C/o never corrupt `|` or `| --- |`.
+    // Table guards: dd on the header is refused; w/D/C/o preserve table structure.
     h.ws.active_session_mut().cursor = SourcePos {
         line: 5,
         byte_col: 2,
@@ -645,6 +645,42 @@ flowchart LR
         "table separator row corrupted:\n{after_table}"
     );
     assert!(after_table.contains("| one") && after_table.contains("three |"));
+
+    h.press(KeyCode::Char('u'), KeyModifiers::NONE);
+    assert_eq!(
+        h.ws.active_session().text().lines().nth(7),
+        Some("| one two | three |")
+    );
+    h.ws.active_session_mut().cursor = SourcePos {
+        line: 7,
+        byte_col: "| one ".len(),
+    };
+    h.frame();
+    h.press(KeyCode::Char('C'), KeyModifiers::SHIFT);
+    h.frame();
+    assert_eq!(h.ws.vim.mode, VimMode::Insert);
+    assert_eq!(
+        h.ws.active_session().text().lines().nth(7),
+        Some("| one | three |"),
+        "C must delete only the suffix of the current cell"
+    );
+
+    let before_open = h.ws.active_session().text();
+    h.press(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(h.ws.vim.mode, VimMode::Normal);
+    h.press(KeyCode::Char('o'), KeyModifiers::NONE);
+    h.frame();
+    assert_eq!(h.ws.vim.mode, VimMode::Insert);
+    assert_eq!(h.ws.active_session().cursor.line, 8);
+    assert_eq!(h.ws.active_session().active_table_cell, Some((5, 2, 0)));
+    let after_open = h.ws.active_session().text();
+    let mut lines: Vec<_> = after_open.lines().collect();
+    let new_row = lines.remove(8);
+    assert_eq!(
+        new_row.split('|').map(str::trim).collect::<Vec<_>>(),
+        [""; 4]
+    );
+    assert_eq!(lines, before_open.lines().collect::<Vec<_>>());
 }
 
 #[test]
