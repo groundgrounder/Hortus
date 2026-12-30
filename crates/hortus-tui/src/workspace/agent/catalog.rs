@@ -25,6 +25,41 @@ pub fn redact_secret(text: &str, secret: &str) -> String {
     }
 }
 
+pub fn redact_secrets<'a>(text: &str, secrets: impl IntoIterator<Item = &'a str>) -> String {
+    let mut unique: Vec<&str> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
+    if unique.is_empty() {
+        return text.to_owned();
+    }
+    unique.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    unique.dedup();
+    let mut out = text.to_owned();
+    for secret in unique {
+        if out.contains(secret) {
+            out = out.replace(secret, "<redacted>");
+        }
+    }
+    out
+}
+
+pub(super) fn collect_cli_sensitive_env_values(profile: &AgentProfile) -> Vec<String> {
+    profile
+        .environment_overrides()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let key = k.to_string_lossy().to_ascii_uppercase();
+            let sensitive = ["KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL"]
+                .iter()
+                .any(|needle| key.contains(needle));
+            if sensitive {
+                let val = v?.to_string_lossy().into_owned();
+                (!val.is_empty()).then_some(val)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 pub(super) fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');

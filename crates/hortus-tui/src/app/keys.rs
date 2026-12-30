@@ -5,13 +5,14 @@
 //! Keyboard routing for modals, rails, Agent composer, Settings, and document editing.
 
 use crate::app::doc_keys::{handle_document_key, switch_workspace_mode};
-use crate::app::vim::handle_vim_key;
+use crate::app::vim::{VimMode, handle_vim_key, is_redo_key};
 use crate::doc::layout::VisualLayout;
 use crate::doc::{Mode, SaveError, SourcePos};
 use crate::graphics::Rasterizer;
 use crate::i18n::{Key, tr};
 use crate::theme::THEME_FAMILIES;
 use crate::tty::{CellMetrics, ImageRegistry, Proto};
+use crate::ui::text_input::has_shortcut_modifier;
 use crate::ui::{InputAction, SelectableList};
 use crate::workspace::agent::{AgentPicker, EffortLevel};
 use crate::workspace::{
@@ -35,7 +36,9 @@ pub fn handle_workspace_key(
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-    if ctrl && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('c')) {
+    if ctrl && key.code == KeyCode::Char('q') {
+        ws.pending_close_tab = None;
+        ws.pending_restore_confirm = None;
         let snap = ws.dirty_tabs_snapshot();
         if !snap.is_empty() && ws.pending_quit_confirm.as_ref() != Some(&snap) {
             ws.pending_quit_confirm = Some(snap);
@@ -45,10 +48,72 @@ pub fn handle_workspace_key(
         return true;
     }
 
+    if ctrl && key.code == KeyCode::Char('c') {
+        if ws.settings.open {
+            if ws.settings.editing_field.is_some() {
+                cancel_settings_edit(ws);
+            } else {
+                close_settings(ws);
+            }
+            return false;
+        }
+        if ws.diagram_viewer.open {
+            ws.diagram_viewer.open = false;
+            return false;
+        }
+        if ws.quick_open.open {
+            ws.quick_open.open = false;
+            ws.quick_open.query.clear();
+            return false;
+        }
+        if ws.keymap == Keymap::Vim && ws.focus == FocusPane::Center && ws.vim.prompt.is_some() {
+            ws.vim.prompt = None;
+            return false;
+        }
+        if ws.focus == FocusPane::Right
+            && ws.right_tab == RightTab::Agent
+            && ws.agent.active_turn.is_some()
+        {
+            ws.cancel_agent_turn();
+            return false;
+        }
+        if ws.keymap == Keymap::Vim
+            && ws.focus == FocusPane::Center
+            && ws.vim.mode != VimMode::Normal
+        {
+            ws.vim.reset_to_normal();
+            return false;
+        }
+        ws.pending_close_tab = None;
+        ws.pending_restore_confirm = None;
+        let snap = ws.dirty_tabs_snapshot();
+        if !snap.is_empty() && ws.pending_quit_confirm.as_ref() != Some(&snap) {
+            ws.pending_quit_confirm = Some(snap);
+            ws.toast = Some(tr(ws.lang, Key::StatusQuitDirtyPrompt).to_owned());
+            return false;
+        }
+        return true;
+    }
+
+    let is_close_tab = ctrl && key.code == KeyCode::Char('w') && ws.is_folder();
+    let is_changes_restore = !ws.settings.open
+        && !ws.quick_open.open
+        && !ws.diagram_viewer.open
+        && ws.focus == FocusPane::Right
+        && ws.right_tab == RightTab::Changes
+        && ((key.code == KeyCode::Enter && !has_shortcut_modifier(key.modifiers))
+            || (key.code == KeyCode::Char('r') && !has_shortcut_modifier(key.modifiers)));
+    ws.pending_quit_confirm = None;
+    if !is_close_tab {
+        ws.pending_close_tab = None;
+    }
+    if !is_changes_restore {
+        ws.pending_restore_confirm = None;
+    }
+
     if (ctrl && matches!(key.code, KeyCode::Char(',' | '，'))) || key.code == KeyCode::F(2) {
         if ws.settings.open {
-            cancel_settings_edit(ws);
-            ws.settings.open = false;
+            close_settings(ws);
         } else {
             ws.quick_open.open = false;
             ws.diagram_viewer.open = false;
@@ -173,7 +238,7 @@ pub fn handle_workspace_key(
                 ws.toast = None;
                 return false;
             }
-            KeyCode::Char('/') | KeyCode::Char('_') => {
+            KeyCode::Char('/') | KeyCode::Char('_') | KeyCode::Char('7') => {
                 let next = if ws.active_session().mode == Mode::Source {
                     Mode::Edit
                 } else {
@@ -270,9 +335,7 @@ pub fn handle_workspace_key(
             }
             return false;
         }
-        if key.code == KeyCode::Char('y')
-            || (shift && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z')))
-        {
+        if is_redo_key(key) {
             if ws.active_session_mut().redo() {
                 ws.toast = None;
             }
@@ -365,13 +428,14 @@ pub(crate) fn activate_right_rail_item(ws: &mut Workspace, idx: usize, from_keyb
             if let Some(item) = ws.outline_items().get(idx) {
                 let target_line = item.line;
                 let title = item.title.clone();
-                let session = ws.active_session_mut();
-                session.cursor = SourcePos {
-                    line: target_line,
-                    byte_col: 0,
-                };
-                session.preferred_col = None;
-                session.pending_scroll_to_cursor = true;
+                ws.active_session_mut().jump_to_pos(
+                    SourcePos {
+                        line: target_line,
+                        byte_col: 0,
+                    },
+                    true,
+                );
+                ws.vim.reset_to_normal();
                 ws.focus = FocusPane::Center;
                 if from_keyboard {
                     ws.narrow_overlay_pane = None;
@@ -438,7 +502,9 @@ fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace) {
             SelectableList::move_down(&mut ws.right_selected, len);
         }
         KeyCode::Enter => activate_right_rail_item(ws, ws.right_selected, true),
-        KeyCode::Char('r') if ws.right_tab == RightTab::Changes => {
+        KeyCode::Char('r')
+            if ws.right_tab == RightTab::Changes && !has_shortcut_modifier(key.modifiers) =>
+        {
             ws.restore_change(ws.right_selected);
         }
         _ => {}
@@ -544,35 +610,31 @@ fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace) {
                 ws.resolve_agent_approval(decision);
             }
         }
-        KeyCode::Char(ch)
-            if !ctrl
-                && !alt
-                && ws.agent.draft.is_empty()
-                && ws.agent.pending_approval.is_some() =>
-        {
-            match ch {
-                'y' | 'Y' => {
-                    ws.resolve_agent_approval(ApprovalDecision::AllowOnce);
-                }
-                'a' | 'A' => {
-                    ws.resolve_agent_approval(ApprovalDecision::AllowAlways);
-                }
-                'n' | 'N' => {
-                    ws.resolve_agent_approval(ApprovalDecision::Deny);
-                }
-                _ => {
-                    if ws.agent.draft.handle_key(key) == InputAction::Changed {
-                        ws.agent.sync_slash_picker();
-                    }
-                }
+        KeyCode::Char(ch) if alt && !ctrl && ws.agent.pending_approval.is_some() => match ch {
+            'y' | 'Y' => {
+                ws.resolve_agent_approval(ApprovalDecision::AllowOnce);
             }
-        }
+            'a' | 'A' => {
+                ws.resolve_agent_approval(ApprovalDecision::AllowAlways);
+            }
+            'n' | 'N' => {
+                ws.resolve_agent_approval(ApprovalDecision::Deny);
+            }
+            _ => {}
+        },
         _ => {
             if ws.agent.draft.handle_key(key) == InputAction::Changed {
                 ws.agent.sync_slash_picker();
             }
         }
     }
+}
+
+pub(super) fn close_settings(ws: &mut Workspace) {
+    cancel_settings_edit(ws);
+    ws.settings.cancel_connection_test();
+    ws.settings.open = false;
+    ws.settings.feedback = None;
 }
 
 pub(super) fn cancel_settings_edit(ws: &mut Workspace) {
@@ -607,10 +669,17 @@ fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
         return;
     }
 
+    let is_cli_agent = ws.settings.tab == SettingsTab::Agent
+        && matches!(
+            ws.settings
+                .profiles
+                .get(ws.settings.active_profile_idx)
+                .map(|p| &p.kind),
+            Some(SettingsProfileKind::Cli { .. })
+        );
     match key.code {
         KeyCode::Esc => {
-            ws.settings.open = false;
-            ws.settings.feedback = None;
+            close_settings(ws);
         }
         KeyCode::Tab => {
             let next = match ws.settings.tab {
@@ -631,18 +700,40 @@ fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
         KeyCode::Char('1') => ws.switch_settings_tab(SettingsTab::Appearance),
         KeyCode::Char('2') => ws.switch_settings_tab(SettingsTab::Editor),
         KeyCode::Char('3') => ws.switch_settings_tab(SettingsTab::Agent),
-        KeyCode::Up => SelectableList::move_up(&mut ws.settings.selected_row),
+        KeyCode::Char('s') if ws.settings.tab == SettingsTab::Agent && !is_cli_agent => {
+            ws.settings.show_api_key = !ws.settings.show_api_key;
+        }
+        KeyCode::Char('t') if ws.settings.tab == SettingsTab::Agent && !is_cli_agent => {
+            ws.test_settings_connection();
+        }
+        KeyCode::Char('o') if !has_shortcut_modifier(key.modifiers) => {
+            close_settings(ws);
+            if ws.open_config_toml_tab().is_err() {
+                ws.toast = Some(tr(ws.lang, Key::StatusOpenConfigFailed).to_owned());
+            }
+        }
+        KeyCode::Up => {
+            if is_cli_agent && ws.settings.selected_row == 3 {
+                ws.settings.selected_row = 0;
+            } else {
+                SelectableList::move_up(&mut ws.settings.selected_row);
+            }
+        }
         KeyCode::Down => {
-            let max_len = match ws.settings.tab {
-                SettingsTab::Appearance | SettingsTab::Editor | SettingsTab::Agent => 4,
-            };
-            SelectableList::move_down(&mut ws.settings.selected_row, max_len);
+            if is_cli_agent && ws.settings.selected_row == 0 {
+                ws.settings.selected_row = 3;
+            } else {
+                let max_len = match ws.settings.tab {
+                    SettingsTab::Appearance | SettingsTab::Editor | SettingsTab::Agent => 4,
+                };
+                SelectableList::move_down(&mut ws.settings.selected_row, max_len);
+            }
         }
         KeyCode::Left => cycle_settings_row(ws, -1),
         KeyCode::Right => cycle_settings_row(ws, 1),
         KeyCode::Enter => match (ws.settings.tab, ws.settings.selected_row) {
             (SettingsTab::Appearance, 2) => {
-                ws.settings.open = false;
+                close_settings(ws);
                 if ws.open_custom_theme_tab().is_err() {
                     ws.toast = Some(tr(ws.lang, Key::SettingsOpenCustomFailed).to_owned());
                 }
@@ -705,7 +796,7 @@ fn cycle_settings_row(ws: &mut Workspace, dir: isize) {
             let modes = [Mode::Read, Mode::Edit, Mode::Source];
             let cur = modes
                 .iter()
-                .position(|&m| m == ws.active_session().mode)
+                .position(|&m| m == ws.configured_default_mode())
                 .unwrap_or(0);
             let next = ((cur as isize + dir).rem_euclid(modes.len() as isize)) as usize;
             ws.apply_default_mode(modes[next]);

@@ -112,8 +112,9 @@ pub(super) fn render_agent_rail(
                 }
                 TimelineLine::OpenSettingsAction { text } => {
                     let ex = put_str(buf, pad_x, y, right_lim, text, link);
-                    overlay.agent_open_settings_trigger =
-                        Some(Rect::new(pad_x, y, ex.saturating_sub(pad_x), 1));
+                    overlay
+                        .agent_open_settings_trigger
+                        .push(Rect::new(pad_x, y, ex.saturating_sub(pad_x), 1));
                 }
             }
         }
@@ -420,17 +421,19 @@ fn render_inline_picker(
                     secondary.bg(row_bg)
                 };
                 put_str(buf, pad_x, y, right_lim, &label, st);
-                let id_lbl = level.id_label();
-                let iw = display_width(id_lbl) as u16;
-                if right_lim > pad_x + iw + 6 {
-                    put_str(
-                        buf,
-                        right_lim.saturating_sub(iw),
-                        y,
-                        right_lim,
-                        id_lbl,
-                        muted.bg(row_bg),
-                    );
+                if lang == Lang::En {
+                    let id_lbl = level.id_label();
+                    let iw = display_width(id_lbl) as u16;
+                    if right_lim > pad_x + iw + 6 {
+                        put_str(
+                            buf,
+                            right_lim.saturating_sub(iw),
+                            y,
+                            right_lim,
+                            id_lbl,
+                            muted.bg(row_bg),
+                        );
+                    }
                 }
                 overlay
                     .agent_picker_rows

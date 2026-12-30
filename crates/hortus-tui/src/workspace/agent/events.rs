@@ -7,7 +7,7 @@
 use crate::i18n::{Key, Lang, tr};
 use crate::workspace::agent::{
     ActiveBackend, AgentApprovalState, AgentMessage, AgentPanelState, AgentToolTrace,
-    ToolRunStatus, format_tool_title, redact_secret,
+    ToolRunStatus, format_tool_title, redact_secrets,
 };
 use hortus_agent::api::ApiAgentEvent;
 use hortus_agent::{AgentEvent, ErrorCode, RuntimeError, ToolUpdate, TurnId, TurnStatus};
@@ -33,24 +33,23 @@ pub fn apply_api_event(
     event: ApiAgentEvent,
     lang: Lang,
 ) -> (bool, bool) {
-    let secret = current_secret(agent);
     let mut fs_changed = false;
     let mut turn_finished = false;
     match event {
         ApiAgentEvent::Ready { .. } | ApiAgentEvent::UsageUpdated { .. } => {}
         ApiAgentEvent::TurnStarted { turn } => agent.active_turn = Some(turn),
-        ApiAgentEvent::ThoughtDelta { turn, delta } => {
-            push_thought(agent, turn, &redact_secret(&delta, &secret));
-        }
-        ApiAgentEvent::TextDelta { turn, delta } => {
-            push_text(agent, turn, &redact_secret(&delta, &secret));
-        }
+        ApiAgentEvent::ThoughtDelta { turn, delta } => push_thought(agent, turn, &delta),
+        ApiAgentEvent::TextDelta { turn, delta } => push_text(agent, turn, &delta),
         ApiAgentEvent::ToolUpdated(update) => {
-            fs_changed = apply_tool_update(agent, &update, &secret, lang);
+            fs_changed = apply_tool_update(agent, &update, lang);
         }
         ApiAgentEvent::ApprovalRequested(req) => {
             let fallback = tr(lang, Key::AgentToolFallback);
-            let title = redact_secret(req.title.as_deref().unwrap_or(fallback), &secret);
+            let secrets = agent.all_active_secrets();
+            let title = redact_secrets(
+                req.title.as_deref().unwrap_or(fallback),
+                secrets.iter().map(String::as_str),
+            );
             agent.pending_approval = Some(AgentApprovalState {
                 id: req.id,
                 title,
@@ -67,6 +66,7 @@ pub fn apply_api_event(
             push_error(agent, turn, localized_api_error(lang, error).to_owned());
         }
         ApiAgentEvent::Exited => {
+            agent.finalize_all_thought_timers();
             agent.active_turn = None;
             agent.pending_approval = None;
             turn_finished = true;
@@ -101,13 +101,18 @@ pub fn apply_cli_event(
         AgentEvent::ThoughtDelta { turn, text, .. } => push_thought(agent, turn, &text),
         AgentEvent::TextDelta { turn, text, .. } => push_text(agent, turn, &text),
         AgentEvent::ToolUpdated(update) => {
-            fs_changed = apply_tool_update(agent, &update, "", lang);
+            fs_changed = apply_tool_update(agent, &update, lang);
         }
         AgentEvent::ApprovalRequested(req) => {
             let fallback = tr(lang, Key::AgentToolFallback);
+            let secrets = agent.all_active_secrets();
+            let title = redact_secrets(
+                req.title.as_deref().unwrap_or(fallback),
+                secrets.iter().map(String::as_str),
+            );
             agent.pending_approval = Some(AgentApprovalState {
                 id: req.id,
-                title: req.title.unwrap_or_else(|| fallback.to_owned()),
+                title,
                 selected: 0,
             });
         }
@@ -122,6 +127,7 @@ pub fn apply_cli_event(
             push_error(agent, turn, localized_runtime_error(lang, &err).to_owned());
         }
         AgentEvent::Exited(_) => {
+            agent.finalize_all_thought_timers();
             agent.active_turn = None;
             agent.pending_approval = None;
             turn_finished = true;
@@ -131,28 +137,38 @@ pub fn apply_cli_event(
 }
 
 fn push_thought(agent: &mut AgentPanelState, turn: TurnId, delta: &str) {
+    let secrets = agent.all_active_secrets();
     let msg = ensure_assistant_message(agent, turn);
     if msg.thought_started.is_none() && msg.thought_elapsed_fixed.is_none() {
         msg.thought_started = Some(Instant::now());
     }
     msg.thought.push_str(delta);
+    if !secrets.is_empty() {
+        msg.thought = redact_secrets(&msg.thought, secrets.iter().map(String::as_str));
+    }
 }
 
 fn push_text(agent: &mut AgentPanelState, turn: TurnId, delta: &str) {
+    let secrets = agent.all_active_secrets();
     let msg = ensure_assistant_message(agent, turn);
     msg.finalize_thought_timer();
     msg.text.push_str(delta);
+    if !secrets.is_empty() {
+        msg.text = redact_secrets(&msg.text, secrets.iter().map(String::as_str));
+    }
 }
 
-fn apply_tool_update(
-    agent: &mut AgentPanelState,
-    update: &ToolUpdate,
-    secret: &str,
-    lang: Lang,
-) -> bool {
+fn apply_tool_update(agent: &mut AgentPanelState, update: &ToolUpdate, lang: Lang) -> bool {
     let status = ToolRunStatus::from_wire(update.status.as_deref());
-    let title = redact_secret(&format_tool_title(update, lang), secret);
-    let output = redact_secret(&update.content.join(" "), secret);
+    let secrets = agent.all_active_secrets();
+    let title = redact_secrets(
+        &format_tool_title(update, lang),
+        secrets.iter().map(String::as_str),
+    );
+    let output = redact_secrets(
+        &update.content.join(" "),
+        secrets.iter().map(String::as_str),
+    );
     let msg = ensure_assistant_message(agent, update.turn);
     if let Some(existing) = msg.traces.iter_mut().find(|t| t.item_id == update.item.0) {
         existing.title = title;
@@ -190,19 +206,14 @@ fn finish_turn(agent: &mut AgentPanelState, turn: TurnId, status: TurnStatus, la
 }
 
 fn push_error(agent: &mut AgentPanelState, turn: Option<TurnId>, localized: String) {
+    let secrets = agent.all_active_secrets();
+    let clean = redact_secrets(&localized, secrets.iter().map(String::as_str));
     if let Some(turn_id) = turn {
         let msg = ensure_assistant_message(agent, turn_id);
         msg.finalize_thought_timer();
-        msg.error_note = Some(localized);
+        msg.error_note = Some(clean);
     } else {
-        agent.messages.push(AgentMessage::notice(localized, false));
-    }
-}
-
-fn current_secret(agent: &AgentPanelState) -> String {
-    match &agent.backend {
-        Some(ActiveBackend::Api { secret_key, .. }) => secret_key.clone(),
-        _ => String::new(),
+        agent.messages.push(AgentMessage::notice(clean, false));
     }
 }
 

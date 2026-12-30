@@ -4,15 +4,14 @@
 
 //! Mouse hit testing for overlays, rails, Agent controls, and viewport scrolling.
 
-use crate::app::keys::{activate_left_rail_item, activate_right_rail_item, cancel_settings_edit};
+use crate::app::keys::{activate_left_rail_item, activate_right_rail_item, close_settings};
 use crate::doc::Mode;
 use crate::doc::layout::{VisualLayout, VisualPos};
 use crate::i18n::{Key, tr};
 use crate::render::{DiagramViewerClick, RenderOverlay, SettingsClick};
+use crate::ui::SelectableList;
 use crate::workspace::agent::{AgentPicker, EffortLevel};
-use crate::workspace::{
-    AgentField, FocusPane, RightTab, SettingsTab, Workspace, current_family_variant,
-};
+use crate::workspace::{AgentField, FocusPane, LeftTab, RightTab, SettingsTab, Workspace};
 use crossterm::event::{MouseEvent, MouseEventKind};
 use ratatui_core::layout::Rect;
 
@@ -40,6 +39,15 @@ pub fn handle_workspace_mouse(
     };
 
     if matches!(mouse.kind, MouseEventKind::Down(_)) {
+        let clicking_restore = overlay
+            .restore_buttons
+            .iter()
+            .any(|&(rect, _)| contains(rect));
+        ws.pending_quit_confirm = None;
+        ws.pending_close_tab = None;
+        if !clicking_restore {
+            ws.pending_restore_confirm = None;
+        }
         if ws.settings.open {
             for &(rect, tab) in &overlay.settings_tabs {
                 if contains(rect) {
@@ -48,8 +56,7 @@ pub fn handle_workspace_mouse(
                 }
             }
             if overlay.settings_close_trigger.is_some_and(contains) {
-                cancel_settings_edit(ws);
-                ws.settings.open = false;
+                close_settings(ws);
                 return true;
             }
             for &(rect, action) in &overlay.settings_controls {
@@ -78,6 +85,13 @@ pub fn handle_workspace_mouse(
                 ws.quick_open.open = false;
                 ws.quick_open.query.clear();
                 return true;
+            }
+            for &(rect, idx) in &overlay.quick_open_rows {
+                if contains(rect) {
+                    ws.quick_open.selected = idx;
+                    ws.execute_quick_open_selected();
+                    return true;
+                }
             }
             return false;
         }
@@ -127,7 +141,11 @@ pub fn handle_workspace_mouse(
                 return true;
             }
         }
-        if overlay.agent_open_settings_trigger.is_some_and(contains) {
+        if overlay
+            .agent_open_settings_trigger
+            .iter()
+            .any(|&r| contains(r))
+        {
             ws.open_settings(SettingsTab::Agent);
             return true;
         }
@@ -227,27 +245,73 @@ pub fn handle_workspace_mouse(
         }
     }
 
-    if ws.settings.open || ws.diagram_viewer.open || ws.quick_open.open {
+    if ws.settings.open || ws.diagram_viewer.open {
         return false;
+    }
+    if ws.quick_open.open {
+        let prev = ws.quick_open.selected;
+        match mouse.kind {
+            MouseEventKind::ScrollUp => SelectableList::move_up(&mut ws.quick_open.selected),
+            MouseEventKind::ScrollDown => {
+                SelectableList::move_down(&mut ws.quick_open.selected, ws.quick_open.entries.len());
+            }
+            _ => {}
+        }
+        return ws.quick_open.selected != prev;
     }
 
     if matches!(
         mouse.kind,
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-    ) && ws.right_tab == RightTab::Agent
-        && overlay.right_rail_rect.is_some_and(contains)
-    {
-        let prev = ws.agent.scroll_from_bottom;
-        match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_add(3);
+    ) {
+        if overlay.left_rail_rect.is_some_and(contains) {
+            let len = match ws.left_tab {
+                LeftTab::Files => ws.filtered_files().len(),
+                LeftTab::Search => ws.search_hits.len(),
+                LeftTab::Tags => ws.tags().len(),
+            };
+            let prev = ws.left_selected;
+            match mouse.kind {
+                MouseEventKind::ScrollUp => SelectableList::move_up(&mut ws.left_selected),
+                MouseEventKind::ScrollDown => {
+                    SelectableList::move_down(&mut ws.left_selected, len);
+                }
+                _ => {}
             }
-            MouseEventKind::ScrollDown => {
-                ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_sub(3);
-            }
-            _ => {}
+            return ws.left_selected != prev;
         }
-        return ws.agent.scroll_from_bottom != prev;
+        if overlay.right_rail_rect.is_some_and(contains) {
+            if ws.right_tab == RightTab::Agent {
+                let prev = ws.agent.scroll_from_bottom;
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        ws.agent.scroll_from_bottom =
+                            ws.agent.scroll_from_bottom.saturating_add(3);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        ws.agent.scroll_from_bottom =
+                            ws.agent.scroll_from_bottom.saturating_sub(3);
+                    }
+                    _ => {}
+                }
+                return ws.agent.scroll_from_bottom != prev;
+            }
+            let len = match ws.right_tab {
+                RightTab::Outline => ws.outline_items().len(),
+                RightTab::Backlinks => ws.backlinks().len(),
+                RightTab::Changes => ws.changes.len(),
+                RightTab::Agent => 0,
+            };
+            let prev = ws.right_selected;
+            match mouse.kind {
+                MouseEventKind::ScrollUp => SelectableList::move_up(&mut ws.right_selected),
+                MouseEventKind::ScrollDown => {
+                    SelectableList::move_down(&mut ws.right_selected, len);
+                }
+                _ => {}
+            }
+            return ws.right_selected != prev;
+        }
     }
 
     let prev_focus = ws.focus;
@@ -302,6 +366,7 @@ pub fn handle_workspace_mouse(
             session.collapsed_drawer = None;
             session.free_scroll = false;
             session.break_undo_group();
+            ws.vim.reset_to_normal();
             ws.focus = FocusPane::Center;
             let mut followed = false;
             if ws.active_session().mode == Mode::Read
@@ -327,12 +392,9 @@ fn apply_settings_click(ws: &mut Workspace, action: SettingsClick) {
     match action {
         SettingsClick::SelectTheme(slug) => ws.apply_theme_slug(slug),
         SettingsClick::SetLanguage(lang) => ws.apply_language(lang),
-        SettingsClick::SetDarkLight(dark) => {
-            let next = current_family_variant(&ws.palette.slug, dark);
-            ws.apply_theme_slug(next);
-        }
+        SettingsClick::SetDarkLight(dark) => ws.toggle_theme_dark_light(dark),
         SettingsClick::OpenCustomTheme => {
-            ws.settings.open = false;
+            close_settings(ws);
             if ws.open_custom_theme_tab().is_err() {
                 ws.toast = Some(tr(ws.lang, Key::SettingsOpenCustomFailed).to_owned());
             }
@@ -357,7 +419,7 @@ fn apply_settings_click(ws: &mut Workspace, action: SettingsClick) {
         SettingsClick::TestConnection => ws.test_settings_connection(),
         SettingsClick::CopyMcp => ws.copy_mcp_config(),
         SettingsClick::OpenConfigToml => {
-            ws.settings.open = false;
+            close_settings(ws);
             if ws.open_config_toml_tab().is_err() {
                 ws.toast = Some(tr(ws.lang, Key::StatusOpenConfigFailed).to_owned());
             }

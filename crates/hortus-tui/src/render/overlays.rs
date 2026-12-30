@@ -28,8 +28,8 @@ pub(super) fn render_quick_open(
 ) {
     let palette = &ws.palette;
     let lang = ws.lang;
-    let w = area.width.saturating_sub(6).clamp(32, 64);
-    let h = area.height.saturating_sub(6).clamp(8, 16);
+    let w = area.width.saturating_sub(6).clamp(32, 64).min(area.width);
+    let h = area.height.saturating_sub(6).clamp(8, 16).min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 4;
     let rect = Rect::new(x, y, w, h);
@@ -123,6 +123,9 @@ pub(super) fn render_quick_open(
         } else {
             Modifier::empty()
         };
+        overlay
+            .quick_open_rows
+            .push((Rect::new(x, ry, w, 1), idx));
         match &ws.quick_open.entries[idx] {
             QuickOpenEntry::Command { label, hint, .. } => {
                 put_str(

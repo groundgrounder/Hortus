@@ -232,11 +232,12 @@ pub struct RenderOverlay {
     pub doc_tabs: Vec<(Rect, usize)>,
     pub quick_open_trigger: Option<Rect>,
     pub quick_open_close_trigger: Option<Rect>,
+    pub quick_open_rows: Vec<(Rect, usize)>,
     pub upgrade_folder_trigger: Option<Rect>,
     pub right_tabs: Vec<(Rect, RightTab)>,
     pub right_rows: Vec<(Rect, usize)>,
     pub restore_buttons: Vec<(Rect, usize)>,
-    pub agent_open_settings_trigger: Option<Rect>,
+    pub agent_open_settings_trigger: Vec<Rect>,
     pub agent_thought_toggles: Vec<(Rect, usize)>,
     pub agent_approval_buttons: Vec<(Rect, hortus_agent::ApprovalDecision)>,
     pub agent_picker_rows: Vec<(Rect, usize)>,
@@ -296,7 +297,7 @@ impl RenderOverlay {
         self.right_tabs.clear();
         self.right_rows.clear();
         self.restore_buttons.clear();
-        self.agent_open_settings_trigger = None;
+        self.agent_open_settings_trigger.clear();
         self.agent_thought_toggles.clear();
         self.agent_approval_buttons.clear();
         self.agent_picker_rows.clear();
@@ -438,7 +439,7 @@ fn render_tabline(buf: &mut Buffer, rect: Rect, ws: &Workspace, overlay: &mut Re
             &tab.display_name
         };
         let label = if tab.session.dirty {
-            format!(" {name} [+] ")
+            format!(" {name} {} ", tr(ws.lang, Key::StatusModified))
         } else {
             format!(" {name} ")
         };

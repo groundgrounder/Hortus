@@ -5,17 +5,17 @@
 //! Dual-pool Agent controller on `Workspace` (redaction ordering `S1`, refresh `W4`, switch `W6`).
 
 use crate::i18n::{
-    Key, Lang, format_effort_switched, format_model_switched, format_perm_switched, tr,
+    Key, format_effort_switched, format_model_switched, format_perm_switched, tr,
 };
-use crate::workspace::agent::catalog::match_cli_thought_level;
+use crate::workspace::agent::catalog::{collect_cli_sensitive_env_values, match_cli_thought_level};
 use crate::workspace::agent::{
     ActiveBackend, AgentMessage, AgentPicker, ConfiguredProfile, EffortLevel, ModelsRefreshOutcome,
-    SlashCmd, apply_api_event, apply_cli_event, build_api_connection, build_cli_session_config,
+    apply_api_event, apply_cli_event, build_api_connection, build_cli_session_config,
     build_model_options, canonical_api_profile_name, cycle_permission_mode, is_local_http_endpoint,
     localized_api_error, localized_runtime_error, merge_configured_profiles, permission_label_key,
 };
 use crate::workspace::index::upsert_indexes;
-use crate::workspace::{SettingsTab, TabKind, Workspace};
+use crate::workspace::{TabKind, Workspace};
 use hortus_agent::api::{ApiCancellation, ApiError, ApiSessionConfig};
 use hortus_agent::{ApprovalDecision, PermissionMode, TurnInput};
 use hortus_config::{AgentProfile, ApiAgentProfile};
@@ -79,22 +79,20 @@ impl Workspace {
 
     pub(crate) fn read_agent_profiles_from_config(
         &self,
-    ) -> (Vec<ApiAgentProfile>, Vec<AgentProfile>, Option<String>) {
-        let Some(store) = self.config_store.as_ref() else {
-            return (Vec::new(), Vec::new(), None);
-        };
-        let saved_api = store.api_agent_profiles().unwrap_or_default();
-        let editable = store.editable_config().ok();
-        let saved_default = editable
-            .as_ref()
-            .and_then(|c| c.agent_default_profile.clone());
-        let saved_cli = editable.map(|c| c.agent_profiles).unwrap_or_default();
-        (saved_api, saved_cli, saved_default)
+    ) -> Option<(Vec<ApiAgentProfile>, Vec<AgentProfile>, Option<String>)> {
+        let store = self.config_store.as_ref()?;
+        let saved_api = store.api_agent_profiles().ok()?;
+        let editable = store.editable_config().ok()?;
+        let saved_default = editable.agent_default_profile.clone();
+        let saved_cli = editable.agent_profiles;
+        Some((saved_api, saved_cli, saved_default))
     }
 
     pub(crate) fn sync_agent_profiles_from_config(&mut self) {
-        let (saved_api, saved_cli, saved_default) = self.read_agent_profiles_from_config();
-        self.refresh_agent_catalog_from(saved_api, saved_cli, saved_default);
+        if let Some((saved_api, saved_cli, saved_default)) = self.read_agent_profiles_from_config()
+        {
+            self.refresh_agent_catalog_from(saved_api, saved_cli, saved_default);
+        }
     }
 
     fn rebuild_agent_model_options(&mut self) {
@@ -238,6 +236,7 @@ impl Workspace {
                     };
                     match self.api_runtime.start(cfg) {
                         Ok(handle) => {
+                            self.agent.record_secret(&api_key);
                             self.agent.backend = Some(ActiveBackend::Api {
                                 profile_id: api.id.clone(),
                                 secret_key: api_key,
@@ -274,12 +273,23 @@ impl Workspace {
             }
             ConfiguredProfile::Cli(cli) => {
                 if self.agent.backend.is_none() {
+                    for secret in collect_cli_sensitive_env_values(&cli) {
+                        self.agent.record_secret(&secret);
+                    }
                     let runtime = (self.cli_runtime_factory)();
                     let mut cfg = build_cli_session_config(&cli, root);
                     cfg.permission_mode = self.agent.permission_mode;
                     match runtime.start(cfg) {
                         Ok(handle) => {
                             let controls = handle.controls();
+                            if !self.agent.selected_model_id.is_empty() {
+                                let _ = handle.set_model(self.agent.selected_model_id.clone());
+                            }
+                            if let Some(level_id) =
+                                match_cli_thought_level(&controls, self.agent.effort)
+                            {
+                                let _ = handle.set_thought_level(level_id);
+                            }
                             self.agent
                                 .cli_controls
                                 .insert(cli.id.clone(), controls.clone());
@@ -299,9 +309,17 @@ impl Workspace {
                             return false;
                         }
                     }
-                } else if let Some(ActiveBackend::Cli { handle, .. }) = self.agent.backend.as_ref()
+                } else if let Some(ActiveBackend::Cli {
+                    handle, controls, ..
+                }) = self.agent.backend.as_ref()
                 {
                     let _ = handle.set_permission_mode(self.agent.permission_mode);
+                    if !self.agent.selected_model_id.is_empty() {
+                        let _ = handle.set_model(self.agent.selected_model_id.clone());
+                    }
+                    if let Some(level_id) = match_cli_thought_level(controls, self.agent.effort) {
+                        let _ = handle.set_thought_level(level_id);
+                    }
                 }
                 if !self.resume_history_turn(&session_id) {
                     return false;
@@ -470,6 +488,7 @@ impl Workspace {
             Some(ActiveBackend::Cli { handle, .. }) => handle.cancel(turn).is_ok(),
             None => false,
         };
+        self.agent.finalize_all_thought_timers();
         if !res {
             self.agent.active_turn = None;
             self.agent.pending_approval = None;
@@ -584,9 +603,16 @@ impl Workspace {
         self.agent.permission_mode = mode;
         if mode == PermissionMode::ReadOnly
             && let Some(approval) = self.agent.pending_approval.take()
-            && let Some(ActiveBackend::Cli { handle, .. }) = self.agent.backend.as_ref()
         {
-            let _ = handle.decide(approval.id, ApprovalDecision::Deny);
+            match self.agent.backend.as_ref() {
+                Some(ActiveBackend::Api { handle, .. }) => {
+                    let _ = handle.resolve_approval(approval.id, ApprovalDecision::Deny);
+                }
+                Some(ActiveBackend::Cli { handle, .. }) => {
+                    let _ = handle.decide(approval.id, ApprovalDecision::Deny);
+                }
+                None => {}
+            }
         }
         match self.agent.backend.as_ref() {
             Some(ActiveBackend::Api { handle, .. }) => {
@@ -654,86 +680,6 @@ impl Workspace {
         true
     }
 
-    pub fn execute_agent_slash_command(&mut self, input: &str) -> bool {
-        let mut parts = input.split_whitespace();
-        let Some(cmd) = parts.next() else {
-            return false;
-        };
-        let arg = parts.next().map(str::to_ascii_lowercase);
-        self.agent.draft.clear();
-        self.agent.picker = None;
-        match cmd.to_ascii_lowercase().as_str() {
-            "/model" => {
-                self.toggle_agent_picker(AgentPicker::Model);
-                true
-            }
-            "/think" | "/effort" => {
-                match arg.as_deref() {
-                    Some(a) if a == "default" || a == tr(Lang::Zh, Key::AgentEffortDefault) => {
-                        self.set_agent_effort(EffortLevel::Default);
-                    }
-                    Some(a) if a == "low" || a == tr(Lang::Zh, Key::AgentEffortLow) => {
-                        self.set_agent_effort(EffortLevel::Low);
-                    }
-                    Some(a) if a == "medium" || a == tr(Lang::Zh, Key::AgentEffortMedium) => {
-                        self.set_agent_effort(EffortLevel::Medium);
-                    }
-                    Some(a) if a == "high" || a == tr(Lang::Zh, Key::AgentEffortHigh) => {
-                        self.set_agent_effort(EffortLevel::High);
-                    }
-                    _ => self.toggle_agent_picker(AgentPicker::Effort),
-                }
-                true
-            }
-            "/mode" => {
-                match arg.as_deref() {
-                    Some(a)
-                        if matches!(a, "ask" | "interactive")
-                            || a == tr(Lang::Zh, Key::AgentPermAsk) =>
-                    {
-                        self.set_agent_permission_mode(PermissionMode::Interactive);
-                    }
-                    Some(a)
-                        if matches!(a, "readonly" | "read-only" | "read")
-                            || a == tr(Lang::Zh, Key::AgentPermReadOnly) =>
-                    {
-                        self.set_agent_permission_mode(PermissionMode::ReadOnly);
-                    }
-                    Some(a) if a == "auto" || a == tr(Lang::Zh, Key::AgentPermAuto) => {
-                        self.set_agent_permission_mode(PermissionMode::AutoApprove);
-                    }
-                    _ => {
-                        self.cycle_agent_permission_mode();
-                    }
-                }
-                true
-            }
-            "/clear" => {
-                self.clear_agent_conversation();
-                true
-            }
-            "/settings" => {
-                self.open_settings(SettingsTab::Agent);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub fn execute_agent_slash_spec(&mut self, cmd: SlashCmd) {
-        self.agent.draft.clear();
-        self.agent.picker = None;
-        match cmd {
-            SlashCmd::Model => self.toggle_agent_picker(AgentPicker::Model),
-            SlashCmd::Think => self.toggle_agent_picker(AgentPicker::Effort),
-            SlashCmd::Mode => {
-                self.cycle_agent_permission_mode();
-            }
-            SlashCmd::Clear => self.clear_agent_conversation(),
-            SlashCmd::Settings => self.open_settings(SettingsTab::Agent),
-        }
-    }
-
     pub fn clear_agent_conversation(&mut self) {
         self.close_backend_and_finish_history();
         self.agent.messages.clear();
@@ -784,7 +730,9 @@ impl Workspace {
         };
 
         let mut dirty_disk_updated = false;
-        for tab in &mut self.tabs {
+        let mut reloaded_active = false;
+        let active_idx = self.active_tab;
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
             let TabKind::VaultNote { rel_path } = &tab.kind else {
                 continue;
             };
@@ -806,10 +754,13 @@ impl Workspace {
             {
                 if tab.session.dirty {
                     dirty_disk_updated = true;
-                } else {
-                    let _ = tab.session.reload_from_disk();
+                } else if tab.session.reload_from_disk().is_ok() && idx == active_idx {
+                    reloaded_active = true;
                 }
             }
+        }
+        if reloaded_active {
+            self.vim.reset_to_normal();
         }
         if let Some(tab) = self.tabs.get(self.active_tab)
             && let TabKind::VaultNote { rel_path } = &tab.kind

@@ -640,7 +640,7 @@ fn settings_panel_persists_theme_osc66_secret_tests_api_and_hot_reloads_config()
     wait_conn_test(&mut h.ws);
     assert_eq!(
         h.ws.settings.feedback.as_deref(),
-        Some("认证失败，请在设置中检查 API 密钥。")
+        Some("认证失败，请在设置中检查 API 密钥")
     );
 }
 

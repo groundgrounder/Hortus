@@ -73,10 +73,53 @@ pub fn resolve_external_editor(
 }
 
 fn parse_editor_spec(raw: &str) -> Option<(String, Vec<String>)> {
-    let mut parts = raw.split_whitespace();
-    let program = parts.next()?.to_owned();
-    let args = parts.map(str::to_owned).collect();
-    Some((program, args))
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut token_started = false;
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            token_started = true;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => {
+                escaped = true;
+                token_started = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                token_started = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                token_started = true;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if token_started {
+                    parts.push(std::mem::take(&mut cur));
+                    token_started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                token_started = true;
+            }
+        }
+    }
+    if escaped {
+        cur.push('\\');
+    }
+    if token_started {
+        parts.push(cur);
+    }
+    let mut iter = parts.into_iter();
+    let program = iter.next().filter(|s| !s.is_empty())?;
+    Some((program, iter.collect()))
 }
 
 fn find_fallback_editor(path_env: Option<&OsStr>) -> Option<String> {
@@ -148,12 +191,35 @@ impl Workspace {
         true
     }
 
-    /// Reloads the active tab from disk and refreshes folder indexes, outline, and `Changes`.
+    /// Reloads the active tab (and other unmodified changed open tabs) from disk.
     pub fn reload_after_external_editor(&mut self, child_succeeded: bool) {
+        let active_idx = self.active_tab;
         let kind = self.active_tab_ref().kind.clone();
         let reload_res = self.active_session_mut().reload_from_disk();
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if idx == active_idx || tab.session.dirty {
+                continue;
+            }
+            let Some(path) = tab.session.open_path.clone() else {
+                continue;
+            };
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let disk = hortus_vault::note::DiskVersion::new(bytes);
+            if tab
+                .session
+                .baseline
+                .as_ref()
+                .is_none_or(|b| !b.matches(&disk))
+            {
+                let _ = tab.session.reload_from_disk();
+            }
+        }
         self.pending_close_tab = None;
         self.pending_quit_confirm = None;
+        self.pending_restore_confirm = None;
+        self.vim.reset_to_normal();
 
         if self.is_folder() {
             let _ = self.rescan_folder_after_disk_change();
@@ -161,22 +227,24 @@ impl Workspace {
             self.rebuild_quick_open_entries();
         }
 
+        let mut config_invalid = false;
         if reload_res.is_ok() {
             match kind {
                 TabKind::ConfigToml { .. } => {
-                    self.reload_config_and_theme(true);
+                    config_invalid = self.reload_config_and_theme(true).is_err();
                 }
                 TabKind::CustomThemeToml { .. } => {
-                    self.reload_config_and_theme(false);
+                    config_invalid = self.reload_config_and_theme(false).is_err();
                 }
                 _ => {}
             }
         }
 
-        self.toast = Some(match (child_succeeded, reload_res) {
-            (_, Err(_)) => tr(self.lang, Key::StatusReloadFailed).to_owned(),
-            (false, Ok(())) => tr(self.lang, Key::StatusExternalEditorFailed).to_owned(),
-            (true, Ok(())) => tr(self.lang, Key::StatusExternalReloaded).to_owned(),
+        self.toast = Some(match (child_succeeded, reload_res, config_invalid) {
+            (_, Err(_), _) => tr(self.lang, Key::StatusExternalReloadFailed).to_owned(),
+            (false, Ok(()), _) => tr(self.lang, Key::StatusExternalEditorFailed).to_owned(),
+            (true, Ok(()), true) => tr(self.lang, Key::StatusConfigInvalid).to_owned(),
+            (true, Ok(()), false) => tr(self.lang, Key::StatusExternalReloaded).to_owned(),
         });
     }
 }

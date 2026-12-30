@@ -12,7 +12,7 @@ use crate::workspace::history::init_history_session;
 use crate::workspace::index::{scan_folder_and_index, upsert_indexes};
 use crate::workspace::{
     BufferTab, FocusPane, LeftTab, RightTab, TabKind, Workspace, WorkspaceScope,
-    resolve_effective_proto, resolve_keymap, resolve_language,
+    resolve_effective_osc66, resolve_effective_proto, resolve_keymap, resolve_language,
 };
 use hortus_config::TuiConfigPatch;
 use std::fs;
@@ -45,13 +45,7 @@ impl Workspace {
         }
         if let Some(line) = target_line {
             let session = self.active_session_mut();
-            let count = session.line_count();
-            session.cursor = SourcePos {
-                line: line.min(count.saturating_sub(1)),
-                byte_col: 0,
-            };
-            session.preferred_col = None;
-            session.pending_scroll_to_cursor = true;
+            session.jump_to_pos(SourcePos { line, byte_col: 0 }, true);
         }
         self.pending_close_tab = None;
         self.focus = FocusPane::Center;
@@ -85,6 +79,7 @@ impl Workspace {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+        self.vim.reset_to_normal();
         self.toast = None;
         true
     }
@@ -165,8 +160,11 @@ impl Workspace {
                 self.toast = Some(tr(self.lang, Key::StatusSaved).to_owned());
             }
             TabKind::ConfigToml { .. } => {
-                self.reload_config_and_theme(true);
-                self.toast = Some(tr(self.lang, Key::StatusReloadedConfig).to_owned());
+                self.toast = Some(match self.reload_config_and_theme(true) {
+                    Ok(Some(warn)) => warn,
+                    Ok(None) => tr(self.lang, Key::StatusReloadedConfig).to_owned(),
+                    Err(()) => tr(self.lang, Key::StatusConfigInvalid).to_owned(),
+                });
             }
             TabKind::CustomThemeToml { .. } => {
                 self.cli_theme_override = None;
@@ -178,12 +176,21 @@ impl Workspace {
                     match store.save_tui_config(&patch) {
                         Ok(saved) => {
                             self.tui_config = saved;
-                            let warning = self.reload_config_and_theme(false);
+                            let warning = self.reload_config_and_theme(false).ok().flatten();
                             self.toast = Some(warning.unwrap_or_else(|| {
                                 tr(self.lang, Key::StatusReloadedTheme).to_owned()
                             }));
                         }
                         Err(_) => {
+                            let resolved = resolve_theme_from_config(
+                                Some("custom"),
+                                None,
+                                self.config_dir.as_deref(),
+                            );
+                            if resolved.palette != self.palette {
+                                self.palette = resolved.palette;
+                                self.pending_raster_clear = true;
+                            }
                             self.toast =
                                 Some(tr(self.lang, Key::SettingsConfigSaveFailed).to_owned());
                         }
@@ -257,6 +264,8 @@ impl Workspace {
         if let Some(pos) = self.tabs.iter().position(|t| t.kind == kind) {
             self.active_tab = pos;
             self.focus = FocusPane::Center;
+            self.narrow_overlay_pane = None;
+            self.vim.reset_to_normal();
             return Ok(());
         }
         let session = DocSession::open_external_file(path, display_name, Mode::Source)?;
@@ -275,11 +284,15 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn reload_config_and_theme(&mut self, prefer_config_over_cli: bool) -> Option<String> {
-        let dir = self.config_dir.as_deref()?;
-        if let Ok(cfg) = hortus_config::read_tui_config_from_config(dir) {
-            self.tui_config = cfg;
-        }
+    pub fn reload_config_and_theme(
+        &mut self,
+        prefer_config_over_cli: bool,
+    ) -> Result<Option<String>, ()> {
+        let Some(dir) = self.config_dir.as_deref() else {
+            return Ok(None);
+        };
+        let cfg = hortus_config::read_tui_config_from_config(dir).map_err(|_| ())?;
+        self.tui_config = cfg;
         if prefer_config_over_cli {
             if self.tui_config.language.is_some() {
                 self.cli_lang_override = None;
@@ -311,7 +324,7 @@ impl Workspace {
             self.palette = resolved.palette;
             self.pending_raster_clear = true;
         }
-        let next_osc = self.tui_config.effective_osc66();
+        let next_osc = resolve_effective_osc66(self.cli_proto_override, &self.tui_config);
         if next_osc != self.osc66_enabled {
             self.osc66_enabled = next_osc;
             self.pending_raster_clear = true;
@@ -323,6 +336,6 @@ impl Workspace {
         }
         self.reload_settings_profiles();
         self.rebuild_quick_open_entries();
-        warning
+        Ok(warning)
     }
 }

@@ -7,12 +7,13 @@
 mod catalog;
 mod controller;
 mod events;
+mod slash;
 
 pub use catalog::{
     api_format_from_str, build_api_connection, build_cli_session_config, build_model_options,
     canonical_api_profile_name, cycle_permission_mode, format_tool_title, is_local_http_endpoint,
     merge_configured_profiles, permission_label_key, proxy_policy_for, redact_secret,
-    short_model_name,
+    redact_secrets, short_model_name,
 };
 pub use events::{apply_api_event, apply_cli_event, localized_api_error, localized_runtime_error};
 
@@ -27,7 +28,7 @@ use hortus_agent::{
     AgentRuntime, ApprovalId, PermissionMode, ProxyPolicy, SessionControls, SessionHandle, TurnId,
 };
 use hortus_config::{AgentProfile, ApiAgentProfile};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -424,6 +425,7 @@ pub struct AgentPanelState {
     pub(crate) backend: Option<ActiveBackend>,
     pub(crate) refresh_rx: Option<Receiver<ModelsRefreshOutcome>>,
     pub(crate) cli_controls: BTreeMap<String, SessionControls>,
+    pub(crate) session_secrets: BTreeSet<String>,
 }
 
 impl Default for AgentPanelState {
@@ -448,11 +450,34 @@ impl Default for AgentPanelState {
             backend: None,
             refresh_rx: None,
             cli_controls: BTreeMap::new(),
+            session_secrets: BTreeSet::new(),
         }
     }
 }
 
 impl AgentPanelState {
+    pub fn record_secret(&mut self, secret: &str) {
+        if !secret.is_empty() {
+            self.session_secrets.insert(secret.to_owned());
+        }
+    }
+
+    pub(crate) fn all_active_secrets(&self) -> Vec<String> {
+        let mut set: BTreeSet<String> = self.session_secrets.clone();
+        if let Some(ActiveBackend::Api { secret_key, .. }) = self.backend.as_ref()
+            && !secret_key.is_empty()
+        {
+            set.insert(secret_key.clone());
+        }
+        set.into_iter().collect()
+    }
+
+    pub(crate) fn finalize_all_thought_timers(&mut self) {
+        for msg in &mut self.messages {
+            msg.finalize_thought_timer();
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.active_turn.is_some() || self.refreshing_models
     }
@@ -568,21 +593,26 @@ impl AgentPanelState {
     }
 
     pub fn transcript_json(&self, secret_to_redact: &str) -> String {
+        let mut all = self.all_active_secrets();
+        if !secret_to_redact.is_empty() {
+            all.push(secret_to_redact.to_owned());
+        }
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
         let mut items = Vec::new();
         for msg in &self.messages {
             let mut steps = Vec::new();
             if !msg.thought.is_empty() {
                 steps.push(format!(
                     r#"{{"step_kind":"thought","text":{}}}"#,
-                    json_string(&redact_secret(&msg.thought, secret_to_redact))
+                    json_string(&redact_secrets(&msg.thought, refs.iter().copied()))
                 ));
             }
             for trace in &msg.traces {
                 steps.push(format!(
                     r#"{{"step_kind":"tool","title":{},"status":{},"output":{}}}"#,
-                    json_string(&redact_secret(&trace.title, secret_to_redact)),
+                    json_string(&redact_secrets(&trace.title, refs.iter().copied())),
                     json_string(trace.status.as_str()),
-                    json_string(&redact_secret(&trace.output, secret_to_redact))
+                    json_string(&redact_secrets(&trace.output, refs.iter().copied()))
                 ));
             }
             if !steps.is_empty() {
@@ -598,7 +628,7 @@ impl AgentPanelState {
                 };
                 items.push(format!(
                     r#"{{"kind":"{kind}","text":{}}}"#,
-                    json_string(&redact_secret(&msg.text, secret_to_redact))
+                    json_string(&redact_secrets(&msg.text, refs.iter().copied()))
                 ));
             }
         }

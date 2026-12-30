@@ -188,37 +188,57 @@ impl Workspace {
     }
 
     pub fn reload_settings_profiles(&mut self) {
-        let (saved_api, saved_cli, saved_default) = self.read_agent_profiles_from_config();
+        let (saved_api, saved_cli, saved_default) = match self.read_agent_profiles_from_config() {
+            Some(data) => data,
+            None => {
+                if self.config_store.is_some() && !self.settings.profiles.is_empty() {
+                    return;
+                }
+                (Vec::new(), Vec::new(), None)
+            }
+        };
 
         let mut profiles = Vec::new();
-        for (preset_id, name_key, default_fmt) in [
-            (
-                "anthropic",
-                Key::SettingsProfileAnthropic,
-                ApiFormat::Anthropic,
-            ),
-            ("openai", Key::SettingsProfileOpenAi, ApiFormat::OpenAi),
-        ] {
-            let preset = API_PROVIDER_PRESETS.iter().find(|p| p.id == preset_id);
-            let saved = saved_api.iter().find(|p| p.id == preset_id);
+        let mut seen_ids = std::collections::BTreeSet::new();
+        // Present canonical order starting with Anthropic and OpenAI, then all remaining presets.
+        let preset_order: Vec<&hortus_config::ApiProviderPreset> = ["anthropic", "openai"]
+            .into_iter()
+            .filter_map(|id| API_PROVIDER_PRESETS.iter().find(|p| p.id == id))
+            .chain(
+                API_PROVIDER_PRESETS
+                    .iter()
+                    .filter(|p| p.id != "anthropic" && p.id != "openai"),
+            )
+            .collect();
+        for preset in preset_order {
+            seen_ids.insert(preset.id);
+            let saved = saved_api.iter().find(|p| p.id == preset.id);
+            let name = match preset.id {
+                "anthropic" => tr(self.lang, Key::SettingsProfileAnthropic).to_owned(),
+                "openai" => tr(self.lang, Key::SettingsProfileOpenAi).to_owned(),
+                _ => preset.display_name.to_owned(),
+            };
+            let format = match saved.map(|p| p.format.as_str()).unwrap_or(preset.format) {
+                "anthropic" => ApiFormat::Anthropic,
+                _ => ApiFormat::OpenAi,
+            };
             profiles.push(SettingsAgentProfile {
-                id: preset_id.into(),
-                name: tr(self.lang, name_key).into(),
+                id: preset.id.into(),
+                name,
                 kind: SettingsProfileKind::Api {
-                    format: default_fmt,
+                    format,
                     base_url: saved
                         .map(|p| p.base_url.clone())
-                        .or_else(|| preset.map(|p| p.base_url.into()))
-                        .unwrap_or_default(),
+                        .unwrap_or_else(|| preset.base_url.into()),
                     model: saved
                         .map(|p| p.model.clone())
-                        .or_else(|| preset.and_then(|p| p.models.first().map(|m| (*m).into())))
+                        .or_else(|| preset.models.first().map(|m| (*m).into()))
                         .unwrap_or_default(),
                 },
             });
         }
         for extra in &saved_api {
-            if extra.id == "anthropic" || extra.id == "openai" {
+            if seen_ids.contains(extra.id.as_str()) {
                 continue;
             }
             let fmt = if extra.format == "anthropic" {
@@ -302,6 +322,7 @@ impl Workspace {
     }
 
     pub fn apply_theme_slug(&mut self, slug: &str) {
+        self.cli_theme_override = None;
         self.palette = resolve_theme(Some(slug), self.config_dir.as_deref()).palette;
         self.pending_raster_clear = true;
         self.tui_config.theme = Some(slug.to_owned());
@@ -312,6 +333,10 @@ impl Workspace {
     }
 
     pub fn toggle_theme_dark_light(&mut self, dark: bool) {
+        if self.palette.ansi {
+            self.settings.feedback = Some(tr(self.lang, Key::SettingsAnsiColorModeHint).to_owned());
+            return;
+        }
         self.apply_theme_slug(current_family_variant(&self.palette.slug, dark));
     }
 
@@ -321,6 +346,8 @@ impl Workspace {
             Mode::Edit => "edit",
             Mode::Source => "source",
         };
+        self.cli_mode_override = None;
+        self.vim.reset_to_normal();
         let s = self.active_session_mut();
         s.mode = mode;
         s.collapsed_drawer = None;
@@ -339,6 +366,7 @@ impl Workspace {
             Proto::Kitty => "kitty_unicode",
             Proto::Ascii => "ascii",
         };
+        self.cli_proto_override = None;
         self.proto = proto;
         self.pending_raster_clear = true;
         self.tui_config.graphics_protocol = Some(key.to_owned());
@@ -442,6 +470,7 @@ impl Workspace {
                 }
                 self.settings.base_url_draft.set(url);
                 self.settings.base_url_draft.commit_edit();
+                self.invalidate_agent_profile_backend(&profile.id);
                 self.sync_agent_profiles_from_config();
                 self.settings.feedback = Some(tr(self.lang, Key::SettingsSavedConfig).to_owned());
                 true
@@ -472,6 +501,7 @@ impl Workspace {
                 Ok(()) => {
                     self.settings.api_key_draft.clear();
                     self.settings.api_key_draft.commit_edit();
+                    self.invalidate_agent_profile_backend(&id);
                     self.settings.feedback =
                         Some(tr(self.lang, Key::SettingsKeyCleared).to_owned());
                     true
@@ -487,6 +517,7 @@ impl Workspace {
             Ok(()) => {
                 self.settings.api_key_draft.set(key);
                 self.settings.api_key_draft.commit_edit();
+                self.invalidate_agent_profile_backend(&id);
                 self.settings.feedback = Some(tr(self.lang, Key::SettingsSavedKey).to_owned());
                 true
             }
@@ -494,6 +525,20 @@ impl Workspace {
                 self.settings.feedback = Some(tr(self.lang, Key::SettingsKeySaveFailed).to_owned());
                 false
             }
+        }
+    }
+
+    fn invalidate_agent_profile_backend(&mut self, profile_id: &str) {
+        if self
+            .agent
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.profile_id() == profile_id)
+        {
+            self.close_backend_and_finish_history();
+        }
+        if self.agent.selected_profile_id == profile_id {
+            self.agent.models_refreshed = false;
         }
     }
 

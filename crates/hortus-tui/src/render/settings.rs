@@ -114,7 +114,7 @@ pub(super) fn render_settings_dialog(
         SettingsTab::Agent => 17u16,
         SettingsTab::Editor => 17u16,
     };
-    let w = area.width.saturating_sub(6).clamp(52, 82);
+    let w = area.width.saturating_sub(6).clamp(52, 82).min(area.width);
     let h = desired_h
         .min(area.height.saturating_sub(2).max(15))
         .min(area.height);
@@ -124,10 +124,13 @@ pub(super) fn render_settings_dialog(
     let bg = palette.mantle_bg_color();
     fill_rect(buf, rect, bg);
 
+    let ctrl_x = (x + 17).min(rect.right().saturating_sub(8));
+    let label_x = (x + 3).min(ctrl_x);
+    let right_lim = rect.right().saturating_sub(3).max(ctrl_x);
     let ctx = SettingsCtx {
-        label_x: x + 3,
-        ctrl_x: x + 17,
-        right_lim: rect.right() - 3,
+        label_x,
+        ctrl_x,
+        right_lim,
         bg,
         primary: Style::default().fg(palette.ink_primary_color()).bg(bg),
         secondary: Style::default().fg(palette.ink_secondary_color()).bg(bg),
@@ -260,23 +263,19 @@ pub(super) fn render_settings_dialog(
                 .as_ref()
                 .map(|d| d.join("themes/custom.toml").display().to_string())
                 .unwrap_or_else(|| tr(lang, Key::SettingsCustomThemeDefaultPath).to_owned());
-            let pex = put_str(
+            let action_lbl = tr(lang, Key::SettingsCustomizeAction);
+            let action_w = display_width(action_lbl) as u16;
+            let path_lim = ctx.right_lim.saturating_sub(action_w + 3).max(ctx.ctrl_x);
+            put_str(
                 buf,
                 ctx.ctrl_x,
                 body_y + 5,
-                ctx.right_lim.saturating_sub(14),
+                path_lim,
                 &path_display,
                 ctx.secondary,
             );
-            let ax = (pex + 3).min(ctx.right_lim.saturating_sub(10));
-            let ae = put_str(
-                buf,
-                ax,
-                body_y + 5,
-                ctx.right_lim,
-                tr(lang, Key::SettingsCustomizeAction),
-                ctx.link,
-            );
+            let ax = ctx.right_lim.saturating_sub(action_w);
+            let ae = put_str(buf, ax, body_y + 5, ctx.right_lim, action_lbl, ctx.link);
             overlay.settings_controls.push((
                 Rect::new(ax, body_y + 5, ae.saturating_sub(ax), 1),
                 SettingsClick::OpenCustomTheme,
@@ -313,7 +312,7 @@ pub(super) fn render_settings_dialog(
                 tr(lang, Key::SettingsLabelDefaultView),
                 sel == 0,
             );
-            let m = ws.active_session().mode;
+            let m = ws.configured_default_mode();
             ctx.radio_row(
                 buf,
                 overlay,
@@ -435,20 +434,7 @@ pub(super) fn render_settings_dialog(
         }
         SettingsTab::Agent => {
             ctx.label(buf, body_y, tr(lang, Key::SettingsLabelProfile), sel == 0);
-            let prof_items: Vec<_> = ws
-                .settings
-                .profiles
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    (
-                        i == ws.settings.active_profile_idx,
-                        p.name.as_str(),
-                        SettingsClick::SelectProfile(i),
-                    )
-                })
-                .collect();
-            ctx.radio_row(buf, overlay, body_y, &prof_items);
+            render_profile_window(&ctx, buf, overlay, body_y, &ws.settings.profiles, ws.settings.active_profile_idx);
 
             match ws
                 .settings
@@ -509,7 +495,22 @@ pub(super) fn render_settings_dialog(
                         tr(lang, Key::SettingsLabelApiKey),
                         sel == 2 || editing_key,
                     );
-                    let key_w = ctx.right_lim.saturating_sub(ctx.ctrl_x + 22).clamp(16, 32);
+                    let vis_lbl = tr(
+                        lang,
+                        if ws.settings.show_api_key {
+                            Key::SettingsHideKeyAction
+                        } else {
+                            Key::SettingsShowKeyAction
+                        },
+                    );
+                    let test_lbl = tr(lang, Key::SettingsTestConnectionAction);
+                    let vis_w = display_width(vis_lbl) as u16;
+                    let test_w = display_width(test_lbl) as u16;
+                    let actions_reserve = vis_w + 2 + test_w + 2;
+                    let key_w = ctx
+                        .right_lim
+                        .saturating_sub(ctx.ctrl_x + actions_reserve)
+                        .clamp(12, 32);
                     let key_rule = if editing_key {
                         palette.accent_color()
                     } else {
@@ -528,29 +529,14 @@ pub(super) fn render_settings_dialog(
                         AgentField::ApiKey,
                     );
 
-                    let vis_x = ctx.ctrl_x + key_w + 2;
-                    let vis_lbl = tr(
-                        lang,
-                        if ws.settings.show_api_key {
-                            Key::SettingsHideKeyAction
-                        } else {
-                            Key::SettingsShowKeyAction
-                        },
-                    );
-                    let vex = put_str(buf, vis_x, body_y + 5, ctx.right_lim, vis_lbl, ctx.muted);
+                    let tx = ctx.right_lim.saturating_sub(test_w);
+                    let vis_x = tx.saturating_sub(vis_w + 2);
+                    let vex = put_str(buf, vis_x, body_y + 5, tx.saturating_sub(1), vis_lbl, ctx.muted);
                     overlay.settings_controls.push((
                         Rect::new(vis_x, body_y + 5, vex.saturating_sub(vis_x), 1),
                         SettingsClick::ToggleShowKey,
                     ));
-                    let tx = vex + 3;
-                    let tex = put_str(
-                        buf,
-                        tx,
-                        body_y + 5,
-                        ctx.right_lim,
-                        tr(lang, Key::SettingsTestConnectionAction),
-                        ctx.accent,
-                    );
+                    let tex = put_str(buf, tx, body_y + 5, ctx.right_lim, test_lbl, ctx.accent);
                     overlay.settings_controls.push((
                         Rect::new(tx, body_y + 5, tex.saturating_sub(tx), 1),
                         SettingsClick::TestConnection,
@@ -609,4 +595,86 @@ pub(super) fn render_settings_dialog(
         Rect::new(ot_x, foot_y, ot_end.saturating_sub(ot_x), 1),
         SettingsClick::OpenConfigToml,
     ));
+}
+
+fn render_profile_window(
+    ctx: &SettingsCtx,
+    buf: &mut Buffer,
+    overlay: &mut RenderOverlay,
+    y: u16,
+    profiles: &[crate::workspace::SettingsAgentProfile],
+    active_idx: usize,
+) {
+    if profiles.is_empty() {
+        return;
+    }
+    let gap = 2u16;
+    let avail = ctx.right_lim.saturating_sub(ctx.ctrl_x);
+    let total_w: u16 = profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| display_width(&p.name) as u16 + if i > 0 { gap } else { 0 })
+        .sum();
+    if total_w <= avail {
+        let mut x = ctx.ctrl_x;
+        for (i, p) in profiles.iter().enumerate() {
+            let st = if i == active_idx {
+                ctx.primary
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                ctx.muted
+            };
+            let ex = put_str(buf, x, y, ctx.right_lim, &p.name, st);
+            overlay
+                .settings_controls
+                .push((Rect::new(x, y, ex.saturating_sub(x), 1), SettingsClick::SelectProfile(i)));
+            x = ex.saturating_add(gap);
+        }
+        return;
+    }
+    let inner_budget = avail.saturating_sub(4).max(4);
+    let mut start = active_idx.min(profiles.len() - 1);
+    let mut end = start + 1;
+    let mut used = display_width(&profiles[start].name) as u16;
+    while start > 0 {
+        let add = display_width(&profiles[start - 1].name) as u16 + gap;
+        if used + add > inner_budget {
+            break;
+        }
+        start -= 1;
+        used += add;
+    }
+    while end < profiles.len() {
+        let add = display_width(&profiles[end].name) as u16 + gap;
+        if used + add > inner_budget {
+            break;
+        }
+        used += add;
+        end += 1;
+    }
+    let mut x = ctx.ctrl_x;
+    if start > 0 {
+        x = put_str(buf, x, y, ctx.right_lim, "‹ ", ctx.muted);
+    }
+    let item_right = if end < profiles.len() {
+        ctx.right_lim.saturating_sub(2)
+    } else {
+        ctx.right_lim
+    };
+    for (i, p) in profiles.iter().enumerate().take(end).skip(start) {
+        let st = if i == active_idx {
+            ctx.primary
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            ctx.muted
+        };
+        let ex = put_str(buf, x, y, item_right, &p.name, st);
+        overlay
+            .settings_controls
+            .push((Rect::new(x, y, ex.saturating_sub(x), 1), SettingsClick::SelectProfile(i)));
+        x = ex.saturating_add(gap);
+    }
+    if end < profiles.len() {
+        put_str(buf, ctx.right_lim.saturating_sub(1), y, ctx.right_lim, "›", ctx.muted);
+    }
 }

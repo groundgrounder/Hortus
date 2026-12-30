@@ -409,8 +409,12 @@ fn api_loopback_stream_approval_history_lifecycle_transcript_and_restore() {
     assert!(collapsed.contains("▸ 思考"));
     h.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
 
-    // Approve once using `y`.
+    // Bare `y` must type into the draft rather than approving; `Alt+Y` approves once.
     h.key(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert_eq!(h.ws.agent.draft.as_str(), "y");
+    assert!(h.ws.agent.pending_approval.is_some());
+    h.key(KeyCode::Backspace, KeyModifiers::NONE);
+    h.key(KeyCode::Char('y'), KeyModifiers::ALT);
     assert!(
         h.poll_until(Duration::from_secs(5), |w| w.agent.active_turn.is_none()),
         "turn 1 must finish after approval"
@@ -458,6 +462,10 @@ fn api_loopback_stream_approval_history_lifecycle_transcript_and_restore() {
         "expected second approval request"
     );
     h.key(KeyCode::Char('n'), KeyModifiers::NONE);
+    assert_eq!(h.ws.agent.draft.as_str(), "n");
+    assert!(h.ws.agent.pending_approval.is_some());
+    h.key(KeyCode::Backspace, KeyModifiers::NONE);
+    h.key(KeyCode::Char('n'), KeyModifiers::ALT);
     assert!(
         h.poll_until(Duration::from_secs(5), |w| w.agent.active_turn.is_none()),
         "turn 2 must finish after deny"
