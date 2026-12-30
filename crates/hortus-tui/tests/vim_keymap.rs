@@ -422,7 +422,8 @@ flowchart LR
     h.press(KeyCode::Char('J'), KeyModifiers::empty());
     assert!(h.ws.active_session().text().contains("// bottom\n```"));
 
-    // 2. Mermaid drawer: Insert -> Esc -> Normal -> Esc collapses; Enter reopens.
+    // 2. Mermaid drawer (opt-in in Vim): Normal stays collapsed; `i` expands & enters Insert;
+    //    first Esc returns to Normal keeping drawer open; second Esc collapses; Enter reopens.
     let diag_line =
         h.ws.active_session()
             .text()
@@ -432,21 +433,36 @@ flowchart LR
             + 1;
     h.ws.active_session_mut().set_cursor_1based(diag_line, 1);
     h.frame();
-    assert_eq!(h.layout().active_drawer, Some(DrawerId::Diagram(0)));
+    assert_eq!(h.layout().active_drawer, None);
+    assert_eq!(h.ws.active_session().expanded_drawer, None);
     h.press(KeyCode::Char('i'), KeyModifiers::empty());
-    assert_eq!(h.ws.vim.mode, VimMode::Insert);
-    h.press(KeyCode::Esc, KeyModifiers::empty());
-    assert_eq!(h.ws.vim.mode, VimMode::Normal);
-    assert_eq!(h.layout().active_drawer, Some(DrawerId::Diagram(0)));
-    h.press(KeyCode::Esc, KeyModifiers::empty());
     h.frame();
+    assert_eq!(h.ws.vim.mode, VimMode::Insert);
     assert_eq!(
-        h.ws.active_session().collapsed_drawer,
+        h.ws.active_session().expanded_drawer,
         Some(DrawerId::Diagram(0))
     );
+    assert_eq!(h.layout().active_drawer, Some(DrawerId::Diagram(0)));
+    h.press(KeyCode::Esc, KeyModifiers::empty());
+    h.frame();
+    assert_eq!(h.ws.vim.mode, VimMode::Normal);
+    assert_eq!(
+        h.ws.active_session().expanded_drawer,
+        Some(DrawerId::Diagram(0))
+    );
+    assert_eq!(h.layout().active_drawer, Some(DrawerId::Diagram(0)));
+    h.press(KeyCode::Esc, KeyModifiers::empty());
+    h.frame();
+    assert_eq!(h.ws.active_session().expanded_drawer, None);
+    assert_eq!(h.layout().active_drawer, None);
     h.press(KeyCode::Enter, KeyModifiers::empty());
     h.frame();
-    assert_eq!(h.ws.active_session().collapsed_drawer, None);
+    assert_eq!(h.ws.vim.mode, VimMode::Normal);
+    assert_eq!(
+        h.ws.active_session().expanded_drawer,
+        Some(DrawerId::Diagram(0))
+    );
+    assert_eq!(h.layout().active_drawer, Some(DrawerId::Diagram(0)));
 
     // 3. Table in Normal mode: `l`/`j`/`h` move cells; `i` edits inside cell.
     let tbl_header =
@@ -517,11 +533,15 @@ fn read_mode_search_ex_commands_and_frameless_prompt() {
     let mut h = WorkspaceHarness::new(ws, 120, 20);
     h.frame();
 
-    // Digits in Read mode must NOT switch rails in Vim keymap.
+    // `Keymap::Vim` normalizes explicit `Mode::Read` to `Mode::Edit` + `VimMode::Normal`.
+    assert_eq!(h.ws.active_session().mode, Mode::Edit);
+    assert_eq!(h.ws.vim.mode, VimMode::Normal);
+
+    // Digits in Normal mode act as Vim count prefixes, not rail switches.
     h.press(KeyCode::Char('2'), KeyModifiers::empty());
     assert_eq!(h.ws.focus, FocusPane::Center);
     h.press(KeyCode::Char('j'), KeyModifiers::empty());
-    assert_eq!(h.ws.active_session().scroll_row, 2);
+    assert_eq!(h.ws.active_session().cursor.line, 2);
 
     // `/target` smartcase (all lowercase -> case-insensitive matches line 15 and 25).
     h.press(KeyCode::Char('/'), KeyModifiers::empty());
@@ -543,7 +563,7 @@ fn read_mode_search_ex_commands_and_frameless_prompt() {
     h.press(KeyCode::Char('N'), KeyModifiers::empty());
     assert_eq!(h.ws.active_session().cursor.line, 14);
 
-    // `i` jumps directly from Read -> Edit + Insert.
+    // `i` enters Insert mode directly inside `Mode::Edit`.
     h.press(KeyCode::Char('i'), KeyModifiers::empty());
     h.frame();
     assert_eq!(h.ws.active_session().mode, Mode::Edit);

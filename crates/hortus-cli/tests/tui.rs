@@ -134,6 +134,10 @@ fn tui_help_and_headless_dump_frames_cover_all_modes_and_protocols() {
     }
 
     let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let cfg_dir = state_dir.path().join("cfg");
+    let data_dir = state_dir.path().join("data");
+    let cache_dir = state_dir.path().join("cache");
     let note = dir.path().join("demo.md");
     let content = "\
 ---
@@ -160,6 +164,9 @@ $$
     // Read mode (folder) - txt & svg
     let read_txt = dir.path().join("read.txt");
     let read_res = Command::new(bin)
+        .env("HORTUS_CONFIG_DIR", &cfg_dir)
+        .env("HORTUS_DATA_DIR", &data_dir)
+        .env("HORTUS_CACHE_DIR", &cache_dir)
         .args([
             "tui",
             dir.path().to_str().unwrap(),
@@ -193,6 +200,9 @@ $$
     // Edit mode (cursor inside Mermaid block) - svg with inline PNGs
     let edit_svg = dir.path().join("edit.svg");
     let edit_res = Command::new(bin)
+        .env("HORTUS_CONFIG_DIR", &cfg_dir)
+        .env("HORTUS_DATA_DIR", &data_dir)
+        .env("HORTUS_CACHE_DIR", &cache_dir)
         .args([
             "tui",
             note.to_str().unwrap(),
@@ -227,6 +237,9 @@ $$
     // Source mode (ascii fallback) - zero graphics escapes
     let src_txt = dir.path().join("source.txt");
     let src_res = Command::new(bin)
+        .env("HORTUS_CONFIG_DIR", &cfg_dir)
+        .env("HORTUS_DATA_DIR", &data_dir)
+        .env("HORTUS_CACHE_DIR", &cache_dir)
         .args([
             "tui",
             note.to_str().unwrap(),

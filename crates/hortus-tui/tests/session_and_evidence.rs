@@ -99,6 +99,8 @@ flowchart LR
         pending_table_space: None,
         content_width: 80,
         collapsed_drawer: None,
+        vim_drawer_opt_in: false,
+        expanded_drawer: None,
         osc66_heading_scale: true,
         cell_metrics: CellMetrics::DEFAULT,
         image_registry: &mut registry,
