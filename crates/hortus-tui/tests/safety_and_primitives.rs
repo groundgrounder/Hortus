@@ -311,6 +311,11 @@ fn rollback_rejects_tmpdir_and_cache_inside_vault_without_leftovers() {
     let prev_tmpdir = std::env::var_os("TMPDIR");
     // SAFETY: guarded by `ENV_LOCK` for the duration of this test.
     unsafe { std::env::set_var("TMPDIR", &inside_tmp) };
+    let vault_parent = vault.parent().unwrap().to_path_buf();
+    let parent_before: std::collections::BTreeSet<_> = fs::read_dir(&vault_parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
     let restored = ws.restore_change(0);
     // SAFETY: restoring previous `TMPDIR` under the same `ENV_LOCK`.
     unsafe {
@@ -321,14 +326,18 @@ fn rollback_rejects_tmpdir_and_cache_inside_vault_without_leftovers() {
     }
 
     assert!(
-        !restored,
-        "S2 must reject rollback when TMPDIR and cache are inside vault"
+        restored,
+        "rollback must fall back to same-volume vault parent when TMPDIR and cache are inside vault: {:?}",
+        ws.toast
     );
-    assert_eq!(
-        ws.toast.as_deref(),
-        Some(tr(Lang::Zh, Key::StatusRestoreFailed))
-    );
+    assert_eq!(fs::read_to_string(&note).unwrap(), "# Alpha\n\nv1\n");
     assert_eq!(fs::read_dir(&inside_tmp).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(vault.join("cache_inside")).unwrap().count(), 0);
+    let parent_after: std::collections::BTreeSet<_> = fs::read_dir(&vault_parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(parent_before, parent_after);
 }
 
 #[test]
