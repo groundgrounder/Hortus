@@ -122,8 +122,22 @@ pub fn detect_frontmatter_end(lines: &[&str]) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
+fn strip_blockquote_prefix(mut line: &str) -> &str {
+    loop {
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent > 3 {
+            return line;
+        }
+        let rest = &line[indent..];
+        let Some(after) = rest.strip_prefix('>') else {
+            return line;
+        };
+        line = after.strip_prefix(' ').unwrap_or(after);
+    }
+}
+
 fn parse_fence_opener_prefix(line: &str) -> Option<(char, usize)> {
-    let raw = line.trim_end_matches('\r');
+    let raw = strip_blockquote_prefix(line.trim_end_matches('\r'));
     let indent = raw.bytes().take_while(|&b| b == b' ').count();
     if indent > 3 {
         return None;
@@ -145,7 +159,7 @@ fn parse_fence_opener_prefix(line: &str) -> Option<(char, usize)> {
 }
 
 fn is_closing_fence_line(sym: char, width: usize, candidate: &str) -> bool {
-    let c_raw = candidate.trim_end_matches('\r');
+    let c_raw = strip_blockquote_prefix(candidate.trim_end_matches('\r'));
     let ci = c_raw.bytes().take_while(|&b| b == b' ').count();
     if ci > 3 {
         return false;
@@ -184,11 +198,43 @@ fn detect_math(text: &str, line_starts: &[usize]) -> (Vec<MathBlockInfo>, Vec<In
         let start_line = byte_to_line(line_starts, f.source.start);
         let end_line = byte_to_line(line_starts, f.source.end.saturating_sub(1));
         if f.block {
-            display.push(MathBlockInfo {
-                start_line,
-                end_line,
-                latex: f.latex,
-            });
+            let standalone = if start_line != end_line {
+                true
+            } else {
+                let line_base = line_starts[start_line];
+                let line_end = line_starts
+                    .get(start_line + 1)
+                    .map_or(text.len(), |n| n.saturating_sub(1));
+                let line_text = text[line_base..line_end].trim_end_matches('\r');
+                let local_start = f
+                    .source
+                    .start
+                    .saturating_sub(line_base)
+                    .min(line_text.len());
+                let local_end = f.source.end.saturating_sub(line_base).min(line_text.len());
+                let before = strip_blockquote_prefix(&line_text[..local_start]);
+                let after = &line_text[local_end..];
+                before.trim().is_empty() && after.trim().is_empty()
+            };
+            if standalone {
+                display.push(MathBlockInfo {
+                    start_line,
+                    end_line,
+                    latex: f.latex,
+                });
+            } else {
+                let line_base = line_starts[start_line];
+                let local_start = f.source.start.saturating_sub(line_base);
+                let local_end = f.source.end.saturating_sub(line_base);
+                if local_end > local_start {
+                    inline.push(InlineMathSpan {
+                        line: start_line,
+                        start: local_start,
+                        end: local_end,
+                        latex: f.latex,
+                    });
+                }
+            }
         } else if start_line == end_line {
             let line_base = line_starts[start_line];
             let local_start = f.source.start.saturating_sub(line_base);
@@ -225,9 +271,9 @@ fn detect_code_blocks(
             i += 1;
             continue;
         }
-        let line_raw = lines[i].trim_end_matches('\r');
+        let line_raw = strip_blockquote_prefix(lines[i].trim_end_matches('\r'));
         let indent = line_raw.bytes().take_while(|&b| b == b' ').count();
-        let fence_info = parse_fence_opener_prefix(line_raw).map(|(sym, width)| {
+        let fence_info = parse_fence_opener_prefix(lines[i]).map(|(sym, width)| {
             let trimmed = &line_raw[indent..];
             (
                 sym,

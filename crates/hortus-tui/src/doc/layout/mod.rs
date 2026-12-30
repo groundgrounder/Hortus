@@ -6,6 +6,7 @@
 
 mod blocks;
 mod inline;
+mod inline_parse;
 mod nav;
 mod table;
 
@@ -27,9 +28,8 @@ use blocks::{
 use hortus_document::DocumentKind;
 use hortus_document::code_syntax::{SyntaxTokenKind, scan_code_tokens};
 use hortus_document::table_model::detect_tables_in_lines;
-use inline::{
-    build_plain_slots, heading_prefix, layout_markdown_line, wrap_plain_line, wrap_syntax_line,
-};
+use inline::{layout_markdown_line, layout_scaled_heading, wrap_plain_line, wrap_syntax_line};
+use inline_parse::heading_prefix;
 use std::sync::Arc;
 use table::emit_booktabs_table;
 
@@ -452,22 +452,36 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             .enumerate()
             .find(|(_, b)| b.start_line == line_idx)
         {
-            if params.mode == Mode::Edit
-                && params.cursor.line == block.start_line
-                && !block.has_closing_fence
-            {
+            if params.mode == Mode::Edit && !block.has_closing_fence {
                 line_to_first_vrow[line_idx] = rows.len();
+                let open_style = SpanStyle {
+                    marker: true,
+                    code_block: true,
+                    ..SpanStyle::default()
+                };
                 wrap_plain_line(
                     line_idx,
                     lines[line_idx],
                     content_width,
                     0,
-                    SpanStyle::default(),
-                    false,
+                    open_style,
                     true,
+                    params.cursor.line == block.start_line,
                     &mut rows,
                 );
-                line_idx += 1;
+                if block.end_line > block.start_line {
+                    emit_diagram_drawer(
+                        &lines,
+                        block.start_line + 1,
+                        block.end_line,
+                        content_width,
+                        params.lang,
+                        Some(params.cursor.line),
+                        &mut line_to_first_vrow,
+                        &mut rows,
+                    );
+                }
+                line_idx = block.end_line + 1;
                 continue;
             }
             let drawer_id = DrawerId::Diagram(diag_idx);
@@ -577,22 +591,34 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             .iter()
             .find(|c| c.start_line == line_idx)
         {
-            if params.mode == Mode::Edit
-                && params.cursor.line == cblock.start_line
-                && !cblock.has_closing_fence
-            {
+            if params.mode == Mode::Edit && !cblock.has_closing_fence {
                 line_to_first_vrow[line_idx] = rows.len();
+                let open_style = SpanStyle {
+                    marker: true,
+                    code_block: true,
+                    ..SpanStyle::default()
+                };
                 wrap_plain_line(
                     line_idx,
                     lines[line_idx],
                     content_width,
                     0,
-                    SpanStyle::default(),
-                    false,
+                    open_style,
                     true,
+                    params.cursor.line == cblock.start_line,
                     &mut rows,
                 );
-                line_idx += 1;
+                if cblock.end_line > cblock.start_line {
+                    emit_code_surface(
+                        cblock,
+                        &lines,
+                        content_width,
+                        &mut line_to_first_vrow,
+                        &mut rows,
+                        false,
+                    );
+                }
+                line_idx = cblock.end_line + 1;
                 continue;
             }
             emit_code_surface(
@@ -601,6 +627,7 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
                 content_width,
                 &mut line_to_first_vrow,
                 &mut rows,
+                true,
             );
             line_idx = cblock.end_line + 1;
             continue;
@@ -634,24 +661,23 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
         if !is_cursor_line
             && params.osc66_heading_scale
             && params.proto.supports_osc66()
-            && let Some((level, prefix_len)) = heading_prefix(line_text)
+            && let Some((level, _prefix_len)) = heading_prefix(line_text)
             && level == 1
         {
-            let inner = &line_text[prefix_len..];
-            let w = display_width(inner);
+            let (inner, w, slots) = layout_scaled_heading(line_idx, line_text, &line_inline_math);
             // Enable 2x OSC 66 only when doubled width fits cleanly inside `content_width`.
             if w > 0 && w.saturating_mul(2) <= content_width {
                 let scaled_w = w.saturating_mul(2);
                 let mut row = VisualRow::new(
                     RowKind::ScaledHeading {
-                        text: inner.to_owned(),
+                        text: inner.clone(),
                         level,
                     },
                     Some(line_idx),
                     scaled_w,
                 );
                 row.spans.push(StyledSpan {
-                    text: inner.to_owned(),
+                    text: inner,
                     style: SpanStyle {
                         heading: level,
                         bold: true,
@@ -660,7 +686,7 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
                     width: w,
                     inline_image_idx: None,
                 });
-                row.slots = build_plain_slots(line_idx, line_text, prefix_len, 2);
+                row.slots = slots;
                 rows.push(row);
                 rows.push(VisualRow::new(
                     RowKind::ScaledHeadingContinuation,

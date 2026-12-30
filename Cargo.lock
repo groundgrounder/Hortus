@@ -910,6 +910,7 @@ dependencies = [
  "hortus-search",
  "hortus-vault",
  "png",
+ "pulldown-cmark",
  "ratatui-core",
  "ratatui-crossterm",
  "rustybuzz",

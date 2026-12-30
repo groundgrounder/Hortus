@@ -2,13 +2,14 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Bounded transactional undo/redo history with coalescing and clean-baseline tracking.
+//! Bounded transactional undo/redo history with coalescing, byte cap, and clean-baseline tracking.
 
 use crate::doc::{PendingTableSpace, SourcePos, WrapAffinity};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub const DEFAULT_UNDO_CAPACITY: usize = 256;
+pub const DEFAULT_UNDO_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndoSnapshot {
@@ -26,6 +27,14 @@ pub enum UndoGroupKind {
         line: usize,
         table_cell: Option<(usize, usize, usize)>,
     },
+    DeleteBackward {
+        line: usize,
+        table_cell: Option<(usize, usize, usize)>,
+    },
+    DeleteForward {
+        line: usize,
+        table_cell: Option<(usize, usize, usize)>,
+    },
     Atomic,
 }
 
@@ -35,12 +44,25 @@ struct UndoEntry {
     after: UndoSnapshot,
 }
 
+fn entry_text_bytes(entry: &UndoEntry) -> usize {
+    let before_len = entry.before.text.len();
+    let after_len = if Arc::ptr_eq(&entry.before.text, &entry.after.text) {
+        0
+    } else {
+        entry.after.text.len()
+    };
+    before_len.saturating_add(after_len)
+}
+
 #[derive(Clone, Debug)]
 pub struct UndoStack {
     capacity: usize,
+    max_bytes: usize,
+    retained_bytes: usize,
     undo_entries: VecDeque<UndoEntry>,
     redo_entries: Vec<UndoEntry>,
     open_group: Option<UndoGroupKind>,
+    compound_active: bool,
     current_version: u64,
     saved_version: u64,
     next_version: u64,
@@ -54,11 +76,18 @@ impl Default for UndoStack {
 
 impl UndoStack {
     pub fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, DEFAULT_UNDO_MAX_BYTES)
+    }
+
+    pub fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            max_bytes: max_bytes.max(1),
+            retained_bytes: 0,
             undo_entries: VecDeque::new(),
             redo_entries: Vec::new(),
             open_group: None,
+            compound_active: false,
             current_version: 0,
             saved_version: 0,
             next_version: 1,
@@ -67,6 +96,10 @@ impl UndoStack {
 
     pub fn current_version(&self) -> u64 {
         self.current_version
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
     }
 
     pub fn is_at_saved_baseline(&self, version_id: u64) -> bool {
@@ -85,35 +118,56 @@ impl UndoStack {
         self.undo_entries.get(idx).map(|e| (&e.before, &e.after))
     }
 
-    /// Closes any active typing coalescing group without changing the saved baseline.
+    /// Closes any active typing or deletion coalescing group without changing the saved baseline.
     pub fn break_group(&mut self) {
         self.open_group = None;
+        self.compound_active = false;
+    }
+
+    /// Merges subsequent mutations (such as typing after Vim `cw`/`cc`/`o`) into the newest undo entry
+    /// until `break_group()` is called.
+    pub fn begin_compound_group(&mut self) {
+        self.compound_active = !self.undo_entries.is_empty();
+        self.open_group = None;
+    }
+
+    /// Clears transient table cell padding on the newest undo entry after saving.
+    pub fn clear_top_pending_table_space(&mut self) {
+        if let Some(last) = self.undo_entries.back_mut() {
+            last.after.pending_table_space = None;
+        }
     }
 
     /// Anchors the saved-clean baseline at the current document state and seals any open group.
     pub fn mark_saved(&mut self) {
         self.saved_version = self.current_version;
         self.open_group = None;
+        self.compound_active = false;
     }
 
     /// Clears all history entries and resets the clean baseline (used after disk reload).
     pub fn reset(&mut self) {
         self.undo_entries.clear();
         self.redo_entries.clear();
+        self.retained_bytes = 0;
         self.open_group = None;
+        self.compound_active = false;
         self.current_version = 0;
         self.saved_version = 0;
         self.next_version = 1;
     }
 
-    /// Records a mutation from `before` to `after`, coalescing contiguous single-line typing.
+    /// Records a mutation from `before` to `after`, coalescing contiguous typing or deletion.
+    ///
+    /// Changes that only touch transient `pending_table_space` without altering document text
+    /// are ignored so table padding never creates phantom dirty revisions.
     pub fn record(
         &mut self,
         mut before: UndoSnapshot,
         mut after: UndoSnapshot,
         kind: UndoGroupKind,
     ) {
-        if before.text == after.text && before.pending_table_space == after.pending_table_space {
+        if before.text == after.text {
             return;
         }
         before.version_id = self.current_version;
@@ -121,34 +175,75 @@ impl UndoStack {
         self.next_version = self.next_version.saturating_add(1);
         after.version_id = new_version;
         self.current_version = new_version;
-        self.redo_entries.clear();
+        for redo in self.redo_entries.drain(..) {
+            self.retained_bytes = self.retained_bytes.saturating_sub(entry_text_bytes(&redo));
+        }
 
-        if let UndoGroupKind::InsertChar { line, table_cell } = kind
-            && self.open_group == Some(UndoGroupKind::InsertChar { line, table_cell })
+        if self.compound_active
+            && let Some(last) = self.undo_entries.back_mut()
+            && last.after.version_id == before.version_id
+        {
+            let old_bytes = entry_text_bytes(last);
+            last.after = after;
+            let new_bytes = entry_text_bytes(last);
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            self.evict_overflow();
+            return;
+        }
+
+        let can_coalesce = matches!(
+            kind,
+            UndoGroupKind::InsertChar { .. }
+                | UndoGroupKind::DeleteBackward { .. }
+                | UndoGroupKind::DeleteForward { .. }
+        );
+        if can_coalesce
+            && self.open_group == Some(kind)
             && let Some(last) = self.undo_entries.back_mut()
             && last.after.version_id == before.version_id
             && last.after.cursor == before.cursor
             && last.after.active_table_cell == before.active_table_cell
             && last.after.pending_table_space == before.pending_table_space
         {
+            let old_bytes = entry_text_bytes(last);
             last.after = after;
+            let new_bytes = entry_text_bytes(last);
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            self.evict_overflow();
             return;
         }
 
-        if self.undo_entries.len() >= self.capacity {
-            self.undo_entries.pop_front();
+        let entry = UndoEntry { before, after };
+        self.retained_bytes = self.retained_bytes.saturating_add(entry_text_bytes(&entry));
+        self.undo_entries.push_back(entry);
+        self.evict_overflow();
+        self.open_group = can_coalesce.then_some(kind);
+    }
+
+    fn evict_overflow(&mut self) {
+        while self.undo_entries.len() > self.capacity
+            || (self.undo_entries.len() > 1 && self.retained_bytes > self.max_bytes)
+        {
+            let Some(dropped) = self.undo_entries.pop_front() else {
+                break;
+            };
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(entry_text_bytes(&dropped));
         }
-        self.undo_entries.push_back(UndoEntry { before, after });
-        self.open_group = match kind {
-            UndoGroupKind::InsertChar { .. } => Some(kind),
-            UndoGroupKind::Atomic => None,
-        };
     }
 
     /// Pops one undo step and returns `(target_snapshot, is_clean_baseline)`.
     pub fn pop_undo(&mut self) -> Option<(UndoSnapshot, bool)> {
         let entry = self.undo_entries.pop_back()?;
         self.open_group = None;
+        self.compound_active = false;
         let target = entry.before.clone();
         self.current_version = target.version_id;
         let clean = self.is_at_saved_baseline(target.version_id);
@@ -160,6 +255,7 @@ impl UndoStack {
     pub fn pop_redo(&mut self) -> Option<(UndoSnapshot, bool)> {
         let entry = self.redo_entries.pop()?;
         self.open_group = None;
+        self.compound_active = false;
         let target = entry.after.clone();
         self.current_version = target.version_id;
         let clean = self.is_at_saved_baseline(target.version_id);

@@ -136,7 +136,13 @@ impl VisualLayout {
         active_table_cell: Option<(usize, usize, usize)>,
         pending_table_space: Option<PendingTableSpace>,
     ) -> VisualPos {
-        if let Some(target_cell) = active_table_cell {
+        if let Some(target_cell) = active_table_cell
+            && {
+                let (tbl, row, _) = target_cell;
+                let expected = if row == 0 { tbl } else { tbl + 1 + row };
+                pos.line == expected || (row == 0 && pos.line == tbl + 1)
+            }
+        {
             let pending = pending_table_space.filter(|p| {
                 (p.table_start_line, p.row, p.col) == target_cell
                     && (p.leading > 0 || p.trailing > 0)

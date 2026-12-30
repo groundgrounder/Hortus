@@ -10,7 +10,7 @@ use crate::doc::layout::inline::wrap_syntax_line;
 use crate::doc::layout::{
     ImagePlacement, PlacementKind, RowKind, Slot, SpanStyle, StyledSpan, VisualRow, display_width,
 };
-use crate::graphics::diagram_ascii::render_mermaid_ascii;
+use crate::graphics::diagram_ascii::render_mermaid_ascii_localized;
 use crate::graphics::math_ascii::latex_to_unicode;
 use crate::graphics::{AssetKind, RasterImage, Rasterizer};
 use crate::i18n::{Key, Lang, tr};
@@ -78,6 +78,7 @@ pub(super) fn emit_code_surface(
     content_width: usize,
     line_to_first_vrow: &mut [usize],
     rows: &mut Vec<VisualRow>,
+    map_opener_to_body: bool,
 ) {
     let body_start = (cblock.start_line + 1).min(lines.len());
     let body_end_excl = if cblock.has_closing_fence {
@@ -91,7 +92,9 @@ pub(super) fn emit_code_surface(
         &[]
     };
     let lang_opt = (!cblock.lang.is_empty()).then_some(cblock.lang.as_str());
-    line_to_first_vrow[cblock.start_line] = rows.len();
+    if map_opener_to_body {
+        line_to_first_vrow[cblock.start_line] = rows.len();
+    }
     let indent_cols = 1usize;
 
     if body_lines.is_empty() {
@@ -337,18 +340,14 @@ pub(super) fn emit_diagram_visual(
                 return;
             }
             Err(err) => {
-                let msg = format!(
-                    "{}: {}",
-                    tr(lang, Key::DiagramErrorPrefix),
-                    first_line(&err)
-                );
+                let msg = crate::i18n::format_diagram_error(lang, &err);
                 rows.push(error_row(preview_source_line, &msg));
                 return;
             }
         }
     }
 
-    match render_mermaid_ascii(&block.source) {
+    match render_mermaid_ascii_localized(&block.source, lang) {
         Ok(ascii_lines) => {
             for line in ascii_lines {
                 let w = display_width(&line);
@@ -424,7 +423,7 @@ pub(super) fn emit_display_math_visual(
                 return;
             }
             Err(err) => {
-                let msg = format!("{}: {}", tr(lang, Key::MathErrorPrefix), first_line(&err));
+                let msg = crate::i18n::format_math_error(lang, &err);
                 rows.push(error_row(preview_source_line, &msg));
                 return;
             }
@@ -519,8 +518,4 @@ fn error_row(source_line: Option<usize>, msg: &str) -> VisualRow {
         inline_image_idx: None,
     });
     row
-}
-
-fn first_line(s: &str) -> &str {
-    s.lines().next().unwrap_or(s)
 }

@@ -2,8 +2,9 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Inline Markdown concealment/reveal, syntax-highlighted wrapping, and inline math placement.
+//! CommonMark inline concealment/reveal (`pulldown-cmark`), syntax wrapping, and tab expansion.
 
+use super::inline_parse::analyze_inline;
 use crate::doc::blocks::InlineMathSpan;
 use crate::doc::layout::blocks::next_placement_id_for;
 use crate::doc::layout::{
@@ -14,8 +15,18 @@ use crate::graphics::math_ascii::latex_to_unicode;
 use crate::graphics::{AssetKind, Rasterizer};
 use crate::theme::Palette;
 use crate::tty::{CellMetrics, ImageAssetKey, ImageRegistry, Proto};
+use crate::ui::tab_stop_width;
 use hortus_document::code_syntax::SyntaxSpan;
 use unicode_segmentation::UnicodeSegmentation;
+
+fn grapheme_display_and_width(g: &str, col: usize) -> (Option<String>, usize) {
+    if g == "\t" {
+        let tw = tab_stop_width(col);
+        (Some(" ".repeat(tw)), tw)
+    } else {
+        (None, grapheme_width(g))
+    }
+}
 
 pub(super) fn push_styled(
     spans: &mut Vec<StyledSpan>,
@@ -76,7 +87,7 @@ pub(super) fn wrap_plain_line(
     let wrap_limit = indent_cols + wrap_width.max(4);
     let (mut spans, mut slots, mut col) = (Vec::new(), Vec::new(), indent_cols);
     for (b_start, g) in line_text.grapheme_indices(true) {
-        let w = grapheme_width(g);
+        let mut w = grapheme_display_and_width(g, col - indent_cols).1;
         if col > indent_cols && col + w > wrap_limit {
             flush_text_row(
                 rows,
@@ -88,8 +99,16 @@ pub(super) fn wrap_plain_line(
                 in_drawer,
                 in_active_line,
             );
+            if g == "\t" {
+                w = tab_stop_width(0);
+            }
         }
-        push_styled(&mut spans, g, style, w, None);
+        if g == "\t" {
+            let spaces = " ".repeat(w);
+            push_styled(&mut spans, &spaces, style, w, None);
+        } else {
+            push_styled(&mut spans, g, style, w, None);
+        }
         slots.push(Slot {
             source_line: line_idx,
             byte_start: b_start,
@@ -153,7 +172,7 @@ pub(super) fn wrap_syntax_line(
             syntax,
             ..SpanStyle::default()
         };
-        let w = grapheme_width(g);
+        let mut w = grapheme_display_and_width(g, col - indent_cols).1;
         if col > indent_cols && col + w > wrap_limit {
             flush_text_row(
                 rows,
@@ -166,8 +185,16 @@ pub(super) fn wrap_syntax_line(
                 in_active_line,
             );
             wrap_limit = body_wrap_limit;
+            if g == "\t" {
+                w = tab_stop_width(0);
+            }
         }
-        push_styled(&mut spans, g, style, w, None);
+        if g == "\t" {
+            let spaces = " ".repeat(w);
+            push_styled(&mut spans, &spaces, style, w, None);
+        } else {
+            push_styled(&mut spans, g, style, w, None);
+        }
         slots.push(Slot {
             source_line: line_idx,
             byte_start: byte_bias + b_start,
@@ -210,58 +237,28 @@ pub(super) fn layout_markdown_line(
     placements: &mut Vec<ImagePlacement>,
 ) {
     let wrap_width = wrap_width.max(4);
-    let len = line_text.len();
-    let mut concealed = vec![false; len];
-    let mut styles = vec![SpanStyle::default(); len];
-
-    if let Some((level, prefix_len)) = heading_prefix(line_text) {
-        for st in &mut styles {
-            st.heading = level;
-            st.bold = level <= 2;
-        }
-        for st in &mut styles[..prefix_len.min(len)] {
-            st.marker = true;
-        }
-        if !reveal {
-            concealed[..prefix_len.min(len)].fill(true);
-        }
-    }
-
-    let mut protected = vec![false; len];
-    for (s, e) in find_delimited_pairs(line_text, "`", "`", &protected) {
-        for st in &mut styles[s..e] {
-            st.inline_code = true;
-        }
-        styles[s].marker = true;
-        styles[e - 1].marker = true;
-        if !reveal {
-            concealed[s] = true;
-            concealed[e - 1] = true;
-        }
-        protected[s..e].fill(true);
-    }
+    let analysis = analyze_inline(line_text, inline_math, reveal);
 
     let mut math_spans = Vec::new();
-    for m in inline_math {
-        let (s, e) = (m.start.min(len), m.end.min(len));
-        if s >= e || protected[s..e].iter().any(|&p| p) {
-            continue;
-        }
-        protected[s..e].fill(true);
-        for st in &mut styles[s..e] {
-            st.inline_math = true;
-        }
-        if reveal {
-            if line_text.as_bytes().get(s) == Some(&b'$') {
-                styles[s].marker = true;
-            }
-            if e > s && line_text.as_bytes().get(e - 1) == Some(&b'$') {
-                styles[e - 1].marker = true;
-            }
-        } else {
+    let row_bg = if reveal {
+        palette.focus_bg
+    } else {
+        palette.doc_bg
+    };
+    if !reveal {
+        for (s, e, orig_idx) in &analysis.accepted_math {
+            let m = inline_math[*orig_idx];
             let placement_idx = if proto.supports_images() {
                 rasterizer
-                    .rasterize_math_fitted(&m.latex, false, wrap_width, 1, cell_metrics, palette)
+                    .rasterize_math_fitted_on_bg(
+                        &m.latex,
+                        false,
+                        wrap_width,
+                        1,
+                        cell_metrics,
+                        palette,
+                        row_bg,
+                    )
                     .ok()
                     .map(|(image, cols, _)| {
                         let image_id = image_registry.id_for(ImageAssetKey::new(
@@ -290,50 +287,7 @@ pub(super) fn layout_markdown_line(
             } else {
                 None
             };
-            math_spans.push((s, e, m.latex.as_str(), placement_idx));
-        }
-    }
-
-    let mark_pair = |styles: &mut [SpanStyle],
-                     concealed: &mut [bool],
-                     s: usize,
-                     e: usize,
-                     delim: usize,
-                     apply: fn(&mut SpanStyle)| {
-        for st in &mut styles[s..e] {
-            apply(st);
-        }
-        for st in &mut styles[s..s + delim] {
-            st.marker = true;
-        }
-        for st in &mut styles[e - delim..e] {
-            st.marker = true;
-        }
-        if !reveal {
-            concealed[s..s + delim].fill(true);
-            concealed[e - delim..e].fill(true);
-        }
-    };
-    for (s, e) in find_delimited_pairs(line_text, "**", "**", &protected) {
-        mark_pair(&mut styles, &mut concealed, s, e, 2, |st| st.bold = true);
-    }
-    for (s, e) in find_single_star_pairs(line_text, &protected, &styles) {
-        mark_pair(&mut styles, &mut concealed, s, e, 1, |st| st.italic = true);
-    }
-    for (s, e) in find_delimited_pairs(line_text, "~~", "~~", &protected) {
-        mark_pair(&mut styles, &mut concealed, s, e, 2, |st| st.strike = true);
-    }
-    for (s, e) in find_delimited_pairs(line_text, "==", "==", &protected) {
-        mark_pair(&mut styles, &mut concealed, s, e, 2, |st| {
-            st.highlight = true
-        });
-    }
-    for (s, e) in find_delimited_pairs(line_text, "[[", "]]", &protected) {
-        mark_pair(&mut styles, &mut concealed, s, e, 2, |st| {
-            st.wiki_link = true
-        });
-        if !reveal && let Some(pipe_rel) = line_text[s + 2..e - 2].find('|') {
-            concealed[s + 2..s + 2 + pipe_rel + 1].fill(true);
+            math_spans.push((*s, *e, m.latex.as_str(), placement_idx));
         }
     }
 
@@ -389,7 +343,7 @@ pub(super) fn layout_markdown_line(
             skip_until = *m_end;
             continue;
         }
-        if concealed[b_start] {
+        if analysis.concealed[b_start] {
             slots.push(Slot {
                 source_line: line_idx,
                 byte_start: b_start,
@@ -403,13 +357,21 @@ pub(super) fn layout_markdown_line(
             });
             continue;
         }
-        let w = grapheme_width(g);
+        let mut w = grapheme_display_and_width(g, col).1;
         if col > 0 && col + w > wrap_width {
             flush_text_row(
                 rows, line_idx, &mut spans, &mut slots, &mut col, 0, false, reveal,
             );
+            if g == "\t" {
+                w = tab_stop_width(0);
+            }
         }
-        push_styled(&mut spans, g, styles[b_start], w, None);
+        if g == "\t" {
+            let spaces = " ".repeat(w);
+            push_styled(&mut spans, &spaces, analysis.styles[b_start], w, None);
+        } else {
+            push_styled(&mut spans, g, analysis.styles[b_start], w, None);
+        }
         slots.push(Slot {
             source_line: line_idx,
             byte_start: b_start,
@@ -428,119 +390,78 @@ pub(super) fn layout_markdown_line(
     );
 }
 
-pub(super) fn heading_prefix(line: &str) -> Option<(u8, usize)> {
-    let bytes = line.as_bytes();
-    let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
-    ((1..=6).contains(&hashes) && bytes.get(hashes) == Some(&b' '))
-        .then_some((hashes as u8, hashes + 1))
-}
-
-pub(super) fn build_plain_slots(
+/// Builds concealed plain display text and 2x-scaled `Slot`s for `OSC 66` H1 headings.
+pub(super) fn layout_scaled_heading(
     line_idx: usize,
     line_text: &str,
-    start_byte: usize,
-    scale: usize,
-) -> Vec<Slot> {
-    let scale = scale.max(1);
+    inline_math: &[&InlineMathSpan],
+) -> (String, usize, Vec<Slot>) {
+    let analysis = analyze_inline(line_text, inline_math, false);
+    let mut out = String::new();
     let mut slots = Vec::new();
-    let mut col = 0usize;
-    for (b, g) in line_text.grapheme_indices(true) {
-        if b < start_byte {
+    let mut unscaled_col = 0usize;
+    let mut skip_until = 0usize;
+
+    for (b_start, g) in line_text.grapheme_indices(true) {
+        if b_start < skip_until {
+            continue;
+        }
+        let b_end = b_start + g.len();
+        if let Some(&(_, m_end, orig_idx)) = analysis
+            .accepted_math
+            .iter()
+            .find(|(ms, _, _)| *ms == b_start)
+        {
+            let u = latex_to_unicode(&inline_math[orig_idx].latex);
+            let w = display_width(&u).max(1);
+            out.push_str(&u);
             slots.push(Slot {
                 source_line: line_idx,
-                byte_start: b,
-                byte_end: b + g.len(),
-                col: 0,
+                byte_start: b_start,
+                byte_end: m_end,
+                col: unscaled_col.saturating_mul(2),
+                width: w.saturating_mul(2),
+                visible: true,
+                table_cell: None,
+                is_pending_space: false,
+                is_cell_pad: false,
+            });
+            unscaled_col += w;
+            skip_until = m_end;
+            continue;
+        }
+        if analysis.concealed[b_start] {
+            slots.push(Slot {
+                source_line: line_idx,
+                byte_start: b_start,
+                byte_end: b_end,
+                col: unscaled_col.saturating_mul(2),
                 width: 0,
                 visible: false,
                 table_cell: None,
                 is_pending_space: false,
                 is_cell_pad: false,
             });
+            continue;
+        }
+        let w = grapheme_display_and_width(g, unscaled_col).1;
+        if g == "\t" {
+            out.push_str(&" ".repeat(w));
         } else {
-            let w = grapheme_width(g).saturating_mul(scale);
-            slots.push(Slot {
-                source_line: line_idx,
-                byte_start: b,
-                byte_end: b + g.len(),
-                col,
-                width: w,
-                visible: true,
-                table_cell: None,
-                is_pending_space: false,
-                is_cell_pad: false,
-            });
-            col += w;
+            out.push_str(g);
         }
+        slots.push(Slot {
+            source_line: line_idx,
+            byte_start: b_start,
+            byte_end: b_end,
+            col: unscaled_col.saturating_mul(2),
+            width: w.saturating_mul(2),
+            visible: true,
+            table_cell: None,
+            is_pending_space: false,
+            is_cell_pad: false,
+        });
+        unscaled_col += w;
     }
-    slots
-}
-
-fn find_delimited_pairs(
-    line: &str,
-    open: &str,
-    close: &str,
-    protected: &[bool],
-) -> Vec<(usize, usize)> {
-    let mut pairs = Vec::new();
-    let mut i = 0;
-    while i + open.len() <= line.len() {
-        if !protected[i]
-            && line[i..].starts_with(open)
-            && let Some(rel) = line[i + open.len()..].find(close)
-        {
-            let inner_start = i + open.len();
-            let inner_end = inner_start + rel;
-            let end = inner_end + close.len();
-            if inner_end > inner_start && !protected[i..end].iter().any(|&p| p) {
-                pairs.push((i, end));
-                i = end;
-                continue;
-            }
-        }
-        i += line[i..].chars().next().map_or(1, char::len_utf8);
-    }
-    pairs
-}
-
-fn find_single_star_pairs(
-    line: &str,
-    protected: &[bool],
-    styles: &[SpanStyle],
-) -> Vec<(usize, usize)> {
-    let mut pairs = Vec::new();
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !protected[i]
-            && !styles[i].marker
-            && bytes[i] == b'*'
-            && bytes.get(i + 1) != Some(&b'*')
-            && (i == 0 || bytes[i - 1] != b'*')
-        {
-            let mut j = i + 1;
-            let mut found = None;
-            while j < bytes.len() {
-                if !protected[j]
-                    && !styles[j].marker
-                    && bytes[j] == b'*'
-                    && bytes.get(j + 1) != Some(&b'*')
-                    && bytes[j - 1] != b'*'
-                {
-                    if j > i + 1 {
-                        found = Some(j + 1);
-                    }
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(end) = found {
-                pairs.push((i, end));
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    pairs
+    (out, unscaled_col, slots)
 }

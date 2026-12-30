@@ -90,6 +90,12 @@ impl ParsedDoc {
             Vec::new()
         };
         let line_roles = build_line_roles(lines.len(), mode, kind, &scanned);
+        let outline = outline.or_else(|| {
+            (kind == DocumentKind::Markdown).then(|| {
+                let headings = hortus_document::outline::parse(&text);
+                outline_items_from_headings(&text, &line_starts, &line_u16_starts, &headings)
+            })
+        });
         Self {
             revision,
             mode,
@@ -409,7 +415,7 @@ pub(crate) fn line_slice<'a>(text: &'a str, line_starts: &[usize], line: usize) 
     let end = line_starts
         .get(line + 1)
         .map_or(text.len(), |n| n.saturating_sub(1));
-    &text[start..end]
+    text[start..end].trim_end_matches('\r')
 }
 
 fn slice_lines<'a>(text: &'a str, line_starts: &[usize]) -> Vec<&'a str> {

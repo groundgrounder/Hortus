@@ -7,6 +7,7 @@
 pub mod blocks;
 pub mod cache;
 pub mod edit_blocks;
+mod edit_table;
 pub mod layout;
 pub mod session;
 mod session_io;

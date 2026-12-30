@@ -28,6 +28,7 @@ hortus-links = { path = "../hortus-links" }
 hortus-math = { path = "../hortus-math" }
 hortus-search = { path = "../hortus-search" }
 hortus-vault = { path = "../hortus-vault" }
+pulldown-cmark = { version = "=0.13.4", default-features = false }
 ratatui-core = { version = "=0.1.2", default-features = false, features = ["std", "layout-cache", "underline-color"] }
 ratatui-crossterm = { version = "=0.1.2", default-features = false, features = ["crossterm_0_29", "underline-color"] }
 rustybuzz.workspace = true

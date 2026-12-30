@@ -58,6 +58,7 @@ impl DocSession {
                 )?;
                 self.baseline = Some(next);
                 self.dirty = false;
+                self.undo.clear_top_pending_table_space();
                 self.undo.mark_saved();
                 Ok(())
             }
@@ -80,6 +81,7 @@ impl DocSession {
                 )?;
                 self.baseline = Some(next);
                 self.dirty = false;
+                self.undo.clear_top_pending_table_space();
                 self.undo.mark_saved();
                 Ok(())
             }

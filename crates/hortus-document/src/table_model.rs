@@ -440,11 +440,18 @@ pub fn detect_tables(text: &str) -> Vec<TableBlock> {
 
     // Skip fenced code blocks and $$ display math blocks.
     while i < lines.len() {
-        let trimmed = lines[i].trim_start();
+        let stripped = strip_blockquote_prefix(lines[i]);
+        let indent = stripped.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = if indent <= 3 { &stripped[indent..] } else { "" };
         if let Some((sym, width)) = parse_fence_opener(trimmed) {
             let mut end = lines.len().saturating_sub(1);
             for (j, cand) in lines.iter().enumerate().skip(i + 1) {
-                let ct = cand.trim_start();
+                let cs = strip_blockquote_prefix(cand);
+                let ci = cs.bytes().take_while(|&b| b == b' ').count();
+                if ci > 3 {
+                    continue;
+                }
+                let ct = &cs[ci..];
                 let count = ct.bytes().take_while(|&b| b == sym as u8).count();
                 if count >= width && ct[count..].trim().is_empty() {
                     end = j;
@@ -456,7 +463,9 @@ pub fn detect_tables(text: &str) -> Vec<TableBlock> {
             continue;
         }
         if trimmed == "$$"
-            && let Some(rel) = lines[i + 1..].iter().position(|l| l.trim() == "$$")
+            && let Some(rel) = lines[i + 1..]
+                .iter()
+                .position(|l| strip_blockquote_prefix(l).trim() == "$$")
         {
             let end = i + 1 + rel;
             excluded[i..=end].fill(true);
@@ -467,6 +476,20 @@ pub fn detect_tables(text: &str) -> Vec<TableBlock> {
     }
 
     detect_tables_in_lines(&lines, &excluded)
+}
+
+fn strip_blockquote_prefix(mut line: &str) -> &str {
+    loop {
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent > 3 {
+            return line;
+        }
+        let rest = &line[indent..];
+        let Some(after) = rest.strip_prefix('>') else {
+            return line;
+        };
+        line = after.strip_prefix(' ').unwrap_or(after);
+    }
 }
 
 fn parse_fence_opener(trimmed: &str) -> Option<(char, usize)> {

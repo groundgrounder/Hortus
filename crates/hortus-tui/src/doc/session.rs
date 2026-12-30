@@ -199,6 +199,9 @@ impl DocSession {
         self.kind = file_kind_to_document_kind(file_kind(rel_path));
         self.syntax_lang = syntax_lang_for_name(rel_path, self.kind);
         self.display_name = rel_path.to_owned();
+        self.active_table_cell = None;
+        self.pending_table_space = None;
+        self.collapsed_drawer = None;
     }
 
     /// Returns the revision-cached `ParsedDoc`, lazily rebuilding on `(revision, mode, kind)` miss.
@@ -615,7 +618,9 @@ impl DocSession {
                     line: prev,
                     byte_col: 0,
                 };
-            } else if !parsed.line_role(prev).is_hidden_code_fence() {
+            } else if !parsed.line_role(prev).is_hidden_code_fence()
+                || parsed.is_editable_unclosed_opener(prev)
+            {
                 self.cursor = SourcePos {
                     line: prev,
                     byte_col: parsed.line_str(prev).len(),
@@ -706,7 +711,9 @@ impl DocSession {
             let next = self.cursor.line + 1;
             if let Some(target) = parsed.hidden_fence_skip_target(next, 1) {
                 self.cursor = target;
-            } else if !parsed.line_role(next).is_hidden_code_fence() {
+            } else if !parsed.line_role(next).is_hidden_code_fence()
+                || parsed.is_editable_unclosed_opener(next)
+            {
                 self.cursor = SourcePos {
                     line: next,
                     byte_col: parsed.code_body_indent_len(next),

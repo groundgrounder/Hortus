@@ -31,7 +31,11 @@ fn wrap_cell_text(disp: &str, max_width: usize) -> Vec<WrappedCellLine> {
         let (mut cur_text, mut cur_w, mut cur_g) = (String::new(), 0usize, Vec::new());
         let mut line_start_b = disp_byte;
         for (rel_b, g) in seg.grapheme_indices(true) {
-            let w = grapheme_width(g);
+            let mut w = if g == "\t" {
+                crate::ui::tab_stop_width(cur_w)
+            } else {
+                grapheme_width(g)
+            };
             if cur_w > 0 && cur_w + w > max_width {
                 out.push(WrappedCellLine {
                     text: std::mem::take(&mut cur_text),
@@ -41,10 +45,19 @@ fn wrap_cell_text(disp: &str, max_width: usize) -> Vec<WrappedCellLine> {
                 });
                 cur_w = 0;
                 line_start_b = disp_byte + rel_b;
+                if g == "\t" {
+                    w = crate::ui::tab_stop_width(0);
+                }
             }
             let abs_b = disp_byte + rel_b;
             cur_g.push((abs_b, abs_b + g.len(), w));
-            cur_text.push_str(g);
+            if g == "\t" {
+                for _ in 0..w {
+                    cur_text.push(' ');
+                }
+            } else {
+                cur_text.push_str(g);
+            }
             cur_w += w;
         }
         out.push(WrappedCellLine {
@@ -244,12 +257,28 @@ pub(super) fn emit_booktabs_table(
                 let cell_base_byte = cell_starts[c].unwrap_or(src_text.len());
                 let raw = &raw_cells[r][c];
                 let (lead_p, _trail_p, raw_disp_len) = pending_counts[r][c];
+                let (sub_start_byte, sub_end_byte) = if let Some(wl) = wl {
+                    let sub_s_rel = wl.disp_byte_start.saturating_sub(lead_p).min(raw_disp_len);
+                    let sub_e_rel = wl
+                        .graphemes
+                        .last()
+                        .map_or(wl.disp_byte_start, |&(_, de, _)| de)
+                        .saturating_sub(lead_p)
+                        .min(raw_disp_len);
+                    (
+                        cell_base_byte + display_byte_to_source_byte(raw, sub_s_rel),
+                        cell_base_byte + display_byte_to_source_byte(raw, sub_e_rel),
+                    )
+                } else {
+                    let cell_end = cell_base_byte + raw.len();
+                    (cell_base_byte, cell_end)
+                };
                 let cell_end_byte = cell_base_byte + raw.len();
                 if pad_l > 0 {
                     slots.push(Slot {
                         source_line: src_line,
-                        byte_start: cell_base_byte,
-                        byte_end: cell_base_byte,
+                        byte_start: sub_start_byte,
+                        byte_end: sub_start_byte,
                         col: col_x,
                         width: pad_l,
                         visible: true,
@@ -318,8 +347,8 @@ pub(super) fn emit_booktabs_table(
                 if pad_r > 0 {
                     slots.push(Slot {
                         source_line: src_line,
-                        byte_start: cell_end_byte,
-                        byte_end: cell_end_byte,
+                        byte_start: sub_end_byte,
+                        byte_end: sub_end_byte,
                         col: col_x,
                         width: pad_r,
                         visible: true,
@@ -338,7 +367,11 @@ pub(super) fn emit_booktabs_table(
         }
 
         if is_header {
-            let mut rule = VisualRow::new(RowKind::TableRule, None, total_table_w);
+            let mut rule = VisualRow::new(
+                RowKind::TableRule,
+                Some(table.start_line + 1),
+                total_table_w,
+            );
             rule.spans.push(StyledSpan {
                 text: "─".repeat(total_table_w),
                 style: SpanStyle {
