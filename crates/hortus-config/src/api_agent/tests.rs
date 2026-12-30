@@ -628,10 +628,17 @@ fn remove_table_key_preserving_comments_handles_last_key_and_crlf() {
         .decor_mut()
         .set_suffix(" # crlf-trail\r\n");
     remove_table_key_preserving_comments(doc_decor["t"].as_table_mut().unwrap(), "last");
+    let preserved_suffix = doc_decor["t"]["a"]
+        .as_value()
+        .unwrap()
+        .decor()
+        .suffix()
+        .and_then(|s| s.as_str())
+        .unwrap();
+    assert_eq!(preserved_suffix, "\r\n# crlf-above\r\n# crlf-trail");
     let out_decor = doc_decor.to_string();
-    assert!(
-        out_decor.contains("a = 1\r\n# crlf-above\r\n# crlf-trail"),
-        "{out_decor:?}"
-    );
+    assert!(!out_decor.contains("a = 1#"), "{out_decor:?}");
+    assert!(out_decor.contains("# crlf-above"), "{out_decor:?}");
+    assert!(out_decor.contains("# crlf-trail"), "{out_decor:?}");
     assert!(out_decor.parse::<DocumentMut>().is_ok(), "{out_decor:?}");
 }
