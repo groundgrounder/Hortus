@@ -281,63 +281,70 @@ fn dirty_restore_and_quit_confirm_invalidate_after_further_edits() {
 
 #[test]
 fn rollback_rejects_tmpdir_and_cache_inside_vault_without_leftovers() {
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap();
+    const ROOT_ENV: &str = "HORTUS_ROLLBACK_TEST_ROOT";
+    if let Some(root_str) = std::env::var_os(ROOT_ENV) {
+        let root = std::path::PathBuf::from(root_str);
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let note = vault.join("alpha.md");
+        fs::write(&note, "# Alpha\n\nv1\n").unwrap();
+        let inside_tmp = std::path::PathBuf::from(std::env::var_os("TMPDIR").unwrap());
+        let inside_cache = vault.join("cache_inside");
+        fs::create_dir_all(&inside_tmp).unwrap();
+        fs::create_dir_all(&inside_cache).unwrap();
 
-    let tmp = tempfile::tempdir().unwrap();
-    let vault = tmp.path().join("vault");
-    fs::create_dir_all(&vault).unwrap();
-    let note = vault.join("alpha.md");
-    fs::write(&note, "# Alpha\n\nv1\n").unwrap();
-    let inside_tmp = vault.join("tmp_inside");
-    let inside_cache = vault.join("cache_inside");
-    fs::create_dir_all(&inside_tmp).unwrap();
-    fs::create_dir_all(&inside_cache).unwrap();
+        let dirs = hortus_config::Directories {
+            config: root.join("config"),
+            cache: root.join("cache"),
+            data: root.join("data"),
+        };
+        let mut ws = open_ws(
+            &vault,
+            dirs,
+            Arc::new(InMemoryApiSecretStore::new()),
+            Arc::new(LiveApiConnectionTester),
+            true,
+            Lang::Zh,
+        );
+        ws.cache_dir = Some(inside_cache);
+        fs::write(&note, "# Alpha\n\nv2\n").unwrap();
+        ws.refresh_changes();
+        assert!(!ws.changes.is_empty());
 
-    let dirs = test_dirs(&tmp);
-    let mut ws = open_ws(
-        &vault,
-        dirs,
-        Arc::new(InMemoryApiSecretStore::new()),
-        Arc::new(LiveApiConnectionTester),
-        true,
-        Lang::Zh,
-    );
-    ws.cache_dir = Some(inside_cache);
-    fs::write(&note, "# Alpha\n\nv2\n").unwrap();
-    ws.refresh_changes();
-    assert!(!ws.changes.is_empty());
+        let vault_parent = vault.parent().unwrap().to_path_buf();
+        let parent_before: std::collections::BTreeSet<_> = fs::read_dir(&vault_parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let restored = ws.restore_change(0);
 
-    let prev_tmpdir = std::env::var_os("TMPDIR");
-    // SAFETY: guarded by `ENV_LOCK` for the duration of this test.
-    unsafe { std::env::set_var("TMPDIR", &inside_tmp) };
-    let vault_parent = vault.parent().unwrap().to_path_buf();
-    let parent_before: std::collections::BTreeSet<_> = fs::read_dir(&vault_parent)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    let restored = ws.restore_change(0);
-    // SAFETY: restoring previous `TMPDIR` under the same `ENV_LOCK`.
-    unsafe {
-        match prev_tmpdir {
-            Some(v) => std::env::set_var("TMPDIR", v),
-            None => std::env::remove_var("TMPDIR"),
-        }
+        assert!(
+            restored,
+            "rollback must fall back to same-volume vault parent when TMPDIR and cache are inside vault: {:?}",
+            ws.toast
+        );
+        assert_eq!(fs::read_to_string(&note).unwrap(), "# Alpha\n\nv1\n");
+        assert_eq!(fs::read_dir(&inside_tmp).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(vault.join("cache_inside")).unwrap().count(), 0);
+        let parent_after: std::collections::BTreeSet<_> = fs::read_dir(&vault_parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(parent_before, parent_after);
+        return;
     }
 
-    assert!(
-        restored,
-        "rollback must fall back to same-volume vault parent when TMPDIR and cache are inside vault: {:?}",
-        ws.toast
-    );
-    assert_eq!(fs::read_to_string(&note).unwrap(), "# Alpha\n\nv1\n");
-    assert_eq!(fs::read_dir(&inside_tmp).unwrap().count(), 0);
-    assert_eq!(fs::read_dir(vault.join("cache_inside")).unwrap().count(), 0);
-    let parent_after: std::collections::BTreeSet<_> = fs::read_dir(&vault_parent)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(parent_before, parent_after);
+    // Isolate TMPDIR mutation in a child process so sibling tests never see an in-vault TMPDIR.
+    let tmp = tempfile::tempdir().unwrap();
+    let inside_tmp = tmp.path().join("vault/tmp_inside");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("rollback_rejects_tmpdir_and_cache_inside_vault_without_leftovers")
+        .env(ROOT_ENV, tmp.path())
+        .env("TMPDIR", &inside_tmp)
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 #[test]
