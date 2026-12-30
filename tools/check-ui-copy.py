@@ -25,6 +25,7 @@ GATE_CATEGORIES = (
 )
 
 CN_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+CN_FULLWIDTH_PUNCT_RE = re.compile(r"[：，。「」]")
 CJK_LATIN_MISSING_SPACE_RE = re.compile(
     r"([\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff])"
 )
@@ -443,6 +444,17 @@ def check_entry(
                     break
 
     # 3. Punctuation, spacing, units, and placeholders
+    if not key_is_allowlisted and CN_FULLWIDTH_PUNCT_RE.search(en):
+        add_violation(
+            violations,
+            "punctuation_units_placeholders",
+            platform,
+            key,
+            "en_fullwidth_punctuation",
+            f"Chinese fullwidth punctuation found in en ('{en}')",
+            file=file_rel,
+            locale="en",
+        )
     if "“" in zh or "”" in zh:
         add_violation(
             violations,
@@ -917,7 +929,9 @@ def check_tui(
             if tr_start != -1:
                 tr_end = stripped.find("\n}", tr_start)
                 if tr_end != -1:
-                    prod_parts.append(stripped[tr_end + 2 :])
+                    tail = stripped[tr_end + 2 :]
+                    prod_parts.append(tail)
+                    check_tui_i18n_helpers(rel_i18n, tail, tr_end + 2, stripped, violations)
             continue
         prod_parts.append(strip_rust_cfg_test_blocks(txt))
         prod_files.append(f)
@@ -943,6 +957,56 @@ def check_tui(
         "l10n_keys_checked": len(entries),
         "source_files_scanned": scanned_sources,
     }
+
+
+def check_tui_i18n_helpers(
+    rel_i18n: str,
+    tail: str,
+    tail_offset: int,
+    full_stripped: str,
+    violations: list[dict[str, Any]],
+) -> None:
+    """Scan `i18n.rs` helper functions (`format_*`, etc.) for English fullwidth punctuation
+    and unlocalized Chinese string literals outside `Lang::Zh` match arms."""
+    base_line = full_stripped[:tail_offset].count("\n")
+    in_zh_arm = False
+    for offset, raw_line in enumerate(tail.splitlines(), 1):
+        lineno = base_line + offset
+        s = raw_line.split("//", 1)[0]
+        if "Lang::Zh" in s:
+            in_zh_arm = True
+        elif "Lang::En" in s:
+            in_zh_arm = False
+        elif s.strip().startswith("pub fn ") or s.strip() == "}":
+            in_zh_arm = False
+        for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', s):
+            lit = m.group(1)
+            if in_zh_arm:
+                continue
+            if CN_FULLWIDTH_PUNCT_RE.search(lit):
+                add_violation(
+                    violations,
+                    "punctuation_units_placeholders",
+                    "tui",
+                    f"{rel_i18n}:{lineno}",
+                    "en_fullwidth_punctuation",
+                    f"Chinese fullwidth punctuation in i18n helper outside Lang::Zh: {lit!r}",
+                    file=rel_i18n,
+                    line=lineno,
+                    locale="en",
+                )
+            elif CN_CHAR_RE.search(lit):
+                add_violation(
+                    violations,
+                    "coverage_and_hygiene",
+                    "tui",
+                    f"{rel_i18n}:{lineno}",
+                    "hardcoded_cn_ui_string",
+                    f"Hardcoded Chinese string in i18n helper outside Lang::Zh: {lit!r}",
+                    file=rel_i18n,
+                    line=lineno,
+                    locale="zh-Hans",
+                )
 
 
 def run_check(root: Path, glossary_path: Path) -> dict[str, Any]:

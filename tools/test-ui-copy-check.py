@@ -439,6 +439,57 @@ mod tests {}
             self.assertIn(("coverage_and_hygiene", "dead_l10n_key"), tui_rules)
             self.assertIn(("coverage_and_hygiene", "hardcoded_cn_ui_string"), tui_rules)
 
+    def test_negative_8_en_fullwidth_punctuation_and_tui_format_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            i18n = root / "crates/hortus-tui/src/i18n.rs"
+            i18n.write_text(
+                """
+pub enum Key {
+    ModeRead,
+    AgentOpenSettingsAction,
+}
+
+pub fn tr(lang: Lang, key: Key) -> &'static str {
+    match (lang, key) {
+        (Lang::En, Key::ModeRead) => "Read：View",
+        (Lang::Zh, Key::ModeRead) => "阅读",
+
+        (Lang::En, Key::AgentOpenSettingsAction) => "Open settings",
+        (Lang::Zh, Key::AgentOpenSettingsAction) => "打开设置",
+    }
+}
+
+pub fn format_effort_bad(lang: Lang, label: &str) -> String {
+    match lang {
+        Lang::En => format!("Effort：{label}"),
+        Lang::Zh => format!("思考：{label}"),
+    }
+}
+
+pub fn format_unlocalized_cn(value: &str) -> String {
+    format!("硬编码 {value}")
+}
+
+#[cfg(test)]
+mod tests {}
+""",
+                encoding="utf-8",
+            )
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            en_punct = [
+                v for v in report["violations"] if v["rule"] == "en_fullwidth_punctuation"
+            ]
+            self.assertEqual(len(en_punct), 2, report["violations"])
+            cn_helper = [
+                v
+                for v in report["violations"]
+                if v["rule"] == "hardcoded_cn_ui_string" and v["file"].endswith("i18n.rs")
+            ]
+            self.assertEqual(len(cn_helper), 1, report["violations"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
