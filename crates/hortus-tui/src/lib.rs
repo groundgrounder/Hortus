@@ -11,15 +11,18 @@ pub mod fonts;
 pub mod i18n;
 pub mod layout;
 pub mod math_ascii;
+pub mod overlays;
 pub mod protocol;
 pub mod raster;
 pub mod render;
 pub mod session;
 pub mod theme;
+pub mod workspace;
 
 pub use i18n::Lang;
 pub use protocol::{Proto, ProtoArg};
 pub use session::{DocSession, Mode};
+pub use workspace::{LeftTab, RightTab, SettingsTab, Workspace};
 
 use std::path::PathBuf;
 
@@ -27,45 +30,65 @@ pub const TUI_USAGE: &str = "\
 Usage: hortus tui [FILE_OR_DIR] [OPTIONS]
 
 Options:
-  --mode <read|edit|source>        Initial view mode (default: read for folder, edit for file)
-  --proto <auto|kitty|ascii>       Graphics protocol override (default: auto)
-  --lang <en|zh>                   Interface language (default: follow system locale)
-  --theme <NAME>                   Theme preset, ansi, or custom theme name
-  --dump-frame <COLS>x<ROWS>       Render one headless frame without a TTY
-  --cursor <LINE>:<COL>            1-based cursor position for --dump-frame
-  --out-svg-or-txt <PATH>          Output path for --dump-frame (.svg embeds 2x PNG bitmaps)
-  -h, --help                       Show this help message
+  --mode <read|edit|source>              Initial view mode (default: read for folder, edit for file)
+  --proto <auto|kitty|ascii>             Graphics protocol override (default: config or auto)
+  --lang <en|zh>                         Interface language (default: follow system locale)
+  --theme <NAME>                         Theme preset, ansi, or custom theme name
+  --dump-frame <COLS>x<ROWS>             Render one headless frame without a TTY
+  --cursor <LINE>:<COL>                  1-based cursor position for --dump-frame
+  --out-svg-or-txt <PATH>                Output path for --dump-frame (.svg embeds 2x PNG bitmaps)
+  --left-tab <files|search|tags>         Initial left rail tab for --dump-frame
+  --right-tab <outline|backlinks|changes|agent>
+                                         Initial right rail tab for --dump-frame
+  --open-settings <appearance|editor|agent>
+                                         Open settings panel tab for --dump-frame
+  --open-quick-open <QUERY>              Open quick-open prompt for --dump-frame
+  -h, --help                             Show this help message
 
 Keys:
-  Ctrl+E                           Toggle Read and Edit
-  Ctrl+/                           Toggle Edit and Source
-  Ctrl+P                           Open file switcher (folder mode)
-  Ctrl+S                           Save current note atomically
-  Esc                              Collapse expanded diagram drawer
-  Ctrl+Q                           Quit";
+  Ctrl+E                                 Toggle Read and Edit
+  Ctrl+/                                 Toggle Edit and Source
+  Ctrl+P                                 Open quick open
+  Ctrl+,                                 Open settings
+  Ctrl+S                                 Save current buffer
+  Ctrl+W                                 Close active tab
+  Ctrl+B / Alt+R                         Toggle left or right rail
+  Alt+1..9                               Switch buffer tab
+  1..3 / 4..7                            Switch left or right rail tabs
+  Ctrl+O                                 Open containing folder (standalone mode)
+  Esc                                    Close overlay or collapse drawer
+  Ctrl+Q                                 Quit";
 
 #[derive(Clone, Debug)]
 pub struct TuiArgs {
     pub path: PathBuf,
     pub mode: Option<Mode>,
-    pub proto: ProtoArg,
+    pub proto: Option<ProtoArg>,
     pub lang: Option<Lang>,
     pub theme: Option<String>,
     pub dump_frame: Option<(u16, u16)>,
     pub cursor: Option<(usize, usize)>,
     pub out_path: Option<PathBuf>,
+    pub left_tab: Option<LeftTab>,
+    pub right_tab: Option<RightTab>,
+    pub open_settings: Option<SettingsTab>,
+    pub open_quick_open: Option<String>,
     pub help: bool,
 }
 
 pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
     let mut path: Option<PathBuf> = None;
     let mut mode: Option<Mode> = None;
-    let mut proto = ProtoArg::Auto;
+    let mut proto: Option<ProtoArg> = None;
     let mut lang: Option<Lang> = None;
     let mut theme: Option<String> = None;
     let mut dump_frame: Option<(u16, u16)> = None;
     let mut cursor: Option<(usize, usize)> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut left_tab: Option<LeftTab> = None;
+    let mut right_tab: Option<RightTab> = None;
+    let mut open_settings: Option<SettingsTab> = None;
+    let mut open_quick_open: Option<String> = None;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -74,12 +97,16 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
                 return Ok(TuiArgs {
                     path: PathBuf::from("."),
                     mode: None,
-                    proto: ProtoArg::Auto,
+                    proto: None,
                     lang: None,
                     theme: None,
                     dump_frame: None,
                     cursor: None,
                     out_path: None,
+                    left_tab: None,
+                    right_tab: None,
+                    open_settings: None,
+                    open_quick_open: None,
                     help: true,
                 });
             }
@@ -89,7 +116,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
             }
             "--proto" => {
                 let v = iter.next().ok_or("--proto requires a value")?;
-                proto = ProtoArg::parse(&v)?;
+                proto = Some(ProtoArg::parse(&v)?);
             }
             "--lang" => {
                 let v = iter.next().ok_or("--lang requires a value")?;
@@ -110,6 +137,22 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
             "--out-svg-or-txt" => {
                 let v = iter.next().ok_or("--out-svg-or-txt requires a path")?;
                 out_path = Some(PathBuf::from(v));
+            }
+            "--left-tab" => {
+                let v = iter.next().ok_or("--left-tab requires a value")?;
+                left_tab = Some(LeftTab::parse(&v)?);
+            }
+            "--right-tab" => {
+                let v = iter.next().ok_or("--right-tab requires a value")?;
+                right_tab = Some(RightTab::parse(&v)?);
+            }
+            "--open-settings" => {
+                let v = iter.next().ok_or("--open-settings requires a value")?;
+                open_settings = Some(SettingsTab::parse(&v)?);
+            }
+            "--open-quick-open" => {
+                let v = iter.next().ok_or("--open-quick-open requires a query")?;
+                open_quick_open = Some(v);
             }
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!("unknown option {other}"));
@@ -132,6 +175,10 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
         dump_frame,
         cursor,
         out_path,
+        left_tab,
+        right_tab,
+        open_settings,
+        open_quick_open,
         help: false,
     })
 }
@@ -141,35 +188,32 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
         println!("{TUI_USAGE}");
         return Ok(());
     }
-    let proto = Proto::resolve(args.proto);
     let lang = args.lang.unwrap_or_else(Lang::from_env);
-    let resolved = theme::resolve_theme_from_env(args.theme.as_deref());
-    if let Some(warning) = &resolved.warning {
-        eprintln!("hortus tui: {warning}");
-    }
-    let palette = &resolved.palette;
 
     if let Some((cols, rows)) = args.dump_frame {
         return dump::run_dump(dump::DumpOptions {
             path: &args.path,
             mode: args.mode,
-            proto,
+            proto_arg: args.proto,
             lang,
+            theme: args.theme.as_deref(),
             cols,
             rows,
             cursor: args.cursor,
             out_path: args.out_path.as_deref(),
-            palette,
+            left_tab: args.left_tab,
+            right_tab: args.right_tab,
+            open_settings: args.open_settings,
+            open_quick_open: args.open_quick_open.as_deref(),
         });
     }
 
     app::run_interactive(app::RunOptions {
         path: &args.path,
         mode: args.mode,
-        proto,
+        proto_arg: args.proto,
         lang,
-        palette,
-        initial_toast: resolved.warning,
+        theme: args.theme.as_deref(),
     })
 }
 

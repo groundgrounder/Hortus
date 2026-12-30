@@ -5,14 +5,13 @@
 //! Headless frame dumper exporting text/style snapshots or visual SVGs with inline PNGs.
 
 use crate::i18n::Lang;
-use crate::layout::{LayoutParams, build_visual_layout, ensure_cursor_visible};
-use crate::protocol::{PLACEHOLDER_CHAR, Proto};
+use crate::layout::{LayoutParams, VisualLayout, build_visual_layout, ensure_cursor_visible};
+use crate::protocol::{PLACEHOLDER_CHAR, ProtoArg};
 use crate::raster::Rasterizer;
-use crate::render::{
-    FileSwitcherState, RenderOverlay, UploadedImages, content_geometry, render_frame,
-};
-use crate::session::{DocSession, Mode};
+use crate::render::{RenderOverlay, UploadedImages, render_workspace_frame, workspace_geometry};
+use crate::session::Mode;
 use crate::theme::Palette;
+use crate::workspace::{LeftTab, OpenOptions, RightTab, SettingsTab, Workspace, WorkspaceEnv};
 use base64::Engine as _;
 use ratatui_core::backend::TestBackend;
 use ratatui_core::buffer::Buffer;
@@ -26,95 +25,54 @@ use std::path::Path;
 pub struct DumpOptions<'a> {
     pub path: &'a Path,
     pub mode: Option<Mode>,
-    pub proto: Proto,
+    pub proto_arg: Option<ProtoArg>,
     pub lang: Lang,
+    pub theme: Option<&'a str>,
     pub cols: u16,
     pub rows: u16,
     pub cursor: Option<(usize, usize)>,
     pub out_path: Option<&'a Path>,
-    pub palette: &'a Palette,
+    pub left_tab: Option<LeftTab>,
+    pub right_tab: Option<RightTab>,
+    pub open_settings: Option<SettingsTab>,
+    pub open_quick_open: Option<&'a str>,
 }
 
 pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
-    let mut session = DocSession::open(opts.path, opts.mode).map_err(|e| e.to_string())?;
+    let mut ws = Workspace::open(
+        opts.path,
+        OpenOptions {
+            mode: opts.mode,
+            proto_arg: opts.proto_arg,
+            theme: opts.theme.map(str::to_owned),
+            lang: opts.lang,
+        },
+        WorkspaceEnv::from_env(false),
+    )
+    .map_err(|e| e.to_string())?;
+
     if let Some((line_1, col_1)) = opts.cursor {
-        session.set_cursor_1based(line_1, col_1);
+        ws.active_session_mut().set_cursor_1based(line_1, col_1);
+    }
+    if let Some(left) = opts.left_tab {
+        ws.select_left_tab(left, opts.cols);
+    }
+    if let Some(right) = opts.right_tab {
+        ws.select_right_tab(right, opts.cols);
+    }
+    if let Some(tab) = opts.open_settings {
+        ws.open_settings(tab);
+    } else if let Some(query) = opts.open_quick_open {
+        ws.open_quick_open(query);
     }
 
-    let area = Rect::new(0, 0, opts.cols, opts.rows);
-    let (_, content_w, viewport_rows) = content_geometry(area);
-    let mut rasterizer = Rasterizer::new();
-    let text = session.text();
-    let layout = build_visual_layout(LayoutParams {
-        text: &text,
-        mode: session.mode,
-        proto: opts.proto,
-        lang: opts.lang,
-        cursor: session.cursor,
-        is_mmd: session.is_mmd,
-        syntax_lang: session.syntax_lang.as_deref(),
-        pending_table_space: session.pending_table_space,
-        content_width: content_w as usize,
-        diagram_drawer_collapsed: session.diagram_drawer_collapsed,
-        palette: opts.palette,
-        rasterizer: &mut rasterizer,
-    });
-    if opts.cursor.is_some() {
-        ensure_cursor_visible(
-            &layout,
-            session.cursor,
-            &mut session.scroll_row,
-            viewport_rows as usize,
-        );
-    }
-
-    let mut terminal =
-        Terminal::new(TestBackend::new(opts.cols, opts.rows)).map_err(|e| e.to_string())?;
-    let mut overlay = RenderOverlay::default();
-    terminal
-        .draw(|frame| {
-            overlay = render_frame(
-                frame,
-                &session,
-                &layout,
-                opts.palette,
-                opts.lang,
-                opts.proto,
-                None,
-                &FileSwitcherState::default(),
-            );
-        })
-        .map_err(|e| e.to_string())?;
-
-    let mut uploaded = UploadedImages::default();
-    let proto_stream =
-        overlay.encode_protocol_stream(&layout, opts.proto, opts.palette, &mut uploaded);
-
-    let buffer = terminal.backend().buffer();
-    let output = match opts
-        .out_path
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-    {
-        Some(ext) if ext.eq_ignore_ascii_case("svg") => render_frame_svg(
-            buffer,
-            &layout,
-            &overlay,
-            opts.palette,
-            opts.cols,
-            opts.rows,
-            &session,
-        ),
-        _ => render_frame_text(
-            buffer,
-            &layout,
-            &overlay,
-            opts.proto,
-            &session,
-            proto_stream.len(),
-        ),
-    };
-
+    let output = dump_workspace_frame(
+        &mut ws,
+        opts.cols,
+        opts.rows,
+        opts.cursor.is_some(),
+        opts.out_path,
+    )?;
     if let Some(out) = opts.out_path {
         if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -126,15 +84,84 @@ pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// Renders one deterministic frame of an existing `Workspace` into SVG or text format.
+pub fn dump_workspace_frame(
+    ws: &mut Workspace,
+    cols: u16,
+    rows: u16,
+    scroll_to_cursor: bool,
+    out_path: Option<&Path>,
+) -> Result<String, String> {
+    ws.last_frame_width = cols;
+    let area = Rect::new(0, 0, cols, rows);
+    let geom = workspace_geometry(area, ws);
+    let mut rasterizer = Rasterizer::new();
+    let proto = ws.proto;
+    let lang = ws.lang;
+    let osc66 = ws.osc66_enabled;
+    let palette_clone = ws.palette.clone();
+    let layout = {
+        let session = ws.active_session_mut();
+        let text = session.text();
+        let layout = build_visual_layout(LayoutParams {
+            text: &text,
+            mode: session.mode,
+            proto,
+            lang,
+            cursor: session.cursor,
+            is_mmd: session.is_mmd,
+            syntax_lang: session.syntax_lang.as_deref(),
+            pending_table_space: session.pending_table_space,
+            content_width: geom.content_width as usize,
+            diagram_drawer_collapsed: session.diagram_drawer_collapsed,
+            osc66_heading_scale: osc66,
+            palette: &palette_clone,
+            rasterizer: &mut rasterizer,
+        });
+        if scroll_to_cursor {
+            ensure_cursor_visible(
+                &layout,
+                session.cursor,
+                &mut session.scroll_row,
+                geom.viewport_rows as usize,
+            );
+        }
+        layout
+    };
+
+    let mut terminal = Terminal::new(TestBackend::new(cols, rows)).map_err(|e| e.to_string())?;
+    let mut overlay = RenderOverlay::default();
+    terminal
+        .draw(|frame| {
+            overlay = render_workspace_frame(frame, ws, &layout, &mut rasterizer);
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut uploaded = UploadedImages::default();
+    let proto_stream =
+        overlay.encode_protocol_stream(&layout, ws.proto, &ws.palette, &mut uploaded);
+
+    let buffer = terminal.backend().buffer();
+    let is_svg = out_path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+    Ok(if is_svg {
+        render_frame_svg(buffer, &layout, &overlay, &ws.palette, cols, rows, ws)
+    } else {
+        render_frame_text(buffer, &layout, &overlay, ws, proto_stream.len())
+    })
+}
+
 fn render_frame_text(
     buf: &Buffer,
-    layout: &crate::layout::VisualLayout,
+    layout: &VisualLayout,
     overlay: &RenderOverlay,
-    proto: Proto,
-    session: &DocSession,
+    ws: &Workspace,
     proto_stream_bytes: usize,
 ) -> String {
     let area = buf.area();
+    let session = ws.active_session();
     let mut out = String::new();
     let (line_1, col_1) = session.cursor_1based_display();
     let _ = writeln!(
@@ -143,7 +170,7 @@ fn render_frame_text(
         area.width,
         area.height,
         session.mode,
-        proto,
+        ws.proto,
         line_1,
         col_1,
         session.scroll_row,
@@ -153,7 +180,23 @@ fn render_frame_text(
         proto_stream_bytes,
     );
     for slice in &overlay.visible_slices {
-        if let Some(p) = layout.placements.get(slice.placement_idx) {
+        if let Some(extra_idx) = slice.extra_image_idx {
+            if let Some((id, _, _, _, img)) = overlay.extra_images.get(extra_idx) {
+                let _ = writeln!(
+                    out,
+                    "# image id={} kind=Viewer pos=({},{}) cols={} rows={}:{} px={}x{} png_bytes={}",
+                    id,
+                    slice.screen_x,
+                    slice.screen_y,
+                    slice.cols,
+                    slice.img_row_start,
+                    slice.img_row_end,
+                    img.width_px,
+                    img.height_px,
+                    img.png.len(),
+                );
+            }
+        } else if let Some(p) = layout.placements.get(slice.placement_idx) {
             let _ = writeln!(
                 out,
                 "# image id={} kind={:?} pos=({},{}) cols={} rows={}:{} px={}x{} png_bytes={}",
@@ -194,12 +237,12 @@ fn render_frame_text(
 
 fn render_frame_svg(
     buf: &Buffer,
-    layout: &crate::layout::VisualLayout,
+    layout: &VisualLayout,
     overlay: &RenderOverlay,
     palette: &Palette,
     cols: u16,
     rows: u16,
-    session: &DocSession,
+    ws: &Workspace,
 ) -> String {
     let cw = 8.0_f32;
     let ch = 16.0_f32;
@@ -244,25 +287,36 @@ fn render_frame_svg(
 
     // 2. Embed rasterized Mermaid/RaTeX 2x PNG bitmaps inline
     for slice in &overlay.visible_slices {
-        let Some(p) = layout.placements.get(slice.placement_idx) else {
-            continue;
+        let (image_id, p_cols, p_rows, png) = if let Some(extra_idx) = slice.extra_image_idx {
+            let Some((id, _, c, r, img)) = overlay.extra_images.get(extra_idx) else {
+                continue;
+            };
+            (*id, *c, *r, img.png.as_slice())
+        } else {
+            let Some(p) = layout.placements.get(slice.placement_idx) else {
+                continue;
+            };
+            (p.image_id, p.cols, p.rows, p.image.png.as_slice())
         };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&p.image.png);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
         let draw_x = f32::from(slice.screen_x) * cw;
         let draw_y = f32::from(slice.screen_y) * ch;
-        let full_w = f32::from(p.cols) * cw;
-        let full_h = f32::from(p.rows) * ch;
-        let vis_rows = (slice.img_row_end - slice.img_row_start) as f32;
+        let full_w = f32::from(p_cols) * cw;
+        let full_h = f32::from(p_rows) * ch;
+        let vis_cols = (slice.img_col_end.saturating_sub(slice.img_col_start)) as f32;
+        let vis_rows = (slice.img_row_end.saturating_sub(slice.img_row_start)) as f32;
+        let vis_w = vis_cols * cw;
         let vis_h = vis_rows * ch;
+        let img_x = draw_x - slice.img_col_start as f32 * cw;
         let img_y = draw_y - slice.img_row_start as f32 * ch;
-        let clip_id = format!("clip-{}-{}", p.image_id, slice.screen_y);
+        let clip_id = format!("clip-{image_id}-{}", slice.screen_y);
         let _ = writeln!(
             svg,
-            "<clipPath id=\"{clip_id}\"><rect x=\"{draw_x:.1}\" y=\"{draw_y:.1}\" width=\"{full_w:.1}\" height=\"{vis_h:.1}\"/></clipPath>"
+            "<clipPath id=\"{clip_id}\"><rect x=\"{draw_x:.1}\" y=\"{draw_y:.1}\" width=\"{vis_w:.1}\" height=\"{vis_h:.1}\"/></clipPath>"
         );
         let _ = writeln!(
             svg,
-            "<image x=\"{draw_x:.1}\" y=\"{img_y:.1}\" width=\"{full_w:.1}\" height=\"{full_h:.1}\" clip-path=\"url(#{clip_id})\" preserveAspectRatio=\"xMidYMid meet\" href=\"data:image/png;base64,{b64}\"/>"
+            "<image x=\"{img_x:.1}\" y=\"{img_y:.1}\" width=\"{full_w:.1}\" height=\"{full_h:.1}\" clip-path=\"url(#{clip_id})\" preserveAspectRatio=\"xMidYMid meet\" href=\"data:image/png;base64,{b64}\"/>"
         );
     }
 
@@ -287,6 +341,7 @@ fn render_frame_svg(
             let fg = color_hex(cell.fg, palette.ink_primary);
             let bold = cell.modifier.contains(Modifier::BOLD);
             let italic = cell.modifier.contains(Modifier::ITALIC);
+            let underlined = cell.modifier.contains(Modifier::UNDERLINED);
             let mut run = String::from(sym);
             let start_x = x;
             x += crate::layout::grapheme_width(sym).max(1) as u16;
@@ -302,6 +357,7 @@ fn render_frame_svg(
                     || color_hex(next.fg, palette.ink_primary) != fg
                     || next.modifier.contains(Modifier::BOLD) != bold
                     || next.modifier.contains(Modifier::ITALIC) != italic
+                    || next.modifier.contains(Modifier::UNDERLINED) != underlined
                 {
                     break;
                 }
@@ -314,9 +370,14 @@ fn render_frame_svg(
             }
             let fw = if bold { " font-weight=\"700\"" } else { "" };
             let fs = if italic { " font-style=\"italic\"" } else { "" };
+            let td = if underlined {
+                " text-decoration=\"underline\""
+            } else {
+                ""
+            };
             let _ = writeln!(
                 svg,
-                "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{fg}\" font-family=\"ui-monospace, SF Mono, Menlo, PingFang SC, Noto Sans CJK SC, monospace\" font-size=\"12.5\" xml:space=\"preserve\"{fw}{fs}>{}</text>",
+                "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{fg}\" font-family=\"ui-monospace, SF Mono, Menlo, PingFang SC, Noto Sans CJK SC, monospace\" font-size=\"12.5\" xml:space=\"preserve\"{fw}{fs}{td}>{}</text>",
                 f32::from(start_x) * cw,
                 f32::from(y) * ch + 12.5,
                 escape_xml(trimmed)
@@ -336,8 +397,10 @@ fn render_frame_svg(
         );
     }
 
-    // 5. Caret in Edit / Source mode
-    if session.mode != Mode::Read
+    // 5. Caret in Edit / Source mode (or active modal input)
+    if (ws.active_session().mode != Mode::Read
+        || ws.quick_open.open
+        || ws.settings.editing_field.is_some())
         && let Some((cx, cy)) = overlay.cursor_screen
     {
         let _ = writeln!(
