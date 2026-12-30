@@ -335,6 +335,7 @@ pub fn handle_workspace_mouse(
             session.pending_table_space = None;
             session.collapsed_drawer = None;
             session.free_scroll = false;
+            session.break_undo_group();
             ws.focus = FocusPane::Center;
             let mut followed = false;
             if ws.active_session().mode == Mode::Read
@@ -373,6 +374,7 @@ fn apply_settings_click(ws: &mut Workspace, action: SettingsClick) {
         SettingsClick::SetDefaultMode(mode) => ws.apply_default_mode(mode),
         SettingsClick::SetGraphics(proto) => ws.apply_graphics_protocol(proto),
         SettingsClick::SetOsc66(enabled) => ws.apply_osc66_scale(enabled),
+        SettingsClick::SetKeymap(keymap) => ws.apply_keymap(keymap),
         SettingsClick::SelectProfile(idx) => ws.select_settings_profile(idx),
         SettingsClick::EditField(field) => {
             match field {

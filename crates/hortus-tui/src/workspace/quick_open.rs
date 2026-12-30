@@ -12,6 +12,7 @@ use crate::workspace::{SettingsTab, Workspace};
 pub enum QuickOpenCmd {
     OpenSettings,
     EditConfigToml,
+    EditExternal,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +114,12 @@ impl Workspace {
                 Key::QuickOpenCmdConfigHint,
                 "config.toml edit config",
             ),
+            (
+                QuickOpenCmd::EditExternal,
+                Key::QuickOpenCmdExternal,
+                Key::QuickOpenCmdExternalHint,
+                "external editor visual edit ctrl+g",
+            ),
         ] {
             let label_en = tr(Lang::En, label).to_ascii_lowercase();
             let label_zh = tr(Lang::Zh, label);
@@ -179,6 +186,13 @@ impl Workspace {
                 if self.open_config_toml_tab().is_err() {
                     self.toast = Some(tr(self.lang, Key::StatusOpenConfigFailed).to_owned());
                 }
+                true
+            }
+            QuickOpenEntry::Command {
+                cmd: QuickOpenCmd::EditExternal,
+                ..
+            } => {
+                let _ = self.queue_external_editor();
                 true
             }
             QuickOpenEntry::Note { path, .. } => self.open_note_tab(&path, None).is_ok(),

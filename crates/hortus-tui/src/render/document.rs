@@ -4,6 +4,7 @@
 
 //! Center document stream rendering, placeholder projection, and syntax styling.
 
+use crate::app::vim::VisualSelection;
 use crate::doc::Mode;
 use crate::doc::layout::{
     ImagePlacement, RowKind, SpanStyle, VisualLayout, VisualRow, code_surface_tag_reserve,
@@ -31,6 +32,7 @@ pub(super) fn render_document_stream(
     lang: Lang,
     proto: Proto,
     osc66_enabled: bool,
+    selection: Option<VisualSelection>,
     overlay: &mut RenderOverlay,
 ) {
     if session.open_path.is_none() {
@@ -73,6 +75,18 @@ pub(super) fn render_document_stream(
             overlay,
             &mut block_slice_ranges,
         );
+        if let Some(sel) = selection {
+            apply_selection_highlight(
+                buf,
+                row,
+                screen_y,
+                origin_x,
+                content_w,
+                viewport_rect.right(),
+                sel,
+                palette.active_row_bg_color(),
+            );
+        }
     }
 
     for (placement_idx, (screen_y, img_row_start, img_row_end)) in block_slice_ranges {
@@ -393,6 +407,67 @@ fn write_placeholder_row(
         placement.cols as usize,
         palette,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_selection_highlight(
+    buf: &mut Buffer,
+    row: &VisualRow,
+    screen_y: u16,
+    origin_x: u16,
+    content_w: u16,
+    viewport_right: u16,
+    selection: VisualSelection,
+    sel_bg: Color,
+) {
+    if matches!(
+        row.kind,
+        RowKind::DrawerCaption { .. }
+            | RowKind::TableRule
+            | RowKind::ImageSlice { .. }
+            | RowKind::ScaledHeadingContinuation
+            | RowKind::AsciiDiagram
+            | RowKind::AsciiMath
+    ) {
+        return;
+    }
+    let right_limit = (origin_x + content_w).min(viewport_right);
+    match selection {
+        VisualSelection::Line {
+            start_line,
+            end_line,
+        } => {
+            if row
+                .source_line
+                .is_some_and(|l| l >= start_line && l <= end_line)
+            {
+                for x in origin_x..right_limit {
+                    if let Some(cell) = buf.cell_mut((x, screen_y)) {
+                        cell.set_bg(sel_bg);
+                    }
+                }
+            }
+        }
+        VisualSelection::Char { start, end } => {
+            let start_key = (start.line, start.byte_col);
+            let end_key = (end.line, end.byte_col);
+            for slot in &row.slots {
+                if !slot.visible || slot.width == 0 {
+                    continue;
+                }
+                let key = (slot.source_line, slot.byte_start);
+                if key >= start_key && key <= end_key {
+                    let sx = origin_x.saturating_add(slot.col as u16);
+                    let ex = sx.saturating_add(slot.width as u16).min(right_limit);
+                    for x in sx..ex {
+                        if let Some(cell) = buf.cell_mut((x, screen_y)) {
+                            cell.set_bg(sel_bg);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn style_for(span: SpanStyle, bg: Color, palette: &Palette) -> Style {

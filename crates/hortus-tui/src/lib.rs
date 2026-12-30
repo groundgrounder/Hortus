@@ -19,7 +19,7 @@ pub use doc::{DocSession, Mode};
 pub use i18n::Lang;
 pub use tty::{Proto, ProtoArg};
 pub use workspace::agent::AgentPicker;
-pub use workspace::{LeftTab, RightTab, SettingsTab, Workspace};
+pub use workspace::{Keymap, LeftTab, RightTab, SettingsTab, Workspace};
 
 use std::path::PathBuf;
 
@@ -30,6 +30,7 @@ Options:
   --mode <read|edit|source>              Initial view mode (default: read for folder, edit for file)
   --proto <auto|kitty|ascii>             Graphics protocol override (default: config or auto)
   --lang <en|zh>                         Interface language (default: config or en)
+  --keymap <default|vim>                 Keyboard editing mode (default: config or default)
   --theme <NAME>                         Theme preset, ansi, or custom theme name
   --dump-frame <COLS>x<ROWS>             Render one headless frame without a TTY
   --cursor <LINE>:<COL>                  1-based cursor position for --dump-frame
@@ -49,6 +50,8 @@ Keys:
   Ctrl+P                                 Open quick open
   Ctrl+,                                 Open settings
   Ctrl+S                                 Save current buffer
+  Ctrl+Z / Ctrl+Y                        Undo or redo edits (Ctrl+Shift+Z also redoes)
+  Ctrl+G                                 Open current file in external editor
   Ctrl+W                                 Close active tab
   Ctrl+B / Alt+R                         Toggle left or right rail
   Ctrl+M / Ctrl+T                        Toggle Agent model picker or latest thought
@@ -64,6 +67,7 @@ pub struct TuiArgs {
     pub mode: Option<Mode>,
     pub proto: Option<ProtoArg>,
     pub lang: Option<Lang>,
+    pub keymap: Option<Keymap>,
     pub theme: Option<String>,
     pub dump_frame: Option<(u16, u16)>,
     pub cursor: Option<(usize, usize)>,
@@ -81,6 +85,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
     let mut mode: Option<Mode> = None;
     let mut proto: Option<ProtoArg> = None;
     let mut lang: Option<Lang> = None;
+    let mut keymap: Option<Keymap> = None;
     let mut theme: Option<String> = None;
     let mut dump_frame: Option<(u16, u16)> = None;
     let mut cursor: Option<(usize, usize)> = None;
@@ -100,6 +105,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
                     mode: None,
                     proto: None,
                     lang: None,
+                    keymap: None,
                     theme: None,
                     dump_frame: None,
                     cursor: None,
@@ -123,6 +129,10 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
             "--lang" => {
                 let v = iter.next().ok_or("--lang requires a value")?;
                 lang = Some(Lang::parse(&v)?);
+            }
+            "--keymap" => {
+                let v = iter.next().ok_or("--keymap requires a value")?;
+                keymap = Some(Keymap::parse(&v)?);
             }
             "--theme" => {
                 let v = iter.next().ok_or("--theme requires a value")?;
@@ -177,6 +187,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
         mode,
         proto,
         lang,
+        keymap,
         theme,
         dump_frame,
         cursor,
@@ -202,6 +213,7 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
             proto_arg: args.proto,
             lang: args.lang,
             theme: args.theme.as_deref(),
+            keymap: args.keymap,
             cols,
             rows,
             cursor: args.cursor,
@@ -220,6 +232,7 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
         proto_arg: args.proto,
         lang: args.lang,
         theme: args.theme.as_deref(),
+        keymap: args.keymap,
     })
 }
 

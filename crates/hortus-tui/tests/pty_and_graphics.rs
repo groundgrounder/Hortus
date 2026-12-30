@@ -143,6 +143,7 @@ fn commit_workspace_frame(
                 osc66,
                 clipboard_osc52: None,
                 cursor,
+                cursor_shape: hortus_tui::tty::CursorShape::Bar,
             },
         )
         .unwrap();
@@ -513,6 +514,7 @@ mod unix_pty {
             proto_arg: Some(ProtoArg::Kitty),
             lang: Some(Lang::Zh),
             theme: Some("catppuccin_mocha"),
+            keymap: None,
         })
         .expect("interactive TUI run failed");
     }

@@ -9,8 +9,8 @@ use crate::i18n::{Key, Lang, format_models_ok, localized_api_error, tr};
 use crate::theme::{THEME_FAMILIES, resolve_theme};
 use crate::tty::Proto;
 use crate::ui::SingleLineInput;
-use crate::workspace::Workspace;
 use crate::workspace::agent::{canonical_api_profile_name, is_local_http_endpoint};
+use crate::workspace::{Keymap, Workspace};
 use hortus_agent::ProxyPolicy;
 use hortus_agent::api::{
     ApiCancellation, ApiConnectionConfig, ApiError, ApiFormat, ApiTimeouts, list_api_models,
@@ -368,6 +368,18 @@ impl Workspace {
         self.tui_config.osc66_heading_scale = Some(enabled);
         self.patch_tui_config(TuiConfigPatch {
             osc66_heading_scale: Some(enabled),
+            ..Default::default()
+        });
+    }
+
+    pub fn apply_keymap(&mut self, keymap: Keymap) {
+        let value = keymap.as_config_str();
+        self.keymap = keymap;
+        self.cli_keymap_override = None;
+        self.vim.reset_for_keymap(keymap);
+        self.tui_config.keymap = Some(value.to_owned());
+        self.patch_tui_config(TuiConfigPatch {
+            keymap: Some(value.to_owned()),
             ..Default::default()
         });
     }

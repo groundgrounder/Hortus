@@ -10,14 +10,15 @@ mod overlays;
 mod rails;
 mod settings;
 
+use crate::app::vim::VimMode;
 use crate::doc::Mode;
 use crate::doc::layout::VisualLayout;
 use crate::graphics::{RasterImage, Rasterizer};
 use crate::i18n::{Key, Lang, tr};
 use crate::theme::Palette;
-use crate::tty::{CellMetrics, FrameImageRef, ImageRegistry, PLACEHOLDER_CHAR, Proto};
+use crate::tty::{CellMetrics, CursorShape, FrameImageRef, ImageRegistry, PLACEHOLDER_CHAR, Proto};
 use crate::ui::{display_width, fill_band, fill_rect, put_str};
-use crate::workspace::{FocusPane, LeftTab, RightTab, SettingsTab, Workspace};
+use crate::workspace::{FocusPane, Keymap, LeftTab, RightTab, SettingsTab, Workspace};
 use document::render_document_stream;
 use overlays::{render_diagram_viewer, render_quick_open};
 use rails::{render_left_rail, render_right_rail};
@@ -60,6 +61,7 @@ pub enum SettingsClick {
     SetDefaultMode(Mode),
     SetGraphics(Proto),
     SetOsc66(bool),
+    SetKeymap(Keymap),
     SelectProfile(usize),
     EditField(crate::workspace::AgentField),
     ToggleShowKey,
@@ -170,6 +172,10 @@ pub fn workspace_geometry(area: Rect, ws: &Workspace) -> WorkspaceGeometry {
 pub fn should_show_cursor(ws: &Workspace) -> bool {
     ws.quick_open.open
         || ws.settings.editing_field.is_some()
+        || (ws.keymap == Keymap::Vim
+            && ws.vim.prompt.is_some()
+            && !ws.settings.open
+            && !ws.diagram_viewer.open)
         || (ws.focus == FocusPane::Left
             && ws.left_tab == LeftTab::Search
             && !ws.settings.open
@@ -183,6 +189,26 @@ pub fn should_show_cursor(ws: &Workspace) -> bool {
             && ws.active_session().mode != Mode::Read
             && !ws.settings.open
             && !ws.diagram_viewer.open)
+}
+
+/// Canonical `DECSCUSR` cursor shape shared by `FrameWriter` and SVG frame dumps.
+pub fn desired_cursor_shape(ws: &Workspace) -> CursorShape {
+    if ws.keymap == Keymap::Vim
+        && ws.focus == FocusPane::Center
+        && !ws.settings.open
+        && !ws.quick_open.open
+        && !ws.diagram_viewer.open
+        && ws.vim.prompt.is_none()
+        && ws.active_session().mode != Mode::Read
+        && matches!(
+            ws.vim.mode,
+            VimMode::Normal | VimMode::VisualChar | VimMode::VisualLine
+        )
+    {
+        CursorShape::Block
+    } else {
+        CursorShape::Bar
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -332,6 +358,10 @@ pub fn render_workspace_frame(
     }
 
     let session = ws.active_session();
+    let selection =
+        (ws.keymap == Keymap::Vim && ws.focus == FocusPane::Center && session.mode != Mode::Read)
+            .then(|| ws.vim.visual_selection(session.cursor))
+            .flatten();
     render_document_stream(
         buf,
         geom.doc_viewport_rect,
@@ -343,6 +373,7 @@ pub fn render_workspace_frame(
         ws.lang,
         ws.proto,
         ws.osc66_enabled,
+        selection,
         &mut overlay,
     );
 
@@ -497,46 +528,103 @@ fn render_statusline_workspace(
     let bar_bg = palette.mantle_bg_color();
     fill_rect(buf, rect, bar_bg);
 
-    let mode_label = match session.mode {
-        Mode::Read => tr(ws.lang, Key::ModeRead),
-        Mode::Edit => tr(ws.lang, Key::ModeEdit),
-        Mode::Source => tr(ws.lang, Key::ModeSource),
-    };
-    let badge = format!(" {mode_label} ");
-    let badge_style = Style::default()
-        .fg(palette.accent_on_fill_color())
-        .bg(palette.accent_fill_color())
-        .add_modifier(Modifier::BOLD);
-    let mut left_x = put_str(buf, rect.x, y, rect.right(), &badge, badge_style);
-
     let bar_fg = Style::default().fg(palette.ink_primary_color()).bg(bar_bg);
     let bar_muted = Style::default().fg(palette.ink_muted_color()).bg(bar_bg);
-
-    let display_name = &ws.active_tab_ref().display_name;
-    if !display_name.is_empty() {
-        left_x = put_str(buf, left_x + 2, y, rect.right(), display_name, bar_fg);
-    }
-    if session.dirty {
-        left_x = put_str(
-            buf,
-            left_x + 1,
-            y,
-            rect.right(),
-            tr(ws.lang, Key::StatusModified),
-            Style::default().fg(palette.accent_color()).bg(bar_bg),
-        );
-    }
-    if let Some(msg) = ws.toast.as_deref().filter(|m| !m.is_empty()) {
-        put_str(buf, left_x + 2, y, rect.right(), msg, bar_muted);
-    }
 
     let (line_1, col_1) = session.cursor_1based_display();
     let enc = tr(ws.lang, Key::EncodingUtf8);
     let settings_lbl = tr(ws.lang, Key::StatusSettings);
     let theme_slug = palette.slug.as_ref();
-    let suffix = format!("  {enc}  {line_1}:{col_1}  ");
+    let pending_vim = (ws.keymap == Keymap::Vim && ws.vim.prompt.is_none())
+        .then(|| ws.vim.pending_indicator())
+        .filter(|s| !s.is_empty());
+    let suffix = if let Some(ref pend) = pending_vim {
+        format!("  {pend}  {enc}  {line_1}:{col_1}  ")
+    } else {
+        format!("  {enc}  {line_1}:{col_1}  ")
+    };
     let right_full = format!("{theme_slug}{suffix}{settings_lbl} ");
     let right_w = display_width(&right_full) as u16;
+    let left_limit = if rect.width > right_w + 4 {
+        rect.right() - right_w - 2
+    } else {
+        rect.right()
+    };
+
+    if ws.keymap == Keymap::Vim
+        && let Some(prompt) = ws.vim.prompt.as_ref()
+    {
+        let mut prefix_buf = [0u8; 4];
+        let prefix = prompt.prefix().encode_utf8(&mut prefix_buf);
+        let px = put_str(
+            buf,
+            rect.x + 1,
+            y,
+            left_limit,
+            prefix,
+            Style::default()
+                .fg(palette.accent_color())
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        );
+        let input_max = left_limit.saturating_sub(px) as usize;
+        if input_max > 0 {
+            let (vis, caret_col) = prompt.input.viewport(input_max, false);
+            put_str(buf, px, y, left_limit, &vis, bar_fg);
+            let cx = px
+                .saturating_add(caret_col as u16)
+                .min(left_limit.saturating_sub(1));
+            overlay.cursor_screen = Some((cx, y));
+        } else {
+            overlay.cursor_screen = Some((px.min(rect.right().saturating_sub(1)), y));
+        }
+    } else {
+        let mode_label = match session.mode {
+            Mode::Read => tr(ws.lang, Key::ModeRead),
+            Mode::Edit => tr(ws.lang, Key::ModeEdit),
+            Mode::Source => tr(ws.lang, Key::ModeSource),
+        };
+        let badge = format!(" {mode_label} ");
+        let badge_style = Style::default()
+            .fg(palette.accent_on_fill_color())
+            .bg(palette.accent_fill_color())
+            .add_modifier(Modifier::BOLD);
+        let mut left_x = put_str(buf, rect.x, y, rect.right(), &badge, badge_style);
+
+        if ws.keymap == Keymap::Vim {
+            let vim_lbl = tr(ws.lang, ws.vim.status_badge_key());
+            left_x = put_str(
+                buf,
+                left_x + 1,
+                y,
+                left_limit,
+                vim_lbl,
+                Style::default()
+                    .fg(palette.accent_color())
+                    .bg(bar_bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+
+        let display_name = &ws.active_tab_ref().display_name;
+        if !display_name.is_empty() {
+            left_x = put_str(buf, left_x + 2, y, left_limit, display_name, bar_fg);
+        }
+        if session.dirty {
+            left_x = put_str(
+                buf,
+                left_x + 1,
+                y,
+                left_limit,
+                tr(ws.lang, Key::StatusModified),
+                Style::default().fg(palette.accent_color()).bg(bar_bg),
+            );
+        }
+        if let Some(msg) = ws.toast.as_deref().filter(|m| !m.is_empty()) {
+            put_str(buf, left_x + 2, y, left_limit, msg, bar_muted);
+        }
+    }
+
     if rect.width > right_w + 4 {
         let start_x = rect.right() - right_w;
         let t_end = put_str(buf, start_x, y, rect.right(), theme_slug, bar_muted);

@@ -12,7 +12,7 @@ use crate::workspace::history::init_history_session;
 use crate::workspace::index::{scan_folder_and_index, upsert_indexes};
 use crate::workspace::{
     BufferTab, FocusPane, LeftTab, RightTab, TabKind, Workspace, WorkspaceScope,
-    resolve_effective_proto, resolve_language,
+    resolve_effective_proto, resolve_keymap, resolve_language,
 };
 use hortus_config::TuiConfigPatch;
 use std::fs;
@@ -56,6 +56,7 @@ impl Workspace {
         self.pending_close_tab = None;
         self.focus = FocusPane::Center;
         self.narrow_overlay_pane = None;
+        self.vim.reset_to_normal();
         Ok(())
     }
 
@@ -64,6 +65,7 @@ impl Workspace {
             self.active_tab = idx;
             self.pending_close_tab = None;
             self.focus = FocusPane::Center;
+            self.vim.reset_to_normal();
         }
     }
 
@@ -269,6 +271,7 @@ impl Workspace {
         self.active_tab = self.tabs.len() - 1;
         self.focus = FocusPane::Center;
         self.narrow_overlay_pane = None;
+        self.vim.reset_to_normal();
         Ok(())
     }
 
@@ -281,12 +284,20 @@ impl Workspace {
             if self.tui_config.language.is_some() {
                 self.cli_lang_override = None;
             }
+            if self.tui_config.keymap.is_some() {
+                self.cli_keymap_override = None;
+            }
             self.cli_theme_override = None;
             self.cli_proto_override = None;
         }
         let next_lang = resolve_language(self.cli_lang_override, &self.tui_config);
         if next_lang != self.lang {
             self.lang = next_lang;
+        }
+        let next_keymap = resolve_keymap(self.cli_keymap_override, &self.tui_config);
+        if next_keymap != self.keymap {
+            self.keymap = next_keymap;
+            self.vim.reset_for_keymap(next_keymap);
         }
         let resolved = resolve_theme(self.cli_theme_override.as_deref(), Some(dir));
         let warning = resolved

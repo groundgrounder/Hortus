@@ -10,7 +10,7 @@ use crate::render::{RenderOverlay, SettingsClick};
 use crate::theme::THEME_FAMILIES;
 use crate::tty::Proto;
 use crate::ui::{SingleLineInput, display_width, draw_hrule, fill_rect, put_str};
-use crate::workspace::{AgentField, SettingsProfileKind, SettingsTab, Workspace};
+use crate::workspace::{AgentField, Keymap, SettingsProfileKind, SettingsTab, Workspace};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Color, Modifier, Style};
@@ -109,7 +109,7 @@ pub(super) fn render_settings_dialog(
     let desired_h = match ws.settings.tab {
         SettingsTab::Appearance => 16u16,
         SettingsTab::Agent => 17u16,
-        SettingsTab::Editor => 15u16,
+        SettingsTab::Editor => 17u16,
     };
     let w = area.width.saturating_sub(6).clamp(52, 82);
     let h = desired_h
@@ -173,6 +173,7 @@ pub(super) fn render_settings_dialog(
     }
 
     let body_y = y + 4;
+    let foot_y = rect.bottom().saturating_sub(2);
     let sel = ws.settings.selected_row;
     match ws.settings.tab {
         SettingsTab::Appearance => {
@@ -379,25 +380,53 @@ pub(super) fn render_settings_dialog(
                 ],
             );
 
-            ctx.label(
-                buf,
-                body_y + 6,
-                tr(lang, Key::SettingsLabelConfigDir),
-                false,
-            );
-            let cfg_display = ws
-                .config_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| tr(lang, Key::SettingsConfigDirDefaultPath).to_owned());
-            put_str(
-                buf,
-                ctx.ctrl_x,
-                body_y + 6,
-                ctx.right_lim,
-                &cfg_display,
-                ctx.secondary,
-            );
+            if body_y + 6 < foot_y {
+                ctx.label(
+                    buf,
+                    body_y + 6,
+                    tr(lang, Key::SettingsLabelKeymap),
+                    sel == 3,
+                );
+                ctx.radio_row(
+                    buf,
+                    overlay,
+                    body_y + 6,
+                    &[
+                        (
+                            ws.keymap == Keymap::Default,
+                            tr(lang, Key::SettingsKeymapDefault),
+                            SettingsClick::SetKeymap(Keymap::Default),
+                        ),
+                        (
+                            ws.keymap == Keymap::Vim,
+                            tr(lang, Key::SettingsKeymapVim),
+                            SettingsClick::SetKeymap(Keymap::Vim),
+                        ),
+                    ],
+                );
+            }
+
+            if body_y + 8 < foot_y {
+                ctx.label(
+                    buf,
+                    body_y + 8,
+                    tr(lang, Key::SettingsLabelConfigDir),
+                    false,
+                );
+                let cfg_display = ws
+                    .config_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| tr(lang, Key::SettingsConfigDirDefaultPath).to_owned());
+                put_str(
+                    buf,
+                    ctx.ctrl_x,
+                    body_y + 8,
+                    ctx.right_lim,
+                    &cfg_display,
+                    ctx.secondary,
+                );
+            }
         }
         SettingsTab::Agent => {
             ctx.label(buf, body_y, tr(lang, Key::SettingsLabelProfile), sel == 0);
@@ -549,7 +578,6 @@ pub(super) fn render_settings_dialog(
         }
     }
 
-    let foot_y = rect.bottom() - 2;
     let (foot_text, foot_st) = if let Some(fb) = ws.settings.feedback.as_deref() {
         (fb, ctx.accent)
     } else {

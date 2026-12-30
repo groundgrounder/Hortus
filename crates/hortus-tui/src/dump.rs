@@ -9,13 +9,16 @@ use crate::doc::layout::{LayoutParams, VisualLayout, build_visual_layout, ensure
 use crate::graphics::Rasterizer;
 use crate::i18n::Lang;
 use crate::render::{
-    RenderOverlay, render_workspace_frame, should_show_cursor, workspace_geometry,
+    RenderOverlay, desired_cursor_shape, render_workspace_frame, should_show_cursor,
+    workspace_geometry,
 };
 use crate::theme::Palette;
-use crate::tty::{CellMetrics, ImageRegistry, PLACEHOLDER_CHAR, ProtoArg};
+use crate::tty::{CellMetrics, CursorShape, ImageRegistry, PLACEHOLDER_CHAR, ProtoArg};
 use crate::ui::grapheme_width;
 use crate::workspace::agent::AgentPicker;
-use crate::workspace::{LeftTab, RightTab, SettingsTab, Workspace, WorkspaceEnv};
+use crate::workspace::{
+    CliOpenOptions, Keymap, LeftTab, RightTab, SettingsTab, Workspace, WorkspaceEnv,
+};
 use base64::Engine as _;
 use ratatui_core::backend::TestBackend;
 use ratatui_core::buffer::Buffer;
@@ -32,6 +35,7 @@ pub struct DumpOptions<'a> {
     pub proto_arg: Option<ProtoArg>,
     pub lang: Option<Lang>,
     pub theme: Option<&'a str>,
+    pub keymap: Option<Keymap>,
     pub cols: u16,
     pub rows: u16,
     pub cursor: Option<(usize, usize)>,
@@ -44,12 +48,15 @@ pub struct DumpOptions<'a> {
 }
 
 pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
-    let mut ws = Workspace::open_with_cli_lang(
+    let mut ws = Workspace::open_with_cli_options(
         opts.path,
-        opts.mode,
-        opts.proto_arg,
-        opts.theme.map(str::to_owned),
-        opts.lang,
+        CliOpenOptions {
+            mode: opts.mode,
+            proto_arg: opts.proto_arg,
+            theme: opts.theme.map(str::to_owned),
+            lang: opts.lang,
+            keymap: opts.keymap,
+        },
         WorkspaceEnv::from_env(false),
     )
     .map_err(|e| e.to_string())?;
@@ -439,17 +446,27 @@ fn render_frame_svg(
         );
     }
 
-    // 5. Caret shared via `render::should_show_cursor`
+    // 5. Caret shared via `render::should_show_cursor` and `render::desired_cursor_shape`
     if should_show_cursor(ws)
         && let Some((cx, cy)) = overlay.cursor_screen
     {
-        let _ = writeln!(
-            svg,
-            "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"2\" height=\"{ch:.1}\" fill=\"{}\"/>",
-            f32::from(cx) * cw,
-            f32::from(cy) * ch,
-            palette.accent.to_hex()
-        );
+        if desired_cursor_shape(ws) == CursorShape::Block {
+            let _ = writeln!(
+                svg,
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{cw:.1}\" height=\"{ch:.1}\" fill=\"{}\" fill-opacity=\"0.45\"/>",
+                f32::from(cx) * cw,
+                f32::from(cy) * ch,
+                palette.accent.to_hex()
+            );
+        } else {
+            let _ = writeln!(
+                svg,
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"2\" height=\"{ch:.1}\" fill=\"{}\"/>",
+                f32::from(cx) * cw,
+                f32::from(cy) * ch,
+                palette.accent.to_hex()
+            );
+        }
     }
 
     svg.push_str("</svg>\n");

@@ -5,6 +5,7 @@
 //! Keyboard routing for modals, rails, Agent composer, Settings, and document editing.
 
 use crate::app::doc_keys::{handle_document_key, switch_workspace_mode};
+use crate::app::vim::handle_vim_key;
 use crate::doc::layout::VisualLayout;
 use crate::doc::{Mode, SaveError, SourcePos};
 use crate::graphics::Rasterizer;
@@ -14,7 +15,7 @@ use crate::tty::{CellMetrics, ImageRegistry, Proto};
 use crate::ui::{InputAction, SelectableList};
 use crate::workspace::agent::{AgentPicker, EffortLevel};
 use crate::workspace::{
-    AgentField, FocusPane, LeftTab, RightTab, SettingsProfileKind, SettingsTab, Workspace,
+    AgentField, FocusPane, Keymap, LeftTab, RightTab, SettingsProfileKind, SettingsTab, Workspace,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hortus_agent::ApprovalDecision;
@@ -158,6 +159,7 @@ pub fn handle_workspace_key(
                 } else {
                     Mode::Read
                 };
+                ws.vim.reset_to_normal();
                 switch_workspace_mode(
                     ws,
                     layout,
@@ -177,6 +179,7 @@ pub fn handle_workspace_key(
                 } else {
                     Mode::Source
                 };
+                ws.vim.reset_to_normal();
                 switch_workspace_mode(
                     ws,
                     layout,
@@ -188,6 +191,10 @@ pub fn handle_workspace_key(
                     viewport_rows,
                 );
                 ws.toast = None;
+                return false;
+            }
+            KeyCode::Char('g') if ws.focus == FocusPane::Center => {
+                let _ = ws.queue_external_editor();
                 return false;
             }
             KeyCode::Char('s') => {
@@ -204,7 +211,8 @@ pub fn handle_workspace_key(
         }
     }
 
-    let typing_in_center = ws.focus == FocusPane::Center && ws.active_session().mode != Mode::Read;
+    let typing_in_center = ws.focus == FocusPane::Center
+        && (ws.active_session().mode != Mode::Read || ws.keymap == Keymap::Vim);
     let typing_in_search = ws.focus == FocusPane::Left && ws.left_tab == LeftTab::Search;
     let typing_in_agent = ws.focus == FocusPane::Right && ws.right_tab == RightTab::Agent;
     if ws.is_folder() && !typing_in_center && !typing_in_search && !typing_in_agent && !ctrl && !alt
@@ -249,6 +257,64 @@ pub fn handle_workspace_key(
     if ws.focus == FocusPane::Right {
         handle_right_rail_key(key, ws);
         return false;
+    }
+
+    if ws.keymap == Keymap::Default && ctrl && ws.active_session().mode != Mode::Read {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if key.code == KeyCode::Char('z') && !shift {
+            if ws.active_session_mut().undo() {
+                ws.toast = None;
+            }
+            if !ws.active_session().dirty {
+                ws.pending_close_tab = None;
+            }
+            return false;
+        }
+        if key.code == KeyCode::Char('y')
+            || (shift && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z')))
+        {
+            if ws.active_session_mut().redo() {
+                ws.toast = None;
+            }
+            if !ws.active_session().dirty {
+                ws.pending_close_tab = None;
+            }
+            return false;
+        }
+    }
+
+    if ws.keymap == Keymap::Vim {
+        if ws.vim.prompt.is_none()
+            && key.code == KeyCode::Enter
+            && (ws.active_session().mode == Mode::Read || alt)
+        {
+            let byte_off = ws.active_session().byte_offset_of_cursor();
+            if ws.follow_wikilink_at(byte_off) {
+                return false;
+            }
+            if ws.active_session().mode == Mode::Read
+                && let Some(diag_idx) =
+                    layout.diagram_index_at_line(ws.active_session().cursor.line)
+                && let Some(block) = layout.diagrams.get(diag_idx)
+            {
+                ws.open_diagram_viewer(diag_idx, block.source.clone());
+                return false;
+            }
+        }
+        let quit = handle_vim_key(
+            key,
+            ws,
+            layout,
+            rasterizer,
+            image_registry,
+            cell_metrics,
+            content_w,
+            viewport_rows,
+        );
+        if !ws.active_session().dirty {
+            ws.pending_close_tab = None;
+        }
+        return quit;
     }
 
     if key.code == KeyCode::Enter {
@@ -564,8 +630,7 @@ fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
         KeyCode::Up => SelectableList::move_up(&mut ws.settings.selected_row),
         KeyCode::Down => {
             let max_len = match ws.settings.tab {
-                SettingsTab::Editor => 3,
-                SettingsTab::Appearance | SettingsTab::Agent => 4,
+                SettingsTab::Appearance | SettingsTab::Editor | SettingsTab::Agent => 4,
             };
             SelectableList::move_down(&mut ws.settings.selected_row, max_len);
         }
@@ -649,6 +714,13 @@ fn cycle_settings_row(ws: &mut Workspace, dir: isize) {
             ws.apply_graphics_protocol(next);
         }
         (SettingsTab::Editor, 2) => ws.apply_osc66_scale(!ws.osc66_enabled),
+        (SettingsTab::Editor, 3) => {
+            let next = match ws.keymap {
+                Keymap::Default => Keymap::Vim,
+                Keymap::Vim => Keymap::Default,
+            };
+            ws.apply_keymap(next);
+        }
         (SettingsTab::Agent, 0) if !ws.settings.profiles.is_empty() => {
             let len = ws.settings.profiles.len() as isize;
             let next = ((ws.settings.active_profile_idx as isize + dir).rem_euclid(len)) as usize;

@@ -5,8 +5,10 @@
 //! Dirty-gated interactive event loop delegating all terminal output to `FrameWriter`.
 
 mod doc_keys;
+pub mod external_editor;
 mod keys;
 mod mouse;
+pub mod vim;
 
 pub use keys::handle_workspace_key;
 pub use mouse::handle_workspace_mouse;
@@ -17,11 +19,14 @@ use crate::doc::session::DocSession;
 use crate::graphics::Rasterizer;
 use crate::i18n::Lang;
 use crate::render::{
-    RenderOverlay, render_workspace_frame, should_show_cursor, workspace_geometry,
+    RenderOverlay, desired_cursor_shape, render_workspace_frame, should_show_cursor,
+    workspace_geometry,
 };
 use crate::tty::frame_writer::Osc66Payload;
 use crate::tty::{CellMetrics, FrameCommit, FrameWriter, ImageRegistry, ProtoArg, TerminalGuard};
-use crate::workspace::{AgentField, FocusPane, LeftTab, RightTab, Workspace, WorkspaceEnv};
+use crate::workspace::{
+    AgentField, CliOpenOptions, FocusPane, Keymap, LeftTab, RightTab, Workspace, WorkspaceEnv,
+};
 use crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
 use ratatui_core::layout::Rect;
 use std::path::Path;
@@ -33,15 +38,19 @@ pub struct RunOptions<'a> {
     pub proto_arg: Option<ProtoArg>,
     pub lang: Option<Lang>,
     pub theme: Option<&'a str>,
+    pub keymap: Option<Keymap>,
 }
 
 pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
-    let mut ws = Workspace::open_with_cli_lang(
+    let mut ws = Workspace::open_with_cli_options(
         opts.path,
-        opts.mode,
-        opts.proto_arg,
-        opts.theme.map(str::to_owned),
-        opts.lang,
+        CliOpenOptions {
+            mode: opts.mode,
+            proto_arg: opts.proto_arg,
+            theme: opts.theme.map(str::to_owned),
+            lang: opts.lang,
+            keymap: opts.keymap,
+        },
         WorkspaceEnv::from_env(true),
     )
     .map_err(|e| e.to_string())?;
@@ -91,6 +100,7 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
             let proto = ws.proto;
             let palette = ws.palette.clone();
             let show_cursor = should_show_cursor(&ws);
+            let cursor_shape = desired_cursor_shape(&ws);
             let cell_metrics = guard.cell_metrics;
             let (frame_overlay, cursor) =
                 writer.render(current_area, &mut guard.registry, |frame, reg| {
@@ -127,6 +137,7 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                     osc66,
                     clipboard_osc52: clip_text.as_deref(),
                     cursor,
+                    cursor_shape,
                 },
             )?;
             ws.diagram_viewer.set_pan_bounds(
@@ -231,6 +242,22 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
         if should_quit {
             break;
         }
+        if let Some(req) = ws.pending_external_editor.take() {
+            let (cols, rows) =
+                crossterm::terminal::size().unwrap_or((current_area.width, current_area.height));
+            current_area = Rect::new(0, 0, cols, rows);
+            let _ = external_editor::launch_external_editor_on_tty(
+                &mut guard,
+                &mut writer,
+                &mut ws,
+                &req,
+                current_area,
+            );
+            let (cols, rows) =
+                crossterm::terminal::size().unwrap_or((current_area.width, current_area.height));
+            current_area = Rect::new(0, 0, cols, rows);
+            dirty = true;
+        }
         if let Some((w, h)) = pending_resize {
             let next_area = Rect::new(0, 0, w, h);
             let metrics_changed = guard.refresh_cell_metrics();
@@ -277,6 +304,14 @@ pub fn apply_paste_event(ws: &mut Workspace, pasted: &str) -> bool {
             return true;
         }
         return false;
+    }
+    if ws.keymap == Keymap::Vim && ws.focus == FocusPane::Center {
+        if let Some(prompt) = ws.vim.prompt.as_mut() {
+            return prompt.input.insert_str(pasted);
+        }
+        if ws.active_session().mode != Mode::Read && ws.vim.mode != vim::VimMode::Insert {
+            return false;
+        }
     }
     if ws.focus == FocusPane::Center && ws.active_session().mode != Mode::Read {
         ws.active_session_mut().insert_text(pasted);

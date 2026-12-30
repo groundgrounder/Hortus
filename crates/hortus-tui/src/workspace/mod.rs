@@ -6,7 +6,7 @@
 
 pub mod agent;
 mod history;
-mod index;
+pub(crate) mod index;
 pub mod quick_open;
 pub mod settings;
 mod tabs;
@@ -19,6 +19,8 @@ pub use settings::{
     SettingsProfileKind, SettingsState, SettingsTab, current_family_variant,
 };
 
+use crate::app::external_editor::ExternalEditorCommand;
+use crate::app::vim::VimState;
 use crate::doc::Mode;
 use crate::doc::session::DocSession;
 use crate::i18n::{Key, Lang, tr};
@@ -206,6 +208,39 @@ impl WorkspaceEnv {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Keymap {
+    #[default]
+    Default,
+    Vim,
+}
+
+impl Keymap {
+    pub fn from_config(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("vim") => Self::Vim,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "default" | "standard" => Ok(Self::Default),
+            "vim" => Ok(Self::Vim),
+            other => Err(format!(
+                "invalid --keymap value {other}; expected default or vim"
+            )),
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Vim => "vim",
+        }
+    }
+}
+
 pub struct OpenOptions {
     pub mode: Option<Mode>,
     pub proto_arg: Option<ProtoArg>,
@@ -213,11 +248,20 @@ pub struct OpenOptions {
     pub lang: Lang,
 }
 
+pub struct CliOpenOptions {
+    pub mode: Option<Mode>,
+    pub proto_arg: Option<ProtoArg>,
+    pub theme: Option<String>,
+    pub lang: Option<Lang>,
+    pub keymap: Option<Keymap>,
+}
+
 struct ResolvedOpenOptions {
     mode: Option<Mode>,
     proto_arg: Option<ProtoArg>,
     theme: Option<String>,
     cli_lang_override: Option<Lang>,
+    cli_keymap_override: Option<Keymap>,
 }
 
 pub struct Workspace {
@@ -264,6 +308,10 @@ pub struct Workspace {
     pub cli_proto_override: Option<ProtoArg>,
     pub cli_theme_override: Option<String>,
     pub cli_lang_override: Option<Lang>,
+    pub cli_keymap_override: Option<Keymap>,
+    pub keymap: Keymap,
+    pub vim: VimState,
+    pub pending_external_editor: Option<ExternalEditorCommand>,
     pub proto: Proto,
     pub lang: Lang,
     pub palette: Palette,
@@ -283,6 +331,7 @@ impl Workspace {
                 proto_arg: opts.proto_arg,
                 theme: opts.theme,
                 cli_lang_override: Some(opts.lang),
+                cli_keymap_override: None,
             },
             env,
         )
@@ -303,6 +352,25 @@ impl Workspace {
                 proto_arg,
                 theme,
                 cli_lang_override,
+                cli_keymap_override: None,
+            },
+            env,
+        )
+    }
+
+    pub fn open_with_cli_options(
+        target: &Path,
+        opts: CliOpenOptions,
+        env: WorkspaceEnv,
+    ) -> io::Result<Self> {
+        Self::open_with_params(
+            target,
+            ResolvedOpenOptions {
+                mode: opts.mode,
+                proto_arg: opts.proto_arg,
+                theme: opts.theme,
+                cli_lang_override: opts.lang,
+                cli_keymap_override: opts.keymap,
             },
             env,
         )
@@ -346,6 +414,7 @@ impl Workspace {
             TuiConfig::default()
         };
         let lang = resolve_language(opts.cli_lang_override, &tui_config);
+        let keymap = resolve_keymap(opts.cli_keymap_override, &tui_config);
 
         let resolved_theme = resolve_theme_from_config(
             opts.theme.as_deref(),
@@ -481,6 +550,10 @@ impl Workspace {
             cli_proto_override: opts.proto_arg,
             cli_theme_override: opts.theme,
             cli_lang_override: opts.cli_lang_override,
+            cli_keymap_override: opts.cli_keymap_override,
+            keymap,
+            vim: VimState::default(),
+            pending_external_editor: None,
             proto,
             lang,
             palette,
@@ -681,6 +754,10 @@ impl Drop for Workspace {
 
 pub(crate) fn resolve_language(cli: Option<Lang>, tui_cfg: &TuiConfig) -> Lang {
     cli.unwrap_or_else(|| Lang::from_config(tui_cfg.language.as_deref()))
+}
+
+pub(crate) fn resolve_keymap(cli: Option<Keymap>, tui_cfg: &TuiConfig) -> Keymap {
+    cli.unwrap_or_else(|| Keymap::from_config(tui_cfg.keymap.as_deref()))
 }
 
 fn effective_mode(cli: Option<Mode>, tui_cfg: &TuiConfig, is_folder: bool) -> Mode {

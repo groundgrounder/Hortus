@@ -406,10 +406,13 @@ fn tui_cli_dump_frame_supports_workspace_flags_and_masks_api_key() {
     let help = Command::new(bin).args(["tui", "--help"]).output().unwrap();
     let help_out = String::from_utf8_lossy(&help.stdout);
     for flag in [
+        "--keymap",
         "--left-tab",
         "--right-tab",
         "--open-settings",
         "--open-quick-open",
+        "Ctrl+Z",
+        "Ctrl+G",
     ] {
         assert!(help_out.contains(flag), "missing {flag} in:\n{help_out}");
     }
@@ -483,4 +486,20 @@ fn tui_language_defaults_to_english_ignoring_locale_and_honors_config_and_cli() 
             "unexpected Chinese {zh} in:\n{cli_english}"
         );
     }
+
+    // Vim keymap honors config.toml and CLI override.
+    let default_en = run(&["--lang", "en", "--mode", "edit"]);
+    assert!(!default_en.contains("Normal"), "{default_en}");
+    let cli_vim = run(&["--lang", "en", "--mode", "edit", "--keymap", "vim"]);
+    assert!(cli_vim.contains("Normal"), "{cli_vim}");
+
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "[tui]\nlanguage = \"en\"\nkeymap = \"vim\"\n",
+    )
+    .unwrap();
+    let cfg_vim = run(&["--mode", "edit"]);
+    assert!(cfg_vim.contains("Normal"), "{cfg_vim}");
+    let cli_default = run(&["--mode", "edit", "--keymap", "default"]);
+    assert!(!cli_default.contains("Normal"), "{cli_default}");
 }
