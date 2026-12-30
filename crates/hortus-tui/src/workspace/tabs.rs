@@ -175,7 +175,7 @@ impl Workspace {
                     match store.save_tui_config(&patch) {
                         Ok(saved) => {
                             self.tui_config = saved;
-                            let warning = self.reload_config_and_theme(true);
+                            let warning = self.reload_config_and_theme(false);
                             self.toast = Some(warning.unwrap_or_else(|| {
                                 tr(self.lang, Key::StatusReloadedTheme).to_owned()
                             }));
@@ -276,7 +276,11 @@ impl Workspace {
         if let Ok(cfg) = hortus_config::read_tui_config_from_config(dir) {
             self.tui_config = cfg;
         }
-        let next_lang = resolve_language(self.cli_lang_override, &self.tui_config);
+        let config_lang_wins = prefer_config_over_cli && self.tui_config.language.is_some();
+        let explicit_lang = (!config_lang_wins)
+            .then_some(self.cli_lang_override)
+            .flatten();
+        let next_lang = resolve_language(explicit_lang, &self.tui_config);
         if next_lang != self.lang {
             self.lang = next_lang;
         }

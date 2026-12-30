@@ -199,3 +199,108 @@ fn saving_config_toml_language_hot_reloads_workspace_language() {
     assert!(text.contains("Settings"), "{text}");
     assert!(!text.contains("设置"), "{text}");
 }
+
+#[test]
+fn settings_appearance_language_row_clears_footer_at_regular_and_compact_sizes() {
+    let footer_text = "Changes apply right away and save to config.toml.";
+    for (cols, rows, min_blank_rows) in [(120u16, 36u16, 2u16), (100, 18, 1)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("notes");
+        populate_vault(&vault);
+        let dirs = test_dirs(&tmp);
+        let ws = open_workspace(&vault, dirs, None);
+        let mut h = WorkspaceHarness::new(ws, cols, rows);
+        h.frame();
+        h.press(KeyCode::Char(','), KeyModifiers::CONTROL);
+        h.frame();
+
+        let text = h.buffer_text();
+        let language_rect = h
+            .last_overlay
+            .settings_controls
+            .iter()
+            .find(|(_, action)| *action == SettingsClick::SetLanguage(Lang::En))
+            .map(|(rect, _)| *rect)
+            .expect("English language option");
+        let footer_rect = h
+            .last_overlay
+            .settings_controls
+            .iter()
+            .find(|(_, action)| *action == SettingsClick::OpenConfigToml)
+            .map(|(rect, _)| *rect)
+            .expect("config.toml footer action");
+        let language_line = text
+            .lines()
+            .nth(language_rect.y as usize)
+            .expect("language row in buffer");
+        let footer_line = text
+            .lines()
+            .nth(footer_rect.y as usize)
+            .expect("footer row in buffer");
+        assert!(
+            language_line.contains("Language"),
+            "{cols}x{rows}: {language_line}"
+        );
+        assert!(
+            language_line.contains("English"),
+            "{cols}x{rows}: {language_line}"
+        );
+        assert!(
+            language_line.contains("简体中文"),
+            "{cols}x{rows}: {language_line}"
+        );
+        assert!(
+            footer_line.contains(footer_text),
+            "{cols}x{rows}: {footer_line}"
+        );
+
+        let footer_y = footer_rect.y;
+        assert!(
+            language_rect.y + min_blank_rows <= footer_y,
+            "{cols}x{rows}: language y={}, footer y={footer_y}",
+            language_rect.y
+        );
+        for (rect, action) in &h.last_overlay.settings_controls {
+            if matches!(action, SettingsClick::SetLanguage(_)) {
+                assert!(
+                    rect.y < footer_y && rect.bottom() <= footer_y,
+                    "{cols}x{rows}: {action:?} rect {rect:?} overlaps footer y={footer_y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn saving_config_toml_language_hot_reloads_after_cli_language_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_vault(&vault);
+    let dirs = test_dirs(&tmp);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let cfg_path = dirs.config.join("config.toml");
+    fs::write(&cfg_path, "# Keep comment\nfont_size = 15.0\n").unwrap();
+
+    let ws = open_workspace(&vault, dirs.clone(), Some(Lang::En));
+    assert_eq!(ws.lang, Lang::En);
+    assert_eq!(ws.cli_lang_override, Some(Lang::En));
+    let mut h = WorkspaceHarness::new(ws, 140, 40);
+    h.frame();
+    h.ws.open_config_toml_tab().unwrap();
+
+    let updated =
+        "# Keep comment\nfont_size = 15.0\n\n[tui]\n# Keep language comment\nlanguage = \"zh\"\n";
+    let session = h.ws.active_session_mut();
+    let len_u16 = session.text().encode_utf16().count();
+    session.doc.replace(0, len_u16, updated).unwrap();
+    session.dirty = true;
+    h.frame();
+    h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    h.frame();
+    assert_eq!(h.ws.lang, Lang::Zh);
+    let text = h.buffer_text();
+    assert!(text.contains("设置"), "{text}");
+    let saved = fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("# Keep language comment"), "{saved}");
+    assert!(saved.contains("language = \"zh\""), "{saved}");
+}

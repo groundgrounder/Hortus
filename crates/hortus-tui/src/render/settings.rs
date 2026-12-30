@@ -107,11 +107,14 @@ pub(super) fn render_settings_dialog(
     let palette = &ws.palette;
     let lang = ws.lang;
     let desired_h = match ws.settings.tab {
+        SettingsTab::Appearance => 16u16,
         SettingsTab::Agent => 17u16,
-        SettingsTab::Appearance | SettingsTab::Editor => 15u16,
+        SettingsTab::Editor => 15u16,
     };
     let w = area.width.saturating_sub(6).clamp(52, 82);
-    let h = desired_h.min(area.height.saturating_sub(4).max(14));
+    let h = desired_h
+        .min(area.height.saturating_sub(2).max(15))
+        .min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
     let rect = Rect::new(x, y, w, h);
@@ -242,7 +245,7 @@ pub(super) fn render_settings_dialog(
 
             ctx.label(
                 buf,
-                body_y + 6,
+                body_y + 5,
                 tr(lang, Key::SettingsLabelCustomTheme),
                 sel == 2,
             );
@@ -254,7 +257,7 @@ pub(super) fn render_settings_dialog(
             let pex = put_str(
                 buf,
                 ctx.ctrl_x,
-                body_y + 6,
+                body_y + 5,
                 ctx.right_lim.saturating_sub(14),
                 &path_display,
                 ctx.secondary,
@@ -263,26 +266,26 @@ pub(super) fn render_settings_dialog(
             let ae = put_str(
                 buf,
                 ax,
-                body_y + 6,
+                body_y + 5,
                 ctx.right_lim,
                 tr(lang, Key::SettingsCustomizeAction),
                 ctx.link,
             );
             overlay.settings_controls.push((
-                Rect::new(ax, body_y + 6, ae.saturating_sub(ax), 1),
+                Rect::new(ax, body_y + 5, ae.saturating_sub(ax), 1),
                 SettingsClick::OpenCustomTheme,
             ));
 
             ctx.label(
                 buf,
-                body_y + 8,
+                body_y + 7,
                 tr(lang, Key::SettingsLabelLanguage),
                 sel == 3,
             );
             ctx.radio_row(
                 buf,
                 overlay,
-                body_y + 8,
+                body_y + 7,
                 &[
                     (
                         ws.lang == Lang::En,
