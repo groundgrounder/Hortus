@@ -286,20 +286,9 @@ pub fn handle_workspace_key(
     if ws.keymap == Keymap::Vim {
         if ws.vim.prompt.is_none()
             && key.code == KeyCode::Enter
-            && (ws.active_session().mode == Mode::Read || alt)
+            && try_activate_center_enter(ws, layout, alt)
         {
-            let byte_off = ws.active_session().byte_offset_of_cursor();
-            if ws.follow_wikilink_at(byte_off) {
-                return false;
-            }
-            if ws.active_session().mode == Mode::Read
-                && let Some(diag_idx) =
-                    layout.diagram_index_at_line(ws.active_session().cursor.line)
-                && let Some(block) = layout.diagrams.get(diag_idx)
-            {
-                ws.open_diagram_viewer(diag_idx, block.source.clone());
-                return false;
-            }
+            return false;
         }
         let quit = handle_vim_key(
             key,
@@ -317,20 +306,8 @@ pub fn handle_workspace_key(
         return quit;
     }
 
-    if key.code == KeyCode::Enter {
-        if ws.active_session().mode == Mode::Read || alt {
-            let byte_off = ws.active_session().byte_offset_of_cursor();
-            if ws.follow_wikilink_at(byte_off) {
-                return false;
-            }
-        }
-        if ws.active_session().mode == Mode::Read
-            && let Some(diag_idx) = layout.diagram_index_at_line(ws.active_session().cursor.line)
-            && let Some(block) = layout.diagrams.get(diag_idx)
-        {
-            ws.open_diagram_viewer(diag_idx, block.source.clone());
-            return false;
-        }
+    if key.code == KeyCode::Enter && try_activate_center_enter(ws, layout, alt) {
+        return false;
     }
     if key.code == KeyCode::Esc && ws.narrow_overlay_pane.is_some() {
         ws.narrow_overlay_pane = None;
@@ -342,6 +319,76 @@ pub fn handle_workspace_key(
         ws.pending_close_tab = None;
     }
     false
+}
+
+fn try_activate_center_enter(ws: &mut Workspace, layout: &VisualLayout, alt: bool) -> bool {
+    if ws.active_session().mode == Mode::Read || alt {
+        let byte_off = ws.active_session().byte_offset_of_cursor();
+        if ws.follow_wikilink_at(byte_off) {
+            return true;
+        }
+    }
+    if ws.active_session().mode == Mode::Read
+        && let Some(diag_idx) = layout.diagram_index_at_line(ws.active_session().cursor.line)
+        && let Some(block) = layout.diagrams.get(diag_idx)
+    {
+        ws.open_diagram_viewer(diag_idx, block.source.clone());
+        return true;
+    }
+    false
+}
+
+pub(crate) fn activate_left_rail_item(ws: &mut Workspace, idx: usize) {
+    match ws.left_tab {
+        LeftTab::Files => {
+            if let Some(rel) = ws.filtered_files().get(idx).cloned() {
+                let _ = ws.open_note_tab(&rel, None);
+            }
+        }
+        LeftTab::Search => {
+            if let Some(hit) = ws.search_hits.get(idx).cloned() {
+                let _ = ws.open_note_tab(&hit.path, Some(hit.line));
+            }
+        }
+        LeftTab::Tags => {
+            if let Some(tag) = ws.tags().get(idx) {
+                let t = tag.tag.clone();
+                ws.toggle_tag_filter(&t);
+            }
+        }
+    }
+}
+
+pub(crate) fn activate_right_rail_item(ws: &mut Workspace, idx: usize, from_keyboard: bool) {
+    match ws.right_tab {
+        RightTab::Outline => {
+            if let Some(item) = ws.outline_items().get(idx) {
+                let target_line = item.line;
+                let title = item.title.clone();
+                let session = ws.active_session_mut();
+                session.cursor = SourcePos {
+                    line: target_line,
+                    byte_col: 0,
+                };
+                session.preferred_col = None;
+                session.pending_scroll_to_cursor = true;
+                ws.focus = FocusPane::Center;
+                if from_keyboard {
+                    ws.narrow_overlay_pane = None;
+                    ws.toast = Some(format!("{} {title}", tr(ws.lang, Key::StatusJumpedHeading)));
+                }
+            }
+        }
+        RightTab::Backlinks => {
+            if let Some(item) = ws.backlinks().get(idx).cloned() {
+                let _ = ws.open_note_tab(&item.source, Some(item.line));
+            }
+        }
+        RightTab::Changes if from_keyboard => {
+            ws.restore_change(idx);
+        }
+        RightTab::Changes | RightTab::Agent => {}
+    }
 }
 
 fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace) {
@@ -359,24 +406,7 @@ fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace) {
             ws.focus = FocusPane::Center;
             ws.narrow_overlay_pane = None;
         }
-        KeyCode::Enter => match ws.left_tab {
-            LeftTab::Files => {
-                if let Some(rel) = ws.filtered_files().get(ws.left_selected).cloned() {
-                    let _ = ws.open_note_tab(&rel, None);
-                }
-            }
-            LeftTab::Search => {
-                if let Some(hit) = ws.search_hits.get(ws.left_selected).cloned() {
-                    let _ = ws.open_note_tab(&hit.path, Some(hit.line));
-                }
-            }
-            LeftTab::Tags => {
-                if let Some(tag) = ws.tags().get(ws.left_selected) {
-                    let t = tag.tag.clone();
-                    ws.toggle_tag_filter(&t);
-                }
-            }
-        },
+        KeyCode::Enter => activate_left_rail_item(ws, ws.left_selected),
         _ if ws.left_tab == LeftTab::Search
             && ws.search_query.handle_key(key) == InputAction::Changed =>
         {
@@ -407,33 +437,7 @@ fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace) {
             };
             SelectableList::move_down(&mut ws.right_selected, len);
         }
-        KeyCode::Enter => match ws.right_tab {
-            RightTab::Outline => {
-                if let Some(item) = ws.outline_items().get(ws.right_selected) {
-                    let target_line = item.line;
-                    let title = item.title.clone();
-                    let session = ws.active_session_mut();
-                    session.cursor = SourcePos {
-                        line: target_line,
-                        byte_col: 0,
-                    };
-                    session.preferred_col = None;
-                    session.pending_scroll_to_cursor = true;
-                    ws.focus = FocusPane::Center;
-                    ws.narrow_overlay_pane = None;
-                    ws.toast = Some(format!("{} {title}", tr(ws.lang, Key::StatusJumpedHeading)));
-                }
-            }
-            RightTab::Backlinks => {
-                if let Some(item) = ws.backlinks().get(ws.right_selected).cloned() {
-                    let _ = ws.open_note_tab(&item.source, Some(item.line));
-                }
-            }
-            RightTab::Changes => {
-                ws.restore_change(ws.right_selected);
-            }
-            RightTab::Agent => {}
-        },
+        KeyCode::Enter => activate_right_rail_item(ws, ws.right_selected, true),
         KeyCode::Char('r') if ws.right_tab == RightTab::Changes => {
             ws.restore_change(ws.right_selected);
         }

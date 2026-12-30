@@ -6,8 +6,7 @@
 
 use crate::doc::session::DocSession;
 use crate::i18n::{Key, tr};
-use crate::workspace::index::scan_folder_and_index;
-use crate::workspace::{BufferTab, TabKind, Workspace, WorkspaceScope};
+use crate::workspace::{BufferTab, TabKind, Workspace};
 use hortus_config::Store;
 use hortus_history::HistoryStore;
 use hortus_history::review::{ChangeKind, ReviewEntry};
@@ -173,25 +172,14 @@ impl Workspace {
 
     fn sync_after_restore(
         &mut self,
-        root: &Path,
+        _root: &Path,
         rel_after: &str,
         rel_before: Option<&str>,
         change: ChangeKind,
     ) -> bool {
-        let Ok((scanned_root, files, search_index, knowledge_index)) = scan_folder_and_index(root)
-        else {
+        let Some(scanned_root) = self.rescan_folder_after_disk_change() else {
             return false;
         };
-        if let WorkspaceScope::Folder {
-            root: scope_root,
-            files: scope_files,
-        } = &mut self.scope
-        {
-            *scope_root = scanned_root.clone();
-            *scope_files = files.clone();
-        }
-        self.search_index = search_index;
-        self.knowledge_index = knowledge_index;
 
         let mut reload_failed = false;
         if change == ChangeKind::Added {
@@ -208,7 +196,7 @@ impl Workspace {
                 let mode = self.default_note_mode();
                 let id = self.next_tab_id;
                 self.next_tab_id += 1;
-                let tab = if let Some(first) = files.first().cloned() {
+                let tab = if let Some(first) = self.folder_files().first().cloned() {
                     match DocSession::open_folder_file(&scanned_root, &first, mode) {
                         Ok(session) => BufferTab {
                             id,

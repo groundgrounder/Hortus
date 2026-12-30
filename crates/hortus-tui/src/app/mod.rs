@@ -23,7 +23,9 @@ use crate::render::{
     workspace_geometry,
 };
 use crate::tty::frame_writer::Osc66Payload;
-use crate::tty::{CellMetrics, FrameCommit, FrameWriter, ImageRegistry, ProtoArg, TerminalGuard};
+use crate::tty::{
+    CellMetrics, FrameCommit, FrameWriter, ImageRegistry, Proto, ProtoArg, TerminalGuard,
+};
 use crate::workspace::{
     AgentField, CliOpenOptions, FocusPane, Keymap, LeftTab, RightTab, Workspace, WorkspaceEnv,
 };
@@ -322,6 +324,40 @@ pub fn apply_paste_event(ws: &mut Workspace, pasted: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn build_session_layout(
+    session: &mut DocSession,
+    proto: Proto,
+    lang: Lang,
+    osc66_heading_scale: bool,
+    palette: &crate::theme::Palette,
+    cell_metrics: CellMetrics,
+    image_registry: &mut ImageRegistry,
+    rasterizer: &mut Rasterizer,
+    content_width: usize,
+) -> VisualLayout {
+    let parsed = session.ensure_parsed_mut();
+    build_visual_layout(LayoutParams {
+        text: &parsed.text,
+        mode: session.mode,
+        proto,
+        lang,
+        cursor: session.cursor,
+        kind: session.kind,
+        syntax_lang: session.syntax_lang.as_deref(),
+        active_table_cell: session.active_table_cell,
+        pending_table_space: session.pending_table_space,
+        content_width,
+        collapsed_drawer: session.collapsed_drawer,
+        osc66_heading_scale,
+        cell_metrics,
+        image_registry,
+        palette,
+        rasterizer,
+        parsed: Some(&parsed),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn build_workspace_layout(
     ws: &mut Workspace,
     rasterizer: &mut Rasterizer,
@@ -335,30 +371,22 @@ pub fn build_workspace_layout(
     let osc66 = ws.osc66_enabled;
     let palette = ws.palette.clone();
     let session = ws.active_session_mut();
-    let text = session.text();
-    let layout = build_visual_layout(LayoutParams {
-        text: &text,
-        mode: session.mode,
+    let layout = build_session_layout(
+        session,
         proto,
         lang,
-        cursor: session.cursor,
-        is_mmd: session.is_mmd,
-        syntax_lang: session.syntax_lang.as_deref(),
-        active_table_cell: session.active_table_cell,
-        pending_table_space: session.pending_table_space,
-        content_width,
-        collapsed_drawer: session.collapsed_drawer,
-        osc66_heading_scale: osc66,
+        osc66,
+        &palette,
         cell_metrics,
         image_registry,
-        palette: &palette,
         rasterizer,
-    });
+        content_width,
+    );
     sync_scroll_for_mode(&layout, session, viewport_rows);
     layout
 }
 
-pub(super) fn sync_scroll_for_mode(
+pub(crate) fn sync_scroll_for_mode(
     layout: &VisualLayout,
     session: &mut DocSession,
     viewport_rows: usize,

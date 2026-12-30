@@ -7,7 +7,10 @@
 use crate::i18n::{Key, tr};
 use crate::render::RenderOverlay;
 use crate::render::agent_rail::render_agent_rail;
-use crate::ui::{SelectableList, display_width, fill_band, fill_rect, put_str};
+use crate::ui::{
+    SelectableList, SingleLineInputView, display_width, fill_band, fill_rect, put_str,
+    render_single_line_input,
+};
 use crate::workspace::{DiffPreviewKind, FocusPane, LeftTab, RightTab, TabKind, Workspace};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
@@ -142,28 +145,24 @@ pub(super) fn render_left_rail(
                 muted
             };
             let gx = put_str(buf, rect.x + 2, prompt_y, right_lim, "/ ", glyph_st);
-            let avail_w = right_lim.saturating_sub(gx).max(1) as usize;
-            if ws.search_query.is_empty() {
-                put_str(
-                    buf,
-                    gx,
-                    prompt_y,
-                    right_lim,
-                    tr(ws.lang, Key::SearchPlaceholder),
-                    muted,
-                );
-                if focused && !modal_open {
-                    overlay.cursor_screen = Some((gx.min(right_lim.saturating_sub(1)), prompt_y));
-                }
-            } else {
-                let (vis, caret_col) = ws.search_query.viewport(avail_w, false);
-                put_str(buf, gx, prompt_y, right_lim, &vis, primary);
-                if focused && !modal_open {
-                    let cx = gx
-                        .saturating_add(caret_col as u16)
-                        .min(right_lim.saturating_sub(1));
-                    overlay.cursor_screen = Some((cx, prompt_y));
-                }
+            let avail_w = right_lim.saturating_sub(gx);
+            if let Some(cursor) = render_single_line_input(
+                buf,
+                SingleLineInputView {
+                    x: gx,
+                    y: prompt_y,
+                    width: avail_w,
+                    input: &ws.search_query,
+                    placeholder: tr(ws.lang, Key::SearchPlaceholder),
+                    masked: false,
+                    show_cursor: focused && !modal_open,
+                    text_style: primary,
+                    placeholder_style: muted,
+                    rule_color: None,
+                    bg,
+                },
+            ) {
+                overlay.cursor_screen = Some(cursor);
             }
             if ws.search_hits.is_empty() {
                 if !ws.search_query.as_str().trim().is_empty() {

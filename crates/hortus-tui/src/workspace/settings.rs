@@ -88,7 +88,6 @@ pub struct SettingsState {
     pub base_url_draft: SingleLineInput,
     pub api_key_draft: SingleLineInput,
     pub feedback: Option<String>,
-    pub last_copied_mcp: Option<String>,
     pub next_conn_test_gen: u64,
     pub pending_conn_test: Option<PendingConnTest>,
 }
@@ -106,7 +105,6 @@ impl Default for SettingsState {
             base_url_draft: SingleLineInput::default(),
             api_key_draft: SingleLineInput::default(),
             feedback: None,
-            last_copied_mcp: None,
             next_conn_test_gen: 0,
             pending_conn_test: None,
         }
@@ -190,19 +188,7 @@ impl Workspace {
     }
 
     pub fn reload_settings_profiles(&mut self) {
-        let saved_api = self
-            .config_store
-            .as_ref()
-            .and_then(|s| s.api_agent_profiles().ok())
-            .unwrap_or_default();
-        let editable = self
-            .config_store
-            .as_ref()
-            .and_then(|s| s.editable_config().ok());
-        let saved_default = editable
-            .as_ref()
-            .and_then(|c| c.agent_default_profile.clone());
-        let saved_cli = editable.map(|c| c.agent_profiles).unwrap_or_default();
+        let (saved_api, saved_cli, saved_default) = self.read_agent_profiles_from_config();
 
         let mut profiles = Vec::new();
         for (preset_id, name_key, default_fmt) in [
@@ -600,7 +586,6 @@ impl Workspace {
     }
 
     pub fn copy_mcp_config(&mut self) {
-        self.settings.last_copied_mcp = Some(MCP_SNIPPET.to_owned());
         self.pending_clipboard_osc52 = Some(MCP_SNIPPET.to_owned());
         self.settings.feedback = Some(tr(self.lang, Key::SettingsMcpCopied).to_owned());
     }

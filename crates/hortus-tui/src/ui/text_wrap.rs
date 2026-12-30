@@ -73,23 +73,6 @@ pub fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
     out
 }
 
-pub fn tail_fit(text: &str, max_width: usize) -> &str {
-    if display_width(text) <= max_width {
-        return text;
-    }
-    let mut acc = 0usize;
-    let mut byte_idx = text.len();
-    for (idx, g) in text.grapheme_indices(true).rev() {
-        let gw = grapheme_width(g);
-        if acc + gw > max_width {
-            break;
-        }
-        acc += gw;
-        byte_idx = idx;
-    }
-    &text[byte_idx..]
-}
-
 /// Returns `(visible_slice, cursor_col_within_viewport)` keeping `cursor_byte` inside `max_width`.
 pub fn window_slice(text: &str, cursor_byte: usize, max_width: usize) -> (&str, usize) {
     let limit = max_width.max(1);

@@ -17,7 +17,9 @@ use crate::graphics::{RasterImage, Rasterizer};
 use crate::i18n::{Key, Lang, tr};
 use crate::theme::Palette;
 use crate::tty::{CellMetrics, CursorShape, FrameImageRef, ImageRegistry, PLACEHOLDER_CHAR, Proto};
-use crate::ui::{display_width, fill_band, fill_rect, put_str};
+use crate::ui::{
+    SingleLineInputView, display_width, fill_band, fill_rect, put_str, render_single_line_input,
+};
 use crate::workspace::{FocusPane, Keymap, LeftTab, RightTab, SettingsTab, Workspace};
 use document::render_document_stream;
 use overlays::{render_diagram_viewer, render_quick_open};
@@ -567,17 +569,23 @@ fn render_statusline_workspace(
                 .bg(bar_bg)
                 .add_modifier(Modifier::BOLD),
         );
-        let input_max = left_limit.saturating_sub(px) as usize;
-        if input_max > 0 {
-            let (vis, caret_col) = prompt.input.viewport(input_max, false);
-            put_str(buf, px, y, left_limit, &vis, bar_fg);
-            let cx = px
-                .saturating_add(caret_col as u16)
-                .min(left_limit.saturating_sub(1));
-            overlay.cursor_screen = Some((cx, y));
-        } else {
-            overlay.cursor_screen = Some((px.min(rect.right().saturating_sub(1)), y));
-        }
+        let input_max = left_limit.saturating_sub(px);
+        overlay.cursor_screen = render_single_line_input(
+            buf,
+            SingleLineInputView {
+                x: px,
+                y,
+                width: input_max,
+                input: &prompt.input,
+                placeholder: "",
+                masked: false,
+                show_cursor: true,
+                text_style: bar_fg,
+                placeholder_style: bar_muted,
+                rule_color: None,
+                bg: bar_bg,
+            },
+        );
     } else {
         let mode_label = match session.mode {
             Mode::Read => tr(ws.lang, Key::ModeRead),

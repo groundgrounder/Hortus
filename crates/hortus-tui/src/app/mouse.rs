@@ -4,14 +4,14 @@
 
 //! Mouse hit testing for overlays, rails, Agent controls, and viewport scrolling.
 
-use crate::app::keys::cancel_settings_edit;
+use crate::app::keys::{activate_left_rail_item, activate_right_rail_item, cancel_settings_edit};
+use crate::doc::Mode;
 use crate::doc::layout::{VisualLayout, VisualPos};
-use crate::doc::{Mode, SourcePos};
 use crate::i18n::{Key, tr};
 use crate::render::{DiagramViewerClick, RenderOverlay, SettingsClick};
 use crate::workspace::agent::{AgentPicker, EffortLevel};
 use crate::workspace::{
-    AgentField, FocusPane, LeftTab, RightTab, SettingsTab, Workspace, current_family_variant,
+    AgentField, FocusPane, RightTab, SettingsTab, Workspace, current_family_variant,
 };
 use crossterm::event::{MouseEvent, MouseEventKind};
 use ratatui_core::layout::Rect;
@@ -117,24 +117,7 @@ pub fn handle_workspace_mouse(
             if contains(rect) {
                 ws.left_selected = idx;
                 ws.focus = FocusPane::Left;
-                match ws.left_tab {
-                    LeftTab::Files => {
-                        if let Some(rel) = ws.filtered_files().get(idx).cloned() {
-                            let _ = ws.open_note_tab(&rel, None);
-                        }
-                    }
-                    LeftTab::Search => {
-                        if let Some(hit) = ws.search_hits.get(idx).cloned() {
-                            let _ = ws.open_note_tab(&hit.path, Some(hit.line));
-                        }
-                    }
-                    LeftTab::Tags => {
-                        if let Some(tag) = ws.tags().get(idx) {
-                            let t = tag.tag.clone();
-                            ws.toggle_tag_filter(&t);
-                        }
-                    }
-                }
+                activate_left_rail_item(ws, idx);
                 return true;
             }
         }
@@ -226,24 +209,7 @@ pub fn handle_workspace_mouse(
             if contains(rect) {
                 ws.right_selected = idx;
                 ws.focus = FocusPane::Right;
-                match ws.right_tab {
-                    RightTab::Outline => {
-                        if let Some(item) = ws.outline_items().get(idx) {
-                            let line = item.line;
-                            let session = ws.active_session_mut();
-                            session.cursor = SourcePos { line, byte_col: 0 };
-                            session.preferred_col = None;
-                            session.pending_scroll_to_cursor = true;
-                            ws.focus = FocusPane::Center;
-                        }
-                    }
-                    RightTab::Backlinks => {
-                        if let Some(bl) = ws.backlinks().get(idx).cloned() {
-                            let _ = ws.open_note_tab(&bl.source, Some(bl.line));
-                        }
-                    }
-                    _ => {}
-                }
+                activate_right_rail_item(ws, idx, false);
                 return true;
             }
         }

@@ -30,6 +30,10 @@ L(\\theta) = \\sum_{i=1}^{n} w_i
 $$
 ";
 
+fn row_plain_text(row: &VisualRow) -> String {
+    row.spans.iter().map(|s| s.text.as_str()).collect()
+}
+
 fn build(text: &str, mode: Mode, proto: Proto, cursor: SourcePos, width: usize) -> VisualLayout {
     let mut raster = Rasterizer::new();
     let mut registry = ImageRegistry::default();
@@ -39,7 +43,7 @@ fn build(text: &str, mode: Mode, proto: Proto, cursor: SourcePos, width: usize) 
         proto,
         lang: Lang::Zh,
         cursor,
-        is_mmd: false,
+        kind: DocumentKind::Markdown,
         syntax_lang: None,
         active_table_cell: None,
         pending_table_space: None,
@@ -50,6 +54,7 @@ fn build(text: &str, mode: Mode, proto: Proto, cursor: SourcePos, width: usize) 
         image_registry: &mut registry,
         palette: &CATPPUCCIN_MOCHA,
         rasterizer: &mut raster,
+        parsed: None,
     })
 }
 
@@ -67,7 +72,7 @@ fn conceal_and_reveal_toggle_and_round_trip_every_grapheme() {
         },
         60,
     );
-    let rendered9 = concealed.rows[concealed.line_to_first_vrow[line_idx]].plain_text();
+    let rendered9 = row_plain_text(&concealed.rows[concealed.line_to_first_vrow[line_idx]]);
     for marker in ["**", "[[", "]]", "`", "$"] {
         assert!(!rendered9.contains(marker), "marker leaked: {rendered9}");
     }
@@ -88,7 +93,7 @@ fn conceal_and_reveal_toggle_and_round_trip_every_grapheme() {
     let rev_text: String = rev.rows[rev.line_to_first_vrow[line_idx]..]
         .iter()
         .take_while(|r| r.source_line == Some(line_idx))
-        .map(VisualRow::plain_text)
+        .map(row_plain_text)
         .collect();
     for raw in ["**加粗重点**", "`inline_code`", "[[目标文档]]", "$x^2 + 1$"] {
         assert!(rev_text.contains(raw));

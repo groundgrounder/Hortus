@@ -6,8 +6,7 @@
 
 use crate::i18n::{Key, tr};
 use crate::tty::{FrameWriter, TerminalGuard};
-use crate::workspace::index::scan_folder_and_index;
-use crate::workspace::{TabKind, Workspace, WorkspaceScope};
+use crate::workspace::{TabKind, Workspace};
 use ratatui_core::layout::Rect;
 use std::ffi::OsStr;
 use std::fs;
@@ -157,20 +156,7 @@ impl Workspace {
         self.pending_quit_confirm = None;
 
         if self.is_folder() {
-            if let Some(root) = self.folder_root().map(Path::to_path_buf)
-                && let Ok((scanned_root, files, search_index, knowledge_index)) =
-                    scan_folder_and_index(&root)
-                && let WorkspaceScope::Folder {
-                    root: scope_root,
-                    files: scope_files,
-                } = &mut self.scope
-            {
-                *scope_root = scanned_root;
-                *scope_files = files;
-                self.search_index = search_index;
-                self.knowledge_index = knowledge_index;
-            }
-            self.update_search_hits();
+            let _ = self.rescan_folder_after_disk_change();
             self.refresh_changes();
             self.rebuild_quick_open_entries();
         }

@@ -337,27 +337,6 @@ impl Workspace {
         )
     }
 
-    pub fn open_with_cli_lang(
-        target: &Path,
-        mode: Option<Mode>,
-        proto_arg: Option<ProtoArg>,
-        theme: Option<String>,
-        cli_lang_override: Option<Lang>,
-        env: WorkspaceEnv,
-    ) -> io::Result<Self> {
-        Self::open_with_params(
-            target,
-            ResolvedOpenOptions {
-                mode,
-                proto_arg,
-                theme,
-                cli_lang_override,
-                cli_keymap_override: None,
-            },
-            env,
-        )
-    }
-
     pub fn open_with_cli_options(
         target: &Path,
         opts: CliOpenOptions,

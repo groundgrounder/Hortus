@@ -7,7 +7,7 @@
 use crate::doc::session::DocSession;
 use crate::doc::{Mode, SaveError, SourcePos};
 use crate::i18n::{Key, tr};
-use crate::theme::{custom_theme_toml_for_palette, resolve_theme, resolve_theme_from_config};
+use crate::theme::{custom_theme_toml_for_palette, resolve_theme_from_config};
 use crate::workspace::history::init_history_session;
 use crate::workspace::index::{scan_folder_and_index, upsert_indexes};
 use crate::workspace::{
@@ -299,7 +299,11 @@ impl Workspace {
             self.keymap = next_keymap;
             self.vim.reset_for_keymap(next_keymap);
         }
-        let resolved = resolve_theme(self.cli_theme_override.as_deref(), Some(dir));
+        let resolved = resolve_theme_from_config(
+            self.cli_theme_override.as_deref(),
+            self.tui_config.theme.as_deref(),
+            Some(dir),
+        );
         let warning = resolved
             .warning
             .map(|_| tr(self.lang, Key::StatusThemeWarning).to_owned());

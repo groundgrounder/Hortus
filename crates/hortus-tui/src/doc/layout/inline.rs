@@ -266,6 +266,7 @@ pub(super) fn layout_markdown_line(
                             &m.latex,
                             image.width_px,
                             image.height_px,
+                            0,
                             palette.cache_fingerprint(),
                         ));
                         let placement_id = next_placement_id_for(placements, image_id);
@@ -279,9 +280,7 @@ pub(super) fn layout_markdown_line(
                             col_start: 0,
                             cols,
                             rows: 1,
-                            inline: true,
                             image,
-                            label: m.latex.clone(),
                         });
                         idx
                     })

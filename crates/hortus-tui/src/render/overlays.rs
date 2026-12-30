@@ -10,7 +10,8 @@ use crate::render::document::write_placeholder_row_clipped;
 use crate::render::{DiagramViewerClick, RenderOverlay, VisibleSlice};
 use crate::tty::{CellMetrics, ImageAssetKey, ImageRegistry, Proto};
 use crate::ui::{
-    SelectableList, display_width, draw_hrule, fill_band, fill_rect, grapheme_width, put_str,
+    SelectableList, SingleLineInputView, display_width, fill_band, fill_rect, grapheme_width,
+    put_str, render_modal_header, render_single_line_input,
 };
 use crate::workspace::{QuickOpenEntry, Workspace};
 use ratatui_core::buffer::Buffer;
@@ -40,21 +41,17 @@ pub(super) fn render_quick_open(
     let accent = Style::default().fg(palette.accent_color()).bg(bg);
     let right_lim = rect.right() - 2;
 
-    put_str(
+    overlay.quick_open_close_trigger = render_modal_header(
         buf,
         x + 2,
         y + 1,
+        rect.width,
         right_lim,
         tr(lang, Key::QuickOpenTitle),
-        primary.add_modifier(Modifier::BOLD),
+        tr(lang, Key::CloseEscAction),
+        primary,
+        muted,
     );
-    let close_lbl = tr(lang, Key::CloseEscAction);
-    let cw = display_width(close_lbl) as u16;
-    if rect.width > cw + 6 {
-        let cx = rect.right() - cw - 2;
-        put_str(buf, cx, y + 1, right_lim, close_lbl, muted);
-        overlay.quick_open_close_trigger = Some(Rect::new(cx, y + 1, cw, 1));
-    }
 
     let prompt_y = y + 3;
     put_str(
@@ -66,26 +63,24 @@ pub(super) fn render_quick_open(
         accent.add_modifier(Modifier::BOLD),
     );
     let input_x = x + 4;
-    let input_w = right_lim.saturating_sub(input_x).max(1) as usize;
-    if ws.quick_open.query.is_empty() {
-        put_str(
-            buf,
-            input_x,
-            prompt_y,
-            right_lim,
-            tr(lang, Key::QuickOpenPlaceholder),
-            muted,
-        );
-        overlay.cursor_screen = Some((input_x.min(right_lim.saturating_sub(1)), prompt_y));
-    } else {
-        let (vis, caret_col) = ws.quick_open.query.viewport(input_w, false);
-        put_str(buf, input_x, prompt_y, right_lim, &vis, primary);
-        let cx = input_x
-            .saturating_add(caret_col as u16)
-            .min(right_lim.saturating_sub(1));
-        overlay.cursor_screen = Some((cx, prompt_y));
-    }
-    draw_hrule(
+    let input_w = right_lim.saturating_sub(input_x);
+    overlay.cursor_screen = render_single_line_input(
+        buf,
+        SingleLineInputView {
+            x: input_x,
+            y: prompt_y,
+            width: input_w,
+            input: &ws.quick_open.query,
+            placeholder: tr(lang, Key::QuickOpenPlaceholder),
+            masked: false,
+            show_cursor: true,
+            text_style: primary,
+            placeholder_style: muted,
+            rule_color: None,
+            bg,
+        },
+    );
+    crate::ui::draw_hrule(
         buf,
         x + 2,
         prompt_y + 1,
@@ -288,6 +283,7 @@ pub(super) fn render_diagram_viewer(
                     &ws.diagram_viewer.source,
                     image.width_px,
                     image.height_px,
+                    target_w.round() as u32,
                     palette.cache_fingerprint(),
                 ));
                 let placement_id = 1u32;

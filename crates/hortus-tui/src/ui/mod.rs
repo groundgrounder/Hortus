@@ -10,14 +10,56 @@ pub mod text_wrap;
 
 pub use list::SelectableList;
 pub use text_input::{InputAction, SingleLineInput};
+pub(crate) use text_input::{SingleLineInputView, render_single_line_input};
 pub use text_wrap::{
-    display_width, grapheme_width, tail_fit, truncate_with_ellipsis, window_slice, wrap_text,
+    display_width, grapheme_width, truncate_with_ellipsis, window_slice, wrap_text,
 };
 
 use ratatui_core::buffer::{Buffer, CellDiffOption};
 use ratatui_core::layout::Rect;
-use ratatui_core::style::{Color, Style};
+use ratatui_core::style::{Color, Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
+
+pub(crate) fn render_modal_close_action(
+    buf: &mut Buffer,
+    rect_width: u16,
+    right_lim: u16,
+    y: u16,
+    close_label: &str,
+    min_spare_cols: u16,
+    style: Style,
+) -> Option<Rect> {
+    let cw = display_width(close_label) as u16;
+    if rect_width <= cw + min_spare_cols {
+        return None;
+    }
+    let cx = right_lim.saturating_sub(cw);
+    put_str(buf, cx, y, right_lim, close_label, style);
+    Some(Rect::new(cx, y, cw, 1))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_modal_header(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    rect_width: u16,
+    right_lim: u16,
+    title: &str,
+    close_label: &str,
+    title_style: Style,
+    close_style: Style,
+) -> Option<Rect> {
+    put_str(
+        buf,
+        x,
+        y,
+        right_lim,
+        title,
+        title_style.add_modifier(Modifier::BOLD),
+    );
+    render_modal_close_action(buf, rect_width, right_lim, y, close_label, 6, close_style)
+}
 
 pub(crate) fn fill_rect(buf: &mut Buffer, rect: Rect, bg: Color) {
     let style = Style::default().bg(bg);

@@ -14,8 +14,8 @@ use crate::workspace::agent::{
     build_model_options, canonical_api_profile_name, cycle_permission_mode, is_local_http_endpoint,
     localized_api_error, localized_runtime_error, merge_configured_profiles, permission_label_key,
 };
-use crate::workspace::index::{scan_folder_and_index, upsert_indexes};
-use crate::workspace::{SettingsTab, TabKind, Workspace, WorkspaceScope};
+use crate::workspace::index::upsert_indexes;
+use crate::workspace::{SettingsTab, TabKind, Workspace};
 use hortus_agent::api::{ApiCancellation, ApiError, ApiSessionConfig};
 use hortus_agent::{ApprovalDecision, PermissionMode, TurnInput};
 use hortus_config::{AgentProfile, ApiAgentProfile};
@@ -77,20 +77,23 @@ impl Workspace {
         self.agent.model_options = options;
     }
 
-    pub(crate) fn sync_agent_profiles_from_config(&mut self) {
-        let saved_api = self
-            .config_store
-            .as_ref()
-            .and_then(|s| s.api_agent_profiles().ok())
-            .unwrap_or_default();
-        let editable = self
-            .config_store
-            .as_ref()
-            .and_then(|s| s.editable_config().ok());
+    pub(crate) fn read_agent_profiles_from_config(
+        &self,
+    ) -> (Vec<ApiAgentProfile>, Vec<AgentProfile>, Option<String>) {
+        let Some(store) = self.config_store.as_ref() else {
+            return (Vec::new(), Vec::new(), None);
+        };
+        let saved_api = store.api_agent_profiles().unwrap_or_default();
+        let editable = store.editable_config().ok();
         let saved_default = editable
             .as_ref()
             .and_then(|c| c.agent_default_profile.clone());
         let saved_cli = editable.map(|c| c.agent_profiles).unwrap_or_default();
+        (saved_api, saved_cli, saved_default)
+    }
+
+    pub(crate) fn sync_agent_profiles_from_config(&mut self) {
+        let (saved_api, saved_cli, saved_default) = self.read_agent_profiles_from_config();
         self.refresh_agent_catalog_from(saved_api, saved_cli, saved_default);
     }
 
@@ -776,23 +779,9 @@ impl Workspace {
     }
 
     pub fn sync_after_agent_fs_change(&mut self) {
-        let Some(root) = self.folder_root().map(Path::to_path_buf) else {
+        let Some(scanned_root) = self.rescan_folder_after_disk_change() else {
             return;
         };
-        let Ok((scanned_root, files, search_index, knowledge_index)) = scan_folder_and_index(&root)
-        else {
-            return;
-        };
-        if let WorkspaceScope::Folder {
-            root: scope_root,
-            files: scope_files,
-        } = &mut self.scope
-        {
-            *scope_root = scanned_root.clone();
-            *scope_files = files;
-        }
-        self.search_index = search_index;
-        self.knowledge_index = knowledge_index;
 
         let mut dirty_disk_updated = false;
         for tab in &mut self.tabs {

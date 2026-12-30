@@ -4,8 +4,9 @@
 
 //! Center document keyboard editing, drawer toggle/reopen, and anchor-preserving mode switch.
 
-use crate::app::sync_scroll_for_mode;
-use crate::doc::layout::{LayoutParams, VisualLayout, build_visual_layout, preserve_anchor_scroll};
+use crate::app::{build_session_layout, sync_scroll_for_mode};
+use crate::doc::layout::{VisualLayout, preserve_anchor_scroll};
+use crate::doc::session::DocSession;
 use crate::doc::{DrawerId, Mode, SourcePos, WrapAffinity};
 use crate::graphics::Rasterizer;
 use crate::tty::{CellMetrics, ImageRegistry};
@@ -27,6 +28,25 @@ fn drawer_containing_line(layout: &VisualLayout, line: usize) -> Option<DrawerId
         return Some(DrawerId::Frontmatter);
     }
     None
+}
+
+pub(crate) fn move_vertical_doc(session: &mut DocSession, layout: &VisualLayout, delta: isize) {
+    session.free_scroll = false;
+    session.break_undo_group();
+    if delta.abs() == 1 && session.move_table_vertical(delta) {
+        return;
+    }
+    session.active_table_cell = None;
+    session.pending_table_space = None;
+    let prev_drawer = drawer_containing_line(layout, session.cursor.line);
+    let mut pref = session.preferred_col;
+    let mut aff = session.cursor_affinity;
+    session.cursor = layout.move_vertical_with_affinity(session.cursor, &mut aff, delta, &mut pref);
+    session.cursor_affinity = aff;
+    session.preferred_col = pref;
+    if drawer_containing_line(layout, session.cursor.line) != prev_drawer {
+        session.collapsed_drawer = None;
+    }
 }
 
 pub(super) fn handle_document_key(
@@ -60,95 +80,43 @@ pub(super) fn handle_document_key(
                 }
             }
             KeyCode::Up => {
-                session.free_scroll = false;
-                session.break_undo_group();
                 if session.mode == Mode::Read {
+                    session.free_scroll = false;
+                    session.break_undo_group();
                     session.scroll_row = session.scroll_row.saturating_sub(1);
-                } else if !session.move_table_vertical(-1) {
-                    session.active_table_cell = None;
-                    session.pending_table_space = None;
-                    let prev_drawer = drawer_containing_line(layout, session.cursor.line);
-                    let mut pref = session.preferred_col;
-                    let mut aff = session.cursor_affinity;
-                    session.cursor =
-                        layout.move_vertical_with_affinity(session.cursor, &mut aff, -1, &mut pref);
-                    session.cursor_affinity = aff;
-                    session.preferred_col = pref;
-                    if drawer_containing_line(layout, session.cursor.line) != prev_drawer {
-                        session.collapsed_drawer = None;
-                    }
+                } else {
+                    move_vertical_doc(session, layout, -1);
                 }
             }
             KeyCode::Down => {
-                session.free_scroll = false;
-                session.break_undo_group();
                 if session.mode == Mode::Read {
+                    session.free_scroll = false;
+                    session.break_undo_group();
                     let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
                     session.scroll_row = (session.scroll_row + 1).min(max_scroll);
-                } else if !session.move_table_vertical(1) {
-                    session.active_table_cell = None;
-                    session.pending_table_space = None;
-                    let prev_drawer = drawer_containing_line(layout, session.cursor.line);
-                    let mut pref = session.preferred_col;
-                    let mut aff = session.cursor_affinity;
-                    session.cursor =
-                        layout.move_vertical_with_affinity(session.cursor, &mut aff, 1, &mut pref);
-                    session.cursor_affinity = aff;
-                    session.preferred_col = pref;
-                    if drawer_containing_line(layout, session.cursor.line) != prev_drawer {
-                        session.collapsed_drawer = None;
-                    }
+                } else {
+                    move_vertical_doc(session, layout, 1);
                 }
             }
             KeyCode::PageUp => {
-                session.free_scroll = false;
-                session.break_undo_group();
                 let step = viewport_rows.saturating_sub(2).max(1) as isize;
                 if session.mode == Mode::Read {
+                    session.free_scroll = false;
+                    session.break_undo_group();
                     session.scroll_row = session.scroll_row.saturating_sub(step as usize);
                 } else {
-                    session.active_table_cell = None;
-                    session.pending_table_space = None;
-                    let prev_drawer = drawer_containing_line(layout, session.cursor.line);
-                    let mut pref = session.preferred_col;
-                    let mut aff = session.cursor_affinity;
-                    session.cursor = layout.move_vertical_with_affinity(
-                        session.cursor,
-                        &mut aff,
-                        -step,
-                        &mut pref,
-                    );
-                    session.cursor_affinity = aff;
-                    session.preferred_col = pref;
-                    if drawer_containing_line(layout, session.cursor.line) != prev_drawer {
-                        session.collapsed_drawer = None;
-                    }
+                    move_vertical_doc(session, layout, -step);
                 }
             }
             KeyCode::PageDown => {
-                session.free_scroll = false;
-                session.break_undo_group();
                 let step = viewport_rows.saturating_sub(2).max(1) as isize;
                 if session.mode == Mode::Read {
+                    session.free_scroll = false;
+                    session.break_undo_group();
                     let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
                     session.scroll_row = (session.scroll_row + step as usize).min(max_scroll);
                 } else {
-                    session.active_table_cell = None;
-                    session.pending_table_space = None;
-                    let prev_drawer = drawer_containing_line(layout, session.cursor.line);
-                    let mut pref = session.preferred_col;
-                    let mut aff = session.cursor_affinity;
-                    session.cursor = layout.move_vertical_with_affinity(
-                        session.cursor,
-                        &mut aff,
-                        step,
-                        &mut pref,
-                    );
-                    session.cursor_affinity = aff;
-                    session.preferred_col = pref;
-                    if drawer_containing_line(layout, session.cursor.line) != prev_drawer {
-                        session.collapsed_drawer = None;
-                    }
+                    move_vertical_doc(session, layout, step);
                 }
             }
             KeyCode::Left if session.mode != Mode::Read => session.move_left(),
@@ -239,25 +207,17 @@ pub(super) fn switch_workspace_mode(
     session.pending_table_space = None;
     session.free_scroll = false;
     session.cursor_affinity = WrapAffinity::Downstream;
-    let text = session.text();
-    let new_layout = build_visual_layout(LayoutParams {
-        text: &text,
-        mode: next_mode,
+    let new_layout = build_session_layout(
+        session,
         proto,
         lang,
-        cursor: session.cursor,
-        is_mmd: session.is_mmd,
-        syntax_lang: session.syntax_lang.as_deref(),
-        active_table_cell: None,
-        pending_table_space: None,
-        content_width: content_w,
-        collapsed_drawer: None,
         osc66_heading_scale,
+        &palette,
         cell_metrics,
         image_registry,
-        palette: &palette,
         rasterizer,
-    });
+        content_w,
+    );
     session.scroll_row = preserve_anchor_scroll(
         old_layout,
         session.scroll_row,

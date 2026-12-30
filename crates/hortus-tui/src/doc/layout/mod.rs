@@ -14,6 +14,7 @@ pub use crate::ui::{display_width, grapheme_width};
 pub use blocks::code_surface_tag_reserve;
 
 use crate::doc::blocks::ScannedBlocks;
+use crate::doc::cache::ParsedDoc;
 use crate::doc::{DrawerId, Mode, PendingTableSpace, SourcePos};
 use crate::graphics::Rasterizer;
 use crate::i18n::Lang;
@@ -23,6 +24,7 @@ use blocks::{
     emit_code_surface, emit_diagram_drawer, emit_diagram_visual, emit_display_math_visual,
     emit_math_drawer, summarize_frontmatter,
 };
+use hortus_document::DocumentKind;
 use hortus_document::code_syntax::{SyntaxTokenKind, scan_code_tokens};
 use hortus_document::table_model::detect_tables_in_lines;
 use inline::{
@@ -140,10 +142,6 @@ impl VisualRow {
             in_active_line: false,
         }
     }
-
-    pub fn plain_text(&self) -> String {
-        self.spans.iter().map(|s| s.text.as_str()).collect()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -156,9 +154,7 @@ pub struct ImagePlacement {
     pub col_start: usize,
     pub cols: u16,
     pub rows: u16,
-    pub inline: bool,
     pub image: Arc<crate::graphics::RasterImage>,
-    pub label: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,8 +173,6 @@ pub struct VisualLayout {
     pub frontmatter_end: Option<usize>,
     pub foldables: Vec<FoldableBlock>,
     pub content_width: usize,
-    pub mode: Mode,
-    pub proto: Proto,
     pub active_drawer: Option<DrawerId>,
 }
 
@@ -211,7 +205,7 @@ pub struct LayoutParams<'a> {
     pub proto: Proto,
     pub lang: Lang,
     pub cursor: SourcePos,
-    pub is_mmd: bool,
+    pub kind: DocumentKind,
     pub syntax_lang: Option<&'a str>,
     pub active_table_cell: Option<(usize, usize, usize)>,
     pub pending_table_space: Option<PendingTableSpace>,
@@ -222,11 +216,14 @@ pub struct LayoutParams<'a> {
     pub image_registry: &'a mut ImageRegistry,
     pub palette: &'a Palette,
     pub rasterizer: &'a mut Rasterizer,
+    pub parsed: Option<&'a ParsedDoc>,
 }
 
 pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
-    let text = params.text;
-    let lines: Vec<&str> = text.split('\n').collect();
+    let text = params.parsed.map_or(params.text, |p| p.text.as_ref());
+    let lines: Vec<&str> = params
+        .parsed
+        .map_or_else(|| text.split('\n').collect(), ParsedDoc::lines);
     let line_count = lines.len().max(1);
     let content_width = params.content_width.max(4);
     let mut rows = Vec::new();
@@ -257,15 +254,12 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             frontmatter_end: None,
             foldables,
             content_width,
-            mode: params.mode,
-            proto: params.proto,
             active_drawer: None,
         };
     }
 
-    if params.is_mmd {
+    if params.kind == DocumentKind::Mermaid {
         let block = DiagramBlockInfo {
-            block_index: 0,
             start_line: 0,
             end_line: line_count.saturating_sub(1),
             source: text.to_owned(),
@@ -317,8 +311,6 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             frontmatter_end: None,
             foldables,
             content_width,
-            mode: params.mode,
-            proto: params.proto,
             active_drawer: show_drawer.then_some(drawer_id),
         };
     }
@@ -353,15 +345,32 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             frontmatter_end: None,
             foldables,
             content_width,
-            mode: params.mode,
-            proto: params.proto,
             active_drawer: None,
         };
     }
 
-    let scanned = ScannedBlocks::scan(text, &lines);
-    let table_excluded = scanned.table_excluded(lines.len());
-    let tables = detect_tables_in_lines(&lines, &table_excluded);
+    let owned_scanned;
+    let scanned = if let Some(p) = params.parsed
+        && p.mode == params.mode
+        && p.kind == params.kind
+    {
+        &p.scanned
+    } else {
+        owned_scanned = ScannedBlocks::scan(text, &lines);
+        &owned_scanned
+    };
+    let owned_tables;
+    let tables = if let Some(p) = params.parsed
+        && p.mode == params.mode
+        && p.kind == DocumentKind::Markdown
+        && params.kind == DocumentKind::Markdown
+    {
+        p.tables.as_slice()
+    } else {
+        let table_excluded = scanned.table_excluded(lines.len());
+        owned_tables = detect_tables_in_lines(&lines, &table_excluded);
+        owned_tables.as_slice()
+    };
 
     let mut active_drawer = None;
     let mut line_idx = 0usize;
@@ -644,13 +653,11 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
         rows,
         placements,
         line_to_first_vrow,
-        diagrams: scanned.diagrams,
-        math_blocks: scanned.display_math,
+        diagrams: scanned.diagrams.clone(),
+        math_blocks: scanned.display_math.clone(),
         frontmatter_end: scanned.frontmatter_end,
         foldables,
         content_width,
-        mode: params.mode,
-        proto: params.proto,
         active_drawer,
     }
 }

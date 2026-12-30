@@ -10,8 +10,8 @@ use crate::i18n::{
 use crate::render::RenderOverlay;
 use crate::theme::Palette;
 use crate::ui::{
-    SelectableList, display_width, draw_hrule, fill_band, put_str, truncate_with_ellipsis,
-    wrap_text,
+    SelectableList, SingleLineInputView, display_width, draw_hrule, fill_band, put_str,
+    render_single_line_input, truncate_with_ellipsis, wrap_text,
 };
 use crate::workspace::agent::{
     AgentPanelState, AgentPicker, AgentRole, EffortLevel, permission_label_key,
@@ -205,28 +205,24 @@ pub(super) fn render_agent_rail(
             "❯ ",
             accent.add_modifier(Modifier::BOLD),
         );
-        let avail_cols = right_lim.saturating_sub(gx).max(1) as usize;
-        if agent.draft.is_empty() {
-            put_str(
-                buf,
-                gx,
-                cy,
-                right_lim,
-                tr(lang, Key::AgentPromptPlaceholder),
-                muted,
-            );
-            if focused && !modal_open {
-                overlay.cursor_screen = Some((gx.min(right_lim.saturating_sub(1)), cy));
-            }
-        } else {
-            let (visible, caret_col) = agent.draft.viewport(avail_cols, false);
-            put_str(buf, gx, cy, right_lim, &visible, primary);
-            if focused && !modal_open {
-                let cx = gx
-                    .saturating_add(caret_col as u16)
-                    .min(right_lim.saturating_sub(1));
-                overlay.cursor_screen = Some((cx, cy));
-            }
+        let avail_cols = right_lim.saturating_sub(gx);
+        if let Some(cursor) = render_single_line_input(
+            buf,
+            SingleLineInputView {
+                x: gx,
+                y: cy,
+                width: avail_cols,
+                input: &agent.draft,
+                placeholder: tr(lang, Key::AgentPromptPlaceholder),
+                masked: false,
+                show_cursor: focused && !modal_open,
+                text_style: primary,
+                placeholder_style: muted,
+                rule_color: None,
+                bg,
+            },
+        ) {
+            overlay.cursor_screen = Some(cursor);
         }
         overlay.agent_input_rect = Some(Rect::new(pad_x, cy, right_lim.saturating_sub(pad_x), 1));
     }

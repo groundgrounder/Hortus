@@ -9,7 +9,10 @@ use crate::i18n::{Key, Lang, tr};
 use crate::render::{RenderOverlay, SettingsClick};
 use crate::theme::THEME_FAMILIES;
 use crate::tty::Proto;
-use crate::ui::{SingleLineInput, display_width, draw_hrule, fill_rect, put_str};
+use crate::ui::{
+    SingleLineInput, SingleLineInputView, display_width, draw_hrule, fill_rect, put_str,
+    render_modal_close_action, render_single_line_input,
+};
 use crate::workspace::{AgentField, Keymap, SettingsProfileKind, SettingsTab, Workspace};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
@@ -73,24 +76,24 @@ impl SettingsCtx {
         rule_color: Color,
         field: AgentField,
     ) {
-        let right = self.ctrl_x + width;
-        if input.is_empty() {
-            put_str(buf, self.ctrl_x, y, right, placeholder, self.muted);
-            if editing {
-                overlay.cursor_screen = Some((self.ctrl_x, y));
-            }
-        } else {
-            let (vis, caret_col) = input.viewport(width.max(1) as usize, masked);
-            put_str(buf, self.ctrl_x, y, right, &vis, self.primary);
-            if editing {
-                let cx = self
-                    .ctrl_x
-                    .saturating_add(caret_col as u16)
-                    .min(self.ctrl_x + width.saturating_sub(1));
-                overlay.cursor_screen = Some((cx, y));
-            }
+        if let Some(cursor) = render_single_line_input(
+            buf,
+            SingleLineInputView {
+                x: self.ctrl_x,
+                y,
+                width,
+                input,
+                placeholder,
+                masked,
+                show_cursor: editing,
+                text_style: self.primary,
+                placeholder_style: self.muted,
+                rule_color: Some(rule_color),
+                bg: self.bg,
+            },
+        ) {
+            overlay.cursor_screen = Some(cursor);
         }
-        draw_hrule(buf, self.ctrl_x, y + 1, width, rule_color, self.bg);
         overlay.settings_controls.push((
             Rect::new(self.ctrl_x, y, width, 1),
             SettingsClick::EditField(field),
@@ -164,13 +167,15 @@ pub(super) fn render_settings_dialog(
         }
         hx = end_x + 3;
     }
-    let done_lbl = tr(lang, Key::DoneEscAction);
-    let dw = display_width(done_lbl) as u16;
-    if rect.width > dw + 8 {
-        let dx = rect.right() - dw - 3;
-        put_str(buf, dx, head_y, rect.right() - 2, done_lbl, ctx.muted);
-        overlay.settings_close_trigger = Some(Rect::new(dx, head_y, dw, 1));
-    }
+    overlay.settings_close_trigger = render_modal_close_action(
+        buf,
+        rect.width,
+        rect.right() - 3,
+        head_y,
+        tr(lang, Key::DoneEscAction),
+        8,
+        ctx.muted,
+    );
 
     let body_y = y + 4;
     let foot_y = rect.bottom().saturating_sub(2);

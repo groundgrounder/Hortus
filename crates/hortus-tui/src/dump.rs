@@ -4,8 +4,9 @@
 
 //! Headless frame dumper exporting text/style snapshots or visual SVGs with inline PNGs.
 
+use crate::app::build_workspace_layout;
 use crate::doc::Mode;
-use crate::doc::layout::{LayoutParams, VisualLayout, build_visual_layout, ensure_cursor_visible};
+use crate::doc::layout::VisualLayout;
 use crate::graphics::Rasterizer;
 use crate::i18n::Lang;
 use crate::render::{
@@ -80,8 +81,8 @@ pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
             ws.agent.draft.set("/");
             ws.agent.sync_slash_picker();
         } else {
-            ws.agent.picker = Some(picker);
-            ws.agent.picker_selected = 0;
+            ws.agent.picker = None;
+            ws.toggle_agent_picker(picker);
         }
     }
 
@@ -112,47 +113,23 @@ pub fn dump_workspace_frame(
     out_path: Option<&Path>,
 ) -> Result<String, String> {
     ws.last_frame_width = cols;
+    ws.clamp_focus_for_width(cols);
     let area = Rect::new(0, 0, cols, rows);
     let geom = workspace_geometry(area, ws);
     let mut rasterizer = Rasterizer::new();
     let mut image_registry = ImageRegistry::default();
     let cell_metrics = CellMetrics::DEFAULT;
-    let proto = ws.proto;
-    let lang = ws.lang;
-    let osc66 = ws.osc66_enabled;
-    let palette_clone = ws.palette.clone();
-    let layout = {
-        let session = ws.active_session_mut();
-        let text = session.text();
-        let layout = build_visual_layout(LayoutParams {
-            text: &text,
-            mode: session.mode,
-            proto,
-            lang,
-            cursor: session.cursor,
-            is_mmd: session.is_mmd,
-            syntax_lang: session.syntax_lang.as_deref(),
-            active_table_cell: session.active_table_cell,
-            pending_table_space: session.pending_table_space,
-            content_width: geom.content_width as usize,
-            collapsed_drawer: session.collapsed_drawer,
-            osc66_heading_scale: osc66,
-            cell_metrics,
-            image_registry: &mut image_registry,
-            palette: &palette_clone,
-            rasterizer: &mut rasterizer,
-        });
-        if scroll_to_cursor || session.pending_scroll_to_cursor {
-            ensure_cursor_visible(
-                &layout,
-                session.cursor,
-                &mut session.scroll_row,
-                geom.viewport_rows as usize,
-            );
-            session.pending_scroll_to_cursor = false;
-        }
-        layout
-    };
+    if scroll_to_cursor {
+        ws.active_session_mut().pending_scroll_to_cursor = true;
+    }
+    let layout = build_workspace_layout(
+        ws,
+        &mut rasterizer,
+        &mut image_registry,
+        cell_metrics,
+        geom.content_width as usize,
+        geom.viewport_rows as usize,
+    );
 
     let mut terminal = Terminal::new(TestBackend::new(cols, rows)).map_err(|e| e.to_string())?;
     let mut overlay = RenderOverlay::default();
