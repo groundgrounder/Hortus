@@ -334,6 +334,9 @@ pub(crate) fn init_history_session(
     let Some(data_dir) = data_dir else {
         return (None, None, Some(Key::StatusSnapshotUnavailable));
     };
+    if crate::doc::staging::path_inside_vault(data_dir, vault_root) {
+        return (None, None, Some(Key::StatusHistorySkippedVault));
+    }
     if let Some(store) = config_store
         && store.validate_vault(vault_root).is_err()
     {
@@ -368,27 +371,11 @@ pub fn make_rollback_temp(
     vault_root: &Path,
     cache_dir: Option<&Path>,
 ) -> Option<tempfile::TempDir> {
-    let vault_canon = fs::canonicalize(vault_root).ok();
-    let mut candidates = vec![std::env::temp_dir()];
-    if let Some(cache) = cache_dir {
-        candidates.push(cache.join("rollback-tmp"));
-    }
-    for cand in candidates {
-        if fs::create_dir_all(&cand).is_err() {
-            continue;
-        }
-        let Ok(canon) = fs::canonicalize(&cand) else {
-            continue;
-        };
-        if vault_canon.as_ref().is_some_and(|r| canon.starts_with(r)) {
-            continue;
-        }
-        if let Ok(td) = tempfile::Builder::new()
-            .prefix("hortus-tui-rb-")
-            .tempdir_in(&canon)
-        {
-            return Some(td);
-        }
-    }
-    None
+    crate::doc::staging::choose_same_volume_temp(
+        vault_root,
+        Some(vault_root),
+        cache_dir,
+        "hortus-tui-rb-",
+    )
+    .map(crate::doc::staging::StagingGuard::into_tempdir)
 }

@@ -9,6 +9,7 @@ use hortus_config::{
 };
 use hortus_history::review::ChangeKind;
 use hortus_tui::doc::{Mode, SourcePos};
+#[cfg(feature = "automation")]
 use hortus_tui::dump::dump_workspace_frame;
 use hortus_tui::i18n::Lang;
 use hortus_tui::render::{SettingsClick, workspace_geometry};
@@ -568,15 +569,18 @@ fn settings_panel_persists_theme_osc66_secret_tests_api_and_hot_reloads_config()
         "API key leaked into terminal frame:\n{agent_txt}"
     );
     assert!(agent_txt.contains('•'));
-    let agent_svg = dump_workspace_frame(
-        &mut h.ws,
-        140,
-        40,
-        false,
-        Some(std::path::Path::new("a.svg")),
-    )
-    .unwrap();
-    assert!(!agent_svg.contains(secret), "API key leaked into SVG");
+    #[cfg(feature = "automation")]
+    {
+        let agent_svg = dump_workspace_frame(
+            &mut h.ws,
+            140,
+            40,
+            false,
+            Some(std::path::Path::new("a.svg")),
+        )
+        .unwrap();
+        assert!(!agent_svg.contains(secret), "API key leaked into SVG");
+    }
 
     let cfg_text = fs::read_to_string(&cfg_path).unwrap();
     assert!(!cfg_text.contains(secret));
@@ -812,32 +816,35 @@ fn read_mode_jumps_align_target_visual_row_and_dump_path() {
     assert_read_jump_visible(&h, 50);
 
     // 6. Headless dump path consumes the pending jump marker as well.
-    h.ws.open_note_tab("long.md", Some(50)).unwrap();
-    h.ws.active_session_mut().scroll_row = 0;
-    let dumped = dump_workspace_frame(
-        &mut h.ws,
-        140,
-        40,
-        false,
-        Some(std::path::Path::new("long.txt")),
-    )
-    .unwrap();
-    let scroll: usize = dumped
-        .lines()
-        .next()
-        .unwrap()
-        .split("scroll=")
-        .nth(1)
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
+    #[cfg(feature = "automation")]
+    {
+        h.ws.open_note_tab("long.md", Some(50)).unwrap();
+        h.ws.active_session_mut().scroll_row = 0;
+        let dumped = dump_workspace_frame(
+            &mut h.ws,
+            140,
+            40,
+            false,
+            Some(std::path::Path::new("long.txt")),
+        )
         .unwrap();
-    assert_ne!(scroll, 50, "dump used raw source line as visual scroll row");
-    assert!(!h.ws.active_session().pending_scroll_to_cursor);
-    h.frame();
-    assert_read_jump_visible(&h, 50);
+        let scroll: usize = dumped
+            .lines()
+            .next()
+            .unwrap()
+            .split("scroll=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(scroll, 50, "dump used raw source line as visual scroll row");
+        assert!(!h.ws.active_session().pending_scroll_to_cursor);
+        h.frame();
+        assert_read_jump_visible(&h, 50);
+    }
 }
 
 #[test]

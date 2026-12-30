@@ -293,6 +293,8 @@ pub struct Workspace {
     pub pending_close_tab: Option<(u64, u64)>,
     pub pending_quit_confirm: Option<Vec<(u64, u64)>>,
     pub pending_restore_confirm: Option<(usize, Vec<(u64, u64)>)>,
+    pub pending_force_save: Option<(u64, u64)>,
+    pub config_vault_isolated: bool,
     pub config_store: Option<Store>,
     pub config_dir: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
@@ -370,14 +372,43 @@ impl Workspace {
         }
 
         let config_dir = env.dirs.as_ref().map(|d| d.config.clone());
-        let data_dir = env
+        let mut data_dir = env
             .data_dir_override
             .clone()
             .or_else(|| env.dirs.as_ref().map(|d| d.data.clone()));
-        let cache_dir = env.dirs.as_ref().map(|d| d.cache.clone());
-        let config_store = env.dirs.as_ref().map(|d| Store {
-            directories: d.clone(),
-        });
+        let mut cache_dir = env.dirs.as_ref().map(|d| d.cache.clone());
+        let config_inside_vault = is_dir
+            && config_dir
+                .as_deref()
+                .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &abs));
+        let data_inside_vault = is_dir
+            && data_dir
+                .as_deref()
+                .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &abs));
+        let cache_inside_vault = is_dir
+            && cache_dir
+                .as_deref()
+                .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &abs));
+        let config_store = if config_inside_vault {
+            None
+        } else {
+            env.dirs.as_ref().map(|d| Store {
+                directories: d.clone(),
+            })
+        };
+        let (secret_store, models_store): (Arc<dyn ApiSecretStore>, Arc<dyn ApiModelsStore>) =
+            if data_inside_vault {
+                data_dir = None;
+                (
+                    Arc::new(InMemoryApiSecretStore::new()),
+                    Arc::new(InMemoryApiModelsStore::new()),
+                )
+            } else {
+                (env.secret_store, env.models_store)
+            };
+        if cache_inside_vault {
+            cache_dir = None;
+        }
 
         let mut startup_warning = None;
         let warning_lang = opts.cli_lang_override.unwrap_or(Lang::En);
@@ -394,6 +425,11 @@ impl Workspace {
         };
         let lang = resolve_language(opts.cli_lang_override, &tui_config);
         let keymap = resolve_keymap(opts.cli_keymap_override, &tui_config);
+        if startup_warning.is_none()
+            && (config_inside_vault || data_inside_vault || cache_inside_vault)
+        {
+            startup_warning = Some(tr(lang, Key::StatusHistorySkippedVault).to_owned());
+        }
 
         let resolved_theme = resolve_theme_from_config(
             opts.theme.as_deref(),
@@ -438,12 +474,16 @@ impl Workspace {
                     session: DocSession::empty_folder(root.clone(), default_mode),
                 }
             };
-            let (hs, sid, note) = init_history_session(
-                &root,
-                data_dir.as_deref(),
-                config_store.as_ref(),
-                env.create_history_snapshot,
-            );
+            let (hs, sid, note) = if data_inside_vault {
+                (None, None, Some(Key::StatusHistorySkippedVault))
+            } else {
+                init_history_session(
+                    &root,
+                    data_dir.as_deref(),
+                    config_store.as_ref(),
+                    env.create_history_snapshot,
+                )
+            };
             (
                 WorkspaceScope::Folder { root, files },
                 vec![tab],
@@ -514,12 +554,14 @@ impl Workspace {
             pending_close_tab: None,
             pending_quit_confirm: None,
             pending_restore_confirm: None,
+            pending_force_save: None,
+            config_vault_isolated: config_inside_vault,
             config_store,
             config_dir,
             data_dir,
             cache_dir,
-            secret_store: env.secret_store,
-            models_store: env.models_store,
+            secret_store,
+            models_store,
             api_tester: env.api_tester,
             models_fetcher: env.models_fetcher,
             api_runtime: env.api_runtime,
@@ -732,6 +774,7 @@ impl Workspace {
         self.pending_quit_confirm = None;
         self.pending_close_tab = None;
         self.pending_restore_confirm = None;
+        self.pending_force_save = None;
     }
 }
 

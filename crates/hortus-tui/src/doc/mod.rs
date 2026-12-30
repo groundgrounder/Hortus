@@ -9,7 +9,8 @@ pub mod cache;
 pub mod edit_blocks;
 pub mod layout;
 pub mod session;
-mod staging;
+mod session_io;
+pub(crate) mod staging;
 pub mod undo;
 
 pub use cache::{LineRole, ParsedDoc};

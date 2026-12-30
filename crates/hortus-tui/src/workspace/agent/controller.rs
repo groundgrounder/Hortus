@@ -18,7 +18,6 @@ use hortus_agent::api::{ApiCancellation, ApiError, ApiSessionConfig};
 use hortus_agent::{ApprovalDecision, PermissionMode, TurnInput};
 use hortus_config::{AgentProfile, ApiAgentProfile};
 use hortus_history::SessionState;
-use hortus_vault::note::DiskVersion;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -207,10 +206,12 @@ impl Workspace {
                 };
                 if self.agent.backend.is_none() {
                     let key_opt = self.secret_store.read_key(&api.id).ok().flatten();
-                    let is_local = is_local_http_endpoint(&api.base_url);
+                    let is_local_keyless = super::catalog::api_format_from_str(&api.format)
+                        == hortus_agent::api::ApiFormat::OpenAi
+                        && is_local_http_endpoint(&api.base_url);
                     let api_key = match key_opt.filter(|k| !k.trim().is_empty()) {
                         Some(k) => k,
-                        None if is_local => String::new(),
+                        None if is_local_keyless => String::new(),
                         None => {
                             let notice = tr(self.lang, Key::AgentMissingApiKey).to_owned();
                             self.agent
@@ -270,6 +271,13 @@ impl Workspace {
                 self.finish_send_result(text, res.map_err(|e| localized_api_error(self.lang, e)))
             }
             ConfiguredProfile::Cli(cli) => {
+                if let Some(ActiveBackend::Cli { handle, .. }) = self.agent.backend.as_ref()
+                    && handle
+                        .set_permission_mode(self.agent.permission_mode)
+                        .is_err()
+                {
+                    self.close_backend_and_finish_history();
+                }
                 if self.agent.backend.is_none() {
                     for secret in collect_cli_sensitive_env_values(&cli) {
                         self.agent.record_secret(&secret);
@@ -311,7 +319,6 @@ impl Workspace {
                     handle, controls, ..
                 }) = self.agent.backend.as_ref()
                 {
-                    let _ = handle.set_permission_mode(self.agent.permission_mode);
                     if !self.agent.selected_model_id.is_empty() {
                         let _ = handle.set_model(self.agent.selected_model_id.clone());
                     }
@@ -612,14 +619,16 @@ impl Workspace {
                 None => {}
             }
         }
-        match self.agent.backend.as_ref() {
+        let needs_cli_restart = match self.agent.backend.as_ref() {
             Some(ActiveBackend::Api { handle, .. }) => {
                 let _ = handle.set_permission_mode(mode);
+                false
             }
-            Some(ActiveBackend::Cli { handle, .. }) => {
-                let _ = handle.set_permission_mode(mode);
-            }
-            None => {}
+            Some(ActiveBackend::Cli { handle, .. }) => handle.set_permission_mode(mode).is_err(),
+            None => false,
+        };
+        if needs_cli_restart {
+            self.close_backend_and_finish_history();
         }
         self.toast = Some(format_perm_switched(
             self.lang,
@@ -650,7 +659,12 @@ impl Workspace {
         let key_opt = self.secret_store.read_key(&api.id).ok().flatten();
         let api_key = match key_opt.filter(|k| !k.trim().is_empty()) {
             Some(k) => k,
-            None if is_local_http_endpoint(&api.base_url) => String::new(),
+            None if super::catalog::api_format_from_str(&api.format)
+                == hortus_agent::api::ApiFormat::OpenAi
+                && is_local_http_endpoint(&api.base_url) =>
+            {
+                String::new()
+            }
             None => {
                 self.toast = Some(tr(self.lang, Key::AgentMissingApiKey).to_owned());
                 return false;
@@ -727,36 +741,8 @@ impl Workspace {
             return;
         };
 
-        let mut dirty_disk_updated = false;
-        let mut reloaded_active = false;
-        let active_idx = self.active_tab;
-        for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            let TabKind::VaultNote { rel_path } = &tab.kind else {
-                continue;
-            };
-            let rel_path = rel_path.clone();
-            if rel_path.is_empty() {
-                continue;
-            }
-            tab.session
-                .retarget_folder_file(scanned_root.clone(), &rel_path);
-            let Ok(bytes) = fs::read(scanned_root.join(&rel_path)) else {
-                continue;
-            };
-            let disk = DiskVersion::new(bytes);
-            if tab
-                .session
-                .baseline
-                .as_ref()
-                .is_none_or(|b| !b.matches(&disk))
-            {
-                if tab.session.dirty {
-                    dirty_disk_updated = true;
-                } else if tab.session.reload_from_disk().is_ok() && idx == active_idx {
-                    reloaded_active = true;
-                }
-            }
-        }
+        let (dirty_disk_updated, reloaded_active) =
+            self.sync_or_close_folder_tabs(&scanned_root, None);
         if reloaded_active {
             self.vim.reset_to_normal();
         }

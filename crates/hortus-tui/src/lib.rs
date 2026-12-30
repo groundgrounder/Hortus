@@ -4,8 +4,11 @@
 
 //! Public entry point for the `hortus tui` terminal frontend.
 
+#![forbid(unsafe_code)]
+
 pub mod app;
 pub mod doc;
+#[cfg(feature = "automation")]
 pub mod dump;
 pub mod graphics;
 pub mod i18n;
@@ -59,13 +62,21 @@ pub struct TuiArgs {
     pub lang: Option<Lang>,
     pub keymap: Option<Keymap>,
     pub theme: Option<String>,
+    #[cfg(feature = "automation")]
     pub dump_frame: Option<(u16, u16)>,
+    #[cfg(feature = "automation")]
     pub cursor: Option<(usize, usize)>,
+    #[cfg(feature = "automation")]
     pub out_path: Option<PathBuf>,
+    #[cfg(feature = "automation")]
     pub left_tab: Option<LeftTab>,
+    #[cfg(feature = "automation")]
     pub right_tab: Option<RightTab>,
+    #[cfg(feature = "automation")]
     pub open_settings: Option<SettingsTab>,
+    #[cfg(feature = "automation")]
     pub open_quick_open: Option<String>,
+    #[cfg(feature = "automation")]
     pub agent_picker: Option<AgentPicker>,
     pub help: bool,
 }
@@ -77,13 +88,21 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
     let mut lang: Option<Lang> = None;
     let mut keymap: Option<Keymap> = None;
     let mut theme: Option<String> = None;
+    #[cfg(feature = "automation")]
     let mut dump_frame: Option<(u16, u16)> = None;
+    #[cfg(feature = "automation")]
     let mut cursor: Option<(usize, usize)> = None;
+    #[cfg(feature = "automation")]
     let mut out_path: Option<PathBuf> = None;
+    #[cfg(feature = "automation")]
     let mut left_tab: Option<LeftTab> = None;
+    #[cfg(feature = "automation")]
     let mut right_tab: Option<RightTab> = None;
+    #[cfg(feature = "automation")]
     let mut open_settings: Option<SettingsTab> = None;
+    #[cfg(feature = "automation")]
     let mut open_quick_open: Option<String> = None;
+    #[cfg(feature = "automation")]
     let mut agent_picker: Option<AgentPicker> = None;
 
     let mut iter = args.into_iter();
@@ -97,13 +116,21 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
                     lang: None,
                     keymap: None,
                     theme: None,
+                    #[cfg(feature = "automation")]
                     dump_frame: None,
+                    #[cfg(feature = "automation")]
                     cursor: None,
+                    #[cfg(feature = "automation")]
                     out_path: None,
+                    #[cfg(feature = "automation")]
                     left_tab: None,
+                    #[cfg(feature = "automation")]
                     right_tab: None,
+                    #[cfg(feature = "automation")]
                     open_settings: None,
+                    #[cfg(feature = "automation")]
                     open_quick_open: None,
+                    #[cfg(feature = "automation")]
                     agent_picker: None,
                     help: true,
                 });
@@ -128,34 +155,42 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
                 let v = iter.next().ok_or("--theme requires a value")?;
                 theme = Some(v);
             }
+            #[cfg(feature = "automation")]
             "--dump-frame" => {
                 let v = iter.next().ok_or("--dump-frame requires COLSxROWS")?;
                 dump_frame = Some(parse_dims(&v)?);
             }
+            #[cfg(feature = "automation")]
             "--cursor" => {
                 let v = iter.next().ok_or("--cursor requires LINE:COL")?;
                 cursor = Some(parse_cursor(&v)?);
             }
+            #[cfg(feature = "automation")]
             "--out-svg-or-txt" => {
                 let v = iter.next().ok_or("--out-svg-or-txt requires a path")?;
                 out_path = Some(PathBuf::from(v));
             }
+            #[cfg(feature = "automation")]
             "--left-tab" => {
                 let v = iter.next().ok_or("--left-tab requires a value")?;
                 left_tab = Some(LeftTab::parse(&v)?);
             }
+            #[cfg(feature = "automation")]
             "--right-tab" => {
                 let v = iter.next().ok_or("--right-tab requires a value")?;
                 right_tab = Some(RightTab::parse(&v)?);
             }
+            #[cfg(feature = "automation")]
             "--open-settings" => {
                 let v = iter.next().ok_or("--open-settings requires a value")?;
                 open_settings = Some(SettingsTab::parse(&v)?);
             }
+            #[cfg(feature = "automation")]
             "--open-quick-open" => {
                 let v = iter.next().ok_or("--open-quick-open requires a query")?;
                 open_quick_open = Some(v);
             }
+            #[cfg(feature = "automation")]
             "--agent-picker" => {
                 let v = iter.next().ok_or("--agent-picker requires a value")?;
                 agent_picker = Some(parse_agent_picker(&v)?);
@@ -179,13 +214,21 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
         lang,
         keymap,
         theme,
+        #[cfg(feature = "automation")]
         dump_frame,
+        #[cfg(feature = "automation")]
         cursor,
+        #[cfg(feature = "automation")]
         out_path,
+        #[cfg(feature = "automation")]
         left_tab,
+        #[cfg(feature = "automation")]
         right_tab,
+        #[cfg(feature = "automation")]
         open_settings,
+        #[cfg(feature = "automation")]
         open_quick_open,
+        #[cfg(feature = "automation")]
         agent_picker,
         help: false,
     })
@@ -196,6 +239,7 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
         println!("{TUI_USAGE}");
         return Ok(());
     }
+    #[cfg(feature = "automation")]
     if let Some((cols, rows)) = args.dump_frame {
         return dump::run_dump(dump::DumpOptions {
             path: &args.path,
@@ -226,6 +270,7 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
     })
 }
 
+#[cfg(feature = "automation")]
 fn parse_dims(value: &str) -> Result<(u16, u16), String> {
     let (w, h) = value
         .split_once(['x', 'X'])
@@ -242,6 +287,7 @@ fn parse_dims(value: &str) -> Result<(u16, u16), String> {
     Ok((cols, rows))
 }
 
+#[cfg(feature = "automation")]
 fn parse_cursor(value: &str) -> Result<(usize, usize), String> {
     let (l, c) = value
         .split_once(':')
@@ -258,6 +304,7 @@ fn parse_cursor(value: &str) -> Result<(usize, usize), String> {
     Ok((line, col))
 }
 
+#[cfg(feature = "automation")]
 fn parse_agent_picker(value: &str) -> Result<AgentPicker, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "model" => Ok(AgentPicker::Model),

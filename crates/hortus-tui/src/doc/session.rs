@@ -5,18 +5,16 @@
 //! Document session lifecycle, folder/standalone modes, cursor navigation, and atomic save.
 
 use crate::doc::cache::{ParsedDoc, outline_items_from_headings};
-use crate::doc::staging::{choose_same_volume_staging, read_document};
+use crate::doc::staging::read_document;
 use crate::doc::undo::{UndoGroupKind, UndoSnapshot, UndoStack};
 use crate::doc::{
-    DrawerId, Mode, PendingTableSpace, SaveError, SessionScope, SourcePos, WrapAffinity,
+    DrawerId, Mode, PendingTableSpace, SessionScope, SourcePos, WrapAffinity,
     next_grapheme_boundary, prev_grapheme_boundary, snap_to_grapheme_boundary,
 };
 use hortus_document::code_syntax::label_for_extension;
 use hortus_document::table_model::{display_byte_to_source_byte, source_cell_byte_span};
 use hortus_document::{Document, DocumentKind};
-use hortus_vault::note::{
-    DiskVersion, Format, atomic_replace, atomic_replace_standalone, resolve_standalone_path,
-};
+use hortus_vault::note::{DiskVersion, Format, resolve_standalone_path};
 use hortus_vault::{FileKind, file_kind, standalone_file_kind};
 use std::cell::RefCell;
 use std::io;
@@ -93,7 +91,7 @@ impl DocSession {
 
     /// Opens a specific relative path inside a folder root.
     pub fn open_folder_file(root: &Path, rel_path: &str, mode: Mode) -> io::Result<Self> {
-        let full = root.join(rel_path);
+        let full = hortus_vault::note::note_path(root, rel_path)?;
         let (doc, format, baseline) = read_document(&full)?;
         let kind = file_kind_to_document_kind(file_kind(rel_path));
         let syntax_lang = syntax_lang_for_name(rel_path, kind);
@@ -195,9 +193,9 @@ impl DocSession {
     }
 
     pub fn retarget_folder_file(&mut self, root: PathBuf, rel_path: &str) {
-        let full = root.join(rel_path);
+        let full = hortus_vault::note::note_path(&root, rel_path).ok();
         self.scope = SessionScope::Folder { root };
-        self.open_path = Some(full);
+        self.open_path = full;
         self.kind = file_kind_to_document_kind(file_kind(rel_path));
         self.syntax_lang = syntax_lang_for_name(rel_path, self.kind);
         self.display_name = rel_path.to_owned();
@@ -286,8 +284,21 @@ impl DocSession {
     }
 
     pub fn reload_from_disk(&mut self) -> io::Result<()> {
-        let Some(path) = self.open_path.clone() else {
-            return Ok(());
+        let path = match &self.scope {
+            SessionScope::Folder { root } => {
+                if self.display_name.is_empty() {
+                    return Ok(());
+                }
+                let checked = hortus_vault::note::note_path(root, &self.display_name)?;
+                self.open_path = Some(checked.clone());
+                checked
+            }
+            SessionScope::Standalone { .. } => {
+                let Some(path) = self.open_path.clone() else {
+                    return Ok(());
+                };
+                path
+            }
         };
         let (doc, format, baseline) = read_document(&path)?;
         self.doc = doc;
@@ -757,47 +768,6 @@ impl DocSession {
             self.cursor.byte_col = parsed.line_str(self.cursor.line).len();
         }
         self.preferred_col = None;
-    }
-
-    /// Saves atomically using `hortus-vault` without leaving hidden or temp files inside vaults.
-    pub fn save(&mut self) -> Result<(), SaveError> {
-        self.pending_table_space = None;
-        let Some(path) = self.open_path.clone() else {
-            return Ok(());
-        };
-        let bytes = self.format.encode(&self.text());
-        match &self.scope {
-            SessionScope::Folder { root, .. } => {
-                let staging = choose_same_volume_staging(&path, Some(root))
-                    .ok_or_else(|| SaveError::Io(io::Error::other("note.staging_unavailable")))?;
-                let next = atomic_replace(
-                    &path,
-                    &bytes,
-                    self.baseline.as_ref(),
-                    &staging.dir,
-                    root,
-                    None,
-                )?;
-                self.baseline = Some(next);
-                self.dirty = false;
-                self.undo.mark_saved();
-                Ok(())
-            }
-            SessionScope::Standalone { .. } => {
-                let staging = choose_same_volume_staging(&path, None);
-                let next = atomic_replace_standalone(
-                    &path,
-                    &bytes,
-                    self.baseline.as_ref(),
-                    staging.as_ref().map(|s| s.dir.as_path()),
-                    None,
-                )?;
-                self.baseline = Some(next);
-                self.dirty = false;
-                self.undo.mark_saved();
-                Ok(())
-            }
-        }
     }
 
     pub fn cursor_1based_display(&self) -> (usize, usize) {

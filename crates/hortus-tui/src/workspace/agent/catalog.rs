@@ -80,16 +80,7 @@ pub(super) fn json_string(value: &str) -> String {
     out
 }
 
-pub fn is_local_http_endpoint(base_url: &str) -> bool {
-    let lower = base_url.trim().to_ascii_lowercase();
-    ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|prefix| {
-            lower.strip_prefix(prefix).is_some_and(|rest| {
-                rest.is_empty() || rest.starts_with(':') || rest.starts_with('/')
-            })
-        })
-}
+pub use hortus_config::is_local_http_endpoint;
 
 pub fn proxy_policy_for(base_url: Option<&str>, cfg: Option<&AgentProxyConfig>) -> ProxyPolicy {
     if base_url.is_some_and(is_local_http_endpoint) {

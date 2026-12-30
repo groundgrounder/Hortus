@@ -49,6 +49,16 @@ pub struct DumpOptions<'a> {
 }
 
 pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
+    if let Some(out) = opts.out_path {
+        let input_abs = std::path::absolute(opts.path).map_err(|e| e.to_string())?;
+        let out_abs = std::path::absolute(out).map_err(|e| e.to_string())?;
+        let input_canon = fs::canonicalize(&input_abs).unwrap_or(input_abs);
+        let out_canon = hortus_config::canonicalize_allow_missing(&out_abs).unwrap_or(out_abs);
+        if out_canon == input_canon {
+            return Err("refusing to overwrite input path with --out-svg-or-txt".into());
+        }
+    }
+
     let mut ws = Workspace::open_with_cli_options(
         opts.path,
         CliOpenOptions {

@@ -46,7 +46,9 @@ pub enum Key {
     StatusSaved,
     StatusSaveFailed,
     StatusConflict,
+    StatusConflictForcePrompt,
     StatusMissing,
+    StatusMissingForcePrompt,
     StatusModified,
     StatusSettings,
     StatusCloseDirtyPrompt,
@@ -264,8 +266,16 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::StatusSaveFailed) => "保存失败",
         (Lang::En, Key::StatusConflict) => "File changed on disk",
         (Lang::Zh, Key::StatusConflict) => "文件已在磁盘改动",
+        (Lang::En, Key::StatusConflictForcePrompt) => {
+            "File changed on disk · press Ctrl+S again to overwrite"
+        }
+        (Lang::Zh, Key::StatusConflictForcePrompt) => "文件已在磁盘改动 · 再按 Ctrl+S 覆盖保存",
         (Lang::En, Key::StatusMissing) => "File missing on disk",
         (Lang::Zh, Key::StatusMissing) => "磁盘上找不到文件",
+        (Lang::En, Key::StatusMissingForcePrompt) => {
+            "File missing on disk · press Ctrl+S again to recreate"
+        }
+        (Lang::Zh, Key::StatusMissingForcePrompt) => "磁盘上找不到文件 · 再按 Ctrl+S 重新保存",
         (Lang::En, Key::StatusModified) => "[+]",
         (Lang::Zh, Key::StatusModified) => "[+]",
         (Lang::En, Key::StatusSettings) => "Settings",

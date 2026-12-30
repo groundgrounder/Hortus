@@ -195,30 +195,43 @@ impl Workspace {
     pub fn reload_after_external_editor(&mut self, child_succeeded: bool) {
         let active_idx = self.active_tab;
         let kind = self.active_tab_ref().kind.clone();
+        let active_is_folder_note =
+            matches!(&kind, TabKind::VaultNote { rel_path } if !rel_path.is_empty());
+        let active_was_clean = !self.active_session().dirty;
         let reload_res = self.active_session_mut().reload_from_disk();
-        for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            if idx == active_idx || tab.session.dirty {
-                continue;
-            }
-            let Some(path) = tab.session.open_path.clone() else {
-                continue;
+        if let Some(root) = self.folder_root().map(Path::to_path_buf) {
+            let skip = if reload_res.is_ok() || !active_is_folder_note || !active_was_clean {
+                Some(active_idx)
+            } else {
+                None
             };
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let disk = hortus_vault::note::DiskVersion::new(bytes);
-            if tab
-                .session
-                .baseline
-                .as_ref()
-                .is_none_or(|b| !b.matches(&disk))
-            {
-                let _ = tab.session.reload_from_disk();
+            let _ = self.sync_or_close_folder_tabs(&root, skip);
+        } else {
+            for (idx, tab) in self.tabs.iter_mut().enumerate() {
+                if idx == active_idx || tab.session.dirty {
+                    continue;
+                }
+                let Some(path) = tab.session.open_path.clone() else {
+                    continue;
+                };
+                let Ok(bytes) = crate::doc::staging::read_file_nofollow_bounded(&path) else {
+                    continue;
+                };
+                let disk = hortus_vault::note::DiskVersion::new(bytes);
+                if tab
+                    .session
+                    .baseline
+                    .as_ref()
+                    .is_none_or(|b| !b.matches(&disk))
+                {
+                    let _ = tab.session.reload_from_disk();
+                }
             }
         }
         self.pending_close_tab = None;
         self.pending_quit_confirm = None;
         self.pending_restore_confirm = None;
+        self.pending_force_save = None;
         self.vim.reset_to_normal();
 
         if self.is_folder() {

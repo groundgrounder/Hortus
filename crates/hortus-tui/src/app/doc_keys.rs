@@ -7,12 +7,40 @@
 use crate::app::{build_session_layout, sync_scroll_for_mode};
 use crate::doc::layout::{VisualLayout, preserve_anchor_scroll};
 use crate::doc::session::DocSession;
-use crate::doc::{DrawerId, Mode, SourcePos, WrapAffinity};
+use crate::doc::{DrawerId, Mode, SaveError, SourcePos, WrapAffinity};
 use crate::graphics::Rasterizer;
+use crate::i18n::{Key, tr};
 use crate::tty::{CellMetrics, ImageRegistry};
 use crate::ui::text_input::has_shortcut_modifier;
 use crate::workspace::Workspace;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+pub(crate) fn handle_save_key(ws: &mut Workspace) {
+    let snap = (ws.active_tab_ref().id, ws.active_session().doc.revision());
+    let result = if ws.pending_force_save == Some(snap) {
+        ws.save_active_tab_force()
+    } else {
+        ws.save_active_tab()
+    };
+    ws.toast = match result {
+        Ok(()) => {
+            ws.pending_force_save = None;
+            ws.toast.clone()
+        }
+        Err(SaveError::Changed) => {
+            ws.pending_force_save = Some(snap);
+            Some(tr(ws.lang, Key::StatusConflictForcePrompt).to_owned())
+        }
+        Err(SaveError::Missing) => {
+            ws.pending_force_save = Some(snap);
+            Some(tr(ws.lang, Key::StatusMissingForcePrompt).to_owned())
+        }
+        Err(SaveError::Io(_)) => {
+            ws.pending_force_save = None;
+            Some(tr(ws.lang, Key::StatusSaveFailed).to_owned())
+        }
+    };
+}
 
 fn drawer_containing_line(layout: &VisualLayout, line: usize) -> Option<DrawerId> {
     if let Some(diag_idx) = layout.diagram_index_at_line(line) {

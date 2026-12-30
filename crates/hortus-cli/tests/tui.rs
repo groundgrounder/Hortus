@@ -2,6 +2,108 @@ use std::fs;
 use std::process::Command;
 
 #[test]
+fn tui_help_and_default_build_isolate_internal_dump_flags() {
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let top_help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(top_help.status.success());
+    let top_out = String::from_utf8_lossy(&top_help.stdout);
+    assert!(
+        top_out.contains("[--keymap default|vim]"),
+        "top-level USAGE missing --keymap:\n{top_out}"
+    );
+
+    let help = Command::new(bin).args(["tui", "--help"]).output().unwrap();
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("hortus tui"), "{help_out}");
+    for flag in ["--mode", "--proto", "--lang", "--theme", "--keymap"] {
+        assert!(help_out.contains(flag), "missing {flag} in:\n{help_out}");
+    }
+    for internal in [
+        "--dump-frame",
+        "--cursor",
+        "--out-svg-or-txt",
+        "--left-tab",
+        "--right-tab",
+        "--open-settings",
+        "--open-quick-open",
+        "--agent-picker",
+    ] {
+        assert!(
+            !help_out.contains(internal),
+            "internal flag {internal} leaked into --help:\n{help_out}"
+        );
+    }
+
+    #[cfg(not(feature = "automation"))]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("demo.md");
+        fs::write(&note, "# Hi\n").unwrap();
+        let rejected = Command::new(bin)
+            .args(["tui", note.to_str().unwrap(), "--dump-frame", "80x24"])
+            .output()
+            .unwrap();
+        assert!(
+            !rejected.status.success(),
+            "default build must reject --dump-frame"
+        );
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(stderr.contains("unknown option --dump-frame"), "{stderr}");
+    }
+}
+
+#[cfg(feature = "automation")]
+#[test]
+fn tui_dump_frame_refuses_to_overwrite_input_file() {
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let dir = tempfile::tempdir().unwrap();
+    let note = dir.path().join("demo.md");
+    fs::write(&note, "# Keep me\n").unwrap();
+
+    let res = Command::new(bin)
+        .args([
+            "tui",
+            note.to_str().unwrap(),
+            "--dump-frame",
+            "80x24",
+            "--out-svg-or-txt",
+            note.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!res.status.success(), "dump must refuse overwriting input");
+    assert_eq!(fs::read_to_string(&note).unwrap(), "# Keep me\n");
+
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("alias.md");
+        std::os::unix::fs::symlink(&note, &link).unwrap();
+        let res_link = Command::new(bin)
+            .args([
+                "tui",
+                note.to_str().unwrap(),
+                "--dump-frame",
+                "80x24",
+                "--out-svg-or-txt",
+                link.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res_link.status.success(),
+            "dump must refuse overwriting via symlink"
+        );
+        assert_eq!(fs::read_to_string(&note).unwrap(), "# Keep me\n");
+    }
+}
+
+#[cfg(feature = "automation")]
+#[test]
 fn tui_help_and_headless_dump_frames_cover_all_modes_and_protocols() {
     let bin = env!("CARGO_BIN_EXE_hortus");
     let help = Command::new(bin).args(["tui", "--help"]).output().unwrap();
@@ -157,6 +259,7 @@ $$
     assert!(!stxt.contains('\x1b'));
 }
 
+#[cfg(feature = "automation")]
 #[test]
 fn tui_cli_supports_presets_ansi_custom_theme_config_and_booktabs_output() {
     let bin = env!("CARGO_BIN_EXE_hortus");
@@ -282,6 +385,7 @@ pub fn render() -> bool {
     }
 }
 
+#[cfg(feature = "automation")]
 #[test]
 fn tui_cli_dump_frame_supports_workspace_flags_and_masks_api_key() {
     let bin = env!("CARGO_BIN_EXE_hortus");
@@ -440,6 +544,7 @@ fn tui_cli_dump_frame_supports_workspace_flags_and_masks_api_key() {
     }
 }
 
+#[cfg(feature = "automation")]
 #[test]
 fn tui_language_defaults_to_english_ignoring_locale_and_honors_config_and_cli() {
     let bin = env!("CARGO_BIN_EXE_hortus");

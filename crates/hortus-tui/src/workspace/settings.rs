@@ -313,6 +313,10 @@ impl Workspace {
     }
 
     fn patch_tui_config(&mut self, patch: TuiConfigPatch) {
+        if self.config_vault_isolated {
+            self.settings.feedback = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
+            return;
+        }
         if let Some(store) = self.config_store.as_ref() {
             self.settings.feedback = match store.save_tui_config(&patch) {
                 Ok(saved) => {
@@ -454,6 +458,10 @@ impl Workspace {
             max_tokens: None,
             max_steps: None,
         };
+        if self.config_vault_isolated {
+            self.settings.feedback = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
+            return false;
+        }
         let Some(store) = self.config_store.as_ref() else {
             self.settings.feedback = Some(tr(self.lang, Key::SettingsConfigSaveFailed).to_owned());
             return false;

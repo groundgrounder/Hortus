@@ -45,6 +45,7 @@ pub fn handle_workspace_mouse(
             .any(|&(rect, _)| contains(rect));
         ws.pending_quit_confirm = None;
         ws.pending_close_tab = None;
+        ws.pending_force_save = None;
         if !clicking_restore {
             ws.pending_restore_confirm = None;
         }

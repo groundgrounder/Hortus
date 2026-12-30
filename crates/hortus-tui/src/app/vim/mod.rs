@@ -548,7 +548,11 @@ fn execute_ex_command(ws: &mut Workspace, raw: &str) -> bool {
     }
     match cmd {
         "w" | "write" => {
-            save_with_toast(ws);
+            save_with_toast(ws, false);
+            false
+        }
+        "w!" | "write!" => {
+            save_with_toast(ws, true);
             false
         }
         "q" | "quit" => {
@@ -581,7 +585,21 @@ fn execute_ex_command(ws: &mut Workspace, raw: &str) -> bool {
             }
         }
         "wq" | "x" => {
-            if !save_with_toast(ws) {
+            if !save_with_toast(ws, false) {
+                return false;
+            }
+            if ws.tabs.len() > 1 {
+                ws.close_active_tab();
+                false
+            } else if !ws.dirty_tabs_snapshot().is_empty() {
+                ws.toast = Some(tr(ws.lang, Key::StatusVimSaveFirstToQuit).to_owned());
+                false
+            } else {
+                true
+            }
+        }
+        "wq!" | "x!" => {
+            if !save_with_toast(ws, true) {
                 return false;
             }
             if ws.tabs.len() > 1 {
@@ -612,18 +630,29 @@ fn execute_ex_command(ws: &mut Workspace, raw: &str) -> bool {
     }
 }
 
-fn save_with_toast(ws: &mut Workspace) -> bool {
-    match ws.save_active_tab() {
-        Ok(()) => true,
+fn save_with_toast(ws: &mut Workspace, force: bool) -> bool {
+    let result = if force {
+        ws.save_active_tab_force()
+    } else {
+        ws.save_active_tab()
+    };
+    match result {
+        Ok(()) => {
+            ws.pending_force_save = None;
+            true
+        }
         Err(SaveError::Changed) => {
+            ws.pending_force_save = None;
             ws.toast = Some(tr(ws.lang, Key::StatusConflict).to_owned());
             false
         }
         Err(SaveError::Missing) => {
+            ws.pending_force_save = None;
             ws.toast = Some(tr(ws.lang, Key::StatusMissing).to_owned());
             false
         }
         Err(SaveError::Io(_)) => {
+            ws.pending_force_save = None;
             ws.toast = Some(tr(ws.lang, Key::StatusSaveFailed).to_owned());
             false
         }

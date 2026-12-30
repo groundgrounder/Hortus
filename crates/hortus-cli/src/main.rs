@@ -26,7 +26,7 @@ const USAGE: &str = "Usage: hortus --version
        hortus outline <note> [--vault DIR]
        hortus orphans [--vault DIR]
        hortus broken-links [--vault DIR]
-       hortus tui [FILE_OR_DIR] [--mode read|edit|source] [--proto auto|kitty|ascii] [--lang en|zh] [--theme NAME]";
+       hortus tui [FILE_OR_DIR] [--mode read|edit|source] [--proto auto|kitty|ascii] [--lang en|zh] [--keymap default|vim] [--theme NAME]";
 
 enum Command {
     Usage,

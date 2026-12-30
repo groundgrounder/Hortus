@@ -48,6 +48,7 @@ impl Workspace {
             session.jump_to_pos(SourcePos { line, byte_col: 0 }, true);
         }
         self.pending_close_tab = None;
+        self.pending_force_save = None;
         self.focus = FocusPane::Center;
         self.narrow_overlay_pane = None;
         self.vim.reset_to_normal();
@@ -58,6 +59,7 @@ impl Workspace {
         if idx < self.tabs.len() {
             self.active_tab = idx;
             self.pending_close_tab = None;
+            self.pending_force_save = None;
             self.focus = FocusPane::Center;
             self.vim.reset_to_normal();
         }
@@ -76,6 +78,7 @@ impl Workspace {
         }
         self.tabs.remove(idx);
         self.pending_close_tab = None;
+        self.pending_force_save = None;
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
@@ -112,6 +115,30 @@ impl Workspace {
         };
         tab.display_name = rel.clone();
 
+        let config_inside = self
+            .config_dir
+            .as_deref()
+            .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &root));
+        let data_inside = self
+            .data_dir
+            .as_deref()
+            .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &root));
+        let cache_inside = self
+            .cache_dir
+            .as_deref()
+            .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &root));
+        if config_inside {
+            self.config_vault_isolated = true;
+            self.config_store = None;
+        }
+        if data_inside {
+            self.data_dir = None;
+            self.secret_store = std::sync::Arc::new(hortus_config::InMemoryApiSecretStore::new());
+            self.models_store = std::sync::Arc::new(hortus_config::InMemoryApiModelsStore::new());
+        }
+        if cache_inside {
+            self.cache_dir = None;
+        }
         let (hs, sid, note) = init_history_session(
             &root,
             self.data_dir.as_deref(),
@@ -140,11 +167,27 @@ impl Workspace {
     }
 
     pub fn save_active_tab(&mut self) -> Result<(), SaveError> {
+        self.save_active_tab_inner(false)
+    }
+
+    pub fn save_active_tab_force(&mut self) -> Result<(), SaveError> {
+        self.save_active_tab_inner(true)
+    }
+
+    fn save_active_tab_inner(&mut self, force: bool) -> Result<(), SaveError> {
         let kind = self.active_tab_ref().kind.clone();
-        self.active_session_mut().save()?;
+        let cache_dir = self.cache_dir.clone();
+        if force {
+            self.active_session_mut()
+                .save_force_with_cache(cache_dir.as_deref())?;
+        } else {
+            self.active_session_mut()
+                .save_with_cache(cache_dir.as_deref())?;
+        }
         let updated_text = self.active_session().text();
         self.pending_close_tab = None;
         self.pending_quit_confirm = None;
+        self.pending_force_save = None;
         match kind {
             TabKind::VaultNote { rel_path } if !rel_path.is_empty() => {
                 upsert_indexes(
@@ -224,6 +267,10 @@ impl Workspace {
     }
 
     pub fn open_config_toml_tab(&mut self) -> io::Result<()> {
+        if self.config_vault_isolated {
+            self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
+            return Err(io::Error::other("config.inside_vault"));
+        }
         let Some(store) = self.config_store.as_ref() else {
             return Err(io::Error::other("config directory unavailable"));
         };
@@ -236,6 +283,10 @@ impl Workspace {
     }
 
     pub fn open_custom_theme_tab(&mut self) -> io::Result<()> {
+        if self.config_vault_isolated {
+            self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
+            return Err(io::Error::other("config.inside_vault"));
+        }
         let Some(dir) = self.config_dir.as_deref() else {
             return Err(io::Error::other("config directory unavailable"));
         };
@@ -337,5 +388,95 @@ impl Workspace {
         self.reload_settings_profiles();
         self.rebuild_quick_open_entries();
         Ok(warning)
+    }
+
+    /// Re-validates all open folder note tabs against disk using `note_path` + `O_NOFOLLOW`.
+    /// Clean dangling tabs (deleted, symlinked, non-regular, or oversized) are closed;
+    /// dirty tabs keep their in-memory content with `baseline` invalidated.
+    pub(crate) fn sync_or_close_folder_tabs(
+        &mut self,
+        scanned_root: &Path,
+        skip_idx: Option<usize>,
+    ) -> (bool, bool) {
+        let mut dirty_disk_updated = false;
+        let mut reloaded_or_closed_active = false;
+        let mut to_close = Vec::new();
+        let active_idx = self.active_tab;
+
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if Some(idx) == skip_idx {
+                continue;
+            }
+            let TabKind::VaultNote { rel_path } = &tab.kind else {
+                continue;
+            };
+            let rel_path = rel_path.clone();
+            if rel_path.is_empty() {
+                continue;
+            }
+            let checked = hortus_vault::note::note_path(scanned_root, &rel_path)
+                .and_then(|p| crate::doc::staging::read_file_nofollow_bounded(&p));
+            match checked {
+                Ok(bytes) => {
+                    tab.session
+                        .retarget_folder_file(scanned_root.to_path_buf(), &rel_path);
+                    let disk = hortus_vault::note::DiskVersion::new(bytes);
+                    if tab
+                        .session
+                        .baseline
+                        .as_ref()
+                        .is_none_or(|b| !b.matches(&disk))
+                    {
+                        if tab.session.dirty {
+                            dirty_disk_updated = true;
+                        } else if tab.session.reload_from_disk().is_ok() && idx == active_idx {
+                            reloaded_or_closed_active = true;
+                        }
+                    }
+                }
+                Err(_) => {
+                    if tab.session.dirty {
+                        tab.session
+                            .retarget_folder_file(scanned_root.to_path_buf(), &rel_path);
+                        tab.session.baseline = None;
+                        dirty_disk_updated = true;
+                    } else {
+                        to_close.push(idx);
+                    }
+                }
+            }
+        }
+
+        if !to_close.is_empty() {
+            let active_removed = to_close.contains(&active_idx);
+            for idx in to_close.into_iter().rev() {
+                self.tabs.remove(idx);
+                if idx < self.active_tab {
+                    self.active_tab -= 1;
+                }
+            }
+            if self.tabs.is_empty() {
+                let id = self.next_tab_id;
+                self.next_tab_id += 1;
+                let mode = self.default_note_mode();
+                self.tabs.push(BufferTab {
+                    id,
+                    kind: TabKind::VaultNote {
+                        rel_path: String::new(),
+                    },
+                    display_name: String::new(),
+                    session: DocSession::empty_folder(scanned_root.to_path_buf(), mode),
+                });
+                self.active_tab = 0;
+            } else if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            if active_removed {
+                reloaded_or_closed_active = true;
+            }
+            self.pending_close_tab = None;
+            self.pending_force_save = None;
+        }
+        (dirty_disk_updated, reloaded_or_closed_active)
     }
 }

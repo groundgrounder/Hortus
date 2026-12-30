@@ -7,7 +7,7 @@
 use crate::app::doc_keys::{handle_document_key, switch_workspace_mode};
 use crate::app::vim::{VimMode, handle_vim_key, is_redo_key};
 use crate::doc::layout::VisualLayout;
-use crate::doc::{Mode, SaveError, SourcePos};
+use crate::doc::{Mode, SourcePos};
 use crate::graphics::Rasterizer;
 use crate::i18n::{Key, tr};
 use crate::theme::THEME_FAMILIES;
@@ -39,6 +39,7 @@ pub fn handle_workspace_key(
     if ctrl && key.code == KeyCode::Char('q') {
         ws.pending_close_tab = None;
         ws.pending_restore_confirm = None;
+        ws.pending_force_save = None;
         let snap = ws.dirty_tabs_snapshot();
         if !snap.is_empty() && ws.pending_quit_confirm.as_ref() != Some(&snap) {
             ws.pending_quit_confirm = Some(snap);
@@ -86,6 +87,7 @@ pub fn handle_workspace_key(
         }
         ws.pending_close_tab = None;
         ws.pending_restore_confirm = None;
+        ws.pending_force_save = None;
         let snap = ws.dirty_tabs_snapshot();
         if !snap.is_empty() && ws.pending_quit_confirm.as_ref() != Some(&snap) {
             ws.pending_quit_confirm = Some(snap);
@@ -103,12 +105,16 @@ pub fn handle_workspace_key(
         && ws.right_tab == RightTab::Changes
         && ((key.code == KeyCode::Enter && !has_shortcut_modifier(key.modifiers))
             || (key.code == KeyCode::Char('r') && !has_shortcut_modifier(key.modifiers)));
+    let is_save = ctrl && key.code == KeyCode::Char('s');
     ws.pending_quit_confirm = None;
     if !is_close_tab {
         ws.pending_close_tab = None;
     }
     if !is_changes_restore {
         ws.pending_restore_confirm = None;
+    }
+    if !is_save {
+        ws.pending_force_save = None;
     }
 
     if (ctrl && matches!(key.code, KeyCode::Char(',' | '，'))) || key.code == KeyCode::F(2) {
@@ -263,13 +269,7 @@ pub fn handle_workspace_key(
                 return false;
             }
             KeyCode::Char('s') => {
-                let msg = match ws.save_active_tab() {
-                    Ok(()) => ws.toast.clone(),
-                    Err(SaveError::Changed) => Some(tr(ws.lang, Key::StatusConflict).to_owned()),
-                    Err(SaveError::Missing) => Some(tr(ws.lang, Key::StatusMissing).to_owned()),
-                    Err(SaveError::Io(_)) => Some(tr(ws.lang, Key::StatusSaveFailed).to_owned()),
-                };
-                ws.toast = msg;
+                crate::app::doc_keys::handle_save_key(ws);
                 return false;
             }
             _ => {}
