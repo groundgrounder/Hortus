@@ -555,6 +555,109 @@ mod tests {}
                 report["violations"],
             )
 
+    def test_tui_format_helpers_https_placeholders_dead_and_glossary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            i18n = root / "crates/hortus-tui/src/i18n.rs"
+            i18n.write_text(
+                """
+pub enum Key {
+    ModeRead,
+    AgentOpenSettingsAction,
+}
+
+pub fn tr(lang: Lang, key: Key) -> &'static str {
+    match (lang, key) {
+        (Lang::En, Key::ModeRead) => "Read",
+        (Lang::Zh, Key::ModeRead) => "阅读",
+
+        (Lang::En, Key::AgentOpenSettingsAction) => "Open settings",
+        (Lang::Zh, Key::AgentOpenSettingsAction) => "打开设置",
+    }
+}
+
+pub fn format_https_ok(lang: Lang, host: &str) -> String {
+    match lang {
+        Lang::En => format!("Open https://example.com/{host}"),
+        Lang::Zh => format!("打开 https://example.com/{host}"),
+    }
+}
+
+pub fn format_bad_helper(lang: Lang, item: &str, count: usize) -> String {
+    match lang {
+        Lang::En => format!("Saved {item} ({count} KiB)"),
+        Lang::Zh => format!("右上角回滚“{item}”{count}磅……"),
+    }
+}
+
+pub fn format_mismatch(lang: Lang, item: &str, extra: &str) -> String {
+    match lang {
+        Lang::En => format!("Updated {item} for {extra}"),
+        Lang::Zh => format!("已更新 {item}"),
+    }
+}
+
+pub fn format_dead_helper(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Unused",
+        Lang::Zh => "未使用",
+    }
+}
+
+pub fn format_zh_reset(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => "单行中文",
+        _ => "Fallback：bad",
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            render = root / "crates/hortus-tui/src/render.rs"
+            render.write_text(
+                """
+pub fn draw(lang: Lang) {
+    let _ = (Key::ModeRead, Key::AgentOpenSettingsAction);
+    let _ = format_https_ok(lang, "a");
+    let _ = format_bad_helper(lang, "b", 1);
+    let _ = format_mismatch(lang, "c", "d");
+    let _ = format_zh_reset(lang);
+}
+""",
+                encoding="utf-8",
+            )
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            rules = {(v["rule"], v["key"].split(":")[0]) for v in report["violations"]}
+            self.assertIn(("forbidden_unit", "format_bad_helper"), rules)
+            self.assertIn(("forbidden_direction", "format_bad_helper"), rules)
+            self.assertIn(("preferred_term", "format_bad_helper"), rules)
+            self.assertIn(("chinese_curly_quote", "format_bad_helper"), rules)
+            self.assertIn(("bad_ellipsis", "format_bad_helper"), rules)
+            self.assertIn(("placeholder_mismatch", "format_mismatch"), rules)
+            self.assertIn(("dead_format_helper", "format_dead_helper"), rules)
+            self.assertIn(("en_fullwidth_punctuation", "format_zh_reset"), rules)
+            https_hits = [v for v in report["violations"] if "format_https_ok" in v["key"]]
+            self.assertEqual(https_hits, [], https_hits)
+
+    def test_strip_rust_cfg_test_handles_braces_in_strings_comments_and_raw_strings(self):
+        src = (
+            '#[cfg(test)]\n'
+            'mod tests {\n'
+            '    // comment with unbalanced }\n'
+            '    /* nested /* } */ } */\n'
+            '    const S: &str = "}}";\n'
+            '    const C: char = \'}\';\n'
+            '    const R: &str = r#"}"#;\n'
+            '}\n'
+            'pub fn prod() -> &\'static str { "中文生产" }\n'
+        )
+        stripped = CHECKER.strip_rust_cfg_test_blocks(src)
+        self.assertNotIn("comment with unbalanced", stripped)
+        self.assertNotIn("const R", stripped)
+        self.assertIn("pub fn prod()", stripped)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

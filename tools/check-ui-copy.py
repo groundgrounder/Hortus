@@ -34,8 +34,10 @@ ASCII_TERM_RE = re.compile(r"^[A-Za-z0-9_.+-]+(?: [A-Za-z0-9_.+-]+)*$")
 SHORTCUT_HINT_RE = re.compile(r"\((?:Ctrl|Shift|Alt|Cmd|Option|Command|F\d+)\b|[⌘⌃⌥]")
 PLACEHOLDER_STRIP_RE = re.compile(
     r"%(?:\d+\$)?(?:ll|l|h|hh)?(?:\.\d+)?[@dDuUxXoOfeEgGcCsSpFaA]"
-    r"|\{\d+\}|\{guide\}|%%"
+    r"|\{\d+\}|\{guide\}|\{[A-Za-z_][A-Za-z0-9_]*(?::[^}]*)?\}|%%"
 )
+NAMED_PLACEHOLDER_RE = re.compile(r"(?<!\{)\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?\}(?!\})")
+EMPTY_PLACEHOLDER_RE = re.compile(r"(?<!\{)\{(?::[^}]*)?\}(?!\})")
 CODE_TOKEN_STRIP_RE = re.compile(
     r"~?/[A-Za-z0-9_./-]+"
     r"|\b[a-z][a-z0-9_-]*\.[a-z]{2,5}\b"
@@ -167,14 +169,93 @@ def extract_android_placeholders(text: str) -> list[str]:
     return sorted(re.findall(r"%(?:\d+\$)?(?:\.\d+)?[sdf]", cleaned))
 
 
+def _skip_rust_string_or_comment(text: str, i: int) -> int:
+    """If `text[i:]` starts a Rust comment, string, raw string, or char literal,
+    return the index immediately after it; otherwise return `i`."""
+    n = len(text)
+    if i >= n:
+        return i
+    ch = text[i]
+    # Line comment
+    if ch == "/" and i + 1 < n and text[i + 1] == "/":
+        j = text.find("\n", i + 2)
+        return n if j == -1 else j
+    # Nested block comment
+    if ch == "/" and i + 1 < n and text[i + 1] == "*":
+        depth = 1
+        j = i + 2
+        while j < n and depth > 0:
+            if text.startswith("/*", j):
+                depth += 1
+                j += 2
+            elif text.startswith("*/", j):
+                depth -= 1
+                j += 2
+            else:
+                j += 1
+        return j
+    # Raw string literal: r"...", r#"..."#, br"...", br#"..."#
+    is_ident_prev = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+    if not is_ident_prev and (
+        ch == "r" or (ch == "b" and i + 1 < n and text[i + 1] == "r")
+    ):
+        j = i + (2 if ch == "b" else 1)
+        hashes = 0
+        while j < n and text[j] == "#":
+            hashes += 1
+            j += 1
+        if j < n and text[j] == '"':
+            close = '"' + ("#" * hashes)
+            end = text.find(close, j + 1)
+            return n if end == -1 else end + len(close)
+    # Normal or byte string literal
+    if ch == '"' or (
+        not is_ident_prev and ch == "b" and i + 1 < n and text[i + 1] == '"'
+    ):
+        j = i + (2 if ch == "b" else 1)
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == '"':
+                return j + 1
+            j += 1
+        return n
+    # Char or byte literal (ignoring Rust lifetimes like 'a / 'static)
+    if ch == "'" or (
+        not is_ident_prev and ch == "b" and i + 1 < n and text[i + 1] == "'"
+    ):
+        j = i + (2 if ch == "b" else 1)
+        if j < n and text[j] == "\\":
+            k = j + 2
+            while k < n and k <= j + 12:
+                if text[k] == "'":
+                    return k + 1
+                k += 1
+        elif j + 1 < n and text[j + 1] == "'":
+            return j + 2
+    return i
+
+
 def strip_rust_cfg_test_blocks(text: str) -> str:
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
+        skipped = _skip_rust_string_or_comment(text, i)
+        if skipped != i:
+            out.append(text[i:skipped])
+            i = skipped
+            continue
         if text.startswith("#[cfg(test)]", i):
             j = i + len("#[cfg(test)]")
-            while j < n and text[j] not in "{;":
+            while j < n:
+                sk = _skip_rust_string_or_comment(text, j)
+                if sk != j:
+                    j = sk
+                    continue
+                if text[j] in "{;":
+                    break
                 j += 1
             if j < n and text[j] == ";":
                 i = j + 1
@@ -183,6 +264,10 @@ def strip_rust_cfg_test_blocks(text: str) -> str:
                 depth = 1
                 j += 1
                 while j < n and depth > 0:
+                    sk = _skip_rust_string_or_comment(text, j)
+                    if sk != j:
+                        j = sk
+                        continue
                     ch = text[j]
                     if ch == "{":
                         depth += 1
@@ -203,27 +288,14 @@ RUST_PATH_ATTR_RE = re.compile(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]')
 
 
 def strip_rust_comments(text: str) -> str:
-    """Remove Rust line/block comments while preserving string literals."""
+    """Remove Rust line/block comments while preserving string, raw string, and char literals."""
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
-        if ch == '"':
-            j = i + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                    continue
-                if text[j] == '"':
-                    j += 1
-                    break
-                j += 1
-            out.append(text[i:j])
-            i = j
-            continue
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            j = text.find("\n", i)
+            j = text.find("\n", i + 2)
             i = n if j == -1 else j
             continue
         if ch == "/" and i + 1 < n and text[i + 1] == "*":
@@ -240,6 +312,11 @@ def strip_rust_comments(text: str) -> str:
                     j += 1
             out.append(" ")
             i = j
+            continue
+        skipped = _skip_rust_string_or_comment(text, i)
+        if skipped != i:
+            out.append(text[i:skipped])
+            i = skipped
             continue
         out.append(ch)
         i += 1
@@ -1028,8 +1105,10 @@ def check_tui(
 
     prod_parts: list[str] = []
     prod_files: list[Path] = []
+    helper_sources: list[tuple[str, str, int, str]] = []
     for f in collect_rust_production_files(root / "crates/hortus-tui/src"):
         txt = f.read_text(encoding="utf-8", errors="ignore")
+        rel_f = f.relative_to(root).as_posix()
         if f.name == "i18n.rs":
             stripped = strip_rust_cfg_test_blocks(txt)
             tr_start = stripped.find("pub fn tr(")
@@ -1038,12 +1117,37 @@ def check_tui(
                 if tr_end != -1:
                     tail = stripped[tr_end + 2 :]
                     prod_parts.append(tail)
-                    check_tui_i18n_helpers(rel_i18n, tail, tr_end + 2, stripped, violations)
+                    helper_sources.append((rel_f, tail, tr_end + 2, stripped))
+            continue
+        if f.name == "i18n_format.rs":
+            stripped = strip_rust_cfg_test_blocks(txt)
+            prod_parts.append(stripped)
+            helper_sources.append((rel_f, stripped, 0, stripped))
             continue
         prod_parts.append(strip_rust_cfg_test_blocks(txt))
         prod_files.append(f)
 
     prod_corpus = "\n".join(prod_parts)
+    other_corpus_parts: list[str] = []
+    for f in collect_rust_production_files(root / "crates/hortus-tui/src"):
+        if f.name in ("i18n.rs", "i18n_format.rs"):
+            continue
+        other_corpus_parts.append(
+            strip_rust_cfg_test_blocks(f.read_text(encoding="utf-8", errors="ignore"))
+        )
+    other_corpus = "\n".join(other_corpus_parts)
+
+    for rel_f, tail, tail_offset, full_stripped in helper_sources:
+        check_tui_i18n_helpers(
+            rel_f,
+            tail,
+            tail_offset,
+            full_stripped,
+            glossary,
+            other_corpus + "\n" + prod_corpus,
+            violations,
+        )
+
     key_allowlists: dict[str, str] = glossary.get("key_allowlists", {})
     for key in all_keys:
         if key not in key_allowlists and not re.search(rf"\bKey::{re.escape(key)}\b", prod_corpus):
@@ -1066,54 +1170,389 @@ def check_tui(
     }
 
 
+def _extract_rust_format_placeholders(lit: str) -> list[str]:
+    named = NAMED_PLACEHOLDER_RE.findall(lit)
+    empty_count = len(EMPTY_PLACEHOLDER_RE.findall(lit))
+    return sorted(named + ["{}"] * empty_count)
+
+
+def _iter_rust_string_literals(code: str) -> list[str]:
+    """Extract double-quoted string literal contents from comment-stripped Rust code."""
+    lits: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        is_ident_prev = i > 0 and (code[i - 1].isalnum() or code[i - 1] == "_")
+        if not is_ident_prev and ch == "r":
+            j = i + 1
+            hashes = 0
+            while j < n and code[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and code[j] == '"':
+                close = '"' + ("#" * hashes)
+                end = code.find(close, j + 1)
+                if end != -1:
+                    lits.append(code[j + 1 : end])
+                    i = end + len(close)
+                    continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if code[j] == "\\":
+                    j += 2
+                    continue
+                if code[j] == '"':
+                    lits.append(code[i + 1 : j])
+                    i = j + 1
+                    break
+                j += 1
+            else:
+                break
+            continue
+        i += 1
+    return lits
+
+
+def _check_helper_literal(
+    rel_file: str,
+    lineno: int,
+    fn_name: str,
+    lit: str,
+    in_zh_arm: bool,
+    glossary: dict[str, Any],
+    violations: list[dict[str, Any]],
+) -> None:
+    key = f"{fn_name}:{lineno}"
+    key_allowlists: dict[str, str] = glossary.get("key_allowlists", {})
+    if fn_name in key_allowlists:
+        return
+    diag_prefixes: list[str] = glossary.get("diagnostic_scope_prefixes", [])
+    diag_terms: list[str] = glossary.get("diagnostic_terms", [])
+    forbidden_dirs: list[str] = glossary.get("forbidden_directions", [])
+    is_diag = is_diagnostic_key(fn_name, diag_prefixes)
+
+    m_ell = ELLIPSIS_BAD_RE.search(lit)
+    if m_ell:
+        add_violation(
+            violations,
+            "punctuation_units_placeholders",
+            "tui",
+            key,
+            "bad_ellipsis",
+            f"Non-standard ellipsis '{m_ell.group(0)}' in {fn_name} ({lit!r}); use '…'",
+            file=rel_file,
+            line=lineno,
+            locale="zh-Hans" if in_zh_arm else "en",
+        )
+
+    if not in_zh_arm:
+        if CN_FULLWIDTH_PUNCT_RE.search(lit):
+            add_violation(
+                violations,
+                "punctuation_units_placeholders",
+                "tui",
+                key,
+                "en_fullwidth_punctuation",
+                f"Chinese fullwidth punctuation in i18n helper outside Lang::Zh: {lit!r}",
+                file=rel_file,
+                line=lineno,
+                locale="en",
+            )
+        elif CN_CHAR_RE.search(lit):
+            add_violation(
+                violations,
+                "coverage_and_hygiene",
+                "tui",
+                key,
+                "hardcoded_cn_ui_string",
+                f"Hardcoded Chinese string in i18n helper outside Lang::Zh: {lit!r}",
+                file=rel_file,
+                line=lineno,
+                locale="zh-Hans",
+            )
+        for word in dict.fromkeys(glossary.get("ui_forbidden_en", [])):
+            if term_matches(word, lit):
+                add_violation(
+                    violations,
+                    "glossary_and_forbidden",
+                    "tui",
+                    key,
+                    "forbidden_term",
+                    f"Forbidden term '{word}' in en helper {fn_name} ({lit!r})",
+                    file=rel_file,
+                    line=lineno,
+                    locale="en",
+                )
+        for unit in ("KiB", "MiB"):
+            if term_matches(unit, lit):
+                add_violation(
+                    violations,
+                    "punctuation_units_placeholders",
+                    "tui",
+                    key,
+                    "forbidden_unit",
+                    f"Non-standard unit '{unit}' in en helper {fn_name} ({lit!r})",
+                    file=rel_file,
+                    line=lineno,
+                    locale="en",
+                )
+        if not is_diag:
+            for dterm in diag_terms:
+                if ASCII_TERM_RE.match(dterm) and term_matches(dterm, lit):
+                    add_violation(
+                        violations,
+                        "glossary_and_forbidden",
+                        "tui",
+                        key,
+                        "diagnostic_term_leak",
+                        f"Diagnostic term '{dterm}' outside diagnostic scope in {fn_name} ({lit!r})",
+                        file=rel_file,
+                        line=lineno,
+                        locale="en",
+                    )
+        return
+
+    # `Lang::Zh` arm checks
+    preferred_zh: dict[str, list[str]] = {}
+    for pref, bads in glossary.get("preferred", {}).items():
+        preferred_zh.setdefault(pref, []).extend(bads)
+    for pref, bads in glossary.get("ui_preferred_zh", {}).items():
+        preferred_zh.setdefault(pref, []).extend(bads)
+    for pref, bads in preferred_zh.items():
+        for bad in dict.fromkeys(bads):
+            if term_matches(bad, lit):
+                add_violation(
+                    violations,
+                    "glossary_and_forbidden",
+                    "tui",
+                    key,
+                    "preferred_term",
+                    f"Deprecated term '{bad}' in zh-Hans helper {fn_name} ({lit!r}); use '{pref}'",
+                    file=rel_file,
+                    line=lineno,
+                    locale="zh-Hans",
+                )
+    for word in dict.fromkeys(glossary.get("forbidden", []) + glossary.get("ui_forbidden_zh", [])):
+        if term_matches(word, lit):
+            add_violation(
+                violations,
+                "glossary_and_forbidden",
+                "tui",
+                key,
+                "forbidden_term",
+                f"Forbidden term '{word}' in zh-Hans helper {fn_name} ({lit!r})",
+                file=rel_file,
+                line=lineno,
+                locale="zh-Hans",
+            )
+    if not is_diag:
+        for dterm in diag_terms:
+            if term_matches(dterm, lit):
+                add_violation(
+                    violations,
+                    "glossary_and_forbidden",
+                    "tui",
+                    key,
+                    "diagnostic_term_leak",
+                    f"Diagnostic term '{dterm}' outside diagnostic scope in {fn_name} ({lit!r})",
+                    file=rel_file,
+                    line=lineno,
+                    locale="zh-Hans",
+                )
+    if "“" in lit or "”" in lit:
+        add_violation(
+            violations,
+            "punctuation_units_placeholders",
+            "tui",
+            key,
+            "chinese_curly_quote",
+            f"Chinese curly quotes found in zh-Hans helper {fn_name} ({lit!r}); use 「」",
+            file=rel_file,
+            line=lineno,
+            locale="zh-Hans",
+        )
+    for unit in ("KiB", "MiB", "磅"):
+        if term_matches(unit, lit):
+            add_violation(
+                violations,
+                "punctuation_units_placeholders",
+                "tui",
+                key,
+                "forbidden_unit",
+                f"Non-standard unit '{unit}' in zh-Hans helper {fn_name} ({lit!r})",
+                file=rel_file,
+                line=lineno,
+                locale="zh-Hans",
+            )
+    zh_for_space = PLACEHOLDER_STRIP_RE.sub(" ", lit)
+    zh_for_space = CODE_TOKEN_STRIP_RE.sub(" ", zh_for_space)
+    m_space = CJK_LATIN_MISSING_SPACE_RE.search(zh_for_space)
+    if m_space:
+        add_violation(
+            violations,
+            "punctuation_units_placeholders",
+            "tui",
+            key,
+            "cjk_latin_spacing",
+            f"Missing space between CJK and Latin/digit at '{m_space.group(0)}' in {fn_name} ({lit!r})",
+            file=rel_file,
+            line=lineno,
+            locale="zh-Hans",
+        )
+    for direction in forbidden_dirs:
+        if direction in lit:
+            add_violation(
+                violations,
+                "layout_and_shortcuts",
+                "tui",
+                key,
+                "forbidden_direction",
+                f"Layout-coupled spatial direction '{direction}' in zh-Hans helper {fn_name} ({lit!r})",
+                file=rel_file,
+                line=lineno,
+                locale="zh-Hans",
+            )
+
+
+def _find_rust_fn_bodies(text: str) -> list[tuple[str, int, int, str]]:
+    """Return `(fn_name, start_char, end_char, body)` for `pub fn format_*`."""
+    results: list[tuple[str, int, int, str]] = []
+    for m in re.finditer(r"\bpub\s+fn\s+(format_[A-Za-z0-9_]+)\s*\(", text):
+        fn_name = m.group(1)
+        brace = text.find("{", m.end())
+        if brace == -1:
+            continue
+        depth = 1
+        j = brace + 1
+        n = len(text)
+        while j < n and depth > 0:
+            sk = _skip_rust_string_or_comment(text, j)
+            if sk != j:
+                j = sk
+                continue
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+            j += 1
+        results.append((fn_name, m.start(), j, text[brace:j]))
+    return results
+
+
+def _check_match_lang_placeholders(
+    rel_file: str,
+    fn_name: str,
+    fn_body: str,
+    fn_base_line: int,
+    violations: list[dict[str, Any]],
+) -> None:
+    """Compare `{named}` and `{}` placeholder sets between paired `Lang::En` / `Lang::Zh` arms."""
+    for mm in re.finditer(r"\bmatch\s+lang\s*\{", fn_body):
+        open_idx = mm.end() - 1
+        depth = 1
+        j = open_idx + 1
+        n = len(fn_body)
+        while j < n and depth > 0:
+            sk = _skip_rust_string_or_comment(fn_body, j)
+            if sk != j:
+                j = sk
+                continue
+            if fn_body[j] == "{":
+                depth += 1
+            elif fn_body[j] == "}":
+                depth -= 1
+            j += 1
+        block = fn_body[open_idx + 1 : j - 1]
+        block_line = fn_base_line + fn_body[:open_idx].count("\n")
+        pairs: dict[str, dict[str, list[str]]] = {}
+        for arm in re.finditer(
+            r"Lang::(En|Zh)((?:\s+if\s+[^=]+)?)\s*=>\s*(?:format!\s*\(\s*)?\"((?:[^\"\\]|\\.)*)\"",
+            block,
+        ):
+            loc, cond, lit = arm.group(1), re.sub(r"\s+", " ", arm.group(2).strip()), arm.group(3)
+            pairs.setdefault(cond, {})[loc] = _extract_rust_format_placeholders(lit)
+        for cond, by_loc in pairs.items():
+            if "En" in by_loc and "Zh" in by_loc and by_loc["En"] != by_loc["Zh"]:
+                label = f"{fn_name} ({cond})" if cond else fn_name
+                add_violation(
+                    violations,
+                    "punctuation_units_placeholders",
+                    "tui",
+                    label,
+                    "placeholder_mismatch",
+                    f"Placeholder mismatch in {label}: en={by_loc['En']} vs zh-Hans={by_loc['Zh']}",
+                    file=rel_file,
+                    line=block_line,
+                    locale="en/zh-Hans",
+                )
+
+
 def check_tui_i18n_helpers(
     rel_i18n: str,
     tail: str,
     tail_offset: int,
     full_stripped: str,
+    glossary: dict[str, Any],
+    ref_corpus: str,
     violations: list[dict[str, Any]],
 ) -> None:
-    """Scan `i18n.rs` helper functions (`format_*`, etc.) for English fullwidth punctuation
-    and unlocalized Chinese string literals outside `Lang::Zh` match arms."""
+    """Scan `i18n.rs` / `i18n_format.rs` helper functions (`format_*`, etc.) for glossary,
+    punctuation, unit, direction, `{named}` placeholder parity, and dead helper violations."""
     base_line = full_stripped[:tail_offset].count("\n")
+    key_allowlists: dict[str, str] = glossary.get("key_allowlists", {})
+    clean_tail = strip_rust_comments(tail)
+
+    # Dead `format_*` helper check (must have at least one call/reference outside its own `fn` def)
+    fn_spans = _find_rust_fn_bodies(tail)
+    for fn_name, start_off, end_off, fn_body in fn_spans:
+        fn_base_line = base_line + tail[:start_off].count("\n")
+        _check_match_lang_placeholders(rel_i18n, fn_name, strip_rust_comments(fn_body), fn_base_line, violations)
+        total_refs = len(re.findall(rf"\b{re.escape(fn_name)}\b", ref_corpus))
+        def_self = len(re.findall(rf"\b{re.escape(fn_name)}\b", tail[start_off:end_off]))
+        if fn_name not in key_allowlists and total_refs <= def_self:
+            add_violation(
+                violations,
+                "coverage_and_hygiene",
+                "tui",
+                fn_name,
+                "dead_format_helper",
+                f"Unreferenced TUI i18n helper {fn_name}",
+                file=rel_i18n,
+                line=fn_base_line + 1,
+            )
+
+    # Line-by-line scan preserving string literals (including `https://...`) and resetting `in_zh_arm`.
+    # Map line numbers to owning `pub fn` name when inside one.
+    fn_line_map: list[tuple[int, int, str]] = [
+        (tail[:s].count("\n") + 1, tail[:e].count("\n") + 1, name)
+        for name, s, e, _ in fn_spans
+    ]
     in_zh_arm = False
-    for offset, raw_line in enumerate(tail.splitlines(), 1):
+    for offset, raw_line in enumerate(clean_tail.splitlines(), 1):
         lineno = base_line + offset
-        s = raw_line.split("//", 1)[0]
-        if "Lang::Zh" in s:
+        fn_name = next(
+            (name for s_ln, e_ln, name in fn_line_map if s_ln <= offset <= e_ln),
+            rel_i18n,
+        )
+        stripped_line = raw_line.strip()
+        if stripped_line.startswith(("pub fn ", "fn ")) or stripped_line == "}":
+            in_zh_arm = False
+        code_no_lits = re.sub(r'"(?:[^"\\]|\\.)*"', '""', raw_line)
+        line_has_zh = bool(re.search(r"\bLang::Zh\b", code_no_lits))
+        line_has_en = bool(re.search(r"\bLang::En\b", code_no_lits))
+        if line_has_zh:
             in_zh_arm = True
-        elif "Lang::En" in s:
+        elif line_has_en:
             in_zh_arm = False
-        elif s.strip().startswith("pub fn ") or s.strip() == "}":
+
+        for lit in _iter_rust_string_literals(raw_line):
+            _check_helper_literal(rel_i18n, lineno, fn_name, lit, in_zh_arm, glossary, violations)
+
+        # Single-line match arm (`Lang::Zh => "...",`) ends immediately after this line.
+        if (line_has_zh or line_has_en) and code_no_lits.rstrip().endswith(","):
             in_zh_arm = False
-        for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', s):
-            lit = m.group(1)
-            if in_zh_arm:
-                continue
-            if CN_FULLWIDTH_PUNCT_RE.search(lit):
-                add_violation(
-                    violations,
-                    "punctuation_units_placeholders",
-                    "tui",
-                    f"{rel_i18n}:{lineno}",
-                    "en_fullwidth_punctuation",
-                    f"Chinese fullwidth punctuation in i18n helper outside Lang::Zh: {lit!r}",
-                    file=rel_i18n,
-                    line=lineno,
-                    locale="en",
-                )
-            elif CN_CHAR_RE.search(lit):
-                add_violation(
-                    violations,
-                    "coverage_and_hygiene",
-                    "tui",
-                    f"{rel_i18n}:{lineno}",
-                    "hardcoded_cn_ui_string",
-                    f"Hardcoded Chinese string in i18n helper outside Lang::Zh: {lit!r}",
-                    file=rel_i18n,
-                    line=lineno,
-                    locale="zh-Hans",
-                )
 
 
 def run_check(root: Path, glossary_path: Path) -> dict[str, Any]:
