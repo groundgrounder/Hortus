@@ -407,6 +407,131 @@ pub(crate) fn update_api_profiles(
     Ok(())
 }
 
+/// Updates only `model` and `reasoning_effort` for an existing profile id in place, preserving
+/// every other key, comment, and unknown field. Removes `reasoning_effort` when `None` (keeping
+/// any attached comments). Creates a new entry from `profile` when absent.
+pub(crate) fn set_api_profile_model_and_effort_in_place(
+    document: &mut DocumentMut,
+    profile: &ApiAgentProfile,
+) -> io::Result<()> {
+    if document.get("agent").is_none() {
+        document["agent"] = Item::Table(Table::new());
+    }
+    let agent = document["agent"].as_table_mut().ok_or_else(invalid)?;
+    let mut empty_array = false;
+    if let Some(item) = agent.get_mut("api_profiles") {
+        if let Some(profiles) = item.as_array_of_tables_mut() {
+            if let Some(table) = profiles
+                .iter_mut()
+                .find(|table| profile_id(table) == Some(profile.id.as_str()))
+            {
+                set_value(table, "model", Value::from(profile.model.as_str()));
+                if let Some(effort) = profile.reasoning_effort.as_deref() {
+                    set_value(table, "reasoning_effort", Value::from(effort));
+                } else {
+                    remove_table_key_preserving_comments(table, "reasoning_effort");
+                }
+                return Ok(());
+            }
+        } else if item.as_array().is_some_and(toml_edit::Array::is_empty) {
+            empty_array = true;
+        } else {
+            return Err(invalid());
+        }
+    }
+    if agent
+        .get("profiles")
+        .and_then(Item::as_array_of_tables)
+        .is_some_and(|cli_profiles| {
+            cli_profiles.iter().any(|table| {
+                table.get("id").and_then(Item::as_str).map(str::trim) == Some(profile.id.as_str())
+            })
+        })
+    {
+        return Err(io::Error::other("agent.profile_invalid"));
+    }
+    if empty_array {
+        agent.remove("api_profiles");
+    }
+    if agent.get("api_profiles").is_none() {
+        agent.insert("api_profiles", Item::ArrayOfTables(ArrayOfTables::new()));
+    }
+    let profiles = agent
+        .get_mut("api_profiles")
+        .and_then(Item::as_array_of_tables_mut)
+        .ok_or_else(invalid)?;
+    let mut entry = Table::new();
+    for (key, value) in [
+        ("id", profile.id.as_str()),
+        ("name", profile.name.as_str()),
+        ("format", profile.format.as_str()),
+        ("base_url", profile.base_url.as_str()),
+        ("model", profile.model.as_str()),
+    ] {
+        entry.insert(key, Item::Value(Value::from(value)));
+    }
+    if let Some(effort) = profile.reasoning_effort.as_deref() {
+        entry.insert("reasoning_effort", Item::Value(Value::from(effort)));
+    }
+    profiles.push(entry);
+    Ok(())
+}
+
+fn remove_table_key_preserving_comments(table: &mut Table, key: &str) {
+    let Some((name, item)) = table.get_key_value(key) else {
+        return;
+    };
+    let prefix = name
+        .leaf_decor()
+        .prefix()
+        .and_then(|s| s.as_str())
+        .unwrap_or_default();
+    let suffix = item
+        .as_value()
+        .and_then(|v| v.decor().suffix())
+        .and_then(|s| s.as_str())
+        .unwrap_or_default();
+    let mut comments = prefix.trim_end_matches([' ', '\t']).to_owned();
+    if suffix.contains('#') {
+        comments.push_str(suffix.trim_start());
+        comments.push('\n');
+    }
+    let next = table
+        .iter()
+        .skip_while(|(k, _)| *k != key)
+        .skip(1)
+        .find(|(_, v)| v.is_value())
+        .map(|(k, _)| k.to_owned());
+    table.remove(key);
+    if !comments.contains('#') {
+        return;
+    }
+    if let Some(mut next_key) = next.as_deref().and_then(|k| table.key_mut(k)) {
+        let decor = next_key.leaf_decor_mut();
+        comments.push_str(decor.prefix().and_then(|s| s.as_str()).unwrap_or_default());
+        decor.set_prefix(comments);
+    } else if let Some(prev_key_name) = table
+        .iter()
+        .filter(|(_, v)| v.is_value())
+        .last()
+        .map(|(k, _)| k.to_owned())
+        && let Some(val) = table.get_mut(&prev_key_name).and_then(Item::as_value_mut)
+    {
+        let existing = val
+            .decor()
+            .suffix()
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let trailing = if existing.is_empty() || existing.ends_with('\n') {
+            format!("{existing}{comments}")
+        } else {
+            format!("{existing}\n{comments}")
+        };
+        val.decor_mut().set_suffix(trailing);
+    }
+}
+
 fn optional(table: &mut dyn TableLike, key: &str, value: Option<Value>) {
     if let Some(value) = value {
         set_value(table, key, value);
@@ -881,6 +1006,131 @@ unknown_flag = "stay"
         assert_eq!(
             store
                 .update_api_agent_profile_base_url(&bad)
+                .unwrap_err()
+                .to_string(),
+            "agent.invalid_config"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn model_and_effort_update_preserves_fields_comments_and_handles_removal() {
+        let (_root, store, _input) = store();
+        let path = store.config_path();
+        fs::write(
+            &path,
+            r#"# Top comment
+[agent]
+# Profile comment
+[[agent.api_profiles]]
+id = "api"
+name = "Custom name"
+format = "openai"
+base_url = "http://127.0.0.1:8080/v1" # Keep endpoint comment
+model = "old-model" # Keep model comment
+proxy = { mode = "force_proxy", url = "socks5h://127.0.0.1:1080", extension = "keep-proxy" }
+# Effort note
+reasoning_effort = "low" # Keep effort comment
+temperature = 0.2
+max_tokens = 4096
+max_steps = 8
+unknown_flag = "stay"
+"#,
+        )
+        .unwrap();
+        let seed = ApiAgentProfile {
+            id: "api".into(),
+            name: "Ignored name".into(),
+            format: "openai".into(),
+            base_url: "http://127.0.0.1:9999/v1".into(),
+            model: "new-model".into(),
+            proxy: None,
+            reasoning_effort: Some("high".into()),
+            temperature: None,
+            max_tokens: None,
+            max_steps: None,
+        };
+        store
+            .update_api_agent_profile_model_and_effort(&seed)
+            .unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        for preserved in [
+            "# Top comment",
+            "# Profile comment",
+            "name = \"Custom name\"",
+            "base_url = \"http://127.0.0.1:8080/v1\" # Keep endpoint comment",
+            "model = \"new-model\" # Keep model comment",
+            "extension = \"keep-proxy\"",
+            "# Effort note",
+            "reasoning_effort = \"high\" # Keep effort comment",
+            "temperature = 0.2",
+            "max_tokens = 4096",
+            "max_steps = 8",
+            "unknown_flag = \"stay\"",
+        ] {
+            assert!(
+                contents.contains(preserved),
+                "missing {preserved}: {contents}"
+            );
+        }
+
+        // Setting reasoning_effort to None removes the key while preserving comments.
+        let cleared = ApiAgentProfile {
+            reasoning_effort: None,
+            ..seed.clone()
+        };
+        store
+            .update_api_agent_profile_model_and_effort(&cleared)
+            .unwrap();
+        let contents_after = fs::read_to_string(&path).unwrap();
+        assert!(
+            !contents_after.contains("reasoning_effort"),
+            "reasoning_effort key should be removed: {contents_after}"
+        );
+        for preserved in [
+            "# Top comment",
+            "# Effort note",
+            "# Keep effort comment",
+            "base_url = \"http://127.0.0.1:8080/v1\"",
+            "temperature = 0.2",
+            "max_tokens = 4096",
+            "max_steps = 8",
+            "unknown_flag = \"stay\"",
+        ] {
+            assert!(
+                contents_after.contains(preserved),
+                "missing after removal {preserved}: {contents_after}"
+            );
+        }
+
+        // Creates a canonical entry when builtin profile is absent.
+        let builtin = ApiAgentProfile {
+            id: "anthropic".into(),
+            name: "Anthropic".into(),
+            format: "anthropic".into(),
+            base_url: "https://api.anthropic.com/v1".into(),
+            model: "claude-opus-4-6".into(),
+            reasoning_effort: Some("medium".into()),
+            ..seed.clone()
+        };
+        store
+            .update_api_agent_profile_model_and_effort(&builtin)
+            .unwrap();
+        let profiles = store.api_agent_profiles().unwrap();
+        let created = profiles.iter().find(|p| p.id == "anthropic").unwrap();
+        assert_eq!(created.name, "Anthropic");
+        assert_eq!(created.model, "claude-opus-4-6");
+        assert_eq!(created.reasoning_effort.as_deref(), Some("medium"));
+
+        // Invalid effort leaves disk untouched.
+        let before = fs::read(&path).unwrap();
+        let bad = ApiAgentProfile {
+            reasoning_effort: Some("turbo".into()),
+            ..builtin
+        };
+        assert_eq!(
+            store
+                .update_api_agent_profile_model_and_effort(&bad)
                 .unwrap_err()
                 .to_string(),
             "agent.invalid_config"

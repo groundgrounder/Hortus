@@ -1513,6 +1513,32 @@ impl Store {
         atomic_write(&path, document.to_string().as_bytes())
     }
 
+    /// Updates only `model` and `reasoning_effort` of one `[[agent.api_profiles]]` entry
+    /// in place, removing `reasoning_effort` when `None` and preserving existing fields,
+    /// comments, and unknown keys; inserts a new entry if absent.
+    pub fn update_api_agent_profile_model_and_effort(
+        &self,
+        profile: &ApiAgentProfile,
+    ) -> io::Result<()> {
+        let normalized = profile.normalized()?;
+        let _guard = config_write_guard();
+        let _flock = acquire_file_lock(&self.directories.config, ".config.lock")?;
+        let path = self.config_path();
+        let text = match fs::read(&path) {
+            Ok(bytes) => {
+                String::from_utf8(bytes).map_err(|_| io::Error::other("config.invalid_utf8"))?
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => DEFAULT_CONFIG.to_owned(),
+            Err(err) => return Err(err),
+        };
+        let mut document = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| io::Error::other("config.invalid_toml"))?;
+        api_agent::set_api_profile_model_and_effort_in_place(&mut document, &normalized)?;
+        api_agent::strip_api_keys(&mut document);
+        atomic_write(&path, document.to_string().as_bytes())
+    }
+
     /// 读取设置界面的完整快照；语法损坏以外的字段问题返回诊断而不是整体失败。
     pub fn editable_config(&self) -> io::Result<EditableConfig> {
         self.editable_config_with_digest(None)
