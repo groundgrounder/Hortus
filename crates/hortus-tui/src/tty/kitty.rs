@@ -112,47 +112,6 @@ pub fn encode_virtual_delete(image_id: u32) -> String {
     format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\")
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn encode_placeholder_slice(
-    image_id: u32,
-    placement_id: u32,
-    screen_x: u16,
-    screen_y: u16,
-    img_row_start: usize,
-    img_row_end: usize,
-    img_col_start: usize,
-    img_col_end: usize,
-) -> String {
-    if img_row_start >= img_row_end || img_col_start >= img_col_end {
-        return String::new();
-    }
-    let (r, g, b) = (
-        (image_id >> 16) & 0xFF,
-        (image_id >> 8) & 0xFF,
-        image_id & 0xFF,
-    );
-    let (pr, pg, pb) = (
-        (placement_id >> 16) & 0xFF,
-        (placement_id >> 8) & 0xFF,
-        placement_id & 0xFF,
-    );
-    let mut out = String::new();
-    let _ = write!(out, "\x1b[38;2;{r};{g};{b}m\x1b[58;2;{pr};{pg};{pb}m");
-    for (dy, img_row) in (img_row_start..img_row_end).enumerate() {
-        let _ = write!(
-            out,
-            "\x1b[{};{}H",
-            screen_y as usize + dy + 1,
-            screen_x as usize + 1
-        );
-        for img_col in img_col_start..img_col_end {
-            out.push_str(&placeholder_symbol(image_id, img_row, img_col));
-        }
-    }
-    out.push_str("\x1b[59m\x1b[39m");
-    out
-}
-
 pub fn encode_osc66_heading(
     scale: u8,
     text: &str,
@@ -202,30 +161,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn image_upload_placement_and_clipped_placeholder_slices_match_spec() {
+    fn image_upload_and_placement_match_spec() {
         let payload = vec![0x89u8; 5000];
         let upload = encode_image_upload(42, &payload);
         assert!(upload.contains("\x1b_Ga=t,f=100,i=42,q=2,m=1;"));
         assert!(upload.contains("\x1b_Gm=0;"));
         let placement = encode_virtual_placement(42, 3, 20, 6);
         assert_eq!(placement, "\x1b_Ga=p,U=1,i=42,p=3,c=20,r=6,q=2\x1b\\");
-
-        let slice = encode_placeholder_slice(42, 3, 2, 0, 3, 6, 0, 4);
-        let row3_mark = diacritic_for(3);
-        let row0_mark = diacritic_for(0);
-        let row2_mark = diacritic_for(2);
-        let col0_mark = diacritic_for(0);
-        let col3_mark = diacritic_for(3);
-        assert!(slice.contains(&format!("{PLACEHOLDER_CHAR}{row3_mark}{col0_mark}")));
-        assert!(slice.contains(&format!("{PLACEHOLDER_CHAR}{row3_mark}{col3_mark}")));
-        assert!(!slice.contains(&format!("{PLACEHOLDER_CHAR}{row0_mark}{col0_mark}")));
-        assert!(!slice.contains(&format!("{PLACEHOLDER_CHAR}{row2_mark}{col0_mark}")));
-        assert_eq!(slice.matches(PLACEHOLDER_CHAR).count(), 12);
+        let sym = placeholder_symbol(42, 3, 2);
+        assert!(sym.starts_with(PLACEHOLDER_CHAR));
+        assert!(sym.contains(diacritic_for(3)));
+        assert!(sym.contains(diacritic_for(2)));
         assert_eq!(image_id_fg(0x123456), Color::Rgb(0x12, 0x34, 0x56));
+        assert_eq!(placement_id_underline(0x010203), Color::Rgb(1, 2, 3));
     }
 
     #[test]
-    fn osc66_heading_sanitizes_and_encodes_scale() {
+    fn osc66_heading_sanitizes_and_bounds_payload_bytes() {
         let seq = encode_osc66_heading(
             2,
             "Title;with\nctrl",
@@ -236,6 +188,25 @@ mod tests {
             false,
         );
         assert!(seq.contains("\x1b]66;s=2;Title with ctrl\x1b\\"));
+
+        let huge = format!("{};{}", "界".repeat(2000), "\x1b".repeat(500));
+        let bounded = encode_osc66_heading(
+            2,
+            &huge,
+            0,
+            0,
+            crate::theme::CATPPUCCIN_MOCHA.heading_fg,
+            crate::theme::CATPPUCCIN_MOCHA.doc_bg,
+            false,
+        );
+        let payload = bounded
+            .split("\x1b]66;s=2;")
+            .nth(1)
+            .and_then(|s| s.split("\x1b\\").next())
+            .expect("osc66 payload");
+        assert!(payload.len() <= 4096, "payload len={}", payload.len());
+        assert!(!payload.contains(';'));
+        assert!(!payload.contains('\x1b'));
     }
 
     #[test]

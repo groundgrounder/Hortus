@@ -1,0 +1,394 @@
+// Hortus - Terminal native workspace frontend
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Sole terminal output committer (`CSI ?2026h/l`) and staged RAII `TerminalGuard`.
+
+use crate::tty::{
+    ALT_SCREEN_ENTER, ALT_SCREEN_LEAVE, BRACKETED_PASTE_DISABLE, BRACKETED_PASTE_ENABLE,
+    CURSOR_HIDE, CURSOR_SHOW, CellMetrics, FrameImageRef, ImageRegistry, MOUSE_DISABLE,
+    MOUSE_ENABLE, Proto, SGR_RESET, SYNC_BEGIN, SYNC_END, encode_osc66_heading,
+    encode_virtual_delete, probe_cell_metrics,
+};
+use base64::Engine as _;
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use ratatui_core::layout::{Position, Rect};
+use ratatui_core::terminal::{Frame, Terminal, TerminalOptions, Viewport};
+use ratatui_crossterm::CrosstermBackend;
+use std::cell::RefCell;
+use std::io::{self, Write};
+use std::rc::Rc;
+
+#[derive(Clone, Default)]
+struct SharedBuf(Rc<RefCell<Vec<u8>>>);
+
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct Osc66Payload<'a> {
+    pub screen_row: u16,
+    pub screen_col: u16,
+    pub scale: u8,
+    pub text: &'a str,
+    pub fg: crate::theme::Rgb,
+    pub bg: crate::theme::Rgb,
+    pub ansi: bool,
+}
+
+pub struct FrameCommit<'a> {
+    pub proto: Proto,
+    pub images: Vec<FrameImageRef<'a>>,
+    pub osc66: Vec<Osc66Payload<'a>>,
+    pub clipboard_osc52: Option<&'a str>,
+    pub cursor: Option<(u16, u16)>,
+}
+
+/// Staged RAII terminal lifecycle owner.
+///
+/// Each mode flag is flipped only after activation succeeds; `Drop` independently restores
+/// every active mode so mid-init errors, panics, and normal exits leave the terminal clean.
+pub struct TerminalGuard {
+    raw_mode: bool,
+    alt_screen: bool,
+    mouse_capture: bool,
+    bracketed_paste: bool,
+    cursor_hidden: bool,
+    sync_active: bool,
+    drop_to_stdout: bool,
+    pub registry: ImageRegistry,
+    pub proto: Proto,
+    pub cell_metrics: CellMetrics,
+}
+
+impl TerminalGuard {
+    pub fn enter(proto: Proto) -> Result<Self, String> {
+        let mut guard = Self {
+            raw_mode: false,
+            alt_screen: false,
+            mouse_capture: false,
+            bracketed_paste: false,
+            cursor_hidden: false,
+            sync_active: false,
+            drop_to_stdout: true,
+            registry: ImageRegistry::default(),
+            proto,
+            cell_metrics: probe_cell_metrics(),
+        };
+        enable_raw_mode().map_err(|e| e.to_string())?;
+        guard.raw_mode = true;
+
+        let mut out = io::stdout();
+        write_and_flush(&mut out, ALT_SCREEN_ENTER).map_err(|e| e.to_string())?;
+        guard.alt_screen = true;
+
+        // Enable button/scroll/drag + SGR coordinates without `?1003h` hover spam.
+        write_and_flush(&mut out, MOUSE_ENABLE).map_err(|e| e.to_string())?;
+        guard.mouse_capture = true;
+
+        write_and_flush(&mut out, BRACKETED_PASTE_ENABLE).map_err(|e| e.to_string())?;
+        guard.bracketed_paste = true;
+
+        write_and_flush(&mut out, CURSOR_HIDE).map_err(|e| e.to_string())?;
+        guard.cursor_hidden = true;
+
+        Ok(guard)
+    }
+
+    /// Creates a detached guard for off-terminal frame capture without mutating host TTY state.
+    pub fn detached(proto: Proto, cell_metrics: CellMetrics) -> Self {
+        Self {
+            raw_mode: false,
+            alt_screen: false,
+            mouse_capture: false,
+            bracketed_paste: false,
+            cursor_hidden: false,
+            sync_active: false,
+            drop_to_stdout: false,
+            registry: ImageRegistry::default(),
+            proto,
+            cell_metrics,
+        }
+    }
+
+    pub fn refresh_cell_metrics(&mut self) -> bool {
+        let next = probe_cell_metrics();
+        if next != self.cell_metrics {
+            self.cell_metrics = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Writes the exact teardown sequence into `out` (also used by unit tests).
+    pub fn write_teardown_into(&mut self, out: &mut impl Write) {
+        if self.sync_active || self.alt_screen {
+            let _ = out.write_all(SYNC_END.as_bytes());
+            self.sync_active = false;
+        }
+        let _ = out.write_all(SGR_RESET.as_bytes());
+        for id in self.registry.all_uploaded_ids() {
+            let _ = out.write_all(encode_virtual_delete(id).as_bytes());
+        }
+        self.registry.queue_clear_all();
+        if self.bracketed_paste {
+            let _ = out.write_all(BRACKETED_PASTE_DISABLE.as_bytes());
+            self.bracketed_paste = false;
+        }
+        if self.mouse_capture {
+            let _ = out.write_all(MOUSE_DISABLE.as_bytes());
+            self.mouse_capture = false;
+        }
+        if self.cursor_hidden || self.alt_screen {
+            let _ = out.write_all(CURSOR_SHOW.as_bytes());
+            self.cursor_hidden = false;
+        }
+        if self.alt_screen {
+            let _ = out.write_all(ALT_SCREEN_LEAVE.as_bytes());
+            self.alt_screen = false;
+        }
+        let _ = out.flush();
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if !self.drop_to_stdout {
+            return;
+        }
+        let mut out = io::stdout();
+        self.write_teardown_into(&mut out);
+        if self.raw_mode {
+            let _ = disable_raw_mode();
+            self.raw_mode = false;
+        }
+    }
+}
+
+/// Sole frame committer wrapping every dirty frame inside one `CSI ?2026h`..`CSI ?2026l` write.
+pub struct FrameWriter {
+    terminal: Terminal<CrosstermBackend<SharedBuf>>,
+    diff_buf: SharedBuf,
+    last_area: Rect,
+    frame_buf: Vec<u8>,
+}
+
+impl FrameWriter {
+    pub fn new(initial_area: Rect) -> Result<Self, String> {
+        let diff_buf = SharedBuf(Rc::new(RefCell::new(Vec::with_capacity(16 * 1024))));
+        let backend = CrosstermBackend::new(diff_buf.clone());
+        let terminal = Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Fixed(initial_area),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            terminal,
+            diff_buf,
+            last_area: initial_area,
+            frame_buf: Vec::with_capacity(32 * 1024),
+        })
+    }
+
+    pub fn last_area(&self) -> Rect {
+        self.last_area
+    }
+
+    /// Renders one frame into the internal diff buffer using a fixed `area` snapshot.
+    pub fn render<T>(
+        &mut self,
+        area: Rect,
+        registry: &mut ImageRegistry,
+        render_fn: impl FnOnce(&mut Frame<'_>, &mut ImageRegistry) -> (T, Option<(u16, u16)>),
+    ) -> Result<(T, Option<(u16, u16)>), String> {
+        if area != self.last_area {
+            self.terminal.resize(area).map_err(|e| e.to_string())?;
+            self.last_area = area;
+        }
+        self.diff_buf.0.borrow_mut().clear();
+        let (rendered, cursor) = {
+            let mut frame = self.terminal.get_frame();
+            let (rendered, cursor) = render_fn(&mut frame, registry);
+            if let Some((cx, cy)) = cursor {
+                frame.set_cursor_position((cx, cy));
+            }
+            (rendered, cursor)
+        };
+        let cursor_pos = cursor.map(|(x, y)| Position::new(x, y));
+        self.terminal
+            .apply_buffer_with_cursor(cursor_pos)
+            .map_err(|e| e.to_string())?;
+        Ok((rendered, cursor))
+    }
+
+    /// Assembles uploads, placements, Ratatui's placeholder diff, OSC sequences, and cursor
+    /// restoration inside a single `CSI ?2026h`..`CSI ?2026l` write to `out`.
+    pub fn flush_frame(
+        &mut self,
+        guard: &mut TerminalGuard,
+        out: &mut impl Write,
+        commit: FrameCommit<'_>,
+    ) -> Result<(), String> {
+        self.frame_buf.clear();
+        self.frame_buf.extend_from_slice(SYNC_BEGIN.as_bytes());
+        guard.sync_active = true;
+
+        // 1. Emit deletes, LRU evictions, `a=t` uploads, and `a=p,U=1` placements BEFORE diffs.
+        guard
+            .registry
+            .sync_frame_resources(&commit.images, commit.proto, &mut self.frame_buf);
+
+        // 2. Append Ratatui's cell diff (sole writer of `U+10EEEE` placeholders) and cursor update.
+        self.frame_buf.extend_from_slice(&self.diff_buf.0.borrow());
+
+        // 3. Emit optional `OSC 66` scaled headings and `OSC 52` clipboard write.
+        let mut touched_cursor = false;
+        if commit.proto == Proto::Kitty {
+            for run in &commit.osc66 {
+                let seq = encode_osc66_heading(
+                    run.scale,
+                    run.text,
+                    run.screen_row,
+                    run.screen_col,
+                    run.fg,
+                    run.bg,
+                    run.ansi,
+                );
+                self.frame_buf.extend_from_slice(seq.as_bytes());
+                touched_cursor = true;
+            }
+        }
+        if let Some(clip) = commit.clipboard_osc52 {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(clip.as_bytes());
+            let _ = write!(self.frame_buf, "\x1b]52;c;{b64}\x07");
+            touched_cursor = true;
+        }
+
+        // 4. Restore hardware cursor position inside the sync block if OSC moved it.
+        if touched_cursor && let Some((cx, cy)) = commit.cursor {
+            let _ = write!(self.frame_buf, "\x1b[{};{}H", cy + 1, cx + 1);
+        }
+
+        self.frame_buf.extend_from_slice(SYNC_END.as_bytes());
+        let res = out
+            .write_all(&self.frame_buf)
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string());
+        guard.sync_active = false;
+        res
+    }
+
+    /// Convenience helper flushing directly to stdout.
+    pub fn flush_stdout(
+        &mut self,
+        guard: &mut TerminalGuard,
+        commit: FrameCommit<'_>,
+    ) -> Result<(), String> {
+        let mut out = io::stdout();
+        self.flush_frame(guard, &mut out, commit)
+    }
+}
+
+fn write_and_flush(out: &mut impl Write, seq: &str) -> io::Result<()> {
+    out.write_all(seq.as_bytes())?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::CATPPUCCIN_MOCHA;
+
+    #[test]
+    fn frame_writer_wraps_sync_orders_uploads_before_placeholders_and_restores_cursor() {
+        let area = Rect::new(0, 0, 20, 4);
+        let mut writer = FrameWriter::new(area).unwrap();
+        let mut guard = TerminalGuard {
+            raw_mode: false,
+            alt_screen: true,
+            mouse_capture: true,
+            bracketed_paste: true,
+            cursor_hidden: true,
+            sync_active: false,
+            drop_to_stdout: false,
+            registry: ImageRegistry::default(),
+            proto: Proto::Kitty,
+            cell_metrics: CellMetrics::DEFAULT,
+        };
+        let mut out = Vec::new();
+        let img_id = guard.registry.id_for(crate::tty::ImageAssetKey::new(
+            crate::tty::AssetKind::Diagram,
+            "a",
+            16,
+            32,
+            1,
+        ));
+        let (_, cursor) = writer
+            .render(area, &mut guard.registry, |frame, _reg| {
+                if let Some(cell) = frame.buffer_mut().cell_mut((0, 1)) {
+                    cell.set_symbol("\u{10EEEE}\u{0305}\u{0305}");
+                    cell.set_fg(crate::tty::image_id_fg(img_id));
+                    cell.set_bg(CATPPUCCIN_MOCHA.doc_bg_color());
+                    cell.underline_color = crate::tty::placement_id_underline(1);
+                }
+                ((), Some((3, 2)))
+            })
+            .unwrap();
+        writer
+            .flush_frame(
+                &mut guard,
+                &mut out,
+                FrameCommit {
+                    proto: Proto::Kitty,
+                    images: vec![FrameImageRef {
+                        image_id: img_id,
+                        placement_id: 1,
+                        cols: 1,
+                        rows: 1,
+                        png: b"PNG",
+                    }],
+                    osc66: vec![Osc66Payload {
+                        screen_row: 0,
+                        screen_col: 0,
+                        scale: 2,
+                        text: "Hi",
+                        fg: CATPPUCCIN_MOCHA.heading_fg,
+                        bg: CATPPUCCIN_MOCHA.doc_bg,
+                        ansi: false,
+                    }],
+                    clipboard_osc52: None,
+                    cursor,
+                },
+            )
+            .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with(SYNC_BEGIN));
+        assert!(s.ends_with(SYNC_END));
+        let up_pos = s.find("a=t,f=100,").unwrap();
+        let pl_pos = s.find("a=p,U=1,").unwrap();
+        let ph_pos = s.find('\u{10EEEE}').unwrap();
+        assert!(up_pos < ph_pos && pl_pos < ph_pos);
+        assert!(s.contains("\x1b[3;4H\x1b[?2026l"));
+
+        let mut teardown = Vec::new();
+        guard.write_teardown_into(&mut teardown);
+        let td = String::from_utf8(teardown).unwrap();
+        assert!(td.contains(SYNC_END));
+        assert!(td.contains(SGR_RESET));
+        assert!(td.contains(BRACKETED_PASTE_DISABLE));
+        assert!(td.contains(MOUSE_DISABLE));
+        assert!(td.contains(CURSOR_SHOW));
+        assert!(td.contains(ALT_SCREEN_LEAVE));
+        assert!(td.contains(&format!("a=d,d=I,i={img_id}")));
+    }
+}

@@ -11,9 +11,10 @@ pub mod fonts;
 mod math;
 pub mod math_ascii;
 
+pub use crate::tty::{AssetKind, CellMetrics};
 pub use diagram_ascii::render_mermaid_ascii;
 
-use crate::theme::Palette;
+use crate::theme::{Palette, Rgb};
 use diagram::layout_diagram;
 use fonts::FontAtlas;
 use hortus_diagram::{Scene as DiagramScene, SystemFonts, parse_diagram_at};
@@ -22,7 +23,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
+    FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint,
+    Stroke, StrokeDash, Transform,
 };
 
 const MAX_CACHE_ENTRIES: usize = 64;
@@ -30,18 +32,15 @@ const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PIXMAP_DIM: u32 = 4096;
 const RASTER_SCALE: f32 = 2.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AssetKind {
-    Diagram,
-    MathDisplay,
-    MathInline,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CacheKey {
     kind: AssetKind,
     content_hash: u64,
     width_key: u32,
+    cell_w: u32,
+    cell_h: u32,
+    max_cols: u16,
+    max_rows: u16,
     theme_hash: u64,
 }
 
@@ -50,6 +49,8 @@ struct CacheKey {
 pub struct RasterImage {
     pub width_px: u32,
     pub height_px: u32,
+    pub cell_cols: u16,
+    pub cell_rows: u16,
     pub png: Vec<u8>,
 }
 
@@ -99,20 +100,90 @@ impl Rasterizer {
             kind: AssetKind::Diagram,
             content_hash: hash_str(source),
             width_key: width_logical.round() as u32,
+            cell_w: 0,
+            cell_h: 0,
+            max_cols: 0,
+            max_rows: 0,
             theme_hash: palette.cache_fingerprint(),
         };
         if let Some(hit) = self.get_cached(&key) {
             return Ok(hit);
         }
+        let pixmap = self.render_mermaid_pixmap(source, width_logical, palette)?;
+        let image = Arc::new(pixmap_to_raster_image(pixmap)?);
+        self.insert_cache(key, Arc::clone(&image));
+        Ok(image)
+    }
+
+    /// Rasterizes a Mermaid diagram centered onto an exact `(cols * cell.width_px) x (rows * cell.height_px)`
+    /// `palette.doc_bg` canvas so terminal virtual placements never letterbox or pillarbox.
+    pub fn rasterize_mermaid_fitted(
+        &mut self,
+        source: &str,
+        width_logical: f64,
+        max_cols: usize,
+        max_rows: u16,
+        cell: CellMetrics,
+        palette: &Palette,
+    ) -> Result<(Arc<RasterImage>, u16, u16), String> {
+        let width_logical = width_logical.clamp(220.0, 1200.0);
+        let max_c = max_cols.clamp(1, u16::MAX as usize) as u16;
+        let max_r = max_rows.max(1);
+        let key = CacheKey {
+            kind: AssetKind::Diagram,
+            content_hash: hash_str(source),
+            width_key: width_logical.round() as u32,
+            cell_w: cell.width_px,
+            cell_h: cell.height_px,
+            max_cols: max_c,
+            max_rows: max_r,
+            theme_hash: palette.cache_fingerprint(),
+        };
+        if let Some(hit) = self.get_cached(&key) {
+            let (c, r) = (hit.cell_cols, hit.cell_rows);
+            return Ok((hit, c, r));
+        }
+        let pixmap = self.render_mermaid_pixmap(source, width_logical, palette)?;
+        let (cols, rows) = fit_block_cells(pixmap.width(), pixmap.height(), max_c, max_r, cell);
+        let image = Arc::new(composite_to_cell_canvas(
+            &pixmap,
+            cols,
+            rows,
+            cell,
+            palette.doc_bg,
+            true,
+        )?);
+        self.insert_cache(key, Arc::clone(&image));
+        Ok((image, cols, rows))
+    }
+
+    /// Rasterizes a Mermaid diagram at its natural zoomed cell size (for Diagram Viewer panning)
+    /// pre-composited onto an exact cell-aligned `palette.doc_bg` canvas.
+    pub fn rasterize_mermaid_scaled(
+        &mut self,
+        source: &str,
+        width_logical: f64,
+        cell: CellMetrics,
+        palette: &Palette,
+    ) -> Result<(Arc<RasterImage>, u16, u16), String> {
+        let max_cols = (MAX_PIXMAP_DIM / cell.width_px.max(1)).clamp(1, 256) as usize;
+        let max_rows = (MAX_PIXMAP_DIM / cell.height_px.max(1)).clamp(1, 128) as u16;
+        self.rasterize_mermaid_fitted(source, width_logical, max_cols, max_rows, cell, palette)
+    }
+
+    fn render_mermaid_pixmap(
+        &mut self,
+        source: &str,
+        width_logical: f64,
+        palette: &Palette,
+    ) -> Result<Pixmap, String> {
         let diagram = parse_diagram_at(source, 0).map_err(|e| e.to_string())?;
         let fonts = self
             .diagram_fonts
             .as_mut()
             .ok_or_else(|| "no system fonts available for diagram layout".to_owned())?;
         let scene = layout_diagram(diagram, width_logical, palette, fonts)?;
-        let image = Arc::new(self.rasterize_diagram_scene(&scene, palette)?);
-        self.insert_cache(key, Arc::clone(&image));
-        Ok(image)
+        diagram::rasterize_scene_pixmap(&mut self.fonts, &scene, palette)
     }
 
     pub fn rasterize_math(
@@ -130,11 +201,78 @@ impl Rasterizer {
             kind,
             content_hash: hash_str(latex),
             width_key: u32::from(display),
+            cell_w: 0,
+            cell_h: 0,
+            max_cols: 0,
+            max_rows: 0,
             theme_hash: palette.cache_fingerprint(),
         };
         if let Some(hit) = self.get_cached(&key) {
             return Ok(hit);
         }
+        let pixmap = self.render_math_pixmap(latex, display, palette)?;
+        let image = Arc::new(pixmap_to_raster_image(pixmap)?);
+        self.insert_cache(key, Arc::clone(&image));
+        Ok(image)
+    }
+
+    /// Rasterizes a display or inline math formula centered onto an exact
+    /// `(cols * cell.width_px) x (rows * cell.height_px)` `palette.doc_bg` canvas.
+    pub fn rasterize_math_fitted(
+        &mut self,
+        latex: &str,
+        display: bool,
+        max_cols: usize,
+        max_rows: u16,
+        cell: CellMetrics,
+        palette: &Palette,
+    ) -> Result<(Arc<RasterImage>, u16, u16), String> {
+        let kind = if display {
+            AssetKind::MathDisplay
+        } else {
+            AssetKind::MathInline
+        };
+        let max_c = max_cols.clamp(1, u16::MAX as usize) as u16;
+        let max_r = if display { max_rows.max(1) } else { 1 };
+        let key = CacheKey {
+            kind,
+            content_hash: hash_str(latex),
+            width_key: u32::from(display),
+            cell_w: cell.width_px,
+            cell_h: cell.height_px,
+            max_cols: max_c,
+            max_rows: max_r,
+            theme_hash: palette.cache_fingerprint(),
+        };
+        if let Some(hit) = self.get_cached(&key) {
+            let (c, r) = (hit.cell_cols, hit.cell_rows);
+            return Ok((hit, c, r));
+        }
+        let pixmap = self.render_math_pixmap(latex, display, palette)?;
+        let (cols, rows) = if display {
+            fit_block_cells(pixmap.width(), pixmap.height(), max_c, max_r, cell)
+        } else {
+            let cols = fit_inline_math_cols(pixmap.width(), pixmap.height(), max_c, cell);
+            (cols, 1)
+        };
+        let image = Arc::new(composite_to_cell_canvas(
+            &pixmap,
+            cols,
+            rows,
+            cell,
+            palette.doc_bg,
+            display,
+        )?);
+        self.insert_cache(key, Arc::clone(&image));
+        Ok((image, cols, rows))
+    }
+
+    fn render_math_pixmap(
+        &mut self,
+        latex: &str,
+        display: bool,
+        palette: &Palette,
+    ) -> Result<Pixmap, String> {
         let style = if display {
             MStyle::Display
         } else {
@@ -164,9 +302,7 @@ impl Rasterizer {
             }
         }
         let body_size = if display { 18.0 } else { 14.0 };
-        let image = Arc::new(self.rasterize_math_scene(&scene, body_size, palette)?);
-        self.insert_cache(key, Arc::clone(&image));
-        Ok(image)
+        math::rasterize_scene_pixmap(&mut self.fonts, &scene, body_size, palette)
     }
 
     pub fn rasterize_diagram_scene(
@@ -221,6 +357,14 @@ impl Rasterizer {
 }
 
 pub(crate) fn pixmap_to_raster_image(pixmap: Pixmap) -> Result<RasterImage, String> {
+    pixmap_to_raster_image_with_cells(pixmap, 0, 0)
+}
+
+fn pixmap_to_raster_image_with_cells(
+    pixmap: Pixmap,
+    cell_cols: u16,
+    cell_rows: u16,
+) -> Result<RasterImage, String> {
     let width_px = pixmap.width();
     let height_px = pixmap.height();
     let png = pixmap
@@ -229,8 +373,77 @@ pub(crate) fn pixmap_to_raster_image(pixmap: Pixmap) -> Result<RasterImage, Stri
     Ok(RasterImage {
         width_px,
         height_px,
+        cell_cols,
+        cell_rows,
         png,
     })
+}
+
+fn fit_block_cells(
+    src_w: u32,
+    src_h: u32,
+    max_cols: u16,
+    max_rows: u16,
+    cell: CellMetrics,
+) -> (u16, u16) {
+    let cw = cell.width_px.max(1) as f32;
+    let ch = cell.height_px.max(1) as f32;
+    let nat_cols = (src_w as f32 / cw).ceil().max(1.0);
+    let nat_rows = (src_h as f32 / ch).ceil().max(1.0);
+    let max_c = (u32::from(max_cols).min(MAX_PIXMAP_DIM / cell.width_px.max(1))).max(1) as f32;
+    let max_r = (u32::from(max_rows).min(MAX_PIXMAP_DIM / cell.height_px.max(1))).max(1) as f32;
+    let mut scale = 1.0_f32;
+    if nat_cols > max_c {
+        scale = scale.min(max_c / nat_cols);
+    }
+    if nat_rows * scale > max_r {
+        scale = scale.min(max_r / nat_rows);
+    }
+    (
+        (nat_cols * scale).round().clamp(1.0, max_c) as u16,
+        (nat_rows * scale).round().clamp(1.0, max_r) as u16,
+    )
+}
+
+fn fit_inline_math_cols(src_w: u32, src_h: u32, max_cols: u16, cell: CellMetrics) -> u16 {
+    let max_c = u32::from(max_cols)
+        .min(MAX_PIXMAP_DIM / cell.width_px.max(1))
+        .max(1);
+    let scaled_w = src_w as f32 * (cell.height_px as f32 / src_h.max(1) as f32);
+    ((scaled_w / cell.width_px.max(1) as f32).ceil().max(1.0) as u32).min(max_c) as u16
+}
+
+fn composite_to_cell_canvas(
+    src: &Pixmap,
+    cols: u16,
+    rows: u16,
+    cell: CellMetrics,
+    bg: Rgb,
+    allow_downscale_only: bool,
+) -> Result<RasterImage, String> {
+    let canvas_w = (u32::from(cols) * cell.width_px.max(1)).clamp(1, MAX_PIXMAP_DIM);
+    let canvas_h = (u32::from(rows) * cell.height_px.max(1)).clamp(1, MAX_PIXMAP_DIM);
+    let src_w = src.width().max(1) as f32;
+    let src_h = src.height().max(1) as f32;
+    let mut scale = (canvas_w as f32 / src_w).min(canvas_h as f32 / src_h);
+    if allow_downscale_only {
+        scale = scale.min(1.0);
+    }
+    let draw_w = src_w * scale;
+    let draw_h = src_h * scale;
+    let dx = (canvas_w as f32 - draw_w) * 0.5;
+    let dy = (canvas_h as f32 - draw_h) * 0.5;
+
+    let mut canvas = Pixmap::new(canvas_w, canvas_h)
+        .ok_or_else(|| "failed to allocate cell canvas".to_owned())?;
+    canvas.fill(bg.to_skia());
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bilinear,
+        ..PixmapPaint::default()
+    };
+    let transform = Transform::from_scale(scale, scale).post_translate(dx, dy);
+    canvas.draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
+    pixmap_to_raster_image_with_cells(canvas, cols, rows)
 }
 
 pub(crate) fn fill_path(

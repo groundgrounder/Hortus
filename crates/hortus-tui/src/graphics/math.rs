@@ -19,6 +19,15 @@ pub(crate) fn rasterize_scene(
     body_size: f64,
     palette: &Palette,
 ) -> Result<RasterImage, String> {
+    pixmap_to_raster_image(rasterize_scene_pixmap(fonts, scene, body_size, palette)?)
+}
+
+pub(crate) fn rasterize_scene_pixmap(
+    fonts: &mut FontAtlas,
+    scene: &hortus_math::Scene,
+    body_size: f64,
+    palette: &Palette,
+) -> Result<Pixmap, String> {
     let em = (body_size * hortus_math::TYPOGRAPHY_SCALE) as f32;
     let (pad_x, pad_y) = (8.0_f32, 6.0_f32);
     let logical_w = (scene.width as f32 * em + pad_x * 2.0).max(12.0);
@@ -151,7 +160,7 @@ pub(crate) fn rasterize_scene(
             }
         }
     }
-    pixmap_to_raster_image(pixmap)
+    Ok(pixmap)
 }
 
 fn math_color(color: &hortus_math::Color, default_fg: tiny_skia::Color) -> tiny_skia::Color {

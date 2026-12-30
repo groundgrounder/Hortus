@@ -69,6 +69,14 @@ pub(crate) fn rasterize_scene(
     scene: &DiagramScene,
     palette: &Palette,
 ) -> Result<RasterImage, String> {
+    pixmap_to_raster_image(rasterize_scene_pixmap(fonts, scene, palette)?)
+}
+
+pub(crate) fn rasterize_scene_pixmap(
+    fonts: &mut FontAtlas,
+    scene: &DiagramScene,
+    palette: &Palette,
+) -> Result<Pixmap, String> {
     let logical_w = scene.width.max(16.0) as f32;
     let logical_h = scene.height.max(16.0) as f32;
     let px_w = ((logical_w * RASTER_SCALE).ceil() as u32).clamp(1, MAX_PIXMAP_DIM);
@@ -218,7 +226,7 @@ pub(crate) fn rasterize_scene(
             }
         }
     }
-    pixmap_to_raster_image(pixmap)
+    Ok(pixmap)
 }
 
 fn is_full_canvas_rect(rect: &Rect, scene_w: f64, scene_h: f64) -> bool {
