@@ -42,9 +42,12 @@ impl AppServices {
         let font_warning = ensure_katex_fonts_registered_sync().err();
         let windows = Arc::new(WindowRegistry::new());
         let config = ConfigService::new(Arc::clone(&core), Arc::clone(&windows));
+        let data_dir = std::path::Path::new(core.data_directory());
         let api_secrets: Arc<dyn ApiSecretStore> =
-            Arc::new(FileApiSecretStore::default_for_core(&core));
-        let api_models_cache = ApiModelsCache::default_for_core(&core);
+            Arc::new(FileApiSecretStore::in_data_dir(data_dir));
+        let api_models_cache = ApiModelsCache::file(
+            data_dir.join(crate::services::api_secret_store::API_MODELS_FILE_NAME),
+        );
         let services = Arc::new(Self {
             core,
             diagram_engine,
