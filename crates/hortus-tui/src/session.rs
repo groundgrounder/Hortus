@@ -268,6 +268,140 @@ impl DocSession {
         })
     }
 
+    /// Opens an external configuration or theme file (e.g. `config.toml`) in standalone mode.
+    pub fn open_external_file(
+        file: &Path,
+        display_name: impl Into<String>,
+        mode: Mode,
+    ) -> io::Result<Self> {
+        let mut session = Self::open_standalone(file, Some(mode))?;
+        let name = display_name.into();
+        session.syntax_lang = syntax_lang_for_name(&name, session.kind);
+        session.display_name = name;
+        Ok(session)
+    }
+
+    pub fn root_path(&self) -> Option<&Path> {
+        match &self.scope {
+            SessionScope::Folder { root, .. } => Some(root.as_path()),
+            SessionScope::Standalone { .. } => None,
+        }
+    }
+
+    pub fn standalone_path(&self) -> Option<&Path> {
+        match &self.scope {
+            SessionScope::Folder { .. } => None,
+            SessionScope::Standalone { canonical_path, .. } => Some(canonical_path.as_path()),
+        }
+    }
+
+    /// Upgrades a standalone document session into a folder-scoped session in place,
+    /// preserving unsaved edits, mode, cursor, and scroll state.
+    pub fn upgrade_to_folder(&mut self, root: PathBuf, files: Vec<String>, rel_path: String) {
+        let active_index = files.iter().position(|f| f == &rel_path).unwrap_or(0);
+        let full = root.join(&rel_path);
+        self.scope = SessionScope::Folder {
+            root,
+            files,
+            active_index,
+        };
+        self.open_path = Some(full);
+        self.kind = file_kind_to_document_kind(file_kind(&rel_path));
+        self.is_mmd = self.kind == DocumentKind::Mermaid;
+        self.syntax_lang = syntax_lang_for_name(&rel_path, self.kind);
+        self.display_name = rel_path;
+    }
+
+    /// Reloads the backing file from disk, clearing dirty state and clamping cursor.
+    pub fn reload_from_disk(&mut self) -> io::Result<()> {
+        let Some(path) = self.open_path.clone() else {
+            return Ok(());
+        };
+        let (doc, format, baseline) = read_document(&path)?;
+        self.doc = doc;
+        self.format = format;
+        self.baseline = baseline;
+        self.dirty = false;
+        self.pending_table_space = None;
+        self.diagram_drawer_collapsed = None;
+        self.clamp_cursor();
+        Ok(())
+    }
+
+    /// Returns the UTF-8 byte offset of the current cursor inside `self.text()`.
+    pub fn byte_offset_of_cursor(&self) -> usize {
+        let text = self.text();
+        let mut offset = 0usize;
+        for (idx, line) in text.split('\n').enumerate() {
+            if idx == self.cursor.line {
+                let col = snap_to_grapheme_boundary(line, self.cursor.byte_col);
+                return offset + col;
+            }
+            offset += line.len() + 1;
+        }
+        text.len()
+    }
+
+    /// Converts a UTF-8 byte offset into a grapheme-aligned `SourcePos`.
+    pub fn source_pos_from_byte_offset(text: &str, byte_offset: usize) -> SourcePos {
+        let target = byte_offset.min(text.len());
+        let mut offset = 0usize;
+        let lines: Vec<&str> = text.split('\n').collect();
+        for (line_idx, line) in lines.iter().enumerate() {
+            let line_end = offset + line.len();
+            if target <= line_end {
+                let local = snap_to_grapheme_boundary(line, target - offset);
+                return SourcePos {
+                    line: line_idx,
+                    byte_col: local,
+                };
+            }
+            offset = line_end + 1;
+        }
+        let last = lines.len().saturating_sub(1);
+        SourcePos {
+            line: last,
+            byte_col: lines.get(last).map_or(0, |l| l.len()),
+        }
+    }
+
+    /// Opens a specific relative path inside a folder root.
+    pub fn open_folder_file(
+        root: &Path,
+        files: Vec<String>,
+        rel_path: &str,
+        mode: Mode,
+    ) -> io::Result<Self> {
+        let full = root.join(rel_path);
+        let (doc, format, baseline) = read_document(&full)?;
+        let active_index = files.iter().position(|f| f == rel_path).unwrap_or(0);
+        let kind = file_kind_to_document_kind(file_kind(rel_path));
+        let is_mmd = kind == DocumentKind::Mermaid;
+        let syntax_lang = syntax_lang_for_name(rel_path, kind);
+        Ok(Self {
+            scope: SessionScope::Folder {
+                root: root.to_path_buf(),
+                files,
+                active_index,
+            },
+            doc,
+            format,
+            baseline,
+            dirty: false,
+            mode,
+            cursor: SourcePos::default(),
+            preferred_col: None,
+            scroll_row: 0,
+            diagram_drawer_collapsed: None,
+            pending_table_space: None,
+            open_path: Some(full),
+            display_name: rel_path.to_owned(),
+            is_mmd,
+            kind,
+            syntax_lang,
+        })
+    }
+
     pub fn is_folder(&self) -> bool {
         matches!(self.scope, SessionScope::Folder { .. })
     }
@@ -1117,6 +1251,13 @@ fn find_fenced_code_block_at_line(lines: &[&str], target_line: usize) -> Option<
 struct StagingGuard {
     dir: PathBuf,
     _tempdir: Option<tempfile::TempDir>,
+}
+
+pub fn choose_same_volume_staging_dir(target: &Path, vault_root: Option<&Path>) -> Option<PathBuf> {
+    choose_same_volume_staging(target, vault_root).map(|mut g| {
+        let p = g.dir.clone();
+        g._tempdir.take().map(|td| td.keep()).unwrap_or(p)
+    })
 }
 
 fn choose_same_volume_staging(target: &Path, vault_root: Option<&Path>) -> Option<StagingGuard> {

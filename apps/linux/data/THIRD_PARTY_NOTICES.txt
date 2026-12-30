@@ -82,6 +82,8 @@ pango-sys 0.22.11 — MIT
   Source: https://github.com/gtk-rs/gtk-rs-core
 pin-project-lite 0.2.18 — MIT (chosen from Apache-2.0 OR MIT)
   Source: https://github.com/taiki-e/pin-project-lite
+pin-project-lite 0.2.19 — MIT (chosen from Apache-2.0 OR MIT)
+  Source: https://github.com/taiki-e/pin-project-lite
 portable-atomic 1.15.0 — MIT (chosen from Apache-2.0 OR MIT)
   Source: https://github.com/taiki-e/portable-atomic
 proc-macro-crate 3.5.0 — MIT (chosen from MIT OR Apache-2.0)
@@ -90,6 +92,8 @@ proc-macro2 1.0.107 — MIT (chosen from MIT OR Apache-2.0)
   Source: https://github.com/dtolnay/proc-macro2
 quote 1.0.47 — MIT (chosen from MIT OR Apache-2.0)
   Source: https://github.com/dtolnay/quote
+rustc-hash 2.1.3 — MIT (chosen from Apache-2.0 OR MIT)
+  Source: https://github.com/rust-lang/rustc-hash
 rustc-hash 2.1.4 — MIT (chosen from Apache-2.0 OR MIT)
   Source: https://github.com/rust-lang/rustc-hash
 rustix 1.1.5 — MIT (chosen from Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)
@@ -667,6 +671,8 @@ The above copyright notice and this permission notice (including the next paragr
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
+bytes 1.12.1 — MIT
+  Source: https://github.com/tokio-rs/bytes
 bytes 1.12.2 — MIT
   Source: https://github.com/tokio-rs/bytes
 

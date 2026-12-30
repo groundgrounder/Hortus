@@ -112,6 +112,10 @@ pub struct Palette {
     pub err_fg: Rgb,
     pub edge_fg: Rgb,
     pub rule_strong: Rgb,
+    pub add_fg: Rgb,
+    pub add_bg: Rgb,
+    pub del_fg: Rgb,
+    pub del_bg: Rgb,
 }
 
 impl Palette {
@@ -259,6 +263,38 @@ impl Palette {
         }
     }
 
+    pub fn add_fg_color(&self) -> RgbColor {
+        if self.ansi {
+            RgbColor::Green
+        } else {
+            self.add_fg.to_ratatui()
+        }
+    }
+
+    pub fn add_bg_color(&self) -> RgbColor {
+        if self.ansi {
+            RgbColor::Reset
+        } else {
+            self.add_bg.to_ratatui()
+        }
+    }
+
+    pub fn del_fg_color(&self) -> RgbColor {
+        if self.ansi {
+            RgbColor::Red
+        } else {
+            self.del_fg.to_ratatui()
+        }
+    }
+
+    pub fn del_bg_color(&self) -> RgbColor {
+        if self.ansi {
+            RgbColor::Reset
+        } else {
+            self.del_bg.to_ratatui()
+        }
+    }
+
     pub fn syntax_color(&self, kind: SyntaxTokenKind) -> RgbColor {
         if self.ansi {
             return match kind {
@@ -348,6 +384,10 @@ pub const CATPPUCCIN_MOCHA: Palette = Palette {
     err_fg: Rgb::new(0xF3, 0x8B, 0xA8),
     edge_fg: Rgb::new(0x7F, 0x84, 0x9C),
     rule_strong: Rgb::new(0x45, 0x47, 0x5A),
+    add_fg: Rgb::new(0xA6, 0xE3, 0xA1),
+    add_bg: Rgb::new(0x26, 0x2C, 0x31),
+    del_fg: Rgb::new(0xF3, 0x8B, 0xA8),
+    del_bg: Rgb::new(0x2E, 0x23, 0x32),
 };
 
 pub const CATPPUCCIN_LATTE: Palette = Palette {
@@ -385,6 +425,10 @@ pub const CATPPUCCIN_LATTE: Palette = Palette {
     err_fg: Rgb::new(0xB5, 0x0D, 0x31),
     edge_fg: Rgb::new(0x7C, 0x7F, 0x93),
     rule_strong: Rgb::new(0xAC, 0xB0, 0xBE),
+    add_fg: Rgb::new(0x2B, 0x72, 0x1D),
+    add_bg: Rgb::new(0xD7, 0xE2, 0xDD),
+    del_fg: Rgb::new(0xB5, 0x0D, 0x31),
+    del_bg: Rgb::new(0xE4, 0xD7, 0xE0),
 };
 
 pub const TOKYONIGHT_NIGHT: Palette = Palette {
@@ -422,6 +466,10 @@ pub const TOKYONIGHT_NIGHT: Palette = Palette {
     err_fg: Rgb::new(0xF7, 0x76, 0x8E),
     edge_fg: Rgb::new(0x73, 0x7A, 0xA2),
     rule_strong: Rgb::new(0x41, 0x48, 0x68),
+    add_fg: Rgb::new(0x9E, 0xCE, 0x6A),
+    add_bg: Rgb::new(0x24, 0x28, 0x26),
+    del_fg: Rgb::new(0xF7, 0x76, 0x8E),
+    del_bg: Rgb::new(0x2D, 0x20, 0x29),
 };
 
 pub const TOKYONIGHT_DAY: Palette = Palette {
@@ -459,6 +507,10 @@ pub const TOKYONIGHT_DAY: Palette = Palette {
     err_fg: Rgb::new(0xAD, 0x18, 0x43),
     edge_fg: Rgb::new(0x5E, 0x67, 0x89),
     rule_strong: Rgb::new(0x96, 0x9E, 0xC2),
+    add_fg: Rgb::new(0x34, 0x58, 0x17),
+    add_bg: Rgb::new(0xCB, 0xD0, 0xD2),
+    del_fg: Rgb::new(0xAD, 0x18, 0x43),
+    del_bg: Rgb::new(0xDB, 0xCA, 0xD7),
 };
 
 pub const GRUVBOX_DARK_MEDIUM: Palette = Palette {
@@ -496,6 +548,10 @@ pub const GRUVBOX_DARK_MEDIUM: Palette = Palette {
     err_fg: Rgb::new(0xFB, 0x49, 0x34),
     edge_fg: Rgb::new(0x92, 0x83, 0x74),
     rule_strong: Rgb::new(0x66, 0x5C, 0x54),
+    add_fg: Rgb::new(0xB8, 0xBB, 0x26),
+    add_bg: Rgb::new(0x2E, 0x31, 0x22),
+    del_fg: Rgb::new(0xFB, 0x49, 0x34),
+    del_bg: Rgb::new(0x35, 0x24, 0x23),
 };
 
 pub const GRUVBOX_LIGHT_MEDIUM: Palette = Palette {
@@ -533,6 +589,10 @@ pub const GRUVBOX_LIGHT_MEDIUM: Palette = Palette {
     err_fg: Rgb::new(0x9D, 0x00, 0x06),
     edge_fg: Rgb::new(0x7C, 0x6F, 0x64),
     rule_strong: Rgb::new(0xA8, 0x99, 0x84),
+    add_fg: Rgb::new(0x58, 0x55, 0x09),
+    add_bg: Rgb::new(0xE3, 0xD9, 0xAC),
+    del_fg: Rgb::new(0x9D, 0x00, 0x06),
+    del_bg: Rgb::new(0xE9, 0xD2, 0xAF),
 };
 
 pub const KANAGAWA_WAVE: Palette = Palette {
@@ -570,6 +630,10 @@ pub const KANAGAWA_WAVE: Palette = Palette {
     err_fg: Rgb::new(0xFF, 0x7A, 0x7E),
     edge_fg: Rgb::new(0x72, 0x71, 0x69),
     rule_strong: Rgb::new(0x54, 0x54, 0x6D),
+    add_fg: Rgb::new(0x98, 0xBB, 0x6C),
+    add_bg: Rgb::new(0x22, 0x25, 0x26),
+    del_fg: Rgb::new(0xFF, 0x7A, 0x7E),
+    del_bg: Rgb::new(0x2B, 0x1C, 0x22),
 };
 
 pub const KANAGAWA_LOTUS: Palette = Palette {
@@ -607,6 +671,10 @@ pub const KANAGAWA_LOTUS: Palette = Palette {
     err_fg: Rgb::new(0xA3, 0x24, 0x35),
     edge_fg: Rgb::new(0x71, 0x6E, 0x61),
     rule_strong: Rgb::new(0xA0, 0x9C, 0x82),
+    add_fg: Rgb::new(0x44, 0x5C, 0x28),
+    add_bg: Rgb::new(0xDA, 0xD7, 0xA9),
+    del_fg: Rgb::new(0xA3, 0x24, 0x35),
+    del_bg: Rgb::new(0xE5, 0xD3, 0xAB),
 };
 
 pub const ROSE_PINE: Palette = Palette {
@@ -644,6 +712,10 @@ pub const ROSE_PINE: Palette = Palette {
     err_fg: Rgb::new(0xEB, 0x6F, 0x92),
     edge_fg: Rgb::new(0x6E, 0x6A, 0x86),
     rule_strong: Rgb::new(0x52, 0x4F, 0x67),
+    add_fg: Rgb::new(0x9C, 0xCF, 0xD8),
+    add_bg: Rgb::new(0x2B, 0x2F, 0x3F),
+    del_fg: Rgb::new(0xEB, 0x6F, 0x92),
+    del_bg: Rgb::new(0x33, 0x25, 0x38),
 };
 
 pub const ROSE_PINE_DAWN: Palette = Palette {
@@ -681,6 +753,10 @@ pub const ROSE_PINE_DAWN: Palette = Palette {
     err_fg: Rgb::new(0x9E, 0x42, 0x5B),
     edge_fg: Rgb::new(0x79, 0x75, 0x93),
     rule_strong: Rgb::new(0x98, 0x93, 0xA5),
+    add_fg: Rgb::new(0x21, 0x60, 0x6B),
+    add_bg: Rgb::new(0xE2, 0xE0, 0xDA),
+    del_fg: Rgb::new(0x9E, 0x42, 0x5B),
+    del_bg: Rgb::new(0xEC, 0xDC, 0xD7),
 };
 
 pub const ANSI_THEME: Palette = Palette {
@@ -718,7 +794,63 @@ pub const ANSI_THEME: Palette = Palette {
     err_fg: CATPPUCCIN_MOCHA.err_fg,
     edge_fg: CATPPUCCIN_MOCHA.edge_fg,
     rule_strong: CATPPUCCIN_MOCHA.rule_strong,
+    add_fg: CATPPUCCIN_MOCHA.add_fg,
+    add_bg: CATPPUCCIN_MOCHA.add_bg,
+    del_fg: CATPPUCCIN_MOCHA.del_fg,
+    del_bg: CATPPUCCIN_MOCHA.del_bg,
 };
+
+pub const THEME_FAMILIES: [(&str, &str, &str, &str); 5] = [
+    (
+        "catppuccin",
+        "Catppuccin",
+        "catppuccin_mocha",
+        "catppuccin_latte",
+    ),
+    (
+        "tokyonight",
+        "Tokyo Night",
+        "tokyonight_night",
+        "tokyonight_day",
+    ),
+    (
+        "gruvbox",
+        "Gruvbox",
+        "gruvbox_dark_medium",
+        "gruvbox_light_medium",
+    ),
+    ("kanagawa", "Kanagawa", "kanagawa_wave", "kanagawa_lotus"),
+    ("rosepine", "Rosé Pine", "rose_pine", "rose_pine_dawn"),
+];
+
+pub fn custom_theme_toml_for_palette(base: &Palette) -> String {
+    let inherits = if base.ansi || base.slug.ends_with(".toml") {
+        "catppuccin_mocha"
+    } else {
+        base.slug.as_ref()
+    };
+    let doc_bg = base.doc_bg.to_hex();
+    let mantle = base.mantle_bg.to_hex();
+    let fg = base.ink_primary.to_hex();
+    let accent = base.accent.to_hex();
+    let heading = base.heading_fg.to_hex();
+    let link = base.link_fg.to_hex();
+    let keyword = base.syn_kw.to_hex();
+    let constant = base.math_fg.to_hex();
+    hortus_config::custom_theme_template(
+        inherits,
+        &[
+            ("bg", &doc_bg),
+            ("mantle", &mantle),
+            ("fg", &fg),
+            ("accent", &accent),
+            ("heading", &heading),
+            ("link", &link),
+            ("keyword", &keyword),
+            ("constant", &constant),
+        ],
+    )
+}
 
 pub const BUILTIN_PRESETS: [&Palette; 10] = [
     &CATPPUCCIN_MOCHA,

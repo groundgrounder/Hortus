@@ -390,6 +390,7 @@ pub struct LayoutParams<'a> {
     pub pending_table_space: Option<PendingTableSpace>,
     pub content_width: usize,
     pub diagram_drawer_collapsed: Option<usize>,
+    pub osc66_heading_scale: bool,
     pub palette: &'a Palette,
     pub rasterizer: &'a mut Rasterizer,
 }
@@ -807,6 +808,7 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
 
         // Check if this is an H1 heading eligible for OSC 66 scaling (non-cursor or Read mode).
         if !is_cursor_line
+            && params.osc66_heading_scale
             && params.proto.supports_osc66()
             && let Some((level, prefix_len)) = heading_prefix(line_text)
             && level == 1
@@ -2449,6 +2451,7 @@ $$
             pending_table_space: None,
             content_width: 60,
             diagram_drawer_collapsed: None,
+            osc66_heading_scale: true,
             palette: &CATPPUCCIN_MOCHA,
             rasterizer: &mut raster,
         });
@@ -2496,6 +2499,7 @@ $$
             pending_table_space: None,
             content_width: 60,
             diagram_drawer_collapsed: None,
+            osc66_heading_scale: true,
             palette: &CATPPUCCIN_MOCHA,
             rasterizer: &mut raster,
         });
@@ -2527,6 +2531,7 @@ $$
                 pending_table_space: None,
                 content_width: 32, // forces multiple soft wraps
                 diagram_drawer_collapsed: None,
+                osc66_heading_scale: true,
                 palette: &CATPPUCCIN_MOCHA,
                 rasterizer: &mut raster,
             });
@@ -2570,6 +2575,7 @@ $$
             pending_table_space: None,
             content_width: 80,
             diagram_drawer_collapsed: None,
+            osc66_heading_scale: true,
             palette: &CATPPUCCIN_MOCHA,
             rasterizer: &mut raster,
         });
@@ -2601,6 +2607,7 @@ $$
             pending_table_space: None,
             content_width: 80,
             diagram_drawer_collapsed: None,
+            osc66_heading_scale: true,
             palette: &CATPPUCCIN_MOCHA,
             rasterizer: &mut raster,
         });
@@ -2621,6 +2628,7 @@ $$
             pending_table_space: None,
             content_width: 80,
             diagram_drawer_collapsed: None,
+            osc66_heading_scale: true,
             palette: &CATPPUCCIN_MOCHA,
             rasterizer: &mut raster,
         });

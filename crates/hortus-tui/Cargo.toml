@@ -10,10 +10,14 @@ base64 = "=0.23.1"
 crossterm = "=0.29.0"
 csscolorparser.workspace = true
 fontdb.workspace = true
+hortus-agent = { path = "../hortus-agent" }
 hortus-config = { path = "../hortus-config" }
 hortus-diagram = { path = "../hortus-diagram" }
 hortus-document = { path = "../hortus-document" }
+hortus-history = { path = "../hortus-history" }
+hortus-links = { path = "../hortus-links" }
 hortus-math = { path = "../hortus-math" }
+hortus-search = { path = "../hortus-search" }
 hortus-vault = { path = "../hortus-vault" }
 png = "=0.18.1"
 ratatui-core = { version = "=0.1.2", default-features = false, features = ["std", "layout-cache", "underline-color"] }
@@ -24,3 +28,6 @@ tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", 
 ttf-parser = "=0.25.1"
 unicode-segmentation.workspace = true
 unicode-width = "=0.2.2"
+
+[dev-dependencies]
+serde_json.workspace = true
