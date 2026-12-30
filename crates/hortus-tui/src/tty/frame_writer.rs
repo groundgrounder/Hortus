@@ -6,9 +6,9 @@
 
 use crate::tty::{
     ALT_SCREEN_ENTER, ALT_SCREEN_LEAVE, BRACKETED_PASTE_DISABLE, BRACKETED_PASTE_ENABLE,
-    CURSOR_HIDE, CURSOR_SHOW, CellMetrics, FrameImageRef, ImageRegistry, MOUSE_DISABLE,
-    MOUSE_ENABLE, Proto, SGR_RESET, SYNC_BEGIN, SYNC_END, encode_osc66_heading,
-    encode_virtual_delete, probe_cell_metrics,
+    CLEAR_SCREEN_HOME, CURSOR_HIDE, CURSOR_RESET_SHAPE, CURSOR_SHOW, CellMetrics, CursorShape,
+    FrameImageRef, ImageRegistry, MOUSE_DISABLE, MOUSE_ENABLE, Proto, SGR_RESET, SYNC_BEGIN,
+    SYNC_END, encode_osc66_heading, encode_virtual_delete, probe_cell_metrics,
 };
 use base64::Engine as _;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -49,6 +49,7 @@ pub struct FrameCommit<'a> {
     pub osc66: Vec<Osc66Payload<'a>>,
     pub clipboard_osc52: Option<&'a str>,
     pub cursor: Option<(u16, u16)>,
+    pub cursor_shape: CursorShape,
 }
 
 /// Staged RAII terminal lifecycle owner.
@@ -138,6 +139,7 @@ impl TerminalGuard {
             let _ = out.write_all(SYNC_END.as_bytes());
             self.sync_active = false;
         }
+        let _ = out.write_all(CURSOR_RESET_SHAPE.as_bytes());
         let _ = out.write_all(SGR_RESET.as_bytes());
         for id in self.registry.all_uploaded_ids() {
             let _ = out.write_all(encode_virtual_delete(id).as_bytes());
@@ -161,6 +163,42 @@ impl TerminalGuard {
         }
         let _ = out.flush();
     }
+
+    /// Re-enters alt-screen, mouse capture, bracketed paste, and hidden cursor into `out`.
+    pub fn write_resume_into(&mut self, out: &mut impl Write) -> Result<(), String> {
+        write_and_flush(out, ALT_SCREEN_ENTER).map_err(|e| e.to_string())?;
+        self.alt_screen = true;
+        write_and_flush(out, MOUSE_ENABLE).map_err(|e| e.to_string())?;
+        self.mouse_capture = true;
+        write_and_flush(out, BRACKETED_PASTE_ENABLE).map_err(|e| e.to_string())?;
+        self.bracketed_paste = true;
+        write_and_flush(out, CURSOR_HIDE).map_err(|e| e.to_string())?;
+        self.cursor_hidden = true;
+        self.refresh_cell_metrics();
+        Ok(())
+    }
+
+    /// Restores the host terminal completely before spawning an interactive child editor.
+    pub fn suspend_for_child(&mut self, out: &mut impl Write) -> Result<(), String> {
+        self.write_teardown_into(out);
+        if self.raw_mode {
+            disable_raw_mode().map_err(|e| e.to_string())?;
+            self.raw_mode = false;
+        }
+        Ok(())
+    }
+
+    /// Re-acquires all interactive terminal modes after a child editor exits.
+    pub fn resume_after_child(&mut self, out: &mut impl Write) -> Result<(), String> {
+        if self.proto == Proto::Kitty {
+            crossterm::style::force_color_output(true);
+        }
+        if self.drop_to_stdout && !self.raw_mode {
+            enable_raw_mode().map_err(|e| e.to_string())?;
+            self.raw_mode = true;
+        }
+        self.write_resume_into(out)
+    }
 }
 
 impl Drop for TerminalGuard {
@@ -183,6 +221,8 @@ pub struct FrameWriter {
     diff_buf: SharedBuf,
     last_area: Rect,
     frame_buf: Vec<u8>,
+    last_cursor_shape: Option<CursorShape>,
+    pending_clear_screen: bool,
 }
 
 impl FrameWriter {
@@ -201,11 +241,30 @@ impl FrameWriter {
             diff_buf,
             last_area: initial_area,
             frame_buf: Vec::with_capacity(32 * 1024),
+            last_cursor_shape: None,
+            pending_clear_screen: false,
         })
     }
 
     pub fn last_area(&self) -> Rect {
         self.last_area
+    }
+
+    /// Invalidates cached frame state so the next render emits a full clean redraw and cursor shape.
+    pub fn reset_after_resume(&mut self, area: Rect) -> Result<(), String> {
+        self.diff_buf.0.borrow_mut().clear();
+        let backend = CrosstermBackend::new(self.diff_buf.clone());
+        self.terminal = Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        self.last_area = area;
+        self.last_cursor_shape = None;
+        self.pending_clear_screen = true;
+        Ok(())
     }
 
     /// Renders one frame into the internal diff buffer using a fixed `area` snapshot.
@@ -246,6 +305,17 @@ impl FrameWriter {
         self.frame_buf.clear();
         self.frame_buf.extend_from_slice(SYNC_BEGIN.as_bytes());
         guard.sync_active = true;
+
+        if self.pending_clear_screen {
+            self.frame_buf
+                .extend_from_slice(CLEAR_SCREEN_HOME.as_bytes());
+            self.pending_clear_screen = false;
+        }
+        if commit.cursor.is_some() && self.last_cursor_shape != Some(commit.cursor_shape) {
+            self.frame_buf
+                .extend_from_slice(commit.cursor_shape.decscusr().as_bytes());
+            self.last_cursor_shape = Some(commit.cursor_shape);
+        }
 
         // 1. Emit deletes, LRU evictions, `a=t` uploads, and `a=p,U=1` placements BEFORE diffs.
         guard
@@ -372,12 +442,14 @@ mod tests {
                     }],
                     clipboard_osc52: None,
                     cursor,
+                    cursor_shape: CursorShape::Bar,
                 },
             )
             .unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.starts_with(SYNC_BEGIN));
         assert!(s.ends_with(SYNC_END));
+        assert!(s.contains(crate::tty::CURSOR_STEADY_BAR));
         let up_pos = s.find("a=t,f=100,").unwrap();
         let pl_pos = s.find("a=p,U=1,").unwrap();
         let ph_pos = s.find('\u{10EEEE}').unwrap();
@@ -388,6 +460,7 @@ mod tests {
         guard.write_teardown_into(&mut teardown);
         let td = String::from_utf8(teardown).unwrap();
         assert!(td.contains(SYNC_END));
+        assert!(td.contains(CURSOR_RESET_SHAPE));
         assert!(td.contains(SGR_RESET));
         assert!(td.contains(BRACKETED_PASTE_DISABLE));
         assert!(td.contains(MOUSE_DISABLE));

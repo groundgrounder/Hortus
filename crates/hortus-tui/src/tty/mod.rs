@@ -26,7 +26,30 @@ pub const BRACKETED_PASTE_ENABLE: &str = "\x1b[?2004h";
 pub const BRACKETED_PASTE_DISABLE: &str = "\x1b[?2004l";
 pub const CURSOR_HIDE: &str = "\x1b[?25l";
 pub const CURSOR_SHOW: &str = "\x1b[?25h";
+pub const CURSOR_RESET_SHAPE: &str = "\x1b[0 q";
+pub const CURSOR_STEADY_BLOCK: &str = "\x1b[2 q";
+pub const CURSOR_STEADY_BAR: &str = "\x1b[6 q";
+pub const CLEAR_SCREEN_HOME: &str = "\x1b[2J\x1b[H";
 pub const SGR_RESET: &str = "\x1b[0m";
+
+/// Hardware cursor style emitted via `DECSCUSR` only when the visible shape changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CursorShape {
+    #[default]
+    Bar,
+    Block,
+    Default,
+}
+
+impl CursorShape {
+    pub fn decscusr(self) -> &'static str {
+        match self {
+            Self::Default => CURSOR_RESET_SHAPE,
+            Self::Block => CURSOR_STEADY_BLOCK,
+            Self::Bar => CURSOR_STEADY_BAR,
+        }
+    }
+}
 
 /// Pixel dimensions of one terminal cell (default `16x32` for deterministic headless dumps).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
