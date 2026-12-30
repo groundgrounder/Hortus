@@ -66,23 +66,9 @@ pub struct TableBlock {
 /// Normalizes display/editable user input into safe GFM cell source:
 /// - converts `\r\n`, `\n`, `\r` into `<br>`;
 /// - trims leading/trailing horizontal spaces and tabs;
-/// - escapes every `\` as `\\` and every `|` as `\|` symmetrically with `unescape_cell_for_display`.
+/// - escapes unescaped `|` as `\|` without doubling already-escaped `\|` or ordinary `\`;
+/// - ensures an odd trailing backslash run before the closing cell delimiter becomes even.
 pub fn escape_cell_for_gfm(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n").replace(['\n', '\r'], "<br>");
-    let trimmed = normalized.trim_matches([' ', '\t']);
-    let mut out = String::with_capacity(trimmed.len() + 4);
-    for ch in trimmed.chars() {
-        match ch {
-            '\\' => out.push_str(r"\\"),
-            '|' => out.push_str(r"\|"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// Normalizes already-escaped GFM cell source during serialization without doubling `\\` or `\|`.
-fn normalize_stored_cell_for_gfm(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n").replace(['\n', '\r'], "<br>");
     let trimmed = normalized.trim_matches([' ', '\t']);
     let mut out = String::with_capacity(trimmed.len() + 4);
@@ -102,110 +88,172 @@ fn normalize_stored_cell_for_gfm(raw: &str) -> String {
             backslashes = 0;
         }
     }
+    if !backslashes.is_multiple_of(2) {
+        out.push('\\');
+    }
     out
 }
 
-/// Converts stored GFM cell source back into readable text for display and editing:
-/// - unescapes `\|` to `|` and `\\` to `\`;
-/// - converts `<br>`, `<br/>`, `<br />` (ASCII case-insensitive) to `\n`.
-pub fn unescape_cell_for_display(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+/// Computes byte ranges of CommonMark inline backtick code spans (skipping backslash-escaped openers).
+fn inline_code_span_ranges(s: &str) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut ranges = Vec::new();
     let mut i = 0usize;
-    let bytes = raw.as_bytes();
+    let mut backslashes = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            let next = bytes[i + 1];
-            if next == b'|' {
-                out.push('|');
-                i += 2;
-                continue;
-            }
-            if next == b'\\' {
-                out.push('\\');
-                i += 2;
-                continue;
-            }
+        if bytes[i] == b'\\' {
+            backslashes += 1;
+            i += 1;
+            continue;
         }
-        if bytes[i] == b'<'
+        if bytes[i] == b'`' && backslashes.is_multiple_of(2) {
+            let open_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - open_start;
+            let mut j = i;
+            let mut matched_end = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let close_start = j;
+                    while j < bytes.len() && bytes[j] == b'`' {
+                        j += 1;
+                    }
+                    if j - close_start == tick_len {
+                        matched_end = Some(j);
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            backslashes = 0;
+            if let Some(end) = matched_end {
+                ranges.push((open_start, end));
+                i = end;
+            }
+            continue;
+        }
+        backslashes = 0;
+        i += 1;
+    }
+    ranges
+}
+
+/// Walks `raw` as contiguous `(raw_start, raw_end, display_replacement)` chunks shared by
+/// `unescape_cell_for_display`, `display_byte_to_source_byte`, and `source_byte_to_display_byte`.
+///
+/// Only unescapes `\|` (odd backslash run before `|`), drops one backslash from an even trailing
+/// backslash run at cell end (symmetric with escaping an odd trailing `\` before the delimiter),
+/// and converts `<br>` / `<br/>` / `<br />` outside inline backtick code spans to `\n`.
+fn walk_cell_display_chunks<'a>(raw: &'a str, mut emit: impl FnMut(usize, usize, &'a str)) {
+    let bytes = raw.as_bytes();
+    let code_spans = inline_code_span_ranges(raw);
+    let mut span_idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while span_idx < code_spans.len() && code_spans[span_idx].1 <= i {
+            span_idx += 1;
+        }
+        let in_code_span = span_idx < code_spans.len()
+            && i >= code_spans[span_idx].0
+            && i < code_spans[span_idx].1;
+        if bytes[i] == b'\\' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'\\').count();
+            let before_pipe = i + run < bytes.len() && bytes[i + run] == b'|';
+            let at_end = i + run == bytes.len();
+            if (before_pipe && !run.is_multiple_of(2))
+                || (at_end && run >= 2 && run.is_multiple_of(2))
+            {
+                if run > 1 {
+                    emit(i, i + run - 1, &raw[i..i + run - 1]);
+                }
+                emit(i + run - 1, i + run, "");
+            } else {
+                emit(i, i + run, &raw[i..i + run]);
+            }
+            i += run;
+            continue;
+        }
+        if !in_code_span
+            && bytes[i] == b'<'
             && let Some(tag_len) = br_tag_len(&raw[i..])
         {
-            out.push('\n');
+            emit(i, i + tag_len, "\n");
             i += tag_len;
             continue;
         }
         let ch = raw[i..].chars().next().unwrap();
-        out.push(ch);
+        emit(i, i + ch.len_utf8(), &raw[i..i + ch.len_utf8()]);
         i += ch.len_utf8();
     }
+}
+
+/// Converts stored GFM cell source back into readable text for display and editing:
+/// - unescapes `\|` to `|` and even trailing `\\` (before the cell delimiter) by one `\`;
+/// - leaves ordinary LaTeX backslashes (`\alpha`) and matrix line breaks (`\\`) intact;
+/// - converts `<br>`, `<br/>`, `<br />` (ASCII case-insensitive) outside code spans to `\n`.
+pub fn unescape_cell_for_display(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    walk_cell_display_chunks(raw, |_, _, rep| out.push_str(rep));
     out
 }
 
 /// Maps a UTF-8 byte offset within `unescape_cell_for_display(raw)` back to the
 /// corresponding UTF-8 byte offset in `raw`.
 pub fn display_byte_to_source_byte(raw: &str, display_byte: usize) -> usize {
-    let mut raw_i = 0usize;
     let mut disp_i = 0usize;
-    let bytes = raw.as_bytes();
-    while raw_i < bytes.len() && disp_i < display_byte {
-        if bytes[raw_i] == b'\\' && raw_i + 1 < bytes.len() {
-            let next = bytes[raw_i + 1];
-            if next == b'|' || next == b'\\' {
-                raw_i += 2;
-                disp_i += 1;
-                continue;
-            }
+    let mut result = None;
+    walk_cell_display_chunks(raw, |rs, re, rep| {
+        if result.is_some() {
+            return;
         }
-        if bytes[raw_i] == b'<'
-            && let Some(tag_len) = br_tag_len(&raw[raw_i..])
-        {
-            raw_i += tag_len;
-            disp_i += 1;
-            continue;
+        if disp_i >= display_byte {
+            result = Some(rs);
+            return;
         }
-        let ch = raw[raw_i..].chars().next().unwrap();
-        raw_i += ch.len_utf8();
-        disp_i += ch.len_utf8();
-    }
-    raw_i
+        if rep.is_empty() {
+            return;
+        }
+        if disp_i + rep.len() > display_byte {
+            result = Some(if re - rs == rep.len() {
+                rs + (display_byte - disp_i)
+            } else {
+                rs
+            });
+            return;
+        }
+        disp_i += rep.len();
+    });
+    result.unwrap_or(raw.len())
 }
 
 /// Maps a UTF-8 byte offset within `raw` to the corresponding UTF-8 byte offset
 /// in `unescape_cell_for_display(raw)`.
 pub fn source_byte_to_display_byte(raw: &str, source_byte: usize) -> usize {
     let target = source_byte.min(raw.len());
-    let mut raw_i = 0usize;
     let mut disp_i = 0usize;
-    let bytes = raw.as_bytes();
-    while raw_i < target {
-        if bytes[raw_i] == b'\\' && raw_i + 1 < bytes.len() {
-            let next = bytes[raw_i + 1];
-            if next == b'|' || next == b'\\' {
-                if target == raw_i + 1 {
-                    return disp_i;
-                }
-                raw_i += 2;
-                disp_i += 1;
-                continue;
-            }
+    let mut result = None;
+    walk_cell_display_chunks(raw, |rs, re, rep| {
+        if result.is_some() {
+            return;
         }
-        if bytes[raw_i] == b'<'
-            && let Some(tag_len) = br_tag_len(&raw[raw_i..])
-        {
-            if target < raw_i + tag_len {
-                return disp_i;
-            }
-            raw_i += tag_len;
-            disp_i += 1;
-            continue;
+        if target <= rs {
+            result = Some(disp_i);
+            return;
         }
-        let ch = raw[raw_i..].chars().next().unwrap();
-        if target < raw_i + ch.len_utf8() {
-            return disp_i;
+        if target < re {
+            result = Some(if re - rs == rep.len() {
+                disp_i + (target - rs)
+            } else {
+                disp_i
+            });
+            return;
         }
-        raw_i += ch.len_utf8();
-        disp_i += ch.len_utf8();
-    }
-    disp_i
+        disp_i += rep.len();
+    });
+    result.unwrap_or(disp_i)
 }
 
 fn br_tag_len(slice: &str) -> Option<usize> {
@@ -723,9 +771,7 @@ impl TableEditorModel {
             .iter()
             .map(|r| {
                 (0..col_count)
-                    .map(|c| {
-                        normalize_stored_cell_for_gfm(r.get(c).map(String::as_str).unwrap_or(""))
-                    })
+                    .map(|c| escape_cell_for_gfm(r.get(c).map(String::as_str).unwrap_or("")))
                     .collect()
             })
             .collect();
@@ -786,151 +832,5 @@ impl TableEditorModel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn escape_and_unescape_preserve_pipes_backslashes_and_breaks() {
-        assert_eq!(escape_cell_for_gfm("  a | b  "), r"a \| b");
-        assert_eq!(escape_cell_for_gfm(r"a \| b"), r"a \\\| b");
-        assert_eq!(escape_cell_for_gfm(r"a \\ b"), r"a \\\\ b");
-        assert_eq!(escape_cell_for_gfm(r"a \\| b"), r"a \\\\\| b");
-        assert_eq!(
-            escape_cell_for_gfm("l1\r\nl2\rl3\nl4"),
-            "l1<br>l2<br>l3<br>l4"
-        );
-
-        assert_eq!(unescape_cell_for_display(r"a \| b"), "a | b");
-        assert_eq!(unescape_cell_for_display(r"a \\ b"), r"a \ b");
-        assert_eq!(unescape_cell_for_display(r"a \\\| b"), r"a \| b");
-        assert_eq!(unescape_cell_for_display(r"a \\\\ b"), r"a \\ b");
-        assert_eq!(
-            unescape_cell_for_display("a<br>b<BR/>c<br />d"),
-            "a\nb\nc\nd"
-        );
-
-        for sample in [r"a \ b", r"a \\ b", r"a | b", r"a \| b", r"C:\tmp\x|y"] {
-            let escaped = escape_cell_for_gfm(sample);
-            assert_eq!(unescape_cell_for_display(&escaped), sample);
-        }
-
-        let raw = r"左 \| 中 \\ 右<br>末";
-        let disp = unescape_cell_for_display(raw);
-        assert_eq!(disp, "左 | 中 \\ 右\n末");
-        for (disp_off, _) in disp.char_indices() {
-            let src_off = display_byte_to_source_byte(raw, disp_off);
-            assert_eq!(source_byte_to_display_byte(raw, src_off), disp_off);
-        }
-        assert_eq!(display_byte_to_source_byte(raw, disp.len()), raw.len());
-    }
-
-    #[test]
-    fn parse_mutate_and_serialize_aligns_cjk_double_width_columns() {
-        let raw = "| 名称 | 数量 | 说明 |\n| :--- | :---: | ---: |\n| 苹果 | 2 | A |\n";
-        let mut model = TableEditorModel::parse(raw).expect("valid table");
-        assert_eq!(model.row_count(), 2);
-        assert_eq!(model.col_count(), 3);
-        assert_eq!(model.alignment(0), TableAlign::Left);
-        assert_eq!(model.alignment(1), TableAlign::Center);
-        assert_eq!(model.alignment(2), TableAlign::Right);
-
-        assert!(model.set_cell(1, 2, "x|y"));
-        assert!(!model.set_cell(1, 2, "x|y"));
-        assert!(model.set_cell(1, 2, r"x\|y"));
-        assert_eq!(model.display_cell(1, 2), r"x\|y");
-        assert!(model.set_cell(1, 2, "x|y"));
-        assert_eq!(model.cell(1, 2), r"x\|y");
-        let next = model.insert_row_below(1, 2).expect("append row");
-        assert_eq!(next, (2, 2));
-        assert!(model.set_cell(2, 0, "香蕉"));
-        assert!(model.set_cell(2, 1, "10"));
-        assert!(model.set_cell(2, 2, "中文"));
-
-        assert!(!model.can_delete_row(0));
-        assert!(model.can_delete_row(1));
-        assert!(model.set_col_alignment(0, TableAlign::Center));
-
-        let serialized = model.serialize();
-        let lines: Vec<&str> = serialized.lines().collect();
-        assert_eq!(lines.len(), 4);
-        let expected_width = source_width(lines[0]);
-        for line in &lines {
-            assert_eq!(
-                source_width(line),
-                expected_width,
-                "row width mismatch in:\n{serialized}"
-            );
-        }
-        assert!(lines[1].contains(":--:"));
-        assert!(lines[1].contains("---:"));
-        assert!(lines[2].contains(r"x\|y"));
-        assert!(serialized.ends_with('\n'));
-    }
-
-    #[test]
-    fn quote_prefix_crlf_and_col_mutations_round_trip() {
-        let raw = "> | A | B |\r\n> | --- | --- |\r\n> | 1 | 2 |";
-        let mut model = TableEditorModel::parse(raw).expect("quoted table");
-        assert_eq!(model.prefix, "> ");
-        assert_eq!(model.line_ending, "\r\n");
-        assert!(!model.trailing_newline);
-
-        assert_eq!(model.insert_col_right(0, 0), Some((0, 1)));
-        assert_eq!(model.col_count(), 3);
-        assert!(model.set_cell(0, 1, "C"));
-        assert_eq!(model.delete_col(0, 1), Some((0, 1)));
-        assert_eq!(model.col_count(), 2);
-        assert!(model.can_delete_col(0));
-        assert_eq!(model.delete_col(0, 1), Some((0, 0)));
-        assert!(!model.can_delete_col(0));
-        assert_eq!(model.delete_col(0, 0), None);
-
-        let out = model.serialize();
-        assert!(out.starts_with("> | A"));
-        assert!(out.contains("\r\n> |"));
-        assert!(!out.ends_with("\r\n"));
-    }
-
-    #[test]
-    fn detect_tables_skips_frontmatter_fences_and_invalid_delimiters() {
-        let md = "\
----
-title: Demo
----
-| not | a table |
-just prose | with pipe
-
-```markdown
-| inside | code |
-| --- | --- |
-| skip | me |
-```
-
-| 项 | 值 |
-| --- | ---: |
-| 延迟 | 16ms |
-后接正文没有空行
-
-| A | B |
-| --- |
-";
-        let tables = detect_tables(md);
-        assert_eq!(tables.len(), 1);
-        assert_eq!(tables[0].start_line, 12);
-        assert_eq!(tables[0].end_line, 14);
-        assert_eq!(tables[0].model.cell(1, 0), "延迟");
-        assert_eq!(tables[0].model.alignment(1), TableAlign::Right);
-    }
-
-    #[test]
-    fn pipe_ranges_and_column_lookup_handle_escaped_pipes() {
-        let line = r"| 一 | a \| b | 末 |";
-        let ranges = source_cell_pipe_ranges(line);
-        assert_eq!(ranges.len(), 3);
-        assert_eq!(line[ranges[1].0..ranges[1].1].trim(), r"a \| b");
-        assert_eq!(column_at_byte(line, ranges[0].0), 0);
-        assert_eq!(column_at_byte(line, ranges[1].0 + 4), 1);
-        assert_eq!(column_at_byte(line, ranges[2].0), 2);
-        assert_eq!(source_cell_byte_span(line, 1).unwrap().1, r"a \| b");
-    }
-}
+#[path = "table_model/tests.rs"]
+mod tests;

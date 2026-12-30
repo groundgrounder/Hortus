@@ -1,4 +1,5 @@
 //! 原生文本的 UTF-16 增量镜像；全文转换、围栏扫描只由后台调用。
+#![forbid(unsafe_code)]
 use std::io;
 use std::sync::Arc;
 mod attachments;
