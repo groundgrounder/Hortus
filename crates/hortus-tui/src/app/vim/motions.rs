@@ -110,7 +110,12 @@ pub(super) fn line_graphemes(line: &str) -> Vec<(usize, usize, WordClass)> {
         .collect()
 }
 
-pub(super) fn word_forward_in_line(line: &str, byte_col: usize, count: usize, for_op: bool) -> usize {
+pub(super) fn word_forward_in_line(
+    line: &str,
+    byte_col: usize,
+    count: usize,
+    for_op: bool,
+) -> usize {
     let gs = line_graphemes(line);
     if gs.is_empty() {
         return 0;

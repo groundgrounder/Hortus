@@ -112,9 +112,12 @@ pub(super) fn render_agent_rail(
                 }
                 TimelineLine::OpenSettingsAction { text } => {
                     let ex = put_str(buf, pad_x, y, right_lim, text, link);
-                    overlay
-                        .agent_open_settings_trigger
-                        .push(Rect::new(pad_x, y, ex.saturating_sub(pad_x), 1));
+                    overlay.agent_open_settings_trigger.push(Rect::new(
+                        pad_x,
+                        y,
+                        ex.saturating_sub(pad_x),
+                        1,
+                    ));
                 }
             }
         }

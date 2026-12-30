@@ -123,9 +123,7 @@ pub(super) fn render_quick_open(
         } else {
             Modifier::empty()
         };
-        overlay
-            .quick_open_rows
-            .push((Rect::new(x, ry, w, 1), idx));
+        overlay.quick_open_rows.push((Rect::new(x, ry, w, 1), idx));
         match &ws.quick_open.entries[idx] {
             QuickOpenEntry::Command { label, hint, .. } => {
                 put_str(

@@ -300,10 +300,7 @@ pub(super) fn emit_booktabs_table(
                         col_x += gw;
                     }
                     if wl.graphemes.is_empty() {
-                        let rel_b = wl
-                            .disp_byte_start
-                            .saturating_sub(lead_p)
-                            .min(raw_disp_len);
+                        let rel_b = wl.disp_byte_start.saturating_sub(lead_p).min(raw_disp_len);
                         let src_b = cell_base_byte + display_byte_to_source_byte(raw, rel_b);
                         slots.push(Slot {
                             source_line: src_line,

@@ -285,12 +285,10 @@ pub fn handle_workspace_mouse(
                 let prev = ws.agent.scroll_from_bottom;
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
-                        ws.agent.scroll_from_bottom =
-                            ws.agent.scroll_from_bottom.saturating_add(3);
+                        ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_add(3);
                     }
                     MouseEventKind::ScrollDown => {
-                        ws.agent.scroll_from_bottom =
-                            ws.agent.scroll_from_bottom.saturating_sub(3);
+                        ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_sub(3);
                     }
                     _ => {}
                 }

@@ -4,9 +4,7 @@
 
 //! Dual-pool Agent controller on `Workspace` (redaction ordering `S1`, refresh `W4`, switch `W6`).
 
-use crate::i18n::{
-    Key, format_effort_switched, format_model_switched, format_perm_switched, tr,
-};
+use crate::i18n::{Key, format_effort_switched, format_model_switched, format_perm_switched, tr};
 use crate::workspace::agent::catalog::{collect_cli_sensitive_env_values, match_cli_thought_level};
 use crate::workspace::agent::{
     ActiveBackend, AgentMessage, AgentPicker, ConfiguredProfile, EffortLevel, ModelsRefreshOutcome,

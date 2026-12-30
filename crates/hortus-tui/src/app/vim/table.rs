@@ -143,7 +143,9 @@ pub(super) fn table_apply_to_end(ws: &mut Workspace, op: VimOperator) {
     let Some((block, row, col)) = ws.active_session().table_at_cursor() else {
         return;
     };
-    let (disp, cur) = ws.active_session().current_table_cell_display(&block, row, col);
+    let (disp, cur) = ws
+        .active_session()
+        .current_table_cell_display(&block, row, col);
     let delete = op != VimOperator::Yank;
     if let Some(reg) = table_operate_cell_span(ws.active_session_mut(), cur, disp.len(), delete) {
         store_register(ws, reg);
@@ -158,7 +160,9 @@ pub(super) fn table_clear_cell(ws: &mut Workspace, delete: bool, enter_insert: b
     let Some((block, row, col)) = ws.active_session().table_at_cursor() else {
         return;
     };
-    let (disp, _) = ws.active_session().current_table_cell_display(&block, row, col);
+    let (disp, _) = ws
+        .active_session()
+        .current_table_cell_display(&block, row, col);
     if !delete {
         store_register(
             ws,
@@ -266,7 +270,9 @@ pub(super) fn table_operator_motion(
     let Some((block, row, col)) = ws.active_session().table_at_cursor() else {
         return false;
     };
-    let (disp, cur) = ws.active_session().current_table_cell_display(&block, row, col);
+    let (disp, cur) = ws
+        .active_session()
+        .current_table_cell_display(&block, row, col);
     let delete = op != VimOperator::Yank;
     let span = match code {
         KeyCode::Char('$') | KeyCode::End => (cur, disp.len()),

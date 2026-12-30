@@ -163,7 +163,7 @@ impl Workspace {
                 self.toast = Some(match self.reload_config_and_theme(true) {
                     Ok(Some(warn)) => warn,
                     Ok(None) => tr(self.lang, Key::StatusReloadedConfig).to_owned(),
-                    Err(()) => tr(self.lang, Key::StatusConfigInvalid).to_owned(),
+                    Err(_) => tr(self.lang, Key::StatusConfigInvalid).to_owned(),
                 });
             }
             TabKind::CustomThemeToml { .. } => {
@@ -287,11 +287,11 @@ impl Workspace {
     pub fn reload_config_and_theme(
         &mut self,
         prefer_config_over_cli: bool,
-    ) -> Result<Option<String>, ()> {
+    ) -> io::Result<Option<String>> {
         let Some(dir) = self.config_dir.as_deref() else {
             return Ok(None);
         };
-        let cfg = hortus_config::read_tui_config_from_config(dir).map_err(|_| ())?;
+        let cfg = hortus_config::read_tui_config_from_config(dir)?;
         self.tui_config = cfg;
         if prefer_config_over_cli {
             if self.tui_config.language.is_some() {

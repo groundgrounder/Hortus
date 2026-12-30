@@ -7,6 +7,8 @@
 use crate::doc::layout::{RowKind, Slot, VisualLayout, VisualPos};
 use crate::doc::{PendingTableSpace, SourcePos, WrapAffinity};
 
+pub type VerticalTarget = (SourcePos, WrapAffinity, Option<(usize, usize, usize)>);
+
 impl VisualLayout {
     pub fn source_to_visual(&self, pos: SourcePos) -> VisualPos {
         self.source_to_visual_with_affinity(pos, WrapAffinity::Downstream)
@@ -64,10 +66,14 @@ impl VisualLayout {
                 if slot.source_line != line || slot.is_cell_pad {
                     continue;
                 }
-                if slot.visible
-                    && first_slot.is_none_or(|(b, _)| slot.byte_start < b)
-                {
-                    first_slot = Some((slot.byte_start, VisualPos { vrow, col: slot.col }));
+                if slot.visible && first_slot.is_none_or(|(b, _)| slot.byte_start < b) {
+                    first_slot = Some((
+                        slot.byte_start,
+                        VisualPos {
+                            vrow,
+                            col: slot.col,
+                        },
+                    ));
                 }
                 if slot.visible && slot.byte_start == pos.byte_col {
                     return VisualPos {
@@ -400,7 +406,7 @@ impl VisualLayout {
         affinity: WrapAffinity,
         delta: isize,
         preferred_col: &mut Option<usize>,
-    ) -> (SourcePos, WrapAffinity, Option<(usize, usize, usize)>) {
+    ) -> VerticalTarget {
         if self.rows.is_empty() || delta == 0 {
             return (cursor, affinity, None);
         }
@@ -412,7 +418,7 @@ impl VisualLayout {
             .iter()
             .find(|b| b.collapsed && cursor.line >= b.start_line && cursor.line <= b.end_line);
 
-        let eval_vrow = |vrow: usize| -> Option<(SourcePos, WrapAffinity, Option<(usize, usize, usize)>)> {
+        let eval_vrow = |vrow: usize| -> Option<VerticalTarget> {
             let row = self.rows.get(vrow)?;
             if !self.is_navigable_row(row) {
                 return None;

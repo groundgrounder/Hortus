@@ -55,7 +55,7 @@ impl DocSession {
             .code_blocks
             .iter()
             .find(|c| self.cursor.line >= c.start_line && self.cursor.line <= c.end_line)?;
-        if self.cursor.line == c.start_line && !c.has_closing_fence {
+        if !c.has_closing_fence {
             return None;
         }
         let raw = parsed.lines()[c.start_line..=c.end_line].join("\n");

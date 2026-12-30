@@ -555,20 +555,22 @@ impl DocSession {
         {
             if block_start > 0 {
                 let prev = block_start - 1;
-                self.cursor = parsed.hidden_fence_skip_target(prev, -1).unwrap_or_else(|| {
-                    let prev_col = if matches!(
-                        parsed.line_role(prev),
-                        crate::doc::cache::LineRole::CodeBody { is_empty: true, .. }
-                    ) {
-                        0
-                    } else {
-                        parsed.line_str(prev).len()
-                    };
-                    SourcePos {
-                        line: prev,
-                        byte_col: prev_col,
-                    }
-                });
+                self.cursor = parsed
+                    .hidden_fence_skip_target(prev, -1)
+                    .unwrap_or_else(|| {
+                        let prev_col = if matches!(
+                            parsed.line_role(prev),
+                            crate::doc::cache::LineRole::CodeBody { is_empty: true, .. }
+                        ) {
+                            0
+                        } else {
+                            parsed.line_str(prev).len()
+                        };
+                        SourcePos {
+                            line: prev,
+                            byte_col: prev_col,
+                        }
+                    });
             } else {
                 self.cursor = SourcePos {
                     line: block_end.min(parsed.line_starts.len().saturating_sub(1)),
@@ -588,7 +590,8 @@ impl DocSession {
         let line_text = parsed.line_str(self.cursor.line);
         let min_col = parsed.code_body_indent_len(self.cursor.line);
         if self.cursor.byte_col > min_col {
-            self.cursor.byte_col = prev_grapheme_boundary(line_text, self.cursor.byte_col).max(min_col);
+            self.cursor.byte_col =
+                prev_grapheme_boundary(line_text, self.cursor.byte_col).max(min_col);
         } else if self.cursor.line > 0 {
             let prev = self.cursor.line - 1;
             if let Some(target) = parsed.hidden_fence_skip_target(prev, -1) {
@@ -663,10 +666,12 @@ impl DocSession {
         {
             if block_end + 1 < parsed.line_starts.len() {
                 let next = block_end + 1;
-                self.cursor = parsed.hidden_fence_skip_target(next, 1).unwrap_or(SourcePos {
-                    line: next,
-                    byte_col: parsed.code_body_indent_len(next),
-                });
+                self.cursor = parsed
+                    .hidden_fence_skip_target(next, 1)
+                    .unwrap_or(SourcePos {
+                        line: next,
+                        byte_col: parsed.code_body_indent_len(next),
+                    });
             } else {
                 self.cursor = SourcePos {
                     line: block_end.min(parsed.line_starts.len().saturating_sub(1)),

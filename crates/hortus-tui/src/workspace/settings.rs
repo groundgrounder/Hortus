@@ -192,6 +192,9 @@ impl Workspace {
             Some(data) => data,
             None => {
                 if self.config_store.is_some() && !self.settings.profiles.is_empty() {
+                    if self.settings.open && self.settings.tab == SettingsTab::Agent {
+                        self.load_active_profile_drafts();
+                    }
                     return;
                 }
                 (Vec::new(), Vec::new(), None)

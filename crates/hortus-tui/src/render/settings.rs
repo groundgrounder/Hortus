@@ -434,7 +434,14 @@ pub(super) fn render_settings_dialog(
         }
         SettingsTab::Agent => {
             ctx.label(buf, body_y, tr(lang, Key::SettingsLabelProfile), sel == 0);
-            render_profile_window(&ctx, buf, overlay, body_y, &ws.settings.profiles, ws.settings.active_profile_idx);
+            render_profile_window(
+                &ctx,
+                buf,
+                overlay,
+                body_y,
+                &ws.settings.profiles,
+                ws.settings.active_profile_idx,
+            );
 
             match ws
                 .settings
@@ -531,7 +538,14 @@ pub(super) fn render_settings_dialog(
 
                     let tx = ctx.right_lim.saturating_sub(test_w);
                     let vis_x = tx.saturating_sub(vis_w + 2);
-                    let vex = put_str(buf, vis_x, body_y + 5, tx.saturating_sub(1), vis_lbl, ctx.muted);
+                    let vex = put_str(
+                        buf,
+                        vis_x,
+                        body_y + 5,
+                        tx.saturating_sub(1),
+                        vis_lbl,
+                        ctx.muted,
+                    );
                     overlay.settings_controls.push((
                         Rect::new(vis_x, body_y + 5, vex.saturating_sub(vis_x), 1),
                         SettingsClick::ToggleShowKey,
@@ -625,9 +639,10 @@ fn render_profile_window(
                 ctx.muted
             };
             let ex = put_str(buf, x, y, ctx.right_lim, &p.name, st);
-            overlay
-                .settings_controls
-                .push((Rect::new(x, y, ex.saturating_sub(x), 1), SettingsClick::SelectProfile(i)));
+            overlay.settings_controls.push((
+                Rect::new(x, y, ex.saturating_sub(x), 1),
+                SettingsClick::SelectProfile(i),
+            ));
             x = ex.saturating_add(gap);
         }
         return;
@@ -669,12 +684,20 @@ fn render_profile_window(
             ctx.muted
         };
         let ex = put_str(buf, x, y, item_right, &p.name, st);
-        overlay
-            .settings_controls
-            .push((Rect::new(x, y, ex.saturating_sub(x), 1), SettingsClick::SelectProfile(i)));
+        overlay.settings_controls.push((
+            Rect::new(x, y, ex.saturating_sub(x), 1),
+            SettingsClick::SelectProfile(i),
+        ));
         x = ex.saturating_add(gap);
     }
     if end < profiles.len() {
-        put_str(buf, ctx.right_lim.saturating_sub(1), y, ctx.right_lim, "›", ctx.muted);
+        put_str(
+            buf,
+            ctx.right_lim.saturating_sub(1),
+            y,
+            ctx.right_lim,
+            "›",
+            ctx.muted,
+        );
     }
 }

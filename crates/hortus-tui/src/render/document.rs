@@ -112,10 +112,9 @@ pub(super) fn render_document_stream(
         });
     }
 
-    let in_collapsed_drawer = layout
-        .foldables
-        .iter()
-        .any(|f| f.collapsed && session.cursor.line >= f.start_line && session.cursor.line <= f.end_line);
+    let in_collapsed_drawer = layout.foldables.iter().any(|f| {
+        f.collapsed && session.cursor.line >= f.start_line && session.cursor.line <= f.end_line
+    });
     if session.mode != Mode::Read && !in_collapsed_drawer {
         let cv = layout.cursor_visual_pos(
             session.cursor,
@@ -127,9 +126,9 @@ pub(super) fn render_document_stream(
             let mut cx = (origin_x + cv.col as u16).min(viewport_rect.right().saturating_sub(1));
             let cy = viewport_rect.y + (cv.vrow - top) as u16;
             if cx > viewport_rect.x
-                && buf.cell((cx, cy)).is_some_and(|c| {
-                    c.diff_option == CellDiffOption::Skip || c.symbol().is_empty()
-                })
+                && buf
+                    .cell((cx, cy))
+                    .is_some_and(|c| c.diff_option == CellDiffOption::Skip || c.symbol().is_empty())
             {
                 cx -= 1;
             }

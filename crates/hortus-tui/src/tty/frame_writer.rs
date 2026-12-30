@@ -309,7 +309,9 @@ impl FrameWriter {
             .last_osc66
             .iter()
             .flat_map(|(r, _, scale, _)| {
-                let end = r.saturating_add(u16::from((*scale).max(2))).min(area.bottom());
+                let end = r
+                    .saturating_add(u16::from((*scale).max(2)))
+                    .min(area.bottom());
                 *r..end
             })
             .collect();
@@ -400,8 +402,11 @@ impl FrameWriter {
                     repaint_buf.clear();
                     let mut backend = CrosstermBackend::new(&mut repaint_buf);
                     let updates = cells.iter().enumerate().filter_map(|(dx, cell)| {
-                        (cell.diff_option != CellDiffOption::Skip)
-                            .then_some((self.last_area.x + dx as u16, row_y, cell))
+                        (cell.diff_option != CellDiffOption::Skip).then_some((
+                            self.last_area.x + dx as u16,
+                            row_y,
+                            cell,
+                        ))
                     });
                     let _ = backend.draw(updates);
                     let _ = ratatui_core::backend::Backend::flush(&mut backend);

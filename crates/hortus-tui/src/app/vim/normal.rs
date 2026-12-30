@@ -96,9 +96,7 @@ pub(super) fn handle_normal_key(
     if ws.vim.pending_replace {
         ws.vim.pending_replace = false;
         let count = ws.vim.take_total_count();
-        if !ctrl
-            && let KeyCode::Char(ch) = key.code
-        {
+        if !ctrl && let KeyCode::Char(ch) = key.code {
             let ok = if ws.active_session().table_at_cursor().is_some() {
                 table_replace_grapheme(ws.active_session_mut(), ch, count)
             } else {
@@ -574,8 +572,7 @@ fn handle_operator_pending(
     }
     let count = ws.vim.take_total_count();
     ws.vim.pending_op = None;
-    if ws.active_session().table_at_cursor().is_some()
-        && table_operator_motion(op, code, count, ws)
+    if ws.active_session().table_at_cursor().is_some() && table_operator_motion(op, code, count, ws)
     {
         return true;
     }

@@ -205,7 +205,13 @@ fn apply_visual_op(ws: &mut Workspace, delete: bool, enter_insert: bool, force_l
             } => (start_line, end_line),
             VisualSelection::Char { start, end } => (start.line, end.line),
         };
-        operate_line_range(ws.active_session_mut(), s_line, e_line, delete, enter_insert)
+        operate_line_range(
+            ws.active_session_mut(),
+            s_line,
+            e_line,
+            delete,
+            enter_insert,
+        )
     } else {
         match visual_selection_bytes(&parsed, sel) {
             Some((s, e, true)) => {
