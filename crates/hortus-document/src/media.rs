@@ -473,7 +473,7 @@ pub struct Patch {
     pub replacement: String,
 }
 
-fn source_columns(line: &str) -> Vec<&str> {
+pub fn source_columns(line: &str) -> Vec<&str> {
     let line = line.trim();
     let line = line.strip_prefix('|').unwrap_or(line);
     let line = if line.ends_with('|')

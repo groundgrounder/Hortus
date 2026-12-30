@@ -2,6 +2,7 @@
 use std::io;
 use std::sync::Arc;
 mod attachments;
+pub mod code_syntax;
 pub mod embeds;
 pub mod format;
 pub mod markdown;
@@ -9,6 +10,7 @@ pub mod math;
 pub mod media;
 pub mod outline;
 pub mod reading;
+pub mod table_model;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentKind {
