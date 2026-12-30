@@ -5,6 +5,7 @@
 //! Document session lifecycle, folder/standalone modes, cursor navigation, and atomic save.
 
 use crate::doc::blocks::ScannedBlocks;
+use crate::doc::undo::{UndoGroupKind, UndoSnapshot, UndoStack};
 use crate::doc::{
     DrawerId, Mode, PendingTableSpace, SaveError, SessionScope, SourcePos, WrapAffinity,
     next_grapheme_boundary, prev_grapheme_boundary, snap_to_grapheme_boundary,
@@ -41,6 +42,7 @@ pub struct DocSession {
     pub is_mmd: bool,
     pub kind: DocumentKind,
     pub syntax_lang: Option<String>,
+    pub undo: UndoStack,
 }
 
 fn file_kind_to_document_kind(kind: Option<FileKind>) -> DocumentKind {
@@ -83,6 +85,7 @@ impl DocSession {
             is_mmd: false,
             kind: DocumentKind::Markdown,
             syntax_lang: None,
+            undo: UndoStack::default(),
         }
     }
 
@@ -116,6 +119,7 @@ impl DocSession {
             is_mmd,
             kind,
             syntax_lang,
+            undo: UndoStack::default(),
         })
     }
 
@@ -156,6 +160,7 @@ impl DocSession {
             is_mmd,
             kind,
             syntax_lang,
+            undo: UndoStack::default(),
         })
     }
 
@@ -211,8 +216,123 @@ impl DocSession {
         self.active_table_cell = None;
         self.pending_scroll_to_cursor = false;
         self.collapsed_drawer = None;
+        self.undo.reset();
         self.clamp_cursor();
         Ok(())
+    }
+
+    pub(crate) fn snapshot_for_undo(&self) -> UndoSnapshot {
+        UndoSnapshot {
+            text: self.text(),
+            cursor: self.cursor,
+            cursor_affinity: self.cursor_affinity,
+            active_table_cell: self.active_table_cell,
+            pending_table_space: self.pending_table_space,
+            version_id: self.undo.current_version(),
+        }
+    }
+
+    pub(crate) fn record_undo(&mut self, before: UndoSnapshot, kind: UndoGroupKind) {
+        let after = self.snapshot_for_undo();
+        self.undo.record(before, after, kind);
+    }
+
+    pub fn break_undo_group(&mut self) {
+        self.undo.break_group();
+    }
+
+    pub fn commit_undo_group(&mut self) {
+        self.undo.break_group();
+    }
+
+    fn apply_undo_snapshot(&mut self, snap: UndoSnapshot, clean: bool) -> bool {
+        let cur_u16_len = self.text().encode_utf16().count();
+        if self.doc.replace(0, cur_u16_len, &snap.text).is_err() {
+            return false;
+        }
+        self.cursor = snap.cursor;
+        self.cursor_affinity = snap.cursor_affinity;
+        self.active_table_cell = snap.active_table_cell;
+        self.pending_table_space = snap.pending_table_space;
+        self.preferred_col = None;
+        self.free_scroll = false;
+        self.collapsed_drawer = None;
+        self.dirty = !clean;
+        self.clamp_cursor();
+        true
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((snap, clean)) = self.undo.pop_undo() else {
+            return false;
+        };
+        self.apply_undo_snapshot(snap, clean)
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some((snap, clean)) = self.undo.pop_redo() else {
+            return false;
+        };
+        self.apply_undo_snapshot(snap, clean)
+    }
+
+    pub fn undo_steps(&mut self, count: usize) -> usize {
+        let mut applied = 0;
+        for _ in 0..count.max(1) {
+            if self.undo() {
+                applied += 1;
+            } else {
+                break;
+            }
+        }
+        applied
+    }
+
+    pub fn redo_steps(&mut self, count: usize) -> usize {
+        let mut applied = 0;
+        for _ in 0..count.max(1) {
+            if self.redo() {
+                applied += 1;
+            } else {
+                break;
+            }
+        }
+        applied
+    }
+
+    pub fn replace_doc_byte_range_atomic(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        replacement: &str,
+        next_cursor: SourcePos,
+    ) -> bool {
+        if self.open_path.is_none() {
+            return false;
+        }
+        let text = self.text();
+        let s = start_byte.min(text.len());
+        let e = end_byte.max(s).min(text.len());
+        if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            return false;
+        }
+        let before = self.snapshot_for_undo();
+        let start_u16 = text[..s].encode_utf16().count();
+        let del_u16 = text[s..e].encode_utf16().count();
+        if self.doc.replace(start_u16, del_u16, replacement).is_err() {
+            return false;
+        }
+        self.cursor = next_cursor;
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.active_table_cell = None;
+        self.pending_table_space = None;
+        self.preferred_col = None;
+        self.free_scroll = false;
+        self.collapsed_drawer = None;
+        self.dirty = true;
+        self.clamp_cursor();
+        self.record_undo(before, UndoGroupKind::Atomic);
+        true
     }
 
     pub fn byte_offset_of_cursor(&self) -> usize {
@@ -253,6 +373,7 @@ impl DocSession {
         self.free_scroll = false;
         self.active_table_cell = None;
         self.pending_table_space = None;
+        self.undo.break_group();
     }
 
     pub fn clamp_cursor(&mut self) {
@@ -343,6 +464,7 @@ impl DocSession {
     }
 
     pub fn move_left(&mut self) {
+        self.undo.break_group();
         self.clamp_cursor();
         self.cursor_affinity = WrapAffinity::Downstream;
         self.free_scroll = false;
@@ -412,6 +534,7 @@ impl DocSession {
     }
 
     pub fn move_right(&mut self) {
+        self.undo.break_group();
         self.clamp_cursor();
         self.cursor_affinity = WrapAffinity::Downstream;
         self.free_scroll = false;
@@ -479,6 +602,7 @@ impl DocSession {
     }
 
     pub fn move_home(&mut self) {
+        self.undo.break_group();
         self.cursor_affinity = WrapAffinity::Downstream;
         self.free_scroll = false;
         self.collapsed_drawer = None;
@@ -499,6 +623,7 @@ impl DocSession {
     }
 
     pub fn move_end(&mut self) {
+        self.undo.break_group();
         self.cursor_affinity = WrapAffinity::Downstream;
         self.free_scroll = false;
         self.collapsed_drawer = None;
@@ -539,6 +664,7 @@ impl DocSession {
                 )?;
                 self.baseline = Some(next);
                 self.dirty = false;
+                self.undo.mark_saved();
                 Ok(())
             }
             SessionScope::Standalone { .. } => {
@@ -552,6 +678,7 @@ impl DocSession {
                 )?;
                 self.baseline = Some(next);
                 self.dirty = false;
+                self.undo.mark_saved();
                 Ok(())
             }
         }

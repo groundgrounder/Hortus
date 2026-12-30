@@ -6,6 +6,7 @@
 
 use crate::doc::blocks::{ScannedBlocks, find_fenced_code_block_at_line};
 use crate::doc::session::DocSession;
+use crate::doc::undo::UndoGroupKind;
 use crate::doc::{
     Mode, PendingTableSpace, SourcePos, WrapAffinity, next_grapheme_boundary,
     prev_grapheme_boundary, snap_to_grapheme_boundary, source_pos_to_utf16, utf16_to_source_pos,
@@ -270,6 +271,7 @@ impl DocSession {
         let Some((mut block, row, col)) = self.table_at_cursor() else {
             return false;
         };
+        self.undo.break_group();
         self.pending_table_space = None;
         let row_count = block.model.row_count();
         let col_count = block.model.col_count();
@@ -287,11 +289,13 @@ impl DocSession {
         } else if row + 1 < row_count {
             self.focus_table_cell(block.start_line, row + 1, 0, false);
         } else if let Some((nr, _)) = block.model.insert_row_below(row, col) {
+            let before = self.snapshot_for_undo();
             block.model.line_ending = "\n".into();
             block.model.trailing_newline = false;
             let serialized = block.model.serialize();
             if self.replace_line_range(block.start_line, block.end_line, &serialized) {
                 self.focus_table_cell(block.start_line, nr, 0, false);
+                self.record_undo(before, UndoGroupKind::Atomic);
             }
         }
         true
@@ -302,15 +306,18 @@ impl DocSession {
         let Some((mut block, row, col)) = self.table_at_cursor() else {
             return false;
         };
+        self.undo.break_group();
         self.pending_table_space = None;
         if row + 1 < block.model.row_count() {
             self.focus_table_cell(block.start_line, row + 1, col, false);
         } else if let Some((nr, nc)) = block.model.insert_row_below(row, col) {
+            let before = self.snapshot_for_undo();
             block.model.line_ending = "\n".into();
             block.model.trailing_newline = false;
             let serialized = block.model.serialize();
             if self.replace_line_range(block.start_line, block.end_line, &serialized) {
                 self.focus_table_cell(block.start_line, nr, nc, false);
+                self.record_undo(before, UndoGroupKind::Atomic);
             }
         }
         true
@@ -321,6 +328,7 @@ impl DocSession {
         let Some((block, row, col)) = self.table_at_cursor() else {
             return false;
         };
+        self.undo.break_group();
         self.pending_table_space = None;
         self.cursor_affinity = WrapAffinity::Downstream;
         self.free_scroll = false;
@@ -443,14 +451,38 @@ impl DocSession {
         self.free_scroll = false;
         self.collapsed_drawer = None;
         let normalized = insertion.replace("\r\n", "\n").replace('\r', "\n");
+        let before = self.snapshot_for_undo();
+        let is_single_char = normalized.chars().count() == 1
+            && normalized
+                .chars()
+                .next()
+                .is_some_and(|c| c != '\n' && !c.is_control());
 
         if let Some((block, row, col)) = self.table_at_cursor() {
+            let group_kind = if is_single_char {
+                UndoGroupKind::InsertChar {
+                    line: before.cursor.line,
+                    table_cell: Some((block.start_line, row, col)),
+                }
+            } else {
+                UndoGroupKind::Atomic
+            };
             let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
             disp.insert_str(disp_cursor, &normalized);
             let next_cursor = disp_cursor + normalized.len();
             self.commit_table_cell_edit(block, row, col, &disp, next_cursor);
+            self.record_undo(before, group_kind);
             return;
         }
+
+        let group_kind = if is_single_char {
+            UndoGroupKind::InsertChar {
+                line: before.cursor.line,
+                table_cell: None,
+            }
+        } else {
+            UndoGroupKind::Atomic
+        };
 
         if let Some((start_line, end_line, model)) = self.code_block_at_cursor() {
             let body_cursor = self.code_body_cursor_byte(start_line, &model);
@@ -463,6 +495,7 @@ impl DocSession {
                 new_body,
                 body_cursor + normalized.len(),
             );
+            self.record_undo(before, group_kind);
             return;
         }
 
@@ -476,6 +509,7 @@ impl DocSession {
         let new_u16 = u16_pos + normalized.encode_utf16().count();
         let updated = self.text();
         self.cursor = utf16_to_source_pos(&updated, new_u16);
+        self.record_undo(before, group_kind);
     }
 
     pub fn insert_newline(&mut self) {
@@ -492,6 +526,7 @@ impl DocSession {
         }
 
         if let Some((start_line, end_line, model)) = self.code_block_at_cursor() {
+            let before_snap = self.snapshot_for_undo();
             let body_cursor = self.code_body_cursor_byte(start_line, &model);
             let before = &model.body()[..body_cursor];
             let line_start = before.rfind('\n').map_or(0, |i| i + 1);
@@ -506,6 +541,7 @@ impl DocSession {
                 new_body,
                 body_cursor + insertion.len(),
             );
+            self.record_undo(before_snap, UndoGroupKind::Atomic);
             return;
         }
 
@@ -530,27 +566,32 @@ impl DocSession {
         self.cursor_affinity = WrapAffinity::Downstream;
         self.free_scroll = false;
         self.collapsed_drawer = None;
+        let before = self.snapshot_for_undo();
 
         if let Some((block, row, col)) = self.table_at_cursor() {
             let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
             if disp_cursor == 0 {
+                self.undo.break_group();
                 return;
             }
             let prev = prev_grapheme_boundary(&disp, disp_cursor);
             disp.replace_range(prev..disp_cursor, "");
             self.commit_table_cell_edit(block, row, col, &disp, prev);
+            self.record_undo(before, UndoGroupKind::Atomic);
             return;
         }
 
         if let Some((start_line, end_line, model)) = self.code_block_at_cursor() {
             let body_cursor = self.code_body_cursor_byte(start_line, &model);
             if body_cursor == 0 {
+                self.undo.break_group();
                 return;
             }
             let mut new_body = model.body().to_owned();
             let prev = prev_grapheme_boundary(&new_body, body_cursor);
             new_body.replace_range(prev..body_cursor, "");
             self.apply_code_body_edit(start_line, end_line, model, new_body, prev);
+            self.record_undo(before, UndoGroupKind::Atomic);
             return;
         }
 
@@ -571,10 +612,12 @@ impl DocSession {
                 self.cursor.byte_col = prev;
                 self.dirty = true;
                 self.preferred_col = None;
+                self.record_undo(before, UndoGroupKind::Atomic);
             }
         } else if self.cursor.line > 0 {
             let prev_line_idx = self.cursor.line - 1;
             if self.is_hidden_fence_line(&lines, &text, prev_line_idx) {
+                self.undo.break_group();
                 return;
             }
             let prev_line_len = lines.get(prev_line_idx).map_or(0, |l| l.len());
@@ -587,6 +630,7 @@ impl DocSession {
                 };
                 self.dirty = true;
                 self.preferred_col = None;
+                self.record_undo(before, UndoGroupKind::Atomic);
             }
         }
     }
@@ -599,15 +643,18 @@ impl DocSession {
         self.cursor_affinity = WrapAffinity::Downstream;
         self.free_scroll = false;
         self.collapsed_drawer = None;
+        let before = self.snapshot_for_undo();
 
         if let Some((block, row, col)) = self.table_at_cursor() {
             let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
             if disp_cursor >= disp.len() {
+                self.undo.break_group();
                 return;
             }
             let next = next_grapheme_boundary(&disp, disp_cursor);
             disp.replace_range(disp_cursor..next, "");
             self.commit_table_cell_edit(block, row, col, &disp, disp_cursor);
+            self.record_undo(before, UndoGroupKind::Atomic);
             return;
         }
 
@@ -615,11 +662,13 @@ impl DocSession {
             let body_cursor = self.code_body_cursor_byte(start_line, &model);
             let mut new_body = model.body().to_owned();
             if body_cursor >= new_body.len() {
+                self.undo.break_group();
                 return;
             }
             let next = next_grapheme_boundary(&new_body, body_cursor);
             new_body.replace_range(body_cursor..next, "");
             self.apply_code_body_edit(start_line, end_line, model, new_body, body_cursor);
+            self.record_undo(before, UndoGroupKind::Atomic);
             return;
         }
 
@@ -639,15 +688,18 @@ impl DocSession {
             if end_u16 > start_u16 && self.doc.replace(start_u16, end_u16 - start_u16, "").is_ok() {
                 self.dirty = true;
                 self.preferred_col = None;
+                self.record_undo(before, UndoGroupKind::Atomic);
             }
         } else if self.cursor.line + 1 < lines.len() {
             if self.is_hidden_fence_line(&lines, &text, self.cursor.line + 1) {
+                self.undo.break_group();
                 return;
             }
             let start_u16 = source_pos_to_utf16(&text, self.cursor);
             if self.doc.replace(start_u16, 1, "").is_ok() {
                 self.dirty = true;
                 self.preferred_col = None;
+                self.record_undo(before, UndoGroupKind::Atomic);
             }
         }
     }

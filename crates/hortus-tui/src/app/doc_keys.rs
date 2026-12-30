@@ -61,6 +61,7 @@ pub(super) fn handle_document_key(
             }
             KeyCode::Up => {
                 session.free_scroll = false;
+                session.break_undo_group();
                 if session.mode == Mode::Read {
                     session.scroll_row = session.scroll_row.saturating_sub(1);
                 } else if !session.move_table_vertical(-1) {
@@ -80,6 +81,7 @@ pub(super) fn handle_document_key(
             }
             KeyCode::Down => {
                 session.free_scroll = false;
+                session.break_undo_group();
                 if session.mode == Mode::Read {
                     let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
                     session.scroll_row = (session.scroll_row + 1).min(max_scroll);
@@ -100,6 +102,7 @@ pub(super) fn handle_document_key(
             }
             KeyCode::PageUp => {
                 session.free_scroll = false;
+                session.break_undo_group();
                 let step = viewport_rows.saturating_sub(2).max(1) as isize;
                 if session.mode == Mode::Read {
                     session.scroll_row = session.scroll_row.saturating_sub(step as usize);
@@ -124,6 +127,7 @@ pub(super) fn handle_document_key(
             }
             KeyCode::PageDown => {
                 session.free_scroll = false;
+                session.break_undo_group();
                 let step = viewport_rows.saturating_sub(2).max(1) as isize;
                 if session.mode == Mode::Read {
                     let max_scroll = layout.total_rows().saturating_sub(viewport_rows);

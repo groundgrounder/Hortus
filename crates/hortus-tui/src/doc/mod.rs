@@ -8,6 +8,7 @@ pub mod blocks;
 pub mod edit_blocks;
 pub mod layout;
 pub mod session;
+pub mod undo;
 
 pub use session::DocSession;
 
