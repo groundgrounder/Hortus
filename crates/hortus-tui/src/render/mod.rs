@@ -109,8 +109,8 @@ pub fn workspace_geometry(area: Rect, ws: &Workspace) -> WorkspaceGeometry {
         )
     } else {
         (
-            if show_left { 22u16 } else { 0 },
-            if show_right { 26u16 } else { 0 },
+            if show_left { 22u16.min(area.width) } else { 0 },
+            if show_right { 26u16.min(area.width) } else { 0 },
         )
     };
 
@@ -175,6 +175,7 @@ pub fn should_show_cursor(ws: &Workspace) -> bool {
     ws.quick_open.open
         || ws.settings.editing_field.is_some()
         || (ws.keymap == Keymap::Vim
+            && ws.focus == FocusPane::Center
             && ws.vim.prompt.is_some()
             && !ws.settings.open
             && !ws.diagram_viewer.open)
@@ -185,7 +186,6 @@ pub fn should_show_cursor(ws: &Workspace) -> bool {
         || (ws.focus == FocusPane::Right
             && ws.right_tab == RightTab::Agent
             && !ws.settings.open
-            && !ws.quick_open.open
             && !ws.diagram_viewer.open)
         || (ws.focus == FocusPane::Center
             && ws.active_session().mode != Mode::Read
@@ -247,6 +247,7 @@ pub struct RenderOverlay {
     pub agent_effort_trigger: Option<Rect>,
     pub agent_perm_trigger: Option<Rect>,
     pub agent_input_rect: Option<Rect>,
+    pub search_input_rect: Option<Rect>,
     pub status_theme_trigger: Option<Rect>,
     pub status_settings_trigger: Option<Rect>,
     pub settings_tabs: Vec<(Rect, SettingsTab)>,
@@ -307,6 +308,7 @@ impl RenderOverlay {
         self.agent_effort_trigger = None;
         self.agent_perm_trigger = None;
         self.agent_input_rect = None;
+        self.search_input_rect = None;
         self.status_theme_trigger = None;
         self.status_settings_trigger = None;
         self.image_slice_rects.clear();
@@ -339,8 +341,8 @@ pub fn render_workspace_frame(
     };
 
     if area.width < 20 || area.height < 4 {
-        let msg = tr(ws.lang, Key::EmptyFolder);
-        let hint = if area.width >= 6 { msg } else { "…" };
+        let msg = tr(ws.lang, Key::ViewportTooSmall);
+        let hint = if area.width >= 4 { msg } else { "…" };
         put_str(
             buf,
             area.x,
@@ -554,7 +556,10 @@ fn render_statusline_workspace(
         rect.right()
     };
 
+    let modal_open = ws.diagram_viewer.open || ws.settings.open || ws.quick_open.open;
     if ws.keymap == Keymap::Vim
+        && ws.focus == FocusPane::Center
+        && !modal_open
         && let Some(prompt) = ws.vim.prompt.as_ref()
     {
         let mut prefix_buf = [0u8; 4];
@@ -650,6 +655,7 @@ fn dim_backdrop_for_modal(buf: &mut Buffer, area: Rect, palette: &Palette) {
     let dim_bg = palette.bar_bg_color();
     let dim_fg = palette.ink_muted_color();
     for y in area.y..area.bottom().saturating_sub(1) {
+        crate::ui::sanitize_span_edges(buf, area.x, area.right(), y);
         for x in area.x..area.right() {
             if let Some(cell) = buf.cell_mut((x, y)) {
                 if cell.symbol().starts_with(PLACEHOLDER_CHAR) {

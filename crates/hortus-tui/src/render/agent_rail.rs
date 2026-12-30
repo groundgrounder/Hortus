@@ -10,7 +10,7 @@ use crate::i18n::{
 use crate::render::RenderOverlay;
 use crate::theme::Palette;
 use crate::ui::{
-    SelectableList, SingleLineInputView, display_width, draw_hrule, fill_band, put_str,
+    SelectableList, SingleLineInputView, display_width, fill_band, put_str,
     render_single_line_input, truncate_with_ellipsis, wrap_text,
 };
 use crate::workspace::agent::{
@@ -173,17 +173,9 @@ pub(super) fn render_agent_rail(
         }
     }
 
-    // 3. Composer divider rule.
+    // 3. Composer area spacer (no decorative full-width horizontal rule).
     let mut cy = composer_top;
     if cy < rect.bottom() {
-        draw_hrule(
-            buf,
-            pad_x,
-            cy,
-            inner_w as u16,
-            palette.rule_strong_color(),
-            bg,
-        );
         cy += 1;
     }
 
@@ -424,20 +416,6 @@ fn render_inline_picker(
                     secondary.bg(row_bg)
                 };
                 put_str(buf, pad_x, y, right_lim, &label, st);
-                if lang == Lang::En {
-                    let id_lbl = level.id_label();
-                    let iw = display_width(id_lbl) as u16;
-                    if right_lim > pad_x + iw + 6 {
-                        put_str(
-                            buf,
-                            right_lim.saturating_sub(iw),
-                            y,
-                            right_lim,
-                            id_lbl,
-                            muted.bg(row_bg),
-                        );
-                    }
-                }
                 overlay
                     .agent_picker_rows
                     .push((Rect::new(pad_x, y, inner_w as u16, 1), idx));
@@ -483,16 +461,7 @@ fn render_inline_picker(
         }
     }
 
-    if y < bottom {
-        draw_hrule(
-            buf,
-            pad_x,
-            y,
-            inner_w as u16,
-            palette.rule_strong_color(),
-            bg,
-        );
-    }
+    // Keep subtle blank row separation below inline picker.
 }
 
 fn build_timeline_lines(agent: &AgentPanelState, width: usize, lang: Lang) -> Vec<TimelineLine> {

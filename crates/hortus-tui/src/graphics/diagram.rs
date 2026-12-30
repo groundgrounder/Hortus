@@ -74,7 +74,11 @@ pub(crate) fn rasterize_scene_pixmap(
 
     let mut pixmap =
         Pixmap::new(px_w, px_h).ok_or_else(|| "failed to allocate diagram pixmap".to_owned())?;
-    pixmap.fill(palette.doc_bg.to_skia());
+    pixmap.fill(if palette.ansi {
+        tiny_skia::Color::TRANSPARENT
+    } else {
+        palette.doc_bg.to_skia()
+    });
     let transform = Transform::from_scale(scale, scale);
 
     for primitive in &scene.primitives {
@@ -93,7 +97,11 @@ pub(crate) fn rasterize_scene_pixmap(
             }
             Primitive::LabelBackground { rect, color, .. } => {
                 let mapped = if is_neutral(*color) && color.a > 0.001 {
-                    palette.doc_bg.to_skia_alpha(color.a as f32)
+                    if palette.ansi {
+                        tiny_skia::Color::TRANSPARENT
+                    } else {
+                        palette.doc_bg.to_skia_alpha(color.a as f32)
+                    }
                 } else {
                     remap_fill(*color, palette)
                 };

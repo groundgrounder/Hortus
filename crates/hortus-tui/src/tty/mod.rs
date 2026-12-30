@@ -20,8 +20,8 @@ pub const SYNC_BEGIN: &str = "\x1b[?2026h";
 pub const SYNC_END: &str = "\x1b[?2026l";
 pub const ALT_SCREEN_ENTER: &str = "\x1b[?1049h";
 pub const ALT_SCREEN_LEAVE: &str = "\x1b[?1049l";
-pub const MOUSE_ENABLE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
-pub const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+pub const MOUSE_ENABLE: &str = "\x1b[?1000h\x1b[?1006h";
+pub const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1000l";
 pub const BRACKETED_PASTE_ENABLE: &str = "\x1b[?2004h";
 pub const KEYBOARD_ENHANCE_ENABLE: &str = "\x1b[>1u";
 pub const KEYBOARD_ENHANCE_DISABLE: &str = "\x1b[<1u";
@@ -169,6 +169,16 @@ pub fn detect_terminal_caps_from_env() -> TerminalCaps {
 pub fn detect_terminal_caps_with(lookup: impl Fn(&str) -> Option<String>) -> TerminalCaps {
     // Follow no-color.org: a non-empty NO_COLOR disables color-capable auto protocol.
     if lookup("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return TerminalCaps {
+            proto: Proto::Ascii,
+            default_osc66: false,
+        };
+    }
+    // Multiplexers inherit host terminal env vars; fall back cleanly in auto mode.
+    if ["TMUX", "STY", "ZELLIJ"]
+        .iter()
+        .any(|var| lookup(var).is_some_and(|v| !v.is_empty()))
+    {
         return TerminalCaps {
             proto: Proto::Ascii,
             default_osc66: false,

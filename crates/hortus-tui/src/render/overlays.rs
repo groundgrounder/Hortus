@@ -4,7 +4,7 @@
 
 //! Frameless modal overlays: Quick Open (`Ctrl+P`) and Diagram Viewer.
 
-use crate::graphics::{AssetKind, Rasterizer, render_mermaid_ascii};
+use crate::graphics::{AssetKind, Rasterizer, render_mermaid_ascii_localized};
 use crate::i18n::{Key, tr};
 use crate::render::document::write_placeholder_row_clipped;
 use crate::render::{DiagramViewerClick, RenderOverlay, VisibleSlice};
@@ -28,8 +28,8 @@ pub(super) fn render_quick_open(
 ) {
     let palette = &ws.palette;
     let lang = ws.lang;
-    let w = area.width.saturating_sub(6).clamp(32, 64).min(area.width);
-    let h = area.height.saturating_sub(6).clamp(8, 16).min(area.height);
+    let w = area.width.saturating_sub(6).clamp(1, 64).min(area.width);
+    let h = area.height.saturating_sub(6).clamp(1, 16).min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 4;
     let rect = Rect::new(x, y, w, h);
@@ -39,7 +39,7 @@ pub(super) fn render_quick_open(
     let muted = Style::default().fg(palette.ink_muted_color()).bg(bg);
     let primary = Style::default().fg(palette.ink_primary_color()).bg(bg);
     let accent = Style::default().fg(palette.accent_color()).bg(bg);
-    let right_lim = rect.right() - 2;
+    let right_lim = rect.right().saturating_sub(2).max(x);
 
     overlay.quick_open_close_trigger = render_modal_header(
         buf,
@@ -54,6 +54,9 @@ pub(super) fn render_quick_open(
     );
 
     let prompt_y = y + 3;
+    if prompt_y >= rect.bottom() {
+        return;
+    }
     put_str(
         buf,
         x + 2,
@@ -62,7 +65,7 @@ pub(super) fn render_quick_open(
         "❯ ",
         accent.add_modifier(Modifier::BOLD),
     );
-    let input_x = x + 4;
+    let input_x = (x + 4).min(right_lim);
     let input_w = right_lim.saturating_sub(input_x);
     overlay.cursor_screen = render_single_line_input(
         buf,
@@ -80,16 +83,11 @@ pub(super) fn render_quick_open(
             bg,
         },
     );
-    crate::ui::draw_hrule(
-        buf,
-        x + 2,
-        prompt_y + 1,
-        w.saturating_sub(4),
-        palette.rule_strong_color(),
-        bg,
-    );
 
     let list_y = prompt_y + 2;
+    if list_y >= rect.bottom() {
+        return;
+    }
     let max_rows = rect.bottom().saturating_sub(list_y + 1) as usize;
     if ws.quick_open.entries.is_empty() {
         put_str(
@@ -200,17 +198,38 @@ pub(super) fn render_diagram_viewer(
     let lang = ws.lang;
     let margin_x = if area.width > 40 { 3 } else { 1 };
     let margin_y = if area.height > 14 { 2 } else { 1 };
+    let vw = area
+        .width
+        .saturating_sub(margin_x * 2)
+        .min(area.width)
+        .max(1);
+    let vh = area
+        .height
+        .saturating_sub(margin_y * 2)
+        .min(area.height)
+        .max(1);
     let rect = Rect::new(
-        area.x + margin_x,
-        area.y + margin_y,
-        area.width.saturating_sub(margin_x * 2).max(20),
-        area.height.saturating_sub(margin_y * 2).max(8),
+        area.x + area.width.saturating_sub(vw) / 2,
+        area.y + area.height.saturating_sub(vh) / 2,
+        vw,
+        vh,
     );
     let bg = palette.mantle_bg_color();
     fill_rect(buf, rect, bg);
     let muted = Style::default().fg(palette.ink_muted_color()).bg(bg);
     let primary = Style::default().fg(palette.ink_primary_color()).bg(bg);
-    let right_lim = rect.right() - 2;
+    let right_lim = rect.right().saturating_sub(2).max(rect.x);
+    if rect.height < 4 {
+        put_str(
+            buf,
+            rect.x,
+            rect.y,
+            rect.right(),
+            tr(lang, Key::DiagramViewerTitle),
+            primary.add_modifier(Modifier::BOLD),
+        );
+        return;
+    }
 
     put_str(
         buf,
@@ -337,7 +356,7 @@ pub(super) fn render_diagram_viewer(
             }
         }
     } else {
-        let lines = render_mermaid_ascii(&ws.diagram_viewer.source)
+        let lines = render_mermaid_ascii_localized(&ws.diagram_viewer.source, lang)
             .unwrap_or_else(|_| vec![tr(lang, Key::UnsupportedDiagram).to_owned()]);
         let max_line_w = lines.iter().map(|l| display_width(l)).max().unwrap_or(0);
         let stage_inner_w = stage.width.saturating_sub(3) as usize;

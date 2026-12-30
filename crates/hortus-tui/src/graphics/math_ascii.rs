@@ -4,8 +4,34 @@
 
 //! Clean Unicode math fallback for terminals without inline image support.
 
+const MAX_MATH_INPUT_BYTES: usize = 16 * 1024;
+const MAX_MATH_RECURSION_DEPTH: usize = 64;
+
 pub fn latex_to_unicode(input: &str) -> String {
-    let chars: Vec<char> = input.trim().chars().collect();
+    let bounded = truncate_utf8(input.trim(), MAX_MATH_INPUT_BYTES);
+    let raw = latex_to_unicode_depth(bounded, 0);
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('\u{001F}', "  ")
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn latex_to_unicode_depth(input: &str, depth: usize) -> String {
+    if depth >= MAX_MATH_RECURSION_DEPTH {
+        return String::new();
+    }
+    let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     let mut out = String::new();
     while i < chars.len() {
@@ -39,7 +65,7 @@ pub fn latex_to_unicode(input: &str) -> String {
                     }
                     "mathrm" | "mathbf" | "mathit" | "mathcal" | "mathbb" => {
                         if let Some((group, next)) = take_brace_group(&chars, i) {
-                            out.push_str(&latex_to_unicode(&group));
+                            out.push_str(&latex_to_unicode_depth(&group, depth + 1));
                             i = next;
                         }
                     }
@@ -48,9 +74,9 @@ pub fn latex_to_unicode(input: &str) -> String {
                         if let Some((num, n1)) = take_brace_group(&chars, i)
                             && let Some((den, n2)) = take_brace_group(&chars, n1)
                         {
-                            out.push_str(&latex_to_unicode(&num));
+                            out.push_str(&latex_to_unicode_depth(&num, depth + 1));
                             out.push('/');
-                            out.push_str(&latex_to_unicode(&den));
+                            out.push_str(&latex_to_unicode_depth(&den, depth + 1));
                             i = n2;
                         }
                     }
@@ -58,7 +84,7 @@ pub fn latex_to_unicode(input: &str) -> String {
                         out.push('√');
                         if let Some((inner, next)) = take_brace_group(&chars, i) {
                             out.push('(');
-                            out.push_str(&latex_to_unicode(&inner));
+                            out.push_str(&latex_to_unicode_depth(&inner, depth + 1));
                             out.push(')');
                             i = next;
                         }
@@ -179,7 +205,7 @@ pub fn latex_to_unicode(input: &str) -> String {
             '^' => {
                 i += 1;
                 if let Some((arg, next)) = take_script_arg(&chars, i) {
-                    let converted = latex_to_unicode(&arg);
+                    let converted = latex_to_unicode_depth(&arg, depth + 1);
                     for ch in converted.chars() {
                         out.push(to_superscript(ch).unwrap_or(ch));
                     }
@@ -189,7 +215,7 @@ pub fn latex_to_unicode(input: &str) -> String {
             '_' => {
                 i += 1;
                 if let Some((arg, next)) = take_script_arg(&chars, i) {
-                    let converted = latex_to_unicode(&arg);
+                    let converted = latex_to_unicode_depth(&arg, depth + 1);
                     for ch in converted.chars() {
                         out.push(to_subscript(ch).unwrap_or(ch));
                     }
@@ -205,10 +231,7 @@ pub fn latex_to_unicode(input: &str) -> String {
             }
         }
     }
-    out.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('\u{001F}', "  ")
+    out
 }
 
 fn take_brace_group(chars: &[char], mut i: usize) -> Option<(String, usize)> {
@@ -222,6 +245,12 @@ fn take_brace_group(chars: &[char], mut i: usize) -> Option<(String, usize)> {
     let mut depth = 1usize;
     let mut buf = String::new();
     while i < chars.len() && depth > 0 {
+        if chars[i] == '\\' && matches!(chars.get(i + 1), Some('{' | '}' | '\\')) {
+            buf.push('\\');
+            buf.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
         match chars[i] {
             '{' => {
                 depth += 1;
@@ -246,6 +275,19 @@ fn take_script_arg(chars: &[char], mut i: usize) -> Option<(String, usize)> {
     }
     if chars.get(i) == Some(&'{') {
         return take_brace_group(chars, i);
+    }
+    if chars.get(i) == Some(&'\\') {
+        let start = i;
+        i += 1;
+        if i < chars.len() && chars[i].is_ascii_alphabetic() {
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            return Some((chars[start..i].iter().collect(), i));
+        } else if i < chars.len() {
+            i += 1;
+            return Some((chars[start..i].iter().collect(), i));
+        }
     }
     let ch = *chars.get(i)?;
     Some((ch.to_string(), i + 1))

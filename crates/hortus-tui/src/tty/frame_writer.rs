@@ -162,10 +162,9 @@ impl TerminalGuard {
             self.cursor_shape_modified = false;
         }
         let _ = out.write_all(SGR_RESET.as_bytes());
-        for id in self.registry.all_uploaded_ids() {
+        for id in self.registry.drain_all_for_teardown() {
             let _ = out.write_all(encode_virtual_delete(id).as_bytes());
         }
-        self.registry.queue_clear_all();
         if self.bracketed_paste {
             let _ = out.write_all(BRACKETED_PASTE_DISABLE.as_bytes());
             self.bracketed_paste = false;
@@ -238,6 +237,16 @@ impl Drop for TerminalGuard {
     }
 }
 
+type Osc66Key = (
+    u16,
+    u16,
+    u8,
+    String,
+    crate::theme::Rgb,
+    crate::theme::Rgb,
+    bool,
+);
+
 /// Sole frame committer wrapping every dirty frame inside one `CSI ?2026h`..`CSI ?2026l` write.
 pub struct FrameWriter {
     terminal: Terminal<CrosstermBackend<SharedBuf>>,
@@ -246,7 +255,7 @@ pub struct FrameWriter {
     frame_buf: Vec<u8>,
     last_cursor_shape: Option<CursorShape>,
     pending_clear_screen: bool,
-    last_osc66: Vec<(u16, u16, u8, String)>,
+    last_osc66: Vec<Osc66Key>,
     pending_osc_rows: Vec<(u16, Vec<Cell>)>,
 }
 
@@ -308,7 +317,7 @@ impl FrameWriter {
         let osc_rows_to_capture: BTreeSet<u16> = self
             .last_osc66
             .iter()
-            .flat_map(|(r, _, scale, _)| {
+            .flat_map(|(r, _, scale, _, _, _, _)| {
                 let end = r
                     .saturating_add(u16::from((*scale).max(2)))
                     .min(area.bottom());
@@ -374,11 +383,22 @@ impl FrameWriter {
 
         // 3. Force-clear and repaint any 2-row region whose previous `OSC 66` heading changed.
         let mut touched_cursor = false;
-        let cur_osc66: Vec<(u16, u16, u8, String)> = if commit.proto == Proto::Kitty {
+        let force_reemit_osc = !self.diff_buf.0.borrow().is_empty();
+        let cur_osc66: Vec<Osc66Key> = if commit.proto == Proto::Kitty {
             commit
                 .osc66
                 .iter()
-                .map(|r| (r.screen_row, r.screen_col, r.scale, r.text.to_owned()))
+                .map(|r| {
+                    (
+                        r.screen_row,
+                        r.screen_col,
+                        r.scale,
+                        r.text.to_owned(),
+                        r.fg,
+                        r.bg,
+                        r.ansi,
+                    )
+                })
                 .collect()
         } else {
             Vec::new()
@@ -387,7 +407,7 @@ impl FrameWriter {
             .last_osc66
             .iter()
             .filter(|prev| !cur_osc66.contains(prev))
-            .flat_map(|(r, _, scale, _)| {
+            .flat_map(|(r, _, scale, _, _, _, _)| {
                 let end = r
                     .saturating_add(u16::from((*scale).max(2)))
                     .min(self.last_area.bottom());
@@ -417,9 +437,13 @@ impl FrameWriter {
         }
         self.pending_osc_rows.clear();
 
-        // 4. Emit optional `OSC 66` scaled headings and `OSC 52` clipboard write.
+        // 4. Emit optional `OSC 66` scaled headings only when changed or redrawn, plus `OSC 52`.
         if commit.proto == Proto::Kitty {
-            for run in &commit.osc66 {
+            for (run, key) in commit.osc66.iter().zip(cur_osc66.iter()) {
+                let unchanged = !force_reemit_osc && self.last_osc66.contains(key);
+                if unchanged {
+                    continue;
+                }
                 let seq = encode_osc66_heading(
                     run.scale,
                     run.text,

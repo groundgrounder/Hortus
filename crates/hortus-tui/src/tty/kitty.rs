@@ -122,8 +122,9 @@ pub fn encode_osc66_heading(
     ansi: bool,
 ) -> String {
     let clamped_scale = scale.clamp(1, 7);
-    let mut sanitized = String::with_capacity(text.len().min(4096));
-    for ch in text.chars() {
+    let expanded = crate::ui::expand_tabs(text);
+    let mut sanitized = String::with_capacity(expanded.len().min(4096));
+    for ch in expanded.chars() {
         let next = if ch.is_control() || ch == ';' {
             ' '
         } else {

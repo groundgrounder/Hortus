@@ -156,6 +156,9 @@ impl SingleLineInput {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> InputAction {
+        if key.kind == crossterm::event::KeyEventKind::Release {
+            return InputAction::Ignored;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shortcut = has_shortcut_modifier(key.modifiers);
         match key.code {

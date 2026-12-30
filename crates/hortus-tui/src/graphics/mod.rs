@@ -12,7 +12,7 @@ mod math;
 pub mod math_ascii;
 
 pub use crate::tty::{AssetKind, CellMetrics};
-pub use diagram_ascii::render_mermaid_ascii;
+pub use diagram_ascii::{render_mermaid_ascii, render_mermaid_ascii_localized};
 
 use crate::theme::{Palette, Rgb};
 use diagram::layout_diagram;
@@ -42,6 +42,7 @@ struct CacheKey {
     max_cols: u16,
     max_rows: u16,
     theme_hash: u64,
+    bg_key: Option<(u8, u8, u8)>,
 }
 
 /// Owned 2x PNG bitmap produced by pure-Rust rasterization (no resident RGBA duplicate).
@@ -61,7 +62,7 @@ impl RasterImage {
 }
 
 pub struct Rasterizer {
-    fonts: FontAtlas,
+    fonts: Option<FontAtlas>,
     diagram_fonts: Option<SystemFonts>,
     math_engine: MathEngine,
     measured_math: HashSet<char>,
@@ -77,11 +78,11 @@ impl Default for Rasterizer {
 }
 
 impl Rasterizer {
+    /// Constructs a lazy rasterizer without scanning system fonts on startup.
     pub fn new() -> Self {
-        let db = fonts::shared_database();
         Self {
-            fonts: FontAtlas::from_database(Arc::clone(&db)),
-            diagram_fonts: SystemFonts::from_shared_database(db).ok(),
+            fonts: None,
+            diagram_fonts: None,
             math_engine: MathEngine::default(),
             measured_math: HashSet::new(),
             cache: HashMap::new(),
@@ -90,8 +91,25 @@ impl Rasterizer {
         }
     }
 
+    /// Starts warming the shared system font database off the main thread for image mode.
+    pub fn warm_fonts_async() {
+        fonts::warm_database_in_background();
+    }
+
+    fn ensure_fonts(&mut self) -> (&mut FontAtlas, Option<&mut SystemFonts>) {
+        if self.fonts.is_none() {
+            let db = fonts::shared_database();
+            self.fonts = Some(FontAtlas::from_database(Arc::clone(&db)));
+            self.diagram_fonts = SystemFonts::from_shared_database(db).ok();
+        }
+        (
+            self.fonts.as_mut().expect("font atlas initialized"),
+            self.diagram_fonts.as_mut(),
+        )
+    }
+
     /// Rasterizes a Mermaid diagram centered onto an exact `(cols * cell.width_px) x (rows * cell.height_px)`
-    /// `palette.doc_bg` canvas so terminal virtual placements never letterbox or pillarbox.
+    /// canvas (transparent when `palette.ansi` is set) so virtual placements never letterbox.
     pub fn rasterize_mermaid_fitted(
         &mut self,
         source: &str,
@@ -104,6 +122,7 @@ impl Rasterizer {
         let width_logical = width_logical.clamp(220.0, 1200.0);
         let max_c = max_cols.clamp(1, u16::MAX as usize) as u16;
         let max_r = max_rows.max(1);
+        let bg = (!palette.ansi).then_some(palette.doc_bg);
         let key = CacheKey {
             kind: AssetKind::Diagram,
             content_hash: hash_str(source),
@@ -113,6 +132,7 @@ impl Rasterizer {
             max_cols: max_c,
             max_rows: max_r,
             theme_hash: palette.cache_fingerprint(),
+            bg_key: bg.map(|c| (c.r, c.g, c.b)),
         };
         if let Some(hit) = self.get_cached(&key) {
             let (c, r) = (hit.cell_cols, hit.cell_rows);
@@ -121,19 +141,14 @@ impl Rasterizer {
         let pixmap = self.render_mermaid_pixmap(source, width_logical, palette)?;
         let (cols, rows) = fit_block_cells(pixmap.width(), pixmap.height(), max_c, max_r, cell);
         let image = Arc::new(composite_to_cell_canvas(
-            &pixmap,
-            cols,
-            rows,
-            cell,
-            palette.doc_bg,
-            true,
+            &pixmap, cols, rows, cell, bg, true,
         )?);
         self.insert_cache(key, Arc::clone(&image));
         Ok((image, cols, rows))
     }
 
     /// Rasterizes a Mermaid diagram at its natural zoomed cell size (for Diagram Viewer panning)
-    /// pre-composited onto an exact cell-aligned `palette.doc_bg` canvas.
+    /// pre-composited onto an exact cell-aligned canvas.
     pub fn rasterize_mermaid_scaled(
         &mut self,
         source: &str,
@@ -153,16 +168,14 @@ impl Rasterizer {
         palette: &Palette,
     ) -> Result<Pixmap, String> {
         let diagram = parse_diagram_at(source, 0).map_err(|e| e.to_string())?;
-        let fonts = self
-            .diagram_fonts
-            .as_mut()
+        let (fonts, diagram_fonts) = self.ensure_fonts();
+        let d_fonts = diagram_fonts
             .ok_or_else(|| "no system fonts available for diagram layout".to_owned())?;
-        let scene = layout_diagram(diagram, width_logical, palette, fonts)?;
-        diagram::rasterize_scene_pixmap(&mut self.fonts, &scene, palette)
+        let scene = layout_diagram(diagram, width_logical, palette, d_fonts)?;
+        diagram::rasterize_scene_pixmap(fonts, &scene, palette)
     }
 
-    /// Rasterizes a display or inline math formula centered onto an exact
-    /// `(cols * cell.width_px) x (rows * cell.height_px)` `palette.doc_bg` canvas.
+    /// Rasterizes a display or inline math formula onto `palette.doc_bg` (or transparent in ANSI mode).
     pub fn rasterize_math_fitted(
         &mut self,
         latex: &str,
@@ -172,6 +185,30 @@ impl Rasterizer {
         cell: CellMetrics,
         palette: &Palette,
     ) -> Result<(Arc<RasterImage>, u16, u16), String> {
+        self.rasterize_math_fitted_on_bg(
+            latex,
+            display,
+            max_cols,
+            max_rows,
+            cell,
+            palette,
+            palette.doc_bg,
+        )
+    }
+
+    /// Rasterizes a display or inline math formula onto an explicit row background color
+    /// (ignored in favor of transparency when `palette.ansi` is set).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_math_fitted_on_bg(
+        &mut self,
+        latex: &str,
+        display: bool,
+        max_cols: usize,
+        max_rows: u16,
+        cell: CellMetrics,
+        palette: &Palette,
+        row_bg: Rgb,
+    ) -> Result<(Arc<RasterImage>, u16, u16), String> {
         let kind = if display {
             AssetKind::MathDisplay
         } else {
@@ -179,6 +216,7 @@ impl Rasterizer {
         };
         let max_c = max_cols.clamp(1, u16::MAX as usize) as u16;
         let max_r = if display { max_rows.max(1) } else { 1 };
+        let bg = (!palette.ansi).then_some(row_bg);
         let key = CacheKey {
             kind,
             content_hash: hash_str(latex),
@@ -188,12 +226,13 @@ impl Rasterizer {
             max_cols: max_c,
             max_rows: max_r,
             theme_hash: palette.cache_fingerprint(),
+            bg_key: bg.map(|c| (c.r, c.g, c.b)),
         };
         if let Some(hit) = self.get_cached(&key) {
             let (c, r) = (hit.cell_cols, hit.cell_rows);
             return Ok((hit, c, r));
         }
-        let pixmap = self.render_math_pixmap(latex, display, palette)?;
+        let pixmap = self.render_math_pixmap(latex, display, palette, bg)?;
         let (cols, rows) = if display {
             fit_block_cells(pixmap.width(), pixmap.height(), max_c, max_r, cell)
         } else {
@@ -201,12 +240,7 @@ impl Rasterizer {
             (cols, 1)
         };
         let image = Arc::new(composite_to_cell_canvas(
-            &pixmap,
-            cols,
-            rows,
-            cell,
-            palette.doc_bg,
-            display,
+            &pixmap, cols, rows, cell, bg, display,
         )?);
         self.insert_cache(key, Arc::clone(&image));
         Ok((image, cols, rows))
@@ -217,6 +251,7 @@ impl Rasterizer {
         latex: &str,
         display: bool,
         palette: &Palette,
+        bg: Option<Rgb>,
     ) -> Result<Pixmap, String> {
         let style = if display {
             MStyle::Display
@@ -229,11 +264,15 @@ impl Rasterizer {
             .map_err(|e| e.to_string())?;
         if !scene.missing_metrics.is_empty() {
             let mut updates = Vec::new();
-            for &cp in &scene.missing_metrics {
-                if let Some(ch) = char::from_u32(cp)
-                    && self.measured_math.insert(ch)
-                {
-                    updates.push((ch, self.fonts.measure_math_fallback(ch)));
+            let missing = scene.missing_metrics.clone();
+            let _ = self.ensure_fonts();
+            if let Some(fonts) = self.fonts.as_mut() {
+                for cp in missing {
+                    if let Some(ch) = char::from_u32(cp)
+                        && self.measured_math.insert(ch)
+                    {
+                        updates.push((ch, fonts.measure_math_fallback(ch)));
+                    }
                 }
             }
             if !updates.is_empty() {
@@ -247,7 +286,8 @@ impl Rasterizer {
             }
         }
         let body_size = if display { 18.0 } else { 14.0 };
-        math::rasterize_scene_pixmap(&mut self.fonts, &scene, body_size, palette)
+        let (fonts, _) = self.ensure_fonts();
+        math::rasterize_scene_pixmap(fonts, &scene, body_size, palette, bg)
     }
 
     fn get_cached(&mut self, key: &CacheKey) -> Option<Arc<RasterImage>> {
@@ -342,7 +382,7 @@ fn composite_to_cell_canvas(
     cols: u16,
     rows: u16,
     cell: CellMetrics,
-    bg: Rgb,
+    bg: Option<Rgb>,
     allow_downscale_only: bool,
 ) -> Result<RasterImage, String> {
     let canvas_w = (u32::from(cols) * cell.width_px.max(1)).clamp(1, MAX_PIXMAP_DIM);
@@ -360,7 +400,7 @@ fn composite_to_cell_canvas(
 
     let mut canvas = Pixmap::new(canvas_w, canvas_h)
         .ok_or_else(|| "failed to allocate cell canvas".to_owned())?;
-    canvas.fill(bg.to_skia());
+    canvas.fill(bg.map_or(tiny_skia::Color::TRANSPARENT, Rgb::to_skia));
     let paint = PixmapPaint {
         quality: FilterQuality::Bilinear,
         ..PixmapPaint::default()

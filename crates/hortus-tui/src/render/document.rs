@@ -72,6 +72,7 @@ pub(super) fn render_document_stream(
             palette,
             proto,
             osc66_enabled,
+            selection,
             overlay,
             &mut block_slice_ranges,
         );
@@ -150,6 +151,7 @@ fn render_row(
     palette: &Palette,
     proto: Proto,
     osc66_enabled: bool,
+    selection: Option<VisualSelection>,
     overlay: &mut RenderOverlay,
     block_slice_ranges: &mut BTreeMap<usize, (u16, usize, usize)>,
 ) {
@@ -163,6 +165,18 @@ fn render_row(
                 .bg(palette.doc_bg_color())
                 .add_modifier(Modifier::BOLD);
             put_str(buf, origin_x, screen_y, right_limit, text, style);
+            let row_selected = selection.is_some_and(|sel| {
+                let Some(line) = row.source_line else {
+                    return false;
+                };
+                match sel {
+                    VisualSelection::Line {
+                        start_line,
+                        end_line,
+                    } => line >= start_line && line <= end_line,
+                    VisualSelection::Char { start, end } => line >= start.line && line <= end.line,
+                }
+            });
             let fits_width = display_width(text).saturating_mul(2) <= content_w as usize;
             let has_full_continuation = screen_y.saturating_add(1) < viewport_rect.bottom()
                 && layout
@@ -171,6 +185,7 @@ fn render_row(
                     .is_some_and(|next| matches!(next.kind, RowKind::ScaledHeadingContinuation));
             if osc66_enabled
                 && proto.supports_osc66()
+                && !row_selected
                 && *level == 1
                 && fits_width
                 && has_full_continuation

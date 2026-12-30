@@ -146,6 +146,12 @@ pub(super) fn render_left_rail(
             };
             let gx = put_str(buf, rect.x + 2, prompt_y, right_lim, "/ ", glyph_st);
             let avail_w = right_lim.saturating_sub(gx);
+            overlay.search_input_rect = Some(Rect::new(
+                rect.x + 2,
+                prompt_y,
+                right_lim.saturating_sub(rect.x + 2),
+                1,
+            ));
             if let Some(cursor) = render_single_line_input(
                 buf,
                 SingleLineInputView {

@@ -124,6 +124,18 @@ impl ImageRegistry {
         ids
     }
 
+    /// Returns and clears all queued delete IDs plus uploaded IDs without re-queuing them.
+    pub fn drain_all_for_teardown(&mut self) -> Vec<u32> {
+        let mut ids: std::collections::BTreeSet<u32> = self.uploaded.keys().copied().collect();
+        ids.extend(self.pending_deletes.drain(..));
+        self.uploaded.clear();
+        self.active_placements.clear();
+        self.key_to_id.clear();
+        self.id_to_key.clear();
+        self.total_uploaded_bytes = 0;
+        ids.into_iter().collect()
+    }
+
     /// Marks all currently uploaded terminal images for deletion at the start of the next frame.
     pub fn queue_clear_all(&mut self) {
         let ids = self.all_uploaded_ids();
@@ -146,6 +158,7 @@ impl ImageRegistry {
         if !self.pending_deletes.is_empty() {
             let deletes = std::mem::take(&mut self.pending_deletes);
             for id in deletes {
+                self.active_placements.retain(|(aid, _), _| *aid != id);
                 out.extend_from_slice(encode_virtual_delete(id).as_bytes());
             }
         }

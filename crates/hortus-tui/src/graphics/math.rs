@@ -15,6 +15,7 @@ pub(crate) fn rasterize_scene_pixmap(
     scene: &hortus_math::Scene,
     body_size: f64,
     palette: &Palette,
+    bg: Option<crate::theme::Rgb>,
 ) -> Result<Pixmap, String> {
     let em = (body_size * hortus_math::TYPOGRAPHY_SCALE) as f32;
     let (pad_x, pad_y) = (8.0_f32, 6.0_f32);
@@ -26,7 +27,7 @@ pub(crate) fn rasterize_scene_pixmap(
 
     let mut pixmap =
         Pixmap::new(px_w, px_h).ok_or_else(|| "failed to allocate math pixmap".to_owned())?;
-    pixmap.fill(palette.doc_bg.to_skia());
+    pixmap.fill(bg.map_or(tiny_skia::Color::TRANSPARENT, crate::theme::Rgb::to_skia));
 
     let transform =
         Transform::from_scale(scale, scale).post_translate(pad_x * scale, pad_y * scale);

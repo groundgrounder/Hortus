@@ -8,6 +8,7 @@ use fontdb::{Database, Family, ID, Query, Source, Weight};
 use hortus_math::GlyphMetrics;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tiny_skia::{Path, PathBuilder};
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
@@ -135,6 +136,10 @@ const KATEX_FONTS: [EmbeddedKatex; 20] = [
     },
 ];
 
+/// Embedded SIL Open Font License 1.1 notice for the bundled KaTeX TTF fonts.
+pub const KATEX_OFL_NOTICE: &str =
+    include_str!("../../../../apps/macos/Resources/Fonts/KaTeX/OFL.txt");
+
 pub fn katex_font_bytes(key: &str) -> Option<&'static [u8]> {
     KATEX_FONTS
         .iter()
@@ -161,6 +166,22 @@ pub struct FontAtlas {
 }
 
 static SHARED_FONT_DB: OnceLock<Arc<Database>> = OnceLock::new();
+static FONT_WARM_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub fn shared_database_initialized() -> bool {
+    SHARED_FONT_DB.get().is_some()
+}
+
+pub(crate) fn warm_database_in_background() {
+    if SHARED_FONT_DB.get().is_some() || FONT_WARM_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("hortus-tui-fonts".into())
+        .spawn(|| {
+            let _ = shared_database();
+        });
+}
 
 pub(crate) fn shared_database() -> Arc<Database> {
     Arc::clone(SHARED_FONT_DB.get_or_init(|| {

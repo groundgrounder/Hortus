@@ -12,7 +12,8 @@ pub use list::SelectableList;
 pub use text_input::{InputAction, SingleLineInput};
 pub(crate) use text_input::{SingleLineInputView, render_single_line_input};
 pub use text_wrap::{
-    display_width, grapheme_width, truncate_with_ellipsis, window_slice, wrap_text,
+    display_width, expand_tabs, grapheme_width, tab_stop_width, truncate_with_ellipsis,
+    window_slice, wrap_text,
 };
 
 use ratatui_core::buffer::{Buffer, CellDiffOption};
@@ -61,9 +62,50 @@ pub(crate) fn render_modal_header(
     render_modal_close_action(buf, rect_width, right_lim, y, close_label, 6, close_style)
 }
 
+/// Clears any double-width grapheme split across the left (`x0 - 1`) or right (`x1`) edge
+/// of `[x0, x1)` so overlays, bands, and overwritten text never leave half-glyph or stray `Skip` cells.
+pub(crate) fn sanitize_span_edges(buf: &mut Buffer, x0: u16, x1: u16, y: u16) {
+    if x1 <= x0 || y < buf.area.y || y >= buf.area.bottom() {
+        return;
+    }
+    if x0 > buf.area.x
+        && let Some(left) = buf.cell_mut((x0 - 1, y))
+    {
+        let left_w = match left.diff_option {
+            CellDiffOption::ForcedWidth(w) => usize::from(w.get()),
+            _ => grapheme_width(left.symbol()),
+        };
+        if left_w > 1 {
+            let bg = left.bg;
+            let fg = left.fg;
+            left.set_symbol(" ");
+            left.set_style(Style::default().fg(fg).bg(bg));
+            left.set_diff_option(CellDiffOption::None);
+        }
+    }
+    let mut rx = x1;
+    while rx < buf.area.right() {
+        let is_skip = buf
+            .cell((rx, y))
+            .is_some_and(|c| c.diff_option == CellDiffOption::Skip);
+        if !is_skip {
+            break;
+        }
+        if let Some(cell) = buf.cell_mut((rx, y)) {
+            let bg = cell.bg;
+            let fg = cell.fg;
+            cell.set_symbol(" ");
+            cell.set_style(Style::default().fg(fg).bg(bg));
+            cell.set_diff_option(CellDiffOption::None);
+        }
+        rx = rx.saturating_add(1);
+    }
+}
+
 pub(crate) fn fill_rect(buf: &mut Buffer, rect: Rect, bg: Color) {
     let style = Style::default().bg(bg);
     for y in rect.y..rect.bottom() {
+        sanitize_span_edges(buf, rect.x, rect.right(), y);
         for x in rect.x..rect.right() {
             if let Some(cell) = buf.cell_mut((x, y)) {
                 cell.reset();
@@ -75,6 +117,7 @@ pub(crate) fn fill_rect(buf: &mut Buffer, rect: Rect, bg: Color) {
 
 pub(crate) fn fill_band(buf: &mut Buffer, x: u16, y: u16, width: u16, bg: Color) {
     let right = x.saturating_add(width);
+    sanitize_span_edges(buf, x, right, y);
     for col in x..right {
         if let Some(cell) = buf.cell_mut((col, y)) {
             cell.set_bg(bg);
@@ -94,8 +137,8 @@ pub(crate) fn draw_hrule(buf: &mut Buffer, x: u16, y: u16, width: u16, fg: Color
     );
 }
 
-/// Writes `text` starting at `(start_x, y)` up to `right_limit`, marking continuation cells
-/// of double-width CJK/Emoji graphemes with `Cell::set_skip(true)`.
+/// Writes `text` starting at `(start_x, y)` up to `right_limit`, expanding `\t` to 4-column
+/// tab stops, setting `ForcedWidth(w)` on wide graphemes, and sanitizing split boundary cells.
 pub(crate) fn put_str(
     buf: &mut Buffer,
     start_x: u16,
@@ -104,8 +147,15 @@ pub(crate) fn put_str(
     text: &str,
     style: Style,
 ) -> u16 {
+    let expanded = if text.contains('\t') {
+        std::borrow::Cow::Owned(expand_tabs(text))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     let mut x = start_x;
-    for g in text.graphemes(true) {
+    let mut total_end = start_x;
+    let mut wrote_any = false;
+    for g in expanded.graphemes(true) {
         let w = grapheme_width(g) as u16;
         if w == 0 {
             continue;
@@ -113,10 +163,21 @@ pub(crate) fn put_str(
         if x.saturating_add(w) > right_limit {
             break;
         }
+        if !wrote_any {
+            sanitize_span_edges(buf, start_x, start_x.saturating_add(w), y);
+            wrote_any = true;
+        }
         if let Some(cell) = buf.cell_mut((x, y)) {
             cell.set_symbol(g);
             cell.set_style(style);
-            cell.set_diff_option(CellDiffOption::None);
+            let opt = if w > 1
+                && let Some(nz) = std::num::NonZeroU16::new(w)
+            {
+                CellDiffOption::ForcedWidth(nz)
+            } else {
+                CellDiffOption::None
+            };
+            cell.set_diff_option(opt);
         }
         for pad in 1..w {
             if let Some(cell) = buf.cell_mut((x + pad, y)) {
@@ -126,6 +187,10 @@ pub(crate) fn put_str(
             }
         }
         x = x.saturating_add(w);
+        total_end = x;
+    }
+    if wrote_any {
+        sanitize_span_edges(buf, start_x, total_end, y);
     }
     x
 }
@@ -143,7 +208,10 @@ mod tests {
         let c1 = buf.cell((1, 0)).unwrap();
         let c2 = buf.cell((2, 0)).unwrap();
         assert_eq!(c0.symbol(), "界");
-        assert_eq!(c0.diff_option, CellDiffOption::None);
+        assert_eq!(
+            c0.diff_option,
+            CellDiffOption::ForcedWidth(std::num::NonZeroU16::new(2).unwrap())
+        );
         assert_eq!(c1.diff_option, CellDiffOption::Skip);
         assert_eq!(c2.symbol(), "a");
         assert_eq!(c2.diff_option, CellDiffOption::None);
