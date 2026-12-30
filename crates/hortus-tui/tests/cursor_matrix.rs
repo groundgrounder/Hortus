@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 use hortus_config::InMemoryApiSecretStore;
 use hortus_tui::app::{apply_paste_event, handle_workspace_mouse};
 use hortus_tui::doc::layout::{RowKind, VisualPos};
-use hortus_tui::doc::{DrawerId, Mode, SourcePos};
+use hortus_tui::doc::{DrawerId, Mode, SourcePos, WrapAffinity};
 use hortus_tui::i18n::Lang;
 use hortus_tui::tty::ProtoArg;
 use hortus_tui::ui::grapheme_width;
@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 fn open_doc(path: &Path, mode: Mode, proto: ProtoArg, cols: u16, rows: u16) -> WorkspaceHarness {
     let tmp = tempfile::tempdir().unwrap();
@@ -36,6 +37,49 @@ fn open_doc(path: &Path, mode: Mode, proto: ProtoArg, cols: u16, rows: u16) -> W
     )
     .unwrap();
     WorkspaceHarness::new(ws, cols, rows)
+}
+
+fn assert_every_glyph_column_aligns(h: &mut WorkspaceHarness, line: usize, label: &str) {
+    let text = h.ws.active_session().text();
+    let line_text = text.split('\n').nth(line).unwrap_or("").to_owned();
+    let glyphs: Vec<(usize, String)> = line_text
+        .grapheme_indices(true)
+        .map(|(b, g)| (b, g.to_owned()))
+        .collect();
+    assert!(
+        !glyphs.is_empty(),
+        "{label}: sample line {line} must contain glyphs"
+    );
+    for (byte_col, glyph) in glyphs {
+        {
+            let session = h.ws.active_session_mut();
+            session.cursor = SourcePos { line, byte_col };
+            session.cursor_affinity = WrapAffinity::Downstream;
+            session.active_table_cell = None;
+            session.pending_table_space = None;
+            session.free_scroll = false;
+            session.collapsed_drawer = None;
+        }
+        h.frame();
+        let (cx, cy) = h.last_overlay.cursor_screen.unwrap_or_else(|| {
+            panic!("{label}: cursor hidden at line {line} byte {byte_col} glyph {glyph:?}")
+        });
+        let symbol = h
+            .buffer()
+            .cell((cx, cy))
+            .map(|cell| cell.symbol().to_owned())
+            .unwrap_or_default();
+        assert_eq!(
+            symbol, glyph,
+            "{label}: cursor_screen ({cx},{cy}) glyph mismatch at line {line} byte {byte_col}"
+        );
+        h.click(cx, cy);
+        assert_eq!(
+            h.ws.active_session().cursor,
+            SourcePos { line, byte_col },
+            "{label}: click ({cx},{cy}) mapped wrong at line {line} byte {byte_col} glyph {glyph:?}"
+        );
+    }
 }
 
 fn assert_bidirectional_monotonic(
@@ -418,6 +462,17 @@ tail",
         3,
         "Right must skip opening fence line 2"
     );
+    h.ws.active_session_mut().set_cursor_1based(4, 8); // mid body line "let alpha = 1;"
+    h.frame();
+    h.press(KeyCode::Home, KeyModifiers::NONE);
+    assert_eq!(
+        h.ws.active_session().cursor,
+        SourcePos {
+            line: 3,
+            byte_col: 0
+        },
+        "Home must stay at body line start, never jump into hidden opening fence"
+    );
     h.press(KeyCode::End, KeyModifiers::NONE);
     h.press(KeyCode::Right, KeyModifiers::NONE);
     assert_eq!(
@@ -430,6 +485,52 @@ tail",
         h.ws.active_session().cursor.line,
         3,
         "Left must skip closing fence line 4"
+    );
+
+    // Backspace at body start must not merge the hidden opening fence above.
+    let before_backspace = h.ws.active_session().text();
+    h.ws.active_session_mut().set_cursor_1based(4, 1);
+    h.frame();
+    h.press(KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(
+        h.ws.active_session().cursor,
+        SourcePos {
+            line: 3,
+            byte_col: 0
+        },
+        "Backspace must stay on body slot, never touch hidden opening fence"
+    );
+    assert_eq!(
+        h.ws.active_session().text(),
+        before_backspace,
+        "Backspace at code body start must leave fence structure intact"
+    );
+
+    // Delete at code body EOL must not delete through the hidden closing fence.
+    let body_eol = before_backspace.lines().nth(3).unwrap().len();
+    h.ws.active_session_mut().set_cursor_1based(4, 1);
+    h.frame();
+    h.press(KeyCode::End, KeyModifiers::NONE);
+    assert_eq!(
+        h.ws.active_session().cursor,
+        SourcePos {
+            line: 3,
+            byte_col: body_eol
+        }
+    );
+    h.press(KeyCode::Delete, KeyModifiers::NONE);
+    assert_eq!(
+        h.ws.active_session().cursor,
+        SourcePos {
+            line: 3,
+            byte_col: body_eol
+        },
+        "Delete at code body EOL must stay on body line"
+    );
+    assert_eq!(
+        h.ws.active_session().text(),
+        before_backspace,
+        "Delete at code body EOL must not break the hidden closing fence"
     );
 
     // Empty python block accepts typing and Backspace returns cleanly to virtual empty slot.
@@ -582,6 +683,60 @@ fn short_row_table_spaces_free_scroll_wikilink_mode_and_modal_isolation() {
     ));
     assert_eq!(hf.ws.active_session().text(), before_txt);
     assert_eq!(hf.ws.active_session().scroll_row, before_scroll);
+    hf.ws.diagram_viewer.open = false;
+    hf.frame();
+
+    // Settings (Ctrl+,) rejects paste and wheel without touching the document.
+    hf.press(KeyCode::Char(','), KeyModifiers::CONTROL);
+    hf.frame();
+    assert!(hf.ws.settings.open, "Ctrl+, must open Settings");
+    assert!(!apply_paste_event(&mut hf.ws, "SHOULD_NOT_LEAK"));
+    let layout_ref = hf.last_layout.as_ref().unwrap();
+    assert!(!handle_workspace_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: hf.last_overlay.content_origin_x,
+            row: hf.last_overlay.content_origin_y + 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut hf.ws,
+        layout_ref,
+        &hf.last_overlay,
+        10,
+        80,
+    ));
+    assert_eq!(hf.ws.active_session().text(), before_txt);
+    assert_eq!(hf.ws.active_session().scroll_row, before_scroll);
+    assert!(hf.ws.settings.open);
+    hf.ws.settings.open = false;
+    hf.frame();
+
+    // QuickOpen (Ctrl+P) consumes paste in its own query and rejects wheel.
+    hf.press(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    hf.frame();
+    assert!(hf.ws.quick_open.open, "Ctrl+P must open QuickOpen");
+    assert!(apply_paste_event(&mut hf.ws, "SHOULD_NOT_LEAK"));
+    assert_eq!(hf.ws.quick_open.query.as_str(), "SHOULD_NOT_LEAK");
+    let layout_ref = hf.last_layout.as_ref().unwrap();
+    assert!(!handle_workspace_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: hf.last_overlay.content_origin_x,
+            row: hf.last_overlay.content_origin_y + 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut hf.ws,
+        layout_ref,
+        &hf.last_overlay,
+        10,
+        80,
+    ));
+    assert_eq!(hf.ws.active_session().text(), before_txt);
+    assert_eq!(hf.ws.active_session().scroll_row, before_scroll);
+    assert!(hf.ws.quick_open.open);
+    hf.ws.quick_open.open = false;
+    hf.ws.quick_open.query.clear();
+    hf.frame();
     let _ = MouseButton::Left;
 
     // Wikilink Enter does not hijack Edit mode, follows in Read mode and via Alt+Enter.
@@ -608,4 +763,67 @@ fn short_row_table_spaces_free_scroll_wikilink_mode_and_modal_isolation() {
     hv.frame();
     hv.press(KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(hv.ws.active_tab_ref().display_name, "beta.md");
+}
+
+#[test]
+fn cursor_screen_matches_buffer_and_clicks_for_every_glyph_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("columns.md");
+    let src = "\
+intro
+
+```rust
+let long_first_line = \"value_with_language_tag_on_right\";
+let alpha = 1;
+let 变量 = \"世界\";
+```
+
+```mermaid
+flowchart LR
+  Doc[文档] --> Math
+```
+
+$$
+x^2 + 1
+$$
+
+tail";
+    fs::write(&doc, src).unwrap();
+    let mut h = open_doc(&doc, Mode::Edit, ProtoArg::Ascii, 60, 40);
+
+    // Code block first body line carries right-side language tag and indent_cols = 1.
+    h.ws.active_session_mut().set_cursor_1based(4, 1);
+    h.frame();
+    let first_body_vrow = h.layout().line_to_first_vrow[3];
+    let first_lang = match &h.layout().rows[first_body_vrow].kind {
+        RowKind::CodeSurface { lang } => lang.clone(),
+        other => panic!("expected CodeSurface first body row, got {other:?}"),
+    };
+    assert_eq!(first_lang.as_deref(), Some("rust"));
+    assert_eq!(h.layout().rows[first_body_vrow].indent_cols, 1);
+    let tag_y = h.last_overlay.content_origin_y
+        + (first_body_vrow - h.ws.active_session().scroll_row) as u16;
+    let rows: Vec<String> = h.buffer_text().split('\n').map(str::to_owned).collect();
+    assert!(
+        rows.get(tag_y as usize)
+            .is_some_and(|row| row.contains("rust")),
+        "language tag must render at right margin; row={:?}",
+        rows.get(tag_y as usize)
+    );
+
+    let samples = [
+        (3, "wrapped first code line with language tag reserve"),
+        (4, "ascii code line"),
+        (5, "ascii+cjk wide code line"),
+        (8, "mermaid opening fence drawer row"),
+        (9, "mermaid flowchart drawer row"),
+        (10, "mermaid cjk drawer row"),
+        (11, "mermaid closing fence drawer row"),
+        (13, "math opening fence drawer row"),
+        (14, "math expression drawer row"),
+        (15, "math closing fence drawer row"),
+    ];
+    for (line, label) in samples {
+        assert_every_glyph_column_aligns(&mut h, line, label);
+    }
 }
