@@ -623,7 +623,7 @@ pub(crate) fn write_external_editor_to_doc(
     } else {
         table.remove("command");
     }
-    crate::set_array(table, "args", &normalized.args);
+    crate::atomic_io::set_array(table, "args", &normalized.args);
     Ok(())
 }
 

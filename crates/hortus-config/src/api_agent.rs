@@ -1,8 +1,10 @@
 //! Built-in API profiles store endpoint settings only. Credentials are supplied at runtime.
 
+use crate::agent_discovery::set_profile_position;
+use crate::atomic_io::set_value;
 use crate::{
     AgentProfile, AgentProxyConfig, EditableConfig, EditableConfigInput, ExternalEditorConfig,
-    Store, set_profile_position, set_value,
+    Store,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io};
@@ -258,11 +260,13 @@ pub(crate) fn api_default(document: &DocumentMut) -> Option<String> {
     has_api_profile(document, id).then(|| id.to_owned())
 }
 
-/// Updates only `base_url` for an existing profile id in place, preserving every other
-/// key, comment, and unknown field. Creates a new entry from `profile` when absent.
-pub(crate) fn set_api_profile_base_url_in_place(
+/// Updates an existing API profile entry in place or inserts a new entry from `profile`.
+/// `apply_existing` runs when matching `profile.id` is found; `apply_new` adjusts the inserted table.
+fn mutate_or_insert_api_profile(
     document: &mut DocumentMut,
     profile: &ApiAgentProfile,
+    apply_existing: impl FnOnce(&mut Table),
+    apply_new: impl FnOnce(&mut Table),
 ) -> io::Result<()> {
     if document.get("agent").is_none() {
         document["agent"] = Item::Table(Table::new());
@@ -275,7 +279,7 @@ pub(crate) fn set_api_profile_base_url_in_place(
                 .iter_mut()
                 .find(|table| profile_id(table) == Some(profile.id.as_str()))
             {
-                set_value(table, "base_url", Value::from(profile.base_url.as_str()));
+                apply_existing(table);
                 return Ok(());
             }
         } else if item.as_array().is_some_and(toml_edit::Array::is_empty) {
@@ -315,8 +319,23 @@ pub(crate) fn set_api_profile_base_url_in_place(
     ] {
         entry.insert(key, Item::Value(Value::from(value)));
     }
+    apply_new(&mut entry);
     profiles.push(entry);
     Ok(())
+}
+
+/// Updates only `base_url` for an existing profile id in place, preserving every other
+/// key, comment, and unknown field. Creates a new entry from `profile` when absent.
+pub(crate) fn set_api_profile_base_url_in_place(
+    document: &mut DocumentMut,
+    profile: &ApiAgentProfile,
+) -> io::Result<()> {
+    mutate_or_insert_api_profile(
+        document,
+        profile,
+        |table| set_value(table, "base_url", Value::from(profile.base_url.as_str())),
+        |_| {},
+    )
 }
 
 pub(crate) fn update_api_profiles(
@@ -414,67 +433,23 @@ pub(crate) fn set_api_profile_model_and_effort_in_place(
     document: &mut DocumentMut,
     profile: &ApiAgentProfile,
 ) -> io::Result<()> {
-    if document.get("agent").is_none() {
-        document["agent"] = Item::Table(Table::new());
-    }
-    let agent = document["agent"].as_table_mut().ok_or_else(invalid)?;
-    let mut empty_array = false;
-    if let Some(item) = agent.get_mut("api_profiles") {
-        if let Some(profiles) = item.as_array_of_tables_mut() {
-            if let Some(table) = profiles
-                .iter_mut()
-                .find(|table| profile_id(table) == Some(profile.id.as_str()))
-            {
-                set_value(table, "model", Value::from(profile.model.as_str()));
-                if let Some(effort) = profile.reasoning_effort.as_deref() {
-                    set_value(table, "reasoning_effort", Value::from(effort));
-                } else {
-                    remove_table_key_preserving_comments(table, "reasoning_effort");
-                }
-                return Ok(());
+    mutate_or_insert_api_profile(
+        document,
+        profile,
+        |table| {
+            set_value(table, "model", Value::from(profile.model.as_str()));
+            if let Some(effort) = profile.reasoning_effort.as_deref() {
+                set_value(table, "reasoning_effort", Value::from(effort));
+            } else {
+                remove_table_key_preserving_comments(table, "reasoning_effort");
             }
-        } else if item.as_array().is_some_and(toml_edit::Array::is_empty) {
-            empty_array = true;
-        } else {
-            return Err(invalid());
-        }
-    }
-    if agent
-        .get("profiles")
-        .and_then(Item::as_array_of_tables)
-        .is_some_and(|cli_profiles| {
-            cli_profiles.iter().any(|table| {
-                table.get("id").and_then(Item::as_str).map(str::trim) == Some(profile.id.as_str())
-            })
-        })
-    {
-        return Err(io::Error::other("agent.profile_invalid"));
-    }
-    if empty_array {
-        agent.remove("api_profiles");
-    }
-    if agent.get("api_profiles").is_none() {
-        agent.insert("api_profiles", Item::ArrayOfTables(ArrayOfTables::new()));
-    }
-    let profiles = agent
-        .get_mut("api_profiles")
-        .and_then(Item::as_array_of_tables_mut)
-        .ok_or_else(invalid)?;
-    let mut entry = Table::new();
-    for (key, value) in [
-        ("id", profile.id.as_str()),
-        ("name", profile.name.as_str()),
-        ("format", profile.format.as_str()),
-        ("base_url", profile.base_url.as_str()),
-        ("model", profile.model.as_str()),
-    ] {
-        entry.insert(key, Item::Value(Value::from(value)));
-    }
-    if let Some(effort) = profile.reasoning_effort.as_deref() {
-        entry.insert("reasoning_effort", Item::Value(Value::from(effort)));
-    }
-    profiles.push(entry);
-    Ok(())
+        },
+        |entry| {
+            if let Some(effort) = profile.reasoning_effort.as_deref() {
+                entry.insert("reasoning_effort", Item::Value(Value::from(effort)));
+            }
+        },
+    )
 }
 
 fn remove_table_key_preserving_comments(table: &mut Table, key: &str) {

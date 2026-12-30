@@ -3,7 +3,7 @@
 use crate::set_value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use toml_edit::{DocumentMut, Item, Table, Value};
 
@@ -242,37 +242,8 @@ pub struct TuiThemeFile {
     pub warnings: Vec<String>,
 }
 
-/// Reads optional `[tui].theme` from `<config_dir>/config.toml` without creating or mutating files.
-pub fn read_tui_theme_from_config(config_dir: &Path) -> io::Result<Option<String>> {
-    let path = config_dir.join("config.toml");
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let text = String::from_utf8(bytes).map_err(|_| io::Error::other("config.invalid_utf8"))?;
-    let doc = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| io::Error::other("config.invalid_toml"))?;
-    let Some(tui_item) = doc.get("tui") else {
-        return Ok(None);
-    };
-    let Some(tui_table) = tui_item.as_table_like() else {
-        return Err(io::Error::other("config.tui_theme_invalid"));
-    };
-    let Some(theme_item) = tui_table.get("theme") else {
-        return Ok(None);
-    };
-    let Some(raw) = theme_item.as_str() else {
-        return Err(io::Error::other("config.tui_theme_invalid"));
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed.to_owned()))
-    }
-}
+/// Maximum custom theme TOML file size accepted from disk (1 MiB).
+const MAX_THEME_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Parses a Helix-compatible theme TOML file, collecting non-fatal warnings for invalid entries.
 pub fn parse_tui_theme_toml(text: &str) -> Result<TuiThemeFile, String> {
@@ -359,9 +330,36 @@ pub fn parse_tui_theme_toml(text: &str) -> Result<TuiThemeFile, String> {
     Ok(out)
 }
 
-/// Reads and parses a Helix-compatible theme TOML file from disk.
+/// Reads and parses a Helix-compatible theme TOML file from disk, rejecting symlinks and files over 1 MiB.
 pub fn read_tui_theme_file(path: &Path) -> Result<TuiThemeFile, String> {
-    let bytes = fs::read(path).map_err(|err| format!("failed to read theme file: {err}"))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|err| format!("failed to inspect theme file: {err}"))?;
+    if !meta.file_type().is_file() {
+        return Err("theme file must be a regular file".to_owned());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|err| format!("failed to read theme file: {err}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|err| format!("failed to inspect theme file: {err}"))?;
+    if !opened_meta.file_type().is_file() {
+        return Err("theme file must be a regular file".to_owned());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_THEME_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read theme file: {err}"))?;
+    if bytes.len() as u64 > MAX_THEME_FILE_BYTES {
+        return Err("theme file exceeds 1 MiB limit".to_owned());
+    }
     let text = String::from_utf8(bytes).map_err(|_| "theme file is not valid UTF-8".to_owned())?;
     parse_tui_theme_toml(&text)
 }
@@ -374,7 +372,7 @@ mod tests {
     #[test]
     fn reads_tui_theme_without_touching_missing_config_and_preserves_unknown_table() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_tui_theme_from_config(dir.path()).unwrap(), None);
+        assert_eq!(read_tui_config_from_config(dir.path()).unwrap().theme, None);
         assert!(!dir.path().join("config.toml").exists());
 
         let config_path = dir.path().join("config.toml");
@@ -384,7 +382,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            read_tui_theme_from_config(dir.path()).unwrap().as_deref(),
+            read_tui_config_from_config(dir.path())
+                .unwrap()
+                .theme
+                .as_deref(),
             Some("custom")
         );
 
@@ -394,7 +395,7 @@ mod tests {
             data: dir.path().join("data"),
         })
         .unwrap();
-        assert_eq!(store.tui_theme().unwrap().as_deref(), Some("custom"));
+        assert_eq!(store.tui_config().unwrap().theme.as_deref(), Some("custom"));
         store.save_color_scheme("dark").unwrap();
         let updated = fs::read_to_string(&config_path).unwrap();
         assert!(updated.contains("# keep comment"));
@@ -553,7 +554,7 @@ api_key = "sk-api-leak"
             })
             .unwrap();
         store
-            .upsert_api_agent_profile(&crate::ApiAgentProfile {
+            .update_api_agent_profile_base_url(&crate::ApiAgentProfile {
                 id: "anthropic".into(),
                 name: "Anthropic".into(),
                 format: "anthropic".into(),
@@ -594,5 +595,24 @@ api_key = "sk-api-leak"
         assert!(!final_text.contains("sk-top-leak"));
         assert!(!final_text.contains("sk-cli-leak"));
         assert!(!final_text.contains("sk-api-leak"));
+    }
+
+    #[test]
+    fn read_tui_theme_file_rejects_symlinks_and_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("big.toml");
+        fs::write(&big, vec![b' '; (MAX_THEME_FILE_BYTES as usize) + 1]).unwrap();
+        let err = read_tui_theme_file(&big).unwrap_err();
+        assert!(err.contains("1 MiB"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let real = tmp.path().join("real.toml");
+            fs::write(&real, "inherits = \"catppuccin_mocha\"\n").unwrap();
+            let link = tmp.path().join("link.toml");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = read_tui_theme_file(&link).unwrap_err();
+            assert!(err.contains("regular file"), "{err}");
+        }
     }
 }
