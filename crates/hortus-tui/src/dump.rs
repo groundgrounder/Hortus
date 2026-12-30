@@ -4,14 +4,17 @@
 
 //! Headless frame dumper exporting text/style snapshots or visual SVGs with inline PNGs.
 
-use crate::agent_panel::AgentPicker;
+use crate::doc::Mode;
+use crate::doc::layout::{LayoutParams, VisualLayout, build_visual_layout, ensure_cursor_visible};
+use crate::graphics::Rasterizer;
 use crate::i18n::Lang;
-use crate::layout::{LayoutParams, VisualLayout, build_visual_layout, ensure_cursor_visible};
-use crate::protocol::{PLACEHOLDER_CHAR, ProtoArg};
-use crate::raster::Rasterizer;
-use crate::render::{RenderOverlay, UploadedImages, render_workspace_frame, workspace_geometry};
-use crate::session::Mode;
+use crate::render::{
+    RenderOverlay, UploadedImages, render_workspace_frame, should_show_cursor, workspace_geometry,
+};
 use crate::theme::Palette;
+use crate::tty::{PLACEHOLDER_CHAR, ProtoArg};
+use crate::ui::grapheme_width;
+use crate::workspace::agent::AgentPicker;
 use crate::workspace::{LeftTab, OpenOptions, RightTab, SettingsTab, Workspace, WorkspaceEnv};
 use base64::Engine as _;
 use ratatui_core::backend::TestBackend;
@@ -69,7 +72,7 @@ pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
     } else if let Some(picker) = opts.agent_picker {
         ws.select_right_tab(RightTab::Agent, opts.cols);
         if picker == AgentPicker::Slash {
-            ws.agent.draft = "/".into();
+            ws.agent.draft.set("/");
             ws.agent.sync_slash_picker();
         } else {
             ws.agent.picker = Some(picker);
@@ -239,7 +242,7 @@ fn render_frame_text(
                 x += 1;
             } else {
                 line.push_str(sym);
-                x += crate::layout::grapheme_width(sym).max(1) as u16;
+                x += grapheme_width(sym).max(1) as u16;
             }
         }
         let _ = writeln!(out, "{}", line.trim_end());
@@ -292,7 +295,7 @@ fn render_frame_svg(
                 f32::from(y) * ch,
                 f32::from(x - start) * cw,
                 ch,
-                color_hex(bg, palette.doc_bg)
+                color_hex(bg, palette, palette.doc_bg)
             );
         }
     }
@@ -350,13 +353,13 @@ fn render_frame_svg(
                 x += 1;
                 continue;
             }
-            let fg = color_hex(cell.fg, palette.ink_primary);
+            let fg = color_hex(cell.fg, palette, palette.ink_primary);
             let bold = cell.modifier.contains(Modifier::BOLD);
             let italic = cell.modifier.contains(Modifier::ITALIC);
             let underlined = cell.modifier.contains(Modifier::UNDERLINED);
             let mut run = String::from(sym);
             let start_x = x;
-            x += crate::layout::grapheme_width(sym).max(1) as u16;
+            x += grapheme_width(sym).max(1) as u16;
             while x < cols {
                 let Some(next) = buf.cell((x, y)) else {
                     break;
@@ -366,7 +369,7 @@ fn render_frame_svg(
                     continue;
                 }
                 if next.symbol().starts_with(PLACEHOLDER_CHAR)
-                    || color_hex(next.fg, palette.ink_primary) != fg
+                    || color_hex(next.fg, palette, palette.ink_primary) != fg
                     || next.modifier.contains(Modifier::BOLD) != bold
                     || next.modifier.contains(Modifier::ITALIC) != italic
                     || next.modifier.contains(Modifier::UNDERLINED) != underlined
@@ -374,7 +377,7 @@ fn render_frame_svg(
                     break;
                 }
                 run.push_str(next.symbol());
-                x += crate::layout::grapheme_width(next.symbol()).max(1) as u16;
+                x += grapheme_width(next.symbol()).max(1) as u16;
             }
             let trimmed = run.trim_end();
             if trimmed.is_empty() {
@@ -409,14 +412,8 @@ fn render_frame_svg(
         );
     }
 
-    // 5. Caret in Edit / Source mode (or active modal / Agent composer input)
-    if (ws.active_session().mode != Mode::Read
-        || ws.quick_open.open
-        || ws.settings.editing_field.is_some()
-        || (ws.focus == crate::workspace::FocusPane::Right
-            && ws.right_tab == RightTab::Agent
-            && !ws.settings.open
-            && !ws.diagram_viewer.open))
+    // 5. Caret shared via `render::should_show_cursor`
+    if should_show_cursor(ws)
         && let Some((cx, cy)) = overlay.cursor_screen
     {
         let _ = writeln!(
@@ -432,19 +429,19 @@ fn render_frame_svg(
     svg
 }
 
-fn color_hex(c: Color, fallback: crate::theme::Rgb) -> String {
+fn color_hex(c: Color, palette: &Palette, fallback: crate::theme::Rgb) -> String {
     match c {
         Color::Rgb(r, g, b) => format!("#{r:02X}{g:02X}{b:02X}"),
-        Color::Black => "#1E1E2E".into(),
-        Color::Red | Color::LightRed => "#F38BA8".into(),
-        Color::Green | Color::LightGreen => "#A6E3A1".into(),
-        Color::Yellow | Color::LightYellow => "#FAB387".into(),
-        Color::Blue | Color::LightBlue => "#89B4FA".into(),
-        Color::Magenta | Color::LightMagenta => "#CBA6F7".into(),
-        Color::Cyan | Color::LightCyan => "#89DCEB".into(),
-        Color::Gray => "#BAC2DE".into(),
-        Color::DarkGray => "#6C7086".into(),
-        Color::White => "#FFFFFF".into(),
+        Color::Black => palette.doc_bg.to_hex(),
+        Color::Red | Color::LightRed => palette.err_fg.to_hex(),
+        Color::Green | Color::LightGreen => palette.add_fg.to_hex(),
+        Color::Yellow | Color::LightYellow => palette.math_fg.to_hex(),
+        Color::Blue | Color::LightBlue => palette.accent.to_hex(),
+        Color::Magenta | Color::LightMagenta => palette.heading_fg.to_hex(),
+        Color::Cyan | Color::LightCyan => palette.link_fg.to_hex(),
+        Color::Gray => palette.ink_secondary.to_hex(),
+        Color::DarkGray => palette.ink_muted.to_hex(),
+        Color::White => palette.accent_on_fill.to_hex(),
         _ => fallback.to_hex(),
     }
 }

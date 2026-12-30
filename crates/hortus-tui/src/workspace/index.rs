@@ -1,0 +1,295 @@
+// Hortus - Terminal native workspace frontend
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Folder scanning, search/knowledge indexes, shared Markdown outline, and wikilink jumps.
+
+use crate::doc::utf16_to_source_pos;
+use crate::i18n::{Key, tr};
+use crate::workspace::{LeftTab, TabKind, Workspace};
+use hortus_document::{Document, DocumentKind};
+use hortus_links::{KnowledgeIndex, LinkResolution};
+use hortus_search::SearchIndex;
+use hortus_vault::note::Format;
+use hortus_vault::{
+    FileKind, PLAIN_TEXT_SEARCH_MAX_BYTES, Vault, compare_names, file_kind, is_knowledge_note,
+};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct SearchHitItem {
+    pub path: String,
+    pub count: u32,
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TagItem {
+    pub tag: String,
+    pub raw: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct OutlineItem {
+    pub level: u8,
+    pub title: String,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct BacklinkItem {
+    pub source: String,
+    pub line: usize,
+    pub snippet: String,
+}
+
+impl Workspace {
+    pub fn update_search_hits(&mut self) {
+        let q = self.search_query.as_str().trim();
+        if q.is_empty() {
+            self.search_hits.clear();
+            self.left_selected = 0;
+            return;
+        }
+        let mut hits = Vec::new();
+        for res in self.search_index.search(q, 2) {
+            let full_text = self.search_index.text(&res.path).unwrap_or("");
+            let (line, snippet) = if let Some(first) = res.matches.first() {
+                let pos = utf16_to_source_pos(full_text, first.start as usize);
+                (pos.line, first.snippet.replace('\n', " "))
+            } else {
+                (0, res.title)
+            };
+            hits.push(SearchHitItem {
+                path: res.path,
+                count: res.count,
+                line,
+                snippet,
+            });
+        }
+        self.search_hits = hits;
+        if self.left_selected >= self.search_hits.len() {
+            self.left_selected = 0;
+        }
+    }
+
+    pub fn tags(&self) -> Vec<TagItem> {
+        self.knowledge_index
+            .tags()
+            .into_iter()
+            .map(|t| TagItem {
+                tag: t.tag,
+                raw: t.raw,
+                count: t.count,
+            })
+            .collect()
+    }
+
+    pub fn toggle_tag_filter(&mut self, tag: &str) {
+        self.active_tag_filter = if self.active_tag_filter.as_deref() == Some(tag) {
+            None
+        } else {
+            Some(tag.to_owned())
+        };
+        self.left_tab = LeftTab::Files;
+        self.left_selected = 0;
+    }
+
+    pub fn outline_items(&self) -> Vec<OutlineItem> {
+        let tab = self.active_tab_ref();
+        let text = tab.session.text();
+        let is_toml = matches!(
+            tab.kind,
+            TabKind::ConfigToml { .. } | TabKind::CustomThemeToml { .. }
+        ) || tab.display_name.to_ascii_lowercase().ends_with(".toml");
+        if is_toml {
+            extract_toml_outline(&text)
+        } else {
+            outline_from_document(&text, tab.session.kind)
+        }
+    }
+
+    pub fn backlinks(&self) -> Vec<BacklinkItem> {
+        let TabKind::VaultNote { rel_path } = &self.active_tab_ref().kind else {
+            return Vec::new();
+        };
+        if rel_path.is_empty() {
+            return Vec::new();
+        }
+        self.knowledge_index
+            .backlinks(rel_path)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| BacklinkItem {
+                source: b.source,
+                line: b.line.saturating_sub(1),
+                snippet: b.context.replace('\n', " "),
+            })
+            .collect()
+    }
+
+    pub fn follow_wikilink_at(&mut self, byte_offset: usize) -> bool {
+        if !self.is_folder() {
+            return false;
+        }
+        let TabKind::VaultNote { rel_path } = &self.active_tab_ref().kind else {
+            return false;
+        };
+        let source_rel = rel_path.clone();
+        let text = self.active_session().text();
+        let parsed = hortus_links::parse_note_kind(&text, self.active_session().is_mmd);
+        let Some(link) = parsed
+            .links
+            .iter()
+            .find(|l| byte_offset >= l.start && byte_offset < l.end)
+        else {
+            return false;
+        };
+        match self.knowledge_index.resolve(&source_rel, &link.raw_target) {
+            LinkResolution::Note(target_rel) => {
+                let target_line = link.heading.as_deref().and_then(|heading| {
+                    let target_text = self.knowledge_index.text(&target_rel)?;
+                    find_heading_line(target_text, heading)
+                });
+                self.open_note_tab(&target_rel, target_line).is_ok()
+            }
+            LinkResolution::Ambiguous(_) => {
+                self.toast = Some(tr(self.lang, Key::StatusLinkAmbiguous).to_owned());
+                true
+            }
+            LinkResolution::Broken => {
+                self.toast = Some(tr(self.lang, Key::StatusLinkBroken).to_owned());
+                true
+            }
+            LinkResolution::Attachment => false,
+        }
+    }
+}
+
+pub(crate) fn scan_folder_and_index(
+    dir: &Path,
+) -> io::Result<(PathBuf, Vec<String>, SearchIndex, KnowledgeIndex)> {
+    let vault = Vault::open(dir)?;
+    let root = vault.root().to_path_buf();
+    let mut files = Vec::new();
+    loop {
+        let batches = vault.wait_for_batches();
+        if batches.is_empty() {
+            break;
+        }
+        let mut done = false;
+        for batch in batches {
+            for entry in batch.upserted {
+                if !entry.directory && file_kind(&entry.path).is_some() {
+                    files.push(entry.path);
+                }
+            }
+            if batch.scan_complete {
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    vault.close();
+    drop(vault);
+
+    files.sort_by(|a, b| {
+        let rank = |p: &str| match file_kind(p) {
+            Some(FileKind::Markdown) => 0u8,
+            Some(FileKind::Mermaid) => 1u8,
+            _ => 2u8,
+        };
+        rank(a).cmp(&rank(b)).then_with(|| compare_names(a, b))
+    });
+    files.dedup();
+
+    let mut search_index = SearchIndex::new();
+    let mut knowledge_index = KnowledgeIndex::new();
+    for rel in &files {
+        let full = root.join(rel);
+        let Ok(meta) = fs::metadata(&full) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > PLAIN_TEXT_SEARCH_MAX_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&full) else {
+            continue;
+        };
+        let (_, text, _) = Format::decode(&bytes);
+        upsert_indexes(&mut search_index, &mut knowledge_index, rel, &text);
+    }
+    Ok((root, files, search_index, knowledge_index))
+}
+
+pub(crate) fn upsert_indexes(
+    search_index: &mut SearchIndex,
+    knowledge_index: &mut KnowledgeIndex,
+    rel_path: &str,
+    text: &str,
+) {
+    if is_knowledge_note(rel_path) {
+        search_index.upsert(rel_path, text);
+        knowledge_index.upsert(rel_path, text);
+    } else {
+        search_index.upsert_plain_text(rel_path, text);
+        knowledge_index.remove(rel_path);
+    }
+}
+
+fn outline_from_document(text: &str, kind: DocumentKind) -> Vec<OutlineItem> {
+    let mut doc = Document::new(text);
+    doc.outline_kind(kind)
+        .map(|headings| {
+            headings
+                .iter()
+                .map(|h| OutlineItem {
+                    level: h.level,
+                    title: h.title.clone(),
+                    line: utf16_to_source_pos(text, h.start).line,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_toml_outline(text: &str) -> Vec<OutlineItem> {
+    let mut items = Vec::new();
+    for (line_idx, raw) in text.split('\n').enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("[[")
+            && let Some(end) = trimmed.find("]]")
+            && end > 2
+        {
+            items.push(OutlineItem {
+                level: 2,
+                title: trimmed[..end + 2].to_owned(),
+                line: line_idx,
+            });
+        } else if trimmed.starts_with('[')
+            && let Some(end) = trimmed.find(']')
+            && end > 1
+        {
+            items.push(OutlineItem {
+                level: 1,
+                title: trimmed[..end + 1].to_owned(),
+                line: line_idx,
+            });
+        }
+    }
+    items
+}
+
+fn find_heading_line(text: &str, wanted: &str) -> Option<usize> {
+    let needle = wanted.trim().to_lowercase();
+    outline_from_document(text, DocumentKind::Markdown)
+        .into_iter()
+        .find(|item| item.title.to_lowercase() == needle)
+        .map(|item| item.line)
+}

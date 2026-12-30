@@ -1,0 +1,359 @@
+// Hortus - Terminal native workspace frontend
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Frameless modal overlays: Quick Open (`Ctrl+P`) and Diagram Viewer.
+
+use crate::doc::layout::{CELL_PX_H, CELL_PX_W};
+use crate::graphics::{Rasterizer, render_mermaid_ascii};
+use crate::i18n::{Key, tr};
+use crate::render::document::write_placeholder_row_clipped;
+use crate::render::{DiagramViewerClick, RenderOverlay, VisibleSlice};
+use crate::tty::Proto;
+use crate::ui::{SelectableList, display_width, draw_hrule, fill_band, fill_rect, put_str};
+use crate::workspace::{QuickOpenEntry, Workspace};
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::{Modifier, Style};
+use std::sync::Arc;
+
+pub(super) fn render_quick_open(
+    buf: &mut Buffer,
+    area: Rect,
+    ws: &Workspace,
+    overlay: &mut RenderOverlay,
+) {
+    let palette = &ws.palette;
+    let lang = ws.lang;
+    let w = area.width.saturating_sub(6).clamp(32, 64);
+    let h = area.height.saturating_sub(6).clamp(8, 16);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 4;
+    let rect = Rect::new(x, y, w, h);
+    let bg = palette.mantle_bg_color();
+    fill_rect(buf, rect, bg);
+
+    let muted = Style::default().fg(palette.ink_muted_color()).bg(bg);
+    let primary = Style::default().fg(palette.ink_primary_color()).bg(bg);
+    let accent = Style::default().fg(palette.accent_color()).bg(bg);
+    let right_lim = rect.right() - 2;
+
+    put_str(
+        buf,
+        x + 2,
+        y + 1,
+        right_lim,
+        tr(lang, Key::QuickOpenTitle),
+        primary.add_modifier(Modifier::BOLD),
+    );
+    let close_lbl = tr(lang, Key::CloseEscAction);
+    let cw = display_width(close_lbl) as u16;
+    if rect.width > cw + 6 {
+        let cx = rect.right() - cw - 2;
+        put_str(buf, cx, y + 1, right_lim, close_lbl, muted);
+        overlay.quick_open_close_trigger = Some(Rect::new(cx, y + 1, cw, 1));
+    }
+
+    let prompt_y = y + 3;
+    put_str(
+        buf,
+        x + 2,
+        prompt_y,
+        right_lim,
+        "❯ ",
+        accent.add_modifier(Modifier::BOLD),
+    );
+    let input_x = x + 4;
+    let input_w = right_lim.saturating_sub(input_x).max(1) as usize;
+    if ws.quick_open.query.is_empty() {
+        put_str(
+            buf,
+            input_x,
+            prompt_y,
+            right_lim,
+            tr(lang, Key::QuickOpenPlaceholder),
+            muted,
+        );
+        overlay.cursor_screen = Some((input_x.min(right_lim.saturating_sub(1)), prompt_y));
+    } else {
+        let (vis, caret_col) = ws.quick_open.query.viewport(input_w, false);
+        put_str(buf, input_x, prompt_y, right_lim, &vis, primary);
+        let cx = input_x
+            .saturating_add(caret_col as u16)
+            .min(right_lim.saturating_sub(1));
+        overlay.cursor_screen = Some((cx, prompt_y));
+    }
+    draw_hrule(
+        buf,
+        x + 2,
+        prompt_y + 1,
+        w.saturating_sub(4),
+        palette.rule_strong_color(),
+        bg,
+    );
+
+    let list_y = prompt_y + 2;
+    let max_rows = rect.bottom().saturating_sub(list_y + 1) as usize;
+    if ws.quick_open.entries.is_empty() {
+        put_str(
+            buf,
+            x + 2,
+            list_y,
+            right_lim,
+            tr(lang, Key::QuickOpenEmpty),
+            muted,
+        );
+        return;
+    }
+    let window = SelectableList::window(
+        ws.quick_open.selected,
+        ws.quick_open.entries.len(),
+        max_rows,
+    );
+    for (dy, idx) in window.enumerate() {
+        let ry = list_y + dy as u16;
+        let selected = idx == ws.quick_open.selected;
+        let row_bg = if selected {
+            palette.active_row_bg_color()
+        } else {
+            bg
+        };
+        if selected {
+            fill_band(buf, x, ry, w, row_bg);
+        }
+        let bold_if = if selected {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        };
+        match &ws.quick_open.entries[idx] {
+            QuickOpenEntry::Command { label, hint, .. } => {
+                put_str(
+                    buf,
+                    x + 2,
+                    ry,
+                    right_lim,
+                    tr(lang, *label),
+                    Style::default()
+                        .fg(palette.accent_color())
+                        .bg(row_bg)
+                        .add_modifier(bold_if),
+                );
+                let htxt = tr(lang, *hint);
+                let hw = display_width(htxt) as u16;
+                if rect.width > hw + 10 {
+                    put_str(
+                        buf,
+                        rect.right() - hw - 2,
+                        ry,
+                        right_lim,
+                        htxt,
+                        Style::default().fg(palette.ink_muted_color()).bg(row_bg),
+                    );
+                }
+            }
+            QuickOpenEntry::Note { path, title } => {
+                let fg = if selected {
+                    palette.ink_primary_color()
+                } else {
+                    palette.ink_secondary_color()
+                };
+                let mut nx = put_str(
+                    buf,
+                    x + 2,
+                    ry,
+                    right_lim,
+                    path,
+                    Style::default().fg(fg).bg(row_bg).add_modifier(bold_if),
+                );
+                if title != path && nx + 4 < right_lim {
+                    nx = put_str(
+                        buf,
+                        nx + 1,
+                        ry,
+                        right_lim,
+                        "· ",
+                        Style::default().fg(palette.ink_muted_color()).bg(row_bg),
+                    );
+                    put_str(
+                        buf,
+                        nx,
+                        ry,
+                        right_lim,
+                        title,
+                        Style::default().fg(palette.ink_muted_color()).bg(row_bg),
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn render_diagram_viewer(
+    buf: &mut Buffer,
+    area: Rect,
+    ws: &Workspace,
+    rasterizer: &mut Rasterizer,
+    overlay: &mut RenderOverlay,
+) {
+    let palette = &ws.palette;
+    let lang = ws.lang;
+    let margin_x = if area.width > 40 { 3 } else { 1 };
+    let margin_y = if area.height > 14 { 2 } else { 1 };
+    let rect = Rect::new(
+        area.x + margin_x,
+        area.y + margin_y,
+        area.width.saturating_sub(margin_x * 2).max(20),
+        area.height.saturating_sub(margin_y * 2).max(8),
+    );
+    let bg = palette.mantle_bg_color();
+    fill_rect(buf, rect, bg);
+    let muted = Style::default().fg(palette.ink_muted_color()).bg(bg);
+    let primary = Style::default().fg(palette.ink_primary_color()).bg(bg);
+    let right_lim = rect.right() - 2;
+
+    put_str(
+        buf,
+        rect.x + 2,
+        rect.y + 1,
+        right_lim,
+        tr(lang, Key::DiagramViewerTitle),
+        primary.add_modifier(Modifier::BOLD),
+    );
+
+    let pct = format!("{}%", (ws.diagram_viewer.zoom * 100.0).round() as i32);
+    let zoom_out = tr(lang, Key::DiagramViewerZoomOut);
+    let zoom_in = tr(lang, Key::DiagramViewerZoomIn);
+    let close_lbl = tr(lang, Key::CloseEscAction);
+    let right_group = format!("{zoom_out}  {pct}  {zoom_in}   {close_lbl}");
+    let rw = display_width(&right_group) as u16;
+    if rect.width > rw + 8 {
+        let top_y = rect.y + 1;
+        let mut bx = right_lim - rw;
+        let zo_end = put_str(buf, bx, top_y, right_lim, zoom_out, muted);
+        overlay.diagram_viewer_controls.push((
+            Rect::new(bx, top_y, zo_end.saturating_sub(bx), 1),
+            DiagramViewerClick::ZoomOut,
+        ));
+        bx = put_str(buf, zo_end, top_y, right_lim, &format!("  {pct}  "), muted);
+        let zi_end = put_str(buf, bx, top_y, right_lim, zoom_in, muted);
+        overlay.diagram_viewer_controls.push((
+            Rect::new(bx, top_y, zi_end.saturating_sub(bx), 1),
+            DiagramViewerClick::ZoomIn,
+        ));
+        bx = put_str(buf, zi_end, top_y, right_lim, "   ", muted);
+        let cl_end = put_str(buf, bx, top_y, right_lim, close_lbl, muted);
+        overlay.diagram_viewer_controls.push((
+            Rect::new(bx, top_y, cl_end.saturating_sub(bx), 1),
+            DiagramViewerClick::Close,
+        ));
+    }
+
+    let stage = Rect::new(
+        rect.x + 2,
+        rect.y + 3,
+        rect.width.saturating_sub(4).max(1),
+        rect.height.saturating_sub(5).max(1),
+    );
+    fill_rect(buf, stage, palette.doc_bg_color());
+
+    if ws.proto == Proto::Kitty {
+        let base_w = (f64::from(stage.width) * f64::from(CELL_PX_W) * 0.45).clamp(220.0, 900.0);
+        let target_w = (base_w * ws.diagram_viewer.zoom).clamp(220.0, 1200.0);
+        match rasterizer.rasterize_mermaid(&ws.diagram_viewer.source, target_w, palette) {
+            Ok(image) => {
+                let img_cols = ((image.width_px as f32 / CELL_PX_W).ceil() as usize).max(1);
+                let img_rows = ((image.height_px as f32 / CELL_PX_H).ceil() as usize).max(1);
+                let max_pan_x = img_cols.saturating_sub(stage.width as usize) as isize;
+                let max_pan_y = img_rows.saturating_sub(stage.height as usize) as isize;
+                let col_start = ws.diagram_viewer.pan_x.clamp(0, max_pan_x) as usize;
+                let row_start = ws.diagram_viewer.pan_y.clamp(0, max_pan_y) as usize;
+                let vis_cols = (img_cols - col_start).min(stage.width as usize);
+                let vis_rows = (img_rows - row_start).min(stage.height as usize);
+                let draw_x = stage.x + stage.width.saturating_sub(vis_cols as u16) / 2;
+                let draw_y = stage.y + stage.height.saturating_sub(vis_rows as u16) / 2;
+                let image_id = 900_000 + ws.diagram_viewer.diagram_idx as u32;
+                let placement_id = 1u32;
+                for dy in 0..vis_rows {
+                    write_placeholder_row_clipped(
+                        buf,
+                        draw_x,
+                        draw_y + dy as u16,
+                        stage.right(),
+                        image_id,
+                        placement_id,
+                        row_start + dy,
+                        col_start,
+                        col_start + vis_cols,
+                        palette,
+                    );
+                }
+                let extra_idx = overlay.extra_images.len();
+                overlay.extra_images.push((
+                    image_id,
+                    placement_id,
+                    img_cols as u16,
+                    img_rows as u16,
+                    Arc::clone(&image),
+                ));
+                overlay.visible_slices.push(VisibleSlice {
+                    placement_idx: usize::MAX,
+                    extra_image_idx: Some(extra_idx),
+                    image_id,
+                    placement_id,
+                    screen_x: draw_x,
+                    screen_y: draw_y,
+                    img_row_start: row_start,
+                    img_row_end: row_start + vis_rows,
+                    img_col_start: col_start,
+                    img_col_end: col_start + vis_cols,
+                    cols: vis_cols as u16,
+                });
+            }
+            Err(_) => {
+                put_str(
+                    buf,
+                    stage.x + 2,
+                    stage.y + 1,
+                    stage.right() - 2,
+                    tr(lang, Key::UnsupportedDiagram),
+                    muted,
+                );
+            }
+        }
+    } else {
+        let lines = render_mermaid_ascii(&ws.diagram_viewer.source)
+            .unwrap_or_else(|_| vec![tr(lang, Key::UnsupportedDiagram).to_owned()]);
+        let max_pan_y = lines.len().saturating_sub(stage.height as usize) as isize;
+        let row_start = ws.diagram_viewer.pan_y.clamp(0, max_pan_y) as usize;
+        let col_start = ws.diagram_viewer.pan_x.max(0) as usize;
+        let st = Style::default()
+            .fg(palette.ink_secondary_color())
+            .bg(palette.doc_bg_color());
+        for (dy, line) in lines
+            .iter()
+            .skip(row_start)
+            .take(stage.height as usize)
+            .enumerate()
+        {
+            let sliced: String = line.chars().skip(col_start).collect();
+            put_str(
+                buf,
+                stage.x + 2,
+                stage.y + dy as u16,
+                stage.right() - 1,
+                &sliced,
+                st,
+            );
+        }
+    }
+
+    put_str(
+        buf,
+        rect.x + 2,
+        rect.bottom() - 2,
+        right_lim,
+        tr(lang, Key::DiagramViewerHint),
+        muted,
+    );
+}

@@ -4,26 +4,21 @@
 
 //! Public entry point for the `hortus tui` terminal frontend.
 
-pub mod agent_panel;
 pub mod app;
-pub mod diagram_ascii;
+pub mod doc;
 pub mod dump;
-pub mod fonts;
+pub mod graphics;
 pub mod i18n;
-pub mod layout;
-pub mod math_ascii;
-pub mod overlays;
-pub mod protocol;
-pub mod raster;
 pub mod render;
-pub mod session;
 pub mod theme;
+pub mod tty;
+pub mod ui;
 pub mod workspace;
 
-pub use agent_panel::AgentPicker;
+pub use doc::{DocSession, Mode};
 pub use i18n::Lang;
-pub use protocol::{Proto, ProtoArg};
-pub use session::{DocSession, Mode};
+pub use tty::{Proto, ProtoArg};
+pub use workspace::agent::AgentPicker;
 pub use workspace::{LeftTab, RightTab, SettingsTab, Workspace};
 
 use std::path::PathBuf;

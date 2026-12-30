@@ -1,0 +1,222 @@
+// Hortus - Terminal native workspace frontend
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Unified API/CLI Agent event reduction and error localization.
+
+use crate::i18n::{Key, Lang, tr};
+use crate::workspace::agent::{
+    ActiveBackend, AgentApprovalState, AgentMessage, AgentPanelState, AgentToolTrace,
+    ToolRunStatus, format_tool_title, redact_secret,
+};
+use hortus_agent::api::ApiAgentEvent;
+use hortus_agent::{AgentEvent, ErrorCode, RuntimeError, ToolUpdate, TurnId, TurnStatus};
+use std::time::Instant;
+
+pub use crate::i18n::localized_api_error;
+
+pub fn localized_runtime_error(lang: Lang, err: &RuntimeError) -> &'static str {
+    match err.code {
+        ErrorCode::UnsupportedCapability => tr(lang, Key::AgentErrUnsupported),
+        ErrorCode::Timeout => tr(lang, Key::AgentErrTimeout),
+        ErrorCode::TurnBusy => tr(lang, Key::AgentErrTurnBusy),
+        ErrorCode::ApprovalExpired => tr(lang, Key::AgentErrApprovalExpired),
+        ErrorCode::SpawnFailed => tr(lang, Key::AgentErrSpawnFailed),
+        ErrorCode::InvalidConfig | ErrorCode::InvalidInput => tr(lang, Key::AgentErrInvalidConfig),
+        ErrorCode::TransportClosed => tr(lang, Key::AgentErrClosed),
+        _ => tr(lang, Key::AgentErrProtocol),
+    }
+}
+
+pub fn apply_api_event(
+    agent: &mut AgentPanelState,
+    event: ApiAgentEvent,
+    lang: Lang,
+) -> (bool, bool) {
+    let secret = current_secret(agent);
+    let mut fs_changed = false;
+    let mut turn_finished = false;
+    match event {
+        ApiAgentEvent::Ready { .. } | ApiAgentEvent::UsageUpdated { .. } => {}
+        ApiAgentEvent::TurnStarted { turn } => agent.active_turn = Some(turn),
+        ApiAgentEvent::ThoughtDelta { turn, delta } => {
+            push_thought(agent, turn, &redact_secret(&delta, &secret));
+        }
+        ApiAgentEvent::TextDelta { turn, delta } => {
+            push_text(agent, turn, &redact_secret(&delta, &secret));
+        }
+        ApiAgentEvent::ToolUpdated(update) => {
+            fs_changed = apply_tool_update(agent, &update, &secret, lang);
+        }
+        ApiAgentEvent::ApprovalRequested(req) => {
+            let fallback = tr(lang, Key::AgentToolFallback);
+            let title = redact_secret(req.title.as_deref().unwrap_or(fallback), &secret);
+            agent.pending_approval = Some(AgentApprovalState {
+                id: req.id,
+                title,
+                selected: 0,
+            });
+        }
+        ApiAgentEvent::ApprovalResolved { id, .. } => clear_resolved_approval(agent, id),
+        ApiAgentEvent::TurnFinished { turn, status } => {
+            finish_turn(agent, turn, status, lang);
+            fs_changed = true;
+            turn_finished = true;
+        }
+        ApiAgentEvent::Error { turn, error } => {
+            push_error(agent, turn, localized_api_error(lang, error).to_owned());
+        }
+        ApiAgentEvent::Exited => {
+            agent.active_turn = None;
+            agent.pending_approval = None;
+            turn_finished = true;
+        }
+    }
+    (fs_changed, turn_finished)
+}
+
+pub fn apply_cli_event(
+    agent: &mut AgentPanelState,
+    event: AgentEvent,
+    lang: Lang,
+) -> (bool, bool, bool) {
+    let mut fs_changed = false;
+    let mut turn_finished = false;
+    let mut controls_updated = false;
+    match event {
+        AgentEvent::Ready { .. } | AgentEvent::UsageUpdated { .. } => {}
+        AgentEvent::ControlsUpdated(controls) => {
+            if let Some(ActiveBackend::Cli {
+                profile_id,
+                controls: slot,
+                ..
+            }) = agent.backend.as_mut()
+            {
+                *slot = controls.clone();
+                agent.cli_controls.insert(profile_id.clone(), controls);
+                controls_updated = true;
+            }
+        }
+        AgentEvent::TurnStarted { turn } => agent.active_turn = Some(turn),
+        AgentEvent::ThoughtDelta { turn, text, .. } => push_thought(agent, turn, &text),
+        AgentEvent::TextDelta { turn, text, .. } => push_text(agent, turn, &text),
+        AgentEvent::ToolUpdated(update) => {
+            fs_changed = apply_tool_update(agent, &update, "", lang);
+        }
+        AgentEvent::ApprovalRequested(req) => {
+            let fallback = tr(lang, Key::AgentToolFallback);
+            agent.pending_approval = Some(AgentApprovalState {
+                id: req.id,
+                title: req.title.unwrap_or_else(|| fallback.to_owned()),
+                selected: 0,
+            });
+        }
+        AgentEvent::ApprovalResolved { id, .. } => clear_resolved_approval(agent, id),
+        AgentEvent::TurnFinished { turn, status, .. } => {
+            finish_turn(agent, turn, status, lang);
+            fs_changed = true;
+            turn_finished = true;
+        }
+        AgentEvent::Error(err) => {
+            let turn = agent.active_turn;
+            push_error(agent, turn, localized_runtime_error(lang, &err).to_owned());
+        }
+        AgentEvent::Exited(_) => {
+            agent.active_turn = None;
+            agent.pending_approval = None;
+            turn_finished = true;
+        }
+    }
+    (fs_changed, turn_finished, controls_updated)
+}
+
+fn push_thought(agent: &mut AgentPanelState, turn: TurnId, delta: &str) {
+    let msg = ensure_assistant_message(agent, turn);
+    if msg.thought_started.is_none() && msg.thought_elapsed_fixed.is_none() {
+        msg.thought_started = Some(Instant::now());
+    }
+    msg.thought.push_str(delta);
+}
+
+fn push_text(agent: &mut AgentPanelState, turn: TurnId, delta: &str) {
+    let msg = ensure_assistant_message(agent, turn);
+    msg.finalize_thought_timer();
+    msg.text.push_str(delta);
+}
+
+fn apply_tool_update(
+    agent: &mut AgentPanelState,
+    update: &ToolUpdate,
+    secret: &str,
+    lang: Lang,
+) -> bool {
+    let status = ToolRunStatus::from_wire(update.status.as_deref());
+    let title = redact_secret(&format_tool_title(update, lang), secret);
+    let output = redact_secret(&update.content.join(" "), secret);
+    let msg = ensure_assistant_message(agent, update.turn);
+    if let Some(existing) = msg.traces.iter_mut().find(|t| t.item_id == update.item.0) {
+        existing.title = title;
+        existing.status = status;
+        existing.output = output;
+    } else {
+        msg.traces.push(AgentToolTrace {
+            item_id: update.item.0,
+            title,
+            status,
+            output,
+        });
+    }
+    matches!(status, ToolRunStatus::Completed | ToolRunStatus::Failed)
+}
+
+fn clear_resolved_approval(agent: &mut AgentPanelState, id: hortus_agent::ApprovalId) {
+    if agent
+        .pending_approval
+        .as_ref()
+        .is_some_and(|pending| pending.id == id)
+    {
+        agent.pending_approval = None;
+    }
+}
+
+fn finish_turn(agent: &mut AgentPanelState, turn: TurnId, status: TurnStatus, lang: Lang) {
+    let msg = ensure_assistant_message(agent, turn);
+    msg.finalize_thought_timer();
+    if status == TurnStatus::Cancelled && msg.error_note.is_none() {
+        msg.error_note = Some(tr(lang, Key::AgentTurnCancelled).to_owned());
+    }
+    agent.active_turn = None;
+    agent.pending_approval = None;
+}
+
+fn push_error(agent: &mut AgentPanelState, turn: Option<TurnId>, localized: String) {
+    if let Some(turn_id) = turn {
+        let msg = ensure_assistant_message(agent, turn_id);
+        msg.finalize_thought_timer();
+        msg.error_note = Some(localized);
+    } else {
+        agent.messages.push(AgentMessage::notice(localized, false));
+    }
+}
+
+fn current_secret(agent: &AgentPanelState) -> String {
+    match &agent.backend {
+        Some(ActiveBackend::Api { secret_key, .. }) => secret_key.clone(),
+        _ => String::new(),
+    }
+}
+
+fn ensure_assistant_message(agent: &mut AgentPanelState, turn: TurnId) -> &mut AgentMessage {
+    if let Some(pos) = agent
+        .messages
+        .iter()
+        .rposition(|m| m.turn_id == Some(turn.0))
+    {
+        return &mut agent.messages[pos];
+    }
+    let short = agent.current_model_short();
+    agent
+        .messages
+        .push(AgentMessage::assistant(short, agent.effort, Some(turn.0)));
+    agent.messages.last_mut().unwrap()
+}

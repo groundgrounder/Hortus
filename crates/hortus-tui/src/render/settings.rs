@@ -1,0 +1,552 @@
+// Hortus - Terminal native workspace frontend
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Frameless Settings modal (`Ctrl+,`) using shared radio and single-line input row helpers.
+
+use crate::doc::Mode;
+use crate::i18n::{Key, tr};
+use crate::render::{RenderOverlay, SettingsClick};
+use crate::theme::THEME_FAMILIES;
+use crate::tty::Proto;
+use crate::ui::{SingleLineInput, display_width, draw_hrule, fill_rect, put_str};
+use crate::workspace::{AgentField, SettingsProfileKind, SettingsTab, Workspace};
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::{Color, Modifier, Style};
+
+struct SettingsCtx {
+    label_x: u16,
+    ctrl_x: u16,
+    right_lim: u16,
+    bg: Color,
+    primary: Style,
+    secondary: Style,
+    muted: Style,
+    accent: Style,
+    link: Style,
+}
+
+impl SettingsCtx {
+    fn label(&self, buf: &mut Buffer, y: u16, text: &str, focused: bool) {
+        let st = if focused { self.accent } else { self.muted };
+        put_str(buf, self.label_x, y, self.ctrl_x - 1, text, st);
+    }
+
+    fn radio_row(
+        &self,
+        buf: &mut Buffer,
+        overlay: &mut RenderOverlay,
+        y: u16,
+        items: &[(bool, &str, SettingsClick)],
+    ) {
+        let mut x = self.ctrl_x;
+        for &(selected, text, click) in items {
+            let st = if selected {
+                self.primary
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                self.muted
+            };
+            let end_x = put_str(buf, x, y, self.right_lim, text, st);
+            overlay
+                .settings_controls
+                .push((Rect::new(x, y, end_x.saturating_sub(x), 1), click));
+            x = end_x + 3;
+            if x >= self.right_lim {
+                break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn input_field(
+        &self,
+        buf: &mut Buffer,
+        overlay: &mut RenderOverlay,
+        y: u16,
+        width: u16,
+        input: &SingleLineInput,
+        placeholder: &str,
+        masked: bool,
+        editing: bool,
+        rule_color: Color,
+        field: AgentField,
+    ) {
+        let right = self.ctrl_x + width;
+        if input.is_empty() {
+            put_str(buf, self.ctrl_x, y, right, placeholder, self.muted);
+            if editing {
+                overlay.cursor_screen = Some((self.ctrl_x, y));
+            }
+        } else {
+            let (vis, caret_col) = input.viewport(width.max(1) as usize, masked);
+            put_str(buf, self.ctrl_x, y, right, &vis, self.primary);
+            if editing {
+                let cx = self
+                    .ctrl_x
+                    .saturating_add(caret_col as u16)
+                    .min(self.ctrl_x + width.saturating_sub(1));
+                overlay.cursor_screen = Some((cx, y));
+            }
+        }
+        draw_hrule(buf, self.ctrl_x, y + 1, width, rule_color, self.bg);
+        overlay.settings_controls.push((
+            Rect::new(self.ctrl_x, y, width, 1),
+            SettingsClick::EditField(field),
+        ));
+    }
+}
+
+pub(super) fn render_settings_dialog(
+    buf: &mut Buffer,
+    area: Rect,
+    ws: &Workspace,
+    overlay: &mut RenderOverlay,
+) {
+    let palette = &ws.palette;
+    let lang = ws.lang;
+    let desired_h = match ws.settings.tab {
+        SettingsTab::Agent => 17u16,
+        SettingsTab::Appearance | SettingsTab::Editor => 15u16,
+    };
+    let w = area.width.saturating_sub(6).clamp(52, 82);
+    let h = desired_h.min(area.height.saturating_sub(4).max(14));
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let rect = Rect::new(x, y, w, h);
+    let bg = palette.mantle_bg_color();
+    fill_rect(buf, rect, bg);
+
+    let ctx = SettingsCtx {
+        label_x: x + 3,
+        ctrl_x: x + 17,
+        right_lim: rect.right() - 3,
+        bg,
+        primary: Style::default().fg(palette.ink_primary_color()).bg(bg),
+        secondary: Style::default().fg(palette.ink_secondary_color()).bg(bg),
+        muted: Style::default().fg(palette.ink_muted_color()).bg(bg),
+        accent: Style::default().fg(palette.accent_color()).bg(bg),
+        link: Style::default().fg(palette.link_fg_color()).bg(bg),
+    };
+
+    // Header: Settings + tabs + Done Esc
+    let head_y = y + 1;
+    let mut hx = put_str(
+        buf,
+        ctx.label_x,
+        head_y,
+        ctx.right_lim,
+        tr(lang, Key::SettingsTitle),
+        ctx.primary.add_modifier(Modifier::BOLD),
+    ) + 4;
+    for (tab, label_key) in [
+        (SettingsTab::Appearance, Key::SettingsTabAppearance),
+        (SettingsTab::Editor, Key::SettingsTabEditor),
+        (SettingsTab::Agent, Key::SettingsTabAgent),
+    ] {
+        let active = ws.settings.tab == tab;
+        let st = if active {
+            ctx.primary.add_modifier(Modifier::BOLD)
+        } else {
+            ctx.muted
+        };
+        let end_x = put_str(buf, hx, head_y, rect.right() - 12, tr(lang, label_key), st);
+        let tw = end_x.saturating_sub(hx);
+        overlay
+            .settings_tabs
+            .push((Rect::new(hx, head_y, tw, 1), tab));
+        if active {
+            draw_hrule(buf, hx, head_y + 1, tw, palette.accent_color(), bg);
+        }
+        hx = end_x + 3;
+    }
+    let done_lbl = tr(lang, Key::DoneEscAction);
+    let dw = display_width(done_lbl) as u16;
+    if rect.width > dw + 8 {
+        let dx = rect.right() - dw - 3;
+        put_str(buf, dx, head_y, rect.right() - 2, done_lbl, ctx.muted);
+        overlay.settings_close_trigger = Some(Rect::new(dx, head_y, dw, 1));
+    }
+
+    let body_y = y + 4;
+    let sel = ws.settings.selected_row;
+    match ws.settings.tab {
+        SettingsTab::Appearance => {
+            ctx.label(buf, body_y, tr(lang, Key::SettingsLabelTheme), sel == 0);
+            let mut cx = ctx.ctrl_x;
+            for (_id, fam_label, dark_slug, light_slug) in THEME_FAMILIES {
+                let selected = !ws.palette.ansi
+                    && !ws.palette.slug.ends_with(".toml")
+                    && (ws.palette.slug == dark_slug || ws.palette.slug == light_slug);
+                let target = if ws.palette.dark {
+                    dark_slug
+                } else {
+                    light_slug
+                };
+                let st = if selected {
+                    ctx.primary
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    ctx.muted
+                };
+                let ex = put_str(buf, cx, body_y, ctx.right_lim, fam_label, st);
+                overlay.settings_controls.push((
+                    Rect::new(cx, body_y, ex.saturating_sub(cx), 1),
+                    SettingsClick::SelectTheme(target),
+                ));
+                cx = ex + 2;
+            }
+            let ansi_st = if ws.palette.ansi {
+                ctx.primary
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                ctx.muted
+            };
+            let aex = put_str(
+                buf,
+                ctx.ctrl_x,
+                body_y + 1,
+                ctx.right_lim,
+                tr(lang, Key::SettingsThemeAnsi),
+                ansi_st,
+            );
+            overlay.settings_controls.push((
+                Rect::new(ctx.ctrl_x, body_y + 1, aex.saturating_sub(ctx.ctrl_x), 1),
+                SettingsClick::SelectTheme("ansi"),
+            ));
+
+            ctx.label(
+                buf,
+                body_y + 3,
+                tr(lang, Key::SettingsLabelColorMode),
+                sel == 1,
+            );
+            ctx.radio_row(
+                buf,
+                overlay,
+                body_y + 3,
+                &[
+                    (
+                        !ws.palette.ansi && ws.palette.dark,
+                        tr(lang, Key::SettingsModeDark),
+                        SettingsClick::SetDarkLight(true),
+                    ),
+                    (
+                        !ws.palette.ansi && !ws.palette.dark,
+                        tr(lang, Key::SettingsModeLight),
+                        SettingsClick::SetDarkLight(false),
+                    ),
+                ],
+            );
+
+            ctx.label(
+                buf,
+                body_y + 6,
+                tr(lang, Key::SettingsLabelCustomTheme),
+                sel == 2,
+            );
+            let path_display = ws
+                .config_dir
+                .as_ref()
+                .map(|d| d.join("themes/custom.toml").display().to_string())
+                .unwrap_or_else(|| tr(lang, Key::SettingsCustomThemeDefaultPath).to_owned());
+            let pex = put_str(
+                buf,
+                ctx.ctrl_x,
+                body_y + 6,
+                ctx.right_lim.saturating_sub(14),
+                &path_display,
+                ctx.secondary,
+            );
+            let ax = (pex + 3).min(ctx.right_lim.saturating_sub(10));
+            let ae = put_str(
+                buf,
+                ax,
+                body_y + 6,
+                ctx.right_lim,
+                tr(lang, Key::SettingsCustomizeAction),
+                ctx.link,
+            );
+            overlay.settings_controls.push((
+                Rect::new(ax, body_y + 6, ae.saturating_sub(ax), 1),
+                SettingsClick::OpenCustomTheme,
+            ));
+        }
+        SettingsTab::Editor => {
+            ctx.label(
+                buf,
+                body_y,
+                tr(lang, Key::SettingsLabelDefaultView),
+                sel == 0,
+            );
+            let m = ws.active_session().mode;
+            ctx.radio_row(
+                buf,
+                overlay,
+                body_y,
+                &[
+                    (
+                        m == Mode::Read,
+                        tr(lang, Key::ModeRead),
+                        SettingsClick::SetDefaultMode(Mode::Read),
+                    ),
+                    (
+                        m == Mode::Edit,
+                        tr(lang, Key::ModeEdit),
+                        SettingsClick::SetDefaultMode(Mode::Edit),
+                    ),
+                    (
+                        m == Mode::Source,
+                        tr(lang, Key::ModeSource),
+                        SettingsClick::SetDefaultMode(Mode::Source),
+                    ),
+                ],
+            );
+
+            ctx.label(
+                buf,
+                body_y + 2,
+                tr(lang, Key::SettingsLabelGraphics),
+                sel == 1,
+            );
+            ctx.radio_row(
+                buf,
+                overlay,
+                body_y + 2,
+                &[
+                    (
+                        ws.proto == Proto::Kitty,
+                        tr(lang, Key::SettingsGraphicsImage),
+                        SettingsClick::SetGraphics(Proto::Kitty),
+                    ),
+                    (
+                        ws.proto == Proto::Ascii,
+                        tr(lang, Key::SettingsGraphicsAscii),
+                        SettingsClick::SetGraphics(Proto::Ascii),
+                    ),
+                ],
+            );
+
+            ctx.label(
+                buf,
+                body_y + 4,
+                tr(lang, Key::SettingsLabelHeadingScale),
+                sel == 2,
+            );
+            ctx.radio_row(
+                buf,
+                overlay,
+                body_y + 4,
+                &[
+                    (
+                        ws.osc66_enabled,
+                        tr(lang, Key::SettingsHeadingScaled),
+                        SettingsClick::SetOsc66(true),
+                    ),
+                    (
+                        !ws.osc66_enabled,
+                        tr(lang, Key::SettingsHeadingUniform),
+                        SettingsClick::SetOsc66(false),
+                    ),
+                ],
+            );
+
+            ctx.label(
+                buf,
+                body_y + 6,
+                tr(lang, Key::SettingsLabelConfigDir),
+                false,
+            );
+            let cfg_display = ws
+                .config_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| tr(lang, Key::SettingsConfigDirDefaultPath).to_owned());
+            put_str(
+                buf,
+                ctx.ctrl_x,
+                body_y + 6,
+                ctx.right_lim,
+                &cfg_display,
+                ctx.secondary,
+            );
+        }
+        SettingsTab::Agent => {
+            ctx.label(buf, body_y, tr(lang, Key::SettingsLabelProfile), sel == 0);
+            let prof_items: Vec<_> = ws
+                .settings
+                .profiles
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    (
+                        i == ws.settings.active_profile_idx,
+                        p.name.as_str(),
+                        SettingsClick::SelectProfile(i),
+                    )
+                })
+                .collect();
+            ctx.radio_row(buf, overlay, body_y, &prof_items);
+
+            match ws
+                .settings
+                .profiles
+                .get(ws.settings.active_profile_idx)
+                .map(|p| &p.kind)
+            {
+                Some(SettingsProfileKind::Cli { command }) => {
+                    ctx.label(buf, body_y + 2, tr(lang, Key::SettingsLabelCommand), false);
+                    let cex = put_str(
+                        buf,
+                        ctx.ctrl_x,
+                        body_y + 2,
+                        ctx.right_lim,
+                        command,
+                        ctx.primary,
+                    );
+                    put_str(
+                        buf,
+                        cex + 3,
+                        body_y + 2,
+                        ctx.right_lim,
+                        tr(lang, Key::SettingsCliHint),
+                        ctx.muted,
+                    );
+                }
+                Some(SettingsProfileKind::Api { .. }) | None => {
+                    let editing_url = ws.settings.editing_field == Some(AgentField::BaseUrl);
+                    ctx.label(
+                        buf,
+                        body_y + 2,
+                        tr(lang, Key::SettingsLabelBaseUrl),
+                        sel == 1 || editing_url,
+                    );
+                    let field_w = ctx.right_lim.saturating_sub(ctx.ctrl_x).min(46);
+                    let url_rule = if editing_url {
+                        palette.accent_color()
+                    } else {
+                        palette.rule_strong_color()
+                    };
+                    ctx.input_field(
+                        buf,
+                        overlay,
+                        body_y + 2,
+                        field_w,
+                        &ws.settings.base_url_draft,
+                        tr(lang, Key::SettingsUrlPlaceholder),
+                        false,
+                        editing_url,
+                        url_rule,
+                        AgentField::BaseUrl,
+                    );
+
+                    let editing_key = ws.settings.editing_field == Some(AgentField::ApiKey);
+                    ctx.label(
+                        buf,
+                        body_y + 5,
+                        tr(lang, Key::SettingsLabelApiKey),
+                        sel == 2 || editing_key,
+                    );
+                    let key_w = ctx.right_lim.saturating_sub(ctx.ctrl_x + 22).clamp(16, 32);
+                    let key_rule = if editing_key {
+                        palette.accent_color()
+                    } else {
+                        palette.rule_strong_color()
+                    };
+                    ctx.input_field(
+                        buf,
+                        overlay,
+                        body_y + 5,
+                        key_w,
+                        &ws.settings.api_key_draft,
+                        tr(lang, Key::SettingsKeyPlaceholder),
+                        !ws.settings.show_api_key,
+                        editing_key,
+                        key_rule,
+                        AgentField::ApiKey,
+                    );
+
+                    let vis_x = ctx.ctrl_x + key_w + 2;
+                    let vis_lbl = tr(
+                        lang,
+                        if ws.settings.show_api_key {
+                            Key::SettingsHideKeyAction
+                        } else {
+                            Key::SettingsShowKeyAction
+                        },
+                    );
+                    let vex = put_str(buf, vis_x, body_y + 5, ctx.right_lim, vis_lbl, ctx.muted);
+                    overlay.settings_controls.push((
+                        Rect::new(vis_x, body_y + 5, vex.saturating_sub(vis_x), 1),
+                        SettingsClick::ToggleShowKey,
+                    ));
+                    let tx = vex + 3;
+                    let tex = put_str(
+                        buf,
+                        tx,
+                        body_y + 5,
+                        ctx.right_lim,
+                        tr(lang, Key::SettingsTestConnectionAction),
+                        ctx.accent,
+                    );
+                    overlay.settings_controls.push((
+                        Rect::new(tx, body_y + 5, tex.saturating_sub(tx), 1),
+                        SettingsClick::TestConnection,
+                    ));
+                }
+            }
+
+            ctx.label(buf, body_y + 8, tr(lang, Key::SettingsLabelMcp), sel == 3);
+            let mex = put_str(
+                buf,
+                ctx.ctrl_x,
+                body_y + 8,
+                ctx.right_lim,
+                tr(lang, Key::SettingsMcpReadOnly),
+                ctx.secondary,
+            );
+            let cx = mex + 3;
+            let cex = put_str(
+                buf,
+                cx,
+                body_y + 8,
+                ctx.right_lim,
+                tr(lang, Key::SettingsCopyMcpAction),
+                ctx.accent,
+            );
+            overlay.settings_controls.push((
+                Rect::new(cx, body_y + 8, cex.saturating_sub(cx), 1),
+                SettingsClick::CopyMcp,
+            ));
+        }
+    }
+
+    let foot_y = rect.bottom() - 2;
+    let (foot_text, foot_st) = if let Some(fb) = ws.settings.feedback.as_deref() {
+        (fb, ctx.accent)
+    } else {
+        let k = match ws.settings.tab {
+            SettingsTab::Appearance => Key::SettingsFootAppearance,
+            SettingsTab::Editor => Key::SettingsFootEditor,
+            SettingsTab::Agent => Key::SettingsFootAgent,
+        };
+        (tr(lang, k), ctx.muted)
+    };
+    let open_toml = tr(lang, Key::SettingsOpenConfigToml);
+    let otw = display_width(open_toml) as u16;
+    let ot_x = ctx.right_lim.saturating_sub(otw);
+    put_str(
+        buf,
+        ctx.label_x,
+        foot_y,
+        ot_x.saturating_sub(2),
+        foot_text,
+        foot_st,
+    );
+    let ot_end = put_str(buf, ot_x, foot_y, ctx.right_lim, open_toml, ctx.link);
+    overlay.settings_controls.push((
+        Rect::new(ot_x, foot_y, ot_end.saturating_sub(ot_x), 1),
+        SettingsClick::OpenConfigToml,
+    ));
+}

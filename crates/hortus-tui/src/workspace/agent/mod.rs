@@ -1,0 +1,615 @@
+// Hortus - Terminal native workspace frontend
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Dual-pool Agent state, profile/model options, secret redaction, and runtime helpers.
+
+mod catalog;
+mod controller;
+mod events;
+
+pub use catalog::{
+    api_format_from_str, build_api_connection, build_cli_session_config, build_model_options,
+    canonical_api_profile_name, cycle_permission_mode, format_tool_title, is_local_http_endpoint,
+    merge_configured_profiles, permission_label_key, proxy_policy_for, redact_secret,
+    short_model_name,
+};
+pub use events::{apply_api_event, apply_cli_event, localized_api_error, localized_runtime_error};
+
+use crate::i18n::Key;
+use crate::ui::SingleLineInput;
+use catalog::json_string;
+use hortus_agent::api::{
+    ApiAgentRuntime, ApiCancellation, ApiConnectionConfig, ApiError, ApiHistoryMessage,
+    ApiSessionHandle, list_api_models,
+};
+use hortus_agent::{
+    AgentRuntime, ApprovalId, PermissionMode, ProxyPolicy, SessionControls, SessionHandle, TurnId,
+};
+use hortus_config::{AgentProfile, ApiAgentProfile};
+use std::collections::BTreeMap;
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EffortLevel {
+    Default,
+    Low,
+    Medium,
+    #[default]
+    High,
+}
+
+impl EffortLevel {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Low, Self::Medium, Self::High];
+
+    pub fn from_option(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("low") => Self::Low,
+            Some("medium") => Self::Medium,
+            Some("high") => Self::High,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn as_api_str(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+        }
+    }
+
+    pub fn id_label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn label_key(self) -> Key {
+        match self {
+            Self::Default => Key::AgentEffortDefault,
+            Self::Low => Key::AgentEffortLow,
+            Self::Medium => Key::AgentEffortMedium,
+            Self::High => Key::AgentEffortHigh,
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::Default => Self::Low,
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Default,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentPicker {
+    Model,
+    Effort,
+    Slash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlashCmd {
+    Model,
+    Think,
+    Mode,
+    Clear,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SlashCmdSpec {
+    pub cmd: SlashCmd,
+    pub name: &'static str,
+    pub desc_key: Key,
+}
+
+pub const SLASH_COMMANDS: [SlashCmdSpec; 5] = [
+    SlashCmdSpec {
+        cmd: SlashCmd::Model,
+        name: "/model",
+        desc_key: Key::AgentSlashModelDesc,
+    },
+    SlashCmdSpec {
+        cmd: SlashCmd::Think,
+        name: "/think",
+        desc_key: Key::AgentSlashThinkDesc,
+    },
+    SlashCmdSpec {
+        cmd: SlashCmd::Mode,
+        name: "/mode",
+        desc_key: Key::AgentSlashModeDesc,
+    },
+    SlashCmdSpec {
+        cmd: SlashCmd::Clear,
+        name: "/clear",
+        desc_key: Key::AgentSlashClearDesc,
+    },
+    SlashCmdSpec {
+        cmd: SlashCmd::Settings,
+        name: "/settings",
+        desc_key: Key::AgentSlashSettingsDesc,
+    },
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentModelKind {
+    Local,
+    Anthropic,
+    OpenAi,
+    Acp,
+    Codex,
+    Cli,
+}
+
+impl AgentModelKind {
+    pub fn label_key(&self) -> Key {
+        match self {
+            Self::Local => Key::AgentModelKindLocal,
+            Self::Anthropic => Key::AgentModelKindAnthropic,
+            Self::OpenAi => Key::AgentModelKindOpenAi,
+            Self::Acp => Key::AgentModelKindAcp,
+            Self::Codex => Key::AgentModelKindCodex,
+            Self::Cli => Key::AgentModelKindCli,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentModelOption {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub model_id: String,
+    pub display_short: String,
+    pub display_full: String,
+    pub kind: AgentModelKind,
+    pub is_cli: bool,
+    pub supports_effort: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum AgentRole {
+    User,
+    Assistant { model_short: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolRunStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+impl ToolRunStatus {
+    pub fn from_wire(status: Option<&str>) -> Self {
+        match status.unwrap_or("") {
+            "completed" | "done" | "ok" => Self::Completed,
+            "failed" | "error" | "denied" => Self::Failed,
+            "in_progress" | "running" => Self::InProgress,
+            _ => Self::Pending,
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Pending => "○",
+            Self::InProgress => "◐",
+            Self::Completed => "✓",
+            Self::Failed => "×",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentToolTrace {
+    pub item_id: u64,
+    pub title: String,
+    pub status: ToolRunStatus,
+    pub output: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentMessage {
+    pub role: AgentRole,
+    pub thought: String,
+    pub thought_open: bool,
+    pub thought_effort: EffortLevel,
+    pub thought_started: Option<Instant>,
+    pub thought_elapsed_fixed: Option<f32>,
+    pub text: String,
+    pub traces: Vec<AgentToolTrace>,
+    pub turn_id: Option<u64>,
+    pub error_note: Option<String>,
+    pub show_open_settings: bool,
+}
+
+impl AgentMessage {
+    pub fn user(text: String) -> Self {
+        Self {
+            role: AgentRole::User,
+            thought: String::new(),
+            thought_open: false,
+            thought_effort: EffortLevel::Default,
+            thought_started: None,
+            thought_elapsed_fixed: None,
+            text,
+            traces: Vec::new(),
+            turn_id: None,
+            error_note: None,
+            show_open_settings: false,
+        }
+    }
+
+    pub fn assistant(model_short: String, effort: EffortLevel, turn_id: Option<u64>) -> Self {
+        Self {
+            role: AgentRole::Assistant { model_short },
+            thought: String::new(),
+            thought_open: true,
+            thought_effort: effort,
+            thought_started: None,
+            thought_elapsed_fixed: None,
+            text: String::new(),
+            traces: Vec::new(),
+            turn_id,
+            error_note: None,
+            show_open_settings: false,
+        }
+    }
+
+    pub fn notice(text: String, show_open_settings: bool) -> Self {
+        Self {
+            role: AgentRole::Assistant {
+                model_short: String::new(),
+            },
+            thought: String::new(),
+            thought_open: false,
+            thought_effort: EffortLevel::Default,
+            thought_started: None,
+            thought_elapsed_fixed: None,
+            text: String::new(),
+            traces: Vec::new(),
+            turn_id: None,
+            error_note: Some(text),
+            show_open_settings,
+        }
+    }
+
+    pub fn thought_seconds(&self) -> f32 {
+        if let Some(fixed) = self.thought_elapsed_fixed {
+            fixed
+        } else if let Some(started) = self.thought_started {
+            started.elapsed().as_secs_f32()
+        } else {
+            0.0
+        }
+    }
+
+    pub fn finalize_thought_timer(&mut self) {
+        if self.thought_elapsed_fixed.is_none()
+            && let Some(started) = self.thought_started.take()
+        {
+            self.thought_elapsed_fixed = Some(started.elapsed().as_secs_f32().max(0.1));
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentApprovalState {
+    pub id: ApprovalId,
+    pub title: String,
+    pub selected: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum ConfiguredProfile {
+    Api(ApiAgentProfile),
+    Cli(AgentProfile),
+}
+
+impl ConfiguredProfile {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Api(p) => &p.id,
+            Self::Cli(p) => &p.id,
+        }
+    }
+
+    pub fn is_cli(&self) -> bool {
+        matches!(self, Self::Cli(_))
+    }
+}
+
+pub trait ApiModelsFetcher: Send + Sync {
+    fn fetch_models(
+        &self,
+        connection: ApiConnectionConfig,
+        cancel: ApiCancellation,
+    ) -> Result<Vec<String>, ApiError>;
+}
+
+pub struct LiveApiModelsFetcher;
+
+impl ApiModelsFetcher for LiveApiModelsFetcher {
+    fn fetch_models(
+        &self,
+        mut connection: ApiConnectionConfig,
+        cancel: ApiCancellation,
+    ) -> Result<Vec<String>, ApiError> {
+        if is_local_http_endpoint(&connection.base_url) {
+            connection.proxy = ProxyPolicy::ForceDirect;
+        }
+        list_api_models(connection, cancel).map(|res| res.models)
+    }
+}
+
+pub struct ModelsRefreshOutcome {
+    pub profile_id: String,
+    pub result: Result<Vec<String>, ApiError>,
+}
+
+pub(crate) enum ActiveBackend {
+    Api {
+        profile_id: String,
+        secret_key: String,
+        handle: ApiSessionHandle,
+    },
+    Cli {
+        profile_id: String,
+        handle: SessionHandle,
+        controls: SessionControls,
+    },
+}
+
+impl ActiveBackend {
+    pub(crate) fn profile_id(&self) -> &str {
+        match self {
+            Self::Api { profile_id, .. } | Self::Cli { profile_id, .. } => profile_id,
+        }
+    }
+
+    pub(crate) fn secret_key(&self) -> &str {
+        match self {
+            Self::Api { secret_key, .. } => secret_key.as_str(),
+            Self::Cli { .. } => "",
+        }
+    }
+
+    pub(crate) fn close(self) {
+        match self {
+            Self::Api { handle, .. } => {
+                let _ = handle.close();
+            }
+            Self::Cli { handle, .. } => {
+                let _ = handle.close();
+            }
+        }
+    }
+}
+
+pub struct AgentPanelState {
+    pub profiles: Vec<ConfiguredProfile>,
+    pub model_options: Vec<AgentModelOption>,
+    pub selected_profile_id: String,
+    pub selected_model_id: String,
+    pub effort: EffortLevel,
+    pub permission_mode: PermissionMode,
+    pub messages: Vec<AgentMessage>,
+    pub draft: SingleLineInput,
+    pub picker: Option<AgentPicker>,
+    pub picker_selected: usize,
+    pub pending_approval: Option<AgentApprovalState>,
+    pub scroll_from_bottom: usize,
+    pub models_refreshed: bool,
+    pub refreshing_models: bool,
+    pub active_turn: Option<TurnId>,
+    pub history_turn_running: bool,
+    pub(crate) backend: Option<ActiveBackend>,
+    pub(crate) refresh_rx: Option<Receiver<ModelsRefreshOutcome>>,
+    pub(crate) cli_controls: BTreeMap<String, SessionControls>,
+}
+
+impl Default for AgentPanelState {
+    fn default() -> Self {
+        Self {
+            profiles: Vec::new(),
+            model_options: Vec::new(),
+            selected_profile_id: "anthropic".into(),
+            selected_model_id: "claude-sonnet-4-6".into(),
+            effort: EffortLevel::High,
+            permission_mode: PermissionMode::Interactive,
+            messages: Vec::new(),
+            draft: SingleLineInput::default(),
+            picker: None,
+            picker_selected: 0,
+            pending_approval: None,
+            scroll_from_bottom: 0,
+            models_refreshed: false,
+            refreshing_models: false,
+            active_turn: None,
+            history_turn_running: false,
+            backend: None,
+            refresh_rx: None,
+            cli_controls: BTreeMap::new(),
+        }
+    }
+}
+
+impl AgentPanelState {
+    pub fn is_busy(&self) -> bool {
+        self.active_turn.is_some() || self.refreshing_models
+    }
+
+    pub fn current_option(&self) -> Option<&AgentModelOption> {
+        self.model_options
+            .iter()
+            .find(|o| {
+                o.profile_id == self.selected_profile_id && o.model_id == self.selected_model_id
+            })
+            .or_else(|| {
+                self.model_options
+                    .iter()
+                    .find(|o| o.profile_id == self.selected_profile_id)
+            })
+            .or_else(|| self.model_options.first())
+    }
+
+    pub fn current_model_short(&self) -> String {
+        if let Some(opt) = self.current_option() {
+            opt.display_short.clone()
+        } else if !self.selected_model_id.is_empty() {
+            short_model_name(&self.selected_model_id)
+        } else {
+            self.selected_profile_id.clone()
+        }
+    }
+
+    pub fn supports_effort(&self) -> bool {
+        self.current_option().is_none_or(|opt| opt.supports_effort)
+    }
+
+    pub fn active_profile(&self) -> Option<&ConfiguredProfile> {
+        self.profiles
+            .iter()
+            .find(|p| p.id() == self.selected_profile_id)
+            .or_else(|| self.profiles.first())
+    }
+
+    pub fn filtered_slash_commands(&self) -> Vec<SlashCmdSpec> {
+        let trimmed = self.draft.as_str().trim().to_ascii_lowercase();
+        if !trimmed.starts_with('/') || trimmed.contains(' ') {
+            return SLASH_COMMANDS.to_vec();
+        }
+        let matches: Vec<_> = SLASH_COMMANDS
+            .iter()
+            .copied()
+            .filter(|spec| spec.name.starts_with(&trimmed))
+            .collect();
+        if matches.is_empty() {
+            SLASH_COMMANDS.to_vec()
+        } else {
+            matches
+        }
+    }
+
+    pub fn build_api_history(&self) -> Vec<ApiHistoryMessage> {
+        let mut out = Vec::new();
+        for msg in &self.messages {
+            if msg.text.trim().is_empty() || msg.show_open_settings || msg.error_note.is_some() {
+                continue;
+            }
+            match &msg.role {
+                AgentRole::User => out.push(ApiHistoryMessage::User {
+                    text: msg.text.clone(),
+                }),
+                AgentRole::Assistant { model_short } if !model_short.is_empty() => {
+                    out.push(ApiHistoryMessage::Assistant {
+                        text: msg.text.clone(),
+                    });
+                }
+                AgentRole::Assistant { .. } => {}
+            }
+        }
+        out
+    }
+
+    pub fn toggle_latest_thought(&mut self) -> bool {
+        if let Some(msg) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| !m.thought.is_empty())
+        {
+            msg.thought_open = !msg.thought_open;
+            return true;
+        }
+        false
+    }
+
+    pub fn toggle_thought_at(&mut self, msg_idx: usize) -> bool {
+        if let Some(msg) = self.messages.get_mut(msg_idx)
+            && !msg.thought.is_empty()
+        {
+            msg.thought_open = !msg.thought_open;
+            return true;
+        }
+        false
+    }
+
+    pub fn sync_slash_picker(&mut self) {
+        let trimmed = self.draft.as_str().trim();
+        let should_slash = trimmed.starts_with('/') && !trimmed.contains(' ');
+        if should_slash && self.picker != Some(AgentPicker::Slash) {
+            self.picker = Some(AgentPicker::Slash);
+            self.picker_selected = 0;
+        } else if !should_slash && self.picker == Some(AgentPicker::Slash) {
+            self.picker = None;
+            self.picker_selected = 0;
+        } else if should_slash && self.picker_selected >= self.filtered_slash_commands().len() {
+            self.picker_selected = 0;
+        }
+    }
+
+    pub fn transcript_json(&self, secret_to_redact: &str) -> String {
+        let mut items = Vec::new();
+        for msg in &self.messages {
+            let mut steps = Vec::new();
+            if !msg.thought.is_empty() {
+                steps.push(format!(
+                    r#"{{"step_kind":"thought","text":{}}}"#,
+                    json_string(&redact_secret(&msg.thought, secret_to_redact))
+                ));
+            }
+            for trace in &msg.traces {
+                steps.push(format!(
+                    r#"{{"step_kind":"tool","title":{},"status":{},"output":{}}}"#,
+                    json_string(&redact_secret(&trace.title, secret_to_redact)),
+                    json_string(trace.status.as_str()),
+                    json_string(&redact_secret(&trace.output, secret_to_redact))
+                ));
+            }
+            if !steps.is_empty() {
+                items.push(format!(
+                    r#"{{"kind":"trace_group","steps":[{}]}}"#,
+                    steps.join(",")
+                ));
+            }
+            if !msg.text.is_empty() {
+                let kind = match msg.role {
+                    AgentRole::User => "user",
+                    AgentRole::Assistant { .. } => "assistant",
+                };
+                items.push(format!(
+                    r#"{{"kind":"{kind}","text":{}}}"#,
+                    json_string(&redact_secret(&msg.text, secret_to_redact))
+                ));
+            }
+        }
+        format!(r#"{{"version":1,"items":[{}]}}"#, items.join(","))
+    }
+}
+
+pub fn default_api_runtime() -> ApiAgentRuntime {
+    ApiAgentRuntime::new()
+}
+
+pub fn default_cli_runtime() -> AgentRuntime {
+    AgentRuntime::new()
+}

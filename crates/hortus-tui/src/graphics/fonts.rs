@@ -23,105 +23,117 @@ struct EmbeddedKatex {
 const KATEX_FONTS: [EmbeddedKatex; 20] = [
     EmbeddedKatex {
         key: "AMS-Regular",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_AMS-Regular.ttf"),
+        bytes: include_bytes!("../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_AMS-Regular.ttf"),
     },
     EmbeddedKatex {
         key: "Caligraphic-Bold",
         bytes: include_bytes!(
-            "../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Caligraphic-Bold.ttf"
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Caligraphic-Bold.ttf"
         ),
     },
     EmbeddedKatex {
         key: "Caligraphic-Regular",
         bytes: include_bytes!(
-            "../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Caligraphic-Regular.ttf"
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Caligraphic-Regular.ttf"
         ),
     },
     EmbeddedKatex {
         key: "Fraktur-Bold",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Fraktur-Bold.ttf"),
+        bytes: include_bytes!(
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Fraktur-Bold.ttf"
+        ),
     },
     EmbeddedKatex {
         key: "Fraktur-Regular",
         bytes: include_bytes!(
-            "../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Fraktur-Regular.ttf"
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Fraktur-Regular.ttf"
         ),
     },
     EmbeddedKatex {
         key: "Main-Bold",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Main-Bold.ttf"),
+        bytes: include_bytes!("../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Main-Bold.ttf"),
     },
     EmbeddedKatex {
         key: "Main-BoldItalic",
         bytes: include_bytes!(
-            "../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Main-BoldItalic.ttf"
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Main-BoldItalic.ttf"
         ),
     },
     EmbeddedKatex {
         key: "Main-Italic",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Main-Italic.ttf"),
+        bytes: include_bytes!("../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Main-Italic.ttf"),
     },
     EmbeddedKatex {
         key: "Main-Regular",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Main-Regular.ttf"),
+        bytes: include_bytes!(
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Main-Regular.ttf"
+        ),
     },
     EmbeddedKatex {
         key: "Math-BoldItalic",
         bytes: include_bytes!(
-            "../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Math-BoldItalic.ttf"
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Math-BoldItalic.ttf"
         ),
     },
     EmbeddedKatex {
         key: "Math-Italic",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Math-Italic.ttf"),
+        bytes: include_bytes!("../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Math-Italic.ttf"),
     },
     EmbeddedKatex {
         key: "SansSerif-Bold",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_SansSerif-Bold.ttf"),
+        bytes: include_bytes!(
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_SansSerif-Bold.ttf"
+        ),
     },
     EmbeddedKatex {
         key: "SansSerif-Italic",
         bytes: include_bytes!(
-            "../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_SansSerif-Italic.ttf"
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_SansSerif-Italic.ttf"
         ),
     },
     EmbeddedKatex {
         key: "SansSerif-Regular",
         bytes: include_bytes!(
-            "../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_SansSerif-Regular.ttf"
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_SansSerif-Regular.ttf"
         ),
     },
     EmbeddedKatex {
         key: "Script-Regular",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Script-Regular.ttf"),
+        bytes: include_bytes!(
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Script-Regular.ttf"
+        ),
     },
     EmbeddedKatex {
         key: "Size1-Regular",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Size1-Regular.ttf"),
+        bytes: include_bytes!(
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Size1-Regular.ttf"
+        ),
     },
     EmbeddedKatex {
         key: "Size2-Regular",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Size2-Regular.ttf"),
+        bytes: include_bytes!(
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Size2-Regular.ttf"
+        ),
     },
     EmbeddedKatex {
         key: "Size3-Regular",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Size3-Regular.ttf"),
+        bytes: include_bytes!(
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Size3-Regular.ttf"
+        ),
     },
     EmbeddedKatex {
         key: "Size4-Regular",
-        bytes: include_bytes!("../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Size4-Regular.ttf"),
+        bytes: include_bytes!(
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Size4-Regular.ttf"
+        ),
     },
     EmbeddedKatex {
         key: "Typewriter-Regular",
         bytes: include_bytes!(
-            "../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Typewriter-Regular.ttf"
+            "../../../../apps/macos/Resources/Fonts/KaTeX/KaTeX_Typewriter-Regular.ttf"
         ),
     },
 ];
-
-pub fn katex_font_count() -> usize {
-    KATEX_FONTS.len()
-}
 
 pub fn katex_font_bytes(key: &str) -> Option<&'static [u8]> {
     KATEX_FONTS
@@ -137,7 +149,7 @@ struct LoadedFace {
 
 /// Shared font loader for shaping and pure-Rust outline rasterization.
 pub struct FontAtlas {
-    db: Database,
+    db: Arc<Database>,
     faces: HashMap<ID, LoadedFace>,
     files: HashMap<PathBuf, FontBytes>,
     selections: HashMap<(char, u16, bool), ID>,
@@ -167,11 +179,10 @@ fn shared_database() -> Arc<Database> {
 
 impl FontAtlas {
     pub fn new() -> Self {
-        let db = (*shared_database()).clone();
-        Self::from_database(db)
+        Self::from_database(shared_database())
     }
 
-    fn from_database(db: Database) -> Self {
+    fn from_database(db: Arc<Database>) -> Self {
         let find = |names: &[&str]| {
             names
                 .iter()

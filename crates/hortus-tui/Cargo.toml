@@ -19,7 +19,6 @@ hortus-links = { path = "../hortus-links" }
 hortus-math = { path = "../hortus-math" }
 hortus-search = { path = "../hortus-search" }
 hortus-vault = { path = "../hortus-vault" }
-png = "=0.18.1"
 ratatui-core = { version = "=0.1.2", default-features = false, features = ["std", "layout-cache", "underline-color"] }
 ratatui-crossterm = { version = "=0.1.2", default-features = false, features = ["crossterm_0_29", "underline-color"] }
 rustybuzz.workspace = true
@@ -30,4 +29,5 @@ unicode-segmentation.workspace = true
 unicode-width = "=0.2.2"
 
 [dev-dependencies]
+png = "=0.18.1"
 serde_json.workspace = true
