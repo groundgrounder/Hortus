@@ -14,7 +14,7 @@ use hortus_tui::doc::layout::VisualLayout;
 use hortus_tui::graphics::Rasterizer;
 use hortus_tui::i18n::Lang;
 use hortus_tui::render::{RenderOverlay, render_workspace_frame, workspace_geometry};
-use hortus_tui::tty::ProtoArg;
+use hortus_tui::tty::{CellMetrics, ImageRegistry, ProtoArg};
 use hortus_tui::ui::grapheme_width;
 use hortus_tui::workspace::{OpenOptions, Workspace};
 use ratatui_core::backend::TestBackend;
@@ -76,6 +76,8 @@ pub fn assert_clean_snapshot(content: &str, label: &str, secret: &str) {
 pub struct WorkspaceHarness {
     pub ws: Workspace,
     pub rasterizer: Rasterizer,
+    pub image_registry: ImageRegistry,
+    pub cell_metrics: CellMetrics,
     pub cols: u16,
     pub rows: u16,
     pub terminal: Terminal<TestBackend>,
@@ -88,6 +90,8 @@ impl WorkspaceHarness {
         Self {
             ws,
             rasterizer: Rasterizer::new(),
+            image_registry: ImageRegistry::default(),
+            cell_metrics: CellMetrics::DEFAULT,
             cols,
             rows,
             terminal: Terminal::new(TestBackend::new(cols, rows)).unwrap(),
@@ -99,27 +103,44 @@ impl WorkspaceHarness {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.cols = cols;
         self.rows = rows;
+        self.ws.clamp_focus_for_width(cols);
         self.terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
     }
 
     pub fn frame(&mut self) {
         self.ws.last_frame_width = self.cols;
+        self.ws.clamp_focus_for_width(self.cols);
         let area = Rect::new(0, 0, self.cols, self.rows);
         let geom = workspace_geometry(area, &self.ws);
         let layout = build_workspace_layout(
             &mut self.ws,
             &mut self.rasterizer,
+            &mut self.image_registry,
+            self.cell_metrics,
             geom.content_width as usize,
             geom.viewport_rows as usize,
         );
         let mut overlay = RenderOverlay::default();
         let ws = &self.ws;
         let rasterizer = &mut self.rasterizer;
+        let image_registry = &mut self.image_registry;
+        let cell_metrics = self.cell_metrics;
         self.terminal
             .draw(|f| {
-                overlay = render_workspace_frame(f, ws, &layout, rasterizer);
+                overlay = render_workspace_frame(
+                    f,
+                    ws,
+                    &layout,
+                    rasterizer,
+                    image_registry,
+                    cell_metrics,
+                );
             })
             .unwrap();
+        self.ws.diagram_viewer.set_pan_bounds(
+            overlay.diagram_viewer_max_pan.0,
+            overlay.diagram_viewer_max_pan.1,
+        );
         self.last_layout = Some(layout);
         self.last_overlay = overlay;
     }
@@ -142,6 +163,8 @@ impl WorkspaceHarness {
             &mut self.ws,
             &layout,
             &mut self.rasterizer,
+            &mut self.image_registry,
+            self.cell_metrics,
             geom.content_width as usize,
             geom.viewport_rows as usize,
             self.cols,

@@ -11,9 +11,9 @@ use hortus_history::review::ChangeKind;
 use hortus_tui::doc::{Mode, SourcePos};
 use hortus_tui::dump::dump_workspace_frame;
 use hortus_tui::i18n::Lang;
-use hortus_tui::render::{SettingsClick, UploadedImages, workspace_geometry};
+use hortus_tui::render::{SettingsClick, workspace_geometry};
 use hortus_tui::theme::CATPPUCCIN_MOCHA;
-use hortus_tui::tty::{Proto, ProtoArg};
+use hortus_tui::tty::ProtoArg;
 use hortus_tui::workspace::{
     AgentField, ApiConnectionTester, LeftTab, LiveApiConnectionTester, OpenOptions, QuickOpenEntry,
     RightTab, SettingsTab, TabKind, Workspace, WorkspaceEnv,
@@ -539,15 +539,6 @@ fn settings_panel_persists_theme_osc66_secret_tests_api_and_hot_reloads_config()
     h.ws.settings.open = false;
     h.frame();
     assert!(h.last_overlay.osc66_runs.is_empty());
-    let mut uploaded = UploadedImages::default();
-    let layout = h.last_layout.as_ref().unwrap();
-    let stream =
-        h.last_overlay
-            .encode_protocol_stream(layout, Proto::Kitty, &h.ws.palette, &mut uploaded);
-    assert!(
-        !stream.contains("\x1b]66;"),
-        "osc66 disabled must emit 0 sequences"
-    );
     // H1 heading remains bold with heading_fg.
     let found_bold_heading = (0..h.rows)
         .flat_map(|y| (0..h.cols).map(move |x| (x, y)))

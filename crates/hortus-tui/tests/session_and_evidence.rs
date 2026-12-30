@@ -7,7 +7,7 @@ use hortus_tui::doc::{Mode, SourcePos, source_pos_to_utf16, utf16_to_source_pos}
 use hortus_tui::graphics::Rasterizer;
 use hortus_tui::i18n::Lang;
 use hortus_tui::theme::CATPPUCCIN_MOCHA;
-use hortus_tui::tty::{Proto, ProtoArg};
+use hortus_tui::tty::{CellMetrics, ImageRegistry, Proto, ProtoArg};
 use hortus_tui::workspace::{LiveApiConnectionTester, Workspace, WorkspaceEnv};
 use std::collections::BTreeSet;
 use std::fs;
@@ -86,6 +86,7 @@ flowchart LR
     folder.insert_text("  B --> C[内联]");
 
     let mut raster = Rasterizer::new();
+    let mut registry = ImageRegistry::default();
     let lyt = build_visual_layout(LayoutParams {
         text: &folder.text(),
         mode: Mode::Edit,
@@ -94,14 +95,17 @@ flowchart LR
         cursor: folder.cursor,
         is_mmd: false,
         syntax_lang: None,
+        active_table_cell: None,
         pending_table_space: None,
         content_width: 80,
-        diagram_drawer_collapsed: None,
+        collapsed_drawer: None,
         osc66_heading_scale: true,
+        cell_metrics: CellMetrics::DEFAULT,
+        image_registry: &mut registry,
         palette: &CATPPUCCIN_MOCHA,
         rasterizer: &mut raster,
     });
-    assert!(lyt.active_diagram_drawer.is_some());
+    assert!(lyt.active_drawer.is_some());
     assert!(
         lyt.rows
             .iter()

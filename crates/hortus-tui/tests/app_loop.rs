@@ -4,7 +4,7 @@ use common::{WorkspaceHarness, open_ws_options, test_dirs};
 use crossterm::event::{KeyCode, KeyModifiers};
 use hortus_config::InMemoryApiSecretStore;
 use hortus_tui::doc::layout::VisualLayout;
-use hortus_tui::doc::{Mode, SourcePos};
+use hortus_tui::doc::{DrawerId, Mode, SourcePos};
 use hortus_tui::i18n::Lang;
 use hortus_tui::tty::ProtoArg;
 use hortus_tui::workspace::{LiveApiConnectionTester, Workspace, WorkspaceEnv};
@@ -131,23 +131,29 @@ fn collapsed_mermaid_drawer_reopens_only_inside_block_and_enter_inserts_elsewher
     app.ws.active_session_mut().set_cursor_1based(6, 1);
 
     app.frame();
-    assert_eq!(app.layout().active_diagram_drawer, Some(0));
+    assert_eq!(app.layout().active_drawer, Some(DrawerId::Diagram(0)));
 
     app.press(KeyCode::Esc, KeyModifiers::empty());
     app.frame();
-    assert_eq!(app.ws.active_session().diagram_drawer_collapsed, Some(0));
-    assert_eq!(app.layout().active_diagram_drawer, None);
+    assert_eq!(
+        app.ws.active_session().collapsed_drawer,
+        Some(DrawerId::Diagram(0))
+    );
+    assert_eq!(app.layout().active_drawer, None);
     let text_after_collapse = app.ws.active_session().text();
 
     app.press(KeyCode::Enter, KeyModifiers::empty());
     app.frame();
-    assert_eq!(app.ws.active_session().diagram_drawer_collapsed, None);
-    assert_eq!(app.layout().active_diagram_drawer, Some(0));
+    assert_eq!(app.ws.active_session().collapsed_drawer, None);
+    assert_eq!(app.layout().active_drawer, Some(DrawerId::Diagram(0)));
     assert_eq!(app.ws.active_session().text(), text_after_collapse);
 
     app.press(KeyCode::Esc, KeyModifiers::empty());
     app.frame();
-    assert_eq!(app.ws.active_session().diagram_drawer_collapsed, Some(0));
+    assert_eq!(
+        app.ws.active_session().collapsed_drawer,
+        Some(DrawerId::Diagram(0))
+    );
     let block_start = app.layout().diagrams[0].start_line;
     let block_end = app.layout().diagrams[0].end_line;
 
@@ -164,5 +170,5 @@ fn collapsed_mermaid_drawer_reopens_only_inside_block_and_enter_inserts_elsewher
         app.ws.active_session().text().matches('\n').count(),
         newlines_before + 1
     );
-    assert_eq!(app.ws.active_session().diagram_drawer_collapsed, None);
+    assert_eq!(app.ws.active_session().collapsed_drawer, None);
 }
