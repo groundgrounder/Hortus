@@ -134,6 +134,10 @@ pub fn detect_kitty_from_env() -> Proto {
 }
 
 pub fn detect_kitty_with(lookup: impl Fn(&str) -> Option<String>) -> Proto {
+    // Follow no-color.org: a non-empty NO_COLOR disables color-capable auto protocol.
+    if lookup("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return Proto::Ascii;
+    }
     if (lookup("SSH_TTY").is_some() || lookup("SSH_CONNECTION").is_some())
         && lookup("KITTY_WINDOW_ID").is_none()
         && !lookup("TERM_PROGRAM")
@@ -189,6 +193,18 @@ mod tests {
         );
         assert_eq!(
             with(&[("SSH_TTY", "/dev/pts/1"), ("TERM_PROGRAM", "ghostty")]),
+            Proto::Kitty
+        );
+        assert_eq!(
+            with(&[("TERM_PROGRAM", "ghostty"), ("NO_COLOR", "1")]),
+            Proto::Ascii
+        );
+        assert_eq!(
+            with(&[("KITTY_WINDOW_ID", "7"), ("NO_COLOR", "1")]),
+            Proto::Ascii
+        );
+        assert_eq!(
+            with(&[("KITTY_WINDOW_ID", "7"), ("NO_COLOR", "")]),
             Proto::Kitty
         );
     }

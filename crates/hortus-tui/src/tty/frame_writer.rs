@@ -70,6 +70,10 @@ pub struct TerminalGuard {
 
 impl TerminalGuard {
     pub fn enter(proto: Proto) -> Result<Self, String> {
+        if proto == Proto::Kitty {
+            // Kitty placeholders require RGB SGR (`38;2`/`48;2`/`58;2`) even when NO_COLOR is set.
+            crossterm::style::force_color_output(true);
+        }
         let mut guard = Self {
             raw_mode: false,
             alt_screen: false,

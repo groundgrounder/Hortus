@@ -706,6 +706,10 @@ flowchart LR
         .env("HORTUS_DATA_DIR", &data)
         .env("HORTUS_CACHE_DIR", &cache)
         .env("TERM", "xterm-256color")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("FORCE_COLOR")
         .stdin(stdin_fd)
         .stdout(stdout_fd)
         .stderr(stderr_fd);
