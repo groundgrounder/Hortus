@@ -4,33 +4,28 @@
 
 //! Table cell and fenced code block editing operations on `DocSession`.
 
-use crate::doc::blocks::{ScannedBlocks, find_fenced_code_block_at_line};
 use crate::doc::session::DocSession;
 use crate::doc::undo::UndoGroupKind;
 use crate::doc::{
     Mode, PendingTableSpace, SourcePos, WrapAffinity, next_grapheme_boundary,
-    prev_grapheme_boundary, snap_to_grapheme_boundary, source_pos_to_utf16, utf16_to_source_pos,
+    prev_grapheme_boundary, snap_to_grapheme_boundary,
 };
 use hortus_document::DocumentKind;
 use hortus_document::code_syntax::{FencedCodeModel, leading_indent_prefix};
 use hortus_document::table_model::{
-    TableBlock, column_at_byte, detect_tables_in_lines, display_byte_to_source_byte,
-    source_byte_to_display_byte, source_cell_byte_span, unescape_cell_for_display,
+    TableBlock, column_at_byte, display_byte_to_source_byte, source_byte_to_display_byte,
+    source_cell_byte_span, unescape_cell_for_display,
 };
 
 impl DocSession {
     /// Returns `(table_block, model_row, col)` when in `Edit` mode inside a GFM table.
-    /// Uses the same `ScannedBlocks` exclusion set as layout so block boundaries always agree.
+    /// Reads directly from the revision-cached `ParsedDoc` so boundaries match layout.
     pub(crate) fn table_at_cursor(&self) -> Option<(TableBlock, usize, usize)> {
         if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
             return None;
         }
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let excluded = ScannedBlocks::scan(&text, &lines).table_excluded(lines.len());
-        let block = detect_tables_in_lines(&lines, &excluded)
-            .into_iter()
-            .find(|t| self.cursor.line >= t.start_line && self.cursor.line <= t.end_line)?;
+        let parsed = self.parsed();
+        let block = parsed.table_at_line(self.cursor.line)?.clone();
         let row = if self.cursor.line <= block.start_line + 1 {
             0
         } else {
@@ -43,8 +38,7 @@ impl DocSession {
         {
             ac
         } else {
-            let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
-            column_at_byte(line_text, self.cursor.byte_col)
+            column_at_byte(parsed.line_str(self.cursor.line), self.cursor.byte_col)
                 .min(block.model.col_count().saturating_sub(1))
         };
         Some((block, row, col))
@@ -55,13 +49,15 @@ impl DocSession {
         if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
             return None;
         }
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let (start_line, end_line) =
-            find_fenced_code_block_at_line(&text, &lines, self.cursor.line)?;
-        let raw = lines[start_line..=end_line].join("\n");
+        let parsed = self.parsed();
+        let c = parsed
+            .scanned
+            .code_blocks
+            .iter()
+            .find(|c| self.cursor.line >= c.start_line && self.cursor.line <= c.end_line)?;
+        let raw = parsed.lines()[c.start_line..=c.end_line].join("\n");
         let model = FencedCodeModel::parse(&raw)?;
-        Some((start_line, end_line, model))
+        Some((c.start_line, c.end_line, model))
     }
 
     fn replace_line_range(
@@ -70,25 +66,19 @@ impl DocSession {
         end_line: usize,
         replacement: &str,
     ) -> bool {
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let Some(end_text) = lines.get(end_line).copied() else {
+        let parsed = self.ensure_parsed_mut();
+        if end_line >= parsed.line_starts.len() {
             return false;
-        };
-        let start_u16 = source_pos_to_utf16(
-            &text,
-            SourcePos {
-                line: start_line,
-                byte_col: 0,
-            },
-        );
-        let end_u16 = source_pos_to_utf16(
-            &text,
-            SourcePos {
-                line: end_line,
-                byte_col: end_text.len(),
-            },
-        );
+        }
+        let end_len = parsed.line_str(end_line).len();
+        let start_u16 = parsed.pos_to_utf16(SourcePos {
+            line: start_line,
+            byte_col: 0,
+        });
+        let end_u16 = parsed.pos_to_utf16(SourcePos {
+            line: end_line,
+            byte_col: end_len,
+        });
         if self
             .doc
             .replace(start_u16, end_u16.saturating_sub(start_u16), replacement)
@@ -119,14 +109,13 @@ impl DocSession {
         col: usize,
         at_end: bool,
     ) {
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
+        let parsed = self.ensure_parsed_mut();
         let target_line = if row == 0 {
             table_start_line
         } else {
             table_start_line + 1 + row
         };
-        let line_text = lines.get(target_line).copied().unwrap_or("");
+        let line_text = parsed.line_str(target_line);
         let byte_col = if let Some((cell_start, raw_cell)) = source_cell_byte_span(line_text, col) {
             if at_end {
                 cell_start + raw_cell.len()
@@ -195,9 +184,8 @@ impl DocSession {
         } else {
             block.start_line + 1 + row
         };
-        let updated = self.text();
-        let lines: Vec<&str> = updated.split('\n').collect();
-        let line_text = lines.get(target_line).copied().unwrap_or("");
+        let parsed = self.ensure_parsed_mut();
+        let line_text = parsed.line_str(target_line);
         let (cell_start, new_raw) = source_cell_byte_span(line_text, col).unwrap_or((0, ""));
         let new_disp_stored = unescape_cell_for_display(new_raw);
         let clamped_disp =
@@ -226,14 +214,13 @@ impl DocSession {
         row: usize,
         col: usize,
     ) -> (String, usize) {
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
+        let parsed = self.parsed();
         let src_line = if row == 0 {
             block.start_line
         } else {
             block.start_line + 1 + row
         };
-        let line_text = lines.get(src_line).copied().unwrap_or("");
+        let line_text = parsed.line_str(src_line);
         let (pending_lead, pending_trail) = self.active_pending_spaces(block.start_line, row, col);
         let Some((cell_start, raw_cell)) = source_cell_byte_span(line_text, col) else {
             let disp = " ".repeat(pending_lead + pending_trail);
@@ -289,7 +276,7 @@ impl DocSession {
         } else if row + 1 < row_count {
             self.focus_table_cell(block.start_line, row + 1, 0, false);
         } else if let Some((nr, _)) = block.model.insert_row_below(row, col) {
-            let before = self.snapshot_for_undo();
+            let before = self.snapshot_for_undo_mut();
             block.model.line_ending = "\n".into();
             block.model.trailing_newline = false;
             let serialized = block.model.serialize();
@@ -311,7 +298,7 @@ impl DocSession {
         if row + 1 < block.model.row_count() {
             self.focus_table_cell(block.start_line, row + 1, col, false);
         } else if let Some((nr, nc)) = block.model.insert_row_below(row, col) {
-            let before = self.snapshot_for_undo();
+            let before = self.snapshot_for_undo_mut();
             block.model.line_ending = "\n".into();
             block.model.trailing_newline = false;
             let serialized = block.model.serialize();
@@ -337,10 +324,9 @@ impl DocSession {
                 self.focus_table_cell(block.start_line, row - 1, col, false);
             } else if block.start_line > 0 {
                 self.active_table_cell = None;
-                let text = self.text();
-                let lines: Vec<&str> = text.split('\n').collect();
+                let parsed = self.parsed();
                 let prev = block.start_line - 1;
-                if let Some(target) = self.hidden_fence_skip_target(&lines, &text, prev, -1) {
+                if let Some(target) = parsed.hidden_fence_skip_target(prev, -1) {
                     self.cursor = target;
                 } else {
                     self.cursor = SourcePos {
@@ -354,12 +340,11 @@ impl DocSession {
             if row + 1 < block.model.row_count() {
                 self.focus_table_cell(block.start_line, row + 1, col, false);
             } else {
-                let text = self.text();
-                let lines: Vec<&str> = text.split('\n').collect();
-                if block.end_line + 1 < lines.len() {
+                let parsed = self.parsed();
+                if block.end_line + 1 < parsed.line_starts.len() {
                     self.active_table_cell = None;
                     let next = block.end_line + 1;
-                    if let Some(target) = self.hidden_fence_skip_target(&lines, &text, next, 1) {
+                    if let Some(target) = parsed.hidden_fence_skip_target(next, 1) {
                         self.cursor = target;
                     } else {
                         self.cursor = SourcePos {
@@ -451,7 +436,7 @@ impl DocSession {
         self.free_scroll = false;
         self.collapsed_drawer = None;
         let normalized = insertion.replace("\r\n", "\n").replace('\r', "\n");
-        let before = self.snapshot_for_undo();
+        let before = self.snapshot_for_undo_mut();
         let is_single_char = normalized.chars().count() == 1
             && normalized
                 .chars()
@@ -499,16 +484,16 @@ impl DocSession {
             return;
         }
 
-        let text = self.text();
-        let u16_pos = source_pos_to_utf16(&text, self.cursor);
+        let parsed = self.ensure_parsed_mut();
+        let u16_pos = parsed.pos_to_utf16(self.cursor);
         if self.doc.replace(u16_pos, 0, &normalized).is_err() {
             return;
         }
         self.dirty = true;
         self.preferred_col = None;
         let new_u16 = u16_pos + normalized.encode_utf16().count();
-        let updated = self.text();
-        self.cursor = utf16_to_source_pos(&updated, new_u16);
+        let updated = self.ensure_parsed_mut();
+        self.cursor = updated.utf16_to_pos(new_u16);
         self.record_undo(before, group_kind);
     }
 
@@ -526,7 +511,7 @@ impl DocSession {
         }
 
         if let Some((start_line, end_line, model)) = self.code_block_at_cursor() {
-            let before_snap = self.snapshot_for_undo();
+            let before_snap = self.snapshot_for_undo_mut();
             let body_cursor = self.code_body_cursor_byte(start_line, &model);
             let before = &model.body()[..body_cursor];
             let line_start = before.rfind('\n').map_or(0, |i| i + 1);
@@ -546,9 +531,8 @@ impl DocSession {
         }
 
         if self.kind == DocumentKind::PlainText && self.syntax_lang.is_some() {
-            let text = self.text();
-            let lines: Vec<&str> = text.split('\n').collect();
-            let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
+            let parsed = self.parsed();
+            let line_text = parsed.line_str(self.cursor.line);
             let before = &line_text[..self.cursor.byte_col.min(line_text.len())];
             let indent = leading_indent_prefix(before).to_owned();
             self.insert_text(&format!("\n{indent}"));
@@ -566,7 +550,6 @@ impl DocSession {
         self.cursor_affinity = WrapAffinity::Downstream;
         self.free_scroll = false;
         self.collapsed_drawer = None;
-        let before = self.snapshot_for_undo();
 
         if let Some((block, row, col)) = self.table_at_cursor() {
             let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
@@ -574,6 +557,7 @@ impl DocSession {
                 self.undo.break_group();
                 return;
             }
+            let before = self.snapshot_for_undo_mut();
             let prev = prev_grapheme_boundary(&disp, disp_cursor);
             disp.replace_range(prev..disp_cursor, "");
             self.commit_table_cell_edit(block, row, col, &disp, prev);
@@ -587,6 +571,7 @@ impl DocSession {
                 self.undo.break_group();
                 return;
             }
+            let before = self.snapshot_for_undo_mut();
             let mut new_body = model.body().to_owned();
             let prev = prev_grapheme_boundary(&new_body, body_cursor);
             new_body.replace_range(prev..body_cursor, "");
@@ -595,34 +580,34 @@ impl DocSession {
             return;
         }
 
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
+        let parsed = self.ensure_parsed_mut();
+        let line_text = parsed.line_str(self.cursor.line);
         if self.cursor.byte_col > 0 {
             let prev = prev_grapheme_boundary(line_text, self.cursor.byte_col);
-            let start_u16 = source_pos_to_utf16(
-                &text,
-                SourcePos {
-                    line: self.cursor.line,
-                    byte_col: prev,
-                },
-            );
-            let end_u16 = source_pos_to_utf16(&text, self.cursor);
-            if end_u16 > start_u16 && self.doc.replace(start_u16, end_u16 - start_u16, "").is_ok() {
-                self.cursor.byte_col = prev;
-                self.dirty = true;
-                self.preferred_col = None;
-                self.record_undo(before, UndoGroupKind::Atomic);
+            let start_u16 = parsed.pos_to_utf16(SourcePos {
+                line: self.cursor.line,
+                byte_col: prev,
+            });
+            let end_u16 = parsed.pos_to_utf16(self.cursor);
+            if end_u16 > start_u16 {
+                let before = self.snapshot_for_undo();
+                if self.doc.replace(start_u16, end_u16 - start_u16, "").is_ok() {
+                    self.cursor.byte_col = prev;
+                    self.dirty = true;
+                    self.preferred_col = None;
+                    self.record_undo(before, UndoGroupKind::Atomic);
+                }
             }
         } else if self.cursor.line > 0 {
             let prev_line_idx = self.cursor.line - 1;
-            if self.is_hidden_fence_line(&lines, &text, prev_line_idx) {
+            if parsed.line_role(prev_line_idx).is_hidden_code_fence() {
                 self.undo.break_group();
                 return;
             }
-            let prev_line_len = lines.get(prev_line_idx).map_or(0, |l| l.len());
-            let end_u16 = source_pos_to_utf16(&text, self.cursor);
+            let prev_line_len = parsed.line_str(prev_line_idx).len();
+            let end_u16 = parsed.pos_to_utf16(self.cursor);
             let start_u16 = end_u16.saturating_sub(1);
+            let before = self.snapshot_for_undo();
             if self.doc.replace(start_u16, 1, "").is_ok() {
                 self.cursor = SourcePos {
                     line: prev_line_idx,
@@ -643,7 +628,6 @@ impl DocSession {
         self.cursor_affinity = WrapAffinity::Downstream;
         self.free_scroll = false;
         self.collapsed_drawer = None;
-        let before = self.snapshot_for_undo();
 
         if let Some((block, row, col)) = self.table_at_cursor() {
             let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
@@ -651,6 +635,7 @@ impl DocSession {
                 self.undo.break_group();
                 return;
             }
+            let before = self.snapshot_for_undo_mut();
             let next = next_grapheme_boundary(&disp, disp_cursor);
             disp.replace_range(disp_cursor..next, "");
             self.commit_table_cell_edit(block, row, col, &disp, disp_cursor);
@@ -665,6 +650,7 @@ impl DocSession {
                 self.undo.break_group();
                 return;
             }
+            let before = self.snapshot_for_undo_mut();
             let next = next_grapheme_boundary(&new_body, body_cursor);
             new_body.replace_range(body_cursor..next, "");
             self.apply_code_body_edit(start_line, end_line, model, new_body, body_cursor);
@@ -672,30 +658,33 @@ impl DocSession {
             return;
         }
 
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
+        let parsed = self.ensure_parsed_mut();
+        let line_text = parsed.line_str(self.cursor.line);
         if self.cursor.byte_col < line_text.len() {
             let next = next_grapheme_boundary(line_text, self.cursor.byte_col);
-            let start_u16 = source_pos_to_utf16(&text, self.cursor);
-            let end_u16 = source_pos_to_utf16(
-                &text,
-                SourcePos {
-                    line: self.cursor.line,
-                    byte_col: next,
-                },
-            );
-            if end_u16 > start_u16 && self.doc.replace(start_u16, end_u16 - start_u16, "").is_ok() {
-                self.dirty = true;
-                self.preferred_col = None;
-                self.record_undo(before, UndoGroupKind::Atomic);
+            let start_u16 = parsed.pos_to_utf16(self.cursor);
+            let end_u16 = parsed.pos_to_utf16(SourcePos {
+                line: self.cursor.line,
+                byte_col: next,
+            });
+            if end_u16 > start_u16 {
+                let before = self.snapshot_for_undo();
+                if self.doc.replace(start_u16, end_u16 - start_u16, "").is_ok() {
+                    self.dirty = true;
+                    self.preferred_col = None;
+                    self.record_undo(before, UndoGroupKind::Atomic);
+                }
             }
-        } else if self.cursor.line + 1 < lines.len() {
-            if self.is_hidden_fence_line(&lines, &text, self.cursor.line + 1) {
+        } else if self.cursor.line + 1 < parsed.line_starts.len() {
+            if parsed
+                .line_role(self.cursor.line + 1)
+                .is_hidden_code_fence()
+            {
                 self.undo.break_group();
                 return;
             }
-            let start_u16 = source_pos_to_utf16(&text, self.cursor);
+            let start_u16 = parsed.pos_to_utf16(self.cursor);
+            let before = self.snapshot_for_undo();
             if self.doc.replace(start_u16, 1, "").is_ok() {
                 self.dirty = true;
                 self.preferred_col = None;

@@ -6,7 +6,7 @@
 
 use crate::doc::utf16_to_source_pos;
 use crate::i18n::{Key, tr};
-use crate::workspace::{LeftTab, TabKind, Workspace};
+use crate::workspace::{LeftTab, TabKind, Workspace, WorkspaceScope};
 use hortus_document::{Document, DocumentKind};
 use hortus_links::{KnowledgeIndex, LinkResolution};
 use hortus_search::SearchIndex;
@@ -99,17 +99,43 @@ impl Workspace {
         self.left_selected = 0;
     }
 
+    pub(crate) fn rescan_folder_after_disk_change(&mut self) -> Option<PathBuf> {
+        let root = self.folder_root().map(Path::to_path_buf)?;
+        let (scanned_root, files, search_index, knowledge_index) =
+            scan_folder_and_index(&root).ok()?;
+        if let WorkspaceScope::Folder {
+            root: scope_root,
+            files: scope_files,
+        } = &mut self.scope
+        {
+            *scope_root = scanned_root.clone();
+            *scope_files = files;
+        }
+        self.search_index = search_index;
+        self.knowledge_index = knowledge_index;
+        self.update_search_hits();
+        let visible_len = match self.left_tab {
+            LeftTab::Files => self.filtered_files().len(),
+            LeftTab::Search => self.search_hits.len(),
+            LeftTab::Tags => self.tags().len(),
+        };
+        if self.left_selected >= visible_len {
+            self.left_selected = visible_len.saturating_sub(1);
+        }
+        Some(scanned_root)
+    }
+
     pub fn outline_items(&self) -> Vec<OutlineItem> {
         let tab = self.active_tab_ref();
-        let text = tab.session.text();
+        let parsed = tab.session.parsed();
         let is_toml = matches!(
             tab.kind,
             TabKind::ConfigToml { .. } | TabKind::CustomThemeToml { .. }
         ) || tab.display_name.to_ascii_lowercase().ends_with(".toml");
         if is_toml {
-            extract_toml_outline(&text)
+            extract_toml_outline(&parsed.text)
         } else {
-            outline_from_document(&text, tab.session.kind)
+            parsed.outline.clone().unwrap_or_default()
         }
     }
 
@@ -141,7 +167,10 @@ impl Workspace {
         };
         let source_rel = rel_path.clone();
         let text = self.active_session().text();
-        let parsed = hortus_links::parse_note_kind(&text, self.active_session().is_mmd);
+        let parsed = hortus_links::parse_note_kind(
+            &text,
+            self.active_session().kind == DocumentKind::Mermaid,
+        );
         let Some(link) = parsed
             .links
             .iter()
@@ -152,6 +181,16 @@ impl Workspace {
         match self.knowledge_index.resolve(&source_rel, &link.raw_target) {
             LinkResolution::Note(target_rel) => {
                 let target_line = link.heading.as_deref().and_then(|heading| {
+                    if let Some(open_tab) = self.tabs.iter().find(|t| {
+                        matches!(&t.kind, TabKind::VaultNote { rel_path } if rel_path == &target_rel)
+                    }) && let Some(outline) = open_tab.session.parsed().outline.as_ref()
+                    {
+                        let needle = heading.trim().to_lowercase();
+                        return outline
+                            .iter()
+                            .find(|item| item.title.to_lowercase() == needle)
+                            .map(|item| item.line);
+                    }
                     let target_text = self.knowledge_index.text(&target_rel)?;
                     find_heading_line(target_text, heading)
                 });
@@ -243,22 +282,6 @@ pub(crate) fn upsert_indexes(
     }
 }
 
-fn outline_from_document(text: &str, kind: DocumentKind) -> Vec<OutlineItem> {
-    let mut doc = Document::new(text);
-    doc.outline_kind(kind)
-        .map(|headings| {
-            headings
-                .iter()
-                .map(|h| OutlineItem {
-                    level: h.level,
-                    title: h.title.clone(),
-                    line: utf16_to_source_pos(text, h.start).line,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn extract_toml_outline(text: &str) -> Vec<OutlineItem> {
     let mut items = Vec::new();
     for (line_idx, raw) in text.split('\n').enumerate() {
@@ -288,8 +311,19 @@ fn extract_toml_outline(text: &str) -> Vec<OutlineItem> {
 
 fn find_heading_line(text: &str, wanted: &str) -> Option<usize> {
     let needle = wanted.trim().to_lowercase();
-    outline_from_document(text, DocumentKind::Markdown)
-        .into_iter()
-        .find(|item| item.title.to_lowercase() == needle)
-        .map(|item| item.line)
+    let (byte_starts, u16_starts, _) = crate::doc::cache::compute_line_starts(text);
+    let mut doc = Document::new(text);
+    doc.outline_kind(DocumentKind::Markdown)
+        .ok()?
+        .iter()
+        .find(|h| h.title.to_lowercase() == needle)
+        .map(|h| {
+            crate::doc::cache::utf16_to_source_pos_with_starts(
+                text,
+                &byte_starts,
+                &u16_starts,
+                h.start,
+            )
+            .line
+        })
 }

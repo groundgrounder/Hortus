@@ -17,7 +17,7 @@ use crate::tty::{CellMetrics, ImageRegistry};
 use crate::ui::{InputAction, SingleLineInput};
 use crate::workspace::{Keymap, Workspace};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use motions::{classify_line, find_search_match, first_non_blank_col, snap_to_editable_line};
+use motions::{find_search_match, first_non_blank_col, snap_to_editable_line};
 use normal::{handle_insert_key, handle_normal_key, handle_visual_key};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -431,48 +431,27 @@ fn jump_to_line_read(
     s.scroll_row = vrow.min(max_scroll);
 }
 
-pub(super) fn move_vertical_doc(
-    session: &mut crate::doc::session::DocSession,
-    layout: &VisualLayout,
-    delta: isize,
-) {
-    session.free_scroll = false;
-    session.break_undo_group();
-    if delta.abs() == 1 && session.move_table_vertical(delta) {
-        return;
-    }
-    session.active_table_cell = None;
-    session.pending_table_space = None;
-    let mut pref = session.preferred_col;
-    let mut aff = session.cursor_affinity;
-    session.cursor = layout.move_vertical_with_affinity(session.cursor, &mut aff, delta, &mut pref);
-    session.cursor_affinity = aff;
-    session.preferred_col = pref;
-    session.collapsed_drawer = None;
-}
-
 pub(super) fn target_editable_line(
     session: &crate::doc::session::DocSession,
     explicit_1based: Option<usize>,
     first: bool,
 ) -> usize {
-    let text = session.text();
-    let lines: Vec<&str> = text.split('\n').collect();
+    let parsed = session.parsed();
+    let last_line = parsed.line_starts.len().saturating_sub(1);
     if let Some(n) = explicit_1based {
-        let raw = n.saturating_sub(1).min(lines.len().saturating_sub(1));
-        snap_to_editable_line(session, &text, &lines, raw, 1)
+        let raw = n.saturating_sub(1).min(last_line);
+        snap_to_editable_line(&parsed, raw, 1)
     } else if first {
-        snap_to_editable_line(session, &text, &lines, 0, 1)
+        snap_to_editable_line(&parsed, 0, 1)
     } else {
-        snap_to_editable_line(session, &text, &lines, lines.len().saturating_sub(1), -1)
+        snap_to_editable_line(&parsed, last_line, -1)
     }
 }
 
 pub(super) fn jump_to_line_edit(session: &mut crate::doc::session::DocSession, line: usize) {
-    let text = session.text();
-    let lines: Vec<&str> = text.split('\n').collect();
-    let line_text = lines.get(line).copied().unwrap_or("");
-    let col = if classify_line(session, &text, &lines, line).is_protected() {
+    let parsed = session.parsed();
+    let line_text = parsed.line_str(line);
+    let col = if parsed.line_role(line).is_protected() {
         0
     } else {
         first_non_blank_col(line_text)
@@ -500,9 +479,9 @@ fn execute_search(ws: &mut Workspace, raw: &str, forward: bool) {
         ws.vim.last_search = Some(raw.to_owned());
         raw.to_owned()
     };
-    let text = ws.active_session().text();
+    let parsed = ws.active_session().parsed();
     let cur = ws.active_session().cursor;
-    let Some(hit) = find_search_match(&text, &pat, cur, forward) else {
+    let Some(hit) = find_search_match(&parsed, &pat, cur, forward) else {
         ws.toast = Some(tr(ws.lang, Key::StatusVimPatternNotFound).to_owned());
         return;
     };
@@ -613,5 +592,115 @@ fn save_with_toast(ws: &mut Workspace) -> bool {
             ws.toast = Some(tr(ws.lang, Key::StatusSaveFailed).to_owned());
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::build_workspace_layout;
+    use crate::doc::blocks::{reset_scan_count, scan_count};
+    use crate::tty::ProtoArg;
+    use crate::workspace::{CliOpenOptions, LiveApiConnectionTester, WorkspaceEnv};
+    use hortus_config::{Directories, InMemoryApiSecretStore};
+    use std::fs;
+    use std::sync::Arc;
+
+    fn build_large_markdown(blocks: usize) -> String {
+        let mut doc = String::new();
+        for i in 0..blocks {
+            doc.push_str(&format!(
+                "# Section {i}\n\nParagraph {i} with alpha beta gamma and $x_{i} + 1$.\n\n```rust\nlet v_{i} = {i};\n```\n\n```mermaid\nflowchart LR\n  A{i}[Start] --> B{i}[End]\n```\n\n$$\ny_{i} = \\sum_{{k=1}}^{{n}} k\n$$\n\n| Key | Val |\n| :--- | ---: |\n| item_{i} | {i} |\n\n"
+            ));
+        }
+        doc
+    }
+
+    #[test]
+    fn large_doc_vim_commands_scan_blocks_at_most_once_per_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("large.md");
+        let content = build_large_markdown(100);
+        assert!(content.lines().count() >= 1500);
+        fs::write(&file, &content).unwrap();
+
+        let dirs = Directories {
+            config: tmp.path().join("cfg"),
+            cache: tmp.path().join("cache"),
+            data: tmp.path().join("data"),
+        };
+        let env = WorkspaceEnv::for_dirs(
+            dirs,
+            Arc::new(InMemoryApiSecretStore::new()),
+            Arc::new(LiveApiConnectionTester),
+            false,
+        );
+        let mut ws = Workspace::open_with_cli_options(
+            &file,
+            CliOpenOptions {
+                mode: Some(Mode::Edit),
+                proto_arg: Some(ProtoArg::Ascii),
+                theme: None,
+                lang: None,
+                keymap: Some(Keymap::Vim),
+            },
+            env,
+        )
+        .unwrap();
+
+        let mut raster = Rasterizer::new();
+        let mut reg = ImageRegistry::default();
+        let layout =
+            build_workspace_layout(&mut ws, &mut raster, &mut reg, CellMetrics::DEFAULT, 80, 32);
+
+        let t1 = ws.active_session().text();
+        let t2 = ws.active_session().text();
+        assert!(Arc::ptr_eq(&t1, &t2));
+
+        let send = |ws: &mut Workspace,
+                    layout: &VisualLayout,
+                    raster: &mut Rasterizer,
+                    reg: &mut ImageRegistry,
+                    code: KeyCode| {
+            handle_vim_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                ws,
+                layout,
+                raster,
+                reg,
+                CellMetrics::DEFAULT,
+                80,
+                32,
+            );
+        };
+
+        // G
+        reset_scan_count();
+        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('G'));
+        assert!(scan_count() <= 1, "G scanned {} times", scan_count());
+
+        // gg
+        reset_scan_count();
+        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('g'));
+        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('g'));
+        assert!(scan_count() <= 1, "gg scanned {} times", scan_count());
+
+        // w
+        reset_scan_count();
+        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('w'));
+        assert!(scan_count() <= 1, "w scanned {} times", scan_count());
+
+        // b
+        reset_scan_count();
+        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('b'));
+        assert!(scan_count() <= 1, "b scanned {} times", scan_count());
+
+        // dd on editable paragraph line
+        ws.active_session_mut().set_cursor_1based(3, 1);
+        let _ = ws.active_session_mut().ensure_parsed_mut();
+        reset_scan_count();
+        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('d'));
+        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('d'));
+        assert!(scan_count() <= 1, "dd scanned {} times", scan_count());
     }
 }

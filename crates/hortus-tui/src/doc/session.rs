@@ -4,7 +4,7 @@
 
 //! Document session lifecycle, folder/standalone modes, cursor navigation, and atomic save.
 
-use crate::doc::blocks::ScannedBlocks;
+use crate::doc::cache::{ParsedDoc, outline_items_from_headings};
 use crate::doc::undo::{UndoGroupKind, UndoSnapshot, UndoStack};
 use crate::doc::{
     DrawerId, Mode, PendingTableSpace, SaveError, SessionScope, SourcePos, WrapAffinity,
@@ -17,9 +17,11 @@ use hortus_vault::note::{
     DiskVersion, Format, atomic_replace, atomic_replace_standalone, resolve_standalone_path,
 };
 use hortus_vault::{FileKind, file_kind, standalone_file_kind};
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct DocSession {
     pub scope: SessionScope,
@@ -39,10 +41,10 @@ pub struct DocSession {
     pub pending_table_space: Option<PendingTableSpace>,
     pub open_path: Option<PathBuf>,
     pub display_name: String,
-    pub is_mmd: bool,
     pub kind: DocumentKind,
     pub syntax_lang: Option<String>,
     pub undo: UndoStack,
+    cache: RefCell<Option<Arc<ParsedDoc>>>,
 }
 
 fn file_kind_to_document_kind(kind: Option<FileKind>) -> DocumentKind {
@@ -82,10 +84,10 @@ impl DocSession {
             pending_table_space: None,
             open_path: None,
             display_name: String::new(),
-            is_mmd: false,
             kind: DocumentKind::Markdown,
             syntax_lang: None,
             undo: UndoStack::default(),
+            cache: RefCell::new(None),
         }
     }
 
@@ -94,9 +96,8 @@ impl DocSession {
         let full = root.join(rel_path);
         let (doc, format, baseline) = read_document(&full)?;
         let kind = file_kind_to_document_kind(file_kind(rel_path));
-        let is_mmd = kind == DocumentKind::Mermaid;
         let syntax_lang = syntax_lang_for_name(rel_path, kind);
-        Ok(Self {
+        let mut session = Self {
             scope: SessionScope::Folder {
                 root: root.to_path_buf(),
             },
@@ -116,11 +117,13 @@ impl DocSession {
             pending_table_space: None,
             open_path: Some(full),
             display_name: rel_path.to_owned(),
-            is_mmd,
             kind,
             syntax_lang,
             undo: UndoStack::default(),
-        })
+            cache: RefCell::new(None),
+        };
+        let _ = session.ensure_parsed_mut();
+        Ok(session)
     }
 
     pub fn open_standalone(file: &Path, explicit_mode: Option<Mode>) -> io::Result<Self> {
@@ -132,15 +135,13 @@ impl DocSession {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| target.canonical_path.to_string_lossy().into_owned());
         let kind = file_kind_to_document_kind(standalone_file_kind(&target.canonical_path));
-        let is_mmd = kind == DocumentKind::Mermaid;
         let syntax_lang = syntax_lang_for_name(&display_name, kind);
         let mode = explicit_mode.unwrap_or(Mode::Edit);
-        Ok(Self {
+        let mut session = Self {
             open_path: Some(target.canonical_path.clone()),
             scope: SessionScope::Standalone {
                 canonical_path: target.canonical_path,
                 display_path: target.display_path,
-                kind: target.kind,
             },
             doc,
             format,
@@ -157,11 +158,13 @@ impl DocSession {
             active_table_cell: None,
             pending_table_space: None,
             display_name,
-            is_mmd,
             kind,
             syntax_lang,
             undo: UndoStack::default(),
-        })
+            cache: RefCell::new(None),
+        };
+        let _ = session.ensure_parsed_mut();
+        Ok(session)
     }
 
     pub fn open_external_file(
@@ -196,9 +199,90 @@ impl DocSession {
         self.scope = SessionScope::Folder { root };
         self.open_path = Some(full);
         self.kind = file_kind_to_document_kind(file_kind(rel_path));
-        self.is_mmd = self.kind == DocumentKind::Mermaid;
         self.syntax_lang = syntax_lang_for_name(rel_path, self.kind);
         self.display_name = rel_path.to_owned();
+    }
+
+    /// Returns the revision-cached `ParsedDoc`, lazily rebuilding on `(revision, mode, kind)` miss.
+    pub fn parsed(&self) -> Arc<ParsedDoc> {
+        let rev = self.doc.revision();
+        if let Some(cached) = self.cache.borrow().as_ref()
+            && cached.revision == rev
+            && cached.mode == self.mode
+            && cached.kind == self.kind
+        {
+            return Arc::clone(cached);
+        }
+        let text: Arc<str> = Arc::from(self.doc.text().unwrap_or_default());
+        let parsed = Arc::new(ParsedDoc::build(rev, self.mode, self.kind, text, None));
+        *self.cache.borrow_mut() = Some(Arc::clone(&parsed));
+        parsed
+    }
+
+    /// Refreshes the cache via `Document::cached_text()` and `Document::outline_kind()` so
+    /// `Document`, `ParsedDoc`, and `UndoSnapshot` share the exact same `Arc<str>`.
+    pub fn ensure_parsed_mut(&mut self) -> Arc<ParsedDoc> {
+        let rev = self.doc.revision();
+        let reuse_existing = self
+            .cache
+            .borrow()
+            .as_ref()
+            .filter(|c| c.revision == rev && c.mode == self.mode && c.kind == self.kind)
+            .cloned();
+        if let Some(existing) = reuse_existing {
+            if existing.outline.is_some() {
+                return existing;
+            }
+            // Populate outline without rescanning blocks, tables, or line roles.
+            let outline = self.compute_outline_mut(
+                &existing.text,
+                &existing.line_starts,
+                &existing.line_u16_starts,
+            );
+            let upgraded = Arc::new(ParsedDoc {
+                revision: existing.revision,
+                mode: existing.mode,
+                kind: existing.kind,
+                text: Arc::clone(&existing.text),
+                line_starts: existing.line_starts.clone(),
+                line_u16_starts: existing.line_u16_starts.clone(),
+                total_u16_len: existing.total_u16_len,
+                scanned: existing.scanned.clone(),
+                tables: existing.tables.clone(),
+                line_roles: existing.line_roles.clone(),
+                outline: Some(outline),
+            });
+            *self.cache.borrow_mut() = Some(Arc::clone(&upgraded));
+            return upgraded;
+        }
+        let text: Arc<str> = self.doc.cached_text().unwrap_or_else(|_| Arc::from(""));
+        let (byte_starts, u16_starts, _) = crate::doc::cache::compute_line_starts(&text);
+        let outline = self.compute_outline_mut(&text, &byte_starts, &u16_starts);
+        let parsed = Arc::new(ParsedDoc::build(
+            rev,
+            self.mode,
+            self.kind,
+            text,
+            Some(outline),
+        ));
+        *self.cache.borrow_mut() = Some(Arc::clone(&parsed));
+        parsed
+    }
+
+    fn compute_outline_mut(
+        &mut self,
+        text: &str,
+        byte_starts: &[usize],
+        u16_starts: &[usize],
+    ) -> Vec<crate::workspace::OutlineItem> {
+        if self.kind != DocumentKind::Markdown {
+            return Vec::new();
+        }
+        self.doc
+            .outline_kind(self.kind)
+            .ok()
+            .map(|headings| outline_items_from_headings(text, byte_starts, u16_starts, headings))
+            .unwrap_or_default()
     }
 
     pub fn reload_from_disk(&mut self) -> io::Result<()> {
@@ -217,6 +301,8 @@ impl DocSession {
         self.pending_scroll_to_cursor = false;
         self.collapsed_drawer = None;
         self.undo.reset();
+        *self.cache.borrow_mut() = None;
+        let _ = self.ensure_parsed_mut();
         self.clamp_cursor();
         Ok(())
     }
@@ -232,8 +318,20 @@ impl DocSession {
         }
     }
 
+    pub(crate) fn snapshot_for_undo_mut(&mut self) -> UndoSnapshot {
+        let text = Arc::clone(&self.ensure_parsed_mut().text);
+        UndoSnapshot {
+            text,
+            cursor: self.cursor,
+            cursor_affinity: self.cursor_affinity,
+            active_table_cell: self.active_table_cell,
+            pending_table_space: self.pending_table_space,
+            version_id: self.undo.current_version(),
+        }
+    }
+
     pub(crate) fn record_undo(&mut self, before: UndoSnapshot, kind: UndoGroupKind) {
-        let after = self.snapshot_for_undo();
+        let after = self.snapshot_for_undo_mut();
         self.undo.record(before, after, kind);
     }
 
@@ -241,13 +339,14 @@ impl DocSession {
         self.undo.break_group();
     }
 
-    pub fn commit_undo_group(&mut self) {
-        self.undo.break_group();
-    }
-
     fn apply_undo_snapshot(&mut self, snap: UndoSnapshot, clean: bool) -> bool {
-        let cur_u16_len = self.text().encode_utf16().count();
-        if self.doc.replace(0, cur_u16_len, &snap.text).is_err() {
+        let parsed = self.ensure_parsed_mut();
+        if parsed.text.as_ref() != snap.text.as_ref()
+            && self
+                .doc
+                .replace(0, parsed.total_u16_len, &snap.text)
+                .is_err()
+        {
             return false;
         }
         self.cursor = snap.cursor;
@@ -259,6 +358,7 @@ impl DocSession {
         self.collapsed_drawer = None;
         self.dirty = !clean;
         self.clamp_cursor();
+        let _ = self.ensure_parsed_mut();
         true
     }
 
@@ -310,7 +410,8 @@ impl DocSession {
         if self.open_path.is_none() {
             return false;
         }
-        let text = self.text();
+        let parsed = self.ensure_parsed_mut();
+        let text = parsed.text.as_ref();
         let s = start_byte.min(text.len());
         let e = end_byte.max(s).min(text.len());
         if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
@@ -336,30 +437,27 @@ impl DocSession {
     }
 
     pub fn byte_offset_of_cursor(&self) -> usize {
-        let text = self.text();
-        let mut offset = 0usize;
-        for (idx, line) in text.split('\n').enumerate() {
-            if idx == self.cursor.line {
-                return offset + snap_to_grapheme_boundary(line, self.cursor.byte_col);
-            }
-            offset += line.len() + 1;
+        let parsed = self.parsed();
+        if self.cursor.line >= parsed.line_starts.len() {
+            return parsed.text.len();
         }
-        text.len()
+        parsed.pos_to_byte(self.cursor)
     }
 
-    pub fn text(&self) -> String {
-        self.doc.text().unwrap_or_default()
+    pub fn text(&self) -> Arc<str> {
+        Arc::clone(&self.parsed().text)
     }
 
     pub fn line_count(&self) -> usize {
-        self.text().split('\n').count().max(1)
+        self.parsed().line_count()
     }
 
     pub fn set_cursor_1based(&mut self, line_1: usize, col_1: usize) {
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let line = line_1.saturating_sub(1).min(lines.len().saturating_sub(1));
-        let line_text = lines.get(line).copied().unwrap_or("");
+        let parsed = self.parsed();
+        let line = line_1
+            .saturating_sub(1)
+            .min(parsed.line_starts.len().saturating_sub(1));
+        let line_text = parsed.line_str(line);
         let byte_col = line_text
             .char_indices()
             .nth(col_1.saturating_sub(1))
@@ -377,90 +475,16 @@ impl DocSession {
     }
 
     pub fn clamp_cursor(&mut self) {
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        if lines.is_empty() {
+        let parsed = self.ensure_parsed_mut();
+        if parsed.line_starts.is_empty() {
             self.cursor = SourcePos::default();
             return;
         }
-        let line = self.cursor.line.min(lines.len() - 1);
+        let line = self.cursor.line.min(parsed.line_starts.len() - 1);
         self.cursor = SourcePos {
             line,
-            byte_col: snap_to_grapheme_boundary(lines[line], self.cursor.byte_col),
+            byte_col: snap_to_grapheme_boundary(parsed.line_str(line), self.cursor.byte_col),
         };
-    }
-
-    pub(crate) fn is_hidden_fence_line(&self, lines: &[&str], text: &str, line: usize) -> bool {
-        if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
-            return false;
-        }
-        let scanned = ScannedBlocks::scan(text, lines);
-        scanned.code_blocks.iter().any(|c| {
-            let is_empty = c.has_closing_fence && c.start_line + 1 == c.end_line;
-            if is_empty {
-                line == c.start_line
-            } else {
-                line == c.start_line || (c.has_closing_fence && line == c.end_line)
-            }
-        })
-    }
-
-    pub(crate) fn hidden_fence_skip_target(
-        &self,
-        lines: &[&str],
-        text: &str,
-        line: usize,
-        dir: isize,
-    ) -> Option<SourcePos> {
-        if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
-            return None;
-        }
-        let scanned = ScannedBlocks::scan(text, lines);
-        let c = scanned.code_blocks.iter().find(|c| {
-            let is_empty = c.has_closing_fence && c.start_line + 1 == c.end_line;
-            if is_empty {
-                line == c.start_line
-            } else {
-                line == c.start_line || (c.has_closing_fence && line == c.end_line)
-            }
-        })?;
-        let is_empty = c.has_closing_fence && c.start_line + 1 == c.end_line;
-        if is_empty {
-            if dir >= 0 {
-                return Some(SourcePos {
-                    line: c.end_line,
-                    byte_col: 0,
-                });
-            }
-            return (c.start_line > 0).then(|| SourcePos {
-                line: c.start_line - 1,
-                byte_col: lines.get(c.start_line - 1).map_or(0, |l| l.len()),
-            });
-        }
-        if line == c.start_line {
-            if dir >= 0 {
-                return Some(SourcePos {
-                    line: (c.start_line + 1).min(lines.len().saturating_sub(1)),
-                    byte_col: 0,
-                });
-            }
-            return (c.start_line > 0).then(|| SourcePos {
-                line: c.start_line - 1,
-                byte_col: lines.get(c.start_line - 1).map_or(0, |l| l.len()),
-            });
-        }
-        // Closing fence of a non-empty block.
-        if dir >= 0 {
-            return (c.end_line + 1 < lines.len()).then_some(SourcePos {
-                line: c.end_line + 1,
-                byte_col: 0,
-            });
-        }
-        let prev_body = c.end_line.saturating_sub(1);
-        Some(SourcePos {
-            line: prev_body,
-            byte_col: lines.get(prev_body).map_or(0, |l| l.len()),
-        })
     }
 
     pub fn move_left(&mut self) {
@@ -475,15 +499,14 @@ impl DocSession {
             self.pending_table_space = None;
             if disp_cursor > pending_lead {
                 let prev = prev_grapheme_boundary(&disp, disp_cursor);
-                let text = self.text();
-                let lines: Vec<&str> = text.split('\n').collect();
+                let parsed = self.parsed();
                 let src_line = if row == 0 {
                     block.start_line
                 } else {
                     block.start_line + 1 + row
                 };
                 if let Some((cell_start, raw_cell)) =
-                    source_cell_byte_span(lines.get(src_line).copied().unwrap_or(""), col)
+                    source_cell_byte_span(parsed.line_str(src_line), col)
                 {
                     let raw_off = display_byte_to_source_byte(raw_cell, prev - pending_lead);
                     self.cursor = SourcePos {
@@ -509,24 +532,23 @@ impl DocSession {
         }
         self.active_table_cell = None;
         self.pending_table_space = None;
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        if let Some(target) = self.hidden_fence_skip_target(&lines, &text, self.cursor.line, -1) {
+        let parsed = self.parsed();
+        if let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, -1) {
             self.cursor = target;
             self.preferred_col = None;
             return;
         }
-        let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
+        let line_text = parsed.line_str(self.cursor.line);
         if self.cursor.byte_col > 0 {
             self.cursor.byte_col = prev_grapheme_boundary(line_text, self.cursor.byte_col);
         } else if self.cursor.line > 0 {
             let prev = self.cursor.line - 1;
-            if let Some(target) = self.hidden_fence_skip_target(&lines, &text, prev, -1) {
+            if let Some(target) = parsed.hidden_fence_skip_target(prev, -1) {
                 self.cursor = target;
-            } else if !self.is_hidden_fence_line(&lines, &text, prev) {
+            } else if !parsed.line_role(prev).is_hidden_code_fence() {
                 self.cursor = SourcePos {
                     line: prev,
-                    byte_col: lines.get(prev).map_or(0, |l| l.len()),
+                    byte_col: parsed.line_str(prev).len(),
                 };
             }
         }
@@ -547,15 +569,14 @@ impl DocSession {
             let raw_disp_end = disp.len().saturating_sub(pending_trail);
             if disp_cursor < raw_disp_end {
                 let next = next_grapheme_boundary(&disp[..raw_disp_end], disp_cursor);
-                let text = self.text();
-                let lines: Vec<&str> = text.split('\n').collect();
+                let parsed = self.parsed();
                 let src_line = if row == 0 {
                     block.start_line
                 } else {
                     block.start_line + 1 + row
                 };
                 if let Some((cell_start, raw_cell)) =
-                    source_cell_byte_span(lines.get(src_line).copied().unwrap_or(""), col)
+                    source_cell_byte_span(parsed.line_str(src_line), col)
                 {
                     let raw_off =
                         display_byte_to_source_byte(raw_cell, next.saturating_sub(pending_lead));
@@ -577,21 +598,20 @@ impl DocSession {
         }
         self.active_table_cell = None;
         self.pending_table_space = None;
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        if let Some(target) = self.hidden_fence_skip_target(&lines, &text, self.cursor.line, 1) {
+        let parsed = self.parsed();
+        if let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, 1) {
             self.cursor = target;
             self.preferred_col = None;
             return;
         }
-        let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
+        let line_text = parsed.line_str(self.cursor.line);
         if self.cursor.byte_col < line_text.len() {
             self.cursor.byte_col = next_grapheme_boundary(line_text, self.cursor.byte_col);
-        } else if self.cursor.line + 1 < lines.len() {
+        } else if self.cursor.line + 1 < parsed.line_starts.len() {
             let next = self.cursor.line + 1;
-            if let Some(target) = self.hidden_fence_skip_target(&lines, &text, next, 1) {
+            if let Some(target) = parsed.hidden_fence_skip_target(next, 1) {
                 self.cursor = target;
-            } else if !self.is_hidden_fence_line(&lines, &text, next) {
+            } else if !parsed.line_role(next).is_hidden_code_fence() {
                 self.cursor = SourcePos {
                     line: next,
                     byte_col: 0,
@@ -612,9 +632,8 @@ impl DocSession {
             return;
         }
         self.active_table_cell = None;
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        if let Some(target) = self.hidden_fence_skip_target(&lines, &text, self.cursor.line, 1) {
+        let parsed = self.parsed();
+        if let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, 1) {
             self.cursor = target;
         } else {
             self.cursor.byte_col = 0;
@@ -633,12 +652,11 @@ impl DocSession {
             return;
         }
         self.active_table_cell = None;
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        if let Some(target) = self.hidden_fence_skip_target(&lines, &text, self.cursor.line, -1) {
+        let parsed = self.parsed();
+        if let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, -1) {
             self.cursor = target;
         } else {
-            self.cursor.byte_col = lines.get(self.cursor.line).map_or(0, |l| l.len());
+            self.cursor.byte_col = parsed.line_str(self.cursor.line).len();
         }
         self.preferred_col = None;
     }
@@ -685,9 +703,8 @@ impl DocSession {
     }
 
     pub fn cursor_1based_display(&self) -> (usize, usize) {
-        let text = self.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
+        let parsed = self.parsed();
+        let line_text = parsed.line_str(self.cursor.line);
         let clamped = snap_to_grapheme_boundary(line_text, self.cursor.byte_col);
         let char_col = line_text[..clamped].chars().count();
         (self.cursor.line + 1, char_col + 1)

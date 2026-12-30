@@ -6,12 +6,13 @@
 
 use crate::doc::{PendingTableSpace, SourcePos, WrapAffinity};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub const DEFAULT_UNDO_CAPACITY: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndoSnapshot {
-    pub text: String,
+    pub text: Arc<str>,
     pub cursor: SourcePos,
     pub cursor_affinity: WrapAffinity,
     pub active_table_cell: Option<(usize, usize, usize)>,
@@ -80,6 +81,10 @@ impl UndoStack {
         self.redo_entries.len()
     }
 
+    pub fn undo_snapshot_pair(&self, idx: usize) -> Option<(&UndoSnapshot, &UndoSnapshot)> {
+        self.undo_entries.get(idx).map(|e| (&e.before, &e.after))
+    }
+
     /// Closes any active typing coalescing group without changing the saved baseline.
     pub fn break_group(&mut self) {
         self.open_group = None;
@@ -108,7 +113,7 @@ impl UndoStack {
         mut after: UndoSnapshot,
         kind: UndoGroupKind,
     ) {
-        if before.text == after.text {
+        if before.text == after.text && before.pending_table_space == after.pending_table_space {
             return;
         }
         before.version_id = self.current_version;
@@ -124,6 +129,7 @@ impl UndoStack {
             && last.after.version_id == before.version_id
             && last.after.cursor == before.cursor
             && last.after.active_table_cell == before.active_table_cell
+            && last.after.pending_table_space == before.pending_table_space
         {
             last.after = after;
             return;
@@ -168,7 +174,7 @@ mod tests {
 
     fn snap(text: &str, line: usize, byte_col: usize) -> UndoSnapshot {
         UndoSnapshot {
-            text: text.to_owned(),
+            text: Arc::from(text),
             cursor: SourcePos { line, byte_col },
             cursor_affinity: WrapAffinity::Downstream,
             active_table_cell: None,
@@ -189,20 +195,20 @@ mod tests {
         assert_eq!(stack.undo_len(), 1);
 
         let (u, clean) = stack.pop_undo().unwrap();
-        assert_eq!(u.text, "");
+        assert_eq!(&*u.text, "");
         assert!(clean);
         let (r, clean) = stack.pop_redo().unwrap();
-        assert_eq!(r.text, "ab");
+        assert_eq!(&*r.text, "ab");
         assert!(!clean);
 
         stack.mark_saved();
         stack.record(snap("ab", 0, 2), snap("abc", 0, 3), g);
         assert_eq!(stack.undo_len(), 2);
         let (u2, clean2) = stack.pop_undo().unwrap();
-        assert_eq!(u2.text, "ab");
+        assert_eq!(&*u2.text, "ab");
         assert!(clean2);
         let (r2, clean_r2) = stack.pop_redo().unwrap();
-        assert_eq!(r2.text, "abc");
+        assert_eq!(&*r2.text, "abc");
         assert!(!clean_r2);
 
         // Exceeding capacity drops the oldest entry while keeping saved baseline honest.
@@ -218,7 +224,7 @@ mod tests {
         let (_, c2) = stack.pop_undo().unwrap();
         assert!(!c2);
         let (oldest, c3) = stack.pop_undo().unwrap();
-        assert_eq!(oldest.text, "ab");
+        assert_eq!(&*oldest.text, "ab");
         assert!(c3);
         assert!(stack.pop_undo().is_none());
     }

@@ -5,14 +5,18 @@
 //! Document session, shared Markdown block scanning, editing helpers, and visual layout.
 
 pub mod blocks;
+pub mod cache;
 pub mod edit_blocks;
 pub mod layout;
 pub mod session;
 pub mod undo;
 
+pub use cache::{LineRole, ParsedDoc};
 pub use session::DocSession;
 
-use hortus_vault::FileKind;
+use cache::{
+    compute_line_starts, source_pos_to_utf16_with_starts, utf16_to_source_pos_with_starts,
+};
 use hortus_vault::note::WriteFailure;
 use std::io;
 use std::path::PathBuf;
@@ -77,7 +81,6 @@ pub enum SessionScope {
     Standalone {
         canonical_path: PathBuf,
         display_path: PathBuf,
-        kind: FileKind,
     },
 }
 
@@ -131,44 +134,11 @@ pub fn next_grapheme_boundary(line: &str, byte_col: usize) -> usize {
 }
 
 pub fn source_pos_to_utf16(text: &str, pos: SourcePos) -> usize {
-    let mut offset_u16 = 0;
-    for (idx, line) in text.split('\n').enumerate() {
-        if idx == pos.line {
-            let b = snap_to_grapheme_boundary(line, pos.byte_col);
-            return offset_u16 + line[..b].encode_utf16().count();
-        }
-        offset_u16 += line.encode_utf16().count() + 1;
-    }
-    text.encode_utf16().count()
+    let (byte_starts, u16_starts, total_u16_len) = compute_line_starts(text);
+    source_pos_to_utf16_with_starts(text, &byte_starts, &u16_starts, total_u16_len, pos)
 }
 
 pub fn utf16_to_source_pos(text: &str, target_u16: usize) -> SourcePos {
-    let mut acc_u16 = 0;
-    let lines: Vec<&str> = text.split('\n').collect();
-    for (line_idx, line) in lines.iter().enumerate() {
-        let line_u16 = line.encode_utf16().count();
-        if target_u16 <= acc_u16 + line_u16 {
-            let local_u16 = target_u16 - acc_u16;
-            let mut cur_u16 = 0;
-            let mut byte_col = 0;
-            for (idx, g) in line.grapheme_indices(true) {
-                if cur_u16 >= local_u16 {
-                    byte_col = idx;
-                    break;
-                }
-                cur_u16 += g.encode_utf16().count();
-                byte_col = idx + g.len();
-            }
-            return SourcePos {
-                line: line_idx,
-                byte_col,
-            };
-        }
-        acc_u16 += line_u16 + 1;
-    }
-    let last = lines.len().saturating_sub(1);
-    SourcePos {
-        line: last,
-        byte_col: lines.get(last).map_or(0, |l| l.len()),
-    }
+    let (byte_starts, u16_starts, _) = compute_line_starts(text);
+    utf16_to_source_pos_with_starts(text, &byte_starts, &u16_starts, target_u16)
 }

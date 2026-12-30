@@ -4,13 +4,28 @@
 
 //! Single shared Markdown block scanner (frontmatter, Mermaid, display/inline math, fenced code).
 
+use crate::doc::cache::{byte_to_line, compute_line_starts};
 use hortus_diagram::mermaid_blocks;
 use hortus_document::code_syntax::extract_fence_language;
 use hortus_document::math as doc_math;
 
+#[cfg(test)]
+thread_local! {
+    static SCAN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_scan_count() {
+    SCAN_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn scan_count() -> usize {
+    SCAN_COUNT.with(std::cell::Cell::get)
+}
+
 #[derive(Clone, Debug)]
 pub struct DiagramBlockInfo {
-    pub block_index: usize,
     pub start_line: usize,
     pub end_line: usize,
     pub source: String,
@@ -39,6 +54,7 @@ pub struct CodeBlockInfo {
     pub has_closing_fence: bool,
 }
 
+#[derive(Clone, Default)]
 pub struct ScannedBlocks {
     pub frontmatter_end: Option<usize>,
     pub diagrams: Vec<DiagramBlockInfo>,
@@ -49,10 +65,16 @@ pub struct ScannedBlocks {
 
 impl ScannedBlocks {
     pub fn scan(text: &str, lines: &[&str]) -> Self {
-        let line_starts = compute_line_byte_starts(text);
+        let (line_starts, _, _) = compute_line_starts(text);
+        Self::scan_with_starts(text, lines, &line_starts)
+    }
+
+    pub fn scan_with_starts(text: &str, lines: &[&str], line_starts: &[usize]) -> Self {
+        #[cfg(test)]
+        SCAN_COUNT.with(|c| c.set(c.get() + 1));
         let frontmatter_end = detect_frontmatter_end(lines);
-        let diagrams = detect_diagrams(text, &line_starts);
-        let (display_math, inline_math) = detect_math(text, &line_starts);
+        let diagrams = detect_diagrams(text, line_starts);
+        let (display_math, inline_math) = detect_math(text, line_starts);
         let code_blocks = detect_code_blocks(lines, frontmatter_end, &diagrams, &display_math);
         Self {
             frontmatter_end,
@@ -87,36 +109,6 @@ impl ScannedBlocks {
     }
 }
 
-pub fn find_fenced_code_block_at_line(
-    text: &str,
-    lines: &[&str],
-    target_line: usize,
-) -> Option<(usize, usize)> {
-    let blocks = ScannedBlocks::scan(text, lines);
-    blocks
-        .code_blocks
-        .into_iter()
-        .find(|c| target_line >= c.start_line && target_line <= c.end_line)
-        .map(|c| (c.start_line, c.end_line))
-}
-
-fn compute_line_byte_starts(text: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    for (idx, b) in text.bytes().enumerate() {
-        if b == b'\n' {
-            starts.push(idx + 1);
-        }
-    }
-    starts
-}
-
-fn byte_to_line(line_starts: &[usize], byte: usize) -> usize {
-    match line_starts.binary_search(&byte) {
-        Ok(i) => i,
-        Err(i) => i.saturating_sub(1),
-    }
-}
-
 pub fn detect_frontmatter_end(lines: &[&str]) -> Option<usize> {
     if lines.first().map(|l| l.trim_end_matches('\r')) != Some("---") {
         return None;
@@ -132,9 +124,7 @@ pub fn detect_frontmatter_end(lines: &[&str]) -> Option<usize> {
 fn detect_diagrams(text: &str, line_starts: &[usize]) -> Vec<DiagramBlockInfo> {
     mermaid_blocks(text)
         .into_iter()
-        .enumerate()
-        .map(|(idx, block)| DiagramBlockInfo {
-            block_index: idx,
+        .map(|block| DiagramBlockInfo {
             start_line: byte_to_line(line_starts, block.fence_range.start),
             end_line: byte_to_line(line_starts, block.fence_range.end.saturating_sub(1)),
             source: block.source.into_owned(),

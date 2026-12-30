@@ -5,8 +5,11 @@
 //! Shared grapheme-aware single-line input with horizontal scrolling, masking, paste sanitization,
 //! and draft rollback (`Esc` restores the pre-edit snapshot without committing).
 
+use crate::doc::{next_grapheme_boundary, prev_grapheme_boundary, snap_to_grapheme_boundary};
 use crate::ui::text_wrap::window_slice;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui_core::buffer::Buffer;
+use ratatui_core::style::{Color, Style};
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -91,10 +94,7 @@ impl SingleLineInput {
 
     pub fn move_left(&mut self) {
         let pos = self.snap_cursor();
-        self.cursor = self.value[..pos]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(idx, _)| idx);
+        self.cursor = prev_grapheme_boundary(&self.value, pos);
     }
 
     pub fn move_right(&mut self) {
@@ -102,10 +102,7 @@ impl SingleLineInput {
         if pos >= self.value.len() {
             return;
         }
-        self.cursor = self.value[pos..]
-            .grapheme_indices(true)
-            .next()
-            .map_or(self.value.len(), |(_, g)| pos + g.len());
+        self.cursor = next_grapheme_boundary(&self.value, pos);
     }
 
     pub fn move_home(&mut self) {
@@ -121,10 +118,7 @@ impl SingleLineInput {
         if pos == 0 {
             return false;
         }
-        let prev = self.value[..pos]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(idx, _)| idx);
+        let prev = prev_grapheme_boundary(&self.value, pos);
         self.value.drain(prev..pos);
         self.cursor = prev;
         true
@@ -135,10 +129,7 @@ impl SingleLineInput {
         if pos >= self.value.len() {
             return false;
         }
-        let next = self.value[pos..]
-            .grapheme_indices(true)
-            .next()
-            .map_or(self.value.len(), |(_, g)| pos + g.len());
+        let next = next_grapheme_boundary(&self.value, pos);
         self.value.drain(pos..next);
         self.cursor = pos;
         true
@@ -233,20 +224,60 @@ impl SingleLineInput {
     }
 
     fn snap_cursor(&self) -> usize {
-        let target = self.cursor.min(self.value.len());
-        if self.value.is_char_boundary(target)
-            && (target == 0
-                || target == self.value.len()
-                || self.value.grapheme_indices(true).any(|(i, _)| i == target))
-        {
-            return target;
-        }
-        self.value
-            .grapheme_indices(true)
-            .take_while(|(i, _)| *i <= target)
-            .last()
-            .map_or(0, |(i, _)| i)
+        snap_to_grapheme_boundary(&self.value, self.cursor)
     }
+}
+
+pub(crate) struct SingleLineInputView<'a> {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub input: &'a SingleLineInput,
+    pub placeholder: &'a str,
+    pub masked: bool,
+    pub show_cursor: bool,
+    pub text_style: Style,
+    pub placeholder_style: Style,
+    pub rule_color: Option<Color>,
+    pub bg: Color,
+}
+
+/// Shared renderer for all single-line inputs (placeholder, masking/scrolling, optional bottom rule,
+/// and clamped hardware cursor coordinates).
+pub(crate) fn render_single_line_input(
+    buf: &mut Buffer,
+    view: SingleLineInputView<'_>,
+) -> Option<(u16, u16)> {
+    let right = view.x.saturating_add(view.width);
+    let cursor = if view.width > 0 {
+        if view.input.is_empty() {
+            crate::ui::put_str(
+                buf,
+                view.x,
+                view.y,
+                right,
+                view.placeholder,
+                view.placeholder_style,
+            );
+            view.show_cursor
+                .then_some((view.x.min(right.saturating_sub(1)), view.y))
+        } else {
+            let (vis, caret_col) = view.input.viewport(view.width as usize, view.masked);
+            crate::ui::put_str(buf, view.x, view.y, right, &vis, view.text_style);
+            view.show_cursor.then_some((
+                view.x
+                    .saturating_add(caret_col as u16)
+                    .min(right.saturating_sub(1)),
+                view.y,
+            ))
+        }
+    } else {
+        view.show_cursor.then_some((view.x, view.y))
+    };
+    if let Some(rule_color) = view.rule_color {
+        crate::ui::draw_hrule(buf, view.x, view.y + 1, view.width, rule_color, view.bg);
+    }
+    cursor
 }
 
 pub fn sanitize_single_line(raw: &str) -> String {

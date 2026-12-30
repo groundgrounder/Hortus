@@ -4,10 +4,9 @@
 
 //! Fence-safe Vim line/char editing, register paste, and visual byte span helpers.
 
-use super::motions::{
-    LineFenceRole, byte_to_pos, classify_line, first_non_blank_col, line_byte_starts, pos_to_byte,
-};
+use super::motions::first_non_blank_col;
 use super::{VimRegister, VisualSelection};
+use crate::doc::cache::{LineRole, ParsedDoc};
 use crate::doc::session::DocSession;
 use crate::doc::{
     SourcePos, next_grapheme_boundary, prev_grapheme_boundary, snap_to_grapheme_boundary,
@@ -15,41 +14,39 @@ use crate::doc::{
 
 /// Inserts a blank line strictly inside hidden code/drawer fences when executing `o` or `O`.
 pub(super) fn open_line(session: &mut DocSession, above: bool) -> bool {
-    let text = session.text();
-    let lines: Vec<&str> = text.split('\n').collect();
-    let starts = line_byte_starts(&text);
-    let line = session.cursor.line.min(lines.len().saturating_sub(1));
-    let role = classify_line(session, &text, &lines, line);
+    let parsed = session.parsed();
+    let line_count = parsed.line_starts.len();
+    let line = session.cursor.line.min(line_count.saturating_sub(1));
+    let starts = &parsed.line_starts;
+    let role = parsed.line_role(line);
     let (insert_byte, next_line) = match role {
-        LineFenceRole::CodeBody {
+        LineRole::CodeBody {
             block_end,
             is_empty: true,
             ..
         } => (starts[block_end], block_end),
-        LineFenceRole::HiddenCodeFence {
+        LineRole::HiddenCodeFence {
             block_start,
             block_end,
         }
-        | LineFenceRole::DrawerFence {
+        | LineRole::DrawerFence {
             block_start,
             block_end,
         } => {
             if line == block_start {
                 (
-                    starts[block_start] + lines[block_start].len(),
+                    starts[block_start] + parsed.line_str(block_start).len(),
                     block_start + 1,
                 )
             } else {
                 (starts[block_end], block_end)
             }
         }
-        LineFenceRole::Editable
-        | LineFenceRole::CodeBody { .. }
-        | LineFenceRole::DrawerBody { .. } => {
+        LineRole::Editable | LineRole::CodeBody { .. } | LineRole::DrawerBody { .. } => {
             if above {
                 (starts[line], line)
             } else {
-                (starts[line] + lines[line].len(), line + 1)
+                (starts[line] + parsed.line_str(line).len(), line + 1)
             }
         }
     };
@@ -66,18 +63,17 @@ pub(super) fn open_line(session: &mut DocSession, above: bool) -> bool {
 
 /// Joins up to `count` editable lines without crossing hidden code or drawer fences.
 pub(super) fn join_lines(session: &mut DocSession, count: usize) -> bool {
-    let text = session.text();
-    let lines: Vec<&str> = text.split('\n').collect();
-    let starts = line_byte_starts(&text);
-    let start_line = session.cursor.line.min(lines.len().saturating_sub(1));
-    if classify_line(session, &text, &lines, start_line).is_protected() {
+    let parsed = session.parsed();
+    let line_count = parsed.line_starts.len();
+    let start_line = session.cursor.line.min(line_count.saturating_sub(1));
+    if parsed.line_role(start_line).is_protected() {
         return false;
     }
     let joins = count.max(1);
     let mut end_line = start_line;
     for _ in 0..joins {
         let next = end_line + 1;
-        if next >= lines.len() || classify_line(session, &text, &lines, next).is_protected() {
+        if next >= line_count || parsed.line_role(next).is_protected() {
             break;
         }
         end_line = next;
@@ -85,10 +81,10 @@ pub(super) fn join_lines(session: &mut DocSession, count: usize) -> bool {
     if end_line == start_line {
         return false;
     }
-    let mut joined = lines[start_line].to_owned();
+    let mut joined = parsed.line_str(start_line).to_owned();
     let mut last_join_col = joined.len();
-    for &raw in &lines[(start_line + 1)..=end_line] {
-        let trimmed = raw.trim_start();
+    for line_idx in (start_line + 1)..=end_line {
+        let trimmed = parsed.line_str(line_idx).trim_start();
         if !trimmed.is_empty() {
             if !joined.is_empty() && !joined.ends_with([' ', '\t']) {
                 last_join_col = joined.len();
@@ -99,8 +95,8 @@ pub(super) fn join_lines(session: &mut DocSession, count: usize) -> bool {
             joined.push_str(trimmed);
         }
     }
-    let start_b = starts[start_line];
-    let end_b = starts[end_line] + lines[end_line].len();
+    let start_b = parsed.line_starts[start_line];
+    let end_b = parsed.line_starts[end_line] + parsed.line_str(end_line).len();
     session.replace_doc_byte_range_atomic(
         start_b,
         end_b,
@@ -120,28 +116,30 @@ pub(super) fn operate_line_range(
     delete: bool,
     clear_for_change: bool,
 ) -> Option<VimRegister> {
-    let text = session.text();
-    let lines: Vec<&str> = text.split('\n').collect();
-    if lines.is_empty() {
+    let parsed = session.parsed();
+    let line_count = parsed.line_starts.len();
+    if line_count == 0 {
         return None;
     }
-    let lo = raw_start.min(raw_end).min(lines.len() - 1);
-    let hi = raw_start.max(raw_end).min(lines.len() - 1);
+    let lo = raw_start.min(raw_end).min(line_count - 1);
+    let hi = raw_start.max(raw_end).min(line_count - 1);
     let anchor = session.cursor.line.clamp(lo, hi);
-    if classify_line(session, &text, &lines, anchor).is_protected() {
+    if parsed.line_role(anchor).is_protected() {
         return None;
     }
-    // Trim fence lines out so operators never eat opening or closing fences.
     let mut safe_lo = anchor;
-    while safe_lo > lo && !classify_line(session, &text, &lines, safe_lo - 1).is_protected() {
+    while safe_lo > lo && !parsed.line_role(safe_lo - 1).is_protected() {
         safe_lo -= 1;
     }
     let mut safe_hi = anchor;
-    while safe_hi < hi && !classify_line(session, &text, &lines, safe_hi + 1).is_protected() {
+    while safe_hi < hi && !parsed.line_role(safe_hi + 1).is_protected() {
         safe_hi += 1;
     }
 
-    let yanked = format!("{}\n", lines[safe_lo..=safe_hi].join("\n"));
+    let starts = &parsed.line_starts;
+    let slice_start = starts[safe_lo];
+    let slice_end = starts[safe_hi] + parsed.line_str(safe_hi).len();
+    let yanked = format!("{}\n", &parsed.text[slice_start..slice_end]);
     let reg = VimRegister {
         text: yanked,
         linewise: true,
@@ -150,34 +148,31 @@ pub(super) fn operate_line_range(
         return Some(reg);
     }
 
-    let starts = line_byte_starts(&text);
-    let role_lo = classify_line(session, &text, &lines, safe_lo);
-    let role_hi = classify_line(session, &text, &lines, safe_hi);
+    let role_lo = parsed.line_role(safe_lo);
+    let role_hi = parsed.line_role(safe_hi);
     let sole_block_body = match (role_lo, role_hi) {
         (
-            LineFenceRole::CodeBody {
+            LineRole::CodeBody {
                 block_start,
                 block_end,
                 ..
             },
-            LineFenceRole::CodeBody { .. },
+            LineRole::CodeBody { .. },
         )
         | (
-            LineFenceRole::DrawerBody {
+            LineRole::DrawerBody {
                 block_start,
                 block_end,
             },
-            LineFenceRole::DrawerBody { .. },
+            LineRole::DrawerBody { .. },
         ) => safe_lo == block_start + 1 && safe_hi + 1 == block_end,
         _ => false,
     };
 
-    if clear_for_change || sole_block_body || (safe_lo == 0 && safe_hi + 1 == lines.len()) {
-        let s_byte = starts[safe_lo];
-        let e_byte = starts[safe_hi] + lines[safe_hi].len();
+    if clear_for_change || sole_block_body || (safe_lo == 0 && safe_hi + 1 == line_count) {
         session.replace_doc_byte_range_atomic(
-            s_byte,
-            e_byte,
+            slice_start,
+            slice_end,
             "",
             SourcePos {
                 line: safe_lo,
@@ -187,14 +182,11 @@ pub(super) fn operate_line_range(
         return Some(reg);
     }
 
-    if safe_hi + 1 < lines.len()
-        && !classify_line(session, &text, &lines, safe_hi + 1).is_protected()
-    {
-        let s_byte = starts[safe_lo];
+    if safe_hi + 1 < line_count && !parsed.line_role(safe_hi + 1).is_protected() {
         let e_byte = starts[safe_hi + 1];
-        let next_col = first_non_blank_col(lines[safe_hi + 1]);
+        let next_col = first_non_blank_col(parsed.line_str(safe_hi + 1));
         session.replace_doc_byte_range_atomic(
-            s_byte,
+            slice_start,
             e_byte,
             "",
             SourcePos {
@@ -202,14 +194,14 @@ pub(super) fn operate_line_range(
                 byte_col: next_col,
             },
         );
-    } else if safe_lo > 0 && !classify_line(session, &text, &lines, safe_lo - 1).is_protected() {
-        let s_byte = starts[safe_lo - 1] + lines[safe_lo - 1].len();
-        let e_byte = starts[safe_hi] + lines[safe_hi].len();
+    } else if safe_lo > 0 && !parsed.line_role(safe_lo - 1).is_protected() {
         let prev_line = safe_lo - 1;
-        let next_col = first_non_blank_col(lines[prev_line]);
+        let prev_str = parsed.line_str(prev_line);
+        let s_byte = starts[prev_line] + prev_str.len();
+        let next_col = first_non_blank_col(prev_str);
         session.replace_doc_byte_range_atomic(
             s_byte,
-            e_byte,
+            slice_end,
             "",
             SourcePos {
                 line: prev_line,
@@ -217,12 +209,9 @@ pub(super) fn operate_line_range(
             },
         );
     } else {
-        // Surrounded by hidden fences: clear line body without deleting either fence line.
-        let s_byte = starts[safe_lo];
-        let e_byte = starts[safe_hi] + lines[safe_hi].len();
         session.replace_doc_byte_range_atomic(
-            s_byte,
-            e_byte,
+            slice_start,
+            slice_end,
             "",
             SourcePos {
                 line: safe_lo,
@@ -243,15 +232,14 @@ pub(super) fn operate_byte_range(
     if start_byte >= end_byte {
         return None;
     }
-    let text = session.text();
-    let lines: Vec<&str> = text.split('\n').collect();
-    let starts = line_byte_starts(&text);
+    let parsed = session.parsed();
+    let text = parsed.text.as_ref();
     let s = start_byte.min(text.len());
     let e = end_byte.min(text.len());
-    let s_pos = byte_to_pos(&text, &starts, s);
-    let e_pos = byte_to_pos(&text, &starts, e.saturating_sub(1).max(s));
+    let s_pos = parsed.byte_to_pos(s);
+    let e_pos = parsed.byte_to_pos(e.saturating_sub(1).max(s));
     for line in s_pos.line..=e_pos.line {
-        if classify_line(session, &text, &lines, line).is_protected() {
+        if parsed.line_role(line).is_protected() {
             return None;
         }
     }
@@ -270,14 +258,15 @@ pub(super) fn delete_graphemes_at_cursor(
     count: usize,
     backward: bool,
 ) -> Option<VimRegister> {
-    let text = session.text();
-    let lines: Vec<&str> = text.split('\n').collect();
-    let starts = line_byte_starts(&text);
-    let line = session.cursor.line.min(lines.len().saturating_sub(1));
-    if classify_line(session, &text, &lines, line).is_protected() {
+    let parsed = session.parsed();
+    let line = session
+        .cursor
+        .line
+        .min(parsed.line_starts.len().saturating_sub(1));
+    if parsed.line_role(line).is_protected() {
         return None;
     }
-    let line_text = lines[line];
+    let line_text = parsed.line_str(line);
     let col = snap_to_grapheme_boundary(line_text, session.cursor.byte_col);
     let (s_col, e_col) = if backward {
         let mut s = col;
@@ -301,18 +290,20 @@ pub(super) fn delete_graphemes_at_cursor(
     if s_col >= e_col {
         return None;
     }
-    operate_byte_range(session, starts[line] + s_col, starts[line] + e_col, true)
+    let line_start = parsed.line_starts[line];
+    operate_byte_range(session, line_start + s_col, line_start + e_col, true)
 }
 
 pub(super) fn replace_grapheme_at_cursor(session: &mut DocSession, ch: char, count: usize) -> bool {
-    let text = session.text();
-    let lines: Vec<&str> = text.split('\n').collect();
-    let starts = line_byte_starts(&text);
-    let line = session.cursor.line.min(lines.len().saturating_sub(1));
-    if classify_line(session, &text, &lines, line).is_protected() {
+    let parsed = session.parsed();
+    let line = session
+        .cursor
+        .line
+        .min(parsed.line_starts.len().saturating_sub(1));
+    if parsed.line_role(line).is_protected() {
         return false;
     }
-    let line_text = lines[line];
+    let line_text = parsed.line_str(line);
     let col = snap_to_grapheme_boundary(line_text, session.cursor.byte_col);
     if col >= line_text.len() {
         return false;
@@ -328,9 +319,10 @@ pub(super) fn replace_grapheme_at_cursor(session: &mut DocSession, ch: char, cou
     }
     let mut buf = [0u8; 4];
     let rep = ch.encode_utf8(&mut buf).repeat(replaced);
+    let line_start = parsed.line_starts[line];
     session.replace_doc_byte_range_atomic(
-        starts[line] + col,
-        starts[line] + end_col,
+        line_start + col,
+        line_start + end_col,
         &rep,
         SourcePos {
             line,
@@ -347,11 +339,10 @@ pub(super) fn paste_register(
     after: bool,
 ) -> bool {
     let reps = count.max(1);
-    let text = session.text();
-    let lines: Vec<&str> = text.split('\n').collect();
-    let starts = line_byte_starts(&text);
-    let cur_line = session.cursor.line.min(lines.len().saturating_sub(1));
-    let role = classify_line(session, &text, &lines, cur_line);
+    let parsed = session.parsed();
+    let starts = &parsed.line_starts;
+    let cur_line = session.cursor.line.min(starts.len().saturating_sub(1));
+    let role = parsed.line_role(cur_line);
 
     if reg.linewise {
         let unit = reg.text.strip_suffix('\n').unwrap_or(&reg.text);
@@ -360,22 +351,22 @@ pub(super) fn paste_register(
             .join("\n");
         let first_line_col = first_non_blank_col(unit);
         let (ins_byte, ins_text, next_line) = match role {
-            LineFenceRole::CodeBody {
+            LineRole::CodeBody {
                 block_end,
                 is_empty: true,
                 ..
             } => (starts[block_end], format!("{payload}\n"), block_end),
-            LineFenceRole::HiddenCodeFence {
+            LineRole::HiddenCodeFence {
                 block_start,
                 block_end,
             }
-            | LineFenceRole::DrawerFence {
+            | LineRole::DrawerFence {
                 block_start,
                 block_end,
             } => {
                 if cur_line == block_start {
                     (
-                        starts[block_start] + lines[block_start].len(),
+                        starts[block_start] + parsed.line_str(block_start).len(),
                         format!("\n{payload}"),
                         block_start + 1,
                     )
@@ -386,7 +377,7 @@ pub(super) fn paste_register(
             _ => {
                 if after {
                     (
-                        starts[cur_line] + lines[cur_line].len(),
+                        starts[cur_line] + parsed.line_str(cur_line).len(),
                         format!("\n{payload}"),
                         cur_line + 1,
                     )
@@ -409,7 +400,7 @@ pub(super) fn paste_register(
     if role.is_fence() {
         return false;
     }
-    if matches!(role, LineFenceRole::CodeBody { is_empty: true, .. }) {
+    if matches!(role, LineRole::CodeBody { is_empty: true, .. }) {
         let payload = reg.text.repeat(reps);
         let ins_byte = starts[cur_line];
         return session.replace_doc_byte_range_atomic(
@@ -422,7 +413,7 @@ pub(super) fn paste_register(
             },
         );
     }
-    let line_text = lines[cur_line];
+    let line_text = parsed.line_str(cur_line);
     let col = snap_to_grapheme_boundary(line_text, session.cursor.byte_col);
     let ins_col = if after && col < line_text.len() {
         next_grapheme_boundary(line_text, col)
@@ -447,22 +438,21 @@ pub(super) fn paste_register(
 }
 
 pub(super) fn visual_selection_bytes(
-    text: &str,
+    parsed: &ParsedDoc,
     sel: VisualSelection,
 ) -> Option<(usize, usize, bool)> {
-    let starts = line_byte_starts(text);
-    let lines: Vec<&str> = text.split('\n').collect();
     match sel {
         VisualSelection::Line {
             start_line,
             end_line,
         } => Some((start_line, end_line, true)),
         VisualSelection::Char { start, end } => {
-            let s_b = pos_to_byte(text, &starts, start);
-            let e_line = lines.get(end.line).copied().unwrap_or("");
+            let s_b = parsed.pos_to_byte(start);
+            let e_line = parsed.line_str(end.line);
             let e_col =
                 next_grapheme_boundary(e_line, snap_to_grapheme_boundary(e_line, end.byte_col));
-            let e_b = starts[end.line.min(starts.len() - 1)] + e_col;
+            let line_idx = end.line.min(parsed.line_starts.len().saturating_sub(1));
+            let e_b = parsed.line_starts[line_idx] + e_col;
             (e_b > s_b).then_some((s_b, e_b, false))
         }
     }
