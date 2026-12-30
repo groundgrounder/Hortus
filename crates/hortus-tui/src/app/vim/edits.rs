@@ -188,7 +188,7 @@ pub(super) fn operate_line_range(
     }
 
     if safe_hi + 1 < lines.len()
-        && !classify_line(session, &text, &lines, safe_hi + 1).is_hidden_fence()
+        && !classify_line(session, &text, &lines, safe_hi + 1).is_protected()
     {
         let s_byte = starts[safe_lo];
         let e_byte = starts[safe_hi + 1];
@@ -202,7 +202,7 @@ pub(super) fn operate_line_range(
                 byte_col: next_col,
             },
         );
-    } else if safe_lo > 0 && !classify_line(session, &text, &lines, safe_lo - 1).is_hidden_fence() {
+    } else if safe_lo > 0 && !classify_line(session, &text, &lines, safe_lo - 1).is_protected() {
         let s_byte = starts[safe_lo - 1] + lines[safe_lo - 1].len();
         let e_byte = starts[safe_hi] + lines[safe_hi].len();
         let prev_line = safe_lo - 1;

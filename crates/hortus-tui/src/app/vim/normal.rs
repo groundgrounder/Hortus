@@ -9,8 +9,8 @@ use super::edits::{
     paste_register, replace_grapheme_at_cursor, visual_selection_bytes,
 };
 use super::motions::{
-    first_non_blank_col, line_byte_starts, motion_word_backward, motion_word_end,
-    motion_word_forward, pos_to_byte,
+    editable_line_text, first_non_blank_col, line_byte_starts, motion_word_backward,
+    motion_word_end, motion_word_forward, pos_to_byte,
 };
 use super::{
     VimMode, VimOperator, VimPrompt, VimPromptKind, is_escape_key, is_redo_key, jump_to_line_edit,
@@ -280,7 +280,8 @@ pub(super) fn handle_normal_key(
             ws.vim.clear_pending();
             let s = ws.active_session_mut();
             let text = s.text();
-            let line = text.split('\n').nth(s.cursor.line).unwrap_or("");
+            let lines: Vec<&str> = text.split('\n').collect();
+            let line = editable_line_text(s, &text, &lines, s.cursor.line);
             s.cursor.byte_col = first_non_blank_col(line);
             s.preferred_col = None;
             s.break_undo_group();
@@ -301,7 +302,8 @@ pub(super) fn handle_normal_key(
                 s.focus_table_cell(block.start_line, row, col, false);
             } else {
                 let text = s.text();
-                let line = text.split('\n').nth(s.cursor.line).unwrap_or("");
+                let lines: Vec<&str> = text.split('\n').collect();
+                let line = editable_line_text(s, &text, &lines, s.cursor.line);
                 s.cursor.byte_col = first_non_blank_col(line);
                 s.break_undo_group();
             }
@@ -316,8 +318,11 @@ pub(super) fn handle_normal_key(
                 }
             } else {
                 let text = s.text();
-                let line = text.split('\n').nth(s.cursor.line).unwrap_or("");
-                if s.cursor.byte_col < line.len() {
+                let lines: Vec<&str> = text.split('\n').collect();
+                let line = editable_line_text(s, &text, &lines, s.cursor.line);
+                if line.is_empty() {
+                    s.cursor.byte_col = 0;
+                } else if s.cursor.byte_col < line.len() {
                     s.cursor.byte_col = next_grapheme_boundary(line, s.cursor.byte_col);
                 }
                 s.break_undo_group();

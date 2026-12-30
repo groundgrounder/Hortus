@@ -40,10 +40,6 @@ impl LineFenceRole {
         )
     }
 
-    pub(super) fn is_hidden_fence(self) -> bool {
-        matches!(self, Self::HiddenCodeFence { .. })
-    }
-
     pub(super) fn is_protected(self) -> bool {
         self.is_fence() || matches!(self, Self::CodeBody { is_empty: true, .. })
     }
@@ -177,33 +173,57 @@ pub(super) fn snap_to_editable_line(
         return 0;
     }
     let clamped = target_line.min(lines.len() - 1);
-    if !classify_line(session, text, lines, clamped).is_hidden_fence() {
+    if !classify_line(session, text, lines, clamped).is_protected() {
         return clamped;
     }
     if dir >= 0 {
         for l in clamped..lines.len() {
-            if !classify_line(session, text, lines, l).is_hidden_fence() {
+            if !classify_line(session, text, lines, l).is_protected() {
                 return l;
             }
         }
         for l in (0..clamped).rev() {
-            if !classify_line(session, text, lines, l).is_hidden_fence() {
+            if !classify_line(session, text, lines, l).is_protected() {
                 return l;
             }
         }
     } else {
         for l in (0..=clamped).rev() {
-            if !classify_line(session, text, lines, l).is_hidden_fence() {
+            if !classify_line(session, text, lines, l).is_protected() {
                 return l;
             }
         }
         for l in (clamped + 1)..lines.len() {
-            if !classify_line(session, text, lines, l).is_hidden_fence() {
+            if !classify_line(session, text, lines, l).is_protected() {
                 return l;
             }
         }
     }
+    for l in 0..lines.len() {
+        if let LineFenceRole::CodeBody {
+            is_empty: true,
+            block_end,
+            ..
+        } = classify_line(session, text, lines, l)
+        {
+            return block_end.min(lines.len() - 1);
+        }
+    }
     clamped
+}
+
+/// Effective text for Vim motions/normal edits: protected fence lines read as empty.
+pub(super) fn editable_line_text<'a>(
+    session: &DocSession,
+    text: &str,
+    lines: &[&'a str],
+    line: usize,
+) -> &'a str {
+    if classify_line(session, text, lines, line).is_protected() {
+        ""
+    } else {
+        lines.get(line).copied().unwrap_or("")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -254,8 +274,7 @@ fn next_editable_line(
     lines: &[&str],
     from_line: usize,
 ) -> Option<usize> {
-    ((from_line + 1)..lines.len())
-        .find(|&l| !classify_line(session, text, lines, l).is_hidden_fence())
+    ((from_line + 1)..lines.len()).find(|&l| !classify_line(session, text, lines, l).is_protected())
 }
 
 fn prev_editable_line(
@@ -266,7 +285,7 @@ fn prev_editable_line(
 ) -> Option<usize> {
     (0..from_line)
         .rev()
-        .find(|&l| !classify_line(session, text, lines, l).is_hidden_fence())
+        .find(|&l| !classify_line(session, text, lines, l).is_protected())
 }
 
 /// Computes `w` (or operator `w` end offset when `for_operator` is true).
@@ -280,7 +299,10 @@ pub(super) fn motion_word_forward(
 ) -> SourcePos {
     for step in 0..count.max(1) {
         let is_last_op = for_operator && step + 1 == count.max(1);
-        let line_text = lines.get(pos.line).copied().unwrap_or("");
+        if classify_line(session, text, lines, pos.line).is_protected() {
+            pos.byte_col = 0;
+        }
+        let line_text = editable_line_text(session, text, lines, pos.line);
         let gs = line_graphemes(line_text);
         if gs.is_empty() {
             if let Some(next_l) = next_editable_line(session, text, lines, pos.line) {
@@ -301,7 +323,7 @@ pub(super) fn motion_word_forward(
                 break;
             }
             if let Some(next_l) = next_editable_line(session, text, lines, pos.line) {
-                let next_text = lines[next_l];
+                let next_text = editable_line_text(session, text, lines, next_l);
                 let ngs = line_graphemes(next_text);
                 let col = ngs
                     .iter()
@@ -330,7 +352,7 @@ pub(super) fn motion_word_forward(
         } else if is_last_op {
             pos.byte_col = line_text.len();
         } else if let Some(next_l) = next_editable_line(session, text, lines, pos.line) {
-            let next_text = lines[next_l];
+            let next_text = editable_line_text(session, text, lines, next_l);
             let ngs = line_graphemes(next_text);
             let col = ngs
                 .iter()
@@ -355,12 +377,15 @@ pub(super) fn motion_word_backward(
     count: usize,
 ) -> SourcePos {
     for _ in 0..count.max(1) {
-        let line_text = lines.get(pos.line).copied().unwrap_or("");
+        if classify_line(session, text, lines, pos.line).is_protected() {
+            pos.byte_col = 0;
+        }
+        let line_text = editable_line_text(session, text, lines, pos.line);
         let gs = line_graphemes(line_text);
         let before = gs.iter().take_while(|(b, _, _)| *b < pos.byte_col).count();
         if before == 0 {
             if let Some(prev_l) = prev_editable_line(session, text, lines, pos.line) {
-                let prev_text = lines[prev_l];
+                let prev_text = editable_line_text(session, text, lines, prev_l);
                 let pgs = line_graphemes(prev_text);
                 if pgs.is_empty() {
                     pos = SourcePos {
@@ -408,7 +433,10 @@ pub(super) fn motion_word_end(
     count: usize,
 ) -> SourcePos {
     for _ in 0..count.max(1) {
-        let line_text = lines.get(pos.line).copied().unwrap_or("");
+        if classify_line(session, text, lines, pos.line).is_protected() {
+            pos.byte_col = 0;
+        }
+        let line_text = editable_line_text(session, text, lines, pos.line);
         let gs = line_graphemes(line_text);
         let cur_idx = gs
             .iter()
@@ -419,7 +447,7 @@ pub(super) fn motion_word_end(
         }
         if idx >= gs.len() {
             if let Some(next_l) = next_editable_line(session, text, lines, pos.line) {
-                let ngs = line_graphemes(lines[next_l]);
+                let ngs = line_graphemes(editable_line_text(session, text, lines, next_l));
                 if let Some(mut ni) = ngs.iter().position(|(_, _, c)| *c != WordClass::Space) {
                     let cls = ngs[ni].2;
                     while ni + 1 < ngs.len() && ngs[ni + 1].2 == cls {

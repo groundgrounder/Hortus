@@ -256,6 +256,7 @@ fn handle_prompt_key(key: KeyEvent, ws: &mut Workspace) -> bool {
         return false;
     };
     if key.code == KeyCode::Backspace && prompt.input.is_empty() {
+        ws.vim.prompt = Some(prompt);
         return false;
     }
     match prompt.input.handle_key(key) {
