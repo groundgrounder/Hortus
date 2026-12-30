@@ -13,8 +13,8 @@ use hortus_tui::theme::{CATPPUCCIN_MOCHA, Rgb};
 use hortus_tui::tty::frame_writer::Osc66Payload;
 use hortus_tui::tty::{
     ALT_SCREEN_LEAVE, BRACKETED_PASTE_DISABLE, BRACKETED_PASTE_ENABLE, CURSOR_SHOW, CellMetrics,
-    FrameCommit, FrameWriter, ImageRegistry, MOUSE_DISABLE, Proto, ProtoArg, SGR_RESET, SYNC_BEGIN,
-    SYNC_END, TerminalGuard,
+    FrameCommit, FrameWriter, ImageRegistry, KEYBOARD_ENHANCE_DISABLE, KEYBOARD_ENHANCE_ENABLE,
+    MOUSE_DISABLE, Proto, ProtoArg, SGR_RESET, SYNC_BEGIN, SYNC_END, TerminalGuard,
 };
 use hortus_tui::workspace::{LiveApiConnectionTester, OpenOptions, Workspace, WorkspaceEnv};
 use ratatui_core::layout::Rect;
@@ -512,7 +512,7 @@ mod unix_pty {
             path: Path::new(&path),
             mode: Some(Mode::Edit),
             proto_arg: Some(ProtoArg::Kitty),
-            lang: Some(Lang::Zh),
+            lang: Some(Lang::En),
             theme: Some("catppuccin_mocha"),
             keymap: None,
         })
@@ -732,6 +732,10 @@ flowchart LR
         let init_str = String::from_utf8_lossy(&init_bytes);
         assert!(init_str.contains(BRACKETED_PASTE_ENABLE), "missing ?2004h");
         assert!(
+            init_str.contains(KEYBOARD_ENHANCE_ENABLE),
+            "missing CSI > 1 u keyboard enhancement enable"
+        );
+        assert!(
             !init_str.contains("\x1b[?1003h"),
             "must not enable ?1003h hover tracking"
         );
@@ -770,6 +774,30 @@ flowchart LR
             after_hover.len()
         );
 
+        // Kitty CSI u Ctrl+, (`\x1b[44;5u`) opens the Settings panel.
+        write_all_pty(master, b"\x1b[44;5u");
+        let settings_bytes =
+            drain_pty_until_sync_end(master, Duration::from_millis(250), Duration::from_secs(5));
+        let settings_str = String::from_utf8_lossy(&settings_bytes);
+        assert!(
+            settings_str.contains("Settings") && settings_str.contains("Appearance"),
+            "Ctrl+, must redraw Settings panel, got {settings_str:?}"
+        );
+
+        // Kitty CSI u Escape (`\x1b[27u`) closes Settings and restores the document view.
+        write_all_pty(master, b"\x1b[27u");
+        let closed_bytes =
+            drain_pty_until_sync_end(master, Duration::from_millis(250), Duration::from_secs(5));
+        let closed_str = String::from_utf8_lossy(&closed_bytes);
+        assert!(
+            closed_str.contains("Live"),
+            "Esc must repaint the document after closing Settings, got {closed_str:?}"
+        );
+        assert!(
+            !closed_str.contains("Settings") && !closed_str.contains("Appearance"),
+            "Settings panel must be closed after Esc, got {closed_str:?}"
+        );
+
         // Quit cleanly via Ctrl+Q and verify full terminal teardown.
         write_all_pty(master, b"\x11");
         let teardown_bytes = read_window(master, Duration::from_millis(800));
@@ -787,6 +815,10 @@ flowchart LR
             "missing mouse disable in teardown"
         );
         assert!(td.contains(CURSOR_SHOW), "missing ?25h in teardown");
+        assert!(
+            td.contains(KEYBOARD_ENHANCE_DISABLE),
+            "missing CSI < 1 u keyboard enhancement disable in teardown"
+        );
         assert!(td.contains(ALT_SCREEN_LEAVE), "missing ?1049l in teardown");
         assert!(td.contains(SGR_RESET), "missing SGR reset in teardown");
         assert!(

@@ -584,6 +584,10 @@ fn execute_ex_command(ws: &mut Workspace, raw: &str) -> bool {
             let _ = ws.queue_external_editor();
             false
         }
+        "set" | "settings" => {
+            ws.open_settings(ws.settings.tab);
+            false
+        }
         _ => {
             ws.toast = Some(format!(
                 "{}: {cmd}",

@@ -45,7 +45,7 @@ pub fn handle_workspace_key(
         return true;
     }
 
-    if ctrl && matches!(key.code, KeyCode::Char(',')) {
+    if (ctrl && matches!(key.code, KeyCode::Char(',' | '，'))) || key.code == KeyCode::F(2) {
         if ws.settings.open {
             cancel_settings_edit(ws);
             ws.settings.open = false;

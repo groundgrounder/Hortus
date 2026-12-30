@@ -9,8 +9,8 @@ use hortus_tui::i18n::{Key, Lang, tr};
 use hortus_tui::tty::{
     ALT_SCREEN_ENTER, ALT_SCREEN_LEAVE, BRACKETED_PASTE_DISABLE, BRACKETED_PASTE_ENABLE,
     CLEAR_SCREEN_HOME, CURSOR_HIDE, CURSOR_RESET_SHAPE, CURSOR_SHOW, CellMetrics, CursorShape,
-    FrameCommit, FrameWriter, MOUSE_DISABLE, MOUSE_ENABLE, Proto, ProtoArg, SGR_RESET, SYNC_END,
-    TerminalGuard,
+    FrameCommit, FrameWriter, KEYBOARD_ENHANCE_DISABLE, KEYBOARD_ENHANCE_ENABLE, MOUSE_DISABLE,
+    MOUSE_ENABLE, Proto, ProtoArg, SGR_RESET, SYNC_END, TerminalGuard,
 };
 use hortus_tui::workspace::{
     CliOpenOptions, Keymap, LiveApiConnectionTester, Workspace, WorkspaceEnv,
@@ -20,6 +20,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+
+/// Serializes tests that spawn child processes so a concurrent spawn cannot race PTY startup.
+static SPAWN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(unix)]
 fn write_exec_script(path: &Path, body: &str) {
@@ -113,6 +116,9 @@ fn dirty_buffer_blocks_external_editor_and_preserves_unsaved_edits() {
 #[cfg(unix)]
 #[test]
 fn suspend_run_and_resume_emits_sequences_reloads_indexes_and_handles_nonzero_exit() {
+    let _serial = SPAWN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let vault = tmp.path().join("notes");
     fs::create_dir_all(&vault).unwrap();
@@ -207,6 +213,7 @@ fn suspend_run_and_resume_emits_sequences_reloads_indexes_and_handles_nonzero_ex
     let stream = String::from_utf8(tty_buf).unwrap();
     for seq in [
         SYNC_END,
+        KEYBOARD_ENHANCE_DISABLE,
         CURSOR_RESET_SHAPE,
         SGR_RESET,
         BRACKETED_PASTE_DISABLE,
@@ -217,6 +224,7 @@ fn suspend_run_and_resume_emits_sequences_reloads_indexes_and_handles_nonzero_ex
         MOUSE_ENABLE,
         BRACKETED_PASTE_ENABLE,
         CURSOR_HIDE,
+        KEYBOARD_ENHANCE_ENABLE,
     ] {
         assert!(stream.contains(seq), "missing {seq:?} in {stream:?}");
     }
@@ -371,6 +379,9 @@ mod unix_pty_external {
 
     #[test]
     fn real_pty_ctrl_g_suspends_runs_external_editor_and_reloads() {
+        let _serial = SPAWN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("cfg");
         let data = tmp.path().join("data");
@@ -428,7 +439,10 @@ mod unix_pty_external {
         assert_eq!(unsafe { write(master, g.as_ptr(), 1) }, 1);
         let resumed = read_until(master, "EditedExternally", Duration::from_secs(10));
         let s = String::from_utf8_lossy(&resumed);
-        assert!(s.contains(ALT_SCREEN_LEAVE), "missing alt screen leave");
+        assert!(
+            s.contains(ALT_SCREEN_LEAVE),
+            "missing alt screen leave in {s:?}"
+        );
         assert!(s.contains(CURSOR_RESET_SHAPE), "missing DECSCUSR reset");
         assert!(s.contains(ALT_SCREEN_ENTER), "missing alt screen enter");
         assert!(s.contains(CLEAR_SCREEN_HOME), "missing full redraw clear");

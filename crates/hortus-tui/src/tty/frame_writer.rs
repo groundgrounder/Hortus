@@ -7,8 +7,9 @@
 use crate::tty::{
     ALT_SCREEN_ENTER, ALT_SCREEN_LEAVE, BRACKETED_PASTE_DISABLE, BRACKETED_PASTE_ENABLE,
     CLEAR_SCREEN_HOME, CURSOR_HIDE, CURSOR_RESET_SHAPE, CURSOR_SHOW, CellMetrics, CursorShape,
-    FrameImageRef, ImageRegistry, MOUSE_DISABLE, MOUSE_ENABLE, Proto, SGR_RESET, SYNC_BEGIN,
-    SYNC_END, encode_osc66_heading, encode_virtual_delete, probe_cell_metrics,
+    FrameImageRef, ImageRegistry, KEYBOARD_ENHANCE_DISABLE, KEYBOARD_ENHANCE_ENABLE, MOUSE_DISABLE,
+    MOUSE_ENABLE, Proto, SGR_RESET, SYNC_BEGIN, SYNC_END, encode_osc66_heading,
+    encode_virtual_delete, probe_cell_metrics,
 };
 use base64::Engine as _;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -61,6 +62,7 @@ pub struct TerminalGuard {
     alt_screen: bool,
     mouse_capture: bool,
     bracketed_paste: bool,
+    keyboard_enhanced: bool,
     cursor_hidden: bool,
     sync_active: bool,
     drop_to_stdout: bool,
@@ -80,6 +82,7 @@ impl TerminalGuard {
             alt_screen: false,
             mouse_capture: false,
             bracketed_paste: false,
+            keyboard_enhanced: false,
             cursor_hidden: false,
             sync_active: false,
             drop_to_stdout: true,
@@ -104,6 +107,9 @@ impl TerminalGuard {
         write_and_flush(&mut out, CURSOR_HIDE).map_err(|e| e.to_string())?;
         guard.cursor_hidden = true;
 
+        write_and_flush(&mut out, KEYBOARD_ENHANCE_ENABLE).map_err(|e| e.to_string())?;
+        guard.keyboard_enhanced = true;
+
         Ok(guard)
     }
 
@@ -114,6 +120,7 @@ impl TerminalGuard {
             alt_screen: false,
             mouse_capture: false,
             bracketed_paste: false,
+            keyboard_enhanced: false,
             cursor_hidden: false,
             sync_active: false,
             drop_to_stdout: false,
@@ -138,6 +145,10 @@ impl TerminalGuard {
         if self.sync_active || self.alt_screen {
             let _ = out.write_all(SYNC_END.as_bytes());
             self.sync_active = false;
+        }
+        if self.keyboard_enhanced {
+            let _ = out.write_all(KEYBOARD_ENHANCE_DISABLE.as_bytes());
+            self.keyboard_enhanced = false;
         }
         let _ = out.write_all(CURSOR_RESET_SHAPE.as_bytes());
         let _ = out.write_all(SGR_RESET.as_bytes());
@@ -174,6 +185,8 @@ impl TerminalGuard {
         self.bracketed_paste = true;
         write_and_flush(out, CURSOR_HIDE).map_err(|e| e.to_string())?;
         self.cursor_hidden = true;
+        write_and_flush(out, KEYBOARD_ENHANCE_ENABLE).map_err(|e| e.to_string())?;
+        self.keyboard_enhanced = true;
         self.refresh_cell_metrics();
         Ok(())
     }
@@ -392,6 +405,7 @@ mod tests {
             alt_screen: true,
             mouse_capture: true,
             bracketed_paste: true,
+            keyboard_enhanced: true,
             cursor_hidden: true,
             sync_active: false,
             drop_to_stdout: false,
@@ -460,6 +474,7 @@ mod tests {
         guard.write_teardown_into(&mut teardown);
         let td = String::from_utf8(teardown).unwrap();
         assert!(td.contains(SYNC_END));
+        assert!(td.contains(KEYBOARD_ENHANCE_DISABLE));
         assert!(td.contains(CURSOR_RESET_SHAPE));
         assert!(td.contains(SGR_RESET));
         assert!(td.contains(BRACKETED_PASTE_DISABLE));

@@ -48,7 +48,7 @@ Keys:
   Ctrl+E                                 Toggle Read and Edit
   Ctrl+/                                 Toggle Edit and Source
   Ctrl+P                                 Open quick open
-  Ctrl+,                                 Open settings
+  Ctrl+, / F2                            Open settings
   Ctrl+S                                 Save current buffer
   Ctrl+Z / Ctrl+Y                        Undo or redo edits (Ctrl+Shift+Z also redoes)
   Ctrl+G                                 Open current file in external editor

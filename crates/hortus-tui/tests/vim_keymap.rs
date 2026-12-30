@@ -1374,6 +1374,57 @@ fn drawer_fences_and_table_navigation_keys_preserve_wysiwyg() {
 }
 
 #[test]
+fn settings_shortcuts_fullwidth_comma_f2_and_vim_ex_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("a.md"), "# Title\n\nhello\n").unwrap();
+    let ws = open_ws(
+        &vault,
+        test_dirs(&tmp),
+        Some(Mode::Edit),
+        Some(Keymap::Vim),
+        Some(Lang::En),
+    );
+    let mut h = WorkspaceHarness::new(ws, 120, 36);
+    h.frame();
+
+    // Ctrl+， (fullwidth comma under IME) opens and closes Settings.
+    h.press(KeyCode::Char('，'), KeyModifiers::CONTROL);
+    assert!(h.ws.settings.open);
+    h.frame();
+    assert!(!h.last_overlay.settings_tabs.is_empty());
+    h.press(KeyCode::Esc, KeyModifiers::empty());
+    assert!(!h.ws.settings.open);
+
+    // F2 toggles Settings.
+    h.frame();
+    assert!(h.last_overlay.settings_tabs.is_empty());
+    h.press(KeyCode::F(2), KeyModifiers::empty());
+    assert!(h.ws.settings.open);
+    h.frame();
+    assert!(!h.last_overlay.settings_tabs.is_empty());
+    h.press(KeyCode::F(2), KeyModifiers::empty());
+    assert!(!h.ws.settings.open);
+
+    // Vim `:set` and `:settings` open Settings.
+    for cmd in ["set", "settings"] {
+        h.frame();
+        h.press(KeyCode::Char(':'), KeyModifiers::empty());
+        h.type_str(cmd);
+        h.press(KeyCode::Enter, KeyModifiers::empty());
+        assert!(h.ws.settings.open, ":{cmd} must open Settings");
+        assert!(h.ws.vim.prompt.is_none());
+        h.frame();
+        assert!(!h.last_overlay.settings_tabs.is_empty());
+        h.press(KeyCode::Esc, KeyModifiers::empty());
+        assert!(!h.ws.settings.open);
+    }
+    h.frame();
+    assert!(h.last_overlay.settings_tabs.is_empty());
+}
+
+#[test]
 fn empty_prompt_backspace_keeps_command_and_search_prompt_open() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("prompt.md");
