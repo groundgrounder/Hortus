@@ -264,3 +264,153 @@ pub fn render() -> bool {
         );
     }
 }
+
+#[test]
+fn tui_cli_dump_frame_supports_workspace_flags_and_masks_api_key() {
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("cache");
+    let vault = tmp.path().join("notes");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+
+    let secret = "sk-cli-secret-mask-test-777888";
+    let key_store = hortus_config::FileApiSecretStore::in_data_dir(&data_dir);
+    hortus_config::ApiSecretStore::save_key(&key_store, "anthropic", secret).unwrap();
+
+    fs::write(
+        vault.join("arch.md"),
+        "---\ntags: [arch]\n---\n# 架构说明\n\n参见 [[guide]]。\n",
+    )
+    .unwrap();
+    fs::write(
+        vault.join("guide.md"),
+        "---\ntags: [guide]\n---\n# 使用说明\n\n正文关键词 search_probe。\n",
+    )
+    .unwrap();
+
+    // Standalone 100x32 banner.
+    let solo_txt = tmp.path().join("solo.txt");
+    let solo_res = Command::new(bin)
+        .env("HORTUS_CONFIG_DIR", &cfg_dir)
+        .env("HORTUS_DATA_DIR", &data_dir)
+        .env("HORTUS_CACHE_DIR", &cache_dir)
+        .args([
+            "tui",
+            vault.join("arch.md").to_str().unwrap(),
+            "--lang",
+            "zh",
+            "--proto",
+            "ascii",
+            "--dump-frame",
+            "100x32",
+            "--out-svg-or-txt",
+            solo_txt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        solo_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&solo_res.stderr)
+    );
+    let solo_out = fs::read_to_string(&solo_txt).unwrap();
+    assert!(
+        solo_out.contains("单文件模式 · 不记录文件夹会话"),
+        "{solo_out}"
+    );
+    assert!(solo_out.contains("打开所在文件夹"), "{solo_out}");
+
+    // Folder with --left-tab, --right-tab, --open-quick-open.
+    let qo_txt = tmp.path().join("qo.txt");
+    let qo_res = Command::new(bin)
+        .env("HORTUS_CONFIG_DIR", &cfg_dir)
+        .env("HORTUS_DATA_DIR", &data_dir)
+        .env("HORTUS_CACHE_DIR", &cache_dir)
+        .args([
+            "tui",
+            vault.to_str().unwrap(),
+            "--lang",
+            "zh",
+            "--proto",
+            "ascii",
+            "--left-tab",
+            "tags",
+            "--right-tab",
+            "outline",
+            "--open-quick-open",
+            ">settings",
+            "--dump-frame",
+            "140x40",
+            "--out-svg-or-txt",
+            qo_txt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        qo_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&qo_res.stderr)
+    );
+    let qo_out = fs::read_to_string(&qo_txt).unwrap();
+    assert!(qo_out.contains("快速打开"), "{qo_out}");
+    assert!(qo_out.contains("打开设置"), "{qo_out}");
+
+    // Folder with --open-settings agent masks saved API key in both txt and svg.
+    for ext in ["txt", "svg"] {
+        let out_file = tmp.path().join(format!("agent.{ext}"));
+        let res = Command::new(bin)
+            .env("HORTUS_CONFIG_DIR", &cfg_dir)
+            .env("HORTUS_DATA_DIR", &data_dir)
+            .env("HORTUS_CACHE_DIR", &cache_dir)
+            .args([
+                "tui",
+                vault.to_str().unwrap(),
+                "--lang",
+                "zh",
+                "--proto",
+                "ascii",
+                "--open-settings",
+                "agent",
+                "--dump-frame",
+                "140x40",
+                "--out-svg-or-txt",
+                out_file.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let content = fs::read_to_string(&out_file).unwrap();
+        assert!(!content.contains(secret), "secret leaked into {ext}!");
+        assert!(
+            content.contains('•'),
+            "expected masked key bullets in {ext}"
+        );
+        for box_ch in ['│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼'] {
+            assert!(
+                !content.contains(box_ch),
+                "unexpected box char {box_ch:?} in {ext}"
+            );
+        }
+    }
+
+    // Help mentions new flags.
+    let help = Command::new(bin).args(["tui", "--help"]).output().unwrap();
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    for flag in [
+        "--left-tab",
+        "--right-tab",
+        "--open-settings",
+        "--open-quick-open",
+    ] {
+        assert!(help_out.contains(flag), "missing {flag} in:\n{help_out}");
+    }
+}

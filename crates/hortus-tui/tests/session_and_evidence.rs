@@ -79,6 +79,7 @@ flowchart LR
         pending_table_space: None,
         content_width: 80,
         diagram_drawer_collapsed: None,
+        osc66_heading_scale: true,
         palette: &CATPPUCCIN_MOCHA,
         rasterizer: &mut raster,
     });
