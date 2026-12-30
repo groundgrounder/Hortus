@@ -75,6 +75,7 @@ pub struct Slot {
     pub visible: bool,
     pub table_cell: Option<(usize, usize, usize)>,
     pub is_pending_space: bool,
+    pub is_cell_pad: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,10 +264,9 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             start_line: 0,
             end_line: line_count.saturating_sub(1),
             source: text.to_owned(),
+            has_closing_fence: false,
         };
-        let drawer_id = DrawerId::Diagram(0);
-        let show_drawer = params.mode == Mode::Edit && params.collapsed_drawer != Some(drawer_id);
-        let vstart = rows.len();
+        let show_drawer = params.mode == Mode::Edit;
         if show_drawer {
             emit_diagram_drawer(
                 &lines,
@@ -274,6 +274,7 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
                 block.end_line,
                 content_width,
                 params.lang,
+                Some(params.cursor.line),
                 &mut line_to_first_vrow,
                 &mut rows,
             );
@@ -292,16 +293,6 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             &mut rows,
             &mut placements,
         );
-        if !show_drawer && rows.len() > vstart {
-            foldables.push(FoldableBlock {
-                id: drawer_id,
-                start_line: block.start_line,
-                end_line: block.end_line,
-                vrow_start: vstart,
-                vrow_end: rows.len() - 1,
-                collapsed: true,
-            });
-        }
         return VisualLayout {
             rows,
             placements,
@@ -311,30 +302,47 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             frontmatter_end: None,
             foldables,
             content_width,
-            active_drawer: show_drawer.then_some(drawer_id),
+            active_drawer: None,
         };
     }
 
-    if let Some(syntax_lang) = params.syntax_lang {
-        let token_spans = scan_code_tokens(text, Some(syntax_lang));
-        let mut line_char_offset = 0usize;
-        for (line_idx, line_text) in lines.iter().enumerate() {
-            line_to_first_vrow[line_idx] = rows.len();
-            let line_chars = line_text.chars().count();
-            wrap_syntax_line(
-                line_idx,
-                line_text,
-                content_width,
-                content_width,
-                0,
-                &token_spans,
-                line_char_offset,
-                line_chars,
-                false,
-                params.mode == Mode::Edit && line_idx == params.cursor.line,
-                &mut rows,
-            );
-            line_char_offset += line_chars + 1;
+    if params.kind == DocumentKind::PlainText {
+        if let Some(syntax_lang) = params.syntax_lang {
+            let token_spans = scan_code_tokens(text, Some(syntax_lang));
+            let mut line_char_offset = 0usize;
+            for (line_idx, line_text) in lines.iter().enumerate() {
+                line_to_first_vrow[line_idx] = rows.len();
+                let line_chars = line_text.chars().count();
+                wrap_syntax_line(
+                    line_idx,
+                    line_text,
+                    content_width,
+                    content_width,
+                    0,
+                    &token_spans,
+                    line_char_offset,
+                    line_chars,
+                    0,
+                    false,
+                    params.mode == Mode::Edit && line_idx == params.cursor.line,
+                    &mut rows,
+                );
+                line_char_offset += line_chars + 1;
+            }
+        } else {
+            for (line_idx, line_text) in lines.iter().enumerate() {
+                line_to_first_vrow[line_idx] = rows.len();
+                wrap_plain_line(
+                    line_idx,
+                    line_text,
+                    content_width,
+                    0,
+                    SpanStyle::default(),
+                    false,
+                    params.mode == Mode::Edit && line_idx == params.cursor.line,
+                    &mut rows,
+                );
+            }
         }
         return VisualLayout {
             rows,
@@ -444,6 +452,24 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             .enumerate()
             .find(|(_, b)| b.start_line == line_idx)
         {
+            if params.mode == Mode::Edit
+                && params.cursor.line == block.start_line
+                && !block.has_closing_fence
+            {
+                line_to_first_vrow[line_idx] = rows.len();
+                wrap_plain_line(
+                    line_idx,
+                    lines[line_idx],
+                    content_width,
+                    0,
+                    SpanStyle::default(),
+                    false,
+                    true,
+                    &mut rows,
+                );
+                line_idx += 1;
+                continue;
+            }
             let drawer_id = DrawerId::Diagram(diag_idx);
             let cursor_in =
                 params.cursor.line >= block.start_line && params.cursor.line <= block.end_line;
@@ -459,6 +485,7 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
                     block.end_line,
                     content_width,
                     params.lang,
+                    Some(params.cursor.line),
                     &mut line_to_first_vrow,
                     &mut rows,
                 );
@@ -550,6 +577,24 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             .iter()
             .find(|c| c.start_line == line_idx)
         {
+            if params.mode == Mode::Edit
+                && params.cursor.line == cblock.start_line
+                && !cblock.has_closing_fence
+            {
+                line_to_first_vrow[line_idx] = rows.len();
+                wrap_plain_line(
+                    line_idx,
+                    lines[line_idx],
+                    content_width,
+                    0,
+                    SpanStyle::default(),
+                    false,
+                    true,
+                    &mut rows,
+                );
+                line_idx += 1;
+                continue;
+            }
             emit_code_surface(
                 cblock,
                 &lines,

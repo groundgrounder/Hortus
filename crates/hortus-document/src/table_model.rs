@@ -63,11 +63,26 @@ pub struct TableBlock {
     pub model: TableEditorModel,
 }
 
-/// Normalizes user input into safe GFM cell source:
+/// Normalizes display/editable user input into safe GFM cell source:
 /// - converts `\r\n`, `\n`, `\r` into `<br>`;
 /// - trims leading/trailing horizontal spaces and tabs;
-/// - escapes only unescaped `|` as `\|` without double-escaping existing `\|`.
+/// - escapes every `\` as `\\` and every `|` as `\|` symmetrically with `unescape_cell_for_display`.
 pub fn escape_cell_for_gfm(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace(['\n', '\r'], "<br>");
+    let trimmed = normalized.trim_matches([' ', '\t']);
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    for ch in trimmed.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '|' => out.push_str(r"\|"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Normalizes already-escaped GFM cell source during serialization without doubling `\\` or `\|`.
+fn normalize_stored_cell_for_gfm(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n").replace(['\n', '\r'], "<br>");
     let trimmed = normalized.trim_matches([' ', '\t']);
     let mut out = String::with_capacity(trimmed.len() + 4);
@@ -708,7 +723,9 @@ impl TableEditorModel {
             .iter()
             .map(|r| {
                 (0..col_count)
-                    .map(|c| escape_cell_for_gfm(r.get(c).map(String::as_str).unwrap_or("")))
+                    .map(|c| {
+                        normalize_stored_cell_for_gfm(r.get(c).map(String::as_str).unwrap_or(""))
+                    })
                     .collect()
             })
             .collect();
@@ -775,8 +792,9 @@ mod tests {
     #[test]
     fn escape_and_unescape_preserve_pipes_backslashes_and_breaks() {
         assert_eq!(escape_cell_for_gfm("  a | b  "), r"a \| b");
-        assert_eq!(escape_cell_for_gfm(r"a \| b"), r"a \| b");
-        assert_eq!(escape_cell_for_gfm(r"a \\| b"), r"a \\\| b");
+        assert_eq!(escape_cell_for_gfm(r"a \| b"), r"a \\\| b");
+        assert_eq!(escape_cell_for_gfm(r"a \\ b"), r"a \\\\ b");
+        assert_eq!(escape_cell_for_gfm(r"a \\| b"), r"a \\\\\| b");
         assert_eq!(
             escape_cell_for_gfm("l1\r\nl2\rl3\nl4"),
             "l1<br>l2<br>l3<br>l4"
@@ -784,14 +802,21 @@ mod tests {
 
         assert_eq!(unescape_cell_for_display(r"a \| b"), "a | b");
         assert_eq!(unescape_cell_for_display(r"a \\ b"), r"a \ b");
+        assert_eq!(unescape_cell_for_display(r"a \\\| b"), r"a \| b");
+        assert_eq!(unescape_cell_for_display(r"a \\\\ b"), r"a \\ b");
         assert_eq!(
             unescape_cell_for_display("a<br>b<BR/>c<br />d"),
             "a\nb\nc\nd"
         );
 
-        let raw = r"左 \| 中<br>右";
+        for sample in [r"a \ b", r"a \\ b", r"a | b", r"a \| b", r"C:\tmp\x|y"] {
+            let escaped = escape_cell_for_gfm(sample);
+            assert_eq!(unescape_cell_for_display(&escaped), sample);
+        }
+
+        let raw = r"左 \| 中 \\ 右<br>末";
         let disp = unescape_cell_for_display(raw);
-        assert_eq!(disp, "左 | 中\n右");
+        assert_eq!(disp, "左 | 中 \\ 右\n末");
         for (disp_off, _) in disp.char_indices() {
             let src_off = display_byte_to_source_byte(raw, disp_off);
             assert_eq!(source_byte_to_display_byte(raw, src_off), disp_off);
@@ -810,7 +835,11 @@ mod tests {
         assert_eq!(model.alignment(2), TableAlign::Right);
 
         assert!(model.set_cell(1, 2, "x|y"));
-        assert!(!model.set_cell(1, 2, r"x\|y"));
+        assert!(!model.set_cell(1, 2, "x|y"));
+        assert!(model.set_cell(1, 2, r"x\|y"));
+        assert_eq!(model.display_cell(1, 2), r"x\|y");
+        assert!(model.set_cell(1, 2, "x|y"));
+        assert_eq!(model.cell(1, 2), r"x\|y");
         let next = model.insert_row_below(1, 2).expect("append row");
         assert_eq!(next, (2, 2));
         assert!(model.set_cell(2, 0, "香蕉"));

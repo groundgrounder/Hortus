@@ -9,7 +9,7 @@ pub struct Heading {
     pub start: usize,
 }
 
-pub(crate) fn parse(text: &str) -> Vec<Heading> {
+pub fn parse(text: &str) -> Vec<Heading> {
     // 注释会把标题语义拆成多段；结构仍以解析器的一整个标题为准。
     let front = markdown::body_start(text);
     let options = Options::ENABLE_STRIKETHROUGH

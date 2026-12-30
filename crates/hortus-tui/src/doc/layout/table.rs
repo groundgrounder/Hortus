@@ -18,6 +18,7 @@ use unicode_segmentation::UnicodeSegmentation;
 struct WrappedCellLine {
     text: String,
     width: usize,
+    disp_byte_start: usize,
     graphemes: Vec<(usize, usize, usize)>, // (disp_byte_start, disp_byte_end, width)
 }
 
@@ -28,15 +29,18 @@ fn wrap_cell_text(disp: &str, max_width: usize) -> Vec<WrappedCellLine> {
     let segments: Vec<&str> = disp.split('\n').collect();
     for (seg_idx, seg) in segments.iter().enumerate() {
         let (mut cur_text, mut cur_w, mut cur_g) = (String::new(), 0usize, Vec::new());
+        let mut line_start_b = disp_byte;
         for (rel_b, g) in seg.grapheme_indices(true) {
             let w = grapheme_width(g);
             if cur_w > 0 && cur_w + w > max_width {
                 out.push(WrappedCellLine {
                     text: std::mem::take(&mut cur_text),
                     width: cur_w,
+                    disp_byte_start: line_start_b,
                     graphemes: std::mem::take(&mut cur_g),
                 });
                 cur_w = 0;
+                line_start_b = disp_byte + rel_b;
             }
             let abs_b = disp_byte + rel_b;
             cur_g.push((abs_b, abs_b + g.len(), w));
@@ -46,6 +50,7 @@ fn wrap_cell_text(disp: &str, max_width: usize) -> Vec<WrappedCellLine> {
         out.push(WrappedCellLine {
             text: cur_text,
             width: cur_w,
+            disp_byte_start: line_start_b,
             graphemes: cur_g,
         });
         disp_byte += seg.len() + usize::from(seg_idx + 1 < segments.len());
@@ -54,6 +59,7 @@ fn wrap_cell_text(disp: &str, max_width: usize) -> Vec<WrappedCellLine> {
         out.push(WrappedCellLine {
             text: String::new(),
             width: 0,
+            disp_byte_start: 0,
             graphemes: Vec::new(),
         });
     }
@@ -235,10 +241,26 @@ pub(super) fn emit_booktabs_table(
                     TableAlign::Center => (pad_total / 2, pad_total - pad_total / 2),
                     TableAlign::Right => (pad_total, 0),
                 };
+                let cell_base_byte = cell_starts[c].unwrap_or(src_text.len());
+                let raw = &raw_cells[r][c];
+                let (lead_p, _trail_p, raw_disp_len) = pending_counts[r][c];
+                let cell_end_byte = cell_base_byte + raw.len();
+                if pad_l > 0 {
+                    slots.push(Slot {
+                        source_line: src_line,
+                        byte_start: cell_base_byte,
+                        byte_end: cell_base_byte,
+                        col: col_x,
+                        width: pad_l,
+                        visible: true,
+                        table_cell: Some(cell_id),
+                        is_pending_space: false,
+                        is_cell_pad: true,
+                    });
+                }
                 push_pad(&mut spans, cell_style, pad_l);
                 col_x += pad_l;
                 let text_start_x = col_x;
-                let cell_base_byte = cell_starts[c].unwrap_or(src_text.len());
                 if let Some(wl) = wl {
                     if !wl.text.is_empty() {
                         spans.push(StyledSpan {
@@ -248,8 +270,6 @@ pub(super) fn emit_booktabs_table(
                             inline_image_idx: None,
                         });
                     }
-                    let raw = &raw_cells[r][c];
-                    let (lead_p, _trail_p, raw_disp_len) = pending_counts[r][c];
                     for &(db_s, db_e, gw) in &wl.graphemes {
                         let is_lead = db_s < lead_p;
                         let is_trail = db_s >= lead_p + raw_disp_len;
@@ -257,8 +277,7 @@ pub(super) fn emit_booktabs_table(
                         let (byte_start, byte_end) = if is_lead {
                             (cell_base_byte, cell_base_byte)
                         } else if is_trail {
-                            let end_b = cell_base_byte + raw.len();
-                            (end_b, end_b)
+                            (cell_end_byte, cell_end_byte)
                         } else {
                             let rel_s = (db_s - lead_p).min(raw_disp_len);
                             let rel_e = (db_e - lead_p).min(raw_disp_len);
@@ -276,21 +295,41 @@ pub(super) fn emit_booktabs_table(
                             visible: true,
                             table_cell: Some(cell_id),
                             is_pending_space,
+                            is_cell_pad: false,
                         });
                         col_x += gw;
                     }
-                    if wl.graphemes.is_empty() && sub == 0 {
+                    if wl.graphemes.is_empty() {
+                        let rel_b = wl
+                            .disp_byte_start
+                            .saturating_sub(lead_p)
+                            .min(raw_disp_len);
+                        let src_b = cell_base_byte + display_byte_to_source_byte(raw, rel_b);
                         slots.push(Slot {
                             source_line: src_line,
-                            byte_start: cell_base_byte,
-                            byte_end: cell_base_byte,
+                            byte_start: src_b,
+                            byte_end: src_b,
                             col: text_start_x,
                             width: 0,
                             visible: true,
                             table_cell: Some(cell_id),
                             is_pending_space: false,
+                            is_cell_pad: false,
                         });
                     }
+                }
+                if pad_r > 0 {
+                    slots.push(Slot {
+                        source_line: src_line,
+                        byte_start: cell_end_byte,
+                        byte_end: cell_end_byte,
+                        col: col_x,
+                        width: pad_r,
+                        visible: true,
+                        table_cell: Some(cell_id),
+                        is_pending_space: false,
+                        is_cell_pad: true,
+                    });
                 }
                 push_pad(&mut spans, cell_style, pad_r);
                 col_x += pad_r;

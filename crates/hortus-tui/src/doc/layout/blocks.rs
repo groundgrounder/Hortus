@@ -116,17 +116,44 @@ pub(super) fn emit_code_surface(
             visible: true,
             table_cell: None,
             is_pending_space: false,
+            is_cell_pad: false,
         });
         rows.push(row);
     } else {
-        let token_spans = scan_code_tokens(&body_lines.join("\n"), lang_opt);
+        let open_line = lines.get(cblock.start_line).copied().unwrap_or("");
+        let open_indent_len = open_line.bytes().take_while(|&b| b == b' ').count();
+        let body_indent = if (1..=3).contains(&open_indent_len)
+            && body_lines
+                .iter()
+                .all(|l| l.is_empty() || l.starts_with(&open_line[..open_indent_len]))
+        {
+            &open_line[..open_indent_len]
+        } else {
+            ""
+        };
+        let stripped_lines: Vec<&str> = if body_indent.is_empty() {
+            body_lines.to_vec()
+        } else {
+            body_lines
+                .iter()
+                .map(|l| l.strip_prefix(body_indent).unwrap_or(l))
+                .collect()
+        };
+        let token_spans = scan_code_tokens(&stripped_lines.join("\n"), lang_opt);
         let right_pad = code_surface_tag_reserve(content_width, lang_opt);
         let first_wrap_w = content_width.saturating_sub(indent_cols + right_pad).max(4);
         let body_wrap_w = content_width.saturating_sub(indent_cols + 1).max(4);
         let mut line_char_offset = 0usize;
         let mut emitted_lang = false;
-        for (rel_idx, body_line) in body_lines.iter().enumerate() {
+        for (rel_idx, (raw_line, body_line)) in
+            body_lines.iter().zip(stripped_lines.iter()).enumerate()
+        {
             let l = body_start + rel_idx;
+            let byte_bias = if !body_indent.is_empty() && raw_line.starts_with(body_indent) {
+                body_indent.len()
+            } else {
+                0
+            };
             line_to_first_vrow[l] = rows.len();
             let line_chars = body_line.chars().count();
             let before = rows.len();
@@ -144,6 +171,7 @@ pub(super) fn emit_code_surface(
                 &token_spans,
                 line_char_offset,
                 line_chars,
+                byte_bias,
                 true,
                 false,
                 rows,
@@ -167,12 +195,14 @@ pub(super) fn emit_code_surface(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_diagram_drawer(
     lines: &[&str],
     start_line: usize,
     end_line: usize,
     content_width: usize,
     lang: Lang,
+    cursor_line: Option<usize>,
     line_to_first_vrow: &mut [usize],
     rows: &mut Vec<VisualRow>,
 ) {
@@ -204,7 +234,7 @@ pub(super) fn emit_diagram_drawer(
             1,
             style,
             true,
-            false,
+            cursor_line == Some(l),
             rows,
         );
     }

@@ -99,6 +99,7 @@ pub(super) fn wrap_plain_line(
             visible: true,
             table_cell: None,
             is_pending_space: false,
+            is_cell_pad: false,
         });
         col += w;
     }
@@ -124,6 +125,7 @@ pub(super) fn wrap_syntax_line(
     token_spans: &[SyntaxSpan],
     line_char_offset: usize,
     line_char_len: usize,
+    byte_bias: usize,
     is_code_block: bool,
     in_active_line: bool,
     rows: &mut Vec<VisualRow>,
@@ -168,13 +170,14 @@ pub(super) fn wrap_syntax_line(
         push_styled(&mut spans, g, style, w, None);
         slots.push(Slot {
             source_line: line_idx,
-            byte_start: b_start,
-            byte_end: b_start + g.len(),
+            byte_start: byte_bias + b_start,
+            byte_end: byte_bias + b_start + g.len(),
             col,
             width: w,
             visible: true,
             table_cell: None,
             is_pending_space: false,
+            is_cell_pad: false,
         });
         col += w;
         cur_char += g.chars().count();
@@ -380,6 +383,7 @@ pub(super) fn layout_markdown_line(
                 visible: true,
                 table_cell: None,
                 is_pending_space: false,
+                is_cell_pad: false,
             });
             col += disp_width;
             skip_until = *m_end;
@@ -395,6 +399,7 @@ pub(super) fn layout_markdown_line(
                 visible: false,
                 table_cell: None,
                 is_pending_space: false,
+                is_cell_pad: false,
             });
             continue;
         }
@@ -414,6 +419,7 @@ pub(super) fn layout_markdown_line(
             visible: true,
             table_cell: None,
             is_pending_space: false,
+            is_cell_pad: false,
         });
         col += w;
     }
@@ -443,6 +449,7 @@ pub(super) fn build_plain_slots(line_idx: usize, line_text: &str, start_byte: us
                 visible: false,
                 table_cell: None,
                 is_pending_space: false,
+                is_cell_pad: false,
             });
         } else {
             let w = grapheme_width(g);
@@ -455,6 +462,7 @@ pub(super) fn build_plain_slots(line_idx: usize, line_text: &str, start_byte: us
                 visible: true,
                 table_cell: None,
                 is_pending_space: false,
+                is_cell_pad: false,
             });
             col += w;
         }

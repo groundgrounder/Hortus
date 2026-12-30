@@ -29,6 +29,7 @@ pub struct DiagramBlockInfo {
     pub start_line: usize,
     pub end_line: usize,
     pub source: String,
+    pub has_closing_fence: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -73,7 +74,7 @@ impl ScannedBlocks {
         #[cfg(test)]
         SCAN_COUNT.with(|c| c.set(c.get() + 1));
         let frontmatter_end = detect_frontmatter_end(lines);
-        let diagrams = detect_diagrams(text, line_starts);
+        let diagrams = detect_diagrams(text, lines, line_starts);
         let (display_math, inline_math) = detect_math(text, line_starts);
         let code_blocks = detect_code_blocks(lines, frontmatter_end, &diagrams, &display_math);
         Self {
@@ -121,13 +122,57 @@ pub fn detect_frontmatter_end(lines: &[&str]) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
-fn detect_diagrams(text: &str, line_starts: &[usize]) -> Vec<DiagramBlockInfo> {
+fn parse_fence_opener_prefix(line: &str) -> Option<(char, usize)> {
+    let raw = line.trim_end_matches('\r');
+    let indent = raw.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let trimmed = &raw[indent..];
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let width = 3 + rest.bytes().take_while(|&b| b == b'`').count();
+        if rest[width - 3..].contains('`') {
+            None
+        } else {
+            Some(('`', width))
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~~~") {
+        let width = 3 + rest.bytes().take_while(|&b| b == b'~').count();
+        Some(('~', width))
+    } else {
+        None
+    }
+}
+
+fn is_closing_fence_line(sym: char, width: usize, candidate: &str) -> bool {
+    let c_raw = candidate.trim_end_matches('\r');
+    let ci = c_raw.bytes().take_while(|&b| b == b' ').count();
+    if ci > 3 {
+        return false;
+    }
+    let ct = &c_raw[ci..];
+    let count = ct.bytes().take_while(|&b| b == sym as u8).count();
+    count >= width && ct[count..].trim().is_empty()
+}
+
+fn detect_diagrams(text: &str, lines: &[&str], line_starts: &[usize]) -> Vec<DiagramBlockInfo> {
     mermaid_blocks(text)
         .into_iter()
-        .map(|block| DiagramBlockInfo {
-            start_line: byte_to_line(line_starts, block.fence_range.start),
-            end_line: byte_to_line(line_starts, block.fence_range.end.saturating_sub(1)),
-            source: block.source.into_owned(),
+        .map(|block| {
+            let start_line = byte_to_line(line_starts, block.fence_range.start);
+            let end_line = byte_to_line(line_starts, block.fence_range.end.saturating_sub(1));
+            let has_closing_fence = end_line > start_line
+                && lines
+                    .get(start_line)
+                    .and_then(|l| parse_fence_opener_prefix(l))
+                    .zip(lines.get(end_line))
+                    .is_some_and(|((sym, width), end_l)| is_closing_fence_line(sym, width, end_l));
+            DiagramBlockInfo {
+                start_line,
+                end_line,
+                source: block.source.into_owned(),
+                has_closing_fence,
+            }
         })
         .collect()
 }
@@ -182,48 +227,24 @@ fn detect_code_blocks(
         }
         let line_raw = lines[i].trim_end_matches('\r');
         let indent = line_raw.bytes().take_while(|&b| b == b' ').count();
-        let fence_info = if indent <= 3 {
+        let fence_info = parse_fence_opener_prefix(line_raw).map(|(sym, width)| {
             let trimmed = &line_raw[indent..];
-            if let Some(rest) = trimmed.strip_prefix("```") {
-                let backticks = 3 + rest.bytes().take_while(|&b| b == b'`').count();
-                if rest[backticks - 3..].contains('`') {
-                    None
-                } else {
-                    Some((
-                        '`',
-                        backticks,
-                        extract_fence_language(trimmed).unwrap_or_default(),
-                    ))
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("~~~") {
-                let tildes = 3 + rest.bytes().take_while(|&b| b == b'~').count();
-                Some((
-                    '~',
-                    tildes,
-                    extract_fence_language(trimmed).unwrap_or_default(),
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+            (
+                sym,
+                width,
+                extract_fence_language(trimmed).unwrap_or_default(),
+            )
+        });
         if let Some((sym, width, lang)) = fence_info
             && !lang.eq_ignore_ascii_case("mermaid")
         {
             let mut end = lines.len().saturating_sub(1);
             let mut has_closing_fence = false;
             for (j, cand) in lines.iter().enumerate().skip(i + 1) {
-                let c_raw = cand.trim_end_matches('\r');
-                let ci = c_raw.bytes().take_while(|&b| b == b' ').count();
-                if ci <= 3 {
-                    let ct = &c_raw[ci..];
-                    let count = ct.bytes().take_while(|&b| b == sym as u8).count();
-                    if count >= width && ct[count..].trim().is_empty() {
-                        end = j;
-                        has_closing_fence = true;
-                        break;
-                    }
+                if is_closing_fence_line(sym, width, cand) {
+                    end = j;
+                    has_closing_fence = true;
+                    break;
                 }
             }
             result.push(CodeBlockInfo {

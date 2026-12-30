@@ -78,7 +78,7 @@ impl ParsedDoc {
     ) -> Self {
         let (line_starts, line_u16_starts, total_u16_len) = compute_line_starts(&text);
         let lines = slice_lines(&text, &line_starts);
-        let scanned = if mode != Mode::Source && kind != DocumentKind::Mermaid {
+        let scanned = if mode != Mode::Source && kind == DocumentKind::Markdown {
             ScannedBlocks::scan_with_starts(&text, &lines, &line_starts)
         } else {
             ScannedBlocks::default()
@@ -130,6 +130,56 @@ impl ParsedDoc {
             .find(|t| line >= t.start_line && line <= t.end_line)
     }
 
+    pub fn is_editable_unclosed_opener(&self, line: usize) -> bool {
+        self.scanned
+            .code_blocks
+            .iter()
+            .any(|c| c.start_line == line && !c.has_closing_fence)
+            || self
+                .scanned
+                .diagrams
+                .iter()
+                .any(|d| d.start_line == line && !d.has_closing_fence)
+    }
+
+    pub fn code_body_indent_len(&self, line: usize) -> usize {
+        let Some(c) = self
+            .scanned
+            .code_blocks
+            .iter()
+            .find(|c| line > c.start_line && line <= c.end_line)
+        else {
+            return 0;
+        };
+        if c.has_closing_fence && line >= c.end_line {
+            return 0;
+        }
+        let open_line = self.line_str(c.start_line);
+        let indent_len = open_line.bytes().take_while(|&b| b == b' ').count();
+        if indent_len == 0 || indent_len > 3 {
+            return 0;
+        }
+        let open_indent = &open_line[..indent_len];
+        let body_start = c.start_line + 1;
+        let body_end_excl = if c.has_closing_fence {
+            c.end_line
+        } else {
+            (c.end_line + 1).min(self.line_starts.len())
+        };
+        if body_start >= body_end_excl {
+            return 0;
+        }
+        let all_indented = (body_start..body_end_excl).all(|l| {
+            let s = self.line_str(l);
+            s.is_empty() || s.starts_with(open_indent)
+        });
+        if all_indented && !self.line_str(line).is_empty() {
+            indent_len
+        } else {
+            0
+        }
+    }
+
     /// Computes the cursor jump target when stepping onto a hidden code fence in `Edit` mode.
     pub fn hidden_fence_skip_target(&self, line: usize, dir: isize) -> Option<SourcePos> {
         let LineRole::HiddenCodeFence {
@@ -139,6 +189,9 @@ impl ParsedDoc {
         else {
             return None;
         };
+        if line == block_start && self.is_editable_unclosed_opener(line) {
+            return None;
+        }
         let is_empty = self.line_role(block_end)
             == LineRole::CodeBody {
                 block_start,
@@ -161,9 +214,10 @@ impl ParsedDoc {
         }
         if line == block_start {
             if dir >= 0 {
+                let target_line = (block_start + 1).min(last_line);
                 return Some(SourcePos {
-                    line: (block_start + 1).min(last_line),
-                    byte_col: 0,
+                    line: target_line,
+                    byte_col: self.code_body_indent_len(target_line),
                 });
             }
             return (block_start > 0).then(|| SourcePos {
@@ -265,18 +319,29 @@ fn build_line_roles(
             };
         }
     }
+    if let Some(fm_end) = scanned.frontmatter_end {
+        mark_drawer_roles(&mut roles, 0, fm_end, true);
+    }
     for d in &scanned.diagrams {
-        mark_drawer_roles(&mut roles, d.start_line, d.end_line);
+        mark_drawer_roles(&mut roles, d.start_line, d.end_line, d.has_closing_fence);
     }
     for m in &scanned.display_math {
-        mark_drawer_roles(&mut roles, m.start_line, m.end_line);
+        mark_drawer_roles(&mut roles, m.start_line, m.end_line, true);
     }
     roles
 }
 
-fn mark_drawer_roles(roles: &mut [LineRole], start_line: usize, end_line: usize) {
+fn mark_drawer_roles(
+    roles: &mut [LineRole],
+    start_line: usize,
+    end_line: usize,
+    has_closing_fence: bool,
+) {
     let line_count = roles.len();
     if start_line >= line_count {
+        return;
+    }
+    if start_line == end_line {
         return;
     }
     let last = end_line.min(line_count - 1);
@@ -284,7 +349,7 @@ fn mark_drawer_roles(roles: &mut [LineRole], start_line: usize, end_line: usize)
         if *slot != LineRole::Editable {
             continue;
         }
-        *slot = if line == start_line || line == end_line {
+        *slot = if line == start_line || (has_closing_fence && line == end_line) {
             LineRole::DrawerFence {
                 block_start: start_line,
                 block_end: end_line,

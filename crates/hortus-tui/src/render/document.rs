@@ -112,7 +112,11 @@ pub(super) fn render_document_stream(
         });
     }
 
-    if session.mode != Mode::Read {
+    let in_collapsed_drawer = layout
+        .foldables
+        .iter()
+        .any(|f| f.collapsed && session.cursor.line >= f.start_line && session.cursor.line <= f.end_line);
+    if session.mode != Mode::Read && !in_collapsed_drawer {
         let cv = layout.cursor_visual_pos(
             session.cursor,
             session.cursor_affinity,
@@ -452,7 +456,7 @@ fn apply_selection_highlight(
             let start_key = (start.line, start.byte_col);
             let end_key = (end.line, end.byte_col);
             for slot in &row.slots {
-                if !slot.visible || slot.width == 0 {
+                if !slot.visible || slot.is_cell_pad || slot.width == 0 {
                     continue;
                 }
                 let key = (slot.source_line, slot.byte_start);

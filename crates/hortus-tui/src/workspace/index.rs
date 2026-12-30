@@ -7,7 +7,7 @@
 use crate::doc::utf16_to_source_pos;
 use crate::i18n::{Key, tr};
 use crate::workspace::{LeftTab, TabKind, Workspace, WorkspaceScope};
-use hortus_document::{Document, DocumentKind};
+use hortus_document::DocumentKind;
 use hortus_links::{KnowledgeIndex, LinkResolution};
 use hortus_search::SearchIndex;
 use hortus_vault::note::Format;
@@ -312,10 +312,8 @@ fn extract_toml_outline(text: &str) -> Vec<OutlineItem> {
 fn find_heading_line(text: &str, wanted: &str) -> Option<usize> {
     let needle = wanted.trim().to_lowercase();
     let (byte_starts, u16_starts, _) = crate::doc::cache::compute_line_starts(text);
-    let mut doc = Document::new(text);
-    doc.outline_kind(DocumentKind::Markdown)
-        .ok()?
-        .iter()
+    hortus_document::outline::parse(text)
+        .into_iter()
         .find(|h| h.title.to_lowercase() == needle)
         .map(|h| {
             crate::doc::cache::utf16_to_source_pos_with_starts(

@@ -5,6 +5,7 @@
 //! Document session lifecycle, folder/standalone modes, cursor navigation, and atomic save.
 
 use crate::doc::cache::{ParsedDoc, outline_items_from_headings};
+use crate::doc::staging::{choose_same_volume_staging, read_document};
 use crate::doc::undo::{UndoGroupKind, UndoSnapshot, UndoStack};
 use crate::doc::{
     DrawerId, Mode, PendingTableSpace, SaveError, SessionScope, SourcePos, WrapAffinity,
@@ -18,7 +19,6 @@ use hortus_vault::note::{
 };
 use hortus_vault::{FileKind, file_kind, standalone_file_kind};
 use std::cell::RefCell;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -481,10 +481,17 @@ impl DocSession {
             return;
         }
         let line = self.cursor.line.min(parsed.line_starts.len() - 1);
-        self.cursor = SourcePos {
-            line,
-            byte_col: snap_to_grapheme_boundary(parsed.line_str(line), self.cursor.byte_col),
+        let role = parsed.line_role(line);
+        let byte_col = if matches!(
+            role,
+            crate::doc::cache::LineRole::CodeBody { is_empty: true, .. }
+        ) {
+            0
+        } else {
+            let indent = parsed.code_body_indent_len(line);
+            snap_to_grapheme_boundary(parsed.line_str(line), self.cursor.byte_col.max(indent))
         };
+        self.cursor = SourcePos { line, byte_col };
     }
 
     pub fn move_left(&mut self) {
@@ -533,18 +540,60 @@ impl DocSession {
         self.active_table_cell = None;
         self.pending_table_space = None;
         let parsed = self.parsed();
-        if let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, -1) {
+        if let crate::doc::cache::LineRole::CodeBody {
+            block_start,
+            block_end,
+            is_empty: true,
+        } = parsed.line_role(self.cursor.line)
+        {
+            if block_start > 0 {
+                let prev = block_start - 1;
+                self.cursor = parsed.hidden_fence_skip_target(prev, -1).unwrap_or_else(|| {
+                    let prev_col = if matches!(
+                        parsed.line_role(prev),
+                        crate::doc::cache::LineRole::CodeBody { is_empty: true, .. }
+                    ) {
+                        0
+                    } else {
+                        parsed.line_str(prev).len()
+                    };
+                    SourcePos {
+                        line: prev,
+                        byte_col: prev_col,
+                    }
+                });
+            } else {
+                self.cursor = SourcePos {
+                    line: block_end.min(parsed.line_starts.len().saturating_sub(1)),
+                    byte_col: 0,
+                };
+            }
+            self.preferred_col = None;
+            return;
+        }
+        if !parsed.is_editable_unclosed_opener(self.cursor.line)
+            && let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, -1)
+        {
             self.cursor = target;
             self.preferred_col = None;
             return;
         }
         let line_text = parsed.line_str(self.cursor.line);
-        if self.cursor.byte_col > 0 {
-            self.cursor.byte_col = prev_grapheme_boundary(line_text, self.cursor.byte_col);
+        let min_col = parsed.code_body_indent_len(self.cursor.line);
+        if self.cursor.byte_col > min_col {
+            self.cursor.byte_col = prev_grapheme_boundary(line_text, self.cursor.byte_col).max(min_col);
         } else if self.cursor.line > 0 {
             let prev = self.cursor.line - 1;
             if let Some(target) = parsed.hidden_fence_skip_target(prev, -1) {
                 self.cursor = target;
+            } else if matches!(
+                parsed.line_role(prev),
+                crate::doc::cache::LineRole::CodeBody { is_empty: true, .. }
+            ) {
+                self.cursor = SourcePos {
+                    line: prev,
+                    byte_col: 0,
+                };
             } else if !parsed.line_role(prev).is_hidden_code_fence() {
                 self.cursor = SourcePos {
                     line: prev,
@@ -599,7 +648,30 @@ impl DocSession {
         self.active_table_cell = None;
         self.pending_table_space = None;
         let parsed = self.parsed();
-        if let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, 1) {
+        if let crate::doc::cache::LineRole::CodeBody {
+            block_end,
+            is_empty: true,
+            ..
+        } = parsed.line_role(self.cursor.line)
+        {
+            if block_end + 1 < parsed.line_starts.len() {
+                let next = block_end + 1;
+                self.cursor = parsed.hidden_fence_skip_target(next, 1).unwrap_or(SourcePos {
+                    line: next,
+                    byte_col: parsed.code_body_indent_len(next),
+                });
+            } else {
+                self.cursor = SourcePos {
+                    line: block_end.min(parsed.line_starts.len().saturating_sub(1)),
+                    byte_col: 0,
+                };
+            }
+            self.preferred_col = None;
+            return;
+        }
+        if !parsed.is_editable_unclosed_opener(self.cursor.line)
+            && let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, 1)
+        {
             self.cursor = target;
             self.preferred_col = None;
             return;
@@ -614,7 +686,7 @@ impl DocSession {
             } else if !parsed.line_role(next).is_hidden_code_fence() {
                 self.cursor = SourcePos {
                     line: next,
-                    byte_col: 0,
+                    byte_col: parsed.code_body_indent_len(next),
                 };
             }
         }
@@ -633,10 +705,17 @@ impl DocSession {
         }
         self.active_table_cell = None;
         let parsed = self.parsed();
-        if let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, 1) {
+        if matches!(
+            parsed.line_role(self.cursor.line),
+            crate::doc::cache::LineRole::CodeBody { is_empty: true, .. }
+        ) {
+            self.cursor.byte_col = 0;
+        } else if !parsed.is_editable_unclosed_opener(self.cursor.line)
+            && let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, 1)
+        {
             self.cursor = target;
         } else {
-            self.cursor.byte_col = 0;
+            self.cursor.byte_col = parsed.code_body_indent_len(self.cursor.line);
         }
         self.preferred_col = None;
     }
@@ -653,7 +732,14 @@ impl DocSession {
         }
         self.active_table_cell = None;
         let parsed = self.parsed();
-        if let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, -1) {
+        if matches!(
+            parsed.line_role(self.cursor.line),
+            crate::doc::cache::LineRole::CodeBody { is_empty: true, .. }
+        ) {
+            self.cursor.byte_col = 0;
+        } else if !parsed.is_editable_unclosed_opener(self.cursor.line)
+            && let Some(target) = parsed.hidden_fence_skip_target(self.cursor.line, -1)
+        {
             self.cursor = target;
         } else {
             self.cursor.byte_col = parsed.line_str(self.cursor.line).len();
@@ -709,81 +795,4 @@ impl DocSession {
         let char_col = line_text[..clamped].chars().count();
         (self.cursor.line + 1, char_col + 1)
     }
-}
-
-struct StagingGuard {
-    dir: PathBuf,
-    _tempdir: Option<tempfile::TempDir>,
-}
-
-fn choose_same_volume_staging(target: &Path, vault_root: Option<&Path>) -> Option<StagingGuard> {
-    let parent = target.parent()?;
-    let vault_canon = vault_root.and_then(|r| fs::canonicalize(r).ok());
-    let mut candidates = vec![std::env::temp_dir()];
-    if let Some(dir) = std::env::var_os("HORTUS_CACHE_DIR").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(dir).join("staging"));
-    }
-    if let Some(home) = std::env::home_dir() {
-        if cfg!(target_os = "macos") {
-            candidates.push(home.join("Library/Caches/Hortus/staging"));
-        } else {
-            let xdg = std::env::var_os("XDG_CACHE_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".cache"));
-            candidates.push(xdg.join("hortus/staging"));
-        }
-    }
-
-    for candidate in candidates {
-        let existed = candidate.exists();
-        if !existed && fs::create_dir_all(&candidate).is_err() {
-            continue;
-        }
-        let Ok(canon) = fs::canonicalize(&candidate) else {
-            if !existed {
-                let _ = fs::remove_dir_all(&candidate);
-            }
-            continue;
-        };
-        let inside_vault = vault_canon
-            .as_ref()
-            .is_some_and(|root| canon.starts_with(root));
-        if inside_vault || !same_filesystem(parent, &canon) {
-            if !existed {
-                let _ = fs::remove_dir_all(&candidate);
-            }
-            continue;
-        }
-        if let Ok(td) = tempfile::Builder::new()
-            .prefix("hortus-tui-stage-")
-            .tempdir_in(&canon)
-        {
-            return Some(StagingGuard {
-                dir: td.path().to_path_buf(),
-                _tempdir: Some(td),
-            });
-        }
-    }
-    None
-}
-
-fn same_filesystem(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        matches!((fs::metadata(a), fs::metadata(b)), (Ok(ma), Ok(mb)) if ma.dev() == mb.dev())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (a, b);
-        true
-    }
-}
-
-fn read_document(path: &Path) -> io::Result<(Document, Format, Option<DiskVersion>)> {
-    let bytes = fs::read(path)?;
-    let baseline = Some(DiskVersion::new(bytes.clone()));
-    let (format, text, _) = Format::decode(&bytes);
-    Ok((Document::new(&text), format, baseline))
 }

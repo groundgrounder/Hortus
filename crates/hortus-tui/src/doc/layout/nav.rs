@@ -53,6 +53,7 @@ impl VisualLayout {
 
         let mut best_exact: Option<VisualPos> = None;
         let mut best_prefix: Option<(usize, VisualPos)> = None;
+        let mut first_slot: Option<(usize, VisualPos)> = None;
         let mut last_line_row: Option<(usize, usize)> = None;
 
         for (vrow, row) in self.rows.iter().enumerate() {
@@ -60,8 +61,13 @@ impl VisualLayout {
                 last_line_row = Some((vrow, row.total_width));
             }
             for slot in &row.slots {
-                if slot.source_line != line {
+                if slot.source_line != line || slot.is_cell_pad {
                     continue;
+                }
+                if slot.visible
+                    && first_slot.is_none_or(|(b, _)| slot.byte_start < b)
+                {
+                    first_slot = Some((slot.byte_start, VisualPos { vrow, col: slot.col }));
                 }
                 if slot.visible && slot.byte_start == pos.byte_col {
                     return VisualPos {
@@ -93,6 +99,11 @@ impl VisualLayout {
         }
         if let Some((_, prefix_pos)) = best_prefix {
             return prefix_pos;
+        }
+        if let Some((first_b, first_pos)) = first_slot
+            && pos.byte_col < first_b
+        {
+            return first_pos;
         }
         if let Some((vrow, width)) = last_line_row {
             return VisualPos { vrow, col: width };
@@ -132,7 +143,7 @@ impl VisualLayout {
 
             for (vrow, row) in self.rows.iter().enumerate() {
                 for slot in &row.slots {
-                    if !slot.visible || slot.table_cell != Some(target_cell) {
+                    if !slot.visible || slot.is_cell_pad || slot.table_cell != Some(target_cell) {
                         continue;
                     }
                     matched_any = true;
@@ -378,21 +389,22 @@ impl VisualLayout {
         delta: isize,
         preferred_col: &mut Option<usize>,
     ) -> SourcePos {
-        let mut affinity = WrapAffinity::Downstream;
-        self.move_vertical_with_affinity(cursor, &mut affinity, delta, preferred_col)
+        let (pos, _, _) =
+            self.move_vertical_target(cursor, WrapAffinity::Downstream, delta, preferred_col);
+        pos
     }
 
-    pub fn move_vertical_with_affinity(
+    pub fn move_vertical_target(
         &self,
         cursor: SourcePos,
-        affinity: &mut WrapAffinity,
+        affinity: WrapAffinity,
         delta: isize,
         preferred_col: &mut Option<usize>,
-    ) -> SourcePos {
+    ) -> (SourcePos, WrapAffinity, Option<(usize, usize, usize)>) {
         if self.rows.is_empty() || delta == 0 {
-            return cursor;
+            return (cursor, affinity, None);
         }
-        let cur = self.source_to_visual_with_affinity(cursor, *affinity);
+        let cur = self.source_to_visual_with_affinity(cursor, affinity);
         let target_col = *preferred_col.get_or_insert(cur.col);
 
         let cur_collapsed = self
@@ -400,7 +412,7 @@ impl VisualLayout {
             .iter()
             .find(|b| b.collapsed && cursor.line >= b.start_line && cursor.line <= b.end_line);
 
-        let eval_vrow = |vrow: usize| -> Option<(SourcePos, WrapAffinity)> {
+        let eval_vrow = |vrow: usize| -> Option<(SourcePos, WrapAffinity, Option<(usize, usize, usize)>)> {
             let row = self.rows.get(vrow)?;
             if !self.is_navigable_row(row) {
                 return None;
@@ -421,12 +433,15 @@ impl VisualLayout {
                         byte_col: 0,
                     },
                     WrapAffinity::Downstream,
+                    None,
                 ));
             }
-            self.visual_to_source_with_affinity(VisualPos {
+            let vpos = VisualPos {
                 vrow,
                 col: target_col,
-            })
+            };
+            let (pos, next_aff) = self.visual_to_source_with_affinity(vpos)?;
+            Some((pos, next_aff, self.visual_to_table_cell(vpos)))
         };
 
         let found = if delta > 0 {
@@ -450,12 +465,12 @@ impl VisualLayout {
         } else {
             let max_vrow = if let Some(b) = cur_collapsed {
                 if b.vrow_start == 0 {
-                    return cursor;
+                    return (cursor, affinity, None);
                 }
                 b.vrow_start - 1
             } else {
                 if cur.vrow == 0 {
-                    return cursor;
+                    return (cursor, affinity, None);
                 }
                 cur.vrow - 1
             };
@@ -466,11 +481,6 @@ impl VisualLayout {
                 .or_else(|| (start + 1..=max_vrow).find_map(eval_vrow))
         };
 
-        if let Some((next_pos, next_aff)) = found {
-            *affinity = next_aff;
-            next_pos
-        } else {
-            cursor
-        }
+        found.unwrap_or((cursor, affinity, None))
     }
 }

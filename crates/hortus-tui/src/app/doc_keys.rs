@@ -38,13 +38,16 @@ pub(crate) fn move_vertical_doc(session: &mut DocSession, layout: &VisualLayout,
     }
     session.active_table_cell = None;
     session.pending_table_space = None;
-    let prev_drawer = drawer_containing_line(layout, session.cursor.line);
+    let prev_pos = session.cursor;
+    let prev_drawer = drawer_containing_line(layout, prev_pos.line);
     let mut pref = session.preferred_col;
-    let mut aff = session.cursor_affinity;
-    session.cursor = layout.move_vertical_with_affinity(session.cursor, &mut aff, delta, &mut pref);
-    session.cursor_affinity = aff;
+    let (next_pos, next_aff, next_cell) =
+        layout.move_vertical_target(prev_pos, session.cursor_affinity, delta, &mut pref);
+    session.cursor = next_pos;
+    session.cursor_affinity = next_aff;
+    session.active_table_cell = next_cell;
     session.preferred_col = pref;
-    if drawer_containing_line(layout, session.cursor.line) != prev_drawer {
+    if next_pos != prev_pos && drawer_containing_line(layout, next_pos.line) != prev_drawer {
         session.collapsed_drawer = None;
     }
 }

@@ -55,6 +55,9 @@ impl DocSession {
             .code_blocks
             .iter()
             .find(|c| self.cursor.line >= c.start_line && self.cursor.line <= c.end_line)?;
+        if self.cursor.line == c.start_line && !c.has_closing_fence {
+            return None;
+        }
         let raw = parsed.lines()[c.start_line..=c.end_line].join("\n");
         let model = FencedCodeModel::parse(&raw)?;
         Some((c.start_line, c.end_line, model))
@@ -600,7 +603,7 @@ impl DocSession {
             }
         } else if self.cursor.line > 0 {
             let prev_line_idx = self.cursor.line - 1;
-            if parsed.line_role(prev_line_idx).is_hidden_code_fence() {
+            if parsed.line_role(prev_line_idx).is_protected() {
                 self.undo.break_group();
                 return;
             }
@@ -676,10 +679,7 @@ impl DocSession {
                 }
             }
         } else if self.cursor.line + 1 < parsed.line_starts.len() {
-            if parsed
-                .line_role(self.cursor.line + 1)
-                .is_hidden_code_fence()
-            {
+            if parsed.line_role(self.cursor.line + 1).is_protected() {
                 self.undo.break_group();
                 return;
             }
