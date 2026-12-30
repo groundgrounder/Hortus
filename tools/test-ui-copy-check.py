@@ -170,6 +170,47 @@ val c = R.string.font_difference
 """,
         encoding="utf-8",
     )
+
+    # TUI
+    (root / "crates/hortus-tui/src").mkdir(parents=True, exist_ok=True)
+    (root / "crates/hortus-tui/src/i18n.rs").write_text(
+        """
+pub enum Key {
+    ModeRead,
+    AgentOpenSettingsAction,
+}
+
+pub fn tr(lang: Lang, key: Key) -> &'static str {
+    match (lang, key) {
+        (Lang::En, Key::ModeRead) => "Read",
+        (Lang::Zh, Key::ModeRead) => "阅读",
+
+        (Lang::En, Key::AgentOpenSettingsAction) => "Open settings",
+        (Lang::Zh, Key::AgentOpenSettingsAction) => "打开设置",
+    }
+}
+
+#[cfg(test)]
+mod tests {}
+""",
+        encoding="utf-8",
+    )
+    (root / "crates/hortus-tui/src/render.rs").write_text(
+        """
+// 终端渲染注释中文忽略
+pub fn draw() {
+    let _ = (Key::ModeRead, Key::AgentOpenSettingsAction);
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sample() {
+        let _ = "测试中的中文不报错";
+    }
+}
+""",
+        encoding="utf-8",
+    )
     return glossary_file
 
 
@@ -185,6 +226,8 @@ class TestUICopyCheck(unittest.TestCase):
                 report["platforms"]["linux"]["excluded_automation_keys"],
                 ["CliUsageAutoSuffix"],
             )
+            self.assertIn("tui", report["platforms"])
+            self.assertEqual(report["platforms"]["tui"]["l10n_keys_checked"], 2)
             self.assertNotIn("ios", report["platforms"])
             self.assertNotIn("ios", report["violations_by_platform"])
 
@@ -343,6 +386,58 @@ class TestUICopyCheck(unittest.TestCase):
                 "schema.empty_allowlist_reason",
                 {v["rule"] for v in payload["violations"]},
             )
+
+    def test_negative_7_tui_copy_violations_dead_keys_and_hardcoded_cn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            i18n = root / "crates/hortus-tui/src/i18n.rs"
+            i18n.write_text(
+                """
+pub enum Key {
+    ModeRead,
+    AgentOpenSettingsAction,
+    OrphanTuiKey,
+}
+
+pub fn tr(lang: Lang, key: Key) -> &'static str {
+    match (lang, key) {
+        (Lang::En, Key::ModeRead) => "Read & Edit",
+        (Lang::Zh, Key::ModeRead) => "回滚右上角阅读……",
+
+        (Lang::En, Key::AgentOpenSettingsAction) => "Open settings",
+        (Lang::Zh, Key::AgentOpenSettingsAction) => "打开设置12磅",
+
+        (Lang::En, Key::OrphanTuiKey) => "Orphan",
+        (Lang::Zh, Key::OrphanTuiKey) => "孤立项",
+    }
+}
+
+#[cfg(test)]
+mod tests {}
+""",
+                encoding="utf-8",
+            )
+            render = root / "crates/hortus-tui/src/render.rs"
+            render.write_text(
+                render.read_text(encoding="utf-8") + '\npub fn bad() { let _ = "硬编码终端中文"; }\n',
+                encoding="utf-8",
+            )
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            tui_rules = {
+                (v["category"], v["rule"])
+                for v in report["violations"]
+                if v["platform"] == "tui"
+            }
+            self.assertIn(("glossary_and_forbidden", "preferred_term"), tui_rules)
+            self.assertIn(("single_point_labels", "compound_label"), tui_rules)
+            self.assertIn(("punctuation_units_placeholders", "bad_ellipsis"), tui_rules)
+            self.assertIn(("punctuation_units_placeholders", "forbidden_unit"), tui_rules)
+            self.assertIn(("punctuation_units_placeholders", "cjk_latin_spacing"), tui_rules)
+            self.assertIn(("layout_and_shortcuts", "forbidden_direction"), tui_rules)
+            self.assertIn(("coverage_and_hygiene", "dead_l10n_key"), tui_rules)
+            self.assertIn(("coverage_and_hygiene", "hardcoded_cn_ui_string"), tui_rules)
 
 
 if __name__ == "__main__":

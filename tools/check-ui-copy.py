@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Cross-platform UI copy lint gate for Hortus (macOS / Linux / Android).
+"""Cross-platform UI copy lint gate for Hortus (macOS / Linux / Android / TUI).
 
 Reads tools/copy-glossary.json and enforces all five UI copy gate categories
 with zero external dependencies.
@@ -864,6 +864,87 @@ def check_android(
     }
 
 
+def parse_tui_i18n(i18n_path: Path) -> tuple[list[str], list[tuple[str, str, str]]]:
+    text = i18n_path.read_text(encoding="utf-8")
+    enum_match = re.search(r"pub enum Key \{(.*?)\n\}", text, re.S)
+    if not enum_match:
+        raise ValueError(f"Could not find `pub enum Key` in {i18n_path}")
+    all_keys = re.findall(r"^\s*([A-Z][A-Za-z0-9_]+)\s*,", enum_match.group(1), re.M)
+
+    tr_start = text.index("pub fn tr(")
+    tr_end = text.index("\n}", tr_start) + 2
+    tr_body = text[tr_start:tr_end]
+
+    arm_re = re.compile(
+        r"\(\s*Lang::(En|Zh)\s*,\s*Key::([A-Za-z0-9_]+)\s*\)\s*=>\s*(?:\{\s*)?\"((?:[^\"\\]|\\.)*)\"",
+        re.S,
+    )
+    en_map: dict[str, str] = {}
+    zh_map: dict[str, str] = {}
+    for m in arm_re.finditer(tr_body):
+        lang, key, raw = m.group(1), m.group(2), m.group(3)
+        val = raw.replace("\\n", "\n").replace('\\"', '"')
+        if lang == "En":
+            en_map[key] = val
+        else:
+            zh_map[key] = val
+
+    entries: list[tuple[str, str, str]] = []
+    for key in all_keys:
+        entries.append((key, en_map.get(key, ""), zh_map.get(key, "")))
+    return all_keys, entries
+
+
+def check_tui(
+    root: Path, glossary: dict[str, Any], violations: list[dict[str, Any]]
+) -> dict[str, Any]:
+    i18n_path = root / "crates/hortus-tui/src/i18n.rs"
+    rel_i18n = "crates/hortus-tui/src/i18n.rs"
+    all_keys, entries = parse_tui_i18n(i18n_path)
+
+    for key, en, zh in entries:
+        check_entry(
+            "tui", rel_i18n, key, en, zh, glossary, set(), "linux", violations
+        )
+
+    prod_parts: list[str] = []
+    prod_files: list[Path] = []
+    for f in sorted((root / "crates/hortus-tui/src").rglob("*.rs")):
+        txt = f.read_text(encoding="utf-8", errors="ignore")
+        if f.name == "i18n.rs":
+            stripped = strip_rust_cfg_test_blocks(txt)
+            tr_start = stripped.find("pub fn tr(")
+            if tr_start != -1:
+                tr_end = stripped.find("\n}", tr_start)
+                if tr_end != -1:
+                    prod_parts.append(stripped[tr_end + 2 :])
+            continue
+        prod_parts.append(strip_rust_cfg_test_blocks(txt))
+        prod_files.append(f)
+
+    prod_corpus = "\n".join(prod_parts)
+    key_allowlists: dict[str, str] = glossary.get("key_allowlists", {})
+    for key in all_keys:
+        if key not in key_allowlists and not re.search(rf"\bKey::{re.escape(key)}\b", prod_corpus):
+            add_violation(
+                violations,
+                "coverage_and_hygiene",
+                "tui",
+                key,
+                "dead_l10n_key",
+                f"Unreferenced TUI i18n Key::{key}",
+                file=rel_i18n,
+            )
+
+    scanned_sources = check_hardcoded_cn_in_sources(
+        root, "tui", prod_files, "rust", glossary, violations
+    )
+    return {
+        "l10n_keys_checked": len(entries),
+        "source_files_scanned": scanned_sources,
+    }
+
+
 def run_check(root: Path, glossary_path: Path) -> dict[str, Any]:
     glossary = load_glossary(glossary_path)
     violations: list[dict[str, Any]] = []
@@ -873,10 +954,11 @@ def run_check(root: Path, glossary_path: Path) -> dict[str, Any]:
         "macos": check_macos(root, glossary, violations),
         "linux": check_linux(root, glossary, violations),
         "android": check_android(root, glossary, violations),
+        "tui": check_tui(root, glossary, violations),
     }
 
     by_category = {cat: 0 for cat in GATE_CATEGORIES}
-    by_platform = {"glossary": 0, "macos": 0, "linux": 0, "android": 0}
+    by_platform = {"glossary": 0, "macos": 0, "linux": 0, "android": 0, "tui": 0}
     for v in violations:
         by_category[v["category"]] = by_category.get(v["category"], 0) + 1
         by_platform[v["platform"]] = by_platform.get(v["platform"], 0) + 1
