@@ -32,6 +32,7 @@ $$
 
 fn build(text: &str, mode: Mode, proto: Proto, cursor: SourcePos, width: usize) -> VisualLayout {
     let mut raster = Rasterizer::new();
+    let mut registry = ImageRegistry::default();
     build_visual_layout(LayoutParams {
         text,
         mode,
@@ -40,10 +41,13 @@ fn build(text: &str, mode: Mode, proto: Proto, cursor: SourcePos, width: usize) 
         cursor,
         is_mmd: false,
         syntax_lang: None,
+        active_table_cell: None,
         pending_table_space: None,
         content_width: width,
-        diagram_drawer_collapsed: None,
+        collapsed_drawer: None,
         osc66_heading_scale: true,
+        cell_metrics: CellMetrics::DEFAULT,
+        image_registry: &mut registry,
         palette: &CATPPUCCIN_MOCHA,
         rasterizer: &mut raster,
     })
@@ -134,7 +138,7 @@ fn mermaid_drawer_opens_above_diagram_and_mode_switch_preserves_anchor() {
         },
         80,
     );
-    assert_eq!(lyt.active_diagram_drawer, Some(0));
+    assert_eq!(lyt.active_drawer, Some(DrawerId::Diagram(0)));
     let cap = lyt
         .rows
         .iter()

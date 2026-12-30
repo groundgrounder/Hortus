@@ -43,12 +43,29 @@ pub struct SourcePos {
     pub byte_col: usize,
 }
 
+/// Visual segment affinity at soft-wrap byte boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum WrapAffinity {
+    #[default]
+    Downstream,
+    Upstream,
+}
+
+/// Unified identifier for collapsible source drawers in `Edit` mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DrawerId {
+    Diagram(usize),
+    Math(usize),
+    Frontmatter,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingTableSpace {
     pub table_start_line: usize,
     pub row: usize,
     pub col: usize,
-    pub count: usize,
+    pub leading: usize,
+    pub trailing: usize,
 }
 
 #[derive(Clone, Debug)]

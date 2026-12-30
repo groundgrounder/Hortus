@@ -4,28 +4,30 @@
 
 //! Table cell and fenced code block editing operations on `DocSession`.
 
-use crate::doc::blocks::find_fenced_code_block_at_line;
+use crate::doc::blocks::{ScannedBlocks, find_fenced_code_block_at_line};
 use crate::doc::session::DocSession;
 use crate::doc::{
-    Mode, PendingTableSpace, SourcePos, next_grapheme_boundary, prev_grapheme_boundary,
-    snap_to_grapheme_boundary, source_pos_to_utf16, utf16_to_source_pos,
+    Mode, PendingTableSpace, SourcePos, WrapAffinity, next_grapheme_boundary,
+    prev_grapheme_boundary, snap_to_grapheme_boundary, source_pos_to_utf16, utf16_to_source_pos,
 };
 use hortus_document::DocumentKind;
 use hortus_document::code_syntax::{FencedCodeModel, leading_indent_prefix};
 use hortus_document::table_model::{
-    TableBlock, column_at_byte, detect_tables, display_byte_to_source_byte,
+    TableBlock, column_at_byte, detect_tables_in_lines, display_byte_to_source_byte,
     source_byte_to_display_byte, source_cell_byte_span, unescape_cell_for_display,
 };
 
 impl DocSession {
     /// Returns `(table_block, model_row, col)` when in `Edit` mode inside a GFM table.
+    /// Uses the same `ScannedBlocks` exclusion set as layout so block boundaries always agree.
     pub(crate) fn table_at_cursor(&self) -> Option<(TableBlock, usize, usize)> {
         if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
             return None;
         }
         let text = self.text();
         let lines: Vec<&str> = text.split('\n').collect();
-        let block = detect_tables(&text)
+        let excluded = ScannedBlocks::scan(&text, &lines).table_excluded(lines.len());
+        let block = detect_tables_in_lines(&lines, &excluded)
             .into_iter()
             .find(|t| self.cursor.line >= t.start_line && self.cursor.line <= t.end_line)?;
         let row = if self.cursor.line <= block.start_line + 1 {
@@ -33,9 +35,17 @@ impl DocSession {
         } else {
             (self.cursor.line - block.start_line - 1).min(block.model.row_count().saturating_sub(1))
         };
-        let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
-        let col = column_at_byte(line_text, self.cursor.byte_col)
-            .min(block.model.col_count().saturating_sub(1));
+        let col = if let Some((tbl, ar, ac)) = self.active_table_cell
+            && tbl == block.start_line
+            && ar == row
+            && ac < block.model.col_count()
+        {
+            ac
+        } else {
+            let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
+            column_at_byte(line_text, self.cursor.byte_col)
+                .min(block.model.col_count().saturating_sub(1))
+        };
         Some((block, row, col))
     }
 
@@ -90,10 +100,15 @@ impl DocSession {
         }
     }
 
-    pub(crate) fn active_pending_spaces(&self, start_line: usize, row: usize, col: usize) -> usize {
+    pub(crate) fn active_pending_spaces(
+        &self,
+        start_line: usize,
+        row: usize,
+        col: usize,
+    ) -> (usize, usize) {
         self.pending_table_space
             .filter(|p| p.table_start_line == start_line && p.row == row && p.col == col)
-            .map_or(0, |p| p.count)
+            .map_or((0, 0), |p| (p.leading, p.trailing))
     }
 
     pub(crate) fn focus_table_cell(
@@ -111,16 +126,22 @@ impl DocSession {
             table_start_line + 1 + row
         };
         let line_text = lines.get(target_line).copied().unwrap_or("");
-        let (cell_start, raw_cell) = source_cell_byte_span(line_text, col).unwrap_or((0, ""));
-        let byte_col = if at_end {
-            cell_start + raw_cell.len()
+        let byte_col = if let Some((cell_start, raw_cell)) = source_cell_byte_span(line_text, col) {
+            if at_end {
+                cell_start + raw_cell.len()
+            } else {
+                cell_start
+            }
         } else {
-            cell_start
+            // Short row missing column `col`: keep virtual identity explicitly instead of `byte_col = 0`.
+            line_text.len()
         };
         self.cursor = SourcePos {
             line: target_line,
             byte_col,
         };
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.active_table_cell = Some((table_start_line, row, col));
         self.preferred_col = None;
         self.pending_table_space = None;
     }
@@ -133,13 +154,33 @@ impl DocSession {
         new_display: &str,
         new_disp_cursor: usize,
     ) {
-        let trailing_spaces = new_display.bytes().rev().take_while(|&b| b == b' ').count();
-        let keep_trailing = if trailing_spaces > 0
-            && new_disp_cursor >= new_display.len().saturating_sub(trailing_spaces)
-        {
-            trailing_spaces
+        let trimmed_all = new_display.trim_matches([' ', '\t']);
+        let (keep_leading, keep_trailing, adjusted_cursor) = if trimmed_all.is_empty() {
+            let spaces = new_display.len();
+            (0, spaces, new_disp_cursor.min(spaces))
         } else {
-            0
+            let lead_spaces = new_display
+                .bytes()
+                .take_while(|&b| matches!(b, b' ' | b'\t'))
+                .count();
+            let trail_spaces = new_display
+                .bytes()
+                .rev()
+                .take_while(|&b| matches!(b, b' ' | b'\t'))
+                .count();
+            let keep_lead = if lead_spaces > 0 && new_disp_cursor <= lead_spaces {
+                lead_spaces
+            } else {
+                0
+            };
+            let keep_trail =
+                if trail_spaces > 0 && new_disp_cursor >= new_display.len() - trail_spaces {
+                    trail_spaces
+                } else {
+                    0
+                };
+            let adj = new_disp_cursor.saturating_sub(lead_spaces);
+            (keep_lead, keep_trail, adj)
         };
         block.model.set_cell(row, col, new_display);
         block.model.line_ending = "\n".into();
@@ -159,19 +200,23 @@ impl DocSession {
         let (cell_start, new_raw) = source_cell_byte_span(line_text, col).unwrap_or((0, ""));
         let new_disp_stored = unescape_cell_for_display(new_raw);
         let clamped_disp =
-            snap_to_grapheme_boundary(&new_disp_stored, new_disp_cursor.min(new_disp_stored.len()));
+            snap_to_grapheme_boundary(&new_disp_stored, adjusted_cursor.min(new_disp_stored.len()));
         let raw_off = display_byte_to_source_byte(new_raw, clamped_disp);
         self.cursor = SourcePos {
             line: target_line,
             byte_col: cell_start + raw_off,
         };
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.active_table_cell = Some((block.start_line, row, col));
         self.preferred_col = None;
-        self.pending_table_space = (keep_trailing > 0).then_some(PendingTableSpace {
-            table_start_line: block.start_line,
-            row,
-            col,
-            count: keep_trailing,
-        });
+        self.pending_table_space =
+            (keep_leading > 0 || keep_trailing > 0).then_some(PendingTableSpace {
+                table_start_line: block.start_line,
+                row,
+                col,
+                leading: keep_leading,
+                trailing: keep_trailing,
+            });
     }
 
     pub(crate) fn current_table_cell_display(
@@ -188,19 +233,29 @@ impl DocSession {
             block.start_line + 1 + row
         };
         let line_text = lines.get(src_line).copied().unwrap_or("");
-        let (cell_start, raw_cell) = source_cell_byte_span(line_text, col).unwrap_or((0, ""));
-        let mut disp = unescape_cell_for_display(raw_cell);
+        let (pending_lead, pending_trail) = self.active_pending_spaces(block.start_line, row, col);
+        let Some((cell_start, raw_cell)) = source_cell_byte_span(line_text, col) else {
+            let disp = " ".repeat(pending_lead + pending_trail);
+            let cursor = disp.len();
+            return (disp, cursor);
+        };
+        let base_disp = unescape_cell_for_display(raw_cell);
         let raw_off = self
             .cursor
             .byte_col
             .saturating_sub(cell_start)
             .min(raw_cell.len());
         let mut disp_cursor = source_byte_to_display_byte(raw_cell, raw_off);
-        let pending = self.active_pending_spaces(block.start_line, row, col);
-        if pending > 0 {
-            let base_len = disp.len();
-            disp.push_str(&" ".repeat(pending));
-            if disp_cursor >= base_len {
+        let mut disp = String::with_capacity(pending_lead + base_disp.len() + pending_trail);
+        if pending_lead > 0 {
+            disp.push_str(&" ".repeat(pending_lead));
+            disp_cursor += pending_lead;
+        }
+        disp.push_str(&base_disp);
+        if pending_trail > 0 {
+            let base_end = pending_lead + base_disp.len();
+            disp.push_str(&" ".repeat(pending_trail));
+            if disp_cursor >= base_end && (pending_lead == 0 || base_disp.is_empty()) {
                 disp_cursor = disp.len();
             }
         }
@@ -267,26 +322,43 @@ impl DocSession {
             return false;
         };
         self.pending_table_space = None;
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
         if delta < 0 {
             if row > 0 {
                 self.focus_table_cell(block.start_line, row - 1, col, false);
             } else if block.start_line > 0 {
-                self.cursor = SourcePos {
-                    line: block.start_line - 1,
-                    byte_col: 0,
-                };
+                self.active_table_cell = None;
+                let text = self.text();
+                let lines: Vec<&str> = text.split('\n').collect();
+                let prev = block.start_line - 1;
+                if let Some(target) = self.hidden_fence_skip_target(&lines, &text, prev, -1) {
+                    self.cursor = target;
+                } else {
+                    self.cursor = SourcePos {
+                        line: prev,
+                        byte_col: 0,
+                    };
+                }
                 self.preferred_col = None;
             }
         } else if delta > 0 {
             if row + 1 < block.model.row_count() {
                 self.focus_table_cell(block.start_line, row + 1, col, false);
             } else {
-                let total_lines = self.line_count();
-                if block.end_line + 1 < total_lines {
-                    self.cursor = SourcePos {
-                        line: block.end_line + 1,
-                        byte_col: 0,
-                    };
+                let text = self.text();
+                let lines: Vec<&str> = text.split('\n').collect();
+                if block.end_line + 1 < lines.len() {
+                    self.active_table_cell = None;
+                    let next = block.end_line + 1;
+                    if let Some(target) = self.hidden_fence_skip_target(&lines, &text, next, 1) {
+                        self.cursor = target;
+                    } else {
+                        self.cursor = SourcePos {
+                            line: next,
+                            byte_col: 0,
+                        };
+                    }
                     self.preferred_col = None;
                 }
             }
@@ -335,6 +407,16 @@ impl DocSession {
         if !self.replace_line_range(start_line, end_line, &serialized) {
             return;
         }
+        if model.body().is_empty() && model.had_zero_body_lines() && model.has_closing_fence() {
+            // Virtual empty-body insertion point sits on the closing fence line, not the opening fence.
+            self.cursor = SourcePos {
+                line: start_line + 1,
+                byte_col: 0,
+            };
+            self.cursor_affinity = WrapAffinity::Downstream;
+            self.preferred_col = None;
+            return;
+        }
         let src_char_off = model.body_char_offset_to_source_offset(new_body_char_off);
         let src_byte_off = serialized
             .char_indices()
@@ -348,6 +430,7 @@ impl DocSession {
             line: start_line + line_delta,
             byte_col,
         };
+        self.cursor_affinity = WrapAffinity::Downstream;
         self.preferred_col = None;
     }
 
@@ -356,6 +439,9 @@ impl DocSession {
             return;
         }
         self.clamp_cursor();
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
+        self.collapsed_drawer = None;
         let normalized = insertion.replace("\r\n", "\n").replace('\r', "\n");
 
         if let Some((block, row, col)) = self.table_at_cursor() {
@@ -397,6 +483,9 @@ impl DocSession {
             return;
         }
         self.clamp_cursor();
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
+        self.collapsed_drawer = None;
 
         if self.table_enter() {
             return;
@@ -438,6 +527,9 @@ impl DocSession {
             return;
         }
         self.clamp_cursor();
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
+        self.collapsed_drawer = None;
 
         if let Some((block, row, col)) = self.table_at_cursor() {
             let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
@@ -482,6 +574,9 @@ impl DocSession {
             }
         } else if self.cursor.line > 0 {
             let prev_line_idx = self.cursor.line - 1;
+            if self.is_hidden_fence_line(&lines, &text, prev_line_idx) {
+                return;
+            }
             let prev_line_len = lines.get(prev_line_idx).map_or(0, |l| l.len());
             let end_u16 = source_pos_to_utf16(&text, self.cursor);
             let start_u16 = end_u16.saturating_sub(1);
@@ -501,6 +596,9 @@ impl DocSession {
             return;
         }
         self.clamp_cursor();
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
+        self.collapsed_drawer = None;
 
         if let Some((block, row, col)) = self.table_at_cursor() {
             let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
@@ -543,6 +641,9 @@ impl DocSession {
                 self.preferred_col = None;
             }
         } else if self.cursor.line + 1 < lines.len() {
+            if self.is_hidden_fence_line(&lines, &text, self.cursor.line + 1) {
+                return;
+            }
             let start_u16 = source_pos_to_utf16(&text, self.cursor);
             if self.doc.replace(start_u16, 1, "").is_ok() {
                 self.dirty = true;

@@ -4,9 +4,10 @@
 
 //! Document session lifecycle, folder/standalone modes, cursor navigation, and atomic save.
 
+use crate::doc::blocks::ScannedBlocks;
 use crate::doc::{
-    Mode, PendingTableSpace, SaveError, SessionScope, SourcePos, next_grapheme_boundary,
-    prev_grapheme_boundary, snap_to_grapheme_boundary,
+    DrawerId, Mode, PendingTableSpace, SaveError, SessionScope, SourcePos, WrapAffinity,
+    next_grapheme_boundary, prev_grapheme_boundary, snap_to_grapheme_boundary,
 };
 use hortus_document::code_syntax::label_for_extension;
 use hortus_document::table_model::{display_byte_to_source_byte, source_cell_byte_span};
@@ -27,10 +28,13 @@ pub struct DocSession {
     pub dirty: bool,
     pub mode: Mode,
     pub cursor: SourcePos,
+    pub cursor_affinity: WrapAffinity,
     pub preferred_col: Option<usize>,
     pub scroll_row: usize,
+    pub free_scroll: bool,
     pub pending_scroll_to_cursor: bool,
-    pub diagram_drawer_collapsed: Option<usize>,
+    pub collapsed_drawer: Option<DrawerId>,
+    pub active_table_cell: Option<(usize, usize, usize)>,
     pub pending_table_space: Option<PendingTableSpace>,
     pub open_path: Option<PathBuf>,
     pub display_name: String,
@@ -66,10 +70,13 @@ impl DocSession {
             dirty: false,
             mode,
             cursor: SourcePos::default(),
+            cursor_affinity: WrapAffinity::Downstream,
             preferred_col: None,
             scroll_row: 0,
+            free_scroll: false,
             pending_scroll_to_cursor: false,
-            diagram_drawer_collapsed: None,
+            collapsed_drawer: None,
+            active_table_cell: None,
             pending_table_space: None,
             open_path: None,
             display_name: String::new(),
@@ -96,10 +103,13 @@ impl DocSession {
             dirty: false,
             mode,
             cursor: SourcePos::default(),
+            cursor_affinity: WrapAffinity::Downstream,
             preferred_col: None,
             scroll_row: 0,
+            free_scroll: false,
             pending_scroll_to_cursor: false,
-            diagram_drawer_collapsed: None,
+            collapsed_drawer: None,
+            active_table_cell: None,
             pending_table_space: None,
             open_path: Some(full),
             display_name: rel_path.to_owned(),
@@ -134,10 +144,13 @@ impl DocSession {
             dirty: false,
             mode,
             cursor: SourcePos::default(),
+            cursor_affinity: WrapAffinity::Downstream,
             preferred_col: None,
             scroll_row: 0,
+            free_scroll: false,
             pending_scroll_to_cursor: false,
-            diagram_drawer_collapsed: None,
+            collapsed_drawer: None,
+            active_table_cell: None,
             pending_table_space: None,
             display_name,
             is_mmd,
@@ -192,9 +205,12 @@ impl DocSession {
         self.format = format;
         self.baseline = baseline;
         self.dirty = false;
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
         self.pending_table_space = None;
+        self.active_table_cell = None;
         self.pending_scroll_to_cursor = false;
-        self.diagram_drawer_collapsed = None;
+        self.collapsed_drawer = None;
         self.clamp_cursor();
         Ok(())
     }
@@ -232,7 +248,10 @@ impl DocSession {
             line,
             byte_col: snap_to_grapheme_boundary(line_text, byte_col),
         };
+        self.cursor_affinity = WrapAffinity::Downstream;
         self.preferred_col = None;
+        self.free_scroll = false;
+        self.active_table_cell = None;
         self.pending_table_space = None;
     }
 
@@ -250,12 +269,89 @@ impl DocSession {
         };
     }
 
+    pub(crate) fn is_hidden_fence_line(&self, lines: &[&str], text: &str, line: usize) -> bool {
+        if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
+            return false;
+        }
+        let scanned = ScannedBlocks::scan(text, lines);
+        scanned.code_blocks.iter().any(|c| {
+            let is_empty = c.has_closing_fence && c.start_line + 1 == c.end_line;
+            if is_empty {
+                line == c.start_line
+            } else {
+                line == c.start_line || (c.has_closing_fence && line == c.end_line)
+            }
+        })
+    }
+
+    pub(crate) fn hidden_fence_skip_target(
+        &self,
+        lines: &[&str],
+        text: &str,
+        line: usize,
+        dir: isize,
+    ) -> Option<SourcePos> {
+        if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
+            return None;
+        }
+        let scanned = ScannedBlocks::scan(text, lines);
+        let c = scanned.code_blocks.iter().find(|c| {
+            let is_empty = c.has_closing_fence && c.start_line + 1 == c.end_line;
+            if is_empty {
+                line == c.start_line
+            } else {
+                line == c.start_line || (c.has_closing_fence && line == c.end_line)
+            }
+        })?;
+        let is_empty = c.has_closing_fence && c.start_line + 1 == c.end_line;
+        if is_empty {
+            if dir >= 0 {
+                return Some(SourcePos {
+                    line: c.end_line,
+                    byte_col: 0,
+                });
+            }
+            return (c.start_line > 0).then(|| SourcePos {
+                line: c.start_line - 1,
+                byte_col: lines.get(c.start_line - 1).map_or(0, |l| l.len()),
+            });
+        }
+        if line == c.start_line {
+            if dir >= 0 {
+                return Some(SourcePos {
+                    line: (c.start_line + 1).min(lines.len().saturating_sub(1)),
+                    byte_col: 0,
+                });
+            }
+            return (c.start_line > 0).then(|| SourcePos {
+                line: c.start_line - 1,
+                byte_col: lines.get(c.start_line - 1).map_or(0, |l| l.len()),
+            });
+        }
+        // Closing fence of a non-empty block.
+        if dir >= 0 {
+            return (c.end_line + 1 < lines.len()).then_some(SourcePos {
+                line: c.end_line + 1,
+                byte_col: 0,
+            });
+        }
+        let prev_body = c.end_line.saturating_sub(1);
+        Some(SourcePos {
+            line: prev_body,
+            byte_col: lines.get(prev_body).map_or(0, |l| l.len()),
+        })
+    }
+
     pub fn move_left(&mut self) {
         self.clamp_cursor();
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
+        self.collapsed_drawer = None;
         if let Some((block, row, col)) = self.table_at_cursor() {
             let (disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
+            let pending_lead = self.active_pending_spaces(block.start_line, row, col).0;
             self.pending_table_space = None;
-            if disp_cursor > 0 {
+            if disp_cursor > pending_lead {
                 let prev = prev_grapheme_boundary(&disp, disp_cursor);
                 let text = self.text();
                 let lines: Vec<&str> = text.split('\n').collect();
@@ -264,14 +360,18 @@ impl DocSession {
                 } else {
                     block.start_line + 1 + row
                 };
-                let (cell_start, raw_cell) =
+                if let Some((cell_start, raw_cell)) =
                     source_cell_byte_span(lines.get(src_line).copied().unwrap_or(""), col)
-                        .unwrap_or((0, ""));
-                let raw_off = display_byte_to_source_byte(raw_cell, prev);
-                self.cursor = SourcePos {
-                    line: src_line,
-                    byte_col: cell_start + raw_off,
-                };
+                {
+                    let raw_off = display_byte_to_source_byte(raw_cell, prev - pending_lead);
+                    self.cursor = SourcePos {
+                        line: src_line,
+                        byte_col: cell_start + raw_off,
+                    };
+                    self.active_table_cell = Some((block.start_line, row, col));
+                } else {
+                    self.focus_table_cell(block.start_line, row, col, false);
+                }
             } else if col > 0 {
                 self.focus_table_cell(block.start_line, row, col - 1, true);
             } else if row > 0 {
@@ -285,31 +385,45 @@ impl DocSession {
             self.preferred_col = None;
             return;
         }
+        self.active_table_cell = None;
         self.pending_table_space = None;
         let text = self.text();
         let lines: Vec<&str> = text.split('\n').collect();
+        if let Some(target) = self.hidden_fence_skip_target(&lines, &text, self.cursor.line, -1) {
+            self.cursor = target;
+            self.preferred_col = None;
+            return;
+        }
         let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
         if self.cursor.byte_col > 0 {
             self.cursor.byte_col = prev_grapheme_boundary(line_text, self.cursor.byte_col);
         } else if self.cursor.line > 0 {
             let prev = self.cursor.line - 1;
-            self.cursor = SourcePos {
-                line: prev,
-                byte_col: lines.get(prev).map_or(0, |l| l.len()),
-            };
+            if let Some(target) = self.hidden_fence_skip_target(&lines, &text, prev, -1) {
+                self.cursor = target;
+            } else if !self.is_hidden_fence_line(&lines, &text, prev) {
+                self.cursor = SourcePos {
+                    line: prev,
+                    byte_col: lines.get(prev).map_or(0, |l| l.len()),
+                };
+            }
         }
         self.preferred_col = None;
     }
 
     pub fn move_right(&mut self) {
         self.clamp_cursor();
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
+        self.collapsed_drawer = None;
         if let Some((block, row, col)) = self.table_at_cursor() {
             let (disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
-            let pending = self.active_pending_spaces(block.start_line, row, col);
+            let (pending_lead, pending_trail) =
+                self.active_pending_spaces(block.start_line, row, col);
             self.pending_table_space = None;
-            let raw_disp_len = disp.len().saturating_sub(pending);
-            if disp_cursor < raw_disp_len {
-                let next = next_grapheme_boundary(&disp[..raw_disp_len], disp_cursor);
+            let raw_disp_end = disp.len().saturating_sub(pending_trail);
+            if disp_cursor < raw_disp_end {
+                let next = next_grapheme_boundary(&disp[..raw_disp_end], disp_cursor);
                 let text = self.text();
                 let lines: Vec<&str> = text.split('\n').collect();
                 let src_line = if row == 0 {
@@ -317,14 +431,19 @@ impl DocSession {
                 } else {
                     block.start_line + 1 + row
                 };
-                let (cell_start, raw_cell) =
+                if let Some((cell_start, raw_cell)) =
                     source_cell_byte_span(lines.get(src_line).copied().unwrap_or(""), col)
-                        .unwrap_or((0, ""));
-                let raw_off = display_byte_to_source_byte(raw_cell, next);
-                self.cursor = SourcePos {
-                    line: src_line,
-                    byte_col: cell_start + raw_off,
-                };
+                {
+                    let raw_off =
+                        display_byte_to_source_byte(raw_cell, next.saturating_sub(pending_lead));
+                    self.cursor = SourcePos {
+                        line: src_line,
+                        byte_col: cell_start + raw_off,
+                    };
+                    self.active_table_cell = Some((block.start_line, row, col));
+                } else {
+                    self.focus_table_cell(block.start_line, row, col, true);
+                }
             } else if col + 1 < block.model.col_count() {
                 self.focus_table_cell(block.start_line, row, col + 1, false);
             } else if row + 1 < block.model.row_count() {
@@ -333,40 +452,69 @@ impl DocSession {
             self.preferred_col = None;
             return;
         }
+        self.active_table_cell = None;
         self.pending_table_space = None;
         let text = self.text();
         let lines: Vec<&str> = text.split('\n').collect();
+        if let Some(target) = self.hidden_fence_skip_target(&lines, &text, self.cursor.line, 1) {
+            self.cursor = target;
+            self.preferred_col = None;
+            return;
+        }
         let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
         if self.cursor.byte_col < line_text.len() {
             self.cursor.byte_col = next_grapheme_boundary(line_text, self.cursor.byte_col);
         } else if self.cursor.line + 1 < lines.len() {
-            self.cursor = SourcePos {
-                line: self.cursor.line + 1,
-                byte_col: 0,
-            };
+            let next = self.cursor.line + 1;
+            if let Some(target) = self.hidden_fence_skip_target(&lines, &text, next, 1) {
+                self.cursor = target;
+            } else if !self.is_hidden_fence_line(&lines, &text, next) {
+                self.cursor = SourcePos {
+                    line: next,
+                    byte_col: 0,
+                };
+            }
         }
         self.preferred_col = None;
     }
 
     pub fn move_home(&mut self) {
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
+        self.collapsed_drawer = None;
         self.pending_table_space = None;
         if let Some((block, row, col)) = self.table_at_cursor() {
             self.focus_table_cell(block.start_line, row, col, false);
             return;
         }
-        self.cursor.byte_col = 0;
+        self.active_table_cell = None;
+        let text = self.text();
+        let lines: Vec<&str> = text.split('\n').collect();
+        if let Some(target) = self.hidden_fence_skip_target(&lines, &text, self.cursor.line, 1) {
+            self.cursor = target;
+        } else {
+            self.cursor.byte_col = 0;
+        }
         self.preferred_col = None;
     }
 
     pub fn move_end(&mut self) {
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
+        self.collapsed_drawer = None;
         self.pending_table_space = None;
         if let Some((block, row, col)) = self.table_at_cursor() {
             self.focus_table_cell(block.start_line, row, col, true);
             return;
         }
+        self.active_table_cell = None;
         let text = self.text();
         let lines: Vec<&str> = text.split('\n').collect();
-        self.cursor.byte_col = lines.get(self.cursor.line).map_or(0, |l| l.len());
+        if let Some(target) = self.hidden_fence_skip_target(&lines, &text, self.cursor.line, -1) {
+            self.cursor = target;
+        } else {
+            self.cursor.byte_col = lines.get(self.cursor.line).map_or(0, |l| l.len());
+        }
         self.preferred_col = None;
     }
 

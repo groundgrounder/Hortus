@@ -106,6 +106,7 @@ pub(super) fn emit_booktabs_table(
     lines: &[&str],
     mode: Mode,
     cursor: SourcePos,
+    active_table_cell: Option<(usize, usize, usize)>,
     pending_space: Option<PendingTableSpace>,
     content_width: usize,
     line_to_first_vrow: &mut [usize],
@@ -123,34 +124,59 @@ pub(super) fn emit_booktabs_table(
                 } else {
                     (cursor.line - table.start_line - 1).min(row_count - 1)
                 };
-                let fc = column_at_byte(
-                    lines.get(cursor.line).copied().unwrap_or(""),
-                    cursor.byte_col,
-                )
-                .min(col_count - 1);
+                let fc = if let Some((tbl, ar, ac)) = active_table_cell
+                    && tbl == table.start_line
+                    && ar == fr
+                    && ac < col_count
+                {
+                    ac
+                } else {
+                    column_at_byte(
+                        lines.get(cursor.line).copied().unwrap_or(""),
+                        cursor.byte_col,
+                    )
+                    .min(col_count - 1)
+                };
                 (fr, fc)
             });
 
     let mut displays = Vec::with_capacity(row_count);
     let mut raw_cells = Vec::with_capacity(row_count);
+    let mut pending_counts = Vec::with_capacity(row_count);
     for r in 0..row_count {
-        let (mut drow, mut rrow) = (Vec::with_capacity(col_count), Vec::with_capacity(col_count));
+        let (mut drow, mut rrow, mut prow) = (
+            Vec::with_capacity(col_count),
+            Vec::with_capacity(col_count),
+            Vec::with_capacity(col_count),
+        );
         for c in 0..col_count {
             let raw = table.model.cell(r, c).to_owned();
-            let mut disp = unescape_cell_for_display(&raw);
-            if mode == Mode::Edit
+            let base = unescape_cell_for_display(&raw);
+            let (lead, trail) = if mode == Mode::Edit
                 && let Some(p) = pending_space
                 && p.table_start_line == table.start_line
                 && p.row == r
                 && p.col == c
             {
-                disp.push_str(&" ".repeat(p.count));
+                (p.leading, p.trailing)
+            } else {
+                (0, 0)
+            };
+            let mut disp = String::with_capacity(lead + base.len() + trail);
+            if lead > 0 {
+                disp.push_str(&" ".repeat(lead));
+            }
+            disp.push_str(&base);
+            if trail > 0 {
+                disp.push_str(&" ".repeat(trail));
             }
             drow.push(disp);
             rrow.push(raw);
+            prow.push((lead, trail, base.len()));
         }
         displays.push(drow);
         raw_cells.push(rrow);
+        pending_counts.push(prow);
     }
 
     let col_widths = compute_booktabs_col_widths(&displays, content_width);
@@ -185,8 +211,8 @@ pub(super) fn emit_booktabs_table(
             .collect();
         let max_lines = wrapped.iter().map(Vec::len).max().unwrap_or(1);
         let src_text = lines.get(src_line).copied().unwrap_or("");
-        let cell_starts: Vec<usize> = (0..col_count)
-            .map(|c| source_cell_byte_span(src_text, c).map_or(0, |(b, _)| b))
+        let cell_starts: Vec<Option<usize>> = (0..col_count)
+            .map(|c| source_cell_byte_span(src_text, c).map(|(b, _)| b))
             .collect();
 
         for sub in 0..max_lines {
@@ -196,6 +222,7 @@ pub(super) fn emit_booktabs_table(
                     push_pad(&mut spans, SpanStyle::default(), 2);
                     col_x += 2;
                 }
+                let cell_id = (table.start_line, r, c);
                 let cell_style = SpanStyle {
                     bold: is_header,
                     focused_cell: focus == Some((r, c)),
@@ -211,6 +238,7 @@ pub(super) fn emit_booktabs_table(
                 push_pad(&mut spans, cell_style, pad_l);
                 col_x += pad_l;
                 let text_start_x = col_x;
+                let cell_base_byte = cell_starts[c].unwrap_or(src_text.len());
                 if let Some(wl) = wl {
                     if !wl.text.is_empty() {
                         spans.push(StyledSpan {
@@ -221,28 +249,46 @@ pub(super) fn emit_booktabs_table(
                         });
                     }
                     let raw = &raw_cells[r][c];
-                    let raw_disp_len = unescape_cell_for_display(raw).len();
+                    let (lead_p, _trail_p, raw_disp_len) = pending_counts[r][c];
                     for &(db_s, db_e, gw) in &wl.graphemes {
+                        let is_lead = db_s < lead_p;
+                        let is_trail = db_s >= lead_p + raw_disp_len;
+                        let is_pending_space = is_lead || is_trail;
+                        let (byte_start, byte_end) = if is_lead {
+                            (cell_base_byte, cell_base_byte)
+                        } else if is_trail {
+                            let end_b = cell_base_byte + raw.len();
+                            (end_b, end_b)
+                        } else {
+                            let rel_s = (db_s - lead_p).min(raw_disp_len);
+                            let rel_e = (db_e - lead_p).min(raw_disp_len);
+                            (
+                                cell_base_byte + display_byte_to_source_byte(raw, rel_s),
+                                cell_base_byte + display_byte_to_source_byte(raw, rel_e),
+                            )
+                        };
                         slots.push(Slot {
                             source_line: src_line,
-                            byte_start: cell_starts[c]
-                                + display_byte_to_source_byte(raw, db_s.min(raw_disp_len)),
-                            byte_end: cell_starts[c]
-                                + display_byte_to_source_byte(raw, db_e.min(raw_disp_len)),
+                            byte_start,
+                            byte_end,
                             col: col_x,
                             width: gw,
                             visible: true,
+                            table_cell: Some(cell_id),
+                            is_pending_space,
                         });
                         col_x += gw;
                     }
                     if wl.graphemes.is_empty() && sub == 0 {
                         slots.push(Slot {
                             source_line: src_line,
-                            byte_start: cell_starts[c],
-                            byte_end: cell_starts[c],
+                            byte_start: cell_base_byte,
+                            byte_end: cell_base_byte,
                             col: text_start_x,
                             width: 0,
                             visible: true,
+                            table_cell: Some(cell_id),
+                            is_pending_space: false,
                         });
                     }
                 }

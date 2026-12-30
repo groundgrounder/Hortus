@@ -5,20 +5,18 @@
 //! Block layout emitters: frontmatter summary, Mermaid/math visuals & drawers, code surfaces.
 
 use crate::doc::blocks::{CodeBlockInfo, DiagramBlockInfo, MathBlockInfo};
-use crate::doc::layout::inline::{wrap_plain_line, wrap_syntax_line};
+use crate::doc::layout::inline::wrap_plain_line;
+use crate::doc::layout::inline::wrap_syntax_line;
 use crate::doc::layout::{
-    CELL_PX_H, CELL_PX_W, ImagePlacement, PlacementKind, RowKind, Slot, SpanStyle, StyledSpan,
-    VisualRow, display_width,
+    ImagePlacement, PlacementKind, RowKind, Slot, SpanStyle, StyledSpan, VisualRow, display_width,
 };
 use crate::graphics::diagram_ascii::render_mermaid_ascii;
 use crate::graphics::math_ascii::latex_to_unicode;
-use crate::graphics::{RasterImage, Rasterizer};
+use crate::graphics::{AssetKind, RasterImage, Rasterizer};
 use crate::i18n::{Key, Lang, tr};
 use crate::theme::Palette;
-use crate::tty::Proto;
+use crate::tty::{CellMetrics, ImageAssetKey, ImageRegistry, Proto};
 use hortus_document::code_syntax::scan_code_tokens;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 
 pub(super) fn summarize_frontmatter(body: &[&str], lang: Lang) -> String {
     let mut parts = Vec::new();
@@ -60,6 +58,20 @@ pub(super) fn summarize_frontmatter(body: &[&str], lang: Lang) -> String {
     }
 }
 
+/// Shared right-edge reservation for an optional code-block language tag on the first row.
+///
+/// Consumed by both layout wrapping (`emit_code_surface`) and rendering (`render/document.rs`)
+/// so the caret, mouse hit testing, and wrapped code lines stay aligned.
+pub fn code_surface_tag_reserve(content_width: usize, lang: Option<&str>) -> usize {
+    if let Some(tag) = lang {
+        let tw = display_width(tag);
+        if content_width > tw + 8 {
+            return tw + 2;
+        }
+    }
+    1
+}
+
 pub(super) fn emit_code_surface(
     cblock: &CodeBlockInfo,
     lines: &[&str],
@@ -80,22 +92,37 @@ pub(super) fn emit_code_surface(
     };
     let lang_opt = (!cblock.lang.is_empty()).then_some(cblock.lang.as_str());
     line_to_first_vrow[cblock.start_line] = rows.len();
+    let indent_cols = 1usize;
 
     if body_lines.is_empty() {
         let target_line = (cblock.start_line + 1).min(cblock.end_line);
         if target_line < line_to_first_vrow.len() {
             line_to_first_vrow[target_line] = rows.len();
         }
-        rows.push(VisualRow::new(
+        let mut row = VisualRow::new(
             RowKind::CodeSurface {
                 lang: lang_opt.map(str::to_owned),
             },
             Some(target_line),
-            0,
-        ));
+            indent_cols,
+        );
+        row.indent_cols = indent_cols;
+        row.slots.push(Slot {
+            source_line: target_line,
+            byte_start: 0,
+            byte_end: 0,
+            col: indent_cols,
+            width: 0,
+            visible: true,
+            table_cell: None,
+            is_pending_space: false,
+        });
+        rows.push(row);
     } else {
         let token_spans = scan_code_tokens(&body_lines.join("\n"), lang_opt);
-        let wrap_w = content_width.saturating_sub(2).max(12);
+        let right_pad = code_surface_tag_reserve(content_width, lang_opt);
+        let first_wrap_w = content_width.saturating_sub(indent_cols + right_pad).max(4);
+        let body_wrap_w = content_width.saturating_sub(indent_cols + 1).max(4);
         let mut line_char_offset = 0usize;
         let mut emitted_lang = false;
         for (rel_idx, body_line) in body_lines.iter().enumerate() {
@@ -103,10 +130,17 @@ pub(super) fn emit_code_surface(
             line_to_first_vrow[l] = rows.len();
             let line_chars = body_line.chars().count();
             let before = rows.len();
+            let line_first_w = if !emitted_lang {
+                first_wrap_w
+            } else {
+                body_wrap_w
+            };
             wrap_syntax_line(
                 l,
                 body_line,
-                wrap_w,
+                line_first_w,
+                body_wrap_w,
+                indent_cols,
                 &token_spans,
                 line_char_offset,
                 line_chars,
@@ -116,6 +150,7 @@ pub(super) fn emit_code_surface(
             );
             for r in &mut rows[before..] {
                 r.kind = RowKind::CodeSurface { lang: None };
+                r.indent_cols = indent_cols;
             }
             if !emitted_lang
                 && let Some(first) = rows.get_mut(before)
@@ -127,7 +162,7 @@ pub(super) fn emit_code_surface(
             line_char_offset += line_chars + 1;
         }
     }
-    if cblock.end_line < line_to_first_vrow.len() {
+    if cblock.has_closing_fence && cblock.end_line < line_to_first_vrow.len() {
         line_to_first_vrow[cblock.end_line] = rows.len().saturating_sub(1);
     }
 }
@@ -165,10 +200,55 @@ pub(super) fn emit_diagram_drawer(
         wrap_plain_line(
             l,
             lines[l],
-            content_width.saturating_sub(2).max(12),
+            content_width.saturating_sub(2).max(4),
+            1,
             style,
             true,
             false,
+            rows,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_math_drawer(
+    lines: &[&str],
+    start_line: usize,
+    end_line: usize,
+    content_width: usize,
+    lang: Lang,
+    cursor_line: usize,
+    line_to_first_vrow: &mut [usize],
+    rows: &mut Vec<VisualRow>,
+) {
+    let mut cap = VisualRow::new(
+        RowKind::DrawerCaption {
+            left: tr(lang, Key::DrawerHeaderMath).into(),
+            right: tr(lang, Key::DrawerCloseHint).into(),
+        },
+        None,
+        content_width,
+    );
+    cap.in_drawer = true;
+    rows.push(cap);
+    for l in start_line..=end_line {
+        if l >= lines.len() {
+            break;
+        }
+        line_to_first_vrow[l] = rows.len();
+        let style = SpanStyle {
+            inline_math: true,
+            marker: lines[l].trim() == "$$",
+            ..SpanStyle::default()
+        };
+        wrap_plain_line(
+            l,
+            lines[l],
+            content_width.saturating_sub(2).max(4),
+            1,
+            style,
+            true,
+            l == cursor_line,
             rows,
         );
     }
@@ -180,32 +260,47 @@ pub(super) fn emit_diagram_visual(
     content_width: usize,
     proto: Proto,
     lang: Lang,
+    cell_metrics: CellMetrics,
+    image_registry: &mut ImageRegistry,
     palette: &Palette,
     rasterizer: &mut Rasterizer,
-    map_lines: bool,
+    is_expanded_preview: bool,
     line_to_first_vrow: &mut [usize],
     rows: &mut Vec<VisualRow>,
     placements: &mut Vec<ImagePlacement>,
 ) {
     let base_vrow = rows.len();
-    if map_lines {
+    let preview_source_line = (!is_expanded_preview).then_some(block.start_line);
+    if !is_expanded_preview {
         let max_line = line_to_first_vrow.len() - 1;
         line_to_first_vrow[block.start_line..=block.end_line.min(max_line)].fill(base_vrow);
     }
     if proto.supports_images() {
-        let logical_w = (content_width as f64 * 8.0).clamp(260.0, 960.0);
-        match rasterizer.rasterize_mermaid(&block.source, logical_w, palette) {
-            Ok(image) => {
+        let logical_w =
+            (content_width as f64 * (f64::from(cell_metrics.width_px) * 0.5)).clamp(260.0, 960.0);
+        match rasterizer.rasterize_mermaid_fitted(
+            &block.source,
+            logical_w,
+            content_width,
+            20,
+            cell_metrics,
+            palette,
+        ) {
+            Ok((image, cols, img_rows)) => {
                 push_block_image(
                     image,
+                    cols,
+                    img_rows,
                     PlacementKind::Mermaid,
-                    "mermaid",
+                    AssetKind::Diagram,
                     &block.source,
                     block.start_line,
+                    preview_source_line,
                     base_vrow,
                     content_width,
-                    20,
                     "diagram",
+                    image_registry,
+                    palette,
                     rows,
                     placements,
                 );
@@ -217,7 +312,7 @@ pub(super) fn emit_diagram_visual(
                     tr(lang, Key::DiagramErrorPrefix),
                     first_line(&err)
                 );
-                rows.push(error_row(block.start_line, &msg));
+                rows.push(error_row(preview_source_line, &msg));
                 return;
             }
         }
@@ -227,7 +322,8 @@ pub(super) fn emit_diagram_visual(
         Ok(ascii_lines) => {
             for line in ascii_lines {
                 let w = display_width(&line);
-                let mut row = VisualRow::new(RowKind::AsciiDiagram, Some(block.start_line), w);
+                let mut row = VisualRow::new(RowKind::AsciiDiagram, preview_source_line, w);
+                row.indent_cols = 1;
                 row.spans.push(StyledSpan {
                     text: line,
                     style: SpanStyle {
@@ -237,19 +333,11 @@ pub(super) fn emit_diagram_visual(
                     width: w,
                     inline_image_idx: None,
                 });
-                row.slots.push(Slot {
-                    source_line: block.start_line,
-                    byte_start: 0,
-                    byte_end: 0,
-                    col: 0,
-                    width: w.max(1),
-                    visible: true,
-                });
                 rows.push(row);
             }
         }
         Err(_) => rows.push(error_row(
-            block.start_line,
+            preview_source_line,
             tr(lang, Key::UnsupportedDiagram),
         )),
     }
@@ -261,31 +349,45 @@ pub(super) fn emit_display_math_visual(
     content_width: usize,
     proto: Proto,
     lang: Lang,
+    cell_metrics: CellMetrics,
+    image_registry: &mut ImageRegistry,
     palette: &Palette,
     rasterizer: &mut Rasterizer,
-    map_lines: bool,
+    is_expanded_preview: bool,
     line_to_first_vrow: &mut [usize],
     rows: &mut Vec<VisualRow>,
     placements: &mut Vec<ImagePlacement>,
 ) {
     let base_vrow = rows.len();
-    if map_lines {
+    let preview_source_line = (!is_expanded_preview).then_some(block.start_line);
+    if !is_expanded_preview {
         let max_line = line_to_first_vrow.len() - 1;
         line_to_first_vrow[block.start_line..=block.end_line.min(max_line)].fill(base_vrow);
     }
     if proto.supports_images() {
-        match rasterizer.rasterize_math(&block.latex, true, palette) {
-            Ok(image) => {
+        match rasterizer.rasterize_math_fitted(
+            &block.latex,
+            true,
+            content_width,
+            6,
+            cell_metrics,
+            palette,
+        ) {
+            Ok((image, cols, img_rows)) => {
                 push_block_image(
                     image,
+                    cols,
+                    img_rows,
                     PlacementKind::DisplayMath,
-                    "math-d",
+                    AssetKind::MathDisplay,
                     &block.latex,
                     block.start_line,
+                    preview_source_line,
                     base_vrow,
                     content_width,
-                    6,
                     &block.latex,
+                    image_registry,
+                    palette,
                     rows,
                     placements,
                 );
@@ -293,7 +395,7 @@ pub(super) fn emit_display_math_visual(
             }
             Err(err) => {
                 let msg = format!("{}: {}", tr(lang, Key::MathErrorPrefix), first_line(&err));
-                rows.push(error_row(block.start_line, &msg));
+                rows.push(error_row(preview_source_line, &msg));
                 return;
             }
         }
@@ -301,7 +403,7 @@ pub(super) fn emit_display_math_visual(
     let unicode = latex_to_unicode(&block.latex);
     let w = display_width(&unicode);
     let col_start = content_width.saturating_sub(w) / 2;
-    let mut row = VisualRow::new(RowKind::AsciiMath, Some(block.start_line), w);
+    let mut row = VisualRow::new(RowKind::AsciiMath, preview_source_line, w);
     row.indent_cols = col_start;
     row.spans.push(StyledSpan {
         text: unicode,
@@ -312,39 +414,42 @@ pub(super) fn emit_display_math_visual(
         width: w,
         inline_image_idx: None,
     });
-    row.slots.push(Slot {
-        source_line: block.start_line,
-        byte_start: 0,
-        byte_end: 0,
-        col: col_start,
-        width: w.max(1),
-        visible: true,
-    });
     rows.push(row);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn push_block_image(
     image: std::sync::Arc<RasterImage>,
+    cols: u16,
+    img_rows: u16,
     kind: PlacementKind,
-    id_prefix: &str,
-    hash_src: &str,
-    source_line: usize,
+    asset_kind: AssetKind,
+    content: &str,
+    placement_source_line: usize,
+    row_source_line: Option<usize>,
     base_vrow: usize,
     content_width: usize,
-    max_rows: u16,
     label: &str,
+    image_registry: &mut ImageRegistry,
+    palette: &Palette,
     rows: &mut Vec<VisualRow>,
     placements: &mut Vec<ImagePlacement>,
 ) {
-    let (cols, img_rows) = fit_block_cells(&image, content_width, max_rows);
+    let image_id = image_registry.id_for(ImageAssetKey::new(
+        asset_kind,
+        content,
+        image.width_px,
+        image.height_px,
+        palette.cache_fingerprint(),
+    ));
+    let placement_id = next_placement_id_for(placements, image_id);
     let placement_idx = placements.len();
     let col_start = content_width.saturating_sub(cols as usize) / 2;
     placements.push(ImagePlacement {
-        image_id: stable_image_id(id_prefix, hash_src),
-        placement_id: (placement_idx as u32) + 1,
+        image_id,
+        placement_id,
         kind,
-        source_line,
+        source_line: placement_source_line,
         vrow_start: base_vrow,
         col_start,
         cols,
@@ -359,25 +464,22 @@ fn push_block_image(
                 placement_idx,
                 img_row: r,
             },
-            Some(source_line),
+            row_source_line,
             cols as usize,
         );
         row.indent_cols = col_start;
-        row.slots.push(Slot {
-            source_line,
-            byte_start: 0,
-            byte_end: 0,
-            col: col_start,
-            width: cols as usize,
-            visible: true,
-        });
         rows.push(row);
     }
 }
 
-fn error_row(line: usize, msg: &str) -> VisualRow {
+pub(super) fn next_placement_id_for(placements: &[ImagePlacement], image_id: u32) -> u32 {
+    let count = placements.iter().filter(|p| p.image_id == image_id).count() as u32;
+    count + 1
+}
+
+fn error_row(source_line: Option<usize>, msg: &str) -> VisualRow {
     let w = display_width(msg);
-    let mut row = VisualRow::new(RowKind::Text, Some(line), w);
+    let mut row = VisualRow::new(RowKind::Text, source_line, w);
     row.spans.push(StyledSpan {
         text: msg.to_owned(),
         style: SpanStyle {
@@ -387,44 +489,7 @@ fn error_row(line: usize, msg: &str) -> VisualRow {
         width: w,
         inline_image_idx: None,
     });
-    row.slots.push(Slot {
-        source_line: line,
-        byte_start: 0,
-        byte_end: 0,
-        col: 0,
-        width: w.max(1),
-        visible: true,
-    });
     row
-}
-
-fn fit_block_cells(image: &RasterImage, max_cols: usize, max_rows: u16) -> (u16, u16) {
-    let nat_cols = (image.width_px as f32 / CELL_PX_W).ceil().max(1.0);
-    let nat_rows = (image.height_px as f32 / CELL_PX_H).ceil().max(1.0);
-    let (max_c, max_r) = (max_cols.max(8) as f32, max_rows.max(1) as f32);
-    let mut scale = 1.0_f32;
-    if nat_cols > max_c {
-        scale = scale.min(max_c / nat_cols);
-    }
-    if nat_rows * scale > max_r {
-        scale = scale.min(max_r / nat_rows);
-    }
-    (
-        (nat_cols * scale).round().clamp(1.0, max_c) as u16,
-        (nat_rows * scale).round().clamp(1.0, max_r) as u16,
-    )
-}
-
-pub(super) fn fit_inline_math_cols(image: &RasterImage, max_cols: usize) -> u16 {
-    let aspect = image.width_px as f32 / image.height_px.max(1) as f32;
-    ((aspect * 2.0).ceil().max(2.0) as usize).min(max_cols.max(2)) as u16
-}
-
-pub(super) fn stable_image_id(kind: &str, content: &str) -> u32 {
-    let mut hasher = DefaultHasher::new();
-    kind.hash(&mut hasher);
-    content.hash(&mut hasher);
-    ((hasher.finish() & 0x00FF_FFFF) as u32).max(1)
 }
 
 fn first_line(s: &str) -> &str {

@@ -5,15 +5,15 @@
 //! Inline Markdown concealment/reveal, syntax-highlighted wrapping, and inline math placement.
 
 use crate::doc::blocks::InlineMathSpan;
-use crate::doc::layout::blocks::{fit_inline_math_cols, stable_image_id};
+use crate::doc::layout::blocks::next_placement_id_for;
 use crate::doc::layout::{
     ImagePlacement, PlacementKind, RowKind, Slot, SpanStyle, StyledSpan, VisualRow, display_width,
     grapheme_width,
 };
-use crate::graphics::Rasterizer;
 use crate::graphics::math_ascii::latex_to_unicode;
+use crate::graphics::{AssetKind, Rasterizer};
 use crate::theme::Palette;
-use crate::tty::Proto;
+use crate::tty::{CellMetrics, ImageAssetKey, ImageRegistry, Proto};
 use hortus_document::code_syntax::SyntaxSpan;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -41,44 +41,50 @@ pub(super) fn push_styled(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_text_row(
     rows: &mut Vec<VisualRow>,
     line_idx: usize,
     spans: &mut Vec<StyledSpan>,
     slots: &mut Vec<Slot>,
     col: &mut usize,
+    indent_cols: usize,
     in_drawer: bool,
     in_active_line: bool,
 ) {
     let mut row = VisualRow::new(RowKind::Text, Some(line_idx), *col);
     row.spans = std::mem::take(spans);
     row.slots = std::mem::take(slots);
+    row.indent_cols = indent_cols;
     row.in_drawer = in_drawer;
     row.in_active_line = in_active_line;
     rows.push(row);
-    *col = 0;
+    *col = indent_cols;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn wrap_plain_line(
     line_idx: usize,
     line_text: &str,
     wrap_width: usize,
+    indent_cols: usize,
     style: SpanStyle,
     in_drawer: bool,
     in_active_line: bool,
     rows: &mut Vec<VisualRow>,
 ) {
-    let wrap_width = wrap_width.max(4);
-    let (mut spans, mut slots, mut col) = (Vec::new(), Vec::new(), 0usize);
+    let wrap_limit = indent_cols + wrap_width.max(4);
+    let (mut spans, mut slots, mut col) = (Vec::new(), Vec::new(), indent_cols);
     for (b_start, g) in line_text.grapheme_indices(true) {
         let w = grapheme_width(g);
-        if col > 0 && col + w > wrap_width {
+        if col > indent_cols && col + w > wrap_limit {
             flush_text_row(
                 rows,
                 line_idx,
                 &mut spans,
                 &mut slots,
                 &mut col,
+                indent_cols,
                 in_drawer,
                 in_active_line,
             );
@@ -91,6 +97,8 @@ pub(super) fn wrap_plain_line(
             col,
             width: w,
             visible: true,
+            table_cell: None,
+            is_pending_space: false,
         });
         col += w;
     }
@@ -100,6 +108,7 @@ pub(super) fn wrap_plain_line(
         &mut spans,
         &mut slots,
         &mut col,
+        indent_cols,
         in_drawer,
         in_active_line,
     );
@@ -109,7 +118,9 @@ pub(super) fn wrap_plain_line(
 pub(super) fn wrap_syntax_line(
     line_idx: usize,
     line_text: &str,
+    first_row_wrap_width: usize,
     wrap_width: usize,
+    indent_cols: usize,
     token_spans: &[SyntaxSpan],
     line_char_offset: usize,
     line_char_len: usize,
@@ -117,11 +128,12 @@ pub(super) fn wrap_syntax_line(
     in_active_line: bool,
     rows: &mut Vec<VisualRow>,
 ) {
-    let wrap_width = wrap_width.max(4);
+    let mut wrap_limit = indent_cols + first_row_wrap_width.max(4);
+    let body_wrap_limit = indent_cols + wrap_width.max(4);
     let line_end_char = line_char_offset + line_char_len;
     let mut tok_idx = token_spans.partition_point(|s| s.char_end <= line_char_offset);
     let (mut spans, mut slots, mut col, mut cur_char) =
-        (Vec::new(), Vec::new(), 0usize, line_char_offset);
+        (Vec::new(), Vec::new(), indent_cols, line_char_offset);
 
     for (b_start, g) in line_text.grapheme_indices(true) {
         while tok_idx < token_spans.len()
@@ -140,16 +152,18 @@ pub(super) fn wrap_syntax_line(
             ..SpanStyle::default()
         };
         let w = grapheme_width(g);
-        if col > 0 && col + w > wrap_width {
+        if col > indent_cols && col + w > wrap_limit {
             flush_text_row(
                 rows,
                 line_idx,
                 &mut spans,
                 &mut slots,
                 &mut col,
+                indent_cols,
                 false,
                 in_active_line,
             );
+            wrap_limit = body_wrap_limit;
         }
         push_styled(&mut spans, g, style, w, None);
         slots.push(Slot {
@@ -159,6 +173,8 @@ pub(super) fn wrap_syntax_line(
             col,
             width: w,
             visible: true,
+            table_cell: None,
+            is_pending_space: false,
         });
         col += w;
         cur_char += g.chars().count();
@@ -169,6 +185,7 @@ pub(super) fn wrap_syntax_line(
         &mut spans,
         &mut slots,
         &mut col,
+        indent_cols,
         false,
         in_active_line,
     );
@@ -182,6 +199,8 @@ pub(super) fn layout_markdown_line(
     inline_math: &[&InlineMathSpan],
     wrap_width: usize,
     proto: Proto,
+    cell_metrics: CellMetrics,
+    image_registry: &mut ImageRegistry,
     palette: &Palette,
     rasterizer: &mut Rasterizer,
     rows: &mut Vec<VisualRow>,
@@ -239,14 +258,21 @@ pub(super) fn layout_markdown_line(
         } else {
             let placement_idx = if proto.supports_images() {
                 rasterizer
-                    .rasterize_math(&m.latex, false, palette)
+                    .rasterize_math_fitted(&m.latex, false, wrap_width, 1, cell_metrics, palette)
                     .ok()
-                    .map(|image| {
-                        let cols = fit_inline_math_cols(&image, wrap_width);
+                    .map(|(image, cols, _)| {
+                        let image_id = image_registry.id_for(ImageAssetKey::new(
+                            AssetKind::MathInline,
+                            &m.latex,
+                            image.width_px,
+                            image.height_px,
+                            palette.cache_fingerprint(),
+                        ));
+                        let placement_id = next_placement_id_for(placements, image_id);
                         let idx = placements.len();
                         placements.push(ImagePlacement {
-                            image_id: stable_image_id("math-i", &m.latex),
-                            placement_id: (idx as u32) + 1,
+                            image_id,
+                            placement_id,
                             kind: PlacementKind::InlineMath,
                             source_line: line_idx,
                             vrow_start: 0,
@@ -329,7 +355,7 @@ pub(super) fn layout_markdown_line(
             };
             if col > 0 && col + disp_width > wrap_width {
                 flush_text_row(
-                    rows, line_idx, &mut spans, &mut slots, &mut col, false, reveal,
+                    rows, line_idx, &mut spans, &mut slots, &mut col, 0, false, reveal,
                 );
             }
             if let Some(idx) = img_idx {
@@ -353,6 +379,8 @@ pub(super) fn layout_markdown_line(
                 col,
                 width: disp_width,
                 visible: true,
+                table_cell: None,
+                is_pending_space: false,
             });
             col += disp_width;
             skip_until = *m_end;
@@ -366,13 +394,15 @@ pub(super) fn layout_markdown_line(
                 col,
                 width: 0,
                 visible: false,
+                table_cell: None,
+                is_pending_space: false,
             });
             continue;
         }
         let w = grapheme_width(g);
         if col > 0 && col + w > wrap_width {
             flush_text_row(
-                rows, line_idx, &mut spans, &mut slots, &mut col, false, reveal,
+                rows, line_idx, &mut spans, &mut slots, &mut col, 0, false, reveal,
             );
         }
         push_styled(&mut spans, g, styles[b_start], w, None);
@@ -383,11 +413,13 @@ pub(super) fn layout_markdown_line(
             col,
             width: w,
             visible: true,
+            table_cell: None,
+            is_pending_space: false,
         });
         col += w;
     }
     flush_text_row(
-        rows, line_idx, &mut spans, &mut slots, &mut col, false, reveal,
+        rows, line_idx, &mut spans, &mut slots, &mut col, 0, false, reveal,
     );
 }
 
@@ -410,6 +442,8 @@ pub(super) fn build_plain_slots(line_idx: usize, line_text: &str, start_byte: us
                 col: 0,
                 width: 0,
                 visible: false,
+                table_cell: None,
+                is_pending_space: false,
             });
         } else {
             let w = grapheme_width(g);
@@ -420,6 +454,8 @@ pub(super) fn build_plain_slots(line_idx: usize, line_text: &str, start_byte: us
                 col,
                 width: w,
                 visible: true,
+                table_cell: None,
+                is_pending_space: false,
             });
             col += w;
         }
