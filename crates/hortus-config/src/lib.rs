@@ -2,6 +2,7 @@
 mod api_agent;
 mod external_editor;
 mod sha256;
+pub mod tui_theme;
 pub use api_agent::*;
 pub use external_editor::*;
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub use tui_theme::*;
 
 pub const DEFAULT_CONFIG: &str = "# Hortus 通用设置；布局与会话分别保存在 layout.toml 和系统缓存目录。\n# 正文字号（单位：pt）。\nfont_size = 15.0\ndefault_view = \"reading\"\n\n# body_font = \"Serif\"\n# code_font = \"Monospace\"\n# 终端等宽字体族；留空或删除跟随系统 SF Mono。\n# terminal_font = \"Menlo\"\n\n# Agent 启动模板（当前不启用）。command 是可执行文件；裸命令名按应用启动时的 PATH 查找。\n# args 的每个元素是一个 argv 元素，不做 shell 拆分；\"{guide}\" 会替换成完整的内置指南。\n# 含路径分隔符的 command 必须是绝对路径。\n# [agent]\n# command = \"codex\"\n# args = [\"{guide}\"]\n";
 
@@ -1354,6 +1356,11 @@ impl Store {
     /// 原地更新顶层 `color_scheme`，完整保留用户注释、未知键与既有配置段。
     pub fn save_color_scheme(&self, scheme: &str) -> io::Result<()> {
         self.save_color_scheme_with_digests(scheme).map(|_| ())
+    }
+
+    /// Reads optional `[tui].theme` without rewriting `config.toml`.
+    pub fn tui_theme(&self) -> io::Result<Option<String>> {
+        tui_theme::read_tui_theme_from_config(&self.directories.config)
     }
 
     /// 读取设置界面的完整快照；语法损坏以外的字段问题返回诊断而不是整体失败。
