@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use hortus_config::InMemoryApiSecretStore;
 use hortus_tui::app::{RunOptions, build_workspace_layout, run_interactive};
 use hortus_tui::doc::Mode;
-use hortus_tui::doc::layout::{RowKind, VisualLayout};
+use hortus_tui::doc::layout::{PlacementKind, RowKind, VisualLayout};
 use hortus_tui::graphics::Rasterizer;
 use hortus_tui::i18n::Lang;
 use hortus_tui::render::{RenderOverlay, render_workspace_frame, workspace_geometry};
@@ -210,22 +210,18 @@ $$
             u32::from(p.cols) * metrics.width_px,
             u32::from(p.rows) * metrics.height_px,
             CATPPUCCIN_MOCHA.doc_bg,
-            &format!("placement[{idx}] {:?} ({})", p.kind, p.label),
+            &format!("placement[{idx}] {:?} (line {})", p.kind, p.source_line),
         );
     }
 
-    let id_10150 = layout
+    let inline_math: Vec<_> = layout
         .placements
         .iter()
-        .find(|p| p.label == "10150")
-        .expect("10150 placement")
-        .image_id;
-    let id_9215 = layout
-        .placements
-        .iter()
-        .find(|p| p.label == "9215")
-        .expect("9215 placement")
-        .image_id;
+        .filter(|p| p.kind == PlacementKind::InlineMath)
+        .collect();
+    assert_eq!(inline_math.len(), 3, "expected 3 inline math placements");
+    let id_10150 = inline_math[1].image_id;
+    let id_9215 = inline_math[2].image_id;
     assert_ne!(
         id_10150, id_9215,
         "previously colliding formulas must get unique IDs"
@@ -239,7 +235,7 @@ $$
     let diag140 = l140
         .placements
         .iter()
-        .find(|p| p.label == "diagram")
+        .find(|p| p.kind == PlacementKind::Mermaid)
         .unwrap();
     let s140 = String::from_utf8(b140).unwrap();
     assert!(s140.contains(&format!(
@@ -254,7 +250,7 @@ $$
     let diag140_back = l140_back
         .placements
         .iter()
-        .find(|p| p.label == "diagram")
+        .find(|p| p.kind == PlacementKind::Mermaid)
         .unwrap();
     let s140_back = String::from_utf8(b140_back).unwrap();
     assert!(

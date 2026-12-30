@@ -7,7 +7,7 @@ use hortus_tui::doc::Mode;
 use hortus_tui::i18n::{Key, Lang, tr};
 use hortus_tui::render::SettingsClick;
 use hortus_tui::tty::ProtoArg;
-use hortus_tui::workspace::{LiveApiConnectionTester, Workspace, WorkspaceEnv};
+use hortus_tui::workspace::{CliOpenOptions, LiveApiConnectionTester, Workspace, WorkspaceEnv};
 use std::fs;
 use std::sync::Arc;
 
@@ -26,12 +26,15 @@ fn populate_vault(vault: &std::path::Path) {
 }
 
 fn open_workspace(vault: &std::path::Path, dirs: Directories, cli_lang: Option<Lang>) -> Workspace {
-    Workspace::open_with_cli_lang(
+    Workspace::open_with_cli_options(
         vault,
-        Some(Mode::Read),
-        Some(ProtoArg::Ascii),
-        None,
-        cli_lang,
+        CliOpenOptions {
+            mode: Some(Mode::Read),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: None,
+            lang: cli_lang,
+            keymap: None,
+        },
         env_for(dirs),
     )
     .unwrap()
@@ -278,12 +281,15 @@ fn saving_custom_theme_toml_clears_cli_theme_override_and_keeps_language() {
     populate_vault(&vault);
     let dirs = test_dirs(&tmp);
     fs::create_dir_all(&dirs.config).unwrap();
-    let ws = Workspace::open_with_cli_lang(
+    let ws = Workspace::open_with_cli_options(
         &vault,
-        Some(Mode::Read),
-        Some(ProtoArg::Ascii),
-        Some("tokyonight_night".into()),
-        Some(Lang::Zh),
+        CliOpenOptions {
+            mode: Some(Mode::Read),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: Some("tokyonight_night".into()),
+            lang: Some(Lang::Zh),
+            keymap: None,
+        },
         env_for(dirs.clone()),
     )
     .unwrap();

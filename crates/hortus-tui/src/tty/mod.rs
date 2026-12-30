@@ -40,13 +40,11 @@ pub enum CursorShape {
     #[default]
     Bar,
     Block,
-    Default,
 }
 
 impl CursorShape {
     pub fn decscusr(self) -> &'static str {
         match self {
-            Self::Default => CURSOR_RESET_SHAPE,
             Self::Block => CURSOR_STEADY_BLOCK,
             Self::Bar => CURSOR_STEADY_BAR,
         }

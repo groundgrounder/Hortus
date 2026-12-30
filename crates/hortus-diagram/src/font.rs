@@ -88,7 +88,7 @@ struct LoadedFace {
 
 /// 系统字体发现 + OpenType 整形。对象可复用，整形缓存只在内存中，不写笔记目录。
 pub struct SystemFonts {
-    db: Database,
+    db: Arc<Database>,
     faces: HashMap<ID, LoadedFace>,
     files: HashMap<PathBuf, FontData>,
     selections: HashMap<(char, u16, bool), ID>,
@@ -108,7 +108,7 @@ impl SystemFonts {
         if db.faces().next().is_none() {
             db.load_fonts_dir("/system/fonts");
         }
-        Self::from_database(db)
+        Self::from_shared_database(Arc::new(db))
     }
 
     /// 从显式字体文件路径集合构建字体库；跳过不存在或损坏的单个文件，全部无效时返回错误。
@@ -120,10 +120,11 @@ impl SystemFonts {
         if db.faces().next().is_none() {
             return Err("No readable font file was provided".into());
         }
-        Self::from_database(db)
+        Self::from_shared_database(Arc::new(db))
     }
 
-    fn from_database(db: Database) -> Result<Self, String> {
+    /// 复用调用方已扫描的系统字体数据库，避免启动阶段重复扫盘。
+    pub fn from_shared_database(db: Arc<Database>) -> Result<Self, String> {
         let find = |names: &[&str]| {
             names
                 .iter()

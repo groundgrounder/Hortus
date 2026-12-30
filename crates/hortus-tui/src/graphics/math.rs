@@ -5,22 +5,10 @@
 //! `hortus-math::Scene` pure-Rust outline and rule rasterization.
 
 use crate::graphics::fonts::FontAtlas;
-use crate::graphics::{
-    MAX_PIXMAP_DIM, RASTER_SCALE, RasterImage, fill_path, pixmap_to_raster_image, rect_path,
-    stroke_path,
-};
+use crate::graphics::{MAX_PIXMAP_DIM, RASTER_SCALE, fill_path, rect_path, stroke_path};
 use crate::theme::Palette;
 use hortus_math::{Command as MCommand, Item as MItem};
 use tiny_skia::{PathBuilder, Pixmap, Transform};
-
-pub(crate) fn rasterize_scene(
-    fonts: &mut FontAtlas,
-    scene: &hortus_math::Scene,
-    body_size: f64,
-    palette: &Palette,
-) -> Result<RasterImage, String> {
-    pixmap_to_raster_image(rasterize_scene_pixmap(fonts, scene, body_size, palette)?)
-}
 
 pub(crate) fn rasterize_scene_pixmap(
     fonts: &mut FontAtlas,

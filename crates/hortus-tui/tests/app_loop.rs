@@ -146,7 +146,10 @@ fn collapsed_mermaid_drawer_reopens_only_inside_block_and_enter_inserts_elsewher
     app.frame();
     assert_eq!(app.ws.active_session().collapsed_drawer, None);
     assert_eq!(app.layout().active_drawer, Some(DrawerId::Diagram(0)));
-    assert_eq!(app.ws.active_session().text(), text_after_collapse);
+    assert_eq!(
+        app.ws.active_session().text().as_ref(),
+        text_after_collapse.as_ref()
+    );
 
     app.press(KeyCode::Esc, KeyModifiers::empty());
     app.frame();

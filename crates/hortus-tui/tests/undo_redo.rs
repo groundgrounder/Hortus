@@ -52,7 +52,7 @@ fn default_mode_coalesces_typing_breaks_on_boundaries_and_restores_clean_baselin
 
     // Contiguous same-line typing merges into 1 undo step.
     h.type_str(" world");
-    assert_eq!(h.ws.active_session().text(), "Hello world");
+    assert_eq!(h.ws.active_session().text().as_ref(), "Hello world");
     assert!(h.ws.active_session().dirty);
     assert_eq!(h.ws.active_session().undo.undo_len(), 1);
 
@@ -60,48 +60,54 @@ fn default_mode_coalesces_typing_breaks_on_boundaries_and_restores_clean_baselin
     h.press(KeyCode::Enter, KeyModifiers::empty());
     h.frame();
     h.type_str("line2");
-    assert_eq!(h.ws.active_session().text(), "Hello world\nline2");
+    assert_eq!(h.ws.active_session().text().as_ref(), "Hello world\nline2");
     assert_eq!(h.ws.active_session().undo.undo_len(), 3);
 
     // Cursor jump breaks coalescing on the same line.
     h.press(KeyCode::Left, KeyModifiers::empty());
     h.type_str("X");
-    assert_eq!(h.ws.active_session().text(), "Hello world\nlineX2");
+    assert_eq!(h.ws.active_session().text().as_ref(), "Hello world\nlineX2");
     assert_eq!(h.ws.active_session().undo.undo_len(), 4);
 
     // Save moves the clean baseline forward and seals any open group.
     h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
     assert!(!h.ws.active_session().dirty);
     h.type_str("Y");
-    assert_eq!(h.ws.active_session().text(), "Hello world\nlineXY2");
+    assert_eq!(
+        h.ws.active_session().text().as_ref(),
+        "Hello world\nlineXY2"
+    );
     assert!(h.ws.active_session().dirty);
 
     // Ctrl+Z returns straight to saved baseline (dirty == false).
     h.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), "Hello world\nlineX2");
+    assert_eq!(h.ws.active_session().text().as_ref(), "Hello world\nlineX2");
     assert!(!h.ws.active_session().dirty);
 
     // Undoing further makes the buffer dirty again relative to saved file.
     h.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), "Hello world\nline2");
+    assert_eq!(h.ws.active_session().text().as_ref(), "Hello world\nline2");
     assert!(h.ws.active_session().dirty);
     assert_eq!(h.ws.active_session().cursor.line, 1);
     assert_eq!(h.ws.active_session().cursor.byte_col, 4);
 
     // Ctrl+Y and Ctrl+Shift+Z both redo cleanly.
     h.press(KeyCode::Char('y'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), "Hello world\nlineX2");
+    assert_eq!(h.ws.active_session().text().as_ref(), "Hello world\nlineX2");
     assert!(!h.ws.active_session().dirty);
     h.press(
         KeyCode::Char('Z'),
         KeyModifiers::CONTROL | KeyModifiers::SHIFT,
     );
-    assert_eq!(h.ws.active_session().text(), "Hello world\nlineXY2");
+    assert_eq!(
+        h.ws.active_session().text().as_ref(),
+        "Hello world\nlineXY2"
+    );
     assert!(h.ws.active_session().dirty);
 
     // Undoing all the way restores initial file text.
     while h.ws.active_session_mut().undo() {}
-    assert_eq!(h.ws.active_session().text(), "Hello");
+    assert_eq!(h.ws.active_session().text().as_ref(), "Hello");
     assert_eq!(h.ws.active_session().cursor.line, 0);
     assert_eq!(h.ws.active_session().cursor.byte_col, 5);
     assert!(h.ws.active_session().dirty);
@@ -128,13 +134,13 @@ fn vim_mode_undo_redo_seals_on_insert_exit_and_supports_counts() {
     h.frame();
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
-    assert_eq!(h.ws.active_session().text(), "one alpha!\ngamma");
+    assert_eq!(h.ws.active_session().text().as_ref(), "one alpha!\ngamma");
     assert!(h.ws.active_session().dirty);
 
     // Undo all 3 steps in one count command (`3u`) -> back to saved baseline.
     h.press(KeyCode::Char('3'), KeyModifiers::empty());
     h.press(KeyCode::Char('u'), KeyModifiers::empty());
-    assert_eq!(h.ws.active_session().text(), "alpha\nbeta\ngamma");
+    assert_eq!(h.ws.active_session().text().as_ref(), "alpha\nbeta\ngamma");
     assert!(!h.ws.active_session().dirty);
     assert_eq!(h.ws.active_session().cursor.line, 0);
     assert_eq!(h.ws.active_session().cursor.byte_col, 0);
@@ -142,14 +148,23 @@ fn vim_mode_undo_redo_seals_on_insert_exit_and_supports_counts() {
     // Redo 2 steps (`2Ctrl+r`), then verify Ctrl+Z / Ctrl+Y inside Insert mode.
     h.press(KeyCode::Char('2'), KeyModifiers::empty());
     h.press(KeyCode::Char('r'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), "one alpha!\nbeta\ngamma");
+    assert_eq!(
+        h.ws.active_session().text().as_ref(),
+        "one alpha!\nbeta\ngamma"
+    );
     assert!(h.ws.active_session().dirty);
 
     h.press(KeyCode::Char('i'), KeyModifiers::empty());
     h.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), "one alpha\nbeta\ngamma");
+    assert_eq!(
+        h.ws.active_session().text().as_ref(),
+        "one alpha\nbeta\ngamma"
+    );
     h.press(KeyCode::Char('y'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), "one alpha!\nbeta\ngamma");
+    assert_eq!(
+        h.ws.active_session().text().as_ref(),
+        "one alpha!\nbeta\ngamma"
+    );
 }
 
 #[test]
@@ -179,7 +194,7 @@ let a = 1;
     // Undo restores original code block with fences intact.
     h.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
     h.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), initial);
+    assert_eq!(h.ws.active_session().text().as_ref(), initial);
     assert!(!h.ws.active_session().dirty);
 
     // Edit inside table cell (`| A | B |` is line 7, col 8 is right after `B`).
@@ -194,15 +209,15 @@ let a = 1;
 
     // Undo row append and cell edit; active_table_cell and fences stay exact.
     h.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), after_cell);
+    assert_eq!(h.ws.active_session().text().as_ref(), after_cell.as_ref());
     assert_eq!(h.ws.active_session().active_table_cell, cell_after);
     h.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), initial);
+    assert_eq!(h.ws.active_session().text().as_ref(), initial);
     assert!(!h.ws.active_session().dirty);
 
     // Redo brings table edit back cleanly.
     h.press(KeyCode::Char('y'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), after_cell);
+    assert_eq!(h.ws.active_session().text().as_ref(), after_cell.as_ref());
 
     // Reload from disk clears undo/redo history.
     h.ws.active_session_mut().reload_from_disk().unwrap();
@@ -226,7 +241,7 @@ fn undo_stack_respects_256_step_bound_and_paste_is_single_atomic_step() {
     ));
     assert_eq!(h.ws.active_session().undo.undo_len(), 1);
     h.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
-    assert_eq!(h.ws.active_session().text(), "");
+    assert_eq!(h.ws.active_session().text().as_ref(), "");
     assert!(!h.ws.active_session().dirty);
 
     // Exceed 256 undo steps via alternating single-line insert + Enter.

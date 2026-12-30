@@ -17,7 +17,7 @@ pub use diagram_ascii::render_mermaid_ascii;
 use crate::theme::{Palette, Rgb};
 use diagram::layout_diagram;
 use fonts::FontAtlas;
-use hortus_diagram::{Scene as DiagramScene, SystemFonts, parse_diagram_at};
+use hortus_diagram::{SystemFonts, parse_diagram_at};
 use hortus_math::{Engine as MathEngine, Style as MStyle};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -27,7 +27,7 @@ use tiny_skia::{
     Stroke, StrokeDash, Transform,
 };
 
-const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PIXMAP_DIM: u32 = 4096;
 const RASTER_SCALE: f32 = 2.0;
@@ -78,41 +78,16 @@ impl Default for Rasterizer {
 
 impl Rasterizer {
     pub fn new() -> Self {
+        let db = fonts::shared_database();
         Self {
-            fonts: FontAtlas::new(),
-            diagram_fonts: SystemFonts::new().ok(),
+            fonts: FontAtlas::from_database(Arc::clone(&db)),
+            diagram_fonts: SystemFonts::from_shared_database(db).ok(),
             math_engine: MathEngine::default(),
             measured_math: HashSet::new(),
             cache: HashMap::new(),
             order: VecDeque::new(),
             cached_bytes: 0,
         }
-    }
-
-    pub fn rasterize_mermaid(
-        &mut self,
-        source: &str,
-        width_logical: f64,
-        palette: &Palette,
-    ) -> Result<Arc<RasterImage>, String> {
-        let width_logical = width_logical.clamp(220.0, 1200.0);
-        let key = CacheKey {
-            kind: AssetKind::Diagram,
-            content_hash: hash_str(source),
-            width_key: width_logical.round() as u32,
-            cell_w: 0,
-            cell_h: 0,
-            max_cols: 0,
-            max_rows: 0,
-            theme_hash: palette.cache_fingerprint(),
-        };
-        if let Some(hit) = self.get_cached(&key) {
-            return Ok(hit);
-        }
-        let pixmap = self.render_mermaid_pixmap(source, width_logical, palette)?;
-        let image = Arc::new(pixmap_to_raster_image(pixmap)?);
-        self.insert_cache(key, Arc::clone(&image));
-        Ok(image)
     }
 
     /// Rasterizes a Mermaid diagram centered onto an exact `(cols * cell.width_px) x (rows * cell.height_px)`
@@ -184,36 +159,6 @@ impl Rasterizer {
             .ok_or_else(|| "no system fonts available for diagram layout".to_owned())?;
         let scene = layout_diagram(diagram, width_logical, palette, fonts)?;
         diagram::rasterize_scene_pixmap(&mut self.fonts, &scene, palette)
-    }
-
-    pub fn rasterize_math(
-        &mut self,
-        latex: &str,
-        display: bool,
-        palette: &Palette,
-    ) -> Result<Arc<RasterImage>, String> {
-        let kind = if display {
-            AssetKind::MathDisplay
-        } else {
-            AssetKind::MathInline
-        };
-        let key = CacheKey {
-            kind,
-            content_hash: hash_str(latex),
-            width_key: u32::from(display),
-            cell_w: 0,
-            cell_h: 0,
-            max_cols: 0,
-            max_rows: 0,
-            theme_hash: palette.cache_fingerprint(),
-        };
-        if let Some(hit) = self.get_cached(&key) {
-            return Ok(hit);
-        }
-        let pixmap = self.render_math_pixmap(latex, display, palette)?;
-        let image = Arc::new(pixmap_to_raster_image(pixmap)?);
-        self.insert_cache(key, Arc::clone(&image));
-        Ok(image)
     }
 
     /// Rasterizes a display or inline math formula centered onto an exact
@@ -305,23 +250,6 @@ impl Rasterizer {
         math::rasterize_scene_pixmap(&mut self.fonts, &scene, body_size, palette)
     }
 
-    pub fn rasterize_diagram_scene(
-        &mut self,
-        scene: &DiagramScene,
-        palette: &Palette,
-    ) -> Result<RasterImage, String> {
-        diagram::rasterize_scene(&mut self.fonts, scene, palette)
-    }
-
-    pub fn rasterize_math_scene(
-        &mut self,
-        scene: &hortus_math::Scene,
-        body_size: f64,
-        palette: &Palette,
-    ) -> Result<RasterImage, String> {
-        math::rasterize_scene(&mut self.fonts, scene, body_size, palette)
-    }
-
     fn get_cached(&mut self, key: &CacheKey) -> Option<Arc<RasterImage>> {
         let img = self.cache.get(key).cloned()?;
         if let Some(pos) = self.order.iter().position(|k| k == key) {
@@ -354,10 +282,6 @@ impl Rasterizer {
         self.order.push_back(key.clone());
         self.cache.insert(key, image);
     }
-}
-
-pub(crate) fn pixmap_to_raster_image(pixmap: Pixmap) -> Result<RasterImage, String> {
-    pixmap_to_raster_image_with_cells(pixmap, 0, 0)
 }
 
 fn pixmap_to_raster_image_with_cells(
@@ -551,47 +475,66 @@ mod tests {
     #[test]
     fn rasterizes_flowchart_mindmap_and_math_without_outer_frame() {
         let mut r = Rasterizer::new();
-        let flow = r
-            .rasterize_mermaid(
+        let (flow, cols, rows) = r
+            .rasterize_mermaid_fitted(
                 "flowchart LR\n  A[本地文件夹] --> B[文档会话]\n  B --> C[终端内联]",
                 640.0,
+                80,
+                24,
+                CellMetrics::DEFAULT,
                 &CATPPUCCIN_MOCHA,
             )
             .unwrap();
-        assert!(flow.width_px > 100 && flow.height_px > 60);
+        assert!(cols > 0 && rows > 0 && flow.width_px > 100 && flow.height_px > 60);
         assert!(count_non_bg(&flow, CATPPUCCIN_MOCHA.doc_bg) > 500);
         assert_no_outer_frame_border(&flow, CATPPUCCIN_MOCHA.doc_bg);
         assert_eq!(flow.byte_len(), flow.png.len());
 
-        let mind = r
-            .rasterize_mermaid(
+        let (mind, _, _) = r
+            .rasterize_mermaid_fitted(
                 "mindmap\n  Hortus\n    阅读\n      图表\n    编辑\n      公式",
                 640.0,
+                80,
+                24,
+                CellMetrics::DEFAULT,
                 &CATPPUCCIN_MOCHA,
             )
             .unwrap();
         assert!(count_non_bg(&mind, CATPPUCCIN_MOCHA.doc_bg) > 300);
         assert_no_outer_frame_border(&mind, CATPPUCCIN_MOCHA.doc_bg);
 
-        let inline_math = r
-            .rasterize_math(r"\Delta t \le 16\text{ ms}", false, &CATPPUCCIN_MOCHA)
+        let (inline_math, _, _) = r
+            .rasterize_math_fitted(
+                r"\Delta t \le 16\text{ ms}",
+                false,
+                80,
+                1,
+                CellMetrics::DEFAULT,
+                &CATPPUCCIN_MOCHA,
+            )
             .unwrap();
         assert!(count_non_bg(&inline_math, CATPPUCCIN_MOCHA.doc_bg) > 100);
         assert_no_outer_frame_border(&inline_math, CATPPUCCIN_MOCHA.doc_bg);
 
-        let display_math = r
-            .rasterize_math(
+        let (display_math, _, _) = r
+            .rasterize_math_fitted(
                 r"L(\theta) = \sum_{i=1}^{n} \int_0^1 w_i \cdot \nabla f_i(\theta)\,dt + \lambda \|\theta\|_2^2",
                 true,
+                80,
+                8,
+                CellMetrics::DEFAULT,
                 &CATPPUCCIN_MOCHA,
             )
             .unwrap();
         assert!(count_non_bg(&display_math, CATPPUCCIN_MOCHA.doc_bg) > 500);
         assert_no_outer_frame_border(&display_math, CATPPUCCIN_MOCHA.doc_bg);
-        let cached = r
-            .rasterize_math(
+        let (cached, _, _) = r
+            .rasterize_math_fitted(
                 r"L(\theta) = \sum_{i=1}^{n} \int_0^1 w_i \cdot \nabla f_i(\theta)\,dt + \lambda \|\theta\|_2^2",
                 true,
+                80,
+                8,
+                CellMetrics::DEFAULT,
                 &CATPPUCCIN_MOCHA,
             )
             .unwrap();
@@ -610,11 +553,15 @@ mod tests {
         let src = "flowchart LR\n  A[Start] --> B[End]";
         let latex = r"L(\theta) = \sum_{i=1}^{n} w_i";
         for palette in [&CATPPUCCIN_LATTE, &GRUVBOX_DARK_MEDIUM, &custom] {
-            let diag = r.rasterize_mermaid(src, 560.0, palette).unwrap();
+            let (diag, _, _) = r
+                .rasterize_mermaid_fitted(src, 560.0, 80, 24, CellMetrics::DEFAULT, palette)
+                .unwrap();
             assert_no_outer_frame_border(&diag, palette.doc_bg);
             assert!(has_near_color(&diag, palette.doc_bg, 2));
             assert!(has_near_color(&diag, palette.node_bg, 3));
-            let math = r.rasterize_math(latex, true, palette).unwrap();
+            let (math, _, _) = r
+                .rasterize_math_fitted(latex, true, 80, 8, CellMetrics::DEFAULT, palette)
+                .unwrap();
             assert_no_outer_frame_border(&math, palette.doc_bg);
             assert!(has_near_color(&math, palette.doc_bg, 2));
             assert!(has_near_color(&math, palette.math_fg, 4));
@@ -624,8 +571,12 @@ mod tests {
         custom_v2.doc_bg = Rgb::hex(0xF6F2E8);
         custom_v2.dark = false;
         custom_v2.math_fg = Rgb::hex(0x7A2048);
-        let v1 = r.rasterize_math(latex, true, &custom).unwrap();
-        let v2 = r.rasterize_math(latex, true, &custom_v2).unwrap();
+        let (v1, _, _) = r
+            .rasterize_math_fitted(latex, true, 80, 8, CellMetrics::DEFAULT, &custom)
+            .unwrap();
+        let (v2, _, _) = r
+            .rasterize_math_fitted(latex, true, 80, 8, CellMetrics::DEFAULT, &custom_v2)
+            .unwrap();
         assert!(!Arc::ptr_eq(&v1, &v2));
         assert!(has_near_color(&v2, custom_v2.doc_bg, 2));
         assert!(has_near_color(&v2, custom_v2.math_fg, 4));

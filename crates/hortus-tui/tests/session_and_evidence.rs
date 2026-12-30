@@ -93,7 +93,7 @@ flowchart LR
         proto: Proto::Kitty,
         lang: Lang::Zh,
         cursor: folder.cursor,
-        is_mmd: false,
+        kind: hortus_document::DocumentKind::Markdown,
         syntax_lang: None,
         active_table_cell: None,
         pending_table_space: None,
@@ -104,6 +104,7 @@ flowchart LR
         image_registry: &mut registry,
         palette: &CATPPUCCIN_MOCHA,
         rasterizer: &mut raster,
+        parsed: None,
     });
     assert!(lyt.active_drawer.is_some());
     assert!(
@@ -120,7 +121,10 @@ flowchart LR
     let expected_folder = folder.text();
     folder.save().expect("folder atomic save");
     assert!(!folder.dirty);
-    assert_eq!(fs::read_to_string(&note_a).unwrap(), expected_folder);
+    assert_eq!(
+        fs::read_to_string(&note_a).unwrap(),
+        expected_folder.as_ref()
+    );
     assert!(expected_folder.contains("前导 🚀 "));
     assert!(expected_folder.contains("新行内容"));
     assert!(expected_folder.contains("B --> C[内联]"));
@@ -148,7 +152,10 @@ flowchart LR
     solo.insert_text(" + 追加");
     let expected_solo = solo.text();
     solo.save().expect("standalone atomic save");
-    assert_eq!(fs::read_to_string(&solo_path).unwrap(), expected_solo);
+    assert_eq!(
+        fs::read_to_string(&solo_path).unwrap(),
+        expected_solo.as_ref()
+    );
     assert_eq!(directory_entries(standalone_dir.path()), before_solo);
 }
 

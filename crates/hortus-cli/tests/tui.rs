@@ -12,7 +12,24 @@ fn tui_help_and_headless_dump_frames_cover_all_modes_and_protocols() {
     );
     let help_out = String::from_utf8_lossy(&help.stdout);
     assert!(help_out.contains("hortus tui"), "{help_out}");
-    assert!(help_out.contains("--dump-frame"), "{help_out}");
+    for flag in ["--mode", "--proto", "--lang", "--theme", "--keymap"] {
+        assert!(help_out.contains(flag), "missing {flag} in:\n{help_out}");
+    }
+    for internal in [
+        "--dump-frame",
+        "--cursor",
+        "--out-svg-or-txt",
+        "--left-tab",
+        "--right-tab",
+        "--open-settings",
+        "--open-quick-open",
+        "--agent-picker",
+    ] {
+        assert!(
+            !help_out.contains(internal),
+            "internal flag {internal} leaked into --help:\n{help_out}"
+        );
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let note = dir.path().join("demo.md");
@@ -402,19 +419,24 @@ fn tui_cli_dump_frame_supports_workspace_flags_and_masks_api_key() {
         }
     }
 
-    // Help mentions new flags.
+    // Help mentions user flags and excludes internal snapshot flags.
     let help = Command::new(bin).args(["tui", "--help"]).output().unwrap();
     let help_out = String::from_utf8_lossy(&help.stdout);
     for flag in [
-        "--keymap",
-        "--left-tab",
-        "--right-tab",
-        "--open-settings",
-        "--open-quick-open",
-        "Ctrl+Z",
-        "Ctrl+G",
+        "--mode", "--proto", "--lang", "--theme", "--keymap", "Ctrl+Z", "Ctrl+G",
     ] {
         assert!(help_out.contains(flag), "missing {flag} in:\n{help_out}");
+    }
+    for internal in [
+        "--dump-frame",
+        "--agent-picker",
+        "--open-settings",
+        "--open-quick-open",
+    ] {
+        assert!(
+            !help_out.contains(internal),
+            "internal flag {internal} leaked into --help:\n{help_out}"
+        );
     }
 }
 

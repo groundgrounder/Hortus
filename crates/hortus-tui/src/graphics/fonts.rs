@@ -6,7 +6,7 @@
 
 use fontdb::{Database, Family, ID, Query, Source, Weight};
 use hortus_math::GlyphMetrics;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tiny_skia::{Path, PathBuilder};
@@ -151,8 +151,10 @@ struct LoadedFace {
 pub struct FontAtlas {
     db: Arc<Database>,
     faces: HashMap<ID, LoadedFace>,
+    katex_faces: HashMap<&'static str, Face<'static>>,
     files: HashMap<PathBuf, FontBytes>,
     selections: HashMap<(char, u16, bool), ID>,
+    missing_codepoints: HashSet<char>,
     ui: String,
     cjk: String,
     mono: String,
@@ -160,7 +162,7 @@ pub struct FontAtlas {
 
 static SHARED_FONT_DB: OnceLock<Arc<Database>> = OnceLock::new();
 
-fn shared_database() -> Arc<Database> {
+pub(crate) fn shared_database() -> Arc<Database> {
     Arc::clone(SHARED_FONT_DB.get_or_init(|| {
         let mut db = Database::new();
         db.load_system_fonts();
@@ -182,7 +184,7 @@ impl FontAtlas {
         Self::from_database(shared_database())
     }
 
-    fn from_database(db: Arc<Database>) -> Self {
+    pub(crate) fn from_database(db: Arc<Database>) -> Self {
         let find = |names: &[&str]| {
             names
                 .iter()
@@ -193,20 +195,22 @@ impl FontAtlas {
                 .map(|s| (*s).to_string())
         };
         let ui = find(&[
-            "Helvetica Neue",
-            "Helvetica",
-            "Arial",
-            "Segoe UI",
-            "Cantarell",
-            "Noto Sans",
-            "DejaVu Sans",
-            "Liberation Sans",
-            "PingFang SC",
-            "KaTeX_Main",
             ".AppleSystemUIFont",
             "System Font",
             "SF Pro",
             "SF Pro Text",
+            "Segoe UI",
+            "Cantarell",
+            #[cfg(target_os = "android")]
+            "Roboto",
+            "Noto Sans",
+            "DejaVu Sans",
+            "Arial",
+            "Helvetica Neue",
+            "Helvetica",
+            "Liberation Sans",
+            "PingFang SC",
+            "KaTeX_Main",
         ])
         .or_else(|| {
             db.faces()
@@ -231,11 +235,17 @@ impl FontAtlas {
             "KaTeX_Typewriter",
         ])
         .unwrap_or_else(|| ui.clone());
+        let katex_faces = KATEX_FONTS
+            .iter()
+            .filter_map(|entry| Face::parse(entry.bytes, 0).ok().map(|f| (entry.key, f)))
+            .collect();
         Self {
             db,
             faces: HashMap::new(),
+            katex_faces,
             files: HashMap::new(),
             selections: HashMap::new(),
+            missing_codepoints: HashSet::new(),
             ui,
             cjk,
             mono,
@@ -325,7 +335,7 @@ impl FontAtlas {
         let mut selected = candidates
             .into_iter()
             .find(|id| self.face_supports(*id, ch));
-        if selected.is_none() {
+        if selected.is_none() && !self.missing_codepoints.contains(&ch) {
             let others: Vec<ID> = self
                 .db
                 .faces()
@@ -333,6 +343,9 @@ impl FontAtlas {
                 .map(|f| f.id)
                 .collect();
             selected = others.into_iter().find(|id| self.face_supports(*id, ch));
+            if selected.is_none() {
+                self.missing_codepoints.insert(ch);
+            }
         }
         let id = selected.or(fallback_id)?;
         if !self.load_face(id) {
@@ -390,11 +403,10 @@ impl FontAtlas {
         size_px: f32,
     ) -> Option<Path> {
         let ch = char::from_u32(codepoint)?;
-        if !fallback && let Some(bytes) = katex_font_bytes(font_key) {
-            let face = Face::parse(bytes, 0).ok()?;
+        if !fallback && let Some(face) = self.katex_faces.get(font_key) {
             let glyph = face.glyph_index(ch)?;
             if glyph.0 != 0 {
-                return build_glyph_path(&face, glyph, origin_x, baseline_y, size_px);
+                return build_glyph_path(face, glyph, origin_x, baseline_y, size_px);
             }
         }
         let id = self.select(ch, 400, false)?;

@@ -5,10 +5,7 @@
 //! `hortus-diagram::Scene` layout dispatch, neutral palette remapping, and vector painting.
 
 use crate::graphics::fonts::FontAtlas;
-use crate::graphics::{
-    MAX_PIXMAP_DIM, RASTER_SCALE, RasterImage, fill_path, pixmap_to_raster_image, rect_path,
-    stroke_path,
-};
+use crate::graphics::{MAX_PIXMAP_DIM, RASTER_SCALE, fill_path, rect_path, stroke_path};
 use crate::theme::{Palette, Rgb};
 use hortus_diagram::{
     Color as DColor, Diagram, EdgeLine, LayoutOptions, Marker, Point as DPoint, Primitive, Rect,
@@ -62,14 +59,6 @@ pub(crate) fn layout_diagram(
         Diagram::C4(c4) => layout_c4(&c4, &options, fonts),
     })
     .map_err(|e| e.to_string())
-}
-
-pub(crate) fn rasterize_scene(
-    fonts: &mut FontAtlas,
-    scene: &DiagramScene,
-    palette: &Palette,
-) -> Result<RasterImage, String> {
-    pixmap_to_raster_image(rasterize_scene_pixmap(fonts, scene, palette)?)
 }
 
 pub(crate) fn rasterize_scene_pixmap(

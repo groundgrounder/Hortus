@@ -477,7 +477,7 @@ fn api_loopback_stream_approval_history_lifecycle_transcript_and_restore() {
         "# Alpha\n\nInitial alpha body.\n"
     );
     assert_eq!(
-        h.ws.active_session().text(),
+        h.ws.active_session().text().as_ref(),
         "# Alpha\n\nInitial alpha body.\n"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 4);

@@ -259,10 +259,6 @@ impl FrameWriter {
         })
     }
 
-    pub fn last_area(&self) -> Rect {
-        self.last_area
-    }
-
     /// Invalidates cached frame state so the next render emits a full clean redraw and cursor shape.
     pub fn reset_after_resume(&mut self, area: Rect) -> Result<(), String> {
         self.diff_buf.0.borrow_mut().clear();
@@ -419,6 +415,7 @@ mod tests {
             "a",
             16,
             32,
+            560,
             1,
         ));
         let (_, cursor) = writer

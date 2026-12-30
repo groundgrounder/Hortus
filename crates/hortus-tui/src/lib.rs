@@ -32,16 +32,6 @@ Options:
   --lang <en|zh>                         Interface language (default: config or en)
   --keymap <default|vim>                 Keyboard editing mode (default: config or default)
   --theme <NAME>                         Theme preset, ansi, or custom theme name
-  --dump-frame <COLS>x<ROWS>             Render one headless frame without a TTY
-  --cursor <LINE>:<COL>                  1-based cursor position for --dump-frame
-  --out-svg-or-txt <PATH>                Output path for --dump-frame (.svg embeds 2x PNG bitmaps)
-  --left-tab <files|search|tags>         Initial left rail tab for --dump-frame
-  --right-tab <outline|backlinks|changes|agent>
-                                         Initial right rail tab for --dump-frame
-  --open-settings <appearance|editor|agent>
-                                         Open settings panel tab for --dump-frame
-  --open-quick-open <QUERY>              Open quick-open prompt for --dump-frame
-  --agent-picker <model|think|slash>     Open inline Agent picker for --dump-frame
   -h, --help                             Show this help message
 
 Keys:

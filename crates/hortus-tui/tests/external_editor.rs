@@ -174,6 +174,7 @@ fn suspend_run_and_resume_emits_sequences_reloads_indexes_and_handles_nonzero_ex
         "x",
         16,
         32,
+        560,
         1,
     ));
     let mut dummy_out = Vec::new();

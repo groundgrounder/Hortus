@@ -681,7 +681,7 @@ fn short_row_table_spaces_free_scroll_wikilink_mode_and_modal_isolation() {
         10,
         80,
     ));
-    assert_eq!(hf.ws.active_session().text(), before_txt);
+    assert_eq!(hf.ws.active_session().text().as_ref(), before_txt.as_ref());
     assert_eq!(hf.ws.active_session().scroll_row, before_scroll);
     hf.ws.diagram_viewer.open = false;
     hf.frame();
@@ -705,7 +705,7 @@ fn short_row_table_spaces_free_scroll_wikilink_mode_and_modal_isolation() {
         10,
         80,
     ));
-    assert_eq!(hf.ws.active_session().text(), before_txt);
+    assert_eq!(hf.ws.active_session().text().as_ref(), before_txt.as_ref());
     assert_eq!(hf.ws.active_session().scroll_row, before_scroll);
     assert!(hf.ws.settings.open);
     hf.ws.settings.open = false;
@@ -731,7 +731,7 @@ fn short_row_table_spaces_free_scroll_wikilink_mode_and_modal_isolation() {
         10,
         80,
     ));
-    assert_eq!(hf.ws.active_session().text(), before_txt);
+    assert_eq!(hf.ws.active_session().text().as_ref(), before_txt.as_ref());
     assert_eq!(hf.ws.active_session().scroll_row, before_scroll);
     assert!(hf.ws.quick_open.open);
     hf.ws.quick_open.open = false;

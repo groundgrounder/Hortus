@@ -995,7 +995,7 @@ fn fence_motions_and_jumps_without_trailing_newline_and_empty_code_slot() {
     assert_eq!(h.ws.vim.mode, VimMode::Insert);
     assert_eq!(h.ws.active_session().cursor.byte_col, 0);
     h.press(KeyCode::Esc, KeyModifiers::empty());
-    assert_eq!(h.ws.active_session().text(), "```rust\n```");
+    assert_eq!(h.ws.active_session().text().as_ref(), "```rust\n```");
 }
 
 #[test]
@@ -1240,7 +1240,7 @@ fn drawer_fences_and_table_navigation_keys_preserve_wysiwyg() {
     set_cursor_to_line_containing(&mut h, "C --> D", 1);
     let before_j = h.ws.active_session().text();
     h.press(KeyCode::Char('J'), KeyModifiers::empty());
-    assert_eq!(h.ws.active_session().text(), before_j);
+    assert_eq!(h.ws.active_session().text().as_ref(), before_j.as_ref());
     assert!(h.ws.active_session().text().contains("  C --> D\n```"));
 
     set_cursor_to_line_containing(&mut h, "T --> U", 3);
@@ -1291,7 +1291,7 @@ fn drawer_fences_and_table_navigation_keys_preserve_wysiwyg() {
     set_cursor_to_line_containing(&mut h, "b^2", 1);
     let before_j = h.ws.active_session().text();
     h.press(KeyCode::Char('J'), KeyModifiers::empty());
-    assert_eq!(h.ws.active_session().text(), before_j);
+    assert_eq!(h.ws.active_session().text().as_ref(), before_j.as_ref());
     assert!(h.ws.active_session().text().contains("b^2\n$$"));
 
     set_cursor_to_line_containing(&mut h, "x^2 + y^2", 1);

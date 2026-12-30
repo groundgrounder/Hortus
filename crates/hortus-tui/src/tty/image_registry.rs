@@ -8,8 +8,8 @@ use crate::tty::Proto;
 use crate::tty::kitty::{encode_image_upload, encode_virtual_delete, encode_virtual_placement};
 use std::collections::{HashMap, HashSet};
 
-pub const MAX_UPLOADED_IMAGES: usize = 64;
-pub const MAX_UPLOADED_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_UPLOADED_IMAGES: usize = 256;
+pub const MAX_UPLOADED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ID_24BIT: u32 = 0x00FF_FFFF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -25,6 +25,7 @@ pub struct ImageAssetKey {
     pub content: String,
     pub target_px_w: u32,
     pub target_px_h: u32,
+    pub logical_width_key: u32,
     pub palette_fingerprint: u64,
 }
 
@@ -34,6 +35,7 @@ impl ImageAssetKey {
         content: impl Into<String>,
         target_px_w: u32,
         target_px_h: u32,
+        logical_width_key: u32,
         palette_fingerprint: u64,
     ) -> Self {
         Self {
@@ -41,6 +43,7 @@ impl ImageAssetKey {
             content: content.into(),
             target_px_w,
             target_px_h,
+            logical_width_key,
             palette_fingerprint,
         }
     }
@@ -113,10 +116,6 @@ impl ImageRegistry {
 
     pub fn uploaded_count(&self) -> usize {
         self.uploaded.len()
-    }
-
-    pub fn uploaded_bytes(&self) -> usize {
-        self.total_uploaded_bytes
     }
 
     pub fn all_uploaded_ids(&self) -> Vec<u32> {
@@ -278,9 +277,17 @@ mod tests {
             "10150",
             64,
             32,
+            0,
             7,
         ));
-        let id_b = reg.id_for(ImageAssetKey::new(AssetKind::MathInline, "9215", 64, 32, 7));
+        let id_b = reg.id_for(ImageAssetKey::new(
+            AssetKind::MathInline,
+            "9215",
+            64,
+            32,
+            0,
+            7,
+        ));
         assert_ne!(id_a, id_b);
         assert_eq!(
             reg.id_for(ImageAssetKey::new(
@@ -288,6 +295,7 @@ mod tests {
                 "10150",
                 64,
                 32,
+                0,
                 7
             )),
             id_a
@@ -363,6 +371,7 @@ mod tests {
                 format!("d{i}"),
                 32,
                 32,
+                560,
                 1,
             ));
             ids.push(id);

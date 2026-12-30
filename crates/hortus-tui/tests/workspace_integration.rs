@@ -462,7 +462,7 @@ fn session_snapshot_tracks_changes_outside_vault_and_restores_atomically() {
     h.press(KeyCode::Enter, KeyModifiers::empty());
     h.frame();
     assert_eq!(fs::read_to_string(&beta_path).unwrap(), baseline);
-    assert_eq!(h.ws.active_session().text(), baseline);
+    assert_eq!(h.ws.active_session().text().as_ref(), baseline);
     assert!(h.ws.search_index.search("RESTORE_ME_TOKEN", 1).is_empty());
     assert!(h.ws.changes.is_empty());
     assert!(h.buffer_text().contains("暂无未审阅改动"));
@@ -1112,7 +1112,7 @@ fn restore_rename_remaps_open_tab_and_refreshes_folder_indexes() {
         .expect("renamed change entry");
     ws.open_note_tab("renamed.md", None).unwrap();
     assert_eq!(ws.active_tab_ref().display_name, "renamed.md");
-    assert_eq!(ws.active_session().text(), original_beta);
+    assert_eq!(ws.active_session().text().as_ref(), original_beta.as_str());
     assert!(ws.restore_change(idx));
 
     assert!(vault.join("beta.md").is_file());
@@ -1130,7 +1130,7 @@ fn restore_rename_remaps_open_tab_and_refreshes_folder_indexes() {
         ws.active_session().open_path.as_deref(),
         Some(root.join("beta.md").as_path())
     );
-    assert_eq!(ws.active_session().text(), original_beta);
+    assert_eq!(ws.active_session().text().as_ref(), original_beta.as_str());
     assert!(!ws.active_session().dirty);
     let hits = ws.search_index.search("unikernel_token", 8);
     assert!(hits.iter().any(|hit| hit.path == "beta.md"));
@@ -1184,7 +1184,7 @@ fn restore_delete_reloads_open_tab_and_folder_listing() {
     assert_eq!(ws.folder_files().len(), 2);
     assert!(ws.folder_files().contains(&"beta.md".to_string()));
     assert_eq!(ws.active_tab_ref().display_name, "beta.md");
-    assert_eq!(ws.active_session().text(), original_beta);
+    assert_eq!(ws.active_session().text().as_ref(), original_beta.as_str());
     assert!(!ws.active_session().dirty);
     assert!(!ws.search_index.search("unikernel_token", 8).is_empty());
 }
@@ -1235,7 +1235,7 @@ fn restore_added_closes_unique_tab_and_selects_remaining_or_empty_placeholder() 
     };
     assert_eq!(rel_path, "keep.md");
     assert_eq!(ws.active_tab_ref().display_name, "keep.md");
-    assert_eq!(ws.active_session().text(), keep_text);
+    assert_eq!(ws.active_session().text().as_ref(), keep_text);
     assert!(!ws.active_session().dirty);
     assert!(ws.folder_files().iter().any(|f| f == "keep.md"));
     assert!(!ws.folder_files().iter().any(|f| f == "extra.md"));

@@ -146,7 +146,7 @@ fn booktabs_table_in_cell_edit_tab_append_pipe_escape_and_save() {
 
     h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
     assert!(!h.ws.active_session().dirty);
-    assert_eq!(fs::read_to_string(&file).unwrap(), src);
+    assert_eq!(fs::read_to_string(&file).unwrap(), src.as_ref());
     let entries: BTreeSet<String> = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -341,10 +341,26 @@ num = "#FFA657"
 
     let mut raster = Rasterizer::new();
     for (label, palette) in &cases {
-        let diag = raster
-            .rasterize_mermaid(mermaid_src, 640.0, palette)
+        let (diag, _, _) = raster
+            .rasterize_mermaid_fitted(
+                mermaid_src,
+                640.0,
+                80,
+                24,
+                hortus_tui::tty::CellMetrics::DEFAULT,
+                palette,
+            )
             .unwrap();
-        let math = raster.rasterize_math(math_src, true, palette).unwrap();
+        let (math, _, _) = raster
+            .rasterize_math_fitted(
+                math_src,
+                true,
+                80,
+                8,
+                hortus_tui::tty::CellMetrics::DEFAULT,
+                palette,
+            )
+            .unwrap();
 
         let assert_bg_and_no_border = |img: &RasterImage, bg: Rgb| {
             let (w, h, rgba) = decode_png_rgba(&img.png);
