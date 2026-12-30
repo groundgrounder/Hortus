@@ -167,6 +167,7 @@ impl Workspace {
                 self.toast = Some(tr(self.lang, Key::StatusReloadedConfig).to_owned());
             }
             TabKind::CustomThemeToml { .. } => {
+                self.cli_theme_override = None;
                 let patch = TuiConfigPatch {
                     theme: Some("custom".into()),
                     ..Default::default()
@@ -276,18 +277,18 @@ impl Workspace {
         if let Ok(cfg) = hortus_config::read_tui_config_from_config(dir) {
             self.tui_config = cfg;
         }
-        let config_lang_wins = prefer_config_over_cli && self.tui_config.language.is_some();
-        let explicit_lang = (!config_lang_wins)
-            .then_some(self.cli_lang_override)
-            .flatten();
-        let next_lang = resolve_language(explicit_lang, &self.tui_config);
+        if prefer_config_over_cli {
+            if self.tui_config.language.is_some() {
+                self.cli_lang_override = None;
+            }
+            self.cli_theme_override = None;
+            self.cli_proto_override = None;
+        }
+        let next_lang = resolve_language(self.cli_lang_override, &self.tui_config);
         if next_lang != self.lang {
             self.lang = next_lang;
         }
-        let explicit_theme = (!prefer_config_over_cli)
-            .then_some(self.cli_theme_override.as_deref())
-            .flatten();
-        let resolved = resolve_theme(explicit_theme, Some(dir));
+        let resolved = resolve_theme(self.cli_theme_override.as_deref(), Some(dir));
         let warning = resolved
             .warning
             .map(|_| tr(self.lang, Key::StatusThemeWarning).to_owned());
@@ -300,12 +301,7 @@ impl Workspace {
             self.osc66_enabled = next_osc;
             self.pending_raster_clear = true;
         }
-        let next_proto = resolve_effective_proto(
-            (!prefer_config_over_cli)
-                .then_some(self.cli_proto_override)
-                .flatten(),
-            &self.tui_config,
-        );
+        let next_proto = resolve_effective_proto(self.cli_proto_override, &self.tui_config);
         if next_proto != self.proto {
             self.proto = next_proto;
             self.pending_raster_clear = true;

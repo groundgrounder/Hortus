@@ -4,7 +4,7 @@ use common::{WorkspaceHarness, test_dirs};
 use crossterm::event::{KeyCode, KeyModifiers};
 use hortus_config::{Directories, InMemoryApiSecretStore};
 use hortus_tui::doc::Mode;
-use hortus_tui::i18n::Lang;
+use hortus_tui::i18n::{Key, Lang, tr};
 use hortus_tui::render::SettingsClick;
 use hortus_tui::tty::ProtoArg;
 use hortus_tui::workspace::{LiveApiConnectionTester, Workspace, WorkspaceEnv};
@@ -269,6 +269,97 @@ fn settings_appearance_language_row_clears_footer_at_regular_and_compact_sizes()
             }
         }
     }
+}
+
+#[test]
+fn saving_custom_theme_toml_clears_cli_theme_override_and_keeps_language() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_vault(&vault);
+    let dirs = test_dirs(&tmp);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let ws = Workspace::open_with_cli_lang(
+        &vault,
+        Some(Mode::Read),
+        Some(ProtoArg::Ascii),
+        Some("tokyonight_night".into()),
+        Some(Lang::Zh),
+        env_for(dirs.clone()),
+    )
+    .unwrap();
+    assert_eq!(ws.palette.slug, "tokyonight_night");
+    assert_eq!(ws.lang, Lang::Zh);
+    let mut h = WorkspaceHarness::new(ws, 140, 40);
+    h.frame();
+    h.ws.open_custom_theme_tab().unwrap();
+    h.frame();
+    let theme_path = dirs.config.join("themes/custom.toml");
+    let original = fs::read_to_string(&theme_path).unwrap();
+    let updated = original.replace(
+        "inherits = \"tokyonight_night\"",
+        "inherits = \"gruvbox_light_medium\"",
+    );
+    assert_ne!(original, updated);
+    let session = h.ws.active_session_mut();
+    let len_u16 = session.text().encode_utf16().count();
+    session.doc.replace(0, len_u16, &updated).unwrap();
+    session.dirty = true;
+    h.frame();
+    h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    h.frame();
+    assert_eq!(h.ws.palette.slug, "custom.toml");
+    assert_eq!(h.ws.lang, Lang::Zh);
+    assert_eq!(h.ws.cli_theme_override, None);
+
+    let session = h.ws.active_session_mut();
+    let len_u16 = session.text().encode_utf16().count();
+    session
+        .doc
+        .replace(0, len_u16, "inherits = \"nonexistent_preset\"\n")
+        .unwrap();
+    session.dirty = true;
+    h.frame();
+    h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    h.frame();
+    assert_eq!(
+        h.ws.toast.as_deref(),
+        Some(tr(Lang::Zh, Key::StatusThemeWarning))
+    );
+}
+
+#[test]
+fn saving_config_toml_language_clears_cli_override_for_later_custom_theme_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_vault(&vault);
+    let dirs = test_dirs(&tmp);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let cfg_path = dirs.config.join("config.toml");
+    fs::write(&cfg_path, "# Keep comment\nfont_size = 15.0\n").unwrap();
+
+    let ws = open_workspace(&vault, dirs.clone(), Some(Lang::En));
+    assert_eq!(ws.lang, Lang::En);
+    let mut h = WorkspaceHarness::new(ws, 140, 40);
+    h.frame();
+    h.ws.open_config_toml_tab().unwrap();
+
+    let updated = "# Keep comment\nfont_size = 15.0\n\n[tui]\nlanguage = \"zh\"\n";
+    let session = h.ws.active_session_mut();
+    let len_u16 = session.text().encode_utf16().count();
+    session.doc.replace(0, len_u16, updated).unwrap();
+    session.dirty = true;
+    h.frame();
+    h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    h.frame();
+    assert_eq!(h.ws.lang, Lang::Zh);
+    assert_eq!(h.ws.cli_lang_override, None);
+
+    h.ws.open_custom_theme_tab().unwrap();
+    h.frame();
+    h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    h.frame();
+    assert_eq!(h.ws.lang, Lang::Zh);
+    assert_eq!(h.ws.palette.slug, "custom.toml");
 }
 
 #[test]
