@@ -5,7 +5,7 @@
 //! Frameless Settings modal (`Ctrl+,`) using shared radio and single-line input row helpers.
 
 use crate::doc::Mode;
-use crate::i18n::{Key, tr};
+use crate::i18n::{Key, Lang, tr};
 use crate::render::{RenderOverlay, SettingsClick};
 use crate::theme::THEME_FAMILIES;
 use crate::tty::Proto;
@@ -272,6 +272,30 @@ pub(super) fn render_settings_dialog(
                 Rect::new(ax, body_y + 6, ae.saturating_sub(ax), 1),
                 SettingsClick::OpenCustomTheme,
             ));
+
+            ctx.label(
+                buf,
+                body_y + 8,
+                tr(lang, Key::SettingsLabelLanguage),
+                sel == 3,
+            );
+            ctx.radio_row(
+                buf,
+                overlay,
+                body_y + 8,
+                &[
+                    (
+                        ws.lang == Lang::En,
+                        tr(lang, Key::SettingsLanguageEnglish),
+                        SettingsClick::SetLanguage(Lang::En),
+                    ),
+                    (
+                        ws.lang == Lang::Zh,
+                        tr(lang, Key::SettingsLanguageChinese),
+                        SettingsClick::SetLanguage(Lang::Zh),
+                    ),
+                ],
+            );
         }
         SettingsTab::Editor => {
             ctx.label(

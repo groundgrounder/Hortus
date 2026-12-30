@@ -511,7 +511,7 @@ mod unix_pty {
             path: Path::new(&path),
             mode: Some(Mode::Edit),
             proto_arg: Some(ProtoArg::Kitty),
-            lang: Lang::Zh,
+            lang: Some(Lang::Zh),
             theme: Some("catppuccin_mocha"),
         })
         .expect("interactive TUI run failed");

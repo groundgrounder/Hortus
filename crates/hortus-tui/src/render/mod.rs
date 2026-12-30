@@ -13,7 +13,7 @@ mod settings;
 use crate::doc::Mode;
 use crate::doc::layout::VisualLayout;
 use crate::graphics::{RasterImage, Rasterizer};
-use crate::i18n::{Key, tr};
+use crate::i18n::{Key, Lang, tr};
 use crate::theme::Palette;
 use crate::tty::{CellMetrics, FrameImageRef, ImageRegistry, PLACEHOLDER_CHAR, Proto};
 use crate::ui::{display_width, fill_band, fill_rect, put_str};
@@ -56,6 +56,7 @@ pub enum SettingsClick {
     SelectTheme(&'static str),
     SetDarkLight(bool),
     OpenCustomTheme,
+    SetLanguage(Lang),
     SetDefaultMode(Mode),
     SetGraphics(Proto),
     SetOsc66(bool),

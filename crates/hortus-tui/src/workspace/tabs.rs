@@ -12,7 +12,7 @@ use crate::workspace::history::init_history_session;
 use crate::workspace::index::{scan_folder_and_index, upsert_indexes};
 use crate::workspace::{
     BufferTab, FocusPane, LeftTab, RightTab, TabKind, Workspace, WorkspaceScope,
-    resolve_effective_proto,
+    resolve_effective_proto, resolve_language,
 };
 use hortus_config::TuiConfigPatch;
 use std::fs;
@@ -276,6 +276,10 @@ impl Workspace {
         if let Ok(cfg) = hortus_config::read_tui_config_from_config(dir) {
             self.tui_config = cfg;
         }
+        let next_lang = resolve_language(self.cli_lang_override, &self.tui_config);
+        if next_lang != self.lang {
+            self.lang = next_lang;
+        }
         let explicit_theme = (!prefer_config_over_cli)
             .then_some(self.cli_theme_override.as_deref())
             .flatten();
@@ -303,6 +307,7 @@ impl Workspace {
             self.pending_raster_clear = true;
         }
         self.reload_settings_profiles();
+        self.rebuild_quick_open_entries();
         warning
     }
 }

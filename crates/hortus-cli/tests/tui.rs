@@ -414,3 +414,73 @@ fn tui_cli_dump_frame_supports_workspace_flags_and_masks_api_key() {
         assert!(help_out.contains(flag), "missing {flag} in:\n{help_out}");
     }
 }
+
+#[test]
+fn tui_language_defaults_to_english_ignoring_locale_and_honors_config_and_cli() {
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("cache");
+    let vault = tmp.path().join("notes");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("note.md"), "# Title\n\nBody text.\n").unwrap();
+
+    let run = |extra_args: &[&str]| -> String {
+        let out = Command::new(bin)
+            .env("HORTUS_CONFIG_DIR", &cfg_dir)
+            .env("HORTUS_DATA_DIR", &data_dir)
+            .env("HORTUS_CACHE_DIR", &cache_dir)
+            .env("LC_ALL", "zh_CN.UTF-8")
+            .env("LC_MESSAGES", "zh_CN.UTF-8")
+            .env("LANG", "zh_CN.UTF-8")
+            .args([
+                "tui",
+                vault.to_str().unwrap(),
+                "--proto",
+                "ascii",
+                "--dump-frame",
+                "120x36",
+            ])
+            .args(extra_args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // Chinese system locale is ignored: default UI is English.
+    let english = run(&[]);
+    assert!(english.contains(" Read "), "{english}");
+    assert!(english.contains("Settings"), "{english}");
+    assert!(english.contains("Files"), "{english}");
+    for zh in ["阅读", "编辑", "设置", "文件"] {
+        assert!(
+            !english.contains(zh),
+            "unexpected Chinese {zh} in:\n{english}"
+        );
+    }
+
+    // Explicit [tui].language = "zh" selects Chinese when --lang is absent.
+    fs::write(cfg_dir.join("config.toml"), "[tui]\nlanguage = \"zh\"\n").unwrap();
+    let chinese = run(&[]);
+    assert!(chinese.contains(" 阅读 "), "{chinese}");
+    assert!(chinese.contains("设置"), "{chinese}");
+    assert!(chinese.contains("文件"), "{chinese}");
+
+    // Command-line --lang en overrides config.toml.
+    let cli_english = run(&["--lang", "en"]);
+    assert!(cli_english.contains(" Read "), "{cli_english}");
+    assert!(cli_english.contains("Settings"), "{cli_english}");
+    for zh in ["阅读", "编辑", "设置"] {
+        assert!(
+            !cli_english.contains(zh),
+            "unexpected Chinese {zh} in:\n{cli_english}"
+        );
+    }
+}

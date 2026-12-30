@@ -29,7 +29,7 @@ Usage: hortus tui [FILE_OR_DIR] [OPTIONS]
 Options:
   --mode <read|edit|source>              Initial view mode (default: read for folder, edit for file)
   --proto <auto|kitty|ascii>             Graphics protocol override (default: config or auto)
-  --lang <en|zh>                         Interface language (default: follow system locale)
+  --lang <en|zh>                         Interface language (default: config or en)
   --theme <NAME>                         Theme preset, ansi, or custom theme name
   --dump-frame <COLS>x<ROWS>             Render one headless frame without a TTY
   --cursor <LINE>:<COL>                  1-based cursor position for --dump-frame
@@ -195,14 +195,12 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
         println!("{TUI_USAGE}");
         return Ok(());
     }
-    let lang = args.lang.unwrap_or_else(Lang::from_env);
-
     if let Some((cols, rows)) = args.dump_frame {
         return dump::run_dump(dump::DumpOptions {
             path: &args.path,
             mode: args.mode,
             proto_arg: args.proto,
-            lang,
+            lang: args.lang,
             theme: args.theme.as_deref(),
             cols,
             rows,
@@ -220,7 +218,7 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
         path: &args.path,
         mode: args.mode,
         proto_arg: args.proto,
-        lang,
+        lang: args.lang,
         theme: args.theme.as_deref(),
     })
 }

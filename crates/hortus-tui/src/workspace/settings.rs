@@ -5,7 +5,7 @@
 //! Settings dialog state, unified `[tui]` patching, and non-blocking in-memory connection tests.
 
 use crate::doc::Mode;
-use crate::i18n::{Key, format_models_ok, localized_api_error, tr};
+use crate::i18n::{Key, Lang, format_models_ok, localized_api_error, tr};
 use crate::theme::{THEME_FAMILIES, resolve_theme};
 use crate::tty::Proto;
 use crate::ui::SingleLineInput;
@@ -370,6 +370,30 @@ impl Workspace {
             osc66_heading_scale: Some(enabled),
             ..Default::default()
         });
+    }
+
+    pub fn apply_language(&mut self, lang: Lang) {
+        let value = match lang {
+            Lang::En => "en",
+            Lang::Zh => "zh",
+        };
+        self.lang = lang;
+        self.cli_lang_override = None;
+        self.tui_config.language = Some(value.to_owned());
+        self.patch_tui_config(TuiConfigPatch {
+            language: Some(value.to_owned()),
+            ..Default::default()
+        });
+        self.reload_settings_profiles();
+        self.rebuild_quick_open_entries();
+    }
+
+    pub fn toggle_language(&mut self) {
+        let next = match self.lang {
+            Lang::En => Lang::Zh,
+            Lang::Zh => Lang::En,
+        };
+        self.apply_language(next);
     }
 
     pub fn save_settings_base_url(&mut self) -> bool {

@@ -1,0 +1,201 @@
+mod common;
+
+use common::{WorkspaceHarness, test_dirs};
+use crossterm::event::{KeyCode, KeyModifiers};
+use hortus_config::{Directories, InMemoryApiSecretStore};
+use hortus_tui::doc::Mode;
+use hortus_tui::i18n::Lang;
+use hortus_tui::render::SettingsClick;
+use hortus_tui::tty::ProtoArg;
+use hortus_tui::workspace::{LiveApiConnectionTester, Workspace, WorkspaceEnv};
+use std::fs;
+use std::sync::Arc;
+
+fn env_for(dirs: Directories) -> WorkspaceEnv {
+    WorkspaceEnv::for_dirs(
+        dirs,
+        Arc::new(InMemoryApiSecretStore::new()),
+        Arc::new(LiveApiConnectionTester),
+        false,
+    )
+}
+
+fn populate_vault(vault: &std::path::Path) {
+    fs::create_dir_all(vault).unwrap();
+    fs::write(vault.join("note.md"), "# Title\n\nBody text.\n").unwrap();
+}
+
+fn open_workspace(vault: &std::path::Path, dirs: Directories, cli_lang: Option<Lang>) -> Workspace {
+    Workspace::open_with_cli_lang(
+        vault,
+        Some(Mode::Read),
+        Some(ProtoArg::Ascii),
+        None,
+        cli_lang,
+        env_for(dirs),
+    )
+    .unwrap()
+}
+
+#[test]
+fn config_language_is_used_only_without_cli_override_and_defaults_to_english() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_vault(&vault);
+    let dirs = test_dirs(&tmp);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let cfg_path = dirs.config.join("config.toml");
+
+    // Unset language -> English even under a Chinese locale environment.
+    let ws = open_workspace(&vault, dirs.clone(), None);
+    assert_eq!(ws.lang, Lang::En);
+
+    fs::write(&cfg_path, "[tui]\nlanguage = \"zh\"\n").unwrap();
+    let ws = open_workspace(&vault, dirs.clone(), None);
+    assert_eq!(ws.lang, Lang::Zh);
+
+    // Explicit CLI language wins over config.toml.
+    let ws = open_workspace(&vault, dirs.clone(), Some(Lang::En));
+    assert_eq!(ws.lang, Lang::En);
+
+    // English config also clears any previous Chinese selection.
+    fs::write(&cfg_path, "[tui]\nlanguage = \"en\"\n").unwrap();
+    let ws = open_workspace(&vault, dirs.clone(), None);
+    assert_eq!(ws.lang, Lang::En);
+}
+
+#[test]
+fn settings_appearance_switches_language_live_and_persists_commented_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_vault(&vault);
+    let dirs = test_dirs(&tmp);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let cfg_path = dirs.config.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "# Keep comment\nfont_size = 15.0\n\n[tui]\n# Keep tui comment\ntheme = \"catppuccin_mocha\"\n",
+    )
+    .unwrap();
+
+    let ws = open_workspace(&vault, dirs.clone(), None);
+    assert_eq!(ws.lang, Lang::En);
+    let mut h = WorkspaceHarness::new(ws, 140, 40);
+    h.frame();
+    h.press(KeyCode::Char(','), KeyModifiers::CONTROL);
+    h.frame();
+    let initial = h.buffer_text();
+    assert!(initial.contains("Language"), "{initial}");
+    assert!(initial.contains("English"), "{initial}");
+    assert!(initial.contains("简体中文"), "{initial}");
+
+    // Keyboard: move to the Language row and toggle with Right.
+    for _ in 0..3 {
+        h.press(KeyCode::Down, KeyModifiers::empty());
+    }
+    h.press(KeyCode::Right, KeyModifiers::empty());
+    h.frame();
+    assert_eq!(h.ws.lang, Lang::Zh);
+    let chinese = h.buffer_text();
+    assert!(chinese.contains("语言"), "{chinese}");
+    assert!(chinese.contains("简体中文"), "{chinese}");
+    assert!(chinese.contains("设置"), "{chinese}");
+    let config = fs::read_to_string(&cfg_path).unwrap();
+    assert!(config.contains("# Keep comment"), "{config}");
+    assert!(config.contains("# Keep tui comment"), "{config}");
+    assert!(config.contains("language = \"zh\""), "{config}");
+    assert!(config.contains("theme = \"catppuccin_mocha\""), "{config}");
+    assert!(
+        h.ws.settings
+            .profiles
+            .iter()
+            .any(|p| p.name == "OpenAI 兼容"),
+        "localized profile names were not refreshed: {:?}",
+        h.ws.settings
+            .profiles
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // Keyboard: Left toggles back to English and persists "en".
+    h.press(KeyCode::Left, KeyModifiers::empty());
+    h.frame();
+    assert_eq!(h.ws.lang, Lang::En);
+    let config = fs::read_to_string(&cfg_path).unwrap();
+    assert!(config.contains("# Keep comment"), "{config}");
+    assert!(config.contains("# Keep tui comment"), "{config}");
+    assert!(config.contains("language = \"en\""), "{config}");
+
+    // Enter on the selected Language row toggles to Chinese.
+    h.press(KeyCode::Enter, KeyModifiers::empty());
+    h.frame();
+    assert_eq!(h.ws.lang, Lang::Zh);
+    assert!(
+        fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("language = \"zh\"")
+    );
+
+    // Mouse click on the English option switches immediately and persists "en".
+    let rect = h
+        .last_overlay
+        .settings_controls
+        .iter()
+        .find(|(_, action)| *action == SettingsClick::SetLanguage(Lang::En))
+        .map(|(rect, _)| *rect)
+        .expect("English language option");
+    h.click(rect.x, rect.y);
+    h.frame();
+    assert_eq!(h.ws.lang, Lang::En);
+    let config = fs::read_to_string(&cfg_path).unwrap();
+    assert!(config.contains("# Keep comment"), "{config}");
+    assert!(config.contains("language = \"en\""), "{config}");
+}
+
+#[test]
+fn saving_config_toml_language_hot_reloads_workspace_language() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_vault(&vault);
+    let dirs = test_dirs(&tmp);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let cfg_path = dirs.config.join("config.toml");
+    fs::write(&cfg_path, "# Keep comment\nfont_size = 15.0\n").unwrap();
+
+    let ws = open_workspace(&vault, dirs.clone(), None);
+    assert_eq!(ws.lang, Lang::En);
+    let mut h = WorkspaceHarness::new(ws, 140, 40);
+    h.frame();
+    h.ws.open_config_toml_tab().unwrap();
+
+    let updated =
+        "# Keep comment\nfont_size = 15.0\n\n[tui]\n# Keep language comment\nlanguage = \"zh\"\n";
+    let session = h.ws.active_session_mut();
+    let len_u16 = session.text().encode_utf16().count();
+    session.doc.replace(0, len_u16, updated).unwrap();
+    session.dirty = true;
+    h.frame();
+    h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    h.frame();
+    assert_eq!(h.ws.lang, Lang::Zh);
+    let text = h.buffer_text();
+    assert!(text.contains("设置"), "{text}");
+    let saved = fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("# Keep language comment"), "{saved}");
+    assert!(saved.contains("language = \"zh\""), "{saved}");
+
+    let updated =
+        "# Keep comment\nfont_size = 15.0\n\n[tui]\n# Keep language comment\nlanguage = \"en\"\n";
+    let session = h.ws.active_session_mut();
+    let len_u16 = session.text().encode_utf16().count();
+    session.doc.replace(0, len_u16, updated).unwrap();
+    session.dirty = true;
+    h.frame();
+    h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    h.frame();
+    assert_eq!(h.ws.lang, Lang::En);
+    let text = h.buffer_text();
+    assert!(text.contains("Settings"), "{text}");
+    assert!(!text.contains("设置"), "{text}");
+}

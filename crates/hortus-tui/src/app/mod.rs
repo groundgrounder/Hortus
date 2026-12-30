@@ -21,9 +21,7 @@ use crate::render::{
 };
 use crate::tty::frame_writer::Osc66Payload;
 use crate::tty::{CellMetrics, FrameCommit, FrameWriter, ImageRegistry, ProtoArg, TerminalGuard};
-use crate::workspace::{
-    AgentField, FocusPane, LeftTab, OpenOptions, RightTab, Workspace, WorkspaceEnv,
-};
+use crate::workspace::{AgentField, FocusPane, LeftTab, RightTab, Workspace, WorkspaceEnv};
 use crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
 use ratatui_core::layout::Rect;
 use std::path::Path;
@@ -33,19 +31,17 @@ pub struct RunOptions<'a> {
     pub path: &'a Path,
     pub mode: Option<Mode>,
     pub proto_arg: Option<ProtoArg>,
-    pub lang: Lang,
+    pub lang: Option<Lang>,
     pub theme: Option<&'a str>,
 }
 
 pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
-    let mut ws = Workspace::open(
+    let mut ws = Workspace::open_with_cli_lang(
         opts.path,
-        OpenOptions {
-            mode: opts.mode,
-            proto_arg: opts.proto_arg,
-            theme: opts.theme.map(str::to_owned),
-            lang: opts.lang,
-        },
+        opts.mode,
+        opts.proto_arg,
+        opts.theme.map(str::to_owned),
+        opts.lang,
         WorkspaceEnv::from_env(true),
     )
     .map_err(|e| e.to_string())?;

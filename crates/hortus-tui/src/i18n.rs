@@ -14,19 +14,12 @@ pub enum Lang {
 }
 
 impl Lang {
-    pub fn from_env() -> Self {
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(var) {
-                let lower = val.trim().to_ascii_lowercase();
-                if lower.starts_with("zh") {
-                    return Self::Zh;
-                }
-                if !lower.is_empty() && lower != "c" && lower != "posix" {
-                    return Self::En;
-                }
-            }
+    /// Resolves `[tui].language`; anything except `"zh"` falls back to English.
+    pub fn from_config(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("zh") => Self::Zh,
+            _ => Self::En,
         }
-        Self::En
     }
 
     pub fn parse(value: &str) -> Result<Self, String> {
@@ -115,6 +108,9 @@ pub enum Key {
     SettingsOpenConfigToml,
     SettingsLabelTheme,
     SettingsLabelColorMode,
+    SettingsLabelLanguage,
+    SettingsLanguageEnglish,
+    SettingsLanguageChinese,
     SettingsModeDark,
     SettingsModeLight,
     SettingsThemeAnsi,
@@ -372,6 +368,12 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::SettingsLabelTheme) => "色彩主题",
         (Lang::En, Key::SettingsLabelColorMode) => "Color mode",
         (Lang::Zh, Key::SettingsLabelColorMode) => "明暗模式",
+        (Lang::En, Key::SettingsLabelLanguage) => "Language",
+        (Lang::Zh, Key::SettingsLabelLanguage) => "语言",
+        (Lang::En, Key::SettingsLanguageEnglish) => "English",
+        (Lang::Zh, Key::SettingsLanguageEnglish) => "English",
+        (Lang::En, Key::SettingsLanguageChinese) => "简体中文",
+        (Lang::Zh, Key::SettingsLanguageChinese) => "简体中文",
         (Lang::En, Key::SettingsModeDark) => "Dark",
         (Lang::Zh, Key::SettingsModeDark) => "深色",
         (Lang::En, Key::SettingsModeLight) => "Light",

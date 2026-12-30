@@ -14,6 +14,7 @@ pub struct TuiConfig {
     pub default_mode: Option<String>,
     pub graphics_protocol: Option<String>,
     pub osc66_heading_scale: Option<bool>,
+    pub language: Option<String>,
 }
 
 impl TuiConfig {
@@ -30,6 +31,7 @@ pub struct TuiConfigPatch {
     pub default_mode: Option<String>,
     pub graphics_protocol: Option<String>,
     pub osc66_heading_scale: Option<bool>,
+    pub language: Option<String>,
 }
 
 fn normalize_tui_theme(raw: &str) -> io::Result<String> {
@@ -55,6 +57,14 @@ fn normalize_tui_graphics_protocol(raw: &str) -> io::Result<&'static str> {
         "kitty_unicode" | "kitty" => Ok("kitty_unicode"),
         "ascii" => Ok("ascii"),
         _ => Err(io::Error::other("config.tui_graphics_protocol_invalid")),
+    }
+}
+
+fn normalize_tui_language(raw: &str) -> io::Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "en" | "en-us" | "en_us" => Ok("en"),
+        "zh" | "zh-cn" | "zh_cn" | "zh-hans" => Ok("zh"),
+        _ => Err(io::Error::other("config.tui_language_invalid")),
     }
 }
 
@@ -113,11 +123,25 @@ pub(crate) fn read_tui_config_from_document(doc: &DocumentMut) -> io::Result<Tui
                 .ok_or_else(|| io::Error::other("config.tui_osc66_invalid"))?,
         ),
     };
+    let language = match table.get("language") {
+        None => None,
+        Some(item) => {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| io::Error::other("config.tui_language_invalid"))?;
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(normalize_tui_language(raw)?.to_owned())
+            }
+        }
+    };
     Ok(TuiConfig {
         theme,
         default_mode,
         graphics_protocol,
         osc66_heading_scale,
+        language,
     })
 }
 
@@ -141,11 +165,17 @@ pub(crate) fn apply_tui_config_patch(
         .as_deref()
         .map(normalize_tui_graphics_protocol)
         .transpose()?;
+    let language = patch
+        .language
+        .as_deref()
+        .map(normalize_tui_language)
+        .transpose()?;
 
     if theme.is_none()
         && default_mode.is_none()
         && graphics_protocol.is_none()
         && patch.osc66_heading_scale.is_none()
+        && language.is_none()
     {
         return Ok(());
     }
@@ -178,6 +208,9 @@ pub(crate) fn apply_tui_config_patch(
     }
     if let Some(osc66) = patch.osc66_heading_scale {
         set_value(table, "osc66_heading_scale", Value::from(osc66));
+    }
+    if let Some(language) = language {
+        set_value(table, "language", Value::from(language));
     }
     Ok(())
 }
@@ -461,12 +494,14 @@ bad = 123
                 default_mode: Some("edit".into()),
                 graphics_protocol: Some("kitty".into()),
                 osc66_heading_scale: Some(false),
+                language: Some("zh-CN".into()),
             })
             .unwrap();
         assert_eq!(saved.theme.as_deref(), Some("gruvbox_dark_medium"));
         assert_eq!(saved.default_mode.as_deref(), Some("edit"));
         assert_eq!(saved.graphics_protocol.as_deref(), Some("kitty_unicode"));
         assert_eq!(saved.osc66_heading_scale, Some(false));
+        assert_eq!(saved.language.as_deref(), Some("zh"));
         assert!(!saved.effective_osc66());
 
         let updated = fs::read_to_string(store.directories.config.join("config.toml")).unwrap();
@@ -595,6 +630,75 @@ api_key = "sk-api-leak"
         assert!(!final_text.contains("sk-top-leak"));
         assert!(!final_text.contains("sk-cli-leak"));
         assert!(!final_text.contains("sk-api-leak"));
+    }
+
+    #[test]
+    fn tui_language_normalizes_aliases_and_rejects_invalid_values() {
+        for (raw, expected) in [
+            ("en", "en"),
+            ("en-US", "en"),
+            ("en_us", "en"),
+            ("zh", "zh"),
+            ("zh-CN", "zh"),
+            ("zh_cn", "zh"),
+            ("zh-hans", "zh"),
+        ] {
+            assert_eq!(normalize_tui_language(raw).unwrap(), expected);
+        }
+        for raw in ["", "fr", "zh-tw", "english"] {
+            let err = normalize_tui_language(raw).unwrap_err();
+            assert_eq!(err.to_string(), "config.tui_language_invalid");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        fs::write(&cfg_path, "# keep comment\n[tui]\nlanguage = \"\"\n").unwrap();
+        assert_eq!(
+            read_tui_config_from_config(tmp.path()).unwrap().language,
+            None
+        );
+        fs::write(
+            &cfg_path,
+            "# keep comment\n[tui]\n# keep tui comment\nlanguage = \"zh-cn\" # keep inline\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_tui_config_from_config(tmp.path())
+                .unwrap()
+                .language
+                .as_deref(),
+            Some("zh")
+        );
+        fs::write(&cfg_path, "[tui]\nlanguage = \"fr\"\n").unwrap();
+        let err = read_tui_config_from_config(tmp.path()).unwrap_err();
+        assert_eq!(err.to_string(), "config.tui_language_invalid");
+
+        fs::write(
+            &cfg_path,
+            "font_size = 15.0\ndefault_view = \"reading\"\n# keep comment\n[tui]\n# keep tui comment\nlanguage = \"zh\"\n",
+        )
+        .unwrap();
+        let store = Store::open(Directories {
+            config: tmp.path().to_path_buf(),
+            cache: tmp.path().join("cache"),
+            data: tmp.path().join("data"),
+        })
+        .unwrap();
+        let saved = store
+            .save_tui_config(&TuiConfigPatch {
+                language: Some("en-US".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.language.as_deref(), Some("en"));
+        let updated = fs::read_to_string(&cfg_path).unwrap();
+        for expected in ["# keep comment", "# keep tui comment", "language = \"en\""] {
+            assert!(
+                updated.contains(expected),
+                "missing {expected:?} in:\n{updated}"
+            );
+        }
+        assert!(!updated.contains("zh"));
     }
 
     #[test]

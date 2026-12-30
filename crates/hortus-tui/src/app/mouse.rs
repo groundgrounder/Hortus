@@ -359,6 +359,7 @@ pub fn handle_workspace_mouse(
 fn apply_settings_click(ws: &mut Workspace, action: SettingsClick) {
     match action {
         SettingsClick::SelectTheme(slug) => ws.apply_theme_slug(slug),
+        SettingsClick::SetLanguage(lang) => ws.apply_language(lang),
         SettingsClick::SetDarkLight(dark) => {
             let next = current_family_variant(&ws.palette.slug, dark);
             ws.apply_theme_slug(next);

@@ -15,7 +15,7 @@ use crate::theme::Palette;
 use crate::tty::{CellMetrics, ImageRegistry, PLACEHOLDER_CHAR, ProtoArg};
 use crate::ui::grapheme_width;
 use crate::workspace::agent::AgentPicker;
-use crate::workspace::{LeftTab, OpenOptions, RightTab, SettingsTab, Workspace, WorkspaceEnv};
+use crate::workspace::{LeftTab, RightTab, SettingsTab, Workspace, WorkspaceEnv};
 use base64::Engine as _;
 use ratatui_core::backend::TestBackend;
 use ratatui_core::buffer::Buffer;
@@ -30,7 +30,7 @@ pub struct DumpOptions<'a> {
     pub path: &'a Path,
     pub mode: Option<Mode>,
     pub proto_arg: Option<ProtoArg>,
-    pub lang: Lang,
+    pub lang: Option<Lang>,
     pub theme: Option<&'a str>,
     pub cols: u16,
     pub rows: u16,
@@ -44,14 +44,12 @@ pub struct DumpOptions<'a> {
 }
 
 pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
-    let mut ws = Workspace::open(
+    let mut ws = Workspace::open_with_cli_lang(
         opts.path,
-        OpenOptions {
-            mode: opts.mode,
-            proto_arg: opts.proto_arg,
-            theme: opts.theme.map(str::to_owned),
-            lang: opts.lang,
-        },
+        opts.mode,
+        opts.proto_arg,
+        opts.theme.map(str::to_owned),
+        opts.lang,
         WorkspaceEnv::from_env(false),
     )
     .map_err(|e| e.to_string())?;

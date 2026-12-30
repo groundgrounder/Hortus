@@ -213,6 +213,13 @@ pub struct OpenOptions {
     pub lang: Lang,
 }
 
+struct ResolvedOpenOptions {
+    mode: Option<Mode>,
+    proto_arg: Option<ProtoArg>,
+    theme: Option<String>,
+    cli_lang_override: Option<Lang>,
+}
+
 pub struct Workspace {
     pub scope: WorkspaceScope,
     pub tabs: Vec<BufferTab>,
@@ -256,6 +263,7 @@ pub struct Workspace {
     pub cli_mode_override: Option<Mode>,
     pub cli_proto_override: Option<ProtoArg>,
     pub cli_theme_override: Option<String>,
+    pub cli_lang_override: Option<Lang>,
     pub proto: Proto,
     pub lang: Lang,
     pub palette: Palette,
@@ -268,6 +276,43 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn open(target: &Path, opts: OpenOptions, env: WorkspaceEnv) -> io::Result<Self> {
+        Self::open_with_params(
+            target,
+            ResolvedOpenOptions {
+                mode: opts.mode,
+                proto_arg: opts.proto_arg,
+                theme: opts.theme,
+                cli_lang_override: Some(opts.lang),
+            },
+            env,
+        )
+    }
+
+    pub fn open_with_cli_lang(
+        target: &Path,
+        mode: Option<Mode>,
+        proto_arg: Option<ProtoArg>,
+        theme: Option<String>,
+        cli_lang_override: Option<Lang>,
+        env: WorkspaceEnv,
+    ) -> io::Result<Self> {
+        Self::open_with_params(
+            target,
+            ResolvedOpenOptions {
+                mode,
+                proto_arg,
+                theme,
+                cli_lang_override,
+            },
+            env,
+        )
+    }
+
+    fn open_with_params(
+        target: &Path,
+        opts: ResolvedOpenOptions,
+        env: WorkspaceEnv,
+    ) -> io::Result<Self> {
         let abs = std::path::absolute(target)?;
         let meta = fs::metadata(&abs)?;
         let is_dir = meta.is_dir();
@@ -288,17 +333,19 @@ impl Workspace {
         });
 
         let mut startup_warning = None;
+        let warning_lang = opts.cli_lang_override.unwrap_or(Lang::En);
         let tui_config = if let Some(dir) = config_dir.as_deref() {
             match hortus_config::read_tui_config_from_config(dir) {
                 Ok(cfg) => cfg,
                 Err(_) => {
-                    startup_warning = Some(tr(opts.lang, Key::StatusConfigIgnored).to_owned());
+                    startup_warning = Some(tr(warning_lang, Key::StatusConfigIgnored).to_owned());
                     TuiConfig::default()
                 }
             }
         } else {
             TuiConfig::default()
         };
+        let lang = resolve_language(opts.cli_lang_override, &tui_config);
 
         let resolved_theme = resolve_theme_from_config(
             opts.theme.as_deref(),
@@ -306,7 +353,7 @@ impl Workspace {
             config_dir.as_deref(),
         );
         if startup_warning.is_none() && resolved_theme.warning.is_some() {
-            startup_warning = Some(tr(opts.lang, Key::StatusThemeWarning).to_owned());
+            startup_warning = Some(tr(lang, Key::StatusThemeWarning).to_owned());
         }
         let palette = resolved_theme.palette;
         let proto = resolve_effective_proto(opts.proto_arg, &tui_config);
@@ -433,8 +480,9 @@ impl Workspace {
             cli_mode_override: opts.mode,
             cli_proto_override: opts.proto_arg,
             cli_theme_override: opts.theme,
+            cli_lang_override: opts.cli_lang_override,
             proto,
-            lang: opts.lang,
+            lang,
             palette,
             osc66_enabled,
             toast: startup_warning,
@@ -629,6 +677,10 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         self.close_backend_and_finish_history();
     }
+}
+
+pub(crate) fn resolve_language(cli: Option<Lang>, tui_cfg: &TuiConfig) -> Lang {
+    cli.unwrap_or_else(|| Lang::from_config(tui_cfg.language.as_deref()))
 }
 
 fn effective_mode(cli: Option<Mode>, tui_cfg: &TuiConfig, is_folder: bool) -> Mode {

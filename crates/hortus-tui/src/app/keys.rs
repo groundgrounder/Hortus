@@ -564,8 +564,8 @@ fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
         KeyCode::Up => SelectableList::move_up(&mut ws.settings.selected_row),
         KeyCode::Down => {
             let max_len = match ws.settings.tab {
-                SettingsTab::Appearance | SettingsTab::Editor => 3,
-                SettingsTab::Agent => 4,
+                SettingsTab::Editor => 3,
+                SettingsTab::Appearance | SettingsTab::Agent => 4,
             };
             SelectableList::move_down(&mut ws.settings.selected_row, max_len);
         }
@@ -603,6 +603,7 @@ fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
                 }
             }
             (SettingsTab::Agent, 3) => ws.copy_mcp_config(),
+            (SettingsTab::Appearance, 3) => ws.toggle_language(),
             _ => cycle_settings_row(ws, 1),
         },
         _ => {}
@@ -630,6 +631,7 @@ fn cycle_settings_row(ws: &mut Workspace, dir: isize) {
             }
         }
         (SettingsTab::Appearance, 1) => ws.toggle_theme_dark_light(!ws.palette.dark),
+        (SettingsTab::Appearance, 3) => ws.toggle_language(),
         (SettingsTab::Editor, 0) => {
             let modes = [Mode::Read, Mode::Edit, Mode::Source];
             let cur = modes
