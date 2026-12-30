@@ -246,16 +246,32 @@ pub(crate) fn resolve_keymap(cli: Option<Keymap>, tui_cfg: &TuiConfig) -> Keymap
     cli.unwrap_or_else(|| Keymap::from_config(tui_cfg.keymap.as_deref()))
 }
 
-pub(super) fn effective_mode(cli: Option<Mode>, tui_cfg: &TuiConfig, is_folder: bool) -> Mode {
-    if let Some(m) = cli {
-        return m;
+pub(crate) fn normalize_mode_for_keymap(mode: Mode, keymap: Keymap) -> Mode {
+    if keymap == Keymap::Vim && mode == Mode::Read {
+        Mode::Edit
+    } else {
+        mode
     }
-    if let Some(cfg_mode) = tui_cfg.default_mode.as_deref()
+}
+
+pub(super) fn effective_mode(
+    cli: Option<Mode>,
+    tui_cfg: &TuiConfig,
+    is_folder: bool,
+    keymap: Keymap,
+) -> Mode {
+    let raw = if let Some(m) = cli {
+        m
+    } else if let Some(cfg_mode) = tui_cfg.default_mode.as_deref()
         && let Ok(parsed) = Mode::parse(cfg_mode)
     {
-        return parsed;
-    }
-    if is_folder { Mode::Read } else { Mode::Edit }
+        parsed
+    } else if is_folder {
+        Mode::Read
+    } else {
+        Mode::Edit
+    };
+    normalize_mode_for_keymap(raw, keymap)
 }
 
 pub(crate) fn resolve_effective_proto(cli: Option<ProtoArg>, tui_cfg: &TuiConfig) -> Proto {

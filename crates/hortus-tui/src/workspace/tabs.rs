@@ -108,8 +108,10 @@ impl Workspace {
             .unwrap_or_default();
 
         let current_text = self.active_session().text();
+        let keymap = self.keymap;
         let tab = self.active_tab_mut();
         tab.session.upgrade_to_folder(root.clone(), rel.clone());
+        tab.session.mode = crate::workspace::normalize_mode_for_keymap(tab.session.mode, keymap);
         tab.kind = TabKind::VaultNote {
             rel_path: rel.clone(),
         };
@@ -363,6 +365,8 @@ impl Workspace {
             self.lang = next_lang;
         }
         let next_keymap = resolve_keymap(self.cli_keymap_override, &self.tui_config);
+        let needs_normalize =
+            next_keymap != self.keymap || next_keymap == crate::workspace::Keymap::Vim;
         if next_keymap != self.keymap {
             self.keymap = next_keymap;
             self.vim.reset_for_keymap(next_keymap);
@@ -372,6 +376,9 @@ impl Workspace {
             self.tui_config.theme.as_deref(),
             Some(dir),
         );
+        if needs_normalize {
+            self.normalize_tabs_for_keymap();
+        }
         let warning = resolved
             .warning
             .map(|_| tr(self.lang, Key::StatusThemeWarning).to_owned());
@@ -392,6 +399,55 @@ impl Workspace {
         self.reload_settings_profiles();
         self.rebuild_quick_open_entries();
         Ok(warning)
+    }
+
+    pub(crate) fn normalize_tabs_for_keymap(&mut self) {
+        let keymap = self.keymap;
+        for tab in &mut self.tabs {
+            let is_raw_config = matches!(
+                tab.kind,
+                TabKind::ConfigToml { .. } | TabKind::CustomThemeToml { .. }
+            );
+            if is_raw_config {
+                continue;
+            }
+            let s = &mut tab.session;
+            s.expanded_drawer = None;
+            if keymap == crate::workspace::Keymap::Vim && s.mode == Mode::Read {
+                if s.last_viewport_rows > 0 && s.scroll_row == s.last_scroll_row {
+                    if !s.last_cursor_in_viewport {
+                        let max_line = s.line_count().saturating_sub(1);
+                        s.cursor = SourcePos {
+                            line: s.last_scroll_anchor_line.min(max_line),
+                            byte_col: 0,
+                        };
+                        s.cursor_affinity = crate::doc::WrapAffinity::Downstream;
+                        s.preferred_col = None;
+                    }
+                } else if s.scroll_row > 0 {
+                    let max_line = s.line_count().saturating_sub(1);
+                    let anchor = s.scroll_row.min(max_line);
+                    let vp = s.last_viewport_rows;
+                    let out_of_vp = s.cursor.line < anchor
+                        || (vp > 0 && s.cursor.line >= anchor.saturating_add(vp));
+                    if out_of_vp {
+                        s.cursor = SourcePos {
+                            line: anchor,
+                            byte_col: 0,
+                        };
+                        s.cursor_affinity = crate::doc::WrapAffinity::Downstream;
+                        s.preferred_col = None;
+                    }
+                }
+                s.mode = Mode::Edit;
+                s.collapsed_drawer = None;
+                s.active_table_cell = None;
+                s.pending_table_space = None;
+                s.free_scroll = false;
+                s.break_undo_group();
+                s.clamp_cursor();
+            }
+        }
     }
 
     /// Re-validates all open folder note tabs against disk using `note_path` + `O_NOFOLLOW`.

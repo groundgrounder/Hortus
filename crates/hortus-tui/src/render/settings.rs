@@ -332,11 +332,21 @@ pub(super) fn render_settings_dialog(
                     sel == 0,
                 );
                 let m = ws.configured_default_mode();
-                ctx.radio_row(
-                    buf,
-                    overlay,
-                    body_y,
-                    &[
+                let items = if ws.keymap == Keymap::Vim {
+                    vec![
+                        (
+                            m == Mode::Edit,
+                            tr(lang, Key::ModeEdit),
+                            SettingsClick::SetDefaultMode(Mode::Edit),
+                        ),
+                        (
+                            m == Mode::Source,
+                            tr(lang, Key::ModeSource),
+                            SettingsClick::SetDefaultMode(Mode::Source),
+                        ),
+                    ]
+                } else {
+                    vec![
                         (
                             m == Mode::Read,
                             tr(lang, Key::ModeRead),
@@ -352,8 +362,9 @@ pub(super) fn render_settings_dialog(
                             tr(lang, Key::ModeSource),
                             SettingsClick::SetDefaultMode(Mode::Source),
                         ),
-                    ],
-                );
+                    ]
+                };
+                ctx.radio_row(buf, overlay, body_y, &items);
             }
             if body_y + 2 < foot_y {
                 ctx.label(

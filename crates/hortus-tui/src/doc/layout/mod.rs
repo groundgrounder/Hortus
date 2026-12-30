@@ -212,6 +212,8 @@ pub struct LayoutParams<'a> {
     pub pending_table_space: Option<PendingTableSpace>,
     pub content_width: usize,
     pub collapsed_drawer: Option<DrawerId>,
+    pub vim_drawer_opt_in: bool,
+    pub expanded_drawer: Option<DrawerId>,
     pub osc66_heading_scale: bool,
     pub cell_metrics: CellMetrics,
     pub image_registry: &'a mut ImageRegistry,
@@ -389,7 +391,12 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             let drawer_id = DrawerId::Frontmatter;
             let show_fm = params.mode == Mode::Edit
                 && params.cursor.line <= fm_end
-                && params.collapsed_drawer != Some(drawer_id);
+                && drawer_expanded(
+                    params.vim_drawer_opt_in,
+                    params.expanded_drawer,
+                    params.collapsed_drawer,
+                    drawer_id,
+                );
             if show_fm {
                 active_drawer = Some(drawer_id);
                 for l in 0..=fm_end {
@@ -489,7 +496,12 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
                 params.cursor.line >= block.start_line && params.cursor.line <= block.end_line;
             let show_drawer = params.mode == Mode::Edit
                 && cursor_in
-                && params.collapsed_drawer != Some(drawer_id);
+                && drawer_expanded(
+                    params.vim_drawer_opt_in,
+                    params.expanded_drawer,
+                    params.collapsed_drawer,
+                    drawer_id,
+                );
             let vstart = rows.len();
             if show_drawer {
                 active_drawer = Some(drawer_id);
@@ -543,7 +555,12 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
                 params.cursor.line >= mblock.start_line && params.cursor.line <= mblock.end_line;
             let show_drawer = params.mode == Mode::Edit
                 && cursor_in
-                && params.collapsed_drawer != Some(drawer_id);
+                && drawer_expanded(
+                    params.vim_drawer_opt_in,
+                    params.expanded_drawer,
+                    params.collapsed_drawer,
+                    drawer_id,
+                );
             let vstart = rows.len();
             if show_drawer {
                 active_drawer = Some(drawer_id);
@@ -731,6 +748,19 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
         foldables,
         content_width,
         active_drawer,
+    }
+}
+
+fn drawer_expanded(
+    vim_opt_in: bool,
+    expanded: Option<DrawerId>,
+    collapsed: Option<DrawerId>,
+    id: DrawerId,
+) -> bool {
+    if vim_opt_in {
+        expanded == Some(id)
+    } else {
+        collapsed != Some(id)
     }
 }
 

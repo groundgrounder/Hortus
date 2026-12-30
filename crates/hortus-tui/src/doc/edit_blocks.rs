@@ -13,6 +13,25 @@ use crate::doc::{
 use hortus_document::DocumentKind;
 use hortus_document::code_syntax::{FencedCodeModel, leading_indent_prefix};
 
+pub(crate) fn drawer_range_in_parsed(
+    parsed: &crate::doc::cache::ParsedDoc,
+    drawer_id: crate::doc::DrawerId,
+) -> Option<(usize, usize)> {
+    match drawer_id {
+        crate::doc::DrawerId::Frontmatter => parsed.scanned.frontmatter_end.map(|e| (0, e)),
+        crate::doc::DrawerId::Diagram(idx) => parsed
+            .scanned
+            .diagrams
+            .get(idx)
+            .map(|b| (b.start_line, b.end_line)),
+        crate::doc::DrawerId::Math(idx) => parsed
+            .scanned
+            .display_math
+            .get(idx)
+            .map(|b| (b.start_line, b.end_line)),
+    }
+}
+
 impl DocSession {
     /// Returns `(start_line, end_line, model)` when in `Edit` mode inside a closed non-Mermaid fenced code block.
     fn code_block_at_cursor(&self) -> Option<(usize, usize, FencedCodeModel)> {
@@ -38,20 +57,8 @@ impl DocSession {
             return false;
         };
         let parsed = self.parsed();
-        let range = match drawer_id {
-            crate::doc::DrawerId::Frontmatter => parsed.scanned.frontmatter_end.map(|e| (0, e)),
-            crate::doc::DrawerId::Diagram(idx) => parsed
-                .scanned
-                .diagrams
-                .get(idx)
-                .map(|b| (b.start_line, b.end_line)),
-            crate::doc::DrawerId::Math(idx) => parsed
-                .scanned
-                .display_math
-                .get(idx)
-                .map(|b| (b.start_line, b.end_line)),
-        };
-        range.is_some_and(|(s, e)| self.cursor.line >= s && self.cursor.line <= e)
+        drawer_range_in_parsed(&parsed, drawer_id)
+            .is_some_and(|(s, e)| self.cursor.line >= s && self.cursor.line <= e)
     }
 
     fn on_protected_drawer_fence(&self) -> bool {

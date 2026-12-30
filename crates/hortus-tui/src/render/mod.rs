@@ -593,32 +593,37 @@ fn render_statusline_workspace(
             },
         );
     } else {
-        let mode_label = match session.mode {
-            Mode::Read => tr(ws.lang, Key::ModeRead),
-            Mode::Edit => tr(ws.lang, Key::ModeEdit),
-            Mode::Source => tr(ws.lang, Key::ModeSource),
-        };
-        let badge = format!(" {mode_label} ");
         let badge_style = Style::default()
             .fg(palette.accent_on_fill_color())
             .bg(palette.accent_fill_color())
             .add_modifier(Modifier::BOLD);
-        let mut left_x = put_str(buf, rect.x, y, rect.right(), &badge, badge_style);
-
-        if ws.keymap == Keymap::Vim {
+        let mut left_x = if ws.keymap == Keymap::Vim {
             let vim_lbl = tr(ws.lang, ws.vim.status_badge_key());
-            left_x = put_str(
-                buf,
-                left_x + 1,
-                y,
-                left_limit,
-                vim_lbl,
-                Style::default()
-                    .fg(palette.accent_color())
-                    .bg(bar_bg)
-                    .add_modifier(Modifier::BOLD),
-            );
-        }
+            let badge = format!(" {vim_lbl} ");
+            let mut x = put_str(buf, rect.x, y, rect.right(), &badge, badge_style);
+            if session.mode == Mode::Source {
+                x = put_str(
+                    buf,
+                    x + 1,
+                    y,
+                    left_limit,
+                    tr(ws.lang, Key::ModeSource),
+                    Style::default()
+                        .fg(palette.accent_color())
+                        .bg(bar_bg)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+            x
+        } else {
+            let mode_label = match session.mode {
+                Mode::Read => tr(ws.lang, Key::ModeRead),
+                Mode::Edit => tr(ws.lang, Key::ModeEdit),
+                Mode::Source => tr(ws.lang, Key::ModeSource),
+            };
+            let badge = format!(" {mode_label} ");
+            put_str(buf, rect.x, y, rect.right(), &badge, badge_style)
+        };
 
         let display_name = &ws.active_tab_ref().display_name;
         if !display_name.is_empty() {

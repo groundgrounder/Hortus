@@ -175,7 +175,11 @@ fn cycle_settings_row(ws: &mut Workspace, dir: isize) {
         (SettingsTab::Appearance, 1) => ws.toggle_theme_dark_light(!ws.palette.dark),
         (SettingsTab::Appearance, 3) => ws.toggle_language(),
         (SettingsTab::Editor, 0) => {
-            let modes = [Mode::Read, Mode::Edit, Mode::Source];
+            let modes: &[Mode] = if ws.keymap == Keymap::Vim {
+                &[Mode::Edit, Mode::Source]
+            } else {
+                &[Mode::Read, Mode::Edit, Mode::Source]
+            };
             let cur = modes
                 .iter()
                 .position(|&m| m == ws.configured_default_mode())

@@ -261,6 +261,34 @@ pub fn handle_workspace_key(
                 return false;
             }
             KeyCode::Char('e') => {
+                if ws.keymap == Keymap::Vim {
+                    if ws.active_session().mode == Mode::Source {
+                        ws.vim.reset_to_normal();
+                        switch_workspace_mode(
+                            ws,
+                            layout,
+                            Mode::Edit,
+                            rasterizer,
+                            image_registry,
+                            cell_metrics,
+                            content_w,
+                            viewport_rows,
+                        );
+                    } else {
+                        let vim_mode = ws.vim.mode;
+                        let s = ws.active_session_mut();
+                        if vim_mode == VimMode::Insert {
+                            s.break_undo_group();
+                            step_back_on_insert_exit(s);
+                        } else if vim_mode != VimMode::Normal {
+                            s.break_undo_group();
+                        }
+                        s.expanded_drawer = None;
+                        ws.vim.reset_to_normal();
+                    }
+                    ws.toast = None;
+                    return false;
+                }
                 let next = if ws.active_session().mode == Mode::Read {
                     Mode::Edit
                 } else {
@@ -402,16 +430,7 @@ pub fn handle_workspace_key(
         {
             return false;
         }
-        let quit = handle_vim_key(
-            key,
-            ws,
-            layout,
-            rasterizer,
-            image_registry,
-            cell_metrics,
-            content_w,
-            viewport_rows,
-        );
+        let quit = handle_vim_key(key, ws, layout, viewport_rows);
         if !ws.active_session().dirty {
             ws.pending_close_tab = None;
         }
@@ -440,7 +459,8 @@ fn try_activate_center_enter(ws: &mut Workspace, layout: &VisualLayout, alt: boo
             return true;
         }
     }
-    if ws.active_session().mode == Mode::Read
+    if (ws.active_session().mode == Mode::Read
+        || (alt && ws.keymap == Keymap::Vim && ws.active_session().mode == Mode::Edit))
         && let Some(diag_idx) = layout.diagram_index_at_line(ws.active_session().cursor.line)
         && let Some(block) = layout.diagrams.get(diag_idx)
     {

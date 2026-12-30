@@ -78,6 +78,7 @@ pub(crate) fn move_vertical_doc(session: &mut DocSession, layout: &VisualLayout,
     session.preferred_col = pref;
     if next_pos != prev_pos && drawer_containing_line(layout, next_pos.line) != prev_drawer {
         session.collapsed_drawer = None;
+        session.expanded_drawer = None;
     }
 }
 
@@ -207,6 +208,7 @@ pub(super) fn switch_workspace_mode(
     let proto = ws.proto;
     let lang = ws.lang;
     let osc66_heading_scale = ws.osc66_enabled;
+    let vim_drawer_opt_in = ws.keymap == crate::workspace::Keymap::Vim;
     let palette = ws.palette.clone();
     let session = ws.active_session_mut();
     let from_read = session.mode == Mode::Read;
@@ -235,6 +237,7 @@ pub(super) fn switch_workspace_mode(
     }
     session.mode = next_mode;
     session.collapsed_drawer = None;
+    session.expanded_drawer = None;
     session.active_table_cell = None;
     session.pending_table_space = None;
     session.free_scroll = false;
@@ -244,6 +247,7 @@ pub(super) fn switch_workspace_mode(
         proto,
         lang,
         osc66_heading_scale,
+        vim_drawer_opt_in,
         &palette,
         cell_metrics,
         image_registry,

@@ -26,11 +26,68 @@ use super::{
     repeat_search, store_register, target_editable_line,
 };
 use crate::app::doc_keys::{handle_document_key, move_vertical_doc};
-use crate::doc::layout::VisualLayout;
-use crate::doc::{Mode, next_grapheme_boundary, prev_grapheme_boundary};
+use crate::doc::layout::{FoldableBlock, VisualLayout};
+use crate::doc::session::DocSession;
+use crate::doc::{Mode, SourcePos, WrapAffinity, next_grapheme_boundary, prev_grapheme_boundary};
 use crate::ui::SingleLineInput;
 use crate::workspace::Workspace;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+fn collapsed_foldable_at_cursor(
+    session: &DocSession,
+    layout: &VisualLayout,
+) -> Option<FoldableBlock> {
+    if session.mode != Mode::Edit {
+        return None;
+    }
+    layout.foldables.iter().copied().find(|f| {
+        f.collapsed && session.cursor.line >= f.start_line && session.cursor.line <= f.end_line
+    })
+}
+
+fn expand_drawer_to_body(
+    session: &mut DocSession,
+    fb: FoldableBlock,
+    insert_if_empty: bool,
+) -> bool {
+    session.expanded_drawer = Some(fb.id);
+    session.collapsed_drawer = None;
+    session.cursor_affinity = WrapAffinity::Downstream;
+    session.preferred_col = None;
+    session.active_table_cell = None;
+    session.pending_table_space = None;
+    session.free_scroll = false;
+    session.break_undo_group();
+    if fb.end_line > fb.start_line + 1 {
+        if session.cursor.line <= fb.start_line || session.cursor.line >= fb.end_line {
+            session.cursor = SourcePos {
+                line: fb.start_line + 1,
+                byte_col: 0,
+            };
+        }
+        session.clamp_cursor();
+        false
+    } else if insert_if_empty {
+        let parsed = session.parsed();
+        let ins_byte = parsed.line_starts[fb.start_line] + parsed.line_str(fb.start_line).len();
+        session.replace_doc_byte_range_atomic(
+            ins_byte,
+            ins_byte,
+            "\n",
+            SourcePos {
+                line: fb.start_line + 1,
+                byte_col: 0,
+            },
+        )
+    } else {
+        session.cursor = SourcePos {
+            line: fb.start_line,
+            byte_col: 0,
+        };
+        session.clamp_cursor();
+        false
+    }
+}
 
 pub(super) fn handle_insert_key(
     key: KeyEvent,
@@ -97,9 +154,9 @@ pub(super) fn handle_normal_key(
         if ws.vim.has_pending() {
             ws.vim.clear_pending();
         } else if ws.active_session().mode == Mode::Edit
-            && let Some(drawer_id) = layout.active_drawer
+            && ws.active_session().expanded_drawer.is_some()
         {
-            ws.active_session_mut().collapsed_drawer = Some(drawer_id);
+            ws.active_session_mut().expanded_drawer = None;
         } else if ws.narrow_overlay_pane.is_some() {
             ws.narrow_overlay_pane = None;
         }
@@ -232,14 +289,27 @@ pub(super) fn handle_normal_key(
     }
 
     let in_table = ws.active_session().table_at_cursor().is_some();
+    let collapsed_fb = collapsed_foldable_at_cursor(ws.active_session(), layout);
     match key.code {
         KeyCode::Char('d') => {
             ws.vim.op_count = ws.vim.pending_count.take();
             ws.vim.pending_op = Some(VimOperator::Delete);
         }
         KeyCode::Char('c') => {
-            ws.vim.op_count = ws.vim.pending_count.take();
-            ws.vim.pending_op = Some(VimOperator::Change);
+            if let Some(fb) = collapsed_fb {
+                ws.vim.clear_pending();
+                if expand_drawer_to_body(ws.active_session_mut(), fb, true) {
+                    ws.active_session_mut().undo.begin_compound_group();
+                    ws.vim.mode = VimMode::Insert;
+                    ws.toast = None;
+                } else {
+                    ws.vim.op_count = ws.vim.pending_count.take();
+                    ws.vim.pending_op = Some(VimOperator::Change);
+                }
+            } else {
+                ws.vim.op_count = ws.vim.pending_count.take();
+                ws.vim.pending_op = Some(VimOperator::Change);
+            }
         }
         KeyCode::Char('y') => {
             ws.vim.op_count = ws.vim.pending_count.take();
@@ -412,13 +482,30 @@ pub(super) fn handle_normal_key(
         }
         KeyCode::Char('i') => {
             ws.vim.clear_pending();
-            ws.active_session_mut().break_undo_group();
+            if let Some(fb) = collapsed_fb {
+                let inserted = expand_drawer_to_body(ws.active_session_mut(), fb, true);
+                if inserted {
+                    ws.active_session_mut().undo.begin_compound_group();
+                    ws.toast = None;
+                }
+            } else {
+                ws.active_session_mut().break_undo_group();
+            }
             ws.vim.mode = VimMode::Insert;
         }
         KeyCode::Char('I') => {
             ws.vim.clear_pending();
             let s = ws.active_session_mut();
-            if let Some((block, row, col)) = s.table_at_cursor() {
+            if let Some(fb) = collapsed_fb {
+                if expand_drawer_to_body(s, fb, true) {
+                    s.undo.begin_compound_group();
+                    ws.toast = None;
+                } else {
+                    let parsed = s.parsed();
+                    let line = editable_line_text(&parsed, s.cursor.line);
+                    s.cursor.byte_col = first_non_blank_col(line);
+                }
+            } else if let Some((block, row, col)) = s.table_at_cursor() {
                 s.focus_table_cell(block.start_line, row, col, false);
             } else {
                 let parsed = s.parsed();
@@ -431,7 +518,20 @@ pub(super) fn handle_normal_key(
         KeyCode::Char('a') => {
             ws.vim.clear_pending();
             let s = ws.active_session_mut();
-            if in_table {
+            if let Some(fb) = collapsed_fb {
+                if expand_drawer_to_body(s, fb, true) {
+                    s.undo.begin_compound_group();
+                    ws.toast = None;
+                } else {
+                    let parsed = s.parsed();
+                    let line = editable_line_text(&parsed, s.cursor.line);
+                    if line.is_empty() {
+                        s.cursor.byte_col = 0;
+                    } else if s.cursor.byte_col < line.len() {
+                        s.cursor.byte_col = next_grapheme_boundary(line, s.cursor.byte_col);
+                    }
+                }
+            } else if in_table {
                 if let Some((block, row, col)) = s.table_at_cursor() {
                     s.focus_table_cell(block.start_line, row, col, true);
                 }
@@ -449,12 +549,31 @@ pub(super) fn handle_normal_key(
         }
         KeyCode::Char('A') => {
             ws.vim.clear_pending();
-            ws.active_session_mut().move_end();
+            let s = ws.active_session_mut();
+            if let Some(fb) = collapsed_fb {
+                if expand_drawer_to_body(s, fb, true) {
+                    s.undo.begin_compound_group();
+                    ws.toast = None;
+                } else {
+                    s.move_end();
+                }
+            } else {
+                s.move_end();
+            }
             ws.vim.mode = VimMode::Insert;
         }
         KeyCode::Char('o') => {
             ws.vim.clear_pending();
-            let ok = if in_table {
+            let ok = if let Some(fb) = collapsed_fb {
+                let s = ws.active_session_mut();
+                if fb.end_line <= fb.start_line + 1 {
+                    expand_drawer_to_body(s, fb, true)
+                } else {
+                    s.expanded_drawer = Some(fb.id);
+                    s.collapsed_drawer = None;
+                    open_line(s, false)
+                }
+            } else if in_table {
                 table_open_row(ws.active_session_mut(), false)
             } else {
                 open_line(ws.active_session_mut(), false)
@@ -467,7 +586,16 @@ pub(super) fn handle_normal_key(
         }
         KeyCode::Char('O') => {
             ws.vim.clear_pending();
-            let ok = if in_table {
+            let ok = if let Some(fb) = collapsed_fb {
+                let s = ws.active_session_mut();
+                if fb.end_line <= fb.start_line + 1 {
+                    expand_drawer_to_body(s, fb, true)
+                } else {
+                    s.expanded_drawer = Some(fb.id);
+                    s.collapsed_drawer = None;
+                    open_line(s, true)
+                }
+            } else if in_table {
                 table_open_row(ws.active_session_mut(), true)
             } else {
                 open_line(ws.active_session_mut(), true)
@@ -483,16 +611,8 @@ pub(super) fn handle_normal_key(
             if in_table {
                 ws.active_session_mut().break_undo_group();
                 ws.vim.mode = VimMode::Insert;
-            } else {
-                let s = ws.active_session_mut();
-                let reopen = s.collapsed_drawer.is_some_and(|drawer_id| {
-                    layout
-                        .block_range_for_drawer(drawer_id)
-                        .is_some_and(|(st, en)| s.cursor.line >= st && s.cursor.line <= en)
-                });
-                if reopen {
-                    s.collapsed_drawer = None;
-                }
+            } else if let Some(fb) = collapsed_fb {
+                expand_drawer_to_body(ws.active_session_mut(), fb, false);
             }
         }
         KeyCode::Char('x') => {
@@ -521,21 +641,48 @@ pub(super) fn handle_normal_key(
         }
         KeyCode::Char('s') => {
             let count = ws.vim.take_total_count();
-            let reg = if in_table {
-                table_delete_graphemes(ws.active_session_mut(), count, false)
+            if let Some(fb) = collapsed_fb {
+                if expand_drawer_to_body(ws.active_session_mut(), fb, true) {
+                    ws.active_session_mut().undo.begin_compound_group();
+                    ws.toast = None;
+                } else if let Some(reg) =
+                    delete_graphemes_at_cursor(ws.active_session_mut(), count, false)
+                {
+                    store_register(ws, reg);
+                    ws.active_session_mut().undo.begin_compound_group();
+                    ws.toast = None;
+                }
+                ws.vim.mode = VimMode::Insert;
             } else {
-                delete_graphemes_at_cursor(ws.active_session_mut(), count, false)
-            };
-            if let Some(reg) = reg {
-                store_register(ws, reg);
-                ws.active_session_mut().undo.begin_compound_group();
-                ws.toast = None;
+                let reg = if in_table {
+                    table_delete_graphemes(ws.active_session_mut(), count, false)
+                } else {
+                    delete_graphemes_at_cursor(ws.active_session_mut(), count, false)
+                };
+                if let Some(reg) = reg {
+                    store_register(ws, reg);
+                    ws.active_session_mut().undo.begin_compound_group();
+                    ws.toast = None;
+                }
+                ws.vim.mode = VimMode::Insert;
             }
-            ws.vim.mode = VimMode::Insert;
         }
         KeyCode::Char('S') => {
             let count = ws.vim.take_total_count();
-            if in_table {
+            if let Some(fb) = collapsed_fb {
+                if expand_drawer_to_body(ws.active_session_mut(), fb, true) {
+                    ws.active_session_mut().undo.begin_compound_group();
+                    ws.vim.mode = VimMode::Insert;
+                    ws.toast = None;
+                } else {
+                    let cur_line = ws.active_session().cursor.line;
+                    apply_line_operator(
+                        ws,
+                        VimOperator::Change,
+                        cur_line + count.saturating_sub(1),
+                    );
+                }
+            } else if in_table {
                 table_clear_cell(ws, true, true);
             } else {
                 let cur_line = ws.active_session().cursor.line;
@@ -552,7 +699,15 @@ pub(super) fn handle_normal_key(
         }
         KeyCode::Char('C') => {
             ws.vim.clear_pending();
-            if in_table {
+            if let Some(fb) = collapsed_fb {
+                if expand_drawer_to_body(ws.active_session_mut(), fb, true) {
+                    ws.active_session_mut().undo.begin_compound_group();
+                    ws.vim.mode = VimMode::Insert;
+                    ws.toast = None;
+                } else {
+                    apply_to_line_end(ws, VimOperator::Change);
+                }
+            } else if in_table {
                 table_apply_to_end(ws, VimOperator::Change);
             } else {
                 apply_to_line_end(ws, VimOperator::Change);

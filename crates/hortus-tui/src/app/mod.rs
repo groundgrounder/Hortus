@@ -347,12 +347,18 @@ pub(crate) fn build_session_layout(
     proto: Proto,
     lang: Lang,
     osc66_heading_scale: bool,
+    vim_drawer_opt_in: bool,
     palette: &crate::theme::Palette,
     cell_metrics: CellMetrics,
     image_registry: &mut ImageRegistry,
     rasterizer: &mut Rasterizer,
     content_width: usize,
 ) -> VisualLayout {
+    if vim_drawer_opt_in {
+        session.sync_expanded_drawer_for_cursor();
+    } else {
+        session.expanded_drawer = None;
+    }
     let parsed = session.ensure_parsed_mut();
     build_visual_layout(LayoutParams {
         text: &parsed.text,
@@ -366,6 +372,8 @@ pub(crate) fn build_session_layout(
         pending_table_space: session.pending_table_space,
         content_width,
         collapsed_drawer: session.collapsed_drawer,
+        vim_drawer_opt_in,
+        expanded_drawer: session.expanded_drawer,
         osc66_heading_scale,
         cell_metrics,
         image_registry,
@@ -387,6 +395,7 @@ pub fn build_workspace_layout(
     let proto = ws.proto;
     let lang = ws.lang;
     let osc66 = ws.osc66_enabled;
+    let vim_drawer_opt_in = ws.keymap == Keymap::Vim;
     let palette = ws.palette.clone();
     let session = ws.active_session_mut();
     let layout = build_session_layout(
@@ -394,6 +403,7 @@ pub fn build_workspace_layout(
         proto,
         lang,
         osc66,
+        vim_drawer_opt_in,
         &palette,
         cell_metrics,
         image_registry,
@@ -418,9 +428,7 @@ pub(crate) fn sync_scroll_for_mode(
         );
         session.pending_scroll_to_cursor = false;
         session.free_scroll = false;
-        return;
-    }
-    if session.mode == Mode::Read || session.free_scroll {
+    } else if session.mode == Mode::Read || session.free_scroll {
         let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
         session.scroll_row = session.scroll_row.min(max_scroll);
     } else {
@@ -431,4 +439,26 @@ pub(crate) fn sync_scroll_for_mode(
             viewport_rows,
         );
     }
+    let cursor_vrow = layout
+        .source_to_visual_with_affinity(session.cursor, session.cursor_affinity)
+        .vrow;
+    let anchor_line = layout
+        .rows
+        .iter()
+        .skip(session.scroll_row)
+        .take(viewport_rows.max(1))
+        .filter_map(|r| r.source_line)
+        .find(|&l| layout.line_to_first_vrow.get(l).copied().unwrap_or(0) >= session.scroll_row)
+        .or_else(|| {
+            layout
+                .rows
+                .get(session.scroll_row)
+                .and_then(|r| r.source_line)
+        })
+        .unwrap_or(session.cursor.line);
+    session.last_viewport_rows = viewport_rows;
+    session.last_scroll_row = session.scroll_row;
+    session.last_scroll_anchor_line = anchor_line;
+    session.last_cursor_in_viewport = cursor_vrow >= session.scroll_row
+        && cursor_vrow < session.scroll_row.saturating_add(viewport_rows);
 }

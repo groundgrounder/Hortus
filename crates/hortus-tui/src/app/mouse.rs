@@ -390,6 +390,7 @@ pub fn handle_workspace_mouse(
             session.preferred_col = None;
             session.pending_table_space = None;
             session.collapsed_drawer = None;
+            session.sync_expanded_drawer_for_cursor();
             session.free_scroll = false;
             session.break_undo_group();
             ws.vim.reset_to_normal();

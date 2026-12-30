@@ -35,8 +35,13 @@ pub struct DocSession {
     pub free_scroll: bool,
     pub pending_scroll_to_cursor: bool,
     pub collapsed_drawer: Option<DrawerId>,
+    pub expanded_drawer: Option<DrawerId>,
     pub active_table_cell: Option<(usize, usize, usize)>,
     pub pending_table_space: Option<PendingTableSpace>,
+    pub(crate) last_viewport_rows: usize,
+    pub(crate) last_scroll_row: usize,
+    pub(crate) last_scroll_anchor_line: usize,
+    pub(crate) last_cursor_in_viewport: bool,
     pub open_path: Option<PathBuf>,
     pub display_name: String,
     pub kind: DocumentKind,
@@ -78,8 +83,13 @@ impl DocSession {
             free_scroll: false,
             pending_scroll_to_cursor: false,
             collapsed_drawer: None,
+            expanded_drawer: None,
             active_table_cell: None,
             pending_table_space: None,
+            last_viewport_rows: 0,
+            last_scroll_row: 0,
+            last_scroll_anchor_line: 0,
+            last_cursor_in_viewport: true,
             open_path: None,
             display_name: String::new(),
             kind: DocumentKind::Markdown,
@@ -111,8 +121,13 @@ impl DocSession {
             free_scroll: false,
             pending_scroll_to_cursor: false,
             collapsed_drawer: None,
+            expanded_drawer: None,
             active_table_cell: None,
             pending_table_space: None,
+            last_viewport_rows: 0,
+            last_scroll_row: 0,
+            last_scroll_anchor_line: 0,
+            last_cursor_in_viewport: true,
             open_path: Some(full),
             display_name: rel_path.to_owned(),
             kind,
@@ -153,8 +168,13 @@ impl DocSession {
             free_scroll: false,
             pending_scroll_to_cursor: false,
             collapsed_drawer: None,
+            expanded_drawer: None,
             active_table_cell: None,
             pending_table_space: None,
+            last_viewport_rows: 0,
+            last_scroll_row: 0,
+            last_scroll_anchor_line: 0,
+            last_cursor_in_viewport: true,
             display_name,
             kind,
             syntax_lang,
@@ -202,6 +222,19 @@ impl DocSession {
         self.active_table_cell = None;
         self.pending_table_space = None;
         self.collapsed_drawer = None;
+        self.expanded_drawer = None;
+    }
+
+    pub(crate) fn sync_expanded_drawer_for_cursor(&mut self) {
+        let Some(drawer_id) = self.expanded_drawer else {
+            return;
+        };
+        let parsed = self.parsed();
+        let in_range = crate::doc::edit_blocks::drawer_range_in_parsed(&parsed, drawer_id)
+            .is_some_and(|(s, e)| self.cursor.line >= s && self.cursor.line <= e);
+        if !in_range {
+            self.expanded_drawer = None;
+        }
     }
 
     /// Returns the revision-cached `ParsedDoc`, lazily rebuilding on `(revision, mode, kind)` miss.
@@ -314,6 +347,7 @@ impl DocSession {
         self.active_table_cell = None;
         self.pending_scroll_to_cursor = false;
         self.collapsed_drawer = None;
+        self.expanded_drawer = None;
         self.undo.reset();
         *self.cache.borrow_mut() = None;
         let _ = self.ensure_parsed_mut();
@@ -372,6 +406,7 @@ impl DocSession {
         self.collapsed_drawer = None;
         self.dirty = !clean;
         self.clamp_cursor();
+        self.sync_expanded_drawer_for_cursor();
         let _ = self.ensure_parsed_mut();
         true
     }
@@ -446,6 +481,7 @@ impl DocSession {
         self.collapsed_drawer = None;
         self.dirty = true;
         self.clamp_cursor();
+        self.sync_expanded_drawer_for_cursor();
         self.record_undo(before, UndoGroupKind::Atomic);
         true
     }
@@ -493,6 +529,7 @@ impl DocSession {
         }
         self.undo.break_group();
         self.clamp_cursor();
+        self.sync_expanded_drawer_for_cursor();
     }
 
     pub fn clamp_cursor(&mut self) {
@@ -628,6 +665,7 @@ impl DocSession {
             }
         }
         self.preferred_col = None;
+        self.sync_expanded_drawer_for_cursor();
     }
 
     pub fn move_right(&mut self) {
@@ -721,6 +759,7 @@ impl DocSession {
             }
         }
         self.preferred_col = None;
+        self.sync_expanded_drawer_for_cursor();
     }
 
     pub fn move_home(&mut self) {
@@ -748,6 +787,7 @@ impl DocSession {
             self.cursor.byte_col = parsed.code_body_indent_len(self.cursor.line);
         }
         self.preferred_col = None;
+        self.sync_expanded_drawer_for_cursor();
     }
 
     pub fn move_end(&mut self) {
@@ -775,6 +815,7 @@ impl DocSession {
             self.cursor.byte_col = parsed.line_str(self.cursor.line).len();
         }
         self.preferred_col = None;
+        self.sync_expanded_drawer_for_cursor();
     }
 
     pub fn cursor_1based_display(&self) -> (usize, usize) {

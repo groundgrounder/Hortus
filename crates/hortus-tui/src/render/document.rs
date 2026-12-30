@@ -113,9 +113,42 @@ pub(super) fn render_document_stream(
         });
     }
 
-    let in_collapsed_drawer = layout.foldables.iter().any(|f| {
+    let focused_foldable = layout.foldables.iter().find(|f| {
         f.collapsed && session.cursor.line >= f.start_line && session.cursor.line <= f.end_line
     });
+    let in_collapsed_drawer = focused_foldable.is_some();
+    if session.mode == Mode::Edit
+        && let Some(fb) = focused_foldable
+        && origin_x > viewport_rect.x
+    {
+        let bar_x = if origin_x >= viewport_rect.x + 2 {
+            origin_x - 2
+        } else {
+            origin_x - 1
+        };
+        let bar_style = Style::default()
+            .fg(palette.accent_color())
+            .bg(palette.doc_bg_color());
+        let vis_start = fb.vrow_start.max(top);
+        let vis_end = fb.vrow_end.saturating_add(1).min(end);
+        if vis_start < vis_end {
+            for vrow_idx in vis_start..vis_end {
+                let screen_y = viewport_rect.y + (vrow_idx - top) as u16;
+                if let Some(cell) = buf.cell_mut((bar_x, screen_y)) {
+                    cell.set_symbol("▍");
+                    cell.set_style(bar_style);
+                    cell.set_diff_option(CellDiffOption::None);
+                }
+            }
+        } else if fb.vrow_start >= top && fb.vrow_start < end {
+            let screen_y = viewport_rect.y + (fb.vrow_start - top) as u16;
+            if let Some(cell) = buf.cell_mut((bar_x, screen_y)) {
+                cell.set_symbol("▍");
+                cell.set_style(bar_style);
+                cell.set_diff_option(CellDiffOption::None);
+            }
+        }
+    }
     if session.mode != Mode::Read && !in_collapsed_drawer {
         let cv = layout.cursor_visual_pos(
             session.cursor,

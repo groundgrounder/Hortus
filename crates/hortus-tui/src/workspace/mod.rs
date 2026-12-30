@@ -24,7 +24,8 @@ pub use types::{
     RightTab, TabKind, WorkspaceEnv, WorkspaceScope,
 };
 pub(crate) use types::{
-    resolve_effective_osc66, resolve_effective_proto, resolve_keymap, resolve_language,
+    normalize_mode_for_keymap, resolve_effective_osc66, resolve_effective_proto, resolve_keymap,
+    resolve_language,
 };
 
 use crate::app::external_editor::ExternalEditorCommand;
@@ -231,7 +232,7 @@ impl Workspace {
         let palette = resolved_theme.palette;
         let proto = resolve_effective_proto(opts.proto_arg, &tui_config);
         let osc66_enabled = resolve_effective_osc66(opts.proto_arg, &tui_config);
-        let default_mode = effective_mode(opts.mode, &tui_config, is_dir);
+        let default_mode = effective_mode(opts.mode, &tui_config, is_dir, keymap);
 
         let (
             scope,
@@ -554,11 +555,16 @@ impl Workspace {
     }
 
     pub fn default_note_mode(&self) -> Mode {
-        effective_mode(self.cli_mode_override, &self.tui_config, self.is_folder())
+        effective_mode(
+            self.cli_mode_override,
+            &self.tui_config,
+            self.is_folder(),
+            self.keymap,
+        )
     }
 
     pub fn configured_default_mode(&self) -> Mode {
-        effective_mode(None, &self.tui_config, self.is_folder())
+        effective_mode(None, &self.tui_config, self.is_folder(), self.keymap)
     }
 
     pub fn clear_pending_confirms(&mut self) {

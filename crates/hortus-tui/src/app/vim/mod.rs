@@ -15,12 +15,9 @@ mod visual;
 pub(crate) use normal::step_back_on_insert_exit;
 pub use text_obj::VimFind;
 
-use crate::app::doc_keys::switch_workspace_mode;
 use crate::doc::layout::VisualLayout;
-use crate::doc::{Mode, SaveError, SourcePos};
-use crate::graphics::Rasterizer;
+use crate::doc::{SaveError, SourcePos};
 use crate::i18n::{Key, tr};
-use crate::tty::{CellMetrics, ImageRegistry};
 use crate::ui::{InputAction, SingleLineInput};
 use crate::workspace::{Keymap, Workspace};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -252,32 +249,14 @@ pub(super) fn store_register(ws: &mut Workspace, reg: VimRegister) {
     ws.vim.register = Some(reg);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_vim_key(
     key: KeyEvent,
     ws: &mut Workspace,
     layout: &VisualLayout,
-    rasterizer: &mut Rasterizer,
-    image_registry: &mut ImageRegistry,
-    cell_metrics: CellMetrics,
-    content_w: usize,
     viewport_rows: usize,
 ) -> bool {
     if ws.vim.prompt.is_some() {
         return handle_prompt_key(key, ws);
-    }
-
-    if ws.active_session().mode == Mode::Read {
-        return handle_read_mode_key(
-            key,
-            ws,
-            layout,
-            rasterizer,
-            image_registry,
-            cell_metrics,
-            content_w,
-            viewport_rows,
-        );
     }
 
     match ws.vim.mode {
@@ -328,171 +307,6 @@ fn handle_prompt_key(key: KeyEvent, ws: &mut Workspace) -> bool {
             false
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_read_mode_key(
-    key: KeyEvent,
-    ws: &mut Workspace,
-    layout: &VisualLayout,
-    rasterizer: &mut Rasterizer,
-    image_registry: &mut ImageRegistry,
-    cell_metrics: CellMetrics,
-    content_w: usize,
-    viewport_rows: usize,
-) -> bool {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if is_escape_key(key) {
-        if ws.vim.has_pending() {
-            ws.vim.clear_pending();
-        } else {
-            ws.narrow_overlay_pane = None;
-        }
-        return false;
-    }
-    if key.modifiers.intersects(
-        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
-    ) {
-        return false;
-    }
-    if ctrl {
-        match key.code {
-            KeyCode::Char('d') => {
-                let step = (viewport_rows / 2).max(1);
-                let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
-                let s = ws.active_session_mut();
-                s.scroll_row = s.scroll_row.saturating_add(step).min(max_scroll);
-                ws.vim.clear_pending();
-                return false;
-            }
-            KeyCode::Char('u') => {
-                let step = (viewport_rows / 2).max(1);
-                let s = ws.active_session_mut();
-                s.scroll_row = s.scroll_row.saturating_sub(step);
-                ws.vim.clear_pending();
-                return false;
-            }
-            _ => return false,
-        }
-    }
-    match key.code {
-        KeyCode::Char('0') if ws.vim.pending_count.is_some() => ws.vim.push_digit(0),
-        KeyCode::Char(d @ '1'..='9') => ws.vim.push_digit((d as u8 - b'0') as usize),
-        KeyCode::Char('g') => {
-            if ws.vim.pending_g {
-                ws.vim.pending_g = false;
-                let count = ws.vim.take_raw_count();
-                jump_to_line_read(ws, layout, count.unwrap_or(1), viewport_rows);
-            } else {
-                ws.vim.pending_g = true;
-            }
-        }
-        KeyCode::Char('j') if ws.vim.pending_g => {
-            ws.vim.pending_g = false;
-            let count = ws.vim.take_total_count();
-            let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
-            let s = ws.active_session_mut();
-            s.scroll_row = s.scroll_row.saturating_add(count).min(max_scroll);
-        }
-        KeyCode::Char('k') if ws.vim.pending_g => {
-            ws.vim.pending_g = false;
-            let count = ws.vim.take_total_count();
-            let s = ws.active_session_mut();
-            s.scroll_row = s.scroll_row.saturating_sub(count);
-        }
-        KeyCode::Char('G') => {
-            let line_count = ws.active_session().line_count();
-            let target = ws.vim.take_raw_count().unwrap_or(line_count);
-            ws.vim.pending_g = false;
-            jump_to_line_read(ws, layout, target, viewport_rows);
-        }
-        KeyCode::Char('j') | KeyCode::Down => {
-            let count = ws.vim.take_total_count();
-            let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
-            let s = ws.active_session_mut();
-            s.scroll_row = s.scroll_row.saturating_add(count).min(max_scroll);
-        }
-        KeyCode::Char('k') | KeyCode::Up => {
-            let count = ws.vim.take_total_count();
-            let s = ws.active_session_mut();
-            s.scroll_row = s.scroll_row.saturating_sub(count);
-        }
-        KeyCode::PageDown => {
-            let step = viewport_rows.saturating_sub(2).max(1);
-            let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
-            let s = ws.active_session_mut();
-            s.scroll_row = s.scroll_row.saturating_add(step).min(max_scroll);
-        }
-        KeyCode::PageUp => {
-            let step = viewport_rows.saturating_sub(2).max(1);
-            let s = ws.active_session_mut();
-            s.scroll_row = s.scroll_row.saturating_sub(step);
-        }
-        KeyCode::Char('/') => {
-            ws.vim.clear_pending();
-            ws.vim.prompt = Some(VimPrompt {
-                kind: VimPromptKind::Search,
-                input: SingleLineInput::default(),
-            });
-        }
-        KeyCode::Char('?') => {
-            ws.vim.clear_pending();
-            ws.vim.prompt = Some(VimPrompt {
-                kind: VimPromptKind::SearchBackward,
-                input: SingleLineInput::default(),
-            });
-        }
-        KeyCode::Char(':') => {
-            ws.vim.clear_pending();
-            ws.vim.prompt = Some(VimPrompt {
-                kind: VimPromptKind::Command,
-                input: SingleLineInput::default(),
-            });
-        }
-        KeyCode::Char('n') => {
-            ws.vim.clear_pending();
-            repeat_search(ws, true);
-        }
-        KeyCode::Char('N') => {
-            ws.vim.clear_pending();
-            repeat_search(ws, false);
-        }
-        KeyCode::Char('i') | KeyCode::Char('a') => {
-            ws.vim.reset_to_normal();
-            switch_workspace_mode(
-                ws,
-                layout,
-                Mode::Edit,
-                rasterizer,
-                image_registry,
-                cell_metrics,
-                content_w,
-                viewport_rows,
-            );
-            ws.vim.mode = VimMode::Insert;
-            ws.toast = None;
-        }
-        _ => ws.vim.clear_pending(),
-    }
-    false
-}
-
-fn jump_to_line_read(
-    ws: &mut Workspace,
-    layout: &VisualLayout,
-    line_1: usize,
-    viewport_rows: usize,
-) {
-    let s = ws.active_session_mut();
-    let max_line = s.line_count().saturating_sub(1);
-    let target = line_1.saturating_sub(1).min(max_line);
-    s.cursor = SourcePos {
-        line: target,
-        byte_col: 0,
-    };
-    let vrow = layout.line_to_first_vrow.get(target).copied().unwrap_or(0);
-    let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
-    s.scroll_row = vrow.min(max_scroll);
 }
 
 pub(super) fn target_editable_line(
@@ -737,8 +551,10 @@ fn save_with_toast(ws: &mut Workspace, force: bool) -> bool {
 mod tests {
     use super::*;
     use crate::app::build_workspace_layout;
+    use crate::doc::Mode;
     use crate::doc::blocks::{reset_scan_count, scan_count};
-    use crate::tty::ProtoArg;
+    use crate::graphics::Rasterizer;
+    use crate::tty::{CellMetrics, ImageRegistry, ProtoArg};
     use crate::workspace::{CliOpenOptions, LiveApiConnectionTester, WorkspaceEnv};
     use hortus_config::{Directories, InMemoryApiSecretStore};
     use std::fs;
@@ -795,50 +611,37 @@ mod tests {
         let t2 = ws.active_session().text();
         assert!(Arc::ptr_eq(&t1, &t2));
 
-        let send = |ws: &mut Workspace,
-                    layout: &VisualLayout,
-                    raster: &mut Rasterizer,
-                    reg: &mut ImageRegistry,
-                    code: KeyCode| {
-            handle_vim_key(
-                KeyEvent::new(code, KeyModifiers::NONE),
-                ws,
-                layout,
-                raster,
-                reg,
-                CellMetrics::DEFAULT,
-                80,
-                32,
-            );
+        let send = |ws: &mut Workspace, layout: &VisualLayout, code: KeyCode| {
+            handle_vim_key(KeyEvent::new(code, KeyModifiers::NONE), ws, layout, 32);
         };
 
         // G
         reset_scan_count();
-        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('G'));
+        send(&mut ws, &layout, KeyCode::Char('G'));
         assert!(scan_count() <= 1, "G scanned {} times", scan_count());
 
         // gg
         reset_scan_count();
-        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('g'));
-        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('g'));
+        send(&mut ws, &layout, KeyCode::Char('g'));
+        send(&mut ws, &layout, KeyCode::Char('g'));
         assert!(scan_count() <= 1, "gg scanned {} times", scan_count());
 
         // w
         reset_scan_count();
-        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('w'));
+        send(&mut ws, &layout, KeyCode::Char('w'));
         assert!(scan_count() <= 1, "w scanned {} times", scan_count());
 
         // b
         reset_scan_count();
-        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('b'));
+        send(&mut ws, &layout, KeyCode::Char('b'));
         assert!(scan_count() <= 1, "b scanned {} times", scan_count());
 
         // dd on editable paragraph line
         ws.active_session_mut().set_cursor_1based(3, 1);
         let _ = ws.active_session_mut().ensure_parsed_mut();
         reset_scan_count();
-        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('d'));
-        send(&mut ws, &layout, &mut raster, &mut reg, KeyCode::Char('d'));
+        send(&mut ws, &layout, KeyCode::Char('d'));
+        send(&mut ws, &layout, KeyCode::Char('d'));
         assert!(scan_count() <= 1, "dd scanned {} times", scan_count());
     }
 }

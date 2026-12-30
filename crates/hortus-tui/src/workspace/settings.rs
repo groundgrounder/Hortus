@@ -357,6 +357,7 @@ impl Workspace {
     }
 
     pub fn apply_default_mode(&mut self, mode: Mode) {
+        let mode = crate::workspace::normalize_mode_for_keymap(mode, self.keymap);
         let key = match mode {
             Mode::Read => "read",
             Mode::Edit => "edit",
@@ -373,6 +374,7 @@ impl Workspace {
             let s = self.active_session_mut();
             s.mode = mode;
             s.collapsed_drawer = None;
+            s.expanded_drawer = None;
             s.active_table_cell = None;
             s.free_scroll = false;
             s.pending_table_space = None;
@@ -414,6 +416,7 @@ impl Workspace {
         self.keymap = keymap;
         self.cli_keymap_override = None;
         self.vim.reset_for_keymap(keymap);
+        self.normalize_tabs_for_keymap();
         self.tui_config.keymap = Some(value.to_owned());
         self.patch_tui_config(TuiConfigPatch {
             keymap: Some(value.to_owned()),
