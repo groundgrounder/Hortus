@@ -7,10 +7,12 @@
 mod edits;
 mod motions;
 mod normal;
+mod table;
+mod visual;
 
 use crate::app::doc_keys::switch_workspace_mode;
 use crate::doc::layout::VisualLayout;
-use crate::doc::{Mode, SaveError, SourcePos, WrapAffinity};
+use crate::doc::{Mode, SaveError, SourcePos};
 use crate::graphics::Rasterizer;
 use crate::i18n::{Key, tr};
 use crate::tty::{CellMetrics, ImageRegistry};
@@ -18,7 +20,8 @@ use crate::ui::{InputAction, SingleLineInput};
 use crate::workspace::{Keymap, Workspace};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use motions::{find_search_match, first_non_blank_col, snap_to_editable_line};
-use normal::{handle_insert_key, handle_normal_key, handle_visual_key};
+use normal::{handle_insert_key, handle_normal_key};
+use visual::handle_visual_key;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum VimMode {
@@ -40,6 +43,7 @@ pub enum VimOperator {
 pub enum VimPromptKind {
     Command,
     Search,
+    SearchBackward,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +57,7 @@ impl VimPrompt {
         match self.kind {
             VimPromptKind::Command => ':',
             VimPromptKind::Search => '/',
+            VimPromptKind::SearchBackward => '?',
         }
     }
 }
@@ -69,7 +74,7 @@ pub enum VisualSelection {
     Line { start_line: usize, end_line: usize },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct VimState {
     pub mode: VimMode,
     pub visual_anchor: Option<SourcePos>,
@@ -81,6 +86,25 @@ pub struct VimState {
     pub prompt: Option<VimPrompt>,
     pub register: Option<VimRegister>,
     pub last_search: Option<String>,
+    pub last_search_forward: bool,
+}
+
+impl Default for VimState {
+    fn default() -> Self {
+        Self {
+            mode: VimMode::Normal,
+            visual_anchor: None,
+            pending_op: None,
+            op_count: None,
+            pending_count: None,
+            pending_g: false,
+            pending_replace: false,
+            prompt: None,
+            register: None,
+            last_search: None,
+            last_search_forward: true,
+        }
+    }
 }
 
 impl VimState {
@@ -194,11 +218,12 @@ pub(super) fn is_escape_key(key: KeyEvent) -> bool {
         || (key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('[')))
 }
 
-pub(super) fn is_redo_key(key: KeyEvent) -> bool {
+pub(crate) fn is_redo_key(key: KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     ctrl && (key.code == KeyCode::Char('y')
-        || (shift && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z'))))
+        || key.code == KeyCode::Char('Z')
+        || (shift && key.code == KeyCode::Char('z')))
 }
 
 pub(super) fn store_register(ws: &mut Workspace, reg: VimRegister) {
@@ -265,7 +290,13 @@ fn handle_prompt_key(key: KeyEvent, ws: &mut Workspace) -> bool {
             let value = prompt.input.as_str().to_owned();
             match prompt.kind {
                 VimPromptKind::Search => {
+                    ws.vim.last_search_forward = true;
                     execute_search(ws, &value, true);
+                    false
+                }
+                VimPromptKind::SearchBackward => {
+                    ws.vim.last_search_forward = false;
+                    execute_search(ws, &value, false);
                     false
                 }
                 VimPromptKind::Command => execute_ex_command(ws, &value),
@@ -378,6 +409,13 @@ fn handle_read_mode_key(
                 input: SingleLineInput::default(),
             });
         }
+        KeyCode::Char('?') => {
+            ws.vim.clear_pending();
+            ws.vim.prompt = Some(VimPrompt {
+                kind: VimPromptKind::SearchBackward,
+                input: SingleLineInput::default(),
+            });
+        }
         KeyCode::Char(':') => {
             ws.vim.clear_pending();
             ws.vim.prompt = Some(VimPrompt {
@@ -456,16 +494,13 @@ pub(super) fn jump_to_line_edit(session: &mut crate::doc::session::DocSession, l
     } else {
         first_non_blank_col(line_text)
     };
-    session.cursor = SourcePos {
-        line,
-        byte_col: col,
-    };
-    session.cursor_affinity = WrapAffinity::Downstream;
-    session.preferred_col = None;
-    session.active_table_cell = None;
-    session.pending_table_space = None;
-    session.pending_scroll_to_cursor = true;
-    session.break_undo_group();
+    session.jump_to_pos(
+        SourcePos {
+            line,
+            byte_col: col,
+        },
+        true,
+    );
 }
 
 fn execute_search(ws: &mut Workspace, raw: &str, forward: bool) {
@@ -485,16 +520,16 @@ fn execute_search(ws: &mut Workspace, raw: &str, forward: bool) {
         ws.toast = Some(tr(ws.lang, Key::StatusVimPatternNotFound).to_owned());
         return;
     };
-    let s = ws.active_session_mut();
-    s.cursor = hit;
-    s.cursor_affinity = WrapAffinity::Downstream;
-    s.preferred_col = None;
-    s.pending_scroll_to_cursor = true;
-    s.break_undo_group();
+    ws.active_session_mut().jump_to_pos(hit, true);
     ws.toast = None;
 }
 
-pub(super) fn repeat_search(ws: &mut Workspace, forward: bool) {
+pub(super) fn repeat_search(ws: &mut Workspace, same_dir: bool) {
+    let forward = if same_dir {
+        ws.vim.last_search_forward
+    } else {
+        !ws.vim.last_search_forward
+    };
     execute_search(ws, "", forward);
 }
 

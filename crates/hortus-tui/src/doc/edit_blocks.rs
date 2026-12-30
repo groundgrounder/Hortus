@@ -692,4 +692,69 @@ impl DocSession {
             }
         }
     }
+
+    pub(crate) fn focus_table_cell_display_byte(
+        &mut self,
+        block: &TableBlock,
+        row: usize,
+        col: usize,
+        disp_byte: usize,
+    ) {
+        let src_line = if row == 0 {
+            block.start_line
+        } else {
+            block.start_line + 1 + row
+        };
+        let lead = self.active_pending_spaces(block.start_line, row, col).0;
+        let parsed = self.parsed();
+        if let Some((cell_start, raw_cell)) = source_cell_byte_span(parsed.line_str(src_line), col)
+        {
+            let raw_off = display_byte_to_source_byte(raw_cell, disp_byte.saturating_sub(lead));
+            self.cursor = SourcePos {
+                line: src_line,
+                byte_col: cell_start + raw_off,
+            };
+            self.active_table_cell = Some((block.start_line, row, col));
+            self.cursor_affinity = WrapAffinity::Downstream;
+            self.preferred_col = None;
+        } else {
+            self.focus_table_cell(block.start_line, row, col, false);
+        }
+        self.undo.break_group();
+    }
+
+    pub(crate) fn mutate_table_cell_display<R>(
+        &mut self,
+        f: impl FnOnce(&str, usize) -> Option<(String, usize, R)>,
+    ) -> Option<R> {
+        let (block, row, col) = self.table_at_cursor()?;
+        let (disp, disp_cur) = self.current_table_cell_display(&block, row, col);
+        let (next_disp, next_cur, result) = f(&disp, disp_cur)?;
+        let before = self.snapshot_for_undo_mut();
+        self.commit_table_cell_edit(block, row, col, &next_disp, next_cur);
+        self.record_undo(before, UndoGroupKind::Atomic);
+        Some(result)
+    }
+
+    pub(crate) fn mutate_active_table_model(
+        &mut self,
+        f: impl FnOnce(&mut TableBlock, usize, usize) -> Option<(usize, usize)>,
+    ) -> bool {
+        let Some((mut block, row, col)) = self.table_at_cursor() else {
+            return false;
+        };
+        let Some((nr, nc)) = f(&mut block, row, col) else {
+            return false;
+        };
+        let before = self.snapshot_for_undo_mut();
+        block.model.line_ending = "\n".into();
+        block.model.trailing_newline = false;
+        let serialized = block.model.serialize();
+        if !self.replace_line_range(block.start_line, block.end_line, &serialized) {
+            return false;
+        }
+        self.focus_table_cell(block.start_line, nr, nc, false);
+        self.record_undo(before, UndoGroupKind::Atomic);
+        true
+    }
 }

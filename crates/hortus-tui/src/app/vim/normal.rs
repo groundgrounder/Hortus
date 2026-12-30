@@ -6,11 +6,16 @@
 
 use super::edits::{
     delete_graphemes_at_cursor, join_lines, open_line, operate_byte_range, operate_line_range,
-    paste_register, replace_grapheme_at_cursor, visual_selection_bytes,
+    paste_register, replace_grapheme_at_cursor,
 };
 use super::motions::{
     editable_line_text, first_non_blank_col, motion_word_backward, motion_word_end,
     motion_word_forward,
+};
+use super::table::{
+    table_apply_to_end, table_clear_cell, table_delete_graphemes, table_delete_or_yank_row,
+    table_first_non_blank, table_open_row, table_operator_motion, table_paste_register,
+    table_replace_grapheme, table_word_move,
 };
 use super::{
     VimMode, VimOperator, VimPrompt, VimPromptKind, is_escape_key, is_redo_key, jump_to_line_edit,
@@ -93,9 +98,15 @@ pub(super) fn handle_normal_key(
         let count = ws.vim.take_total_count();
         if !ctrl
             && let KeyCode::Char(ch) = key.code
-            && replace_grapheme_at_cursor(ws.active_session_mut(), ch, count)
         {
-            ws.toast = None;
+            let ok = if ws.active_session().table_at_cursor().is_some() {
+                table_replace_grapheme(ws.active_session_mut(), ch, count)
+            } else {
+                replace_grapheme_at_cursor(ws.active_session_mut(), ch, count)
+            };
+            if ok {
+                ws.toast = None;
+            }
         }
         return false;
     }
@@ -245,29 +256,44 @@ pub(super) fn handle_normal_key(
         KeyCode::Char('w') => {
             let count = ws.vim.take_total_count();
             let s = ws.active_session_mut();
-            let parsed = s.parsed();
-            s.cursor = motion_word_forward(&parsed, s.cursor, count, false);
-            s.active_table_cell = None;
-            s.preferred_col = None;
-            s.break_undo_group();
+            if in_table {
+                table_word_move(s, count, 'w');
+            } else {
+                let parsed = s.parsed();
+                s.cursor = motion_word_forward(&parsed, s.cursor, count, false);
+                s.active_table_cell = None;
+                s.pending_table_space = None;
+                s.preferred_col = None;
+                s.break_undo_group();
+            }
         }
         KeyCode::Char('b') => {
             let count = ws.vim.take_total_count();
             let s = ws.active_session_mut();
-            let parsed = s.parsed();
-            s.cursor = motion_word_backward(&parsed, s.cursor, count);
-            s.active_table_cell = None;
-            s.preferred_col = None;
-            s.break_undo_group();
+            if in_table {
+                table_word_move(s, count, 'b');
+            } else {
+                let parsed = s.parsed();
+                s.cursor = motion_word_backward(&parsed, s.cursor, count);
+                s.active_table_cell = None;
+                s.pending_table_space = None;
+                s.preferred_col = None;
+                s.break_undo_group();
+            }
         }
         KeyCode::Char('e') => {
             let count = ws.vim.take_total_count();
             let s = ws.active_session_mut();
-            let parsed = s.parsed();
-            s.cursor = motion_word_end(&parsed, s.cursor, count);
-            s.active_table_cell = None;
-            s.preferred_col = None;
-            s.break_undo_group();
+            if in_table {
+                table_word_move(s, count, 'e');
+            } else {
+                let parsed = s.parsed();
+                s.cursor = motion_word_end(&parsed, s.cursor, count);
+                s.active_table_cell = None;
+                s.pending_table_space = None;
+                s.preferred_col = None;
+                s.break_undo_group();
+            }
         }
         KeyCode::Char('0') | KeyCode::Home => {
             ws.vim.clear_pending();
@@ -276,11 +302,15 @@ pub(super) fn handle_normal_key(
         KeyCode::Char('^') => {
             ws.vim.clear_pending();
             let s = ws.active_session_mut();
-            let parsed = s.parsed();
-            let line = editable_line_text(&parsed, s.cursor.line);
-            s.cursor.byte_col = first_non_blank_col(line);
-            s.preferred_col = None;
-            s.break_undo_group();
+            if in_table {
+                table_first_non_blank(s);
+            } else {
+                let parsed = s.parsed();
+                let line = editable_line_text(&parsed, s.cursor.line);
+                s.cursor.byte_col = first_non_blank_col(line);
+                s.preferred_col = None;
+                s.break_undo_group();
+            }
         }
         KeyCode::Char('$') | KeyCode::End => {
             ws.vim.clear_pending();
@@ -330,14 +360,24 @@ pub(super) fn handle_normal_key(
         }
         KeyCode::Char('o') => {
             ws.vim.clear_pending();
-            if open_line(ws.active_session_mut(), false) {
+            let ok = if in_table {
+                table_open_row(ws.active_session_mut(), false)
+            } else {
+                open_line(ws.active_session_mut(), false)
+            };
+            if ok {
                 ws.vim.mode = VimMode::Insert;
                 ws.toast = None;
             }
         }
         KeyCode::Char('O') => {
             ws.vim.clear_pending();
-            if open_line(ws.active_session_mut(), true) {
+            let ok = if in_table {
+                table_open_row(ws.active_session_mut(), true)
+            } else {
+                open_line(ws.active_session_mut(), true)
+            };
+            if ok {
                 ws.vim.mode = VimMode::Insert;
                 ws.toast = None;
             }
@@ -361,21 +401,36 @@ pub(super) fn handle_normal_key(
         }
         KeyCode::Char('x') => {
             let count = ws.vim.take_total_count();
-            if let Some(reg) = delete_graphemes_at_cursor(ws.active_session_mut(), count, false) {
+            let reg = if in_table {
+                table_delete_graphemes(ws.active_session_mut(), count, false)
+            } else {
+                delete_graphemes_at_cursor(ws.active_session_mut(), count, false)
+            };
+            if let Some(reg) = reg {
                 store_register(ws, reg);
                 ws.toast = None;
             }
         }
         KeyCode::Char('X') => {
             let count = ws.vim.take_total_count();
-            if let Some(reg) = delete_graphemes_at_cursor(ws.active_session_mut(), count, true) {
+            let reg = if in_table {
+                table_delete_graphemes(ws.active_session_mut(), count, true)
+            } else {
+                delete_graphemes_at_cursor(ws.active_session_mut(), count, true)
+            };
+            if let Some(reg) = reg {
                 store_register(ws, reg);
                 ws.toast = None;
             }
         }
         KeyCode::Char('s') => {
             let count = ws.vim.take_total_count();
-            if let Some(reg) = delete_graphemes_at_cursor(ws.active_session_mut(), count, false) {
+            let reg = if in_table {
+                table_delete_graphemes(ws.active_session_mut(), count, false)
+            } else {
+                delete_graphemes_at_cursor(ws.active_session_mut(), count, false)
+            };
+            if let Some(reg) = reg {
                 store_register(ws, reg);
                 ws.toast = None;
             }
@@ -383,45 +438,71 @@ pub(super) fn handle_normal_key(
         }
         KeyCode::Char('S') => {
             let count = ws.vim.take_total_count();
-            let cur_line = ws.active_session().cursor.line;
-            apply_line_operator(ws, VimOperator::Change, cur_line + count.saturating_sub(1));
+            if in_table {
+                table_clear_cell(ws, true, true);
+            } else {
+                let cur_line = ws.active_session().cursor.line;
+                apply_line_operator(ws, VimOperator::Change, cur_line + count.saturating_sub(1));
+            }
         }
         KeyCode::Char('D') => {
             ws.vim.clear_pending();
-            apply_to_line_end(ws, VimOperator::Delete);
+            if in_table {
+                table_apply_to_end(ws, VimOperator::Delete);
+            } else {
+                apply_to_line_end(ws, VimOperator::Delete);
+            }
         }
         KeyCode::Char('C') => {
             ws.vim.clear_pending();
-            apply_to_line_end(ws, VimOperator::Change);
+            if in_table {
+                table_apply_to_end(ws, VimOperator::Change);
+            } else {
+                apply_to_line_end(ws, VimOperator::Change);
+            }
         }
         KeyCode::Char('Y') => {
             let count = ws.vim.take_total_count();
-            let cur_line = ws.active_session().cursor.line;
-            apply_line_operator(ws, VimOperator::Yank, cur_line + count.saturating_sub(1));
+            if in_table {
+                table_delete_or_yank_row(ws, false);
+            } else {
+                let cur_line = ws.active_session().cursor.line;
+                apply_line_operator(ws, VimOperator::Yank, cur_line + count.saturating_sub(1));
+            }
         }
         KeyCode::Char('r') => {
             ws.vim.pending_replace = true;
         }
         KeyCode::Char('J') => {
             let count = ws.vim.take_total_count();
-            if join_lines(ws.active_session_mut(), count) {
+            if !in_table && join_lines(ws.active_session_mut(), count) {
                 ws.toast = None;
             }
         }
         KeyCode::Char('p') => {
             let count = ws.vim.take_total_count();
-            if let Some(reg) = ws.vim.register.clone()
-                && paste_register(ws.active_session_mut(), &reg, count, true)
-            {
-                ws.toast = None;
+            if let Some(reg) = ws.vim.register.clone() {
+                let ok = if in_table {
+                    table_paste_register(ws.active_session_mut(), &reg, count, true)
+                } else {
+                    paste_register(ws.active_session_mut(), &reg, count, true)
+                };
+                if ok {
+                    ws.toast = None;
+                }
             }
         }
         KeyCode::Char('P') => {
             let count = ws.vim.take_total_count();
-            if let Some(reg) = ws.vim.register.clone()
-                && paste_register(ws.active_session_mut(), &reg, count, false)
-            {
-                ws.toast = None;
+            if let Some(reg) = ws.vim.register.clone() {
+                let ok = if in_table {
+                    table_paste_register(ws.active_session_mut(), &reg, count, false)
+                } else {
+                    paste_register(ws.active_session_mut(), &reg, count, false)
+                };
+                if ok {
+                    ws.toast = None;
+                }
             }
         }
         KeyCode::Char('u') => {
@@ -444,6 +525,13 @@ pub(super) fn handle_normal_key(
             ws.vim.clear_pending();
             ws.vim.prompt = Some(VimPrompt {
                 kind: VimPromptKind::Search,
+                input: SingleLineInput::default(),
+            });
+        }
+        KeyCode::Char('?') => {
+            ws.vim.clear_pending();
+            ws.vim.prompt = Some(VimPrompt {
+                kind: VimPromptKind::SearchBackward,
                 input: SingleLineInput::default(),
             });
         }
@@ -477,8 +565,20 @@ fn handle_operator_pending(
         ws.vim.pending_g = true;
         return true;
     }
+    if code == KeyCode::Char('G') {
+        let raw_count = ws.vim.take_raw_count();
+        ws.vim.pending_op = None;
+        let target = target_editable_line(ws.active_session(), raw_count, false);
+        apply_line_operator(ws, op, target);
+        return true;
+    }
     let count = ws.vim.take_total_count();
     ws.vim.pending_op = None;
+    if ws.active_session().table_at_cursor().is_some()
+        && table_operator_motion(op, code, count, ws)
+    {
+        return true;
+    }
     let cur_line = ws.active_session().cursor.line;
     match (op, code) {
         (VimOperator::Delete, KeyCode::Char('d'))
@@ -486,18 +586,16 @@ fn handle_operator_pending(
         | (VimOperator::Yank, KeyCode::Char('y')) => {
             apply_line_operator(ws, op, cur_line + count.saturating_sub(1));
         }
-        (_, KeyCode::Char('j')) => {
+        (_, KeyCode::Char('j')) | (_, KeyCode::Down) => {
             apply_line_operator(ws, op, cur_line.saturating_add(count));
         }
-        (_, KeyCode::Char('k')) => {
+        (_, KeyCode::Char('k')) | (_, KeyCode::Up) => {
             apply_line_operator(ws, op, cur_line.saturating_sub(count));
         }
-        (_, KeyCode::Char('G')) => {
-            let line_count = ws.active_session().line_count();
-            apply_line_operator(ws, op, line_count.saturating_sub(1));
-        }
-        (_, KeyCode::Char('$')) => apply_to_line_end(ws, op),
-        (_, KeyCode::Char('0')) => apply_to_line_start(ws, op, false),
+        (_, KeyCode::Char('h')) | (_, KeyCode::Left) => apply_horiz_op(ws, op, count, true),
+        (_, KeyCode::Char('l')) | (_, KeyCode::Right) => apply_horiz_op(ws, op, count, false),
+        (_, KeyCode::Char('$')) | (_, KeyCode::End) => apply_to_line_end(ws, op),
+        (_, KeyCode::Char('0')) | (_, KeyCode::Home) => apply_to_line_start(ws, op, false),
         (_, KeyCode::Char('^')) => apply_to_line_start(ws, op, true),
         (_, KeyCode::Char('w')) => {
             let parsed = ws.active_session().parsed();
@@ -620,68 +718,42 @@ fn apply_to_line_start(ws: &mut Workspace, op: VimOperator, non_blank: bool) {
     }
 }
 
-pub(super) fn handle_visual_key(
-    key: KeyEvent,
-    ws: &mut Workspace,
-    layout: &VisualLayout,
-    _viewport_rows: usize,
-) {
-    if is_escape_key(key) {
-        ws.vim.reset_to_normal();
-        return;
-    }
-    match key.code {
-        KeyCode::Char('v') if ws.vim.mode == VimMode::VisualChar => ws.vim.reset_to_normal(),
-        KeyCode::Char('V') if ws.vim.mode == VimMode::VisualLine => ws.vim.reset_to_normal(),
-        KeyCode::Char('v') => ws.vim.mode = VimMode::VisualChar,
-        KeyCode::Char('V') => ws.vim.mode = VimMode::VisualLine,
-        KeyCode::Char('h') | KeyCode::Left => ws.active_session_mut().move_left(),
-        KeyCode::Char('l') | KeyCode::Right => ws.active_session_mut().move_right(),
-        KeyCode::Char('j') | KeyCode::Down => move_vertical_doc(ws.active_session_mut(), layout, 1),
-        KeyCode::Char('k') | KeyCode::Up => move_vertical_doc(ws.active_session_mut(), layout, -1),
-        KeyCode::Char('w') => {
-            let s = ws.active_session_mut();
-            let parsed = s.parsed();
-            s.cursor = motion_word_forward(&parsed, s.cursor, 1, false);
-        }
-        KeyCode::Char('b') => {
-            let s = ws.active_session_mut();
-            let parsed = s.parsed();
-            s.cursor = motion_word_backward(&parsed, s.cursor, 1);
-        }
-        KeyCode::Char('e') => {
-            let s = ws.active_session_mut();
-            let parsed = s.parsed();
-            s.cursor = motion_word_end(&parsed, s.cursor, 1);
-        }
-        KeyCode::Char('0') | KeyCode::Home => ws.active_session_mut().move_home(),
-        KeyCode::Char('$') | KeyCode::End => ws.active_session_mut().move_end(),
-        KeyCode::Char('d') | KeyCode::Char('x') => apply_visual_op(ws, true, false),
-        KeyCode::Char('c') => apply_visual_op(ws, true, true),
-        KeyCode::Char('y') => apply_visual_op(ws, false, false),
-        _ => {}
-    }
-}
-
-fn apply_visual_op(ws: &mut Workspace, delete: bool, enter_insert: bool) {
-    let Some(sel) = ws.vim.visual_selection(ws.active_session().cursor) else {
-        ws.vim.reset_to_normal();
-        return;
-    };
+fn apply_horiz_op(ws: &mut Workspace, op: VimOperator, count: usize, backward: bool) {
     let parsed = ws.active_session().parsed();
-    let reg = match visual_selection_bytes(&parsed, sel) {
-        Some((s, e, true)) => {
-            operate_line_range(ws.active_session_mut(), s, e, delete, enter_insert)
+    let cur = ws.active_session().cursor;
+    let line_text = parsed.line_str(cur.line);
+    let col = snap_to_grapheme_boundary(line_text, cur.byte_col);
+    let (lo_col, hi_col) = if backward {
+        let mut s = col;
+        for _ in 0..count.max(1) {
+            if s == 0 {
+                break;
+            }
+            s = prev_grapheme_boundary(line_text, s);
         }
-        Some((s, e, false)) => operate_byte_range(ws.active_session_mut(), s, e, delete),
-        None => None,
+        (s, col)
+    } else {
+        let mut e = col;
+        for _ in 0..count.max(1) {
+            if e >= line_text.len() {
+                break;
+            }
+            e = next_grapheme_boundary(line_text, e);
+        }
+        (col, e)
     };
-    if let Some(reg) = reg {
+    let line_start = parsed.line_starts[cur.line.min(parsed.line_starts.len() - 1)];
+    let delete = op != VimOperator::Yank;
+    if let Some(reg) = operate_byte_range(
+        ws.active_session_mut(),
+        line_start + lo_col,
+        line_start + hi_col,
+        delete,
+    ) {
         store_register(ws, reg);
         ws.toast = None;
     }
-    ws.vim.reset_to_normal();
-    if enter_insert {
+    if op == VimOperator::Change {
         ws.vim.mode = VimMode::Insert;
     }
 }

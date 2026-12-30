@@ -462,16 +462,23 @@ impl DocSession {
             .char_indices()
             .nth(col_1.saturating_sub(1))
             .map_or(line_text.len(), |(b, _)| b);
-        self.cursor = SourcePos {
-            line,
-            byte_col: snap_to_grapheme_boundary(line_text, byte_col),
-        };
+        self.jump_to_pos(SourcePos { line, byte_col }, false);
+    }
+
+    /// Canonical cursor jump clearing table cell, pending space, wrap affinity, and undo group.
+    pub fn jump_to_pos(&mut self, pos: SourcePos, scroll_to_cursor: bool) {
+        self.cursor = pos;
         self.cursor_affinity = WrapAffinity::Downstream;
         self.preferred_col = None;
         self.free_scroll = false;
         self.active_table_cell = None;
         self.pending_table_space = None;
+        self.collapsed_drawer = None;
+        if scroll_to_cursor {
+            self.pending_scroll_to_cursor = true;
+        }
         self.undo.break_group();
+        self.clamp_cursor();
     }
 
     pub fn clamp_cursor(&mut self) {

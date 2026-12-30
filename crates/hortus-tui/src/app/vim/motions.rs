@@ -69,7 +69,7 @@ pub(super) fn editable_line_text(parsed: &ParsedDoc, line: usize) -> &str {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WordClass {
+pub(super) enum WordClass {
     Space,
     AsciiWord,
     Cjk,
@@ -104,10 +104,91 @@ fn first_char_class(g: &str) -> WordClass {
     g.chars().next().map_or(WordClass::Space, char_class)
 }
 
-fn line_graphemes(line: &str) -> Vec<(usize, usize, WordClass)> {
+pub(super) fn line_graphemes(line: &str) -> Vec<(usize, usize, WordClass)> {
     line.grapheme_indices(true)
         .map(|(b, g)| (b, b + g.len(), first_char_class(g)))
         .collect()
+}
+
+pub(super) fn word_forward_in_line(line: &str, byte_col: usize, count: usize, for_op: bool) -> usize {
+    let gs = line_graphemes(line);
+    if gs.is_empty() {
+        return 0;
+    }
+    let mut cur = byte_col;
+    for _ in 0..count.max(1) {
+        let mut idx = gs
+            .iter()
+            .position(|(b, e, _)| cur >= *b && cur < *e)
+            .unwrap_or(gs.len());
+        if idx >= gs.len() {
+            return line.len();
+        }
+        let cls = gs[idx].2;
+        if cls != WordClass::Space {
+            while idx < gs.len() && gs[idx].2 == cls {
+                idx += 1;
+            }
+        }
+        while idx < gs.len() && gs[idx].2 == WordClass::Space {
+            idx += 1;
+        }
+        cur = if idx < gs.len() {
+            gs[idx].0
+        } else if for_op {
+            line.len()
+        } else {
+            gs.last().map_or(0, |(b, _, _)| *b)
+        };
+    }
+    cur
+}
+
+pub(super) fn word_backward_in_line(line: &str, byte_col: usize, count: usize) -> usize {
+    let gs = line_graphemes(line);
+    let mut cur = byte_col;
+    for _ in 0..count.max(1) {
+        let before = gs.iter().take_while(|(b, _, _)| *b < cur).count();
+        if before == 0 {
+            return 0;
+        }
+        let mut i = before - 1;
+        while i > 0 && gs[i].2 == WordClass::Space {
+            i -= 1;
+        }
+        let cls = gs[i].2;
+        if cls != WordClass::Space {
+            while i > 0 && gs[i - 1].2 == cls {
+                i -= 1;
+            }
+        }
+        cur = gs[i].0;
+    }
+    cur
+}
+
+pub(super) fn word_end_in_line(line: &str, byte_col: usize, count: usize) -> usize {
+    let gs = line_graphemes(line);
+    if gs.is_empty() {
+        return 0;
+    }
+    let mut cur = byte_col;
+    for _ in 0..count.max(1) {
+        let cur_idx = gs.iter().position(|(b, e, _)| cur >= *b && cur < *e);
+        let mut idx = cur_idx.map_or(gs.len(), |i| i + 1);
+        while idx < gs.len() && gs[idx].2 == WordClass::Space {
+            idx += 1;
+        }
+        if idx >= gs.len() {
+            return gs.last().map_or(0, |(b, _, _)| *b);
+        }
+        let cls = gs[idx].2;
+        while idx + 1 < gs.len() && gs[idx + 1].2 == cls {
+            idx += 1;
+        }
+        cur = gs[idx].0;
+    }
+    cur
 }
 
 fn next_editable_line(parsed: &ParsedDoc, from_line: usize) -> Option<usize> {

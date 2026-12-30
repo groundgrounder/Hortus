@@ -12,11 +12,18 @@ use crate::doc::{
     SourcePos, next_grapheme_boundary, prev_grapheme_boundary, snap_to_grapheme_boundary,
 };
 
+fn is_vim_guarded_line(parsed: &ParsedDoc, line: usize) -> bool {
+    parsed.line_role(line).is_protected() || parsed.table_at_line(line).is_some()
+}
+
 /// Inserts a blank line strictly inside hidden code/drawer fences when executing `o` or `O`.
 pub(super) fn open_line(session: &mut DocSession, above: bool) -> bool {
     let parsed = session.parsed();
     let line_count = parsed.line_starts.len();
     let line = session.cursor.line.min(line_count.saturating_sub(1));
+    if parsed.table_at_line(line).is_some() {
+        return false;
+    }
     let starts = &parsed.line_starts;
     let role = parsed.line_role(line);
     let (insert_byte, next_line) = match role {
@@ -66,14 +73,14 @@ pub(super) fn join_lines(session: &mut DocSession, count: usize) -> bool {
     let parsed = session.parsed();
     let line_count = parsed.line_starts.len();
     let start_line = session.cursor.line.min(line_count.saturating_sub(1));
-    if parsed.line_role(start_line).is_protected() {
+    if is_vim_guarded_line(&parsed, start_line) {
         return false;
     }
     let joins = count.max(1);
     let mut end_line = start_line;
     for _ in 0..joins {
         let next = end_line + 1;
-        if next >= line_count || parsed.line_role(next).is_protected() {
+        if next >= line_count || is_vim_guarded_line(&parsed, next) {
             break;
         }
         end_line = next;
@@ -124,15 +131,15 @@ pub(super) fn operate_line_range(
     let lo = raw_start.min(raw_end).min(line_count - 1);
     let hi = raw_start.max(raw_end).min(line_count - 1);
     let anchor = session.cursor.line.clamp(lo, hi);
-    if parsed.line_role(anchor).is_protected() {
+    if is_vim_guarded_line(&parsed, anchor) {
         return None;
     }
     let mut safe_lo = anchor;
-    while safe_lo > lo && !parsed.line_role(safe_lo - 1).is_protected() {
+    while safe_lo > lo && !is_vim_guarded_line(&parsed, safe_lo - 1) {
         safe_lo -= 1;
     }
     let mut safe_hi = anchor;
-    while safe_hi < hi && !parsed.line_role(safe_hi + 1).is_protected() {
+    while safe_hi < hi && !is_vim_guarded_line(&parsed, safe_hi + 1) {
         safe_hi += 1;
     }
 
@@ -182,7 +189,7 @@ pub(super) fn operate_line_range(
         return Some(reg);
     }
 
-    if safe_hi + 1 < line_count && !parsed.line_role(safe_hi + 1).is_protected() {
+    if safe_hi + 1 < line_count && !is_vim_guarded_line(&parsed, safe_hi + 1) {
         let e_byte = starts[safe_hi + 1];
         let next_col = first_non_blank_col(parsed.line_str(safe_hi + 1));
         session.replace_doc_byte_range_atomic(
@@ -194,7 +201,7 @@ pub(super) fn operate_line_range(
                 byte_col: next_col,
             },
         );
-    } else if safe_lo > 0 && !parsed.line_role(safe_lo - 1).is_protected() {
+    } else if safe_lo > 0 && !is_vim_guarded_line(&parsed, safe_lo - 1) {
         let prev_line = safe_lo - 1;
         let prev_str = parsed.line_str(prev_line);
         let s_byte = starts[prev_line] + prev_str.len();
@@ -239,7 +246,7 @@ pub(super) fn operate_byte_range(
     let s_pos = parsed.byte_to_pos(s);
     let e_pos = parsed.byte_to_pos(e.saturating_sub(1).max(s));
     for line in s_pos.line..=e_pos.line {
-        if parsed.line_role(line).is_protected() {
+        if is_vim_guarded_line(&parsed, line) {
             return None;
         }
     }
@@ -263,7 +270,7 @@ pub(super) fn delete_graphemes_at_cursor(
         .cursor
         .line
         .min(parsed.line_starts.len().saturating_sub(1));
-    if parsed.line_role(line).is_protected() {
+    if is_vim_guarded_line(&parsed, line) {
         return None;
     }
     let line_text = parsed.line_str(line);
@@ -300,7 +307,7 @@ pub(super) fn replace_grapheme_at_cursor(session: &mut DocSession, ch: char, cou
         .cursor
         .line
         .min(parsed.line_starts.len().saturating_sub(1));
-    if parsed.line_role(line).is_protected() {
+    if is_vim_guarded_line(&parsed, line) {
         return false;
     }
     let line_text = parsed.line_str(line);
@@ -342,6 +349,9 @@ pub(super) fn paste_register(
     let parsed = session.parsed();
     let starts = &parsed.line_starts;
     let cur_line = session.cursor.line.min(starts.len().saturating_sub(1));
+    if parsed.table_at_line(cur_line).is_some() {
+        return false;
+    }
     let role = parsed.line_role(cur_line);
 
     if reg.linewise {
