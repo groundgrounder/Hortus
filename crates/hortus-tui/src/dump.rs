@@ -52,6 +52,8 @@ pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
         lang: opts.lang,
         cursor: session.cursor,
         is_mmd: session.is_mmd,
+        syntax_lang: session.syntax_lang.as_deref(),
+        pending_table_space: session.pending_table_space,
         content_width: content_w as usize,
         diagram_drawer_collapsed: session.diagram_drawer_collapsed,
         palette: opts.palette,
@@ -215,7 +217,7 @@ fn render_frame_svg(
     );
 
     // 1. Paint non-default cell background runs
-    let default_bg = palette.doc_bg.to_ratatui();
+    let default_bg = palette.doc_bg_color();
     for y in 0..rows {
         let mut x = 0u16;
         while x < cols {
@@ -354,6 +356,16 @@ fn render_frame_svg(
 fn color_hex(c: Color, fallback: crate::theme::Rgb) -> String {
     match c {
         Color::Rgb(r, g, b) => format!("#{r:02X}{g:02X}{b:02X}"),
+        Color::Black => "#1E1E2E".into(),
+        Color::Red | Color::LightRed => "#F38BA8".into(),
+        Color::Green | Color::LightGreen => "#A6E3A1".into(),
+        Color::Yellow | Color::LightYellow => "#FAB387".into(),
+        Color::Blue | Color::LightBlue => "#89B4FA".into(),
+        Color::Magenta | Color::LightMagenta => "#CBA6F7".into(),
+        Color::Cyan | Color::LightCyan => "#89DCEB".into(),
+        Color::Gray => "#BAC2DE".into(),
+        Color::DarkGray => "#6C7086".into(),
+        Color::White => "#FFFFFF".into(),
         _ => fallback.to_hex(),
     }
 }

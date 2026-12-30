@@ -75,6 +75,8 @@ flowchart LR
         lang: Lang::Zh,
         cursor: folder.cursor,
         is_mmd: false,
+        syntax_lang: None,
+        pending_table_space: None,
         content_width: 80,
         diagram_drawer_collapsed: None,
         palette: &CATPPUCCIN_MOCHA,

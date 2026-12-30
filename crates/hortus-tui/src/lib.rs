@@ -30,6 +30,7 @@ Options:
   --mode <read|edit|source>        Initial view mode (default: read for folder, edit for file)
   --proto <auto|kitty|ascii>       Graphics protocol override (default: auto)
   --lang <en|zh>                   Interface language (default: follow system locale)
+  --theme <NAME>                   Theme preset, ansi, or custom theme name
   --dump-frame <COLS>x<ROWS>       Render one headless frame without a TTY
   --cursor <LINE>:<COL>            1-based cursor position for --dump-frame
   --out-svg-or-txt <PATH>          Output path for --dump-frame (.svg embeds 2x PNG bitmaps)
@@ -49,6 +50,7 @@ pub struct TuiArgs {
     pub mode: Option<Mode>,
     pub proto: ProtoArg,
     pub lang: Option<Lang>,
+    pub theme: Option<String>,
     pub dump_frame: Option<(u16, u16)>,
     pub cursor: Option<(usize, usize)>,
     pub out_path: Option<PathBuf>,
@@ -60,6 +62,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
     let mut mode: Option<Mode> = None;
     let mut proto = ProtoArg::Auto;
     let mut lang: Option<Lang> = None;
+    let mut theme: Option<String> = None;
     let mut dump_frame: Option<(u16, u16)> = None;
     let mut cursor: Option<(usize, usize)> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -73,6 +76,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
                     mode: None,
                     proto: ProtoArg::Auto,
                     lang: None,
+                    theme: None,
                     dump_frame: None,
                     cursor: None,
                     out_path: None,
@@ -90,6 +94,10 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
             "--lang" => {
                 let v = iter.next().ok_or("--lang requires a value")?;
                 lang = Some(Lang::parse(&v)?);
+            }
+            "--theme" => {
+                let v = iter.next().ok_or("--theme requires a value")?;
+                theme = Some(v);
             }
             "--dump-frame" => {
                 let v = iter.next().ok_or("--dump-frame requires COLSxROWS")?;
@@ -120,6 +128,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
         mode,
         proto,
         lang,
+        theme,
         dump_frame,
         cursor,
         out_path,
@@ -134,7 +143,11 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
     }
     let proto = Proto::resolve(args.proto);
     let lang = args.lang.unwrap_or_else(Lang::from_env);
-    let palette = &theme::CATPPUCCIN_MOCHA;
+    let resolved = theme::resolve_theme_from_env(args.theme.as_deref());
+    if let Some(warning) = &resolved.warning {
+        eprintln!("hortus tui: {warning}");
+    }
+    let palette = &resolved.palette;
 
     if let Some((cols, rows)) = args.dump_frame {
         return dump::run_dump(dump::DumpOptions {
@@ -156,6 +169,7 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
         proto,
         lang,
         palette,
+        initial_toast: resolved.warning,
     })
 }
 

@@ -268,6 +268,7 @@ pub fn encode_osc66_heading(
     screen_col_0: u16,
     fg: crate::theme::Rgb,
     bg: crate::theme::Rgb,
+    ansi: bool,
 ) -> String {
     let clamped_scale = scale.clamp(1, 7);
     let mut sanitized = String::with_capacity(text.len().min(4096));
@@ -280,17 +281,25 @@ pub fn encode_osc66_heading(
             break;
         }
     }
-    format!(
-        "\x1b[{};{}H\x1b[1;38;2;{};{};{};48;2;{};{};{}m\x1b]66;s={clamped_scale};{sanitized}\x1b\\\x1b[0m",
-        screen_row_0 + 1,
-        screen_col_0 + 1,
-        fg.r,
-        fg.g,
-        fg.b,
-        bg.r,
-        bg.g,
-        bg.b,
-    )
+    if ansi {
+        format!(
+            "\x1b[{};{}H\x1b[1;35m\x1b]66;s={clamped_scale};{sanitized}\x1b\\\x1b[0m",
+            screen_row_0 + 1,
+            screen_col_0 + 1,
+        )
+    } else {
+        format!(
+            "\x1b[{};{}H\x1b[1;38;2;{};{};{};48;2;{};{};{}m\x1b]66;s={clamped_scale};{sanitized}\x1b\\\x1b[0m",
+            screen_row_0 + 1,
+            screen_col_0 + 1,
+            fg.r,
+            fg.g,
+            fg.b,
+            bg.r,
+            bg.g,
+            bg.b,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -357,6 +366,7 @@ mod tests {
             2,
             crate::theme::CATPPUCCIN_MOCHA.heading_fg,
             crate::theme::CATPPUCCIN_MOCHA.doc_bg,
+            false,
         );
         assert!(seq.contains("\x1b]66;s=2;Title with ctrl\x1b\\"));
     }

@@ -120,6 +120,7 @@ impl RenderOverlay {
                 run.screen_col,
                 palette.heading_fg,
                 palette.doc_bg,
+                palette.ansi,
             ));
         }
         out
@@ -169,7 +170,7 @@ pub fn render_frame(
     let (origin_x, content_w, viewport_rows) = content_geometry(area);
 
     // Fill entire canvas uniformly with doc_bg (zero borders).
-    fill_rect(buf, area, palette.doc_bg.to_ratatui());
+    fill_rect(buf, area, palette.doc_bg_color());
 
     let mut overlay = RenderOverlay {
         content_origin_x: origin_x,
@@ -190,8 +191,8 @@ pub fn render_frame(
             area.right(),
             msg,
             Style::default()
-                .fg(palette.ink_muted.to_ratatui())
-                .bg(palette.doc_bg.to_ratatui()),
+                .fg(palette.ink_muted_color())
+                .bg(palette.doc_bg_color()),
         );
     } else {
         let top = session.scroll_row;
@@ -268,8 +269,8 @@ fn render_row(
         RowKind::Spacer | RowKind::ScaledHeadingContinuation => {}
         RowKind::ScaledHeading { text, level } => {
             let style = Style::default()
-                .fg(palette.heading_fg.to_ratatui())
-                .bg(palette.doc_bg.to_ratatui())
+                .fg(palette.heading_fg_color())
+                .bg(palette.doc_bg_color())
                 .add_modifier(Modifier::BOLD);
             put_str(buf, origin_x, screen_y, right_limit, text, style);
             if proto.supports_osc66() && *level == 1 {
@@ -287,11 +288,11 @@ fn render_row(
                 origin_x,
                 screen_y,
                 content_w,
-                palette.mantle_bg.to_ratatui(),
+                palette.mantle_bg_color(),
             );
             let muted = Style::default()
-                .fg(palette.ink_muted.to_ratatui())
-                .bg(palette.mantle_bg.to_ratatui());
+                .fg(palette.ink_muted_color())
+                .bg(palette.mantle_bg_color());
             put_str(buf, origin_x + 1, screen_y, right_limit, left, muted);
             let rw = display_width(right) as u16;
             if right_limit > origin_x + rw + 2 {
@@ -307,8 +308,8 @@ fn render_row(
         }
         RowKind::FrontmatterSummary { summary } => {
             let style = Style::default()
-                .fg(palette.ink_muted.to_ratatui())
-                .bg(palette.doc_bg.to_ratatui());
+                .fg(palette.ink_muted_color())
+                .bg(palette.doc_bg_color());
             put_str(buf, origin_x, screen_y, right_limit, summary, style);
         }
         RowKind::ImageSlice {
@@ -342,23 +343,26 @@ fn render_row(
                 origin_x,
                 screen_y,
                 content_w,
-                palette.mantle_bg.to_ratatui(),
+                palette.mantle_bg_color(),
             );
             let mut x = origin_x + 1;
+            let code_right = if let Some(tag) = lang {
+                let tw = display_width(tag) as u16;
+                if right_limit > origin_x + tw + 8 {
+                    right_limit.saturating_sub(tw + 2)
+                } else {
+                    right_limit.saturating_sub(1)
+                }
+            } else {
+                right_limit.saturating_sub(1)
+            };
             for span in &row.spans {
-                let st = style_for(span.style, palette.mantle_bg, palette);
-                x = put_str(
-                    buf,
-                    x,
-                    screen_y,
-                    right_limit.saturating_sub(1),
-                    &span.text,
-                    st,
-                );
+                let st = style_for(span.style, palette.mantle_bg_color(), palette);
+                x = put_str(buf, x, screen_y, code_right, &span.text, st);
             }
             if let Some(tag) = lang {
                 let tw = display_width(tag) as u16;
-                if right_limit > origin_x + tw + 2 && x + 2 < right_limit - tw {
+                if right_limit > origin_x + tw + 2 && x + 1 < right_limit - tw {
                     put_str(
                         buf,
                         right_limit - tw - 1,
@@ -366,10 +370,34 @@ fn render_row(
                         right_limit,
                         tag,
                         Style::default()
-                            .fg(palette.ink_muted.to_ratatui())
-                            .bg(palette.mantle_bg.to_ratatui()),
+                            .fg(palette.ink_muted_color())
+                            .bg(palette.mantle_bg_color()),
                     );
                 }
+            }
+        }
+        RowKind::TableRow { is_header } => {
+            let mut x = origin_x + row.indent_cols as u16;
+            for span in &row.spans {
+                let bg = if span.style.focused_cell {
+                    palette.focus_bg_color()
+                } else {
+                    palette.doc_bg_color()
+                };
+                let mut st = Style::default().fg(palette.ink_primary_color()).bg(bg);
+                if *is_header || span.style.bold {
+                    st = st.add_modifier(Modifier::BOLD);
+                }
+                x = put_str(buf, x, screen_y, right_limit, &span.text, st);
+            }
+        }
+        RowKind::TableRule => {
+            let mut x = origin_x + row.indent_cols as u16;
+            let st = Style::default()
+                .fg(palette.rule_strong_color())
+                .bg(palette.doc_bg_color());
+            for span in &row.spans {
+                x = put_str(buf, x, screen_y, right_limit, &span.text, st);
             }
         }
         RowKind::AsciiDiagram => {
@@ -378,13 +406,13 @@ fn render_row(
                 origin_x,
                 screen_y,
                 content_w,
-                palette.mantle_bg.to_ratatui(),
+                palette.mantle_bg_color(),
             );
             let mut x = origin_x + 1;
             for span in &row.spans {
                 let st = Style::default()
-                    .fg(palette.ink_secondary.to_ratatui())
-                    .bg(palette.mantle_bg.to_ratatui());
+                    .fg(palette.ink_secondary_color())
+                    .bg(palette.mantle_bg_color());
                 x = put_str(
                     buf,
                     x,
@@ -399,21 +427,21 @@ fn render_row(
             let mut x = origin_x + row.indent_cols as u16;
             for span in &row.spans {
                 let st = Style::default()
-                    .fg(palette.math_fg.to_ratatui())
-                    .bg(palette.doc_bg.to_ratatui());
+                    .fg(palette.math_fg_color())
+                    .bg(palette.doc_bg_color());
                 x = put_str(buf, x, screen_y, right_limit, &span.text, st);
             }
         }
         RowKind::Text => {
             let row_bg = if row.in_drawer {
-                palette.mantle_bg
+                palette.mantle_bg_color()
             } else if row.in_active_line {
-                palette.focus_bg
+                palette.focus_bg_color()
             } else {
-                palette.doc_bg
+                palette.doc_bg_color()
             };
             if row.in_drawer || row.in_active_line {
-                fill_band(buf, origin_x, screen_y, content_w, row_bg.to_ratatui());
+                fill_band(buf, origin_x, screen_y, content_w, row_bg);
             }
             let mut x = origin_x + row.indent_cols as u16;
             if row.in_drawer {
@@ -456,7 +484,7 @@ fn write_placeholder_row(
 ) {
     let fg = image_id_fg(placement.image_id);
     let ul = placement_id_underline(placement.placement_id);
-    let bg = palette.doc_bg.to_ratatui();
+    let bg = palette.doc_bg_color();
     for c in 0..placement.cols as usize {
         let x = start_x.saturating_add(c as u16);
         if x >= right_limit {
@@ -483,7 +511,7 @@ fn render_statusline(
     }
     let y = area.bottom() - 1;
     let bar_rect = Rect::new(area.x, y, area.width, 1);
-    fill_rect(buf, bar_rect, palette.bar_bg.to_ratatui());
+    fill_rect(buf, bar_rect, palette.bar_bg_color());
 
     let mode_label = match session.mode {
         Mode::Read => tr(lang, Key::ModeRead),
@@ -492,17 +520,17 @@ fn render_statusline(
     };
     let badge = format!(" {mode_label} ");
     let badge_style = Style::default()
-        .fg(palette.accent_on_fill.to_ratatui())
-        .bg(palette.accent_fill.to_ratatui())
+        .fg(palette.accent_on_fill_color())
+        .bg(palette.accent_fill_color())
         .add_modifier(Modifier::BOLD);
     let mut left_x = put_str(buf, area.x, y, area.right(), &badge, badge_style);
 
     let bar_fg = Style::default()
-        .fg(palette.ink_primary.to_ratatui())
-        .bg(palette.bar_bg.to_ratatui());
+        .fg(palette.ink_primary_color())
+        .bg(palette.bar_bg_color());
     let bar_muted = Style::default()
-        .fg(palette.ink_muted.to_ratatui())
-        .bg(palette.bar_bg.to_ratatui());
+        .fg(palette.ink_muted_color())
+        .bg(palette.bar_bg_color());
 
     if !session.display_name.is_empty() {
         left_x = put_str(
@@ -522,8 +550,8 @@ fn render_statusline(
             area.right(),
             tr(lang, Key::StatusModified),
             Style::default()
-                .fg(palette.accent.to_ratatui())
-                .bg(palette.bar_bg.to_ratatui()),
+                .fg(palette.accent_color())
+                .bg(palette.bar_bg_color()),
         );
     }
     if let Some(msg) = toast.filter(|m| !m.is_empty()) {
@@ -559,16 +587,16 @@ fn render_file_switcher(
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 4;
     let rect = Rect::new(x, y, w, h);
-    fill_rect(buf, rect, palette.mantle_bg.to_ratatui());
+    fill_rect(buf, rect, palette.mantle_bg_color());
 
     let head = tr(lang, Key::FileSwitcherTitle);
     let hint = tr(lang, Key::FileSwitcherHint);
     let muted = Style::default()
-        .fg(palette.ink_muted.to_ratatui())
-        .bg(palette.mantle_bg.to_ratatui());
+        .fg(palette.ink_muted_color())
+        .bg(palette.mantle_bg_color());
     let primary = Style::default()
-        .fg(palette.ink_primary.to_ratatui())
-        .bg(palette.mantle_bg.to_ratatui());
+        .fg(palette.ink_primary_color())
+        .bg(palette.mantle_bg_color());
     put_str(
         buf,
         x + 2,
@@ -596,8 +624,8 @@ fn render_file_switcher(
         rect.right() - 2,
         &prompt,
         Style::default()
-            .fg(palette.accent.to_ratatui())
-            .bg(palette.mantle_bg.to_ratatui()),
+            .fg(palette.accent_color())
+            .bg(palette.mantle_bg_color()),
     );
 
     let files = session.folder_files();
@@ -621,17 +649,17 @@ fn render_file_switcher(
         let ry = y + 4 + dy as u16;
         let selected = start + dy == switcher.selected;
         let bg = if selected {
-            palette.active_row_bg.to_ratatui()
+            palette.active_row_bg_color()
         } else {
-            palette.mantle_bg.to_ratatui()
+            palette.mantle_bg_color()
         };
         if selected {
             fill_band(buf, x, ry, w, bg);
         }
         let fg = if selected {
-            palette.ink_primary.to_ratatui()
+            palette.ink_primary_color()
         } else {
-            palette.ink_secondary.to_ratatui()
+            palette.ink_secondary_color()
         };
         put_str(
             buf,
@@ -644,36 +672,42 @@ fn render_file_switcher(
     }
 }
 
-fn style_for(span: SpanStyle, bg: crate::theme::Rgb, palette: &Palette) -> Style {
-    let mut style = Style::default().bg(bg.to_ratatui());
-    let mut fg = palette.ink_primary;
+fn style_for(span: SpanStyle, bg: ratatui_core::style::Color, palette: &Palette) -> Style {
+    let mut style = Style::default().bg(bg);
+    let mut fg = palette.ink_primary_color();
     let mut mods = Modifier::empty();
 
     if span.frontmatter || span.marker {
-        fg = palette.ink_muted;
+        fg = palette.ink_muted_color();
     }
     if span.code_block {
-        fg = palette.ink_primary;
+        fg = palette.ink_primary_color();
+    }
+    if let Some(syn) = span.syntax {
+        fg = palette.syntax_color(syn);
+    }
+    if span.focused_cell {
+        style = style.bg(palette.focus_bg_color());
     }
     if span.inline_code {
-        fg = palette.inline_code_fg;
-        style = style.bg(palette.code_chip_bg.to_ratatui());
+        fg = palette.inline_code_fg_color();
+        style = style.bg(palette.code_chip_bg_color());
     }
     if span.wiki_link {
-        fg = palette.link_fg;
+        fg = palette.link_fg_color();
         mods |= Modifier::UNDERLINED;
     }
     if span.inline_math {
-        fg = palette.math_fg;
+        fg = palette.math_fg_color();
     }
     if span.highlight {
-        style = style.bg(palette.active_row_bg.to_ratatui());
+        style = style.bg(palette.active_row_bg_color());
     }
     if span.heading > 0 {
         fg = if span.marker {
-            palette.ink_muted
+            palette.ink_muted_color()
         } else {
-            palette.heading_fg
+            palette.heading_fg_color()
         };
         mods |= Modifier::BOLD;
     }
@@ -687,9 +721,9 @@ fn style_for(span: SpanStyle, bg: crate::theme::Rgb, palette: &Palette) -> Style
         mods |= Modifier::CROSSED_OUT;
     }
     if span.error {
-        fg = palette.err_fg;
+        fg = palette.err_fg_color();
     }
-    style.fg(fg.to_ratatui()).add_modifier(mods)
+    style.fg(fg).add_modifier(mods)
 }
 
 fn fill_rect(buf: &mut Buffer, rect: Rect, bg: ratatui_core::style::Color) {
@@ -772,6 +806,8 @@ mod tests {
             lang: Lang::Zh,
             cursor: SourcePos::default(),
             is_mmd: false,
+            syntax_lang: None,
+            pending_table_space: None,
             content_width: 80,
             diagram_drawer_collapsed: None,
             palette: &CATPPUCCIN_MOCHA,
@@ -834,6 +870,8 @@ mod tests {
             lang: Lang::Zh,
             cursor: SourcePos::default(),
             is_mmd: false,
+            syntax_lang: None,
+            pending_table_space: None,
             content_width: 80,
             diagram_drawer_collapsed: None,
             palette: &CATPPUCCIN_MOCHA,
@@ -910,6 +948,8 @@ flowchart LR
             lang: Lang::Zh,
             cursor: SourcePos::default(),
             is_mmd: false,
+            syntax_lang: None,
+            pending_table_space: None,
             content_width: 80,
             diagram_drawer_collapsed: None,
             palette: &CATPPUCCIN_MOCHA,

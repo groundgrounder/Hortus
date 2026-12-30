@@ -8,7 +8,9 @@ description = "Terminal native workspace frontend for Hortus"
 [dependencies]
 base64 = "=0.23.1"
 crossterm = "=0.29.0"
+csscolorparser.workspace = true
 fontdb.workspace = true
+hortus-config = { path = "../hortus-config" }
 hortus-diagram = { path = "../hortus-diagram" }
 hortus-document = { path = "../hortus-document" }
 hortus-math = { path = "../hortus-math" }

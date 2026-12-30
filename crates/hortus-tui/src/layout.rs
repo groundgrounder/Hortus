@@ -14,10 +14,17 @@ use crate::i18n::{Key, Lang, tr};
 use crate::math_ascii::latex_to_unicode;
 use crate::protocol::Proto;
 use crate::raster::{RasterImage, Rasterizer};
-use crate::session::{Mode, SourcePos};
+use crate::session::{Mode, PendingTableSpace, SourcePos};
 use crate::theme::Palette;
 use hortus_diagram::mermaid_blocks;
+use hortus_document::code_syntax::{
+    SyntaxSpan, SyntaxTokenKind, extract_fence_language, scan_code_tokens,
+};
 use hortus_document::math as doc_math;
+use hortus_document::table_model::{
+    TableAlign, TableBlock, column_at_byte, detect_tables_in_lines, display_byte_to_source_byte,
+    source_cell_byte_span, unescape_cell_for_display,
+};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -46,6 +53,8 @@ pub struct SpanStyle {
     pub marker: bool,
     pub highlight: bool,
     pub code_block: bool,
+    pub syntax: Option<SyntaxTokenKind>,
+    pub focused_cell: bool,
     pub frontmatter: bool,
     pub error: bool,
     pub drawer: bool,
@@ -90,6 +99,12 @@ pub enum RowKind {
     CodeSurface {
         lang: Option<String>,
     },
+    /// Booktabs table data or header row (zero vertical dividers or outer cage).
+    TableRow {
+        is_header: bool,
+    },
+    /// Single horizontal rule `─` immediately beneath a Booktabs table header row.
+    TableRule,
     /// Non-editable drawer caption row above an expanded Mermaid source drawer.
     DrawerCaption {
         left: String,
@@ -173,6 +188,7 @@ pub struct CodeBlockInfo {
     pub start_line: usize,
     pub end_line: usize,
     pub lang: String,
+    pub has_closing_fence: bool,
 }
 
 pub struct VisualLayout {
@@ -329,6 +345,7 @@ impl VisualLayout {
                     RowKind::Spacer
                         | RowKind::ScaledHeadingContinuation
                         | RowKind::DrawerCaption { .. }
+                        | RowKind::TableRule
                 )
             {
                 let mut pos = self.visual_to_source(VisualPos {
@@ -369,6 +386,8 @@ pub struct LayoutParams<'a> {
     pub lang: Lang,
     pub cursor: SourcePos,
     pub is_mmd: bool,
+    pub syntax_lang: Option<&'a str>,
+    pub pending_table_space: Option<PendingTableSpace>,
     pub content_width: usize,
     pub diagram_drawer_collapsed: Option<usize>,
     pub palette: &'a Palette,
@@ -457,11 +476,61 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
         };
     }
 
+    // Companion plain-text files (.toml, .json, .yaml, .yml, .sh, ...) use code_syntax.
+    if let Some(syntax_lang) = params.syntax_lang {
+        let token_spans = scan_code_tokens(text, Some(syntax_lang));
+        let mut line_char_offset = 0usize;
+        for (line_idx, line_text) in lines.iter().enumerate() {
+            line_to_first_vrow[line_idx] = rows.len();
+            let line_chars = line_text.chars().count();
+            wrap_syntax_line(
+                line_idx,
+                line_text,
+                content_width,
+                &token_spans,
+                line_char_offset,
+                line_chars,
+                false,
+                params.mode == Mode::Edit && line_idx == params.cursor.line,
+                &mut rows,
+            );
+            line_char_offset += line_chars + 1;
+        }
+        return VisualLayout {
+            rows,
+            placements,
+            line_to_first_vrow,
+            diagrams: Vec::new(),
+            content_width,
+            mode: params.mode,
+            proto: params.proto,
+            active_line_revealed: params.mode == Mode::Edit,
+            active_diagram_drawer: None,
+        };
+    }
+
     let line_starts = compute_line_byte_starts(text);
     let frontmatter_end = detect_frontmatter_end(&lines);
     let diagrams = detect_diagrams(text, &line_starts);
     let (display_math, inline_math) = detect_math(text, &line_starts);
     let code_blocks = detect_code_blocks(&lines, frontmatter_end, &diagrams, &display_math);
+    let mut table_excluded = vec![false; lines.len()];
+    if let Some(fm_end) = frontmatter_end {
+        table_excluded[..=fm_end.min(lines.len().saturating_sub(1))].fill(true);
+    }
+    for d in &diagrams {
+        let e = d.end_line.min(lines.len().saturating_sub(1));
+        table_excluded[d.start_line..=e].fill(true);
+    }
+    for m in &display_math {
+        let e = m.end_line.min(lines.len().saturating_sub(1));
+        table_excluded[m.start_line..=e].fill(true);
+    }
+    for c in &code_blocks {
+        let e = c.end_line.min(lines.len().saturating_sub(1));
+        table_excluded[c.start_line..=e].fill(true);
+    }
+    let tables = detect_tables_in_lines(&lines, &table_excluded);
 
     let mut active_line_revealed = false;
     let mut active_diagram_drawer: Option<usize> = None;
@@ -631,69 +700,98 @@ pub fn build_visual_layout(params: LayoutParams<'_>) -> VisualLayout {
             continue;
         }
 
-        // 4. Fenced code block (non-Mermaid)
+        // 4. Fenced code block (non-Mermaid): fences remain hidden in Read & Edit modes.
         if let Some(cblock) = code_blocks.iter().find(|c| c.start_line == line_idx) {
-            let cursor_in_block =
-                params.cursor.line >= cblock.start_line && params.cursor.line <= cblock.end_line;
-            let show_fences = params.mode == Mode::Edit && cursor_in_block;
-            if show_fences {
-                active_line_revealed = true;
-            }
-            let body_start = if show_fences {
-                cblock.start_line
-            } else {
-                (cblock.start_line + 1).min(cblock.end_line)
-            };
-            let body_end = if show_fences {
+            let body_start = (cblock.start_line + 1).min(lines.len());
+            let body_end_excl = if cblock.has_closing_fence {
                 cblock.end_line
             } else {
-                cblock.end_line.saturating_sub(1).max(body_start)
+                (cblock.end_line + 1).min(lines.len())
             };
+            let body_lines: Vec<&str> = if body_start < body_end_excl {
+                lines[body_start..body_end_excl].to_vec()
+            } else {
+                Vec::new()
+            };
+            let body_text = body_lines.join("\n");
+            let lang_opt = (!cblock.lang.is_empty()).then_some(cblock.lang.as_str());
+            let token_spans = scan_code_tokens(&body_text, lang_opt);
+
             let base_vrow = rows.len();
-            if !show_fences {
-                line_to_first_vrow[cblock.start_line] = base_vrow;
-            }
+            line_to_first_vrow[cblock.start_line] = base_vrow;
+            let wrap_w = content_width.saturating_sub(2).max(12);
             let mut emitted_lang = false;
-            for l in body_start..=body_end {
-                if l >= lines.len() {
-                    break;
+
+            if body_lines.is_empty() {
+                let target_line = (cblock.start_line + 1).min(cblock.end_line);
+                if target_line < line_to_first_vrow.len() {
+                    line_to_first_vrow[target_line] = rows.len();
                 }
-                line_to_first_vrow[l] = rows.len();
-                let is_fence = l == cblock.start_line || l == cblock.end_line;
-                let style = SpanStyle {
-                    code_block: true,
-                    marker: is_fence,
-                    ..SpanStyle::default()
-                };
-                let lang_tag = if !show_fences && !emitted_lang && !cblock.lang.is_empty() {
-                    emitted_lang = true;
-                    Some(cblock.lang.clone())
-                } else {
-                    None
-                };
-                let row_before = rows.len();
-                wrap_plain_line(
-                    l,
-                    lines[l],
-                    content_width.saturating_sub(2).max(12),
-                    style,
-                    false,
-                    params.mode == Mode::Edit && l == params.cursor.line,
-                    &mut rows,
-                );
-                for r in &mut rows[row_before..] {
-                    r.kind = RowKind::CodeSurface { lang: None };
-                }
-                if let Some(first) = rows.get_mut(row_before)
-                    && let RowKind::CodeSurface { ref mut lang } = first.kind
-                {
-                    *lang = lang_tag;
+                rows.push(VisualRow {
+                    kind: RowKind::CodeSurface {
+                        lang: lang_opt.map(str::to_owned),
+                    },
+                    source_line: Some(target_line),
+                    spans: Vec::new(),
+                    slots: Vec::new(),
+                    total_width: 0,
+                    indent_cols: 0,
+                    in_drawer: false,
+                    in_active_line: false,
+                    centered: false,
+                    block_end_line: true,
+                });
+            } else {
+                let mut line_char_offset = 0usize;
+                for (rel_idx, body_line) in body_lines.iter().enumerate() {
+                    let l = body_start + rel_idx;
+                    line_to_first_vrow[l] = rows.len();
+                    let line_chars = body_line.chars().count();
+                    let row_before = rows.len();
+                    wrap_syntax_line(
+                        l,
+                        body_line,
+                        wrap_w,
+                        &token_spans,
+                        line_char_offset,
+                        line_chars,
+                        true,
+                        false,
+                        &mut rows,
+                    );
+                    for r in &mut rows[row_before..] {
+                        r.kind = RowKind::CodeSurface { lang: None };
+                    }
+                    if !emitted_lang
+                        && let Some(first) = rows.get_mut(row_before)
+                        && let RowKind::CodeSurface { ref mut lang } = first.kind
+                    {
+                        *lang = lang_opt.map(str::to_owned);
+                        emitted_lang = true;
+                    }
+                    line_char_offset += line_chars + 1;
                 }
             }
-            if !show_fences {
+            if cblock.end_line < line_to_first_vrow.len() {
                 line_to_first_vrow[cblock.end_line] = rows.len().saturating_sub(1);
             }
             line_idx = cblock.end_line + 1;
+            continue;
+        }
+
+        // 4b. GFM table rendered as frameless Booktabs horizontal-rule table in Read & Edit.
+        if let Some(table) = tables.iter().find(|t| t.start_line == line_idx) {
+            emit_booktabs_table(
+                table,
+                &lines,
+                params.mode,
+                params.cursor,
+                params.pending_table_space,
+                content_width,
+                &mut line_to_first_vrow,
+                &mut rows,
+            );
+            line_idx = table.end_line + 1;
             continue;
         }
 
@@ -944,15 +1042,26 @@ fn detect_code_blocks(
             i += 1;
             continue;
         }
-        let trimmed = lines[i].trim_start();
-        let fence_info = if let Some(rest) = trimmed.strip_prefix("```") {
-            let backticks = 3 + rest.bytes().take_while(|&b| b == b'`').count();
-            let lang = rest[backticks - 3..].trim().to_owned();
-            Some(('`', backticks, lang))
-        } else if let Some(rest) = trimmed.strip_prefix("~~~") {
-            let tildes = 3 + rest.bytes().take_while(|&b| b == b'~').count();
-            let lang = rest[tildes - 3..].trim().to_owned();
-            Some(('~', tildes, lang))
+        let line_raw = lines[i].trim_end_matches('\r');
+        let indent = line_raw.bytes().take_while(|&b| b == b' ').count();
+        let fence_info = if indent <= 3 {
+            let trimmed = &line_raw[indent..];
+            if let Some(rest) = trimmed.strip_prefix("```") {
+                let backticks = 3 + rest.bytes().take_while(|&b| b == b'`').count();
+                let info = &rest[backticks - 3..];
+                if info.contains('`') {
+                    None
+                } else {
+                    let lang = extract_fence_language(trimmed).unwrap_or_default();
+                    Some(('`', backticks, lang))
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("~~~") {
+                let tildes = 3 + rest.bytes().take_while(|&b| b == b'~').count();
+                let lang = extract_fence_language(trimmed).unwrap_or_default();
+                Some(('~', tildes, lang))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -960,18 +1069,25 @@ fn detect_code_blocks(
             && !lang.eq_ignore_ascii_case("mermaid")
         {
             let mut end = lines.len().saturating_sub(1);
+            let mut has_closing_fence = false;
             for (j, cand) in lines.iter().enumerate().skip(i + 1) {
-                let ct = cand.trim_start();
-                let count = ct.bytes().take_while(|&b| b == sym as u8).count();
-                if count >= width && ct[count..].trim().is_empty() {
-                    end = j;
-                    break;
+                let c_raw = cand.trim_end_matches('\r');
+                let ci = c_raw.bytes().take_while(|&b| b == b' ').count();
+                if ci <= 3 {
+                    let ct = &c_raw[ci..];
+                    let count = ct.bytes().take_while(|&b| b == sym as u8).count();
+                    if count >= width && ct[count..].trim().is_empty() {
+                        end = j;
+                        has_closing_fence = true;
+                        break;
+                    }
                 }
             }
             result.push(CodeBlockInfo {
                 start_line: i,
                 end_line: end,
                 lang,
+                has_closing_fence,
             });
             i = end + 1;
             continue;
@@ -1359,6 +1475,405 @@ fn wrap_plain_line(
         centered: false,
         block_end_line: true,
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_syntax_line(
+    line_idx: usize,
+    line_text: &str,
+    wrap_width: usize,
+    token_spans: &[SyntaxSpan],
+    line_char_offset: usize,
+    line_char_len: usize,
+    is_code_block: bool,
+    in_active_line: bool,
+    rows: &mut Vec<VisualRow>,
+) {
+    let wrap_width = wrap_width.max(4);
+    let line_end_char = line_char_offset + line_char_len;
+    let first_tok = token_spans.partition_point(|s| s.char_end <= line_char_offset);
+    let mut tok_idx = first_tok;
+
+    let mut cur_spans: Vec<StyledSpan> = Vec::new();
+    let mut cur_slots: Vec<Slot> = Vec::new();
+    let mut cur_col = 0usize;
+    let mut cur_char = line_char_offset;
+
+    for (b_start, g) in line_text.grapheme_indices(true) {
+        let g_chars = g.chars().count();
+        while tok_idx < token_spans.len()
+            && token_spans[tok_idx].char_end <= cur_char
+            && token_spans[tok_idx].char_start < line_end_char
+        {
+            tok_idx += 1;
+        }
+        let syntax = token_spans
+            .get(tok_idx)
+            .filter(|s| cur_char >= s.char_start && cur_char < s.char_end)
+            .map(|s| s.kind);
+        let style = SpanStyle {
+            code_block: is_code_block,
+            syntax,
+            ..SpanStyle::default()
+        };
+        let w = grapheme_width(g);
+        if cur_col > 0 && cur_col + w > wrap_width {
+            rows.push(VisualRow {
+                kind: RowKind::Text,
+                source_line: Some(line_idx),
+                spans: std::mem::take(&mut cur_spans),
+                slots: std::mem::take(&mut cur_slots),
+                total_width: cur_col,
+                indent_cols: 0,
+                in_drawer: false,
+                in_active_line,
+                centered: false,
+                block_end_line: false,
+            });
+            cur_col = 0;
+        }
+        if let Some(last) = cur_spans.last_mut()
+            && last.style == style
+            && last.inline_image_idx.is_none()
+        {
+            last.text.push_str(g);
+            last.width += w;
+        } else {
+            cur_spans.push(StyledSpan {
+                text: g.to_owned(),
+                style,
+                width: w,
+                inline_image_idx: None,
+            });
+        }
+        cur_slots.push(Slot {
+            source_line: line_idx,
+            byte_start: b_start,
+            byte_end: b_start + g.len(),
+            col: cur_col,
+            width: w,
+            visible: true,
+        });
+        cur_col += w;
+        cur_char += g_chars;
+    }
+
+    rows.push(VisualRow {
+        kind: RowKind::Text,
+        source_line: Some(line_idx),
+        spans: cur_spans,
+        slots: cur_slots,
+        total_width: cur_col,
+        indent_cols: 0,
+        in_drawer: false,
+        in_active_line,
+        centered: false,
+        block_end_line: true,
+    });
+}
+
+#[derive(Clone, Debug)]
+struct WrappedCellLine {
+    text: String,
+    width: usize,
+    graphemes: Vec<(usize, usize, String, usize)>,
+}
+
+fn wrap_cell_text(disp: &str, max_width: usize) -> Vec<WrappedCellLine> {
+    let max_width = max_width.max(1);
+    let mut out = Vec::new();
+    let mut disp_byte = 0usize;
+    let segments: Vec<&str> = disp.split('\n').collect();
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        let mut cur_text = String::new();
+        let mut cur_w = 0usize;
+        let mut cur_g = Vec::new();
+        for (rel_b, g) in seg.grapheme_indices(true) {
+            let w = grapheme_width(g);
+            if cur_w > 0 && cur_w + w > max_width {
+                out.push(WrappedCellLine {
+                    text: std::mem::take(&mut cur_text),
+                    width: cur_w,
+                    graphemes: std::mem::take(&mut cur_g),
+                });
+                cur_w = 0;
+            }
+            let abs_b = disp_byte + rel_b;
+            cur_g.push((abs_b, abs_b + g.len(), g.to_owned(), w));
+            cur_text.push_str(g);
+            cur_w += w;
+        }
+        out.push(WrappedCellLine {
+            text: cur_text,
+            width: cur_w,
+            graphemes: cur_g,
+        });
+        disp_byte += seg.len();
+        if seg_idx + 1 < segments.len() {
+            disp_byte += 1;
+        }
+    }
+    if out.is_empty() {
+        out.push(WrappedCellLine {
+            text: String::new(),
+            width: 0,
+            graphemes: Vec::new(),
+        });
+    }
+    out
+}
+
+fn compute_booktabs_col_widths(displays: &[Vec<String>], content_width: usize) -> Vec<usize> {
+    let col_count = displays.first().map_or(0, Vec::len);
+    if col_count == 0 {
+        return Vec::new();
+    }
+    let gap_total = col_count.saturating_sub(1) * 2;
+    let available = content_width.saturating_sub(gap_total).max(col_count);
+    let mut natural = vec![3usize; col_count];
+    for row in displays {
+        for (c, cell) in row.iter().enumerate() {
+            let max_line = cell.split('\n').map(display_width).max().unwrap_or(0);
+            natural[c] = natural[c].max(max_line);
+        }
+    }
+    let nat_sum: usize = natural.iter().sum();
+    if nat_sum <= available {
+        return natural;
+    }
+    let min_col = (available / col_count).clamp(1, 6);
+    let mut widths: Vec<usize> = natural
+        .iter()
+        .map(|&w| ((w * available) / nat_sum).max(min_col))
+        .collect();
+    let mut cur_sum: usize = widths.iter().sum();
+    while cur_sum > available {
+        if let Some(idx) = widths
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| w > min_col)
+            .max_by_key(|&(_, &w)| w)
+            .map(|(i, _)| i)
+        {
+            widths[idx] -= 1;
+            cur_sum -= 1;
+        } else {
+            break;
+        }
+    }
+    widths
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_booktabs_table(
+    table: &TableBlock,
+    lines: &[&str],
+    mode: Mode,
+    cursor: SourcePos,
+    pending_space: Option<PendingTableSpace>,
+    content_width: usize,
+    line_to_first_vrow: &mut [usize],
+    rows: &mut Vec<VisualRow>,
+) {
+    let row_count = table.model.row_count();
+    let col_count = table.model.col_count();
+    if row_count == 0 || col_count == 0 {
+        return;
+    }
+
+    let focus =
+        if mode == Mode::Edit && cursor.line >= table.start_line && cursor.line <= table.end_line {
+            let fr = if cursor.line <= table.start_line + 1 {
+                0
+            } else {
+                (cursor.line - table.start_line - 1).min(row_count - 1)
+            };
+            let fc = column_at_byte(
+                lines.get(cursor.line).copied().unwrap_or(""),
+                cursor.byte_col,
+            )
+            .min(col_count - 1);
+            Some((fr, fc))
+        } else {
+            None
+        };
+
+    let mut displays: Vec<Vec<String>> = Vec::with_capacity(row_count);
+    let mut raw_cells: Vec<Vec<String>> = Vec::with_capacity(row_count);
+    for r in 0..row_count {
+        let mut drow = Vec::with_capacity(col_count);
+        let mut rrow = Vec::with_capacity(col_count);
+        for c in 0..col_count {
+            let raw = table.model.cell(r, c).to_owned();
+            let mut disp = unescape_cell_for_display(&raw);
+            if mode == Mode::Edit
+                && let Some(p) = pending_space
+                && p.table_start_line == table.start_line
+                && p.row == r
+                && p.col == c
+            {
+                disp.push_str(&" ".repeat(p.count));
+            }
+            drow.push(disp);
+            rrow.push(raw);
+        }
+        displays.push(drow);
+        raw_cells.push(rrow);
+    }
+
+    let col_widths = compute_booktabs_col_widths(&displays, content_width);
+    let total_table_w = col_widths.iter().sum::<usize>() + col_count.saturating_sub(1) * 2;
+
+    for r in 0..row_count {
+        let is_header = r == 0;
+        let src_line = if is_header {
+            table.start_line
+        } else {
+            (table.start_line + 1 + r).min(table.end_line)
+        };
+        let row_first_vrow = rows.len();
+        if src_line < line_to_first_vrow.len() {
+            line_to_first_vrow[src_line] = row_first_vrow;
+        }
+        if is_header && table.start_line + 1 < line_to_first_vrow.len() {
+            line_to_first_vrow[table.start_line + 1] = row_first_vrow;
+        }
+
+        let wrapped_cols: Vec<Vec<WrappedCellLine>> = (0..col_count)
+            .map(|c| wrap_cell_text(&displays[r][c], col_widths[c]))
+            .collect();
+        let max_lines = wrapped_cols.iter().map(Vec::len).max().unwrap_or(1);
+
+        let src_line_text = lines.get(src_line).copied().unwrap_or("");
+        let cell_starts: Vec<usize> = (0..col_count)
+            .map(|c| source_cell_byte_span(src_line_text, c).map_or(0, |(b, _)| b))
+            .collect();
+
+        for sub in 0..max_lines {
+            let mut spans = Vec::new();
+            let mut slots = Vec::new();
+            let mut col_x = 0usize;
+
+            for c in 0..col_count {
+                if c > 0 {
+                    spans.push(StyledSpan {
+                        text: "  ".into(),
+                        style: SpanStyle::default(),
+                        width: 2,
+                        inline_image_idx: None,
+                    });
+                    col_x += 2;
+                }
+                let col_w = col_widths[c];
+                let is_focused = focus == Some((r, c));
+                let cell_style = SpanStyle {
+                    bold: is_header,
+                    focused_cell: is_focused,
+                    ..SpanStyle::default()
+                };
+                let wline = wrapped_cols[c].get(sub);
+                let text_w = wline.map_or(0, |l| l.width);
+                let pad_total = col_w.saturating_sub(text_w);
+                let (pad_left, pad_right) = match table.model.alignment(c) {
+                    TableAlign::Left => (0, pad_total),
+                    TableAlign::Center => (pad_total / 2, pad_total - pad_total / 2),
+                    TableAlign::Right => (pad_total, 0),
+                };
+                if pad_left > 0 {
+                    spans.push(StyledSpan {
+                        text: " ".repeat(pad_left),
+                        style: cell_style,
+                        width: pad_left,
+                        inline_image_idx: None,
+                    });
+                    col_x += pad_left;
+                }
+                let text_start_x = col_x;
+                if let Some(wl) = wline {
+                    if !wl.text.is_empty() {
+                        spans.push(StyledSpan {
+                            text: wl.text.clone(),
+                            style: cell_style,
+                            width: wl.width,
+                            inline_image_idx: None,
+                        });
+                    }
+                    let raw = &raw_cells[r][c];
+                    let raw_disp_len = unescape_cell_for_display(raw).len();
+                    for (db_s, db_e, _, gw) in &wl.graphemes {
+                        let sb_s = cell_starts[c]
+                            + display_byte_to_source_byte(raw, (*db_s).min(raw_disp_len));
+                        let sb_e = cell_starts[c]
+                            + display_byte_to_source_byte(raw, (*db_e).min(raw_disp_len));
+                        slots.push(Slot {
+                            source_line: src_line,
+                            byte_start: sb_s,
+                            byte_end: sb_e,
+                            col: col_x,
+                            width: *gw,
+                            visible: true,
+                        });
+                        col_x += *gw;
+                    }
+                    if wl.graphemes.is_empty() && sub == 0 {
+                        slots.push(Slot {
+                            source_line: src_line,
+                            byte_start: cell_starts[c],
+                            byte_end: cell_starts[c],
+                            col: text_start_x,
+                            width: 0,
+                            visible: true,
+                        });
+                    }
+                }
+                if pad_right > 0 {
+                    spans.push(StyledSpan {
+                        text: " ".repeat(pad_right),
+                        style: cell_style,
+                        width: pad_right,
+                        inline_image_idx: None,
+                    });
+                    col_x += pad_right;
+                }
+            }
+
+            rows.push(VisualRow {
+                kind: RowKind::TableRow { is_header },
+                source_line: Some(src_line),
+                spans,
+                slots,
+                total_width: col_x,
+                indent_cols: 0,
+                in_drawer: false,
+                in_active_line: false,
+                centered: false,
+                block_end_line: sub + 1 == max_lines,
+            });
+        }
+
+        if is_header {
+            rows.push(VisualRow {
+                kind: RowKind::TableRule,
+                source_line: None,
+                spans: vec![StyledSpan {
+                    text: "─".repeat(total_table_w),
+                    style: SpanStyle {
+                        marker: true,
+                        ..SpanStyle::default()
+                    },
+                    width: total_table_w,
+                    inline_image_idx: None,
+                }],
+                slots: Vec::new(),
+                total_width: total_table_w,
+                indent_cols: 0,
+                in_drawer: false,
+                in_active_line: false,
+                centered: false,
+                block_end_line: false,
+            });
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1930,6 +2445,8 @@ $$
                 byte_col: 0,
             },
             is_mmd: false,
+            syntax_lang: None,
+            pending_table_space: None,
             content_width: 60,
             diagram_drawer_collapsed: None,
             palette: &CATPPUCCIN_MOCHA,
@@ -1975,6 +2492,8 @@ $$
                 byte_col: 0,
             },
             is_mmd: false,
+            syntax_lang: None,
+            pending_table_space: None,
             content_width: 60,
             diagram_drawer_collapsed: None,
             palette: &CATPPUCCIN_MOCHA,
@@ -2004,6 +2523,8 @@ $$
                     byte_col: 0,
                 },
                 is_mmd: false,
+                syntax_lang: None,
+                pending_table_space: None,
                 content_width: 32, // forces multiple soft wraps
                 diagram_drawer_collapsed: None,
                 palette: &CATPPUCCIN_MOCHA,
@@ -2045,6 +2566,8 @@ $$
                 byte_col: 0,
             },
             is_mmd: false,
+            syntax_lang: None,
+            pending_table_space: None,
             content_width: 80,
             diagram_drawer_collapsed: None,
             palette: &CATPPUCCIN_MOCHA,
@@ -2074,6 +2597,8 @@ $$
                 byte_col: 0,
             },
             is_mmd: false,
+            syntax_lang: None,
+            pending_table_space: None,
             content_width: 80,
             diagram_drawer_collapsed: None,
             palette: &CATPPUCCIN_MOCHA,
@@ -2092,6 +2617,8 @@ $$
                 byte_col: 0,
             },
             is_mmd: false,
+            syntax_lang: None,
+            pending_table_space: None,
             content_width: 80,
             diagram_drawer_collapsed: None,
             palette: &CATPPUCCIN_MOCHA,

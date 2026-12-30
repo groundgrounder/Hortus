@@ -2,9 +2,15 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Document session, folder/standalone modes, grapheme-safe editing, and atomic save.
+//! Document session, folder/standalone modes, grapheme-safe editing,
+//! lossless table-cell and fenced-code editing, and atomic save.
 
-use hortus_document::Document;
+use hortus_document::code_syntax::{FencedCodeModel, label_for_extension, leading_indent_prefix};
+use hortus_document::table_model::{
+    TableBlock, column_at_byte, detect_tables, display_byte_to_source_byte,
+    source_byte_to_display_byte, source_cell_byte_span, unescape_cell_for_display,
+};
+use hortus_document::{Document, DocumentKind};
 use hortus_vault::note::{
     DiskVersion, Format, WriteFailure, atomic_replace, atomic_replace_standalone,
     resolve_standalone_path,
@@ -41,6 +47,16 @@ pub struct SourcePos {
     pub line: usize,
     /// UTF-8 byte offset within the logical line (always on a grapheme boundary).
     pub byte_col: usize,
+}
+
+/// Preserves trailing horizontal spaces typed at the end of an active GFM table cell
+/// until the next character, navigation, mode switch, or save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingTableSpace {
+    pub table_start_line: usize,
+    pub row: usize,
+    pub col: usize,
+    pub count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -85,9 +101,28 @@ pub struct DocSession {
     pub preferred_col: Option<usize>,
     pub scroll_row: usize,
     pub diagram_drawer_collapsed: Option<usize>,
+    pub pending_table_space: Option<PendingTableSpace>,
     pub open_path: Option<PathBuf>,
     pub display_name: String,
     pub is_mmd: bool,
+    pub kind: DocumentKind,
+    pub syntax_lang: Option<String>,
+}
+
+fn file_kind_to_document_kind(kind: Option<FileKind>) -> DocumentKind {
+    match kind {
+        Some(FileKind::Mermaid) => DocumentKind::Mermaid,
+        Some(FileKind::PlainText) => DocumentKind::PlainText,
+        _ => DocumentKind::Markdown,
+    }
+}
+
+fn syntax_lang_for_name(name: &str, kind: DocumentKind) -> Option<String> {
+    if kind != DocumentKind::PlainText {
+        return None;
+    }
+    let ext = Path::new(name).extension()?.to_str()?;
+    label_for_extension(ext).map(str::to_owned)
 }
 
 impl DocSession {
@@ -146,7 +181,9 @@ impl DocSession {
         if let Some(first) = files.first().cloned() {
             let full = root.join(&first);
             let (doc, format, baseline) = read_document(&full)?;
-            let is_mmd = file_kind(&first) == Some(FileKind::Mermaid);
+            let kind = file_kind_to_document_kind(file_kind(&first));
+            let is_mmd = kind == DocumentKind::Mermaid;
+            let syntax_lang = syntax_lang_for_name(&first, kind);
             Ok(Self {
                 scope: SessionScope::Folder {
                     root,
@@ -162,9 +199,12 @@ impl DocSession {
                 preferred_col: None,
                 scroll_row: 0,
                 diagram_drawer_collapsed: None,
+                pending_table_space: None,
                 open_path: Some(full),
                 display_name: first,
                 is_mmd,
+                kind,
+                syntax_lang,
             })
         } else {
             Ok(Self {
@@ -182,9 +222,12 @@ impl DocSession {
                 preferred_col: None,
                 scroll_row: 0,
                 diagram_drawer_collapsed: None,
+                pending_table_space: None,
                 open_path: None,
                 display_name: String::new(),
                 is_mmd: false,
+                kind: DocumentKind::Markdown,
+                syntax_lang: None,
             })
         }
     }
@@ -197,7 +240,9 @@ impl DocSession {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| target.canonical_path.to_string_lossy().into_owned());
-        let is_mmd = standalone_file_kind(&target.canonical_path) == Some(FileKind::Mermaid);
+        let kind = file_kind_to_document_kind(standalone_file_kind(&target.canonical_path));
+        let is_mmd = kind == DocumentKind::Mermaid;
+        let syntax_lang = syntax_lang_for_name(&display_name, kind);
         let mode = explicit_mode.unwrap_or(Mode::Edit);
         Ok(Self {
             open_path: Some(target.canonical_path.clone()),
@@ -215,8 +260,11 @@ impl DocSession {
             preferred_col: None,
             scroll_row: 0,
             diagram_drawer_collapsed: None,
+            pending_table_space: None,
             display_name,
             is_mmd,
+            kind,
+            syntax_lang,
         })
     }
 
@@ -256,8 +304,11 @@ impl DocSession {
         self.preferred_col = None;
         self.scroll_row = 0;
         self.diagram_drawer_collapsed = None;
+        self.pending_table_space = None;
         self.open_path = Some(full);
-        self.is_mmd = file_kind(&rel) == Some(FileKind::Mermaid);
+        self.kind = file_kind_to_document_kind(file_kind(&rel));
+        self.is_mmd = self.kind == DocumentKind::Mermaid;
+        self.syntax_lang = syntax_lang_for_name(&rel, self.kind);
         self.display_name = rel;
         Ok(true)
     }
@@ -287,6 +338,7 @@ impl DocSession {
             byte_col: snap_to_grapheme_boundary(line_text, byte_col),
         };
         self.preferred_col = None;
+        self.pending_table_space = None;
     }
 
     pub fn clamp_cursor(&mut self) {
@@ -309,12 +361,361 @@ impl DocSession {
         source_pos_to_utf16(&text, pos)
     }
 
+    /// Returns `(table_block, model_row, col)` when in `Edit` mode inside a GFM table.
+    fn table_at_cursor(&self) -> Option<(TableBlock, usize, usize)> {
+        if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
+            return None;
+        }
+        let text = self.text();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let block = detect_tables(&text)
+            .into_iter()
+            .find(|t| self.cursor.line >= t.start_line && self.cursor.line <= t.end_line)?;
+        let row = if self.cursor.line <= block.start_line + 1 {
+            0
+        } else {
+            (self.cursor.line - block.start_line - 1).min(block.model.row_count().saturating_sub(1))
+        };
+        let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
+        let col = column_at_byte(line_text, self.cursor.byte_col)
+            .min(block.model.col_count().saturating_sub(1));
+        Some((block, row, col))
+    }
+
+    /// Returns `(start_line, end_line, model)` when in `Edit` mode inside a non-Mermaid fenced code block.
+    fn code_block_at_cursor(&self) -> Option<(usize, usize, FencedCodeModel)> {
+        if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
+            return None;
+        }
+        let text = self.text();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let (start_line, end_line) = find_fenced_code_block_at_line(&lines, self.cursor.line)?;
+        let raw = lines[start_line..=end_line].join("\n");
+        let model = FencedCodeModel::parse(&raw)?;
+        Some((start_line, end_line, model))
+    }
+
+    fn replace_line_range(
+        &mut self,
+        start_line: usize,
+        end_line: usize,
+        replacement: &str,
+    ) -> bool {
+        let text = self.text();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let Some(end_text) = lines.get(end_line).copied() else {
+            return false;
+        };
+        let start_u16 = source_pos_to_utf16(
+            &text,
+            SourcePos {
+                line: start_line,
+                byte_col: 0,
+            },
+        );
+        let end_u16 = source_pos_to_utf16(
+            &text,
+            SourcePos {
+                line: end_line,
+                byte_col: end_text.len(),
+            },
+        );
+        if self
+            .doc
+            .replace(start_u16, end_u16.saturating_sub(start_u16), replacement)
+            .is_ok()
+        {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn active_pending_spaces(&self, start_line: usize, row: usize, col: usize) -> usize {
+        self.pending_table_space
+            .filter(|p| p.table_start_line == start_line && p.row == row && p.col == col)
+            .map_or(0, |p| p.count)
+    }
+
+    fn focus_table_cell(&mut self, table_start_line: usize, row: usize, col: usize, at_end: bool) {
+        let text = self.text();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let target_line = if row == 0 {
+            table_start_line
+        } else {
+            table_start_line + 1 + row
+        };
+        let line_text = lines.get(target_line).copied().unwrap_or("");
+        let (cell_start, raw_cell) = source_cell_byte_span(line_text, col).unwrap_or((0, ""));
+        let byte_col = if at_end {
+            cell_start + raw_cell.len()
+        } else {
+            cell_start
+        };
+        self.cursor = SourcePos {
+            line: target_line,
+            byte_col,
+        };
+        self.preferred_col = None;
+        self.pending_table_space = None;
+    }
+
+    fn commit_table_cell_edit(
+        &mut self,
+        mut block: TableBlock,
+        row: usize,
+        col: usize,
+        new_display: &str,
+        new_disp_cursor: usize,
+    ) {
+        let trailing_spaces = new_display.bytes().rev().take_while(|&b| b == b' ').count();
+        let keep_trailing = if trailing_spaces > 0
+            && new_disp_cursor >= new_display.len().saturating_sub(trailing_spaces)
+        {
+            trailing_spaces
+        } else {
+            0
+        };
+        block.model.set_cell(row, col, new_display);
+        block.model.line_ending = "\n".into();
+        block.model.trailing_newline = false;
+        let serialized = block.model.serialize();
+        if !self.replace_line_range(block.start_line, block.end_line, &serialized) {
+            return;
+        }
+        let target_line = if row == 0 {
+            block.start_line
+        } else {
+            block.start_line + 1 + row
+        };
+        let updated = self.text();
+        let lines: Vec<&str> = updated.split('\n').collect();
+        let line_text = lines.get(target_line).copied().unwrap_or("");
+        let (cell_start, new_raw) = source_cell_byte_span(line_text, col).unwrap_or((0, ""));
+        let new_disp_stored = unescape_cell_for_display(new_raw);
+        let clamped_disp =
+            snap_to_grapheme_boundary(&new_disp_stored, new_disp_cursor.min(new_disp_stored.len()));
+        let raw_off = display_byte_to_source_byte(new_raw, clamped_disp);
+        self.cursor = SourcePos {
+            line: target_line,
+            byte_col: cell_start + raw_off,
+        };
+        self.preferred_col = None;
+        self.pending_table_space = (keep_trailing > 0).then_some(PendingTableSpace {
+            table_start_line: block.start_line,
+            row,
+            col,
+            count: keep_trailing,
+        });
+    }
+
+    fn current_table_cell_display(
+        &self,
+        block: &TableBlock,
+        row: usize,
+        col: usize,
+    ) -> (String, usize) {
+        let text = self.text();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let src_line = if row == 0 {
+            block.start_line
+        } else {
+            block.start_line + 1 + row
+        };
+        let line_text = lines.get(src_line).copied().unwrap_or("");
+        let (cell_start, raw_cell) = source_cell_byte_span(line_text, col).unwrap_or((0, ""));
+        let mut disp = unescape_cell_for_display(raw_cell);
+        let raw_off = self
+            .cursor
+            .byte_col
+            .saturating_sub(cell_start)
+            .min(raw_cell.len());
+        let mut disp_cursor = source_byte_to_display_byte(raw_cell, raw_off);
+        let pending = self.active_pending_spaces(block.start_line, row, col);
+        if pending > 0 {
+            let base_len = disp.len();
+            disp.push_str(&" ".repeat(pending));
+            if disp_cursor >= base_len {
+                disp_cursor = disp.len();
+            }
+        }
+        let snapped = snap_to_grapheme_boundary(&disp, disp_cursor);
+        (disp, snapped)
+    }
+
+    /// Handles `Tab` / `Shift+Tab` inside a GFM table cell.
+    ///
+    /// Pressing `Tab` on the final cell appends a new empty row below and focuses its first cell.
+    pub fn table_tab(&mut self, reverse: bool) -> bool {
+        let Some((mut block, row, col)) = self.table_at_cursor() else {
+            return false;
+        };
+        self.pending_table_space = None;
+        let row_count = block.model.row_count();
+        let col_count = block.model.col_count();
+        if reverse {
+            let (nr, nc) = if col > 0 {
+                (row, col - 1)
+            } else if row > 0 {
+                (row - 1, col_count.saturating_sub(1))
+            } else {
+                (0, 0)
+            };
+            self.focus_table_cell(block.start_line, nr, nc, false);
+        } else if col + 1 < col_count {
+            self.focus_table_cell(block.start_line, row, col + 1, false);
+        } else if row + 1 < row_count {
+            self.focus_table_cell(block.start_line, row + 1, 0, false);
+        } else if let Some((nr, _)) = block.model.insert_row_below(row, col) {
+            block.model.line_ending = "\n".into();
+            block.model.trailing_newline = false;
+            let serialized = block.model.serialize();
+            if self.replace_line_range(block.start_line, block.end_line, &serialized) {
+                self.focus_table_cell(block.start_line, nr, 0, false);
+            }
+        }
+        true
+    }
+
+    /// Handles `Enter` inside a GFM table cell by advancing to the row below (appending if last).
+    pub fn table_enter(&mut self) -> bool {
+        let Some((mut block, row, col)) = self.table_at_cursor() else {
+            return false;
+        };
+        self.pending_table_space = None;
+        if row + 1 < block.model.row_count() {
+            self.focus_table_cell(block.start_line, row + 1, col, false);
+        } else if let Some((nr, nc)) = block.model.insert_row_below(row, col) {
+            block.model.line_ending = "\n".into();
+            block.model.trailing_newline = false;
+            let serialized = block.model.serialize();
+            if self.replace_line_range(block.start_line, block.end_line, &serialized) {
+                self.focus_table_cell(block.start_line, nr, nc, false);
+            }
+        }
+        true
+    }
+
+    /// Handles `Up` / `Down` inside a GFM table, keeping column index and exiting cleanly at edges.
+    pub fn move_table_vertical(&mut self, delta: isize) -> bool {
+        let Some((block, row, col)) = self.table_at_cursor() else {
+            return false;
+        };
+        self.pending_table_space = None;
+        if delta < 0 {
+            if row > 0 {
+                self.focus_table_cell(block.start_line, row - 1, col, false);
+            } else if block.start_line > 0 {
+                self.cursor = SourcePos {
+                    line: block.start_line - 1,
+                    byte_col: 0,
+                };
+                self.preferred_col = None;
+            }
+        } else if delta > 0 {
+            if row + 1 < block.model.row_count() {
+                self.focus_table_cell(block.start_line, row + 1, col, false);
+            } else {
+                let total_lines = self.line_count();
+                if block.end_line + 1 < total_lines {
+                    self.cursor = SourcePos {
+                        line: block.end_line + 1,
+                        byte_col: 0,
+                    };
+                    self.preferred_col = None;
+                }
+            }
+        }
+        true
+    }
+
+    fn code_body_cursor_byte(&self, start_line: usize, model: &FencedCodeModel) -> usize {
+        let body = model.body();
+        if body.is_empty() && model.had_zero_body_lines() {
+            return 0;
+        }
+        if self.cursor.line <= start_line {
+            return 0;
+        }
+        let body_line_idx = self.cursor.line - start_line - 1;
+        let body_lines: Vec<&str> = body.split('\n').collect();
+        if body_line_idx >= body_lines.len() {
+            return body.len();
+        }
+        let indent_len = if !body_lines[body_line_idx].is_empty() {
+            model.body_indent().len()
+        } else {
+            0
+        };
+        let mut off = 0usize;
+        for line in &body_lines[..body_line_idx] {
+            off += line.len() + 1;
+        }
+        let local = self.cursor.byte_col.saturating_sub(indent_len);
+        off + snap_to_grapheme_boundary(body_lines[body_line_idx], local)
+    }
+
+    fn apply_code_body_edit(
+        &mut self,
+        start_line: usize,
+        end_line: usize,
+        mut model: FencedCodeModel,
+        new_body: String,
+        new_body_cursor_byte: usize,
+    ) {
+        let clamped_byte = snap_to_grapheme_boundary(&new_body, new_body_cursor_byte);
+        let new_body_char_off = new_body[..clamped_byte].chars().count();
+        model.set_body(&new_body);
+        let serialized = model.serialize();
+        if !self.replace_line_range(start_line, end_line, &serialized) {
+            return;
+        }
+        let src_char_off = model.body_char_offset_to_source_offset(new_body_char_off);
+        let src_byte_off = serialized
+            .char_indices()
+            .nth(src_char_off)
+            .map_or(serialized.len(), |(b, _)| b);
+        let prefix = &serialized[..src_byte_off];
+        let line_delta = prefix.bytes().filter(|&b| b == b'\n').count();
+        let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+        let byte_col = src_byte_off - line_start;
+        self.cursor = SourcePos {
+            line: start_line + line_delta,
+            byte_col,
+        };
+        self.preferred_col = None;
+    }
+
     pub fn insert_text(&mut self, insertion: &str) {
         if insertion.is_empty() || self.open_path.is_none() {
             return;
         }
         self.clamp_cursor();
         let normalized = insertion.replace("\r\n", "\n").replace('\r', "\n");
+
+        if let Some((block, row, col)) = self.table_at_cursor() {
+            let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
+            disp.insert_str(disp_cursor, &normalized);
+            let next_cursor = disp_cursor + normalized.len();
+            self.commit_table_cell_edit(block, row, col, &disp, next_cursor);
+            return;
+        }
+
+        if let Some((start_line, end_line, model)) = self.code_block_at_cursor() {
+            let body_cursor = self.code_body_cursor_byte(start_line, &model);
+            let mut new_body = model.body().to_owned();
+            new_body.insert_str(body_cursor, &normalized);
+            self.apply_code_body_edit(
+                start_line,
+                end_line,
+                model,
+                new_body,
+                body_cursor + normalized.len(),
+            );
+            return;
+        }
+
         let text = self.text();
         let u16_pos = source_pos_to_utf16(&text, self.cursor);
         if self.doc.replace(u16_pos, 0, &normalized).is_err() {
@@ -328,6 +729,43 @@ impl DocSession {
     }
 
     pub fn insert_newline(&mut self) {
+        if self.open_path.is_none() {
+            return;
+        }
+        self.clamp_cursor();
+
+        if self.table_enter() {
+            return;
+        }
+
+        if let Some((start_line, end_line, model)) = self.code_block_at_cursor() {
+            let body_cursor = self.code_body_cursor_byte(start_line, &model);
+            let before = &model.body()[..body_cursor];
+            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+            let indent = leading_indent_prefix(&before[line_start..]);
+            let insertion = format!("\n{indent}");
+            let mut new_body = model.body().to_owned();
+            new_body.insert_str(body_cursor, &insertion);
+            self.apply_code_body_edit(
+                start_line,
+                end_line,
+                model,
+                new_body,
+                body_cursor + insertion.len(),
+            );
+            return;
+        }
+
+        if self.kind == DocumentKind::PlainText && self.syntax_lang.is_some() {
+            let text = self.text();
+            let lines: Vec<&str> = text.split('\n').collect();
+            let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
+            let before = &line_text[..self.cursor.byte_col.min(line_text.len())];
+            let indent = leading_indent_prefix(before).to_owned();
+            self.insert_text(&format!("\n{indent}"));
+            return;
+        }
+
         self.insert_text("\n");
     }
 
@@ -336,6 +774,30 @@ impl DocSession {
             return;
         }
         self.clamp_cursor();
+
+        if let Some((block, row, col)) = self.table_at_cursor() {
+            let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
+            if disp_cursor == 0 {
+                return;
+            }
+            let prev = prev_grapheme_boundary(&disp, disp_cursor);
+            disp.replace_range(prev..disp_cursor, "");
+            self.commit_table_cell_edit(block, row, col, &disp, prev);
+            return;
+        }
+
+        if let Some((start_line, end_line, model)) = self.code_block_at_cursor() {
+            let body_cursor = self.code_body_cursor_byte(start_line, &model);
+            if body_cursor == 0 {
+                return;
+            }
+            let mut new_body = model.body().to_owned();
+            let prev = prev_grapheme_boundary(&new_body, body_cursor);
+            new_body.replace_range(prev..body_cursor, "");
+            self.apply_code_body_edit(start_line, end_line, model, new_body, prev);
+            return;
+        }
+
         let text = self.text();
         let lines: Vec<&str> = text.split('\n').collect();
         let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
@@ -375,6 +837,30 @@ impl DocSession {
             return;
         }
         self.clamp_cursor();
+
+        if let Some((block, row, col)) = self.table_at_cursor() {
+            let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
+            if disp_cursor >= disp.len() {
+                return;
+            }
+            let next = next_grapheme_boundary(&disp, disp_cursor);
+            disp.replace_range(disp_cursor..next, "");
+            self.commit_table_cell_edit(block, row, col, &disp, disp_cursor);
+            return;
+        }
+
+        if let Some((start_line, end_line, model)) = self.code_block_at_cursor() {
+            let body_cursor = self.code_body_cursor_byte(start_line, &model);
+            let mut new_body = model.body().to_owned();
+            if body_cursor >= new_body.len() {
+                return;
+            }
+            let next = next_grapheme_boundary(&new_body, body_cursor);
+            new_body.replace_range(body_cursor..next, "");
+            self.apply_code_body_edit(start_line, end_line, model, new_body, body_cursor);
+            return;
+        }
+
         let text = self.text();
         let lines: Vec<&str> = text.split('\n').collect();
         let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
@@ -403,6 +889,40 @@ impl DocSession {
 
     pub fn move_left(&mut self) {
         self.clamp_cursor();
+        if let Some((block, row, col)) = self.table_at_cursor() {
+            let (disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
+            self.pending_table_space = None;
+            if disp_cursor > 0 {
+                let prev = prev_grapheme_boundary(&disp, disp_cursor);
+                let text = self.text();
+                let lines: Vec<&str> = text.split('\n').collect();
+                let src_line = if row == 0 {
+                    block.start_line
+                } else {
+                    block.start_line + 1 + row
+                };
+                let (cell_start, raw_cell) =
+                    source_cell_byte_span(lines.get(src_line).copied().unwrap_or(""), col)
+                        .unwrap_or((0, ""));
+                let raw_off = display_byte_to_source_byte(raw_cell, prev);
+                self.cursor = SourcePos {
+                    line: src_line,
+                    byte_col: cell_start + raw_off,
+                };
+            } else if col > 0 {
+                self.focus_table_cell(block.start_line, row, col - 1, true);
+            } else if row > 0 {
+                self.focus_table_cell(
+                    block.start_line,
+                    row - 1,
+                    block.model.col_count().saturating_sub(1),
+                    true,
+                );
+            }
+            self.preferred_col = None;
+            return;
+        }
+        self.pending_table_space = None;
         let text = self.text();
         let lines: Vec<&str> = text.split('\n').collect();
         let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
@@ -420,6 +940,37 @@ impl DocSession {
 
     pub fn move_right(&mut self) {
         self.clamp_cursor();
+        if let Some((block, row, col)) = self.table_at_cursor() {
+            let (disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
+            let pending = self.active_pending_spaces(block.start_line, row, col);
+            self.pending_table_space = None;
+            let raw_disp_len = disp.len().saturating_sub(pending);
+            if disp_cursor < raw_disp_len {
+                let next = next_grapheme_boundary(&disp[..raw_disp_len], disp_cursor);
+                let text = self.text();
+                let lines: Vec<&str> = text.split('\n').collect();
+                let src_line = if row == 0 {
+                    block.start_line
+                } else {
+                    block.start_line + 1 + row
+                };
+                let (cell_start, raw_cell) =
+                    source_cell_byte_span(lines.get(src_line).copied().unwrap_or(""), col)
+                        .unwrap_or((0, ""));
+                let raw_off = display_byte_to_source_byte(raw_cell, next);
+                self.cursor = SourcePos {
+                    line: src_line,
+                    byte_col: cell_start + raw_off,
+                };
+            } else if col + 1 < block.model.col_count() {
+                self.focus_table_cell(block.start_line, row, col + 1, false);
+            } else if row + 1 < block.model.row_count() {
+                self.focus_table_cell(block.start_line, row + 1, 0, false);
+            }
+            self.preferred_col = None;
+            return;
+        }
+        self.pending_table_space = None;
         let text = self.text();
         let lines: Vec<&str> = text.split('\n').collect();
         let line_text = lines.get(self.cursor.line).copied().unwrap_or("");
@@ -435,11 +986,21 @@ impl DocSession {
     }
 
     pub fn move_home(&mut self) {
+        self.pending_table_space = None;
+        if let Some((block, row, col)) = self.table_at_cursor() {
+            self.focus_table_cell(block.start_line, row, col, false);
+            return;
+        }
         self.cursor.byte_col = 0;
         self.preferred_col = None;
     }
 
     pub fn move_end(&mut self) {
+        self.pending_table_space = None;
+        if let Some((block, row, col)) = self.table_at_cursor() {
+            self.focus_table_cell(block.start_line, row, col, true);
+            return;
+        }
         let text = self.text();
         let lines: Vec<&str> = text.split('\n').collect();
         self.cursor.byte_col = lines.get(self.cursor.line).map_or(0, |l| l.len());
@@ -448,6 +1009,7 @@ impl DocSession {
 
     /// Saves atomically using `hortus-vault` without leaving hidden or temp files inside vaults.
     pub fn save(&mut self) -> Result<(), SaveError> {
+        self.pending_table_space = None;
         let Some(path) = self.open_path.clone() else {
             return Ok(());
         };
@@ -492,6 +1054,64 @@ impl DocSession {
         let char_col = line_text[..clamped].chars().count();
         (self.cursor.line + 1, char_col + 1)
     }
+}
+
+fn find_fenced_code_block_at_line(lines: &[&str], target_line: usize) -> Option<(usize, usize)> {
+    let fm_end = if lines.first().map(|l| l.trim_end_matches('\r')) == Some("---") {
+        lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, l)| matches!(l.trim_end_matches('\r'), "---" | "..."))
+            .map(|(idx, _)| idx)
+    } else {
+        None
+    };
+    let mut i = fm_end.map_or(0, |e| e + 1);
+    while i < lines.len() {
+        let line = lines[i].trim_end_matches('\r');
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent <= 3 {
+            let rest = &line[indent..];
+            let first = rest.chars().next();
+            if matches!(first, Some('`' | '~')) {
+                let sym = first.unwrap();
+                let width = rest.bytes().take_while(|&b| b == sym as u8).count();
+                if width >= 3 {
+                    let info = &rest[width..];
+                    if !(sym == '`' && info.contains('`')) {
+                        let lang = info
+                            .trim()
+                            .split(|c: char| {
+                                c.is_ascii_whitespace() || matches!(c, ',' | ';' | '{')
+                            })
+                            .next()
+                            .unwrap_or("");
+                        let mut end = lines.len().saturating_sub(1);
+                        for (j, cand) in lines.iter().enumerate().skip(i + 1) {
+                            let c = cand.trim_end_matches('\r');
+                            let ci = c.bytes().take_while(|&b| b == b' ').count();
+                            if ci <= 3 {
+                                let cr = &c[ci..];
+                                let count = cr.bytes().take_while(|&b| b == sym as u8).count();
+                                if count >= width && cr[count..].trim().is_empty() {
+                                    end = j;
+                                    break;
+                                }
+                            }
+                        }
+                        if target_line >= i && target_line <= end {
+                            return (!lang.eq_ignore_ascii_case("mermaid")).then_some((i, end));
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 struct StagingGuard {

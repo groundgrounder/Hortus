@@ -37,6 +37,7 @@ pub struct RunOptions<'a> {
     pub proto: Proto,
     pub lang: Lang,
     pub palette: &'a Palette,
+    pub initial_toast: Option<String>,
 }
 
 struct TerminalGuard {
@@ -72,7 +73,7 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut rasterizer = Rasterizer::new();
     let mut switcher = FileSwitcherState::default();
-    let mut toast: Option<String> = None;
+    let mut toast: Option<String> = opts.initial_toast;
 
     loop {
         let size = terminal.size().map_err(|e| e.to_string())?;
@@ -184,6 +185,8 @@ pub fn build_frame_layout(
         lang,
         cursor: session.cursor,
         is_mmd: session.is_mmd,
+        syntax_lang: session.syntax_lang.as_deref(),
+        pending_table_space: session.pending_table_space,
         content_width,
         diagram_drawer_collapsed: session.diagram_drawer_collapsed,
         palette,
@@ -337,10 +340,20 @@ pub fn handle_key(
                 session.diagram_drawer_collapsed = Some(diag_idx);
             }
         }
+        KeyCode::Tab if session.mode == Mode::Edit => {
+            if session.table_tab(key.modifiers.contains(KeyModifiers::SHIFT)) {
+                *toast = None;
+            }
+        }
+        KeyCode::BackTab if session.mode == Mode::Edit => {
+            if session.table_tab(true) {
+                *toast = None;
+            }
+        }
         KeyCode::Up => {
             if session.mode == Mode::Read {
                 session.scroll_row = session.scroll_row.saturating_sub(1);
-            } else {
+            } else if !session.move_table_vertical(-1) {
                 let prev_diag = layout.diagram_index_at_line(session.cursor.line);
                 let mut pref = session.preferred_col;
                 session.cursor = layout.move_vertical(session.cursor, -1, &mut pref);
@@ -354,7 +367,7 @@ pub fn handle_key(
             if session.mode == Mode::Read {
                 let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
                 session.scroll_row = (session.scroll_row + 1).min(max_scroll);
-            } else {
+            } else if !session.move_table_vertical(1) {
                 let prev_diag = layout.diagram_index_at_line(session.cursor.line);
                 let mut pref = session.preferred_col;
                 session.cursor = layout.move_vertical(session.cursor, 1, &mut pref);
@@ -390,6 +403,10 @@ pub fn handle_key(
         KeyCode::Home if session.mode != Mode::Read => session.move_home(),
         KeyCode::End if session.mode != Mode::Read => session.move_end(),
         KeyCode::Enter if session.mode != Mode::Read => {
+            if session.table_enter() {
+                *toast = None;
+                return false;
+            }
             let reopen_drawer = session.diagram_drawer_collapsed.is_some_and(|diag_idx| {
                 layout.diagrams.get(diag_idx).is_some_and(|block| {
                     session.cursor.line >= block.start_line && session.cursor.line <= block.end_line
@@ -443,6 +460,7 @@ fn handle_mouse(
             let target = layout.visual_to_source(VisualPos { vrow, col });
             session.cursor = target;
             session.preferred_col = None;
+            session.pending_table_space = None;
             session.diagram_drawer_collapsed = None;
         }
         _ => {}
@@ -484,6 +502,7 @@ fn switch_mode(
     }
     session.mode = next_mode;
     session.diagram_drawer_collapsed = None;
+    session.pending_table_space = None;
     let text = session.text();
     let new_layout = build_visual_layout(LayoutParams {
         text: &text,
@@ -492,6 +511,8 @@ fn switch_mode(
         lang,
         cursor: session.cursor,
         is_mmd: session.is_mmd,
+        syntax_lang: session.syntax_lang.as_deref(),
+        pending_table_space: None,
         content_width: content_w,
         diagram_drawer_collapsed: None,
         palette,

@@ -42,7 +42,7 @@ struct CacheKey {
     kind: AssetKind,
     content_hash: u64,
     width_key: u32,
-    theme: &'static str,
+    theme_hash: u64,
 }
 
 /// Owned 2x RGBA bitmap produced by pure-Rust rasterization.
@@ -102,7 +102,7 @@ impl Rasterizer {
             kind: AssetKind::Diagram,
             content_hash: hash_str(source),
             width_key: width_logical.round() as u32,
-            theme: palette.slug,
+            theme_hash: palette.cache_fingerprint(),
         };
         if let Some(hit) = self.get_cached(&key) {
             return Ok(hit);
@@ -130,7 +130,7 @@ impl Rasterizer {
             kind,
             content_hash: hash_str(latex),
             width_key: if display { 1 } else { 0 },
-            theme: palette.slug,
+            theme_hash: palette.cache_fingerprint(),
         };
         if let Some(hit) = self.get_cached(&key) {
             return Ok(hit);
@@ -202,7 +202,11 @@ impl Rasterizer {
                     fill_rounded_rect(&mut pixmap, rect, *radius as f32, mapped, transform);
                 }
                 Primitive::LabelBackground { rect, color, .. } => {
-                    let mapped = remap_diagram_fill(*color, palette);
+                    let mapped = if is_neutral(*color) && color.a > 0.001 {
+                        palette.doc_bg.to_skia_alpha(color.a as f32)
+                    } else {
+                        remap_diagram_fill(*color, palette)
+                    };
                     fill_rounded_rect(&mut pixmap, rect, 4.0, mapped, transform);
                 }
                 Primitive::Line {
@@ -600,14 +604,22 @@ fn remap_diagram_fill(c: DColor, palette: &Palette) -> tiny_skia::Color {
     if c.a <= 0.001 {
         return tiny_skia::Color::TRANSPARENT;
     }
-    if palette.dark && is_neutral(c) {
+    if is_neutral(c) {
         let lum = c.relative_luminance();
-        let target: Rgb = if lum < 0.025 {
-            palette.doc_bg
-        } else if lum < 0.032 {
-            palette.container_bg
-        } else if lum < 0.045 {
+        let target: Rgb = if palette.dark {
+            if lum < 0.009 {
+                palette.doc_bg
+            } else if lum < 0.0125 {
+                palette.container_bg
+            } else if lum < 0.016 {
+                palette.node_bg
+            } else {
+                palette.node_header_bg
+            }
+        } else if lum > 0.93 {
             palette.node_bg
+        } else if lum > 0.84 {
+            palette.container_bg
         } else {
             palette.node_header_bg
         };
@@ -620,14 +632,22 @@ fn remap_diagram_stroke(c: DColor, palette: &Palette) -> tiny_skia::Color {
     if c.a <= 0.001 {
         return tiny_skia::Color::TRANSPARENT;
     }
-    if palette.dark && is_neutral(c) {
+    if is_neutral(c) {
         let lum = c.relative_luminance();
-        let target = if lum < 0.12 {
-            palette.container_stroke
-        } else if lum < 0.25 {
+        let target = if palette.dark {
+            if lum < 0.053 {
+                palette.container_stroke
+            } else if lum < 0.12 {
+                palette.node_stroke
+            } else {
+                palette.edge_fg
+            }
+        } else if lum < 0.35 {
+            palette.edge_fg
+        } else if lum < 0.54 {
             palette.node_stroke
         } else {
-            palette.edge_fg
+            palette.container_stroke
         };
         return target.to_skia_alpha(c.a as f32);
     }
@@ -638,11 +658,19 @@ fn remap_diagram_text(c: DColor, palette: &Palette) -> tiny_skia::Color {
     if c.a <= 0.001 {
         return tiny_skia::Color::TRANSPARENT;
     }
-    if palette.dark && is_neutral(c) {
+    if is_neutral(c) {
         let lum = c.relative_luminance();
-        let target = if lum > 0.65 {
+        let target = if palette.dark {
+            if lum > 0.66 {
+                palette.ink_primary
+            } else if lum > 0.39 {
+                palette.ink_secondary
+            } else {
+                palette.ink_muted
+            }
+        } else if lum < 0.022 {
             palette.ink_primary
-        } else if lum > 0.42 {
+        } else if lum < 0.09 {
             palette.ink_secondary
         } else {
             palette.ink_muted
@@ -991,5 +1019,69 @@ mod tests {
             )
             .expect("cached display math");
         assert!(Arc::ptr_eq(&display_math, &display_math_2));
+    }
+
+    #[test]
+    fn recolors_mermaid_and_math_dynamically_for_light_dark_and_custom_themes() {
+        use crate::theme::{CATPPUCCIN_LATTE, GRUVBOX_DARK_MEDIUM};
+
+        fn has_near_color(img: &RasterImage, target: Rgb, tol: u8) -> bool {
+            img.rgba.chunks_exact(4).any(|px| {
+                px[0].abs_diff(target.r) <= tol
+                    && px[1].abs_diff(target.g) <= tol
+                    && px[2].abs_diff(target.b) <= tol
+            })
+        }
+
+        let mut custom = GRUVBOX_DARK_MEDIUM.clone();
+        custom.slug = std::borrow::Cow::Owned("custom.toml".into());
+        custom.doc_bg = Rgb::new(0x10, 0x18, 0x20);
+        custom.node_bg = Rgb::new(0x1D, 0x2B, 0x38);
+        custom.math_fg = Rgb::new(0xFF, 0xA6, 0x57);
+
+        let mut r = Rasterizer::new();
+        let src = "flowchart LR\n  A[Start] --> B[End]";
+        let latex = r"L(\theta) = \sum_{i=1}^{n} w_i";
+
+        for palette in [&CATPPUCCIN_LATTE, &GRUVBOX_DARK_MEDIUM, &custom] {
+            let diag = r.rasterize_mermaid(src, 560.0, palette).unwrap();
+            assert_no_outer_frame_border(&diag, palette.doc_bg);
+            assert!(
+                has_near_color(&diag, palette.doc_bg, 2),
+                "{} diagram missing doc_bg",
+                palette.slug
+            );
+            assert!(
+                has_near_color(&diag, palette.node_bg, 3),
+                "{} diagram missing node_bg {:?}",
+                palette.slug,
+                palette.node_bg
+            );
+
+            let math = r.rasterize_math(latex, true, palette).unwrap();
+            assert_no_outer_frame_border(&math, palette.doc_bg);
+            assert!(
+                has_near_color(&math, palette.doc_bg, 2),
+                "{} math missing doc_bg",
+                palette.slug
+            );
+            assert!(
+                has_near_color(&math, palette.math_fg, 4),
+                "{} math missing math_fg {:?}",
+                palette.slug,
+                palette.math_fg
+            );
+        }
+
+        // Changing custom palette RGB colors must bypass cache even with identical slug.
+        let mut custom_v2 = custom.clone();
+        custom_v2.doc_bg = Rgb::new(0xF6, 0xF2, 0xE8);
+        custom_v2.dark = false;
+        custom_v2.math_fg = Rgb::new(0x7A, 0x20, 0x48);
+        let math_v1 = r.rasterize_math(latex, true, &custom).unwrap();
+        let math_v2 = r.rasterize_math(latex, true, &custom_v2).unwrap();
+        assert!(!Arc::ptr_eq(&math_v1, &math_v2));
+        assert!(has_near_color(&math_v2, custom_v2.doc_bg, 2));
+        assert!(has_near_color(&math_v2, custom_v2.math_fg, 4));
     }
 }
