@@ -2,7 +2,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use hortus_agent::api::{ApiCancellation, ApiConnectionConfig, ApiError};
 use hortus_config::{
     API_KEYS_FILE_NAME, ApiSecretStore, Directories, FileApiSecretStore, InMemoryApiSecretStore,
+    Store,
 };
+use hortus_history::review::ChangeKind;
 use hortus_tui::app::{build_workspace_layout, handle_workspace_key, handle_workspace_mouse};
 use hortus_tui::dump::dump_workspace_frame;
 use hortus_tui::i18n::Lang;
@@ -12,11 +14,11 @@ use hortus_tui::raster::Rasterizer;
 use hortus_tui::render::{
     RenderOverlay, UploadedImages, render_workspace_frame, workspace_geometry,
 };
-use hortus_tui::session::Mode;
+use hortus_tui::session::{Mode, SourcePos};
 use hortus_tui::theme::CATPPUCCIN_MOCHA;
 use hortus_tui::workspace::{
-    AgentField, ApiConnectionTester, LeftTab, LiveApiConnectionTester, OpenOptions, RightTab,
-    SettingsTab, Workspace, WorkspaceEnv,
+    AgentField, ApiConnectionTester, LeftTab, LiveApiConnectionTester, OpenOptions, QuickOpenEntry,
+    RightTab, SettingsTab, TabKind, Workspace, WorkspaceEnv,
 };
 use ratatui_core::backend::TestBackend;
 use ratatui_core::buffer::Buffer;
@@ -291,7 +293,7 @@ fn three_pane_layout_narrow_collapse_and_standalone_upgrade() {
     );
     assert_eq!(
         h.buffer().cell((40, 39)).unwrap().bg,
-        CATPPUCCIN_MOCHA.bar_bg_color()
+        CATPPUCCIN_MOCHA.mantle_bg_color()
     );
 
     // Narrow viewport (84x32) collapses both rails automatically.
@@ -351,6 +353,10 @@ fn three_pane_layout_narrow_collapse_and_standalone_upgrade() {
     let mut sh = WsHarness::new(solo_ws, 100, 32);
     sh.frame();
     sh.assert_no_box_chars();
+    assert_eq!(
+        sh.buffer().cell((40, 31)).unwrap().bg,
+        CATPPUCCIN_MOCHA.mantle_bg_color()
+    );
     let solo_geom = workspace_geometry(Rect::new(0, 0, 100, 32), &sh.ws);
     assert!(solo_geom.left_rect.is_none());
     assert!(solo_geom.right_rect.is_none());
@@ -744,4 +750,642 @@ fn settings_panel_persists_theme_osc66_secret_tests_api_and_hot_reloads_config()
     h.ws.api_tester = err_tester;
     h.ws.test_settings_connection();
     assert_eq!(h.ws.settings.feedback.as_deref(), Some("请检查 API 密钥"));
+}
+
+fn env_for(dirs: Directories, create_history_snapshot: bool) -> WorkspaceEnv {
+    WorkspaceEnv::for_dirs(
+        dirs,
+        Arc::new(InMemoryApiSecretStore::new()),
+        Arc::new(MockTester {
+            next: Mutex::new(Ok(1)),
+        }),
+        create_history_snapshot,
+    )
+}
+
+fn assert_read_jump_visible(h: &WsHarness, expected_line: usize) {
+    let layout = h.last_layout.as_ref().expect("frame layout");
+    let geom = workspace_geometry(Rect::new(0, 0, h.cols, h.rows), &h.ws);
+    let session = h.ws.active_session();
+    assert_eq!(session.mode, Mode::Read);
+    assert_eq!(session.cursor.line, expected_line);
+    let vrow = layout.source_to_visual(session.cursor).vrow;
+    let scroll = session.scroll_row;
+    let viewport = geom.viewport_rows as usize;
+    assert!(
+        scroll <= vrow && vrow < scroll + viewport,
+        "target line {expected_line} maps to visual row {vrow}, outside viewport {scroll}..{}",
+        scroll + viewport
+    );
+}
+
+#[test]
+fn read_mode_jumps_align_target_visual_row_and_dump_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    fs::create_dir_all(&vault).unwrap();
+
+    let mut long_lines: Vec<String> = (0..160)
+        .map(|i| format!("Line {i:03} filler text for scrolling"))
+        .collect();
+    long_lines[0] = "---".into();
+    long_lines[1] = "tags: [long]".into();
+    long_lines[2] = "updated: 2026-12-30".into();
+    long_lines[3] = "---".into();
+    long_lines[4] = "# Long Document".into();
+    long_lines[10] = "```mermaid".into();
+    long_lines[11] = "flowchart LR".into();
+    long_lines[12] = "  A[Start] --> B[End]".into();
+    long_lines[13] = "```".into();
+    long_lines[20] = "$$".into();
+    long_lines[21] = "x^2 + y^2 = z^2".into();
+    long_lines[22] = "$$".into();
+    long_lines[50] = "## Target".into();
+    long_lines[80] = "Unique search token find_me_token here".into();
+    fs::write(vault.join("long.md"), long_lines.join("\n")).unwrap();
+
+    let mut backlink_lines: Vec<String> =
+        (0..80).map(|i| format!("Backlink filler {i:03}")).collect();
+    backlink_lines[0] = "---".into();
+    backlink_lines[1] = "tags: [links]".into();
+    backlink_lines[2] = "updated: 2026-12-30".into();
+    backlink_lines[3] = "---".into();
+    backlink_lines[4] = "# Backlink Note".into();
+    backlink_lines[50] = "See [[long]] for the architecture details".into();
+    fs::write(vault.join("backlink.md"), backlink_lines.join("\n")).unwrap();
+
+    let mut linker_lines: Vec<String> = (0..20).map(|i| format!("Linker filler {i:03}")).collect();
+    linker_lines[0] = "---".into();
+    linker_lines[1] = "tags: [links]".into();
+    linker_lines[2] = "updated: 2026-12-30".into();
+    linker_lines[3] = "---".into();
+    linker_lines[4] = "# Linker".into();
+    linker_lines[10] = "Open [[long#Target]] directly".into();
+    fs::write(vault.join("linker.md"), linker_lines.join("\n")).unwrap();
+
+    let dirs = make_dirs(&tmp);
+    let env = env_for(dirs, false);
+    let ws = Workspace::open(
+        &vault,
+        OpenOptions {
+            mode: Some(Mode::Read),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: None,
+            lang: Lang::Zh,
+        },
+        env,
+    )
+    .unwrap();
+    let mut h = WsHarness::new(ws, 140, 40);
+    h.frame();
+
+    // 1. Direct open_note_tab(..., Some(line)) in Read mode.
+    h.ws.open_note_tab("long.md", Some(50)).unwrap();
+    h.frame();
+    assert_read_jump_visible(&h, 50);
+
+    // 2. Full-text search jump.
+    h.press(KeyCode::Char('2'), KeyModifiers::empty());
+    h.type_str("find_me_token");
+    h.frame();
+    assert_eq!(h.ws.search_hits.len(), 1);
+    let search_line = h.ws.search_hits[0].line;
+    assert_eq!(search_line, 80);
+    h.press(KeyCode::Enter, KeyModifiers::empty());
+    h.frame();
+    assert_eq!(h.ws.active_tab_ref().display_name, "long.md");
+    assert_read_jump_visible(&h, search_line);
+
+    // 3a. Outline jump via Enter.
+    h.ws.select_right_tab(RightTab::Outline, 140);
+    h.frame();
+    let target_idx =
+        h.ws.outline_items()
+            .iter()
+            .position(|item| item.title == "Target" && item.line == 50)
+            .expect("target heading in outline");
+    h.ws.right_selected = target_idx;
+    h.press(KeyCode::Enter, KeyModifiers::empty());
+    h.frame();
+    assert_read_jump_visible(&h, 50);
+
+    // 3b. Outline jump via mouse click on the right-rail row.
+    h.ws.active_session_mut().scroll_row = 0;
+    h.ws.select_right_tab(RightTab::Outline, 140);
+    h.frame();
+    let row_rect = h
+        .last_overlay
+        .right_rows
+        .iter()
+        .find(|(_, idx)| *idx == target_idx)
+        .map(|(rect, _)| *rect)
+        .expect("outline row rect");
+    h.click(row_rect.x, row_rect.y);
+    h.frame();
+    assert_read_jump_visible(&h, 50);
+
+    // 4. Backlink jump into a source file that also has frontmatter offset.
+    h.ws.active_session_mut().scroll_row = 0;
+    h.ws.select_right_tab(RightTab::Backlinks, 140);
+    h.frame();
+    let backlink_idx =
+        h.ws.backlinks()
+            .iter()
+            .position(|item| item.source == "backlink.md")
+            .expect("backlink row");
+    h.ws.right_selected = backlink_idx;
+    h.press(KeyCode::Enter, KeyModifiers::empty());
+    h.frame();
+    assert_eq!(h.ws.active_tab_ref().display_name, "backlink.md");
+    assert_read_jump_visible(&h, 50);
+
+    // 5. [[wikilink#heading]] jump into the long document.
+    h.ws.open_note_tab("linker.md", None).unwrap();
+    let linker_line =
+        h.ws.active_session()
+            .text()
+            .split('\n')
+            .nth(10)
+            .unwrap()
+            .to_owned();
+    let link_col = linker_line.find("[[long").unwrap() + 2;
+    h.ws.active_session_mut().cursor = SourcePos {
+        line: 10,
+        byte_col: link_col,
+    };
+    h.frame();
+    h.press(KeyCode::Enter, KeyModifiers::empty());
+    h.frame();
+    assert_eq!(h.ws.active_tab_ref().display_name, "long.md");
+    assert_read_jump_visible(&h, 50);
+
+    // 6. Headless dump path consumes the pending jump marker as well.
+    h.ws.open_note_tab("long.md", Some(50)).unwrap();
+    h.ws.active_session_mut().scroll_row = 0;
+    let dumped = dump_workspace_frame(
+        &mut h.ws,
+        140,
+        40,
+        false,
+        Some(std::path::Path::new("long.txt")),
+    )
+    .unwrap();
+    let scroll: usize = dumped
+        .lines()
+        .next()
+        .unwrap()
+        .split("scroll=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(scroll, 50, "dump used raw source line as visual scroll row");
+    assert!(!h.ws.active_session().pending_scroll_to_cursor);
+    h.frame();
+    assert_read_jump_visible(&h, 50);
+}
+
+#[test]
+fn settings_custom_theme_shows_real_path_and_save_activates_custom_palette() {
+    // Before the file exists, settings must display the real config-dir path.
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_sample_vault(&vault);
+    let synthetic_config = std::path::PathBuf::from("/hortus-no-config");
+    assert!(!synthetic_config.exists());
+    let dirs = Directories {
+        config: synthetic_config.clone(),
+        cache: tmp.path().join("cache"),
+        data: tmp.path().join("data"),
+    };
+    let ws = Workspace::open(
+        &vault,
+        OpenOptions {
+            mode: Some(Mode::Read),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: None,
+            lang: Lang::Zh,
+        },
+        env_for(dirs, false),
+    )
+    .unwrap();
+    let mut h = WsHarness::new(ws, 140, 40);
+    h.frame();
+    h.press(KeyCode::Char(','), KeyModifiers::CONTROL);
+    h.frame();
+    assert!(h.ws.settings.open);
+    let text = h.buffer_text();
+    assert!(
+        text.contains("/hortus-no-config/themes/custom.toml"),
+        "{text}"
+    );
+
+    // From Settings -> Appearance, open/create themes/custom.toml, edit inherits, and save.
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_sample_vault(&vault);
+    let dirs = make_dirs(&tmp);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let cfg_path = dirs.config.join("config.toml");
+    fs::write(&cfg_path, "# Keep user comment\nfont_size = 15.0\n").unwrap();
+    let ws = Workspace::open(
+        &vault,
+        OpenOptions {
+            mode: Some(Mode::Read),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: None,
+            lang: Lang::Zh,
+        },
+        env_for(dirs.clone(), false),
+    )
+    .unwrap();
+    let mut h = WsHarness::new(ws, 140, 40);
+    h.frame();
+    h.press(KeyCode::Char(','), KeyModifiers::CONTROL);
+    h.frame();
+    let trigger = h
+        .last_overlay
+        .settings_custom_theme_trigger
+        .expect("custom theme action");
+    h.click(trigger.x + trigger.width / 2, trigger.y);
+    h.frame();
+    assert_eq!(h.ws.active_tab_ref().display_name, "themes/custom.toml");
+    let theme_path = dirs.config.join("themes/custom.toml");
+    assert!(theme_path.is_file());
+    let original = fs::read_to_string(&theme_path).unwrap();
+    assert!(original.contains("inherits = \"catppuccin_mocha\""));
+    let updated = original.replace("catppuccin_mocha", "gruvbox_light_medium");
+    let session = h.ws.active_session_mut();
+    let len_u16 = session.text().encode_utf16().count();
+    session.doc.replace(0, len_u16, &updated).unwrap();
+    session.dirty = true;
+    h.frame();
+    h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    h.frame();
+    assert_eq!(h.ws.palette.slug, "custom.toml");
+    assert!(!h.ws.palette.dark);
+    let config = fs::read_to_string(&cfg_path).unwrap();
+    assert!(config.contains("# Keep user comment"), "{config}");
+    assert!(config.contains("theme = \"custom\""), "{config}");
+    let tui = hortus_config::read_tui_config_from_config(&dirs.config).unwrap();
+    assert_eq!(tui.theme.as_deref(), Some("custom"));
+}
+
+#[test]
+fn settings_agent_base_url_update_preserves_existing_api_profile_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_sample_vault(&vault);
+    let dirs = make_dirs(&tmp);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let cfg_path = dirs.config.join("config.toml");
+    fs::write(
+        &cfg_path,
+        r#"# Top comment
+font_size = 15.0
+
+[agent]
+# Provider entry
+[[agent.api_profiles]]
+id = "openai"
+name = "My OpenAI" # Keep name
+format = "openai"
+base_url = "https://api.openai.com/v1" # endpoint comment
+model = "gpt-5.2"
+proxy = { mode = "force_proxy", url = "socks5h://127.0.0.1:1080", extension = "keep-proxy" }
+reasoning_effort = "low"
+temperature = 0.2
+max_tokens = 4096
+max_steps = 8
+custom_flag = "keep-unknown" # unknown comment
+"#,
+    )
+    .unwrap();
+    let ws = Workspace::open(
+        &vault,
+        OpenOptions {
+            mode: Some(Mode::Read),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: None,
+            lang: Lang::Zh,
+        },
+        env_for(dirs.clone(), false),
+    )
+    .unwrap();
+    let mut h = WsHarness::new(ws, 140, 40);
+    h.ws.open_settings(SettingsTab::Agent);
+    h.ws.select_settings_profile(1);
+    h.ws.settings.base_url_draft = "https://proxy.example.com/v1".into();
+    assert!(h.ws.save_settings_base_url());
+    let contents = fs::read_to_string(&cfg_path).unwrap();
+    for preserved in [
+        "# Top comment",
+        "# Provider entry",
+        "name = \"My OpenAI\"",
+        "# Keep name",
+        "# endpoint comment",
+        "proxy = { mode = \"force_proxy\", url = \"socks5h://127.0.0.1:1080\", extension = \"keep-proxy\" }",
+        "reasoning_effort = \"low\"",
+        "temperature = 0.2",
+        "max_tokens = 4096",
+        "max_steps = 8",
+        "custom_flag = \"keep-unknown\"",
+        "# unknown comment",
+    ] {
+        assert!(
+            contents.contains(preserved),
+            "missing {preserved}: {contents}"
+        );
+    }
+    assert!(contents.contains("base_url = \"https://proxy.example.com/v1\""));
+    assert!(!contents.contains("https://api.openai.com/v1"));
+    let store = Store {
+        directories: dirs.clone(),
+    };
+    let profiles = store.api_agent_profiles().unwrap();
+    let openai = profiles.iter().find(|p| p.id == "openai").unwrap();
+    assert_eq!(openai.name, "My OpenAI");
+    assert_eq!(openai.model, "gpt-5.2");
+    assert_eq!(openai.base_url, "https://proxy.example.com/v1");
+    assert_eq!(openai.reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(openai.temperature, Some(0.2));
+    assert_eq!(openai.max_tokens, Some(4096));
+    assert_eq!(openai.max_steps, Some(8));
+    let proxy = openai.proxy.as_ref().expect("proxy preserved");
+    assert_eq!(proxy.mode, "force_proxy");
+    assert_eq!(proxy.url.as_deref(), Some("socks5h://127.0.0.1:1080"));
+}
+
+#[test]
+fn settings_agent_creating_builtin_profiles_uses_canonical_names_and_validates_url() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_sample_vault(&vault);
+    let dirs = make_dirs(&tmp);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let cfg_path = dirs.config.join("config.toml");
+    fs::write(&cfg_path, "# Keep user comment\nfont_size = 15.0\n").unwrap();
+    let ws = Workspace::open(
+        &vault,
+        OpenOptions {
+            mode: Some(Mode::Read),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: None,
+            lang: Lang::Zh,
+        },
+        env_for(dirs.clone(), false),
+    )
+    .unwrap();
+    let mut h = WsHarness::new(ws, 140, 40);
+    h.ws.open_settings(SettingsTab::Agent);
+
+    h.ws.select_settings_profile(0);
+    h.ws.settings.base_url_draft = "https://anthropic.example/v1".into();
+    assert!(h.ws.save_settings_base_url());
+    h.ws.select_settings_profile(1);
+    h.ws.settings.base_url_draft = "https://openai.example/v1".into();
+    assert!(h.ws.save_settings_base_url());
+
+    let store = Store {
+        directories: dirs.clone(),
+    };
+    let profiles = store.api_agent_profiles().unwrap();
+    let anthropic = profiles.iter().find(|p| p.id == "anthropic").unwrap();
+    assert_eq!(anthropic.name, "Anthropic");
+    assert_eq!(anthropic.format, "anthropic");
+    assert_eq!(anthropic.base_url, "https://anthropic.example/v1");
+    assert_eq!(anthropic.model, "claude-sonnet-4-6");
+    let openai = profiles.iter().find(|p| p.id == "openai").unwrap();
+    assert_eq!(openai.name, "OpenAI");
+    assert_eq!(openai.format, "openai");
+    assert_eq!(openai.base_url, "https://openai.example/v1");
+    assert_eq!(openai.model, "gpt-5.2");
+
+    let contents = fs::read_to_string(&cfg_path).unwrap();
+    assert!(contents.contains("# Keep user comment"), "{contents}");
+    assert!(contents.contains("name = \"Anthropic\""), "{contents}");
+    assert!(contents.contains("name = \"OpenAI\""), "{contents}");
+    assert!(!contents.contains("Anthropic API"), "{contents}");
+    assert!(!contents.contains("OpenAI 兼容"), "{contents}");
+
+    // Invalid URLs are rejected through normalized validation without rewriting config.
+    h.ws.select_settings_profile(0);
+    h.ws.settings.base_url_draft = "https://".into();
+    assert!(!h.ws.save_settings_base_url());
+    assert_eq!(h.ws.settings.feedback.as_deref(), Some("接口地址无效"));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), contents);
+}
+
+#[test]
+fn restore_rename_remaps_open_tab_and_refreshes_folder_indexes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_sample_vault(&vault);
+    let dirs = make_dirs(&tmp);
+    let original_beta = fs::read_to_string(vault.join("beta.md")).unwrap();
+    let ws = Workspace::open(
+        &vault,
+        OpenOptions {
+            mode: Some(Mode::Edit),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: None,
+            lang: Lang::Zh,
+        },
+        env_for(dirs.clone(), true),
+    )
+    .unwrap();
+    let mut ws = ws;
+    fs::rename(vault.join("beta.md"), vault.join("renamed.md")).unwrap();
+    ws.refresh_changes();
+    let idx = ws
+        .changes
+        .iter()
+        .position(|item| {
+            item.entry.change == ChangeKind::Renamed
+                && item.entry.new_path.as_deref() == Some("renamed.md")
+                && item.entry.old_path.as_deref() == Some("beta.md")
+        })
+        .expect("renamed change entry");
+    ws.open_note_tab("renamed.md", None).unwrap();
+    assert_eq!(ws.active_tab_ref().display_name, "renamed.md");
+    assert_eq!(ws.active_session().text(), original_beta);
+    assert!(ws.restore_change(idx));
+
+    assert!(vault.join("beta.md").is_file());
+    assert!(!vault.join("renamed.md").exists());
+    assert_eq!(ws.folder_files().len(), 2);
+    assert!(ws.folder_files().contains(&"beta.md".to_string()));
+    assert!(ws.folder_files().contains(&"alpha.md".to_string()));
+    let TabKind::VaultNote { rel_path } = &ws.active_tab_ref().kind else {
+        panic!("active tab must be a vault note");
+    };
+    assert_eq!(rel_path, "beta.md");
+    assert_eq!(ws.active_tab_ref().display_name, "beta.md");
+    let root = ws.folder_root().unwrap().to_path_buf();
+    assert_eq!(
+        ws.active_session().open_path.as_deref(),
+        Some(root.join("beta.md").as_path())
+    );
+    assert_eq!(ws.active_session().text(), original_beta);
+    assert!(!ws.active_session().dirty);
+    let hits = ws.search_index.search("unikernel_token", 8);
+    assert!(hits.iter().any(|hit| hit.path == "beta.md"));
+    assert!(!hits.iter().any(|hit| hit.path == "renamed.md"));
+    let quick_open: Vec<String> = ws
+        .quick_open
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            QuickOpenEntry::Note { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(quick_open.contains(&"beta.md".to_string()));
+    assert!(!quick_open.contains(&"renamed.md".to_string()));
+}
+
+#[test]
+fn restore_delete_reloads_open_tab_and_folder_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    populate_sample_vault(&vault);
+    let dirs = make_dirs(&tmp);
+    let original_beta = fs::read_to_string(vault.join("beta.md")).unwrap();
+    let ws = Workspace::open(
+        &vault,
+        OpenOptions {
+            mode: Some(Mode::Edit),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: None,
+            lang: Lang::Zh,
+        },
+        env_for(dirs.clone(), true),
+    )
+    .unwrap();
+    let mut ws = ws;
+    ws.open_note_tab("beta.md", None).unwrap();
+    fs::remove_file(vault.join("beta.md")).unwrap();
+    ws.refresh_changes();
+    let idx = ws
+        .changes
+        .iter()
+        .position(|item| item.entry.change == ChangeKind::Deleted && item.entry.id == "beta.md")
+        .expect("deleted change entry");
+    assert!(ws.restore_change(idx));
+    assert!(vault.join("beta.md").is_file());
+    assert_eq!(
+        fs::read_to_string(vault.join("beta.md")).unwrap(),
+        original_beta
+    );
+    assert_eq!(ws.folder_files().len(), 2);
+    assert!(ws.folder_files().contains(&"beta.md".to_string()));
+    assert_eq!(ws.active_tab_ref().display_name, "beta.md");
+    assert_eq!(ws.active_session().text(), original_beta);
+    assert!(!ws.active_session().dirty);
+    assert!(!ws.search_index.search("unikernel_token", 8).is_empty());
+}
+
+#[test]
+fn restore_added_closes_unique_tab_and_selects_remaining_or_empty_placeholder() {
+    // Non-empty folder with one existing note: Added restore replaces the sole added tab with keep.md.
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    fs::create_dir_all(&vault).unwrap();
+    let keep_text = "# Keep\n\nkeep_only_token\n";
+    fs::write(vault.join("keep.md"), keep_text).unwrap();
+    let dirs = make_dirs(&tmp);
+    let ws = Workspace::open(
+        &vault,
+        OpenOptions {
+            mode: Some(Mode::Edit),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: None,
+            lang: Lang::Zh,
+        },
+        env_for(dirs.clone(), true),
+    )
+    .unwrap();
+    let mut ws = ws;
+    let extra_text = "# Extra\n\nextra_only_token\n";
+    fs::write(vault.join("extra.md"), extra_text).unwrap();
+    ws.refresh_changes();
+    let idx = ws
+        .changes
+        .iter()
+        .position(|item| item.entry.change == ChangeKind::Added && item.entry.id == "extra.md")
+        .expect("added change entry");
+    ws.open_note_tab("extra.md", None).unwrap();
+    assert_eq!(ws.tabs.len(), 2);
+    ws.switch_tab(0);
+    assert!(ws.close_active_tab());
+    assert_eq!(ws.tabs.len(), 1);
+    let TabKind::VaultNote { rel_path } = &ws.active_tab_ref().kind else {
+        panic!("active tab must be a vault note");
+    };
+    assert_eq!(rel_path, "extra.md");
+    assert!(ws.restore_change(idx));
+    assert!(!vault.join("extra.md").exists());
+    assert_eq!(ws.tabs.len(), 1);
+    let TabKind::VaultNote { rel_path } = &ws.active_tab_ref().kind else {
+        panic!("active tab must be a vault note");
+    };
+    assert_eq!(rel_path, "keep.md");
+    assert_eq!(ws.active_tab_ref().display_name, "keep.md");
+    assert_eq!(ws.active_session().text(), keep_text);
+    assert!(!ws.active_session().dirty);
+    assert!(ws.folder_files().iter().any(|f| f == "keep.md"));
+    assert!(!ws.folder_files().iter().any(|f| f == "extra.md"));
+    assert!(ws.search_index.search("extra_only_token", 4).is_empty());
+    assert!(!ws.search_index.search("keep_only_token", 4).is_empty());
+
+    // Empty folder after Added restore resets to the empty-folder placeholder session.
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("notes");
+    fs::create_dir_all(&vault).unwrap();
+    let dirs = make_dirs(&tmp);
+    let ws = Workspace::open(
+        &vault,
+        OpenOptions {
+            mode: Some(Mode::Edit),
+            proto_arg: Some(ProtoArg::Ascii),
+            theme: None,
+            lang: Lang::Zh,
+        },
+        env_for(dirs.clone(), true),
+    )
+    .unwrap();
+    let mut ws = ws;
+    assert_eq!(ws.tabs.len(), 1);
+    assert!(ws.active_session().open_path.is_none());
+    fs::write(vault.join("only.md"), "# Only\n\nonly_token\n").unwrap();
+    ws.refresh_changes();
+    let idx = ws
+        .changes
+        .iter()
+        .position(|item| item.entry.change == ChangeKind::Added && item.entry.id == "only.md")
+        .expect("added change entry in empty vault");
+    ws.open_note_tab("only.md", None).unwrap();
+    assert_eq!(ws.tabs.len(), 2);
+    ws.switch_tab(0);
+    assert!(ws.close_active_tab());
+    assert_eq!(ws.tabs.len(), 1);
+    let TabKind::VaultNote { rel_path } = &ws.active_tab_ref().kind else {
+        panic!("active tab must be a vault note");
+    };
+    assert_eq!(rel_path, "only.md");
+    assert!(ws.restore_change(idx));
+    assert!(!vault.join("only.md").exists());
+    assert_eq!(ws.tabs.len(), 1);
+    let TabKind::VaultNote { rel_path } = &ws.active_tab_ref().kind else {
+        panic!("active tab must be a vault note");
+    };
+    assert!(rel_path.is_empty());
+    assert!(ws.active_tab_ref().display_name.is_empty());
+    assert!(ws.active_session().open_path.is_none());
+    assert!(!ws.active_session().dirty);
+    assert!(ws.folder_files().is_empty());
+    assert!(ws.search_index.search("only_token", 4).is_empty());
 }

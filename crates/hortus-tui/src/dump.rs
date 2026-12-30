@@ -118,13 +118,14 @@ pub fn dump_workspace_frame(
             palette: &palette_clone,
             rasterizer: &mut rasterizer,
         });
-        if scroll_to_cursor {
+        if scroll_to_cursor || session.pending_scroll_to_cursor {
             ensure_cursor_visible(
                 &layout,
                 session.cursor,
                 &mut session.scroll_row,
                 geom.viewport_rows as usize,
             );
+            session.pending_scroll_to_cursor = false;
         }
         layout
     };

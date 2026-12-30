@@ -100,6 +100,7 @@ pub struct DocSession {
     pub cursor: SourcePos,
     pub preferred_col: Option<usize>,
     pub scroll_row: usize,
+    pub pending_scroll_to_cursor: bool,
     pub diagram_drawer_collapsed: Option<usize>,
     pub pending_table_space: Option<PendingTableSpace>,
     pub open_path: Option<PathBuf>,
@@ -198,6 +199,7 @@ impl DocSession {
                 cursor: SourcePos::default(),
                 preferred_col: None,
                 scroll_row: 0,
+                pending_scroll_to_cursor: false,
                 diagram_drawer_collapsed: None,
                 pending_table_space: None,
                 open_path: Some(full),
@@ -221,6 +223,7 @@ impl DocSession {
                 cursor: SourcePos::default(),
                 preferred_col: None,
                 scroll_row: 0,
+                pending_scroll_to_cursor: false,
                 diagram_drawer_collapsed: None,
                 pending_table_space: None,
                 open_path: None,
@@ -259,6 +262,7 @@ impl DocSession {
             cursor: SourcePos::default(),
             preferred_col: None,
             scroll_row: 0,
+            pending_scroll_to_cursor: false,
             diagram_drawer_collapsed: None,
             pending_table_space: None,
             display_name,
@@ -298,18 +302,23 @@ impl DocSession {
     /// Upgrades a standalone document session into a folder-scoped session in place,
     /// preserving unsaved edits, mode, cursor, and scroll state.
     pub fn upgrade_to_folder(&mut self, root: PathBuf, files: Vec<String>, rel_path: String) {
-        let active_index = files.iter().position(|f| f == &rel_path).unwrap_or(0);
-        let full = root.join(&rel_path);
+        self.retarget_folder_file(root, files, &rel_path);
+    }
+
+    /// Rebinds a folder-backed session to its current relative path and folder listing.
+    pub fn retarget_folder_file(&mut self, root: PathBuf, files: Vec<String>, rel_path: &str) {
+        let active_index = files.iter().position(|f| f == rel_path).unwrap_or(0);
+        let full = root.join(rel_path);
         self.scope = SessionScope::Folder {
             root,
             files,
             active_index,
         };
         self.open_path = Some(full);
-        self.kind = file_kind_to_document_kind(file_kind(&rel_path));
+        self.kind = file_kind_to_document_kind(file_kind(rel_path));
         self.is_mmd = self.kind == DocumentKind::Mermaid;
-        self.syntax_lang = syntax_lang_for_name(&rel_path, self.kind);
-        self.display_name = rel_path;
+        self.syntax_lang = syntax_lang_for_name(rel_path, self.kind);
+        self.display_name = rel_path.to_owned();
     }
 
     /// Reloads the backing file from disk, clearing dirty state and clamping cursor.
@@ -323,6 +332,7 @@ impl DocSession {
         self.baseline = baseline;
         self.dirty = false;
         self.pending_table_space = None;
+        self.pending_scroll_to_cursor = false;
         self.diagram_drawer_collapsed = None;
         self.clamp_cursor();
         Ok(())
@@ -392,6 +402,7 @@ impl DocSession {
             cursor: SourcePos::default(),
             preferred_col: None,
             scroll_row: 0,
+            pending_scroll_to_cursor: false,
             diagram_drawer_collapsed: None,
             pending_table_space: None,
             open_path: Some(full),
@@ -437,6 +448,7 @@ impl DocSession {
         self.cursor = SourcePos::default();
         self.preferred_col = None;
         self.scroll_row = 0;
+        self.pending_scroll_to_cursor = false;
         self.diagram_drawer_collapsed = None;
         self.pending_table_space = None;
         self.open_path = Some(full);

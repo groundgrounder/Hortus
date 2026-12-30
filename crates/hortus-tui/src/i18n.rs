@@ -170,6 +170,14 @@ pub enum Key {
     SettingsProfileNameMissing,
     SettingsThemeCustomActive,
     SettingsOpenCustomFailed,
+    TabUntitled,
+    StatusConfigIgnored,
+    StatusThemeWarning,
+    StatusUpgradeFailed,
+    StatusOpenConfigFailed,
+    StatusReloadFailed,
+    SettingsCustomThemeDefaultPath,
+    SettingsConfigDirDefaultPath,
 }
 
 pub fn tr(lang: Lang, key: Key) -> &'static str {
@@ -561,6 +569,30 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
 
         (Lang::En, Key::SettingsOpenCustomFailed) => "Unable to open theme file",
         (Lang::Zh, Key::SettingsOpenCustomFailed) => "打开主题文件失败",
+
+        (Lang::En, Key::TabUntitled) => "untitled",
+        (Lang::Zh, Key::TabUntitled) => "未命名",
+
+        (Lang::En, Key::StatusConfigIgnored) => "config.toml ignored",
+        (Lang::Zh, Key::StatusConfigIgnored) => "config.toml 已忽略",
+
+        (Lang::En, Key::StatusThemeWarning) => "Theme warning · check custom.toml",
+        (Lang::Zh, Key::StatusThemeWarning) => "主题提示 · 请检查 custom.toml",
+
+        (Lang::En, Key::StatusUpgradeFailed) => "Unable to open containing folder",
+        (Lang::Zh, Key::StatusUpgradeFailed) => "打开所在文件夹失败",
+
+        (Lang::En, Key::StatusOpenConfigFailed) => "Unable to open config.toml",
+        (Lang::Zh, Key::StatusOpenConfigFailed) => "打开 config.toml 失败",
+
+        (Lang::En, Key::StatusReloadFailed) => "File restored · reload open note failed",
+        (Lang::Zh, Key::StatusReloadFailed) => "磁盘已恢复 · 笔记重新载入失败",
+
+        (Lang::En, Key::SettingsCustomThemeDefaultPath) => "~/.config/hortus/themes/custom.toml",
+        (Lang::Zh, Key::SettingsCustomThemeDefaultPath) => "~/.config/hortus/themes/custom.toml",
+
+        (Lang::En, Key::SettingsConfigDirDefaultPath) => "~/.config/hortus/",
+        (Lang::Zh, Key::SettingsConfigDirDefaultPath) => "~/.config/hortus/",
     }
 }
 
@@ -718,6 +750,14 @@ mod tests {
         Key::SettingsProfileNameMissing,
         Key::SettingsThemeCustomActive,
         Key::SettingsOpenCustomFailed,
+        Key::TabUntitled,
+        Key::StatusConfigIgnored,
+        Key::StatusThemeWarning,
+        Key::StatusUpgradeFailed,
+        Key::StatusOpenConfigFailed,
+        Key::StatusReloadFailed,
+        Key::SettingsCustomThemeDefaultPath,
+        Key::SettingsConfigDirDefaultPath,
     ];
 
     fn is_cjk(ch: char) -> bool {

@@ -662,7 +662,7 @@ pub fn render_settings_dialog(
                 .config_dir
                 .as_ref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "~/.config/hortus/".into());
+                .unwrap_or_else(|| tr(lang, Key::SettingsConfigDirDefaultPath).to_owned());
             put_str(buf, ctrl_x, row3_y, right_lim, &cfg_display, secondary);
         }
         SettingsTab::Agent => {
@@ -933,12 +933,9 @@ pub fn render_settings_dialog(
 
 fn custom_theme_display(ws: &Workspace) -> String {
     if let Some(dir) = ws.config_dir.as_ref() {
-        let path = dir.join("themes/custom.toml");
-        if path.exists() {
-            return path.display().to_string();
-        }
+        return dir.join("themes/custom.toml").display().to_string();
     }
-    "~/.config/hortus/themes/custom.toml".into()
+    tr(ws.lang, Key::SettingsCustomThemeDefaultPath).to_owned()
 }
 
 fn draw_hrule(buf: &mut Buffer, x: u16, y: u16, width: u16, palette: &Palette) {

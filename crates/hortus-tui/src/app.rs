@@ -264,6 +264,16 @@ pub fn build_frame_layout(
 }
 
 fn sync_scroll_for_mode(layout: &VisualLayout, session: &mut DocSession, viewport_rows: usize) {
+    if session.pending_scroll_to_cursor {
+        ensure_cursor_visible(
+            layout,
+            session.cursor,
+            &mut session.scroll_row,
+            viewport_rows,
+        );
+        session.pending_scroll_to_cursor = false;
+        return;
+    }
     if session.mode == Mode::Read {
         let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
         session.scroll_row = session.scroll_row.min(max_scroll);
@@ -404,8 +414,8 @@ pub fn handle_workspace_key(
                 return false;
             }
             KeyCode::Char('o') if !ws.is_folder() => {
-                if let Err(err) = ws.upgrade_standalone_to_folder() {
-                    ws.toast = Some(err.to_string());
+                if ws.upgrade_standalone_to_folder().is_err() {
+                    ws.toast = Some(tr(ws.lang, Key::StatusUpgradeFailed).to_owned());
                 }
                 return false;
             }
@@ -434,9 +444,7 @@ pub fn handle_workspace_key(
                     Ok(()) => ws.toast.clone(),
                     Err(SaveError::Changed) => Some(tr(ws.lang, Key::StatusConflict).to_owned()),
                     Err(SaveError::Missing) => Some(tr(ws.lang, Key::StatusMissing).to_owned()),
-                    Err(SaveError::Io(e)) => {
-                        Some(format!("{}: {e}", tr(ws.lang, Key::StatusSaveFailed)))
-                    }
+                    Err(SaveError::Io(_)) => Some(tr(ws.lang, Key::StatusSaveFailed).to_owned()),
                 };
                 ws.toast = msg;
                 return false;
@@ -625,7 +633,7 @@ fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace) {
                         byte_col: 0,
                     };
                     session.preferred_col = None;
-                    session.scroll_row = target_line;
+                    session.pending_scroll_to_cursor = true;
                     ws.focus = FocusPane::Center;
                     ws.narrow_overlay_pane = None;
                     ws.toast = Some(format!("{} {title}", tr(ws.lang, Key::StatusJumpedHeading)));
@@ -752,11 +760,8 @@ fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
         KeyCode::Enter => match (ws.settings.tab, ws.settings.selected_row) {
             (SettingsTab::Appearance, 2) => {
                 ws.settings.open = false;
-                if let Err(err) = ws.open_custom_theme_tab() {
-                    ws.toast = Some(format!(
-                        "{}: {err}",
-                        tr(ws.lang, Key::SettingsOpenCustomFailed)
-                    ));
+                if ws.open_custom_theme_tab().is_err() {
+                    ws.toast = Some(tr(ws.lang, Key::SettingsOpenCustomFailed).to_owned());
                 }
             }
             (SettingsTab::Agent, 1) => {
@@ -965,7 +970,8 @@ pub fn handle_workspace_mouse(
                             let line = item.line;
                             let session = ws.active_session_mut();
                             session.cursor = SourcePos { line, byte_col: 0 };
-                            session.scroll_row = line;
+                            session.preferred_col = None;
+                            session.pending_scroll_to_cursor = true;
                             ws.focus = FocusPane::Center;
                         }
                     }
@@ -1036,11 +1042,8 @@ fn apply_settings_click(ws: &mut Workspace, action: SettingsClick) {
         }
         SettingsClick::OpenCustomTheme => {
             ws.settings.open = false;
-            if let Err(err) = ws.open_custom_theme_tab() {
-                ws.toast = Some(format!(
-                    "{}: {err}",
-                    tr(ws.lang, Key::SettingsOpenCustomFailed)
-                ));
+            if ws.open_custom_theme_tab().is_err() {
+                ws.toast = Some(tr(ws.lang, Key::SettingsOpenCustomFailed).to_owned());
             }
         }
         SettingsClick::SetDefaultMode(mode) => ws.apply_default_mode(mode),
@@ -1059,11 +1062,8 @@ fn apply_settings_click(ws: &mut Workspace, action: SettingsClick) {
         SettingsClick::CopyMcp => ws.copy_mcp_config(),
         SettingsClick::OpenConfigToml => {
             ws.settings.open = false;
-            if let Err(err) = ws.open_config_toml_tab() {
-                ws.toast = Some(format!(
-                    "{}: {err}",
-                    tr(ws.lang, Key::SettingsConfigSaveFailed)
-                ));
+            if ws.open_config_toml_tab().is_err() {
+                ws.toast = Some(tr(ws.lang, Key::StatusOpenConfigFailed).to_owned());
             }
         }
     }
@@ -1183,7 +1183,7 @@ pub fn handle_key(
                     Ok(()) => tr(lang, Key::StatusSaved).to_owned(),
                     Err(SaveError::Changed) => tr(lang, Key::StatusConflict).to_owned(),
                     Err(SaveError::Missing) => tr(lang, Key::StatusMissing).to_owned(),
-                    Err(SaveError::Io(e)) => format!("{}: {e}", tr(lang, Key::StatusSaveFailed)),
+                    Err(SaveError::Io(_)) => tr(lang, Key::StatusSaveFailed).to_owned(),
                 });
                 return false;
             }

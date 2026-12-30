@@ -258,6 +258,67 @@ pub(crate) fn api_default(document: &DocumentMut) -> Option<String> {
     has_api_profile(document, id).then(|| id.to_owned())
 }
 
+/// Updates only `base_url` for an existing profile id in place, preserving every other
+/// key, comment, and unknown field. Creates a new entry from `profile` when absent.
+pub(crate) fn set_api_profile_base_url_in_place(
+    document: &mut DocumentMut,
+    profile: &ApiAgentProfile,
+) -> io::Result<()> {
+    if document.get("agent").is_none() {
+        document["agent"] = Item::Table(Table::new());
+    }
+    let agent = document["agent"].as_table_mut().ok_or_else(invalid)?;
+    let mut empty_array = false;
+    if let Some(item) = agent.get_mut("api_profiles") {
+        if let Some(profiles) = item.as_array_of_tables_mut() {
+            if let Some(table) = profiles
+                .iter_mut()
+                .find(|table| profile_id(table) == Some(profile.id.as_str()))
+            {
+                set_value(table, "base_url", Value::from(profile.base_url.as_str()));
+                return Ok(());
+            }
+        } else if item.as_array().is_some_and(toml_edit::Array::is_empty) {
+            empty_array = true;
+        } else {
+            return Err(invalid());
+        }
+    }
+    if agent
+        .get("profiles")
+        .and_then(Item::as_array_of_tables)
+        .is_some_and(|cli_profiles| {
+            cli_profiles.iter().any(|table| {
+                table.get("id").and_then(Item::as_str).map(str::trim) == Some(profile.id.as_str())
+            })
+        })
+    {
+        return Err(io::Error::other("agent.profile_invalid"));
+    }
+    if empty_array {
+        agent.remove("api_profiles");
+    }
+    if agent.get("api_profiles").is_none() {
+        agent.insert("api_profiles", Item::ArrayOfTables(ArrayOfTables::new()));
+    }
+    let profiles = agent
+        .get_mut("api_profiles")
+        .and_then(Item::as_array_of_tables_mut)
+        .ok_or_else(invalid)?;
+    let mut entry = Table::new();
+    for (key, value) in [
+        ("id", profile.id.as_str()),
+        ("name", profile.name.as_str()),
+        ("format", profile.format.as_str()),
+        ("base_url", profile.base_url.as_str()),
+        ("model", profile.model.as_str()),
+    ] {
+        entry.insert(key, Item::Value(Value::from(value)));
+    }
+    profiles.push(entry);
+    Ok(())
+}
+
 pub(crate) fn update_api_profiles(
     document: &mut DocumentMut,
     profiles: &[ApiAgentProfile],
@@ -725,5 +786,105 @@ extension = "keep this too"
                 .is_err()
         );
         assert_eq!(fs::read(store.config_path()).unwrap(), before);
+    }
+
+    #[test]
+    fn base_url_update_preserves_existing_fields_and_creates_new_entries() {
+        let (_root, store, _input) = store();
+        let path = store.config_path();
+        fs::write(
+            &path,
+            r#"# Top comment
+[agent]
+# Profile comment
+[[agent.api_profiles]]
+id = "api"
+name = "Custom name"
+format = "openai"
+base_url = "http://127.0.0.1:8080/v1" # Keep endpoint comment
+model = "test-model"
+proxy = { mode = "force_proxy", url = "socks5h://127.0.0.1:1080", extension = "keep-proxy" }
+reasoning_effort = "low"
+temperature = 0.2
+max_tokens = 4096
+max_steps = 8
+unknown_flag = "stay"
+"#,
+        )
+        .unwrap();
+        let seed = ApiAgentProfile {
+            id: "api".into(),
+            name: "New name".into(),
+            format: "openai".into(),
+            base_url: "http://127.0.0.1:9090/v1".into(),
+            model: "other-model".into(),
+            proxy: None,
+            reasoning_effort: None,
+            temperature: None,
+            max_tokens: None,
+            max_steps: None,
+        };
+        store.update_api_agent_profile_base_url(&seed).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        for preserved in [
+            "# Top comment",
+            "# Profile comment",
+            "name = \"Custom name\"",
+            "# Keep endpoint comment",
+            "model = \"test-model\"",
+            "extension = \"keep-proxy\"",
+            "reasoning_effort = \"low\"",
+            "temperature = 0.2",
+            "max_tokens = 4096",
+            "max_steps = 8",
+            "unknown_flag = \"stay\"",
+        ] {
+            assert!(
+                contents.contains(preserved),
+                "missing {preserved}: {contents}"
+            );
+        }
+        assert!(contents.contains("base_url = \"http://127.0.0.1:9090/v1\""));
+
+        let new_seed = ApiAgentProfile {
+            id: "openai".into(),
+            name: "OpenAI".into(),
+            format: "openai".into(),
+            base_url: "https://openai.example/v1".into(),
+            model: "gpt-5.2".into(),
+            ..seed.clone()
+        };
+        store.update_api_agent_profile_base_url(&new_seed).unwrap();
+        let profiles = store.api_agent_profiles().unwrap();
+        assert_eq!(profiles.len(), 2);
+        let existing = profiles.iter().find(|p| p.id == "api").unwrap();
+        assert_eq!(existing.name, "Custom name");
+        assert_eq!(existing.base_url, "http://127.0.0.1:9090/v1");
+        assert_eq!(existing.model, "test-model");
+        assert_eq!(existing.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(existing.temperature, Some(0.2));
+        assert_eq!(existing.max_tokens, Some(4096));
+        assert_eq!(existing.max_steps, Some(8));
+        let proxy = existing.proxy.as_ref().unwrap();
+        assert_eq!(proxy.mode, "force_proxy");
+        assert_eq!(proxy.url.as_deref(), Some("socks5h://127.0.0.1:1080"));
+        let created = profiles.iter().find(|p| p.id == "openai").unwrap();
+        assert_eq!(created.name, "OpenAI");
+        assert_eq!(created.base_url, "https://openai.example/v1");
+        assert_eq!(created.model, "gpt-5.2");
+
+        let before = fs::read(&path).unwrap();
+        let bad = ApiAgentProfile {
+            base_url: "https://".into(),
+            ..new_seed
+        };
+        assert_eq!(
+            store
+                .update_api_agent_profile_base_url(&bad)
+                .unwrap_err()
+                .to_string(),
+            "agent.invalid_config"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 }

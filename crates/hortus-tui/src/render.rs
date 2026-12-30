@@ -474,7 +474,7 @@ fn render_tabline(buf: &mut Buffer, rect: Rect, ws: &Workspace, overlay: &mut Re
     for (idx, tab) in ws.tabs.iter().enumerate() {
         let active = idx == ws.active_tab;
         let name = if tab.display_name.is_empty() {
-            "untitled"
+            tr(ws.lang, Key::TabUntitled)
         } else {
             &tab.display_name
         };
@@ -1157,7 +1157,8 @@ fn render_statusline_workspace(
     let y = rect.y;
     let palette = &ws.palette;
     let session = ws.active_session();
-    fill_rect(buf, rect, palette.bar_bg_color());
+    let bar_bg = palette.mantle_bg_color();
+    fill_rect(buf, rect, bar_bg);
 
     let mode_label = match session.mode {
         Mode::Read => tr(ws.lang, Key::ModeRead),
@@ -1171,12 +1172,8 @@ fn render_statusline_workspace(
         .add_modifier(Modifier::BOLD);
     let mut left_x = put_str(buf, rect.x, y, rect.right(), &badge, badge_style);
 
-    let bar_fg = Style::default()
-        .fg(palette.ink_primary_color())
-        .bg(palette.bar_bg_color());
-    let bar_muted = Style::default()
-        .fg(palette.ink_muted_color())
-        .bg(palette.bar_bg_color());
+    let bar_fg = Style::default().fg(palette.ink_primary_color()).bg(bar_bg);
+    let bar_muted = Style::default().fg(palette.ink_muted_color()).bg(bar_bg);
 
     let display_name = &ws.active_tab_ref().display_name;
     if !display_name.is_empty() {
@@ -1189,9 +1186,7 @@ fn render_statusline_workspace(
             y,
             rect.right(),
             tr(ws.lang, Key::StatusModified),
-            Style::default()
-                .fg(palette.accent_color())
-                .bg(palette.bar_bg_color()),
+            Style::default().fg(palette.accent_color()).bg(bar_bg),
         );
     }
     if let Some(msg) = ws.toast.as_deref().filter(|m| !m.is_empty()) {
@@ -1557,7 +1552,8 @@ fn render_statusline(
     }
     let y = area.bottom() - 1;
     let bar_rect = Rect::new(area.x, y, area.width, 1);
-    fill_rect(buf, bar_rect, palette.bar_bg_color());
+    let bar_bg = palette.mantle_bg_color();
+    fill_rect(buf, bar_rect, bar_bg);
 
     let mode_label = match session.mode {
         Mode::Read => tr(lang, Key::ModeRead),
@@ -1571,12 +1567,8 @@ fn render_statusline(
         .add_modifier(Modifier::BOLD);
     let mut left_x = put_str(buf, area.x, y, area.right(), &badge, badge_style);
 
-    let bar_fg = Style::default()
-        .fg(palette.ink_primary_color())
-        .bg(palette.bar_bg_color());
-    let bar_muted = Style::default()
-        .fg(palette.ink_muted_color())
-        .bg(palette.bar_bg_color());
+    let bar_fg = Style::default().fg(palette.ink_primary_color()).bg(bar_bg);
+    let bar_muted = Style::default().fg(palette.ink_muted_color()).bg(bar_bg);
 
     if !session.display_name.is_empty() {
         left_x = put_str(
@@ -1595,9 +1587,7 @@ fn render_statusline(
             y,
             area.right(),
             tr(lang, Key::StatusModified),
-            Style::default()
-                .fg(palette.accent_color())
-                .bg(palette.bar_bg_color()),
+            Style::default().fg(palette.accent_color()).bg(bar_bg),
         );
     }
     if let Some(msg) = toast.filter(|m| !m.is_empty()) {

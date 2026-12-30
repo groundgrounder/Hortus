@@ -431,8 +431,8 @@ impl Workspace {
         let tui_config = if let Some(dir) = config_dir.as_deref() {
             match hortus_config::read_tui_config_from_config(dir) {
                 Ok(cfg) => cfg,
-                Err(err) => {
-                    startup_warning = Some(format!("config ignored: {err}"));
+                Err(_) => {
+                    startup_warning = Some(tr(opts.lang, Key::StatusConfigIgnored).to_owned());
                     TuiConfig::default()
                 }
             }
@@ -441,8 +441,8 @@ impl Workspace {
         };
 
         let resolved_theme = resolve_theme(opts.theme.as_deref(), config_dir.as_deref());
-        if startup_warning.is_none() {
-            startup_warning = resolved_theme.warning;
+        if startup_warning.is_none() && resolved_theme.warning.is_some() {
+            startup_warning = Some(tr(opts.lang, Key::StatusThemeWarning).to_owned());
         }
         let palette = resolved_theme.palette;
 
@@ -773,7 +773,7 @@ impl Workspace {
                 byte_col: 0,
             };
             session.preferred_col = None;
-            session.scroll_row = session.cursor.line;
+            session.pending_scroll_to_cursor = true;
         }
         self.pending_close_tab = None;
         self.focus = FocusPane::Center;
@@ -893,8 +893,31 @@ impl Workspace {
                 self.toast = Some(tr(self.lang, Key::StatusReloadedConfig).to_owned());
             }
             TabKind::CustomThemeToml { .. } => {
-                self.reload_config_and_theme(true);
-                self.toast = Some(tr(self.lang, Key::StatusReloadedTheme).to_owned());
+                let patch = TuiConfigPatch {
+                    theme: Some("custom".into()),
+                    ..Default::default()
+                };
+                if let Some(store) = self.config_store.as_ref() {
+                    match store.save_tui_config(&patch) {
+                        Ok(saved) => {
+                            self.tui_config = saved;
+                            self.reload_config_and_theme(true);
+                            self.toast = Some(tr(self.lang, Key::StatusReloadedTheme).to_owned());
+                        }
+                        Err(_) => {
+                            self.toast =
+                                Some(tr(self.lang, Key::SettingsConfigSaveFailed).to_owned());
+                        }
+                    }
+                } else {
+                    self.tui_config.theme = Some("custom".into());
+                    let resolved = resolve_theme(Some("custom"), self.config_dir.as_deref());
+                    if resolved.palette != self.palette {
+                        self.palette = resolved.palette;
+                        self.pending_raster_clear = true;
+                    }
+                    self.toast = Some(tr(self.lang, Key::StatusReloadedTheme).to_owned());
+                }
             }
             _ => {
                 self.toast = Some(tr(self.lang, Key::StatusSaved).to_owned());
@@ -1212,14 +1235,19 @@ impl Workspace {
             Ok(()) => {
                 let rel_after = item.entry.new_path.as_deref().unwrap_or(&item.entry.id);
                 let rel_before = item.entry.old_path.as_deref();
-                self.sync_after_restore(&root, rel_after, rel_before, item.entry.change);
+                let reloaded =
+                    self.sync_after_restore(&root, rel_after, rel_before, item.entry.change);
                 self.refresh_changes();
                 self.rebuild_quick_open_entries();
-                self.toast = Some(format!(
-                    "{} {}",
-                    tr(self.lang, Key::StatusRestoredFile),
-                    item.entry.id
-                ));
+                self.toast = Some(if reloaded {
+                    format!(
+                        "{} {}",
+                        tr(self.lang, Key::StatusRestoredFile),
+                        item.entry.id
+                    )
+                } else {
+                    tr(self.lang, Key::StatusReloadFailed).to_owned()
+                });
                 true
             }
             Err(_) => {
@@ -1229,56 +1257,122 @@ impl Workspace {
         }
     }
 
+    /// Reconciles folder listings, indexes, and open tabs after a disk rollback.
+    /// Returns `false` when restored content could not be reloaded into an open tab.
     fn sync_after_restore(
         &mut self,
         root: &Path,
         rel_after: &str,
         rel_before: Option<&str>,
         change: ChangeKind,
-    ) {
-        let affected_rel = rel_before.unwrap_or(rel_after);
-        // Update indexes for both old and new paths.
-        if let Some(old) = rel_before
-            && old != rel_after
+    ) -> bool {
+        let Ok((scanned_root, files, search_index, knowledge_index)) = scan_folder_and_index(root)
+        else {
+            return false;
+        };
+        if let WorkspaceScope::Folder {
+            root: scope_root,
+            files: scope_files,
+        } = &mut self.scope
         {
-            self.search_index.remove(rel_after);
-            self.knowledge_index.remove(rel_after);
+            *scope_root = scanned_root.clone();
+            *scope_files = files.clone();
         }
-        let target_full = root.join(affected_rel);
-        if target_full.is_file() {
-            if let Ok(bytes) = fs::read(&target_full) {
-                let (_, text, _) = Format::decode(&bytes);
-                upsert_indexes(
-                    &mut self.search_index,
-                    &mut self.knowledge_index,
-                    affected_rel,
-                    &text,
+        self.search_index = search_index;
+        self.knowledge_index = knowledge_index;
+
+        if change == ChangeKind::Added {
+            let mut removed = false;
+            for idx in (0..self.tabs.len()).rev() {
+                let matches = matches!(
+                    &self.tabs[idx].kind,
+                    TabKind::VaultNote { rel_path } if rel_path == rel_after
                 );
+                if matches {
+                    self.tabs.remove(idx);
+                    if idx < self.active_tab {
+                        self.active_tab -= 1;
+                    }
+                    removed = true;
+                }
             }
-        } else {
-            self.search_index.remove(affected_rel);
-            self.knowledge_index.remove(affected_rel);
+            if removed && self.tabs.is_empty() {
+                let mode = self.default_note_mode();
+                let tab = if let Some(first) = files.first().cloned() {
+                    match DocSession::open_folder_file(&scanned_root, files.clone(), &first, mode) {
+                        Ok(session) => BufferTab {
+                            id: self.next_tab_id,
+                            kind: TabKind::VaultNote {
+                                rel_path: first.clone(),
+                            },
+                            display_name: first,
+                            session,
+                        },
+                        Err(_) => return false,
+                    }
+                } else {
+                    match DocSession::open_folder(&scanned_root, Some(mode)) {
+                        Ok(session) => BufferTab {
+                            id: self.next_tab_id,
+                            kind: TabKind::VaultNote {
+                                rel_path: String::new(),
+                            },
+                            display_name: String::new(),
+                            session,
+                        },
+                        Err(_) => return false,
+                    }
+                };
+                self.next_tab_id += 1;
+                self.tabs.push(tab);
+                self.active_tab = 0;
+                self.pending_close_tab = None;
+            } else if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
+                self.active_tab = self.tabs.len() - 1;
+            }
         }
 
-        // Refresh open vault tabs pointing to affected paths.
-        let mut to_close = Vec::new();
-        for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            if let TabKind::VaultNote { rel_path } = &tab.kind {
-                if rel_path == rel_after && change == ChangeKind::Added {
-                    to_close.push(idx);
-                } else if rel_path == rel_after || rel_before == Some(rel_path.as_str()) {
-                    let _ = tab.session.reload_from_disk();
+        if change == ChangeKind::Renamed
+            && let Some(old_path) = rel_before
+            && old_path != rel_after
+        {
+            for tab in self.tabs.iter_mut() {
+                let matches = matches!(
+                    &tab.kind,
+                    TabKind::VaultNote { rel_path } if rel_path == rel_after
+                );
+                if matches {
+                    tab.kind = TabKind::VaultNote {
+                        rel_path: old_path.to_owned(),
+                    };
+                    tab.display_name = old_path.to_owned();
+                    tab.session
+                        .retarget_folder_file(scanned_root.clone(), files.clone(), old_path);
                 }
             }
         }
-        for idx in to_close.into_iter().rev() {
-            if self.tabs.len() > 1 {
-                self.tabs.remove(idx);
-                if self.active_tab >= self.tabs.len() {
-                    self.active_tab = self.tabs.len() - 1;
-                }
+
+        let mut reload_failed = false;
+        for tab in self.tabs.iter_mut() {
+            let TabKind::VaultNote { rel_path } = &tab.kind else {
+                continue;
+            };
+            let rel_path = rel_path.clone();
+            let should_reload = match change {
+                ChangeKind::Added => false,
+                ChangeKind::Renamed => rel_path == rel_before.unwrap_or(rel_after),
+                _ => rel_path == rel_after || rel_before == Some(rel_path.as_str()),
+            };
+            if rel_path.is_empty() {
+                continue;
+            }
+            tab.session
+                .retarget_folder_file(scanned_root.clone(), files.clone(), &rel_path);
+            if should_reload && tab.session.reload_from_disk().is_err() {
+                reload_failed = true;
             }
         }
+        !reload_failed
     }
 
     pub fn open_quick_open(&mut self, initial_query: &str) {
@@ -1372,11 +1466,8 @@ impl Workspace {
                 cmd: QuickOpenCmd::EditConfigToml,
                 ..
             } => {
-                if let Err(err) = self.open_config_toml_tab() {
-                    self.toast = Some(format!(
-                        "{}: {err}",
-                        tr(self.lang, Key::SettingsConfigSaveFailed)
-                    ));
+                if self.open_config_toml_tab().is_err() {
+                    self.toast = Some(tr(self.lang, Key::StatusOpenConfigFailed).to_owned());
                 }
                 true
             }
@@ -1623,9 +1714,14 @@ impl Workspace {
             ApiFormat::Anthropic => "anthropic",
             ApiFormat::OpenAi => "openai",
         };
+        let canonical_name = hortus_config::API_PROVIDER_PRESETS
+            .iter()
+            .find(|preset| preset.id == profile.id)
+            .map(|preset| preset.display_name.to_owned())
+            .unwrap_or_else(|| profile.name.clone());
         let api_profile = ApiAgentProfile {
             id: profile.id.clone(),
-            name: profile.name.clone(),
+            name: canonical_name,
             format: format_str.into(),
             base_url: url.clone(),
             model: model.clone(),
@@ -1636,7 +1732,7 @@ impl Workspace {
             max_steps: None,
         };
         if let Some(store) = self.config_store.as_ref() {
-            match store.upsert_api_agent_profile(&api_profile) {
+            match store.update_api_agent_profile_base_url(&api_profile) {
                 Ok(()) => {
                     if let Some(slot) = self
                         .settings

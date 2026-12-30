@@ -198,6 +198,7 @@ pub fn read_tui_config_from_config(config_dir: &Path) -> io::Result<TuiConfig> {
 }
 
 /// Builds a pure-English Helix-compatible custom theme TOML template.
+/// Inherited preset colors stay in effect until optional overrides are uncommented.
 pub fn custom_theme_template(inherits: &str, palette_entries: &[(&str, &str)]) -> String {
     let inherits_literal = Value::from(inherits).to_string();
     let mut out = String::new();
@@ -206,18 +207,19 @@ pub fn custom_theme_template(inherits: &str, palette_entries: &[(&str, &str)]) -
         "# Place under <config_dir>/themes/custom.toml and set theme = \"custom\" in [tui].\n",
     );
     out.push_str(&format!("inherits = {inherits_literal}\n\n"));
-    out.push_str("\"ui.background\" = { bg = \"bg\" }\n");
-    out.push_str("\"ui.panel\" = { bg = \"mantle\" }\n");
-    out.push_str("\"ui.text\" = \"fg\"\n");
-    out.push_str("\"ui.selection\" = { fg = \"accent\" }\n");
-    out.push_str("\"markup.heading\" = { fg = \"heading\", modifiers = [\"bold\"] }\n");
-    out.push_str("\"markup.link.url\" = { fg = \"link\" }\n");
-    out.push_str("\"keyword\" = \"keyword\"\n");
-    out.push_str("\"constant.numeric\" = \"constant\"\n\n");
-    out.push_str("[palette]\n");
+    out.push_str("# Uncomment any entries below to override colors from the inherited preset.\n");
+    out.push_str("# \"ui.background\" = { bg = \"bg\" }\n");
+    out.push_str("# \"ui.panel\" = { bg = \"mantle\" }\n");
+    out.push_str("# \"ui.text\" = \"fg\"\n");
+    out.push_str("# \"ui.selection\" = { fg = \"accent\" }\n");
+    out.push_str("# \"markup.heading\" = { fg = \"heading\", modifiers = [\"bold\"] }\n");
+    out.push_str("# \"markup.link.url\" = { fg = \"link\" }\n");
+    out.push_str("# \"keyword\" = \"keyword\"\n");
+    out.push_str("# \"constant.numeric\" = \"constant\"\n");
+    out.push_str("#\n# [palette]\n");
     for (key, hex) in palette_entries {
         let hex_literal = Value::from(*hex).to_string();
-        out.push_str(&format!("{key} = {hex_literal}\n"));
+        out.push_str(&format!("# {key} = {hex_literal}\n"));
     }
     out
 }
