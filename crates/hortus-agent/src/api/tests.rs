@@ -1,5 +1,7 @@
 use super::{
-    ApiAgentEvent as Event, guide,
+    ApiAgentEvent as Event,
+    client::take_recorded_requests,
+    guide,
     tools::{Tool, VaultTools, XdevFaultGuard, definitions},
     *,
 };
@@ -57,6 +59,36 @@ fn call(id: &str, name: &str, args: Value) -> String {
     sse(
         &json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]}),
     ) + "data: [DONE]\n\n"
+}
+
+fn anthropic_ok() -> String {
+    anthropic(
+        "message_start",
+        json!({"message":{"model":"confirmed","usage":{"input_tokens":1}}}),
+    ) + &anthropic(
+        "content_block_start",
+        json!({"index":0,"content_block":{"type":"text","text":"OK"}}),
+    ) + &anthropic("content_block_stop", json!({"index":0}))
+        + &anthropic(
+            "message_delta",
+            json!({"delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+        )
+        + &anthropic("message_stop", json!({}))
+}
+
+fn valid_session_id(value: &str) -> bool {
+    value.len() == 36
+        && value.starts_with("ses_")
+        && value[4..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn header_text<'a>(request: &'a super::client::RecordedRequest, name: &str) -> Option<&'a str> {
+    request
+        .headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
 }
 
 fn mock(responses: Vec<Value>) -> ApiAgentRuntime {
@@ -387,6 +419,225 @@ fn http_sse_failures_and_timeouts_use_stable_safe_keys() {
         runtime.probe_api(start.connection, start.model, ApiCancellation::new()),
         Err(ApiError::Timeout)
     );
+}
+
+#[test]
+fn requests_send_user_agent_and_only_posts_send_session_id() {
+    let root = tempfile::tempdir().unwrap();
+    let user_agent = format!("Hortus/{}", env!("CARGO_PKG_VERSION"));
+    let mut start = config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi);
+
+    start.connection.base_url = "https://headers-complete.invalid/v1/".into();
+    let runtime = mock(vec![json!({"body": openai("OK")})]);
+    let session = ready(&runtime, start.clone());
+    session.send_turn("request".into()).unwrap();
+    assert_status(&complete(&session), TurnStatus::Completed);
+    session.close().unwrap();
+    let recorded = take_recorded_requests("headers-complete.invalid");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].path, "/v1/chat/completions");
+    assert_eq!(
+        header_text(&recorded[0], "user-agent"),
+        Some(user_agent.as_str())
+    );
+    let session_id = header_text(&recorded[0], "x-session-id").unwrap();
+    assert!(valid_session_id(session_id));
+
+    let mut connection = start.connection.clone();
+    connection.base_url = "https://headers-probe.invalid/v1/".into();
+    let runtime = mock(vec![json!({"body": openai("OK")})]);
+    let result = runtime
+        .probe_api(connection, start.model.clone(), ApiCancellation::new())
+        .unwrap();
+    assert_eq!(result.model, "confirmed");
+    let recorded = take_recorded_requests("headers-probe.invalid");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].path, "/v1/chat/completions");
+    assert_eq!(
+        header_text(&recorded[0], "user-agent"),
+        Some(user_agent.as_str())
+    );
+    assert!(valid_session_id(
+        header_text(&recorded[0], "x-session-id").unwrap()
+    ));
+
+    let mut connection = start.connection.clone();
+    connection.base_url = "https://headers-models.invalid/v1/".into();
+    let runtime = mock(vec![
+        json!({"body":json!({"data":[{"id":"m"}]}).to_string()}),
+    ]);
+    let models = runtime
+        .list_api_models(connection, ApiCancellation::new())
+        .unwrap();
+    assert_eq!(models.models, ["m"]);
+    let recorded = take_recorded_requests("headers-models.invalid");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].path, "/v1/models");
+    assert_eq!(
+        header_text(&recorded[0], "user-agent"),
+        Some(user_agent.as_str())
+    );
+    assert_eq!(header_text(&recorded[0], "x-session-id"), None);
+}
+
+#[test]
+fn session_id_is_stable_within_a_session_and_unique_across_sessions_and_probes() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("note.md"), "ok").unwrap();
+    let mut start = config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi);
+    start.connection.base_url = "https://session-stability.invalid/v1/".into();
+    let runtime = mock(vec![
+        json!({"body": call("call_1", "read_note", json!({"path":"note.md"}))}),
+        json!({"body": openai("first done")}),
+        json!({"body": openai("second done")}),
+    ]);
+    let session = ready(&runtime, start.clone());
+    session.send_turn("read it".into()).unwrap();
+    assert_status(&complete(&session), TurnStatus::Completed);
+    session.send_turn("again".into()).unwrap();
+    assert_status(&complete(&session), TurnStatus::Completed);
+    session.close().unwrap();
+    let recorded = take_recorded_requests("session-stability.invalid");
+    assert_eq!(recorded.len(), 3);
+    let ids: Vec<_> = recorded
+        .iter()
+        .map(|request| header_text(request, "x-session-id").unwrap().to_owned())
+        .collect();
+    assert!(ids.iter().all(|id| valid_session_id(id)));
+    assert!(ids.windows(2).all(|pair| pair[0] == pair[1]));
+
+    let mut second_start = config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi);
+    second_start.connection.base_url = "https://session-isolation.invalid/v1/".into();
+    let second_runtime = mock(vec![json!({"body": openai("OK")})]);
+    let second = ready(&second_runtime, second_start);
+    second.send_turn("request".into()).unwrap();
+    assert_status(&complete(&second), TurnStatus::Completed);
+    second.close().unwrap();
+    let second_recorded = take_recorded_requests("session-isolation.invalid");
+    assert_eq!(second_recorded.len(), 1);
+    let second_id = header_text(&second_recorded[0], "x-session-id").unwrap();
+    assert!(valid_session_id(second_id));
+    assert_ne!(second_id, ids[0]);
+
+    let mut connection = start.connection.clone();
+    connection.base_url = "https://session-probes.invalid/v1/".into();
+    let probe_runtime = mock(vec![
+        json!({"body": openai("OK")}),
+        json!({"body": openai("OK")}),
+    ]);
+    probe_runtime
+        .probe_api(
+            connection.clone(),
+            start.model.clone(),
+            ApiCancellation::new(),
+        )
+        .unwrap();
+    probe_runtime
+        .probe_api(connection, start.model, ApiCancellation::new())
+        .unwrap();
+    let probe_recorded = take_recorded_requests("session-probes.invalid");
+    assert_eq!(probe_recorded.len(), 2);
+    let probe_ids: Vec<_> = probe_recorded
+        .iter()
+        .map(|request| header_text(request, "x-session-id").unwrap().to_owned())
+        .collect();
+    assert!(probe_ids.iter().all(|id| valid_session_id(id)));
+    assert_ne!(probe_ids[0], probe_ids[1]);
+    assert_ne!(probe_ids[0], ids[0]);
+    assert_ne!(probe_ids[0], second_id);
+    assert_ne!(probe_ids[1], ids[0]);
+    assert_ne!(probe_ids[1], second_id);
+}
+
+#[test]
+fn url_normalization_handles_anthropic_subpaths_and_explicit_endpoints() {
+    let root = tempfile::tempdir().unwrap();
+    for (format, base_url, expected_path) in [
+        (
+            ApiFormat::Anthropic,
+            "https://offline.invalid/inference/go/anthropic",
+            "/inference/go/anthropic/v1/messages",
+        ),
+        (
+            ApiFormat::Anthropic,
+            "https://offline.invalid/inference/go/anthropic/v1",
+            "/inference/go/anthropic/v1/messages",
+        ),
+        (
+            ApiFormat::Anthropic,
+            "https://offline.invalid",
+            "/v1/messages",
+        ),
+        (
+            ApiFormat::Anthropic,
+            "https://offline.invalid/custom/messages",
+            "/custom/messages",
+        ),
+        (
+            ApiFormat::OpenAi,
+            "https://offline.invalid/v1beta/openai",
+            "/v1beta/openai/chat/completions",
+        ),
+    ] {
+        let mut start = config(root.path(), PermissionMode::ReadOnly, format);
+        start.connection.base_url = base_url.into();
+        let body = if format == ApiFormat::Anthropic {
+            anthropic_ok()
+        } else {
+            openai("OK")
+        };
+        let runtime = mock(vec![json!({"body": body, "expect_path": expected_path})]);
+        let result = runtime
+            .probe_api(start.connection, start.model, ApiCancellation::new())
+            .unwrap();
+        assert_eq!(result.model, "confirmed");
+    }
+    let mut start = config(root.path(), PermissionMode::ReadOnly, ApiFormat::Anthropic);
+    start.connection.base_url = "https://offline.invalid/inference/go/anthropic".into();
+    let runtime = mock(vec![
+        json!({"body":json!({"data":[{"id":"m"}]}).to_string(), "expect_path":"/inference/go/anthropic/v1/models"}),
+    ]);
+    let models = runtime
+        .list_api_models(start.connection, ApiCancellation::new())
+        .unwrap();
+    assert_eq!(models.models, ["m"]);
+}
+
+#[test]
+fn quota_and_rate_limit_errors_map_to_rate_limited_without_echoing_key() {
+    let root = tempfile::tempdir().unwrap();
+    for (status, marker) in [
+        (400, "monthly allowance exceeded"),
+        (422, "quota_exceeded on this plan"),
+    ] {
+        let body = json!({"error":{"message":format!("{marker}: {KEY}")}}).to_string();
+        let runtime = mock(vec![json!({"status":status,"body":body})]);
+        let session = ready(
+            &runtime,
+            config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi),
+        );
+        session.send_turn("request".into()).unwrap();
+        let events = complete(&session);
+        assert_status(&events, TurnStatus::Failed);
+        assert!(
+            events.contains(&Event::Error {
+                turn: Some(crate::TurnId(1)),
+                error: ApiError::RateLimited,
+            }),
+            "{events:?}"
+        );
+        assert!(!format!("{events:?}").contains(KEY));
+        session.close().unwrap();
+    }
+    for (status, marker) in [(400, "rate limit exceeded"), (422, "too many requests")] {
+        let body = json!({"error":{"message":format!("{marker}: {KEY}")}}).to_string();
+        let runtime = mock(vec![json!({"status":status,"body":body})]);
+        let start = config(root.path(), PermissionMode::ReadOnly, ApiFormat::OpenAi);
+        let result = runtime.probe_api(start.connection, start.model, ApiCancellation::new());
+        let error = result.unwrap_err();
+        assert_eq!(error, ApiError::RateLimited);
+        assert!(!format!("{error:?}").contains(KEY));
+    }
 }
 
 #[test]

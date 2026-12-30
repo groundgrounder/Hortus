@@ -6,7 +6,7 @@ use futures_util::stream;
 use futures_util::{Stream, StreamExt};
 use reqwest::{
     Url,
-    header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue},
+    header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT},
 };
 #[cfg(any(test, feature = "test-mocks"))]
 use serde::Deserialize;
@@ -16,13 +16,15 @@ use std::collections::VecDeque;
 #[cfg(any(test, feature = "test-mocks"))]
 use std::sync::Mutex;
 use std::{
+    collections::hash_map::RandomState,
     future::Future,
+    hash::{BuildHasher, Hasher},
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{runtime, sync::watch, time::timeout};
 
@@ -175,8 +177,41 @@ struct MockApiTransport {
 }
 
 #[cfg(any(test, feature = "test-mocks"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct RecordedRequest {
+    pub(super) host: String,
+    pub(super) path: String,
+    pub(super) headers: HeaderMap,
+}
+
+#[cfg(any(test, feature = "test-mocks"))]
+#[cfg_attr(not(test), allow(dead_code))]
+static RECORDED_REQUESTS: Mutex<Vec<RecordedRequest>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "test-mocks"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn take_recorded_requests(host: &str) -> Vec<RecordedRequest> {
+    let mut recorded = RECORDED_REQUESTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (matching, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *recorded)
+        .into_iter()
+        .partition(|request| request.host == host);
+    *recorded = rest;
+    matching
+}
+
+#[cfg(any(test, feature = "test-mocks"))]
 impl ApiHttpTransport for MockApiTransport {
     fn send(&self, request: Request) -> ResponseFuture<'_> {
+        RECORDED_REQUESTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(RecordedRequest {
+                host: request.url.host_str().unwrap_or_default().to_owned(),
+                path: request.url.path().to_owned(),
+                headers: request.headers.clone(),
+            });
         let reply = self
             .responses
             .lock()
@@ -268,11 +303,63 @@ pub(super) struct Client {
     config: ApiConnectionConfig,
     base: Url,
     headers: HeaderMap,
+    session_id: HeaderValue,
     transport: Arc<dyn ApiHttpTransport>,
 }
 
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const FIRST_CHUNK_TIMEOUT_FLOOR: Duration = Duration::from_secs(1);
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn session_id() -> HeaderValue {
+    #[cfg(unix)]
+    if let Some(bytes) = random_session_bytes()
+        && let Ok(value) = HeaderValue::from_str(&session_id_hex(&bytes))
+    {
+        return value;
+    }
+    let counter = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let elapsed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let nanos = elapsed.as_nanos();
+    let mut low = RandomState::new().build_hasher();
+    low.write_u128(nanos);
+    low.write_u32(std::process::id());
+    low.write_u64(counter);
+    let mut high = RandomState::new().build_hasher();
+    high.write_u64(low.finish());
+    high.write_u64(elapsed.as_secs());
+    high.write_u64(nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) as u64);
+    high.write_u64(counter);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&low.finish().to_be_bytes());
+    bytes[8..].copy_from_slice(&high.finish().to_be_bytes());
+    HeaderValue::from_str(&session_id_hex(&bytes))
+        .unwrap_or_else(|_| HeaderValue::from_static("ses_00000000000000000000000000000000"))
+}
+
+fn session_id_hex(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(36);
+    id.push_str("ses_");
+    for byte in bytes {
+        id.push(HEX[usize::from(byte >> 4)] as char);
+        id.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    id
+}
+
+#[cfg(unix)]
+fn random_session_bytes() -> Option<[u8; 16]> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
 
 impl Client {
     pub(super) fn new(config: ApiConnectionConfig, factory: &TransportFactory) -> ApiResult<Self> {
@@ -303,6 +390,10 @@ impl Client {
             return Err(ApiError::InvalidConfig);
         }
         let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static(concat!("Hortus/", env!("CARGO_PKG_VERSION"))),
+        );
         if config.api_key.is_empty() {
             if config.format != ApiFormat::OpenAi || !local {
                 return Err(ApiError::AuthRequired);
@@ -327,6 +418,7 @@ impl Client {
             config,
             base,
             headers,
+            session_id: session_id(),
             transport,
         })
     }
@@ -334,13 +426,25 @@ impl Client {
     fn url(&self, endpoint: &str) -> Url {
         let mut url = self.base.clone();
         let mut path = url.path().trim_end_matches('/');
+        let mut had_endpoint_suffix = false;
         if let Some(base) = ["/chat/completions", "/messages", "/models"]
             .iter()
             .find_map(|suffix| path.strip_suffix(suffix))
         {
             path = base;
+            had_endpoint_suffix = true;
         }
-        let path = if path.is_empty() { "/v1" } else { path };
+        let path = if path.is_empty() {
+            "/v1".to_owned()
+        } else if self.config.format == ApiFormat::Anthropic
+            && !had_endpoint_suffix
+            && !path.ends_with("/v1")
+            && !path.ends_with("/v1beta")
+        {
+            format!("{path}/v1")
+        } else {
+            path.to_owned()
+        };
         let result = format!("{path}/{endpoint}");
         url.set_path(&result);
         url
@@ -359,6 +463,9 @@ impl Client {
             "application/json"
         };
         headers.insert(ACCEPT, HeaderValue::from_static(accepts));
+        if json.is_some() {
+            headers.insert("x-session-id", self.session_id.clone());
+        }
         let tools = json
             .as_ref()
             .and_then(|json| json["tools"].as_array())
@@ -378,26 +485,26 @@ impl Client {
             200..=299 => Ok(response),
             401 | 403 => Err(ApiError::AuthRequired),
             429 => Err(ApiError::RateLimited),
-            400 | 422 if tools => {
-                if self
-                    .error_indicates_tools_unsupported(response, cancel)
-                    .await?
-                {
+            400 | 422 => {
+                let body = self.read_error_body(response, cancel).await?;
+                if tools && error_body_indicates_tools_unsupported(&body) {
                     Err(ApiError::ToolsUnsupported)
+                } else if error_body_indicates_rate_limited(&body) {
+                    Err(ApiError::RateLimited)
                 } else {
                     Err(ApiError::InvalidConfig)
                 }
             }
-            400 | 404 | 422 => Err(ApiError::InvalidConfig),
+            404 => Err(ApiError::InvalidConfig),
             _ => Err(ApiError::NetworkError),
         }
     }
 
-    async fn error_indicates_tools_unsupported(
+    async fn read_error_body(
         &self,
         mut response: Response,
         cancel: &ApiCancellation,
-    ) -> ApiResult<bool> {
+    ) -> ApiResult<Vec<u8>> {
         let mut body = Vec::new();
         let timeout_budget = self.config.timeouts.idle.min(Duration::from_secs(2));
         while body.len() < MAX_ERROR_BODY_BYTES {
@@ -413,7 +520,7 @@ impl Client {
             }
         }
         // Only inspect bounded bytes in memory; never echo raw response text.
-        Ok(error_body_indicates_tools_unsupported(&body))
+        Ok(body)
     }
 
     pub(super) async fn complete(
@@ -522,6 +629,26 @@ fn error_body_indicates_tools_unsupported(body: &[u8]) -> bool {
         || lower.contains("unrecognized")
         || lower.contains("not allowed");
     mentions_tool && mentions_unsupported
+}
+
+const RATE_LIMIT_MARKERS: [&str; 10] = [
+    "rate_limit",
+    "rate-limited",
+    "rate limit",
+    "too many requests",
+    "quota_exceeded",
+    "quota exceeded",
+    "usage_limit",
+    "usage limit",
+    "monthly allowance",
+    "allowance exceeded",
+];
+
+fn error_body_indicates_rate_limited(body: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    RATE_LIMIT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 async fn next(
