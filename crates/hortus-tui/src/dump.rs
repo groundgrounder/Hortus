@@ -4,6 +4,7 @@
 
 //! Headless frame dumper exporting text/style snapshots or visual SVGs with inline PNGs.
 
+use crate::agent_panel::AgentPicker;
 use crate::i18n::Lang;
 use crate::layout::{LayoutParams, VisualLayout, build_visual_layout, ensure_cursor_visible};
 use crate::protocol::{PLACEHOLDER_CHAR, ProtoArg};
@@ -36,6 +37,7 @@ pub struct DumpOptions<'a> {
     pub right_tab: Option<RightTab>,
     pub open_settings: Option<SettingsTab>,
     pub open_quick_open: Option<&'a str>,
+    pub agent_picker: Option<AgentPicker>,
 }
 
 pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
@@ -64,6 +66,15 @@ pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
         ws.open_settings(tab);
     } else if let Some(query) = opts.open_quick_open {
         ws.open_quick_open(query);
+    } else if let Some(picker) = opts.agent_picker {
+        ws.select_right_tab(RightTab::Agent, opts.cols);
+        if picker == AgentPicker::Slash {
+            ws.agent.draft = "/".into();
+            ws.agent.sync_slash_picker();
+        } else {
+            ws.agent.picker = Some(picker);
+            ws.agent.picker_selected = 0;
+        }
     }
 
     let output = dump_workspace_frame(
@@ -398,10 +409,14 @@ fn render_frame_svg(
         );
     }
 
-    // 5. Caret in Edit / Source mode (or active modal input)
+    // 5. Caret in Edit / Source mode (or active modal / Agent composer input)
     if (ws.active_session().mode != Mode::Read
         || ws.quick_open.open
-        || ws.settings.editing_field.is_some())
+        || ws.settings.editing_field.is_some()
+        || (ws.focus == crate::workspace::FocusPane::Right
+            && ws.right_tab == RightTab::Agent
+            && !ws.settings.open
+            && !ws.diagram_viewer.open))
         && let Some((cx, cy)) = overlay.cursor_screen
     {
         let _ = writeln!(

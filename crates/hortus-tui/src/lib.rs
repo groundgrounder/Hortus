@@ -4,6 +4,7 @@
 
 //! Public entry point for the `hortus tui` terminal frontend.
 
+pub mod agent_panel;
 pub mod app;
 pub mod diagram_ascii;
 pub mod dump;
@@ -19,6 +20,7 @@ pub mod session;
 pub mod theme;
 pub mod workspace;
 
+pub use agent_panel::AgentPicker;
 pub use i18n::Lang;
 pub use protocol::{Proto, ProtoArg};
 pub use session::{DocSession, Mode};
@@ -43,6 +45,7 @@ Options:
   --open-settings <appearance|editor|agent>
                                          Open settings panel tab for --dump-frame
   --open-quick-open <QUERY>              Open quick-open prompt for --dump-frame
+  --agent-picker <model|think|slash>     Open inline Agent picker for --dump-frame
   -h, --help                             Show this help message
 
 Keys:
@@ -53,6 +56,7 @@ Keys:
   Ctrl+S                                 Save current buffer
   Ctrl+W                                 Close active tab
   Ctrl+B / Alt+R                         Toggle left or right rail
+  Ctrl+M / Ctrl+T                        Toggle Agent model picker or latest thought
   Alt+1..9                               Switch buffer tab
   1..3 / 4..7                            Switch left or right rail tabs
   Ctrl+O                                 Open containing folder (standalone mode)
@@ -73,6 +77,7 @@ pub struct TuiArgs {
     pub right_tab: Option<RightTab>,
     pub open_settings: Option<SettingsTab>,
     pub open_quick_open: Option<String>,
+    pub agent_picker: Option<AgentPicker>,
     pub help: bool,
 }
 
@@ -89,6 +94,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
     let mut right_tab: Option<RightTab> = None;
     let mut open_settings: Option<SettingsTab> = None;
     let mut open_quick_open: Option<String> = None;
+    let mut agent_picker: Option<AgentPicker> = None;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -107,6 +113,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
                     right_tab: None,
                     open_settings: None,
                     open_quick_open: None,
+                    agent_picker: None,
                     help: true,
                 });
             }
@@ -154,6 +161,10 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
                 let v = iter.next().ok_or("--open-quick-open requires a query")?;
                 open_quick_open = Some(v);
             }
+            "--agent-picker" => {
+                let v = iter.next().ok_or("--agent-picker requires a value")?;
+                agent_picker = Some(parse_agent_picker(&v)?);
+            }
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!("unknown option {other}"));
             }
@@ -179,6 +190,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
         right_tab,
         open_settings,
         open_quick_open,
+        agent_picker,
         help: false,
     })
 }
@@ -205,6 +217,7 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
             right_tab: args.right_tab,
             open_settings: args.open_settings,
             open_quick_open: args.open_quick_open.as_deref(),
+            agent_picker: args.agent_picker,
         });
     }
 
@@ -247,4 +260,15 @@ fn parse_cursor(value: &str) -> Result<(usize, usize), String> {
         return Err("--cursor uses 1-based LINE:COL".into());
     }
     Ok((line, col))
+}
+
+fn parse_agent_picker(value: &str) -> Result<AgentPicker, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "model" => Ok(AgentPicker::Model),
+        "think" | "effort" => Ok(AgentPicker::Effort),
+        "slash" => Ok(AgentPicker::Slash),
+        other => Err(format!(
+            "invalid --agent-picker value {other}; expected model, think, or slash"
+        )),
+    }
 }

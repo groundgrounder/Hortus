@@ -190,6 +190,14 @@ pub struct RenderOverlay {
     pub right_rows: Vec<(Rect, usize)>,
     pub restore_buttons: Vec<(Rect, usize)>,
     pub agent_open_settings_trigger: Option<Rect>,
+    pub agent_thought_toggles: Vec<(Rect, usize)>,
+    pub agent_approval_buttons: Vec<(Rect, hortus_agent::ApprovalDecision)>,
+    pub agent_picker_rows: Vec<(Rect, usize)>,
+    pub agent_refresh_models_trigger: Option<Rect>,
+    pub agent_model_trigger: Option<Rect>,
+    pub agent_effort_trigger: Option<Rect>,
+    pub agent_perm_trigger: Option<Rect>,
+    pub agent_input_rect: Option<Rect>,
     pub status_theme_trigger: Option<Rect>,
     pub status_settings_trigger: Option<Rect>,
     pub settings_tabs: Vec<(Rect, SettingsTab)>,
@@ -1106,41 +1114,17 @@ fn render_right_rail(buf: &mut Buffer, rect: Rect, ws: &Workspace, overlay: &mut
             }
         }
         RightTab::Agent => {
-            put_str(
+            crate::agent_panel::render_agent_rail(
                 buf,
-                rect.x + 2,
+                rect,
                 body_y,
-                right_lim,
-                tr(ws.lang, Key::AgentReadyTitle),
-                accent.add_modifier(Modifier::BOLD),
+                &ws.agent,
+                focused,
+                ws.settings.open || ws.quick_open.open || ws.diagram_viewer.open,
+                ws.lang,
+                palette,
+                overlay,
             );
-            let profile_summary = ws
-                .active_profile_summary()
-                .unwrap_or_else(|| tr(ws.lang, Key::AgentNoProfile).to_owned());
-            put_str(
-                buf,
-                rect.x + 2,
-                body_y + 2,
-                right_lim,
-                &profile_summary,
-                primary,
-            );
-            put_str(
-                buf,
-                rect.x + 2,
-                body_y + 4,
-                right_lim,
-                tr(ws.lang, Key::AgentReadyNote),
-                muted,
-            );
-            let action = tr(ws.lang, Key::AgentOpenSettingsAction);
-            let a_end = put_str(buf, rect.x + 2, body_y + 6, right_lim, action, link);
-            overlay.agent_open_settings_trigger = Some(Rect::new(
-                rect.x + 2,
-                body_y + 6,
-                a_end.saturating_sub(rect.x + 2),
-                1,
-            ));
         }
     }
 }

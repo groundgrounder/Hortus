@@ -55,7 +55,6 @@ pub enum Key {
     StatusModified,
     StatusSwitchedFile,
     StatusSettings,
-    StatusPlainFallback,
     StatusCloseDirtyPrompt,
     StatusReloadedConfig,
     StatusReloadedTheme,
@@ -157,7 +156,6 @@ pub enum Key {
     SettingsKeySaveFailed,
     SettingsInvalidUrl,
     SettingsConfigSaveFailed,
-    SettingsTestOkModels,
     SettingsTestAuthRequired,
     SettingsTestRateLimited,
     SettingsTestNetworkError,
@@ -167,8 +165,6 @@ pub enum Key {
     SettingsCliHint,
     SettingsKeyPlaceholder,
     SettingsUrlPlaceholder,
-    SettingsProfileNameMissing,
-    SettingsThemeCustomActive,
     SettingsOpenCustomFailed,
     TabUntitled,
     StatusConfigIgnored,
@@ -178,6 +174,58 @@ pub enum Key {
     StatusReloadFailed,
     SettingsCustomThemeDefaultPath,
     SettingsConfigDirDefaultPath,
+    AgentRoleUser,
+    AgentRoleAssistant,
+    AgentEffortLabel,
+    AgentEffortDefault,
+    AgentEffortLow,
+    AgentEffortMedium,
+    AgentEffortHigh,
+    AgentEffortBuiltIn,
+    AgentPermAsk,
+    AgentPermReadOnly,
+    AgentPermAuto,
+    AgentPickerModelTitle,
+    AgentPickerEffortTitle,
+    AgentPickerRefreshModels,
+    AgentPickerRefreshing,
+    AgentPickerRefreshed,
+    AgentPickerCollapse,
+    AgentModelKindLocal,
+    AgentModelKindAnthropic,
+    AgentModelKindOpenAi,
+    AgentModelKindAcp,
+    AgentModelKindCodex,
+    AgentModelKindCli,
+    AgentPromptPlaceholder,
+    AgentSlashModelDesc,
+    AgentSlashThinkDesc,
+    AgentSlashModeDesc,
+    AgentSlashClearDesc,
+    AgentSlashSettingsDesc,
+    AgentApprovalAllowOnce,
+    AgentApprovalAllowAlways,
+    AgentApprovalDeny,
+    AgentMissingApiKey,
+    AgentSnapshotRequired,
+    AgentTurnCancelled,
+    AgentErrAuthRequired,
+    AgentErrRateLimited,
+    AgentErrNetwork,
+    AgentErrTimeout,
+    AgentErrInvalidConfig,
+    AgentErrToolsUnsupported,
+    AgentErrProtocol,
+    AgentErrTurnBusy,
+    AgentErrApprovalExpired,
+    AgentErrClosed,
+    AgentErrStepLimit,
+    AgentErrSpawnFailed,
+    AgentErrUnsupported,
+    AgentErrRefreshFailed,
+    AgentStatusDiskUpdatedDirty,
+    AgentStatusCleared,
+    AgentStatusModelsCacheFailed,
 }
 
 pub fn tr(lang: Lang, key: Key) -> &'static str {
@@ -232,9 +280,6 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
 
         (Lang::En, Key::StatusSettings) => "Settings",
         (Lang::Zh, Key::StatusSettings) => "设置",
-
-        (Lang::En, Key::StatusPlainFallback) => "Plain text",
-        (Lang::Zh, Key::StatusPlainFallback) => "纯字符",
 
         (Lang::En, Key::StatusCloseDirtyPrompt) => "Unsaved changes · press Ctrl+W again to close",
         (Lang::Zh, Key::StatusCloseDirtyPrompt) => "有未保存内容 · 再按 Ctrl+W 关闭",
@@ -531,9 +576,6 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::En, Key::SettingsConfigSaveFailed) => "Unable to write config.toml",
         (Lang::Zh, Key::SettingsConfigSaveFailed) => "写入 config.toml 失败",
 
-        (Lang::En, Key::SettingsTestOkModels) => "Connected",
-        (Lang::Zh, Key::SettingsTestOkModels) => "连接正常",
-
         (Lang::En, Key::SettingsTestAuthRequired) => "Check API key",
         (Lang::Zh, Key::SettingsTestAuthRequired) => "请检查 API 密钥",
 
@@ -561,12 +603,6 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::En, Key::SettingsUrlPlaceholder) => "https://api.example.com/v1",
         (Lang::Zh, Key::SettingsUrlPlaceholder) => "https://api.example.com/v1",
 
-        (Lang::En, Key::SettingsProfileNameMissing) => "Default",
-        (Lang::Zh, Key::SettingsProfileNameMissing) => "默认",
-
-        (Lang::En, Key::SettingsThemeCustomActive) => "custom.toml",
-        (Lang::Zh, Key::SettingsThemeCustomActive) => "custom.toml",
-
         (Lang::En, Key::SettingsOpenCustomFailed) => "Unable to open theme file",
         (Lang::Zh, Key::SettingsOpenCustomFailed) => "打开主题文件失败",
 
@@ -593,6 +629,201 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
 
         (Lang::En, Key::SettingsConfigDirDefaultPath) => "~/.config/hortus/",
         (Lang::Zh, Key::SettingsConfigDirDefaultPath) => "~/.config/hortus/",
+
+        (Lang::En, Key::AgentRoleUser) => "You",
+        (Lang::Zh, Key::AgentRoleUser) => "用户",
+
+        (Lang::En, Key::AgentRoleAssistant) => "Agent",
+        (Lang::Zh, Key::AgentRoleAssistant) => "Agent",
+
+        (Lang::En, Key::AgentEffortLabel) => "Effort",
+        (Lang::Zh, Key::AgentEffortLabel) => "思考",
+
+        (Lang::En, Key::AgentEffortDefault) => "Default",
+        (Lang::Zh, Key::AgentEffortDefault) => "默认",
+
+        (Lang::En, Key::AgentEffortLow) => "Low",
+        (Lang::Zh, Key::AgentEffortLow) => "低",
+
+        (Lang::En, Key::AgentEffortMedium) => "Medium",
+        (Lang::Zh, Key::AgentEffortMedium) => "中",
+
+        (Lang::En, Key::AgentEffortHigh) => "High",
+        (Lang::Zh, Key::AgentEffortHigh) => "高",
+
+        (Lang::En, Key::AgentEffortBuiltIn) => "Built-in",
+        (Lang::Zh, Key::AgentEffortBuiltIn) => "工具内置",
+
+        (Lang::En, Key::AgentPermAsk) => "Ask",
+        (Lang::Zh, Key::AgentPermAsk) => "询问",
+
+        (Lang::En, Key::AgentPermReadOnly) => "Read-only",
+        (Lang::Zh, Key::AgentPermReadOnly) => "只读",
+
+        (Lang::En, Key::AgentPermAuto) => "Auto",
+        (Lang::Zh, Key::AgentPermAuto) => "自动",
+
+        (Lang::En, Key::AgentPickerModelTitle) => "Select model",
+        (Lang::Zh, Key::AgentPickerModelTitle) => "选择模型",
+
+        (Lang::En, Key::AgentPickerEffortTitle) => "Thinking effort",
+        (Lang::Zh, Key::AgentPickerEffortTitle) => "思考强度",
+
+        (Lang::En, Key::AgentPickerRefreshModels) => "Refresh models",
+        (Lang::Zh, Key::AgentPickerRefreshModels) => "刷新模型列表",
+
+        (Lang::En, Key::AgentPickerRefreshing) => "Refreshing…",
+        (Lang::Zh, Key::AgentPickerRefreshing) => "正在刷新…",
+
+        (Lang::En, Key::AgentPickerRefreshed) => "Models updated",
+        (Lang::Zh, Key::AgentPickerRefreshed) => "已刷新模型列表",
+
+        (Lang::En, Key::AgentPickerCollapse) => "Hide",
+        (Lang::Zh, Key::AgentPickerCollapse) => "收起",
+
+        (Lang::En, Key::AgentModelKindLocal) => "Local",
+        (Lang::Zh, Key::AgentModelKindLocal) => "本地端点",
+
+        (Lang::En, Key::AgentModelKindAnthropic) => "Anthropic",
+        (Lang::Zh, Key::AgentModelKindAnthropic) => "Anthropic",
+
+        (Lang::En, Key::AgentModelKindOpenAi) => "OpenAI",
+        (Lang::Zh, Key::AgentModelKindOpenAi) => "OpenAI 兼容",
+
+        (Lang::En, Key::AgentModelKindAcp) => "ACP",
+        (Lang::Zh, Key::AgentModelKindAcp) => "ACP",
+
+        (Lang::En, Key::AgentModelKindCodex) => "Codex",
+        (Lang::Zh, Key::AgentModelKindCodex) => "Codex",
+
+        (Lang::En, Key::AgentModelKindCli) => "Command tool",
+        (Lang::Zh, Key::AgentModelKindCli) => "命令行工具",
+
+        (Lang::En, Key::AgentPromptPlaceholder) => "Ask or '/' commands…",
+        (Lang::Zh, Key::AgentPromptPlaceholder) => "输入指令，「/」查看命令…",
+
+        (Lang::En, Key::AgentSlashModelDesc) => "Switch model",
+        (Lang::Zh, Key::AgentSlashModelDesc) => "切换模型",
+
+        (Lang::En, Key::AgentSlashThinkDesc) => "Set thinking effort",
+        (Lang::Zh, Key::AgentSlashThinkDesc) => "切换思考强度",
+
+        (Lang::En, Key::AgentSlashModeDesc) => "Switch permission mode",
+        (Lang::Zh, Key::AgentSlashModeDesc) => "切换会话权限",
+
+        (Lang::En, Key::AgentSlashClearDesc) => "Clear conversation",
+        (Lang::Zh, Key::AgentSlashClearDesc) => "清空当前对话",
+
+        (Lang::En, Key::AgentSlashSettingsDesc) => "Open settings",
+        (Lang::Zh, Key::AgentSlashSettingsDesc) => "打开设置",
+
+        (Lang::En, Key::AgentApprovalAllowOnce) => "Allow once",
+        (Lang::Zh, Key::AgentApprovalAllowOnce) => "允许一次",
+
+        (Lang::En, Key::AgentApprovalAllowAlways) => "Always allow",
+        (Lang::Zh, Key::AgentApprovalAllowAlways) => "始终允许",
+
+        (Lang::En, Key::AgentApprovalDeny) => "Deny",
+        (Lang::Zh, Key::AgentApprovalDeny) => "拒绝",
+
+        (Lang::En, Key::AgentMissingApiKey) => "API key not configured for this endpoint.",
+        (Lang::Zh, Key::AgentMissingApiKey) => "当前接口尚未配置 API 密钥。",
+
+        (Lang::En, Key::AgentSnapshotRequired) => {
+            "Folder snapshot unavailable. Session not started."
+        }
+        (Lang::Zh, Key::AgentSnapshotRequired) => "会话快照不可用，已阻止启动。",
+
+        (Lang::En, Key::AgentTurnCancelled) => "Turn cancelled.",
+        (Lang::Zh, Key::AgentTurnCancelled) => "已取消当前回合。",
+
+        (Lang::En, Key::AgentErrAuthRequired) => {
+            "Authentication failed. Check API key in Settings."
+        }
+        (Lang::Zh, Key::AgentErrAuthRequired) => "认证失败，请在设置中检查 API 密钥。",
+
+        (Lang::En, Key::AgentErrRateLimited) => "Rate limited. Try again shortly.",
+        (Lang::Zh, Key::AgentErrRateLimited) => "请求过于频繁，请稍后重试。",
+
+        (Lang::En, Key::AgentErrNetwork) => "Network connection failed.",
+        (Lang::Zh, Key::AgentErrNetwork) => "网络连接失败。",
+
+        (Lang::En, Key::AgentErrTimeout) => "Request timed out.",
+        (Lang::Zh, Key::AgentErrTimeout) => "请求超时。",
+
+        (Lang::En, Key::AgentErrInvalidConfig) => "Invalid Agent configuration.",
+        (Lang::Zh, Key::AgentErrInvalidConfig) => "Agent 配置无效。",
+
+        (Lang::En, Key::AgentErrToolsUnsupported) => "Model does not support note tools.",
+        (Lang::Zh, Key::AgentErrToolsUnsupported) => "当前模型不支持笔记工具。",
+
+        (Lang::En, Key::AgentErrProtocol) => "Unexpected response from Agent.",
+        (Lang::Zh, Key::AgentErrProtocol) => "Agent 响应格式异常。",
+
+        (Lang::En, Key::AgentErrTurnBusy) => "Wait for the current turn to finish.",
+        (Lang::Zh, Key::AgentErrTurnBusy) => "请等待当前回合完成。",
+
+        (Lang::En, Key::AgentErrApprovalExpired) => "Approval request expired.",
+        (Lang::Zh, Key::AgentErrApprovalExpired) => "审批请求已过期。",
+
+        (Lang::En, Key::AgentErrClosed) => "Session closed.",
+        (Lang::Zh, Key::AgentErrClosed) => "会话已关闭。",
+
+        (Lang::En, Key::AgentErrStepLimit) => "Reached tool step limit.",
+        (Lang::Zh, Key::AgentErrStepLimit) => "已达到单回合工具步数上限。",
+
+        (Lang::En, Key::AgentErrSpawnFailed) => "Unable to start command tool.",
+        (Lang::Zh, Key::AgentErrSpawnFailed) => "无法启动命令行工具。",
+
+        (Lang::En, Key::AgentErrUnsupported) => "Capability unavailable for this tool.",
+        (Lang::Zh, Key::AgentErrUnsupported) => "当前工具不支持该操作。",
+
+        (Lang::En, Key::AgentErrRefreshFailed) => "Unable to refresh models.",
+        (Lang::Zh, Key::AgentErrRefreshFailed) => "刷新模型列表失败。",
+
+        (Lang::En, Key::AgentStatusDiskUpdatedDirty) => "File updated on disk · unsaved edits kept",
+        (Lang::Zh, Key::AgentStatusDiskUpdatedDirty) => "磁盘已更新 · 已保留未保存内容",
+
+        (Lang::En, Key::AgentStatusCleared) => "Conversation cleared",
+        (Lang::Zh, Key::AgentStatusCleared) => "已清空对话",
+
+        (Lang::En, Key::AgentStatusModelsCacheFailed) => "Unable to save model list",
+        (Lang::Zh, Key::AgentStatusModelsCacheFailed) => "保存模型列表失败",
+    }
+}
+
+pub fn format_agent_role(lang: Lang, model_short: &str) -> String {
+    match lang {
+        Lang::En | Lang::Zh => format!("Agent · {model_short}"),
+    }
+}
+
+pub fn format_thought_header(lang: Lang, open: bool, effort_label: &str, secs: f32) -> String {
+    let tri = if open { "▾" } else { "▸" };
+    match lang {
+        Lang::En => format!("{tri} Thinking · {effort_label} · {secs:.1}s"),
+        Lang::Zh => format!("{tri} 思考 · {effort_label} · {secs:.1} 秒"),
+    }
+}
+
+pub fn format_model_switched(lang: Lang, model_full: &str) -> String {
+    match lang {
+        Lang::En => format!("Switched model to {model_full}"),
+        Lang::Zh => format!("模型已切换为 {model_full}"),
+    }
+}
+
+pub fn format_effort_switched(lang: Lang, effort_label: &str) -> String {
+    match lang {
+        Lang::En => format!("Thinking effort set to {effort_label}"),
+        Lang::Zh => format!("思考强度已设为「{effort_label}」"),
+    }
+}
+
+pub fn format_perm_switched(lang: Lang, perm_label: &str) -> String {
+    match lang {
+        Lang::En => format!("Permission mode set to {perm_label}"),
+        Lang::Zh => format!("权限已切换为「{perm_label}」"),
     }
 }
 
@@ -641,7 +872,6 @@ mod tests {
         Key::StatusModified,
         Key::StatusSwitchedFile,
         Key::StatusSettings,
-        Key::StatusPlainFallback,
         Key::StatusCloseDirtyPrompt,
         Key::StatusReloadedConfig,
         Key::StatusReloadedTheme,
@@ -737,7 +967,6 @@ mod tests {
         Key::SettingsKeySaveFailed,
         Key::SettingsInvalidUrl,
         Key::SettingsConfigSaveFailed,
-        Key::SettingsTestOkModels,
         Key::SettingsTestAuthRequired,
         Key::SettingsTestRateLimited,
         Key::SettingsTestNetworkError,
@@ -747,8 +976,6 @@ mod tests {
         Key::SettingsCliHint,
         Key::SettingsKeyPlaceholder,
         Key::SettingsUrlPlaceholder,
-        Key::SettingsProfileNameMissing,
-        Key::SettingsThemeCustomActive,
         Key::SettingsOpenCustomFailed,
         Key::TabUntitled,
         Key::StatusConfigIgnored,
@@ -758,6 +985,58 @@ mod tests {
         Key::StatusReloadFailed,
         Key::SettingsCustomThemeDefaultPath,
         Key::SettingsConfigDirDefaultPath,
+        Key::AgentRoleUser,
+        Key::AgentRoleAssistant,
+        Key::AgentEffortLabel,
+        Key::AgentEffortDefault,
+        Key::AgentEffortLow,
+        Key::AgentEffortMedium,
+        Key::AgentEffortHigh,
+        Key::AgentEffortBuiltIn,
+        Key::AgentPermAsk,
+        Key::AgentPermReadOnly,
+        Key::AgentPermAuto,
+        Key::AgentPickerModelTitle,
+        Key::AgentPickerEffortTitle,
+        Key::AgentPickerRefreshModels,
+        Key::AgentPickerRefreshing,
+        Key::AgentPickerRefreshed,
+        Key::AgentPickerCollapse,
+        Key::AgentModelKindLocal,
+        Key::AgentModelKindAnthropic,
+        Key::AgentModelKindOpenAi,
+        Key::AgentModelKindAcp,
+        Key::AgentModelKindCodex,
+        Key::AgentModelKindCli,
+        Key::AgentPromptPlaceholder,
+        Key::AgentSlashModelDesc,
+        Key::AgentSlashThinkDesc,
+        Key::AgentSlashModeDesc,
+        Key::AgentSlashClearDesc,
+        Key::AgentSlashSettingsDesc,
+        Key::AgentApprovalAllowOnce,
+        Key::AgentApprovalAllowAlways,
+        Key::AgentApprovalDeny,
+        Key::AgentMissingApiKey,
+        Key::AgentSnapshotRequired,
+        Key::AgentTurnCancelled,
+        Key::AgentErrAuthRequired,
+        Key::AgentErrRateLimited,
+        Key::AgentErrNetwork,
+        Key::AgentErrTimeout,
+        Key::AgentErrInvalidConfig,
+        Key::AgentErrToolsUnsupported,
+        Key::AgentErrProtocol,
+        Key::AgentErrTurnBusy,
+        Key::AgentErrApprovalExpired,
+        Key::AgentErrClosed,
+        Key::AgentErrStepLimit,
+        Key::AgentErrSpawnFailed,
+        Key::AgentErrUnsupported,
+        Key::AgentErrRefreshFailed,
+        Key::AgentStatusDiskUpdatedDirty,
+        Key::AgentStatusCleared,
+        Key::AgentStatusModelsCacheFailed,
     ];
 
     fn is_cjk(ch: char) -> bool {

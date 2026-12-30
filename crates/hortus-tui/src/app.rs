@@ -4,6 +4,7 @@
 
 //! Interactive terminal event loop powered by Ratatui and Crossterm.
 
+use crate::agent_panel::{AgentPicker, EffortLevel};
 use crate::i18n::{Key, Lang, tr};
 use crate::layout::{
     LayoutParams, VisualLayout, VisualPos, build_visual_layout, ensure_cursor_visible,
@@ -90,6 +91,7 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
     let mut rasterizer = Rasterizer::new();
 
     loop {
+        ws.poll_agent_events();
         let size = terminal.size().map_err(|e| e.to_string())?;
         let area = Rect::new(0, 0, size.width, size.height);
         ws.last_frame_width = size.width;
@@ -140,6 +142,11 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
         let show_cursor = (ws.quick_open.open
             || ws.settings.editing_field.is_some()
             || (ws.focus == FocusPane::Left && ws.left_tab == LeftTab::Search)
+            || (ws.focus == FocusPane::Right
+                && ws.right_tab == RightTab::Agent
+                && !ws.settings.open
+                && !ws.quick_open.open
+                && !ws.diagram_viewer.open)
             || (ws.focus == FocusPane::Center
                 && ws.active_session().mode != Mode::Read
                 && !ws.settings.open
@@ -152,7 +159,12 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
             let _ = terminal.hide_cursor();
         }
 
-        if !event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+        let poll_timeout = if ws.agent.is_busy() {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(250)
+        };
+        if !event::poll(poll_timeout).map_err(|e| e.to_string())? {
             continue;
         }
         match event::read().map_err(|e| e.to_string())? {
@@ -192,6 +204,9 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                 } else if ws.focus == FocusPane::Left && ws.left_tab == LeftTab::Search {
                     ws.search_query.push_str(&pasted);
                     ws.update_search_hits();
+                } else if ws.focus == FocusPane::Right && ws.right_tab == RightTab::Agent {
+                    ws.agent.draft.push_str(&pasted);
+                    ws.agent.sync_slash_picker();
                 } else if ws.active_session().mode != Mode::Read {
                     ws.active_session_mut().insert_text(&pasted);
                     ws.toast = None;
@@ -405,6 +420,25 @@ pub fn handle_workspace_key(
                 ws.open_quick_open("");
                 return false;
             }
+            KeyCode::Char('m') if ws.is_folder() => {
+                let already_agent = ws.focus == FocusPane::Right && ws.right_tab == RightTab::Agent;
+                ws.select_right_tab(RightTab::Agent, term_width);
+                if already_agent {
+                    ws.toggle_agent_picker(AgentPicker::Model);
+                } else {
+                    ws.agent.picker = Some(AgentPicker::Model);
+                    ws.agent.picker_selected = ws
+                        .agent
+                        .model_options
+                        .iter()
+                        .position(|o| {
+                            o.profile_id == ws.agent.selected_profile_id
+                                && o.model_id == ws.agent.selected_model_id
+                        })
+                        .unwrap_or(0);
+                }
+                return false;
+            }
             KeyCode::Char('b') if ws.is_folder() => {
                 ws.toggle_left_rail(term_width);
                 return false;
@@ -456,7 +490,9 @@ pub fn handle_workspace_key(
     // Rail-switching digits when not actively typing text.
     let typing_in_center = ws.focus == FocusPane::Center && ws.active_session().mode != Mode::Read;
     let typing_in_search = ws.focus == FocusPane::Left && ws.left_tab == LeftTab::Search;
-    if ws.is_folder() && !typing_in_center && !typing_in_search && !ctrl && !alt {
+    let typing_in_agent = ws.focus == FocusPane::Right && ws.right_tab == RightTab::Agent;
+    if ws.is_folder() && !typing_in_center && !typing_in_search && !typing_in_agent && !ctrl && !alt
+    {
         match key.code {
             KeyCode::Char('1') => {
                 ws.select_left_tab(LeftTab::Files, term_width);
@@ -602,6 +638,10 @@ fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace) {
 }
 
 fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace) {
+    if ws.right_tab == RightTab::Agent {
+        handle_agent_rail_key(key, ws);
+        return;
+    }
     match key.code {
         KeyCode::Esc => {
             ws.focus = FocusPane::Center;
@@ -654,6 +694,147 @@ fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace) {
         },
         KeyCode::Char('r') if ws.right_tab == RightTab::Changes => {
             ws.restore_change(ws.right_selected);
+        }
+        _ => {}
+    }
+}
+
+fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    if ctrl {
+        match key.code {
+            KeyCode::Char('t') => {
+                ws.agent.toggle_latest_thought();
+                return;
+            }
+            KeyCode::Char('u') => {
+                ws.agent.draft.clear();
+                ws.agent.sync_slash_picker();
+                return;
+            }
+            _ => return,
+        }
+    }
+
+    if key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && shift) {
+        ws.cycle_agent_effort();
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            if ws.agent.picker.is_some() {
+                ws.agent.picker = None;
+            } else if ws.agent.active_turn.is_some() {
+                ws.cancel_agent_turn();
+            } else {
+                ws.focus = FocusPane::Center;
+                ws.narrow_overlay_pane = None;
+            }
+        }
+        KeyCode::Up => {
+            if ws.agent.picker.is_some() {
+                ws.agent.picker_selected = ws.agent.picker_selected.saturating_sub(1);
+            } else {
+                ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_add(1);
+            }
+        }
+        KeyCode::Down => {
+            if let Some(picker) = ws.agent.picker {
+                let len = match picker {
+                    AgentPicker::Model => ws.agent.model_options.len(),
+                    AgentPicker::Effort => EffortLevel::ALL.len(),
+                    AgentPicker::Slash => ws.agent.filtered_slash_commands().len(),
+                };
+                if ws.agent.picker_selected + 1 < len {
+                    ws.agent.picker_selected += 1;
+                }
+            } else {
+                ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_sub(1);
+            }
+        }
+        KeyCode::PageUp => {
+            ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_add(8);
+        }
+        KeyCode::PageDown => {
+            ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_sub(8);
+        }
+        KeyCode::Left if ws.agent.draft.is_empty() && ws.agent.pending_approval.is_some() => {
+            if let Some(approval) = ws.agent.pending_approval.as_mut() {
+                approval.selected = (approval.selected + 2) % 3;
+            }
+        }
+        KeyCode::Right if ws.agent.draft.is_empty() && ws.agent.pending_approval.is_some() => {
+            if let Some(approval) = ws.agent.pending_approval.as_mut() {
+                approval.selected = (approval.selected + 1) % 3;
+            }
+        }
+        KeyCode::Enter => {
+            if let Some(picker) = ws.agent.picker {
+                let sel = ws.agent.picker_selected;
+                match picker {
+                    AgentPicker::Model => {
+                        ws.select_agent_model_option(sel);
+                    }
+                    AgentPicker::Effort => {
+                        if let Some(&level) = EffortLevel::ALL.get(sel) {
+                            ws.set_agent_effort(level);
+                        }
+                    }
+                    AgentPicker::Slash => {
+                        let cmds = ws.agent.filtered_slash_commands();
+                        if let Some(spec) = cmds.get(sel) {
+                            ws.execute_agent_slash_spec(spec.cmd);
+                        } else if ws.agent.draft.trim().starts_with('/') {
+                            let draft = ws.agent.draft.clone();
+                            ws.execute_agent_slash_command(&draft);
+                        }
+                    }
+                }
+            } else if ws.agent.draft.trim().starts_with('/') {
+                let draft = ws.agent.draft.clone();
+                if !ws.execute_agent_slash_command(&draft) {
+                    ws.send_agent_message(draft);
+                }
+            } else if !ws.agent.draft.trim().is_empty() {
+                let draft = ws.agent.draft.clone();
+                ws.send_agent_message(draft);
+            } else if let Some(approval) = ws.agent.pending_approval.as_ref() {
+                let decision = match approval.selected {
+                    0 => hortus_agent::ApprovalDecision::AllowOnce,
+                    1 => hortus_agent::ApprovalDecision::AllowAlways,
+                    _ => hortus_agent::ApprovalDecision::Deny,
+                };
+                ws.resolve_agent_approval(decision);
+            }
+        }
+        KeyCode::Backspace => {
+            ws.agent.draft.pop();
+            ws.agent.sync_slash_picker();
+        }
+        KeyCode::Char(ch) if !alt => {
+            if ws.agent.draft.is_empty() && ws.agent.pending_approval.is_some() {
+                match ch {
+                    'y' | 'Y' => {
+                        ws.resolve_agent_approval(hortus_agent::ApprovalDecision::AllowOnce);
+                        return;
+                    }
+                    'a' | 'A' => {
+                        ws.resolve_agent_approval(hortus_agent::ApprovalDecision::AllowAlways);
+                        return;
+                    }
+                    'n' | 'N' => {
+                        ws.resolve_agent_approval(hortus_agent::ApprovalDecision::Deny);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            ws.agent.draft.push(ch);
+            ws.agent.sync_slash_picker();
         }
         _ => {}
     }
@@ -712,38 +893,24 @@ fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
             ws.settings.feedback = None;
         }
         KeyCode::Tab => {
-            ws.settings.tab = match ws.settings.tab {
+            let next = match ws.settings.tab {
                 SettingsTab::Appearance => SettingsTab::Editor,
                 SettingsTab::Editor => SettingsTab::Agent,
                 SettingsTab::Agent => SettingsTab::Appearance,
             };
-            ws.settings.selected_row = 0;
-            ws.settings.feedback = None;
+            ws.switch_settings_tab(next);
         }
         KeyCode::BackTab => {
-            ws.settings.tab = match ws.settings.tab {
+            let next = match ws.settings.tab {
                 SettingsTab::Appearance => SettingsTab::Agent,
                 SettingsTab::Editor => SettingsTab::Appearance,
                 SettingsTab::Agent => SettingsTab::Editor,
             };
-            ws.settings.selected_row = 0;
-            ws.settings.feedback = None;
+            ws.switch_settings_tab(next);
         }
-        KeyCode::Char('1') => {
-            ws.settings.tab = SettingsTab::Appearance;
-            ws.settings.selected_row = 0;
-            ws.settings.feedback = None;
-        }
-        KeyCode::Char('2') => {
-            ws.settings.tab = SettingsTab::Editor;
-            ws.settings.selected_row = 0;
-            ws.settings.feedback = None;
-        }
-        KeyCode::Char('3') => {
-            ws.settings.tab = SettingsTab::Agent;
-            ws.settings.selected_row = 0;
-            ws.settings.feedback = None;
-        }
+        KeyCode::Char('1') => ws.switch_settings_tab(SettingsTab::Appearance),
+        KeyCode::Char('2') => ws.switch_settings_tab(SettingsTab::Editor),
+        KeyCode::Char('3') => ws.switch_settings_tab(SettingsTab::Agent),
         KeyCode::Up => {
             ws.settings.selected_row = ws.settings.selected_row.saturating_sub(1);
         }
@@ -864,10 +1031,7 @@ pub fn handle_workspace_mouse(
         if ws.settings.open {
             for &(rect, tab) in &overlay.settings_tabs {
                 if contains(rect) {
-                    ws.settings.tab = tab;
-                    ws.settings.selected_row = 0;
-                    ws.settings.editing_field = None;
-                    ws.settings.feedback = None;
+                    ws.switch_settings_tab(tab);
                     return;
                 }
             }
@@ -954,6 +1118,69 @@ pub fn handle_workspace_mouse(
             ws.open_settings(SettingsTab::Agent);
             return;
         }
+        if ws.right_tab == RightTab::Agent {
+            if overlay.agent_refresh_models_trigger.is_some_and(contains) {
+                ws.refresh_agent_models();
+                ws.focus = FocusPane::Right;
+                return;
+            }
+            if overlay.agent_model_trigger.is_some_and(contains) {
+                ws.toggle_agent_picker(AgentPicker::Model);
+                ws.focus = FocusPane::Right;
+                return;
+            }
+            if overlay.agent_effort_trigger.is_some_and(contains) {
+                ws.toggle_agent_picker(AgentPicker::Effort);
+                ws.focus = FocusPane::Right;
+                return;
+            }
+            if overlay.agent_perm_trigger.is_some_and(contains) {
+                ws.cycle_agent_permission_mode();
+                ws.focus = FocusPane::Right;
+                return;
+            }
+            if overlay.agent_input_rect.is_some_and(contains) {
+                ws.focus = FocusPane::Right;
+                return;
+            }
+            for &(rect, idx) in &overlay.agent_picker_rows {
+                if contains(rect) {
+                    match ws.agent.picker {
+                        Some(AgentPicker::Model) => {
+                            ws.select_agent_model_option(idx);
+                        }
+                        Some(AgentPicker::Effort) => {
+                            if let Some(&level) = EffortLevel::ALL.get(idx) {
+                                ws.set_agent_effort(level);
+                            }
+                        }
+                        Some(AgentPicker::Slash) => {
+                            let cmds = ws.agent.filtered_slash_commands();
+                            if let Some(spec) = cmds.get(idx) {
+                                ws.execute_agent_slash_spec(spec.cmd);
+                            }
+                        }
+                        None => {}
+                    }
+                    ws.focus = FocusPane::Right;
+                    return;
+                }
+            }
+            for &(rect, msg_idx) in &overlay.agent_thought_toggles {
+                if contains(rect) {
+                    ws.agent.toggle_thought_at(msg_idx);
+                    ws.focus = FocusPane::Right;
+                    return;
+                }
+            }
+            for &(rect, decision) in &overlay.agent_approval_buttons {
+                if contains(rect) {
+                    ws.resolve_agent_approval(decision);
+                    ws.focus = FocusPane::Right;
+                    return;
+                }
+            }
+        }
         for &(rect, idx) in &overlay.restore_buttons {
             if contains(rect) {
                 ws.restore_change(idx);
@@ -999,7 +1226,25 @@ pub fn handle_workspace_mouse(
         }
     }
 
-    // Forward document scrolling and clicks inside center viewport.
+    // Forward document scrolling and clicks inside center viewport (or right rail Agent scroll).
+    if matches!(
+        mouse.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) && ws.right_tab == RightTab::Agent
+        && ws.right_rail_visible(term_width)
+        && mouse.column >= overlay.content_origin_x + overlay.content_width
+    {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_add(3);
+            }
+            MouseEventKind::ScrollDown => {
+                ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_sub(3);
+            }
+            _ => {}
+        }
+        return;
+    }
     let session = ws.active_session_mut();
     match mouse.kind {
         MouseEventKind::ScrollUp => {

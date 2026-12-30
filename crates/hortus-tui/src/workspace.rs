@@ -5,31 +5,46 @@
 //! Multi-tab workspace state coordinating knowledge navigation, session snapshots,
 //! standalone-to-folder upgrade, quick open, diagram viewer, and live settings.
 
-use crate::i18n::{Key, Lang, format_models_ok, format_test_error, tr};
+use crate::agent_panel::{
+    ActiveBackend, AgentMessage, AgentPanelState, AgentPicker, ApiModelsFetcher, ConfiguredProfile,
+    EffortLevel, LiveApiModelsFetcher, ModelsRefreshOutcome, SlashCmd, apply_api_event,
+    apply_cli_event, build_api_connection, build_cli_session_config, build_model_options,
+    canonical_api_profile_name, cycle_permission_mode, default_api_runtime, default_cli_runtime,
+    is_local_http_endpoint, localized_api_error, localized_runtime_error,
+    merge_configured_profiles, permission_label_key,
+};
+use crate::i18n::{
+    Key, Lang, format_effort_switched, format_model_switched, format_models_ok,
+    format_perm_switched, format_test_error, tr,
+};
 use crate::protocol::{Proto, ProtoArg};
 use crate::session::{DocSession, Mode, SaveError, SourcePos, utf16_to_source_pos};
 use crate::theme::{Palette, THEME_FAMILIES, custom_theme_toml_for_palette, resolve_theme};
-use hortus_agent::ProxyPolicy;
 use hortus_agent::api::{
-    ApiCancellation, ApiConnectionConfig, ApiError, ApiFormat, ApiTimeouts, list_api_models,
+    ApiAgentRuntime, ApiCancellation, ApiConnectionConfig, ApiError, ApiFormat, ApiSessionConfig,
+    ApiTimeouts, list_api_models,
 };
+use hortus_agent::{AgentRuntime, ApprovalDecision, PermissionMode, ProxyPolicy, TurnInput};
 use hortus_config::{
-    API_KEYS_FILE_NAME, ApiAgentProfile, ApiSecretStore, Directories, FileApiSecretStore,
+    API_KEYS_FILE_NAME, API_MODELS_FILE_NAME, ApiAgentProfile, ApiModelsStore, ApiSecretStore,
+    Directories, FileApiModelsStore, FileApiSecretStore, InMemoryApiModelsStore,
     InMemoryApiSecretStore, Store, TuiConfig, TuiConfigPatch,
 };
-use hortus_history::HistoryStore;
 use hortus_history::review::{ChangeKind, ReviewEntry};
 use hortus_history::rollback::RollbackExpectation;
+use hortus_history::{HistoryStore, SessionState};
 use hortus_links::{KnowledgeIndex, LinkResolution};
 use hortus_search::SearchIndex;
 use hortus_vault::{
     FileKind, PLAIN_TEXT_SEARCH_MAX_BYTES, Vault, compare_names, file_kind, is_knowledge_note,
-    note::Format,
+    note::{DiskVersion, Format},
 };
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 pub const NARROW_WIDTH_BREAKPOINT: u16 = 100;
 const MAX_DIFF_PREVIEW_LINES: usize = 6;
@@ -321,22 +336,37 @@ impl ApiConnectionTester for LiveApiConnectionTester {
 pub struct WorkspaceEnv {
     pub dirs: Option<Directories>,
     pub secret_store: Arc<dyn ApiSecretStore>,
+    pub models_store: Arc<dyn ApiModelsStore>,
     pub api_tester: Arc<dyn ApiConnectionTester>,
+    pub models_fetcher: Arc<dyn ApiModelsFetcher>,
+    pub api_runtime: ApiAgentRuntime,
+    pub cli_runtime_factory: Arc<dyn Fn() -> AgentRuntime + Send + Sync>,
     pub create_history_snapshot: bool,
 }
 
 impl WorkspaceEnv {
     pub fn from_env(create_history_snapshot: bool) -> Self {
         let dirs = Directories::resolve_from_env().ok();
-        let secret_store: Arc<dyn ApiSecretStore> = if let Some(d) = &dirs {
-            Arc::new(FileApiSecretStore::new(d.data.join(API_KEYS_FILE_NAME)))
-        } else {
-            Arc::new(InMemoryApiSecretStore::new())
-        };
+        let (secret_store, models_store): (Arc<dyn ApiSecretStore>, Arc<dyn ApiModelsStore>) =
+            if let Some(d) = &dirs {
+                (
+                    Arc::new(FileApiSecretStore::new(d.data.join(API_KEYS_FILE_NAME))),
+                    Arc::new(FileApiModelsStore::new(d.data.join(API_MODELS_FILE_NAME))),
+                )
+            } else {
+                (
+                    Arc::new(InMemoryApiSecretStore::new()),
+                    Arc::new(InMemoryApiModelsStore::new()),
+                )
+            };
         Self {
             dirs,
             secret_store,
+            models_store,
             api_tester: Arc::new(LiveApiConnectionTester),
+            models_fetcher: Arc::new(LiveApiModelsFetcher),
+            api_runtime: default_api_runtime(),
+            cli_runtime_factory: Arc::new(default_cli_runtime),
             create_history_snapshot,
         }
     }
@@ -347,12 +377,42 @@ impl WorkspaceEnv {
         api_tester: Arc<dyn ApiConnectionTester>,
         create_history_snapshot: bool,
     ) -> Self {
+        let models_store: Arc<dyn ApiModelsStore> = Arc::new(FileApiModelsStore::new(
+            dirs.data.join(API_MODELS_FILE_NAME),
+        ));
         Self {
             dirs: Some(dirs),
             secret_store,
+            models_store,
             api_tester,
+            models_fetcher: Arc::new(LiveApiModelsFetcher),
+            api_runtime: default_api_runtime(),
+            cli_runtime_factory: Arc::new(default_cli_runtime),
             create_history_snapshot,
         }
+    }
+
+    pub fn with_models_store(mut self, models_store: Arc<dyn ApiModelsStore>) -> Self {
+        self.models_store = models_store;
+        self
+    }
+
+    pub fn with_models_fetcher(mut self, models_fetcher: Arc<dyn ApiModelsFetcher>) -> Self {
+        self.models_fetcher = models_fetcher;
+        self
+    }
+
+    pub fn with_api_runtime(mut self, api_runtime: ApiAgentRuntime) -> Self {
+        self.api_runtime = api_runtime;
+        self
+    }
+
+    pub fn with_cli_runtime_factory(
+        mut self,
+        factory: Arc<dyn Fn() -> AgentRuntime + Send + Sync>,
+    ) -> Self {
+        self.cli_runtime_factory = factory;
+        self
     }
 }
 
@@ -388,13 +448,18 @@ pub struct Workspace {
     pub quick_open: QuickOpenState,
     pub diagram_viewer: DiagramViewerState,
     pub settings: SettingsState,
+    pub agent: AgentPanelState,
     pub pending_close_tab: Option<usize>,
     pub config_store: Option<Store>,
     pub config_dir: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub secret_store: Arc<dyn ApiSecretStore>,
+    pub models_store: Arc<dyn ApiModelsStore>,
     pub api_tester: Arc<dyn ApiConnectionTester>,
+    pub models_fetcher: Arc<dyn ApiModelsFetcher>,
+    pub api_runtime: ApiAgentRuntime,
+    pub cli_runtime_factory: Arc<dyn Fn() -> AgentRuntime + Send + Sync>,
     pub tui_config: TuiConfig,
     pub cli_mode_override: Option<Mode>,
     pub cli_proto_override: Option<ProtoArg>,
@@ -558,13 +623,18 @@ impl Workspace {
             quick_open: QuickOpenState::default(),
             diagram_viewer: DiagramViewerState::default(),
             settings: SettingsState::default(),
+            agent: AgentPanelState::default(),
             pending_close_tab: None,
             config_store,
             config_dir,
             data_dir,
             cache_dir,
             secret_store: env.secret_store,
+            models_store: env.models_store,
             api_tester: env.api_tester,
+            models_fetcher: env.models_fetcher,
+            api_runtime: env.api_runtime,
+            cli_runtime_factory: env.cli_runtime_factory,
             tui_config,
             cli_mode_override: opts.mode,
             cli_proto_override: opts.proto_arg,
@@ -901,8 +971,10 @@ impl Workspace {
                     match store.save_tui_config(&patch) {
                         Ok(saved) => {
                             self.tui_config = saved;
-                            self.reload_config_and_theme(true);
-                            self.toast = Some(tr(self.lang, Key::StatusReloadedTheme).to_owned());
+                            let warning = self.reload_config_and_theme(true);
+                            self.toast = Some(warning.unwrap_or_else(|| {
+                                tr(self.lang, Key::StatusReloadedTheme).to_owned()
+                            }));
                         }
                         Err(_) => {
                             self.toast =
@@ -916,7 +988,14 @@ impl Workspace {
                         self.palette = resolved.palette;
                         self.pending_raster_clear = true;
                     }
-                    self.toast = Some(tr(self.lang, Key::StatusReloadedTheme).to_owned());
+                    self.toast = Some(
+                        if resolved.warning.is_some() {
+                            tr(self.lang, Key::StatusThemeWarning)
+                        } else {
+                            tr(self.lang, Key::StatusReloadedTheme)
+                        }
+                        .to_owned(),
+                    );
                 }
             }
             _ => {
@@ -984,10 +1063,8 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn reload_config_and_theme(&mut self, prefer_config_over_cli: bool) {
-        let Some(dir) = self.config_dir.as_deref() else {
-            return;
-        };
+    pub fn reload_config_and_theme(&mut self, prefer_config_over_cli: bool) -> Option<String> {
+        let dir = self.config_dir.as_deref()?;
         if let Ok(cfg) = hortus_config::read_tui_config_from_config(dir) {
             self.tui_config = cfg;
         }
@@ -997,6 +1074,9 @@ impl Workspace {
             self.cli_theme_override.as_deref()
         };
         let resolved = resolve_theme(explicit_theme, Some(dir));
+        let warning = resolved
+            .warning
+            .map(|_| tr(self.lang, Key::StatusThemeWarning).to_owned());
         if resolved.palette != self.palette {
             self.palette = resolved.palette;
             self.pending_raster_clear = true;
@@ -1017,6 +1097,7 @@ impl Workspace {
             self.pending_raster_clear = true;
         }
         self.reload_settings_profiles();
+        warning
     }
 
     pub fn update_search_hits(&mut self) {
@@ -1336,18 +1417,51 @@ impl Workspace {
             && let Some(old_path) = rel_before
             && old_path != rel_after
         {
-            for tab in self.tabs.iter_mut() {
-                let matches = matches!(
-                    &tab.kind,
-                    TabKind::VaultNote { rel_path } if rel_path == rel_after
-                );
-                if matches {
-                    tab.kind = TabKind::VaultNote {
-                        rel_path: old_path.to_owned(),
-                    };
-                    tab.display_name = old_path.to_owned();
-                    tab.session
-                        .retarget_folder_file(scanned_root.clone(), files.clone(), old_path);
+            if let Some(old_idx) = self.tabs.iter().position(
+                |tab| matches!(&tab.kind, TabKind::VaultNote { rel_path } if rel_path == old_path),
+            ) {
+                let active_was_after = self.tabs.get(self.active_tab).is_some_and(|tab| {
+                    matches!(&tab.kind, TabKind::VaultNote { rel_path } if rel_path == rel_after)
+                });
+                let mut surviving_old_idx = old_idx;
+                for idx in (0..self.tabs.len()).rev() {
+                    let is_after = matches!(
+                        &self.tabs[idx].kind,
+                        TabKind::VaultNote { rel_path } if rel_path == rel_after
+                    );
+                    if is_after {
+                        self.tabs.remove(idx);
+                        if idx < surviving_old_idx {
+                            surviving_old_idx -= 1;
+                        }
+                        if idx < self.active_tab {
+                            self.active_tab -= 1;
+                        }
+                    }
+                }
+                if active_was_after {
+                    self.active_tab = surviving_old_idx;
+                } else if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
+                    self.active_tab = self.tabs.len() - 1;
+                }
+                self.pending_close_tab = None;
+            } else {
+                for tab in self.tabs.iter_mut() {
+                    let matches = matches!(
+                        &tab.kind,
+                        TabKind::VaultNote { rel_path } if rel_path == rel_after
+                    );
+                    if matches {
+                        tab.kind = TabKind::VaultNote {
+                            rel_path: old_path.to_owned(),
+                        };
+                        tab.display_name = old_path.to_owned();
+                        tab.session.retarget_folder_file(
+                            scanned_root.clone(),
+                            files.clone(),
+                            old_path,
+                        );
+                    }
                 }
             }
         }
@@ -1487,13 +1601,22 @@ impl Workspace {
     }
 
     pub fn open_settings(&mut self, tab: SettingsTab) {
-        self.reload_settings_profiles();
         self.settings.open = true;
         self.settings.tab = tab;
         self.settings.selected_row = 0;
         self.settings.editing_field = None;
         self.settings.feedback = None;
-        self.load_active_profile_drafts();
+        self.reload_settings_profiles();
+    }
+
+    pub fn switch_settings_tab(&mut self, tab: SettingsTab) {
+        self.settings.tab = tab;
+        self.settings.selected_row = 0;
+        self.settings.editing_field = None;
+        self.settings.feedback = None;
+        if self.settings.open && tab == SettingsTab::Agent {
+            self.load_active_profile_drafts();
+        }
     }
 
     pub fn reload_settings_profiles(&mut self) {
@@ -1502,12 +1625,14 @@ impl Workspace {
             .as_ref()
             .and_then(|s| s.api_agent_profiles().ok())
             .unwrap_or_default();
-        let saved_cli = self
+        let editable = self
             .config_store
             .as_ref()
-            .and_then(|s| s.editable_config().ok())
-            .map(|c| c.agent_profiles)
-            .unwrap_or_default();
+            .and_then(|s| s.editable_config().ok());
+        let saved_default = editable
+            .as_ref()
+            .and_then(|c| c.agent_default_profile.clone());
+        let saved_cli = editable.map(|c| c.agent_profiles).unwrap_or_default();
 
         let mut profiles = Vec::new();
         let anthropic_saved = saved_api.iter().find(|p| p.id == "anthropic");
@@ -1538,7 +1663,7 @@ impl Workspace {
                     .unwrap_or_else(|| "gpt-5.2".into()),
             },
         });
-        for extra in saved_api {
+        for extra in &saved_api {
             if extra.id == "anthropic" || extra.id == "openai" {
                 continue;
             }
@@ -1548,21 +1673,21 @@ impl Workspace {
                 ApiFormat::OpenAi
             };
             profiles.push(SettingsAgentProfile {
-                id: extra.id,
-                name: extra.name,
+                id: extra.id.clone(),
+                name: extra.name.clone(),
                 kind: SettingsProfileKind::Api {
                     format: fmt,
-                    base_url: extra.base_url,
-                    model: extra.model,
+                    base_url: extra.base_url.clone(),
+                    model: extra.model.clone(),
                 },
             });
         }
-        for cli in saved_cli {
+        for cli in &saved_cli {
             profiles.push(SettingsAgentProfile {
-                id: cli.id,
-                name: cli.name,
+                id: cli.id.clone(),
+                name: cli.name.clone(),
                 kind: SettingsProfileKind::Cli {
-                    command: cli.command,
+                    command: cli.command.clone(),
                 },
             });
         }
@@ -1570,7 +1695,11 @@ impl Workspace {
         if self.settings.active_profile_idx >= self.settings.profiles.len() {
             self.settings.active_profile_idx = 0;
         }
-        self.load_active_profile_drafts();
+        // Only read secrets lazily when the Settings -> Agent tab is actively open.
+        if self.settings.open && self.settings.tab == SettingsTab::Agent {
+            self.load_active_profile_drafts();
+        }
+        self.refresh_agent_catalog_from(saved_api, saved_cli, saved_default);
     }
 
     pub fn load_active_profile_drafts(&mut self) {
@@ -1714,11 +1843,7 @@ impl Workspace {
             ApiFormat::Anthropic => "anthropic",
             ApiFormat::OpenAi => "openai",
         };
-        let canonical_name = hortus_config::API_PROVIDER_PRESETS
-            .iter()
-            .find(|preset| preset.id == profile.id)
-            .map(|preset| preset.display_name.to_owned())
-            .unwrap_or_else(|| profile.name.clone());
+        let canonical_name = canonical_api_profile_name(&profile.id, &profile.name);
         let api_profile = ApiAgentProfile {
             id: profile.id.clone(),
             name: canonical_name,
@@ -1863,6 +1988,852 @@ impl Workspace {
     pub fn default_note_mode(&self) -> Mode {
         effective_mode(self.cli_mode_override, &self.tui_config, self.is_folder())
     }
+
+    // ========================================================================
+    // Dual-pool Agent Panel Controller
+    // ========================================================================
+
+    fn refresh_agent_catalog_from(
+        &mut self,
+        saved_api: Vec<ApiAgentProfile>,
+        saved_cli: Vec<hortus_config::AgentProfile>,
+        saved_default: Option<String>,
+    ) {
+        let had_selection = self
+            .agent
+            .profiles
+            .iter()
+            .any(|p| p.id() == self.agent.selected_profile_id);
+        let profiles = merge_configured_profiles(saved_api, saved_cli);
+        let cached = self
+            .models_store
+            .read_all()
+            .unwrap_or_else(|_| BTreeMap::new());
+        let options = build_model_options(&profiles, &cached, &self.agent.cli_controls);
+
+        let keep_existing = had_selection
+            && profiles
+                .iter()
+                .any(|p| p.id() == self.agent.selected_profile_id);
+        if !keep_existing {
+            let chosen = saved_default
+                .as_deref()
+                .and_then(|id| profiles.iter().find(|p| p.id() == id))
+                .or_else(|| profiles.first());
+            if let Some(profile) = chosen {
+                self.agent.selected_profile_id = profile.id().to_owned();
+                match profile {
+                    ConfiguredProfile::Api(api) => {
+                        self.agent.selected_model_id = api.model.clone();
+                        self.agent.effort =
+                            EffortLevel::from_option(api.reasoning_effort.as_deref());
+                    }
+                    ConfiguredProfile::Cli(_) => {
+                        self.agent.selected_model_id.clear();
+                    }
+                }
+            }
+        } else if let Some(ConfiguredProfile::Api(api)) = profiles
+            .iter()
+            .find(|p| p.id() == self.agent.selected_profile_id)
+        {
+            let valid_model = options
+                .iter()
+                .any(|o| o.profile_id == api.id && o.model_id == self.agent.selected_model_id);
+            if !valid_model {
+                self.agent.selected_model_id = api.model.clone();
+            }
+        }
+        self.agent.profiles = profiles;
+        self.agent.model_options = options;
+    }
+
+    pub fn reload_agent_catalog(&mut self) {
+        let saved_api = self
+            .config_store
+            .as_ref()
+            .and_then(|s| s.api_agent_profiles().ok())
+            .unwrap_or_default();
+        let editable = self
+            .config_store
+            .as_ref()
+            .and_then(|s| s.editable_config().ok());
+        let saved_default = editable
+            .as_ref()
+            .and_then(|c| c.agent_default_profile.clone());
+        let saved_cli = editable.map(|c| c.agent_profiles).unwrap_or_default();
+        self.refresh_agent_catalog_from(saved_api, saved_cli, saved_default);
+    }
+
+    fn rebuild_agent_model_options(&mut self) {
+        let cached = self
+            .models_store
+            .read_all()
+            .unwrap_or_else(|_| BTreeMap::new());
+        self.agent.model_options =
+            build_model_options(&self.agent.profiles, &cached, &self.agent.cli_controls);
+    }
+
+    pub fn ensure_usable_history_snapshot(&mut self) -> Option<String> {
+        let root = self.folder_root().map(Path::to_path_buf)?;
+        let store = self.history_store.as_ref()?;
+        if let Some(sid) = self.history_session_id.clone()
+            && let Ok(rec) = store.record(&sid)
+            && rec.state.usable()
+        {
+            return Some(sid);
+        }
+        if let Some(cfg) = self.config_store.as_ref()
+            && cfg.validate_vault(&root).is_err()
+        {
+            self.history_note = Some(Key::StatusHistorySkippedVault);
+            return None;
+        }
+        let canonical = fs::canonicalize(&root).ok()?;
+        match store.begin(&canonical, None) {
+            Ok(rec) => {
+                self.history_session_id = Some(rec.id.clone());
+                self.history_note = None;
+                Some(rec.id)
+            }
+            Err(_) => {
+                self.history_note = Some(Key::StatusSnapshotUnavailable);
+                None
+            }
+        }
+    }
+
+    fn finish_history_turn_if_running(&mut self) {
+        if !self.agent.history_turn_running {
+            return;
+        }
+        self.agent.history_turn_running = false;
+        if let (Some(store), Some(sid)) = (
+            self.history_store.as_ref(),
+            self.history_session_id.as_deref(),
+        ) {
+            let secret = match &self.agent.backend {
+                Some(ActiveBackend::Api { secret_key, .. }) => secret_key.as_str(),
+                _ => "",
+            };
+            let json = self.agent.transcript_json(secret);
+            let _ = store.save_transcript_bounded(sid, &json);
+            let _ = store.finish(sid, SessionState::Exited, Some(0));
+        }
+    }
+
+    pub fn send_agent_message(&mut self, raw_text: String) -> bool {
+        let text = raw_text.trim().to_owned();
+        if text.is_empty() {
+            return false;
+        }
+        if self.agent.active_turn.is_some() {
+            self.toast = Some(tr(self.lang, Key::AgentErrTurnBusy).to_owned());
+            return false;
+        }
+        let Some(root) = self.folder_root().map(Path::to_path_buf) else {
+            return false;
+        };
+
+        // Snapshot gate BEFORE reading secrets or launching any session/request.
+        let Some(session_id) = self.ensure_usable_history_snapshot() else {
+            let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
+            self.agent
+                .messages
+                .push(AgentMessage::notice(msg.clone(), false));
+            self.toast = Some(msg);
+            self.agent.scroll_from_bottom = 0;
+            return false;
+        };
+
+        let Some(profile) = self.agent.active_profile().cloned() else {
+            let msg = tr(self.lang, Key::AgentNoProfile).to_owned();
+            self.agent
+                .messages
+                .push(AgentMessage::notice(msg.clone(), true));
+            self.toast = Some(msg);
+            return false;
+        };
+
+        // Close existing backend if switching profiles.
+        if self
+            .agent
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.profile_id() != profile.id())
+            && let Some(old) = self.agent.backend.take()
+        {
+            old.close();
+            self.finish_history_turn_if_running();
+        }
+
+        match profile {
+            ConfiguredProfile::Api(api) => {
+                let model = if !self.agent.selected_model_id.trim().is_empty() {
+                    self.agent.selected_model_id.trim().to_owned()
+                } else {
+                    api.model.clone()
+                };
+                if self.agent.backend.is_none() {
+                    // Lazy secret read only when starting an actual API conversation.
+                    let key_opt = self.secret_store.read_key(&api.id).ok().flatten();
+                    let is_local = is_local_http_endpoint(&api.base_url);
+                    let api_key = match key_opt.filter(|k| !k.trim().is_empty()) {
+                        Some(k) => k,
+                        None if is_local => String::new(),
+                        None => {
+                            let notice = tr(self.lang, Key::AgentMissingApiKey).to_owned();
+                            self.agent
+                                .messages
+                                .push(AgentMessage::notice(notice.clone(), true));
+                            self.toast = Some(notice);
+                            self.agent.scroll_from_bottom = 0;
+                            return false;
+                        }
+                    };
+                    let conn = build_api_connection(&api, api_key.clone());
+                    let initial_messages = self.agent.build_api_history();
+                    let cfg = ApiSessionConfig {
+                        connection: conn,
+                        vault_root: root,
+                        model: model.clone(),
+                        reasoning_effort: self.agent.effort.as_api_str().map(str::to_owned),
+                        temperature: api.temperature,
+                        max_tokens: api.max_tokens,
+                        max_steps: api.max_steps,
+                        permission_mode: self.agent.permission_mode,
+                        initial_messages,
+                    };
+                    match self.api_runtime.start(cfg) {
+                        Ok(handle) => {
+                            self.agent.backend = Some(ActiveBackend::Api {
+                                profile_id: api.id.clone(),
+                                secret_key: api_key,
+                                handle,
+                            });
+                        }
+                        Err(err) => {
+                            let msg = localized_api_error(self.lang, err).to_owned();
+                            self.agent.messages.push(AgentMessage::notice(
+                                msg.clone(),
+                                err == ApiError::AuthRequired,
+                            ));
+                            self.toast = Some(msg);
+                            return false;
+                        }
+                    }
+                } else if let Some(ActiveBackend::Api { handle, .. }) = self.agent.backend.as_ref()
+                {
+                    let _ = handle.set_model(model.clone());
+                    let _ = handle
+                        .set_reasoning_effort(self.agent.effort.as_api_str().map(str::to_owned));
+                    let _ = handle.set_permission_mode(self.agent.permission_mode);
+                }
+
+                // Transition snapshot to Running before issuing the turn.
+                if let Some(store) = self.history_store.as_ref() {
+                    if store.resume_session(&session_id).is_err() {
+                        let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
+                        self.agent
+                            .messages
+                            .push(AgentMessage::notice(msg.clone(), false));
+                        self.toast = Some(msg);
+                        return false;
+                    }
+                    self.agent.history_turn_running = true;
+                }
+
+                let send_res = match self.agent.backend.as_ref() {
+                    Some(ActiveBackend::Api { handle, .. }) => {
+                        handle.send_turn(TurnInput { text: text.clone() })
+                    }
+                    _ => return false,
+                };
+                match send_res {
+                    Ok(turn_id) => {
+                        self.agent.draft.clear();
+                        self.agent.picker = None;
+                        self.agent.messages.push(AgentMessage::user(text));
+                        let short = self.agent.current_model_short();
+                        self.agent.messages.push(AgentMessage::assistant(
+                            short,
+                            self.agent.effort,
+                            Some(turn_id.0),
+                        ));
+                        self.agent.active_turn = Some(turn_id);
+                        self.agent.scroll_from_bottom = 0;
+                        true
+                    }
+                    Err(err) => {
+                        self.finish_history_turn_if_running();
+                        let msg = localized_api_error(self.lang, err).to_owned();
+                        self.agent
+                            .messages
+                            .push(AgentMessage::notice(msg.clone(), false));
+                        self.toast = Some(msg);
+                        false
+                    }
+                }
+            }
+            ConfiguredProfile::Cli(cli) => {
+                if self.agent.backend.is_none() {
+                    let runtime = (self.cli_runtime_factory)();
+                    let mut cfg = build_cli_session_config(&cli, root);
+                    cfg.permission_mode = self.agent.permission_mode;
+                    match runtime.start(cfg) {
+                        Ok(handle) => {
+                            let controls = handle.controls();
+                            self.agent
+                                .cli_controls
+                                .insert(cli.id.clone(), controls.clone());
+                            self.agent.backend = Some(ActiveBackend::Cli {
+                                profile_id: cli.id.clone(),
+                                handle,
+                                controls,
+                            });
+                            self.rebuild_agent_model_options();
+                        }
+                        Err(err) => {
+                            let msg = localized_runtime_error(self.lang, &err).to_owned();
+                            self.agent
+                                .messages
+                                .push(AgentMessage::notice(msg.clone(), false));
+                            self.toast = Some(msg);
+                            return false;
+                        }
+                    }
+                } else if let Some(ActiveBackend::Cli { handle, .. }) = self.agent.backend.as_ref()
+                {
+                    let _ = handle.set_permission_mode(self.agent.permission_mode);
+                }
+
+                if let Some(store) = self.history_store.as_ref() {
+                    if store.resume_session(&session_id).is_err() {
+                        let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
+                        self.agent
+                            .messages
+                            .push(AgentMessage::notice(msg.clone(), false));
+                        self.toast = Some(msg);
+                        return false;
+                    }
+                    self.agent.history_turn_running = true;
+                }
+
+                let send_res = match self.agent.backend.as_ref() {
+                    Some(ActiveBackend::Cli { handle, .. }) => {
+                        handle.submit(TurnInput { text: text.clone() })
+                    }
+                    _ => return false,
+                };
+                match send_res {
+                    Ok(turn_id) => {
+                        self.agent.draft.clear();
+                        self.agent.picker = None;
+                        self.agent.messages.push(AgentMessage::user(text));
+                        let short = self.agent.current_model_short();
+                        self.agent.messages.push(AgentMessage::assistant(
+                            short,
+                            self.agent.effort,
+                            Some(turn_id.0),
+                        ));
+                        self.agent.active_turn = Some(turn_id);
+                        self.agent.scroll_from_bottom = 0;
+                        true
+                    }
+                    Err(err) => {
+                        self.finish_history_turn_if_running();
+                        let msg = localized_runtime_error(self.lang, &err).to_owned();
+                        self.agent
+                            .messages
+                            .push(AgentMessage::notice(msg.clone(), false));
+                        self.toast = Some(msg);
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-blockingly drains streaming events from the active Agent backend and any
+    /// in-flight model catalog refresh. Returns `true` when UI state changed.
+    pub fn poll_agent_events(&mut self) -> bool {
+        let mut changed = false;
+        let mut need_fs_sync = false;
+        let mut turn_finished = false;
+        let mut controls_updated = false;
+        let mut backend_exited = false;
+
+        let mut api_events = Vec::new();
+        let mut cli_events = Vec::new();
+        match self.agent.backend.as_ref() {
+            Some(ActiveBackend::Api { handle, .. }) => {
+                while let Some(ev) = handle.poll_event(Duration::ZERO) {
+                    api_events.push(ev);
+                }
+            }
+            Some(ActiveBackend::Cli { handle, .. }) => {
+                while let Ok(ev) = handle.events().try_recv() {
+                    cli_events.push(ev);
+                }
+            }
+            None => {}
+        }
+
+        for ev in api_events {
+            if matches!(ev, hortus_agent::api::ApiAgentEvent::Exited) {
+                backend_exited = true;
+            }
+            let (fs_c, done) = apply_api_event(&mut self.agent, ev, self.lang);
+            need_fs_sync |= fs_c;
+            turn_finished |= done;
+            changed = true;
+        }
+        for ev in cli_events {
+            if matches!(ev, hortus_agent::AgentEvent::Exited(_)) {
+                backend_exited = true;
+            }
+            let (fs_c, done, ctrl_c) = apply_cli_event(&mut self.agent, ev, self.lang);
+            need_fs_sync |= fs_c;
+            turn_finished |= done;
+            controls_updated |= ctrl_c;
+            changed = true;
+        }
+
+        if controls_updated {
+            self.rebuild_agent_model_options();
+        }
+        if backend_exited && let Some(old) = self.agent.backend.take() {
+            old.close();
+        }
+        if need_fs_sync && self.is_folder() {
+            self.sync_after_agent_fs_change();
+        }
+        if turn_finished {
+            self.finish_history_turn_if_running();
+        }
+
+        // Poll background model refresh channel.
+        let outcome = self
+            .agent
+            .refresh_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(outcome) = outcome {
+            self.agent.refresh_rx = None;
+            self.agent.refreshing_models = false;
+            changed = true;
+            match outcome.result {
+                Ok(models) => {
+                    if self
+                        .models_store
+                        .save_models(&outcome.profile_id, models)
+                        .is_err()
+                    {
+                        self.toast =
+                            Some(tr(self.lang, Key::AgentStatusModelsCacheFailed).to_owned());
+                    } else {
+                        self.agent.models_refreshed = true;
+                        self.toast = Some(tr(self.lang, Key::AgentPickerRefreshed).to_owned());
+                    }
+                    self.rebuild_agent_model_options();
+                }
+                Err(_) => {
+                    self.toast = Some(tr(self.lang, Key::AgentErrRefreshFailed).to_owned());
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn cancel_agent_turn(&mut self) -> bool {
+        let Some(turn) = self.agent.active_turn else {
+            return false;
+        };
+        let res = match self.agent.backend.as_ref() {
+            Some(ActiveBackend::Api { handle, .. }) => handle.cancel_turn(turn).is_ok(),
+            Some(ActiveBackend::Cli { handle, .. }) => handle.cancel(turn).is_ok(),
+            None => false,
+        };
+        if !res {
+            self.agent.active_turn = None;
+            self.agent.pending_approval = None;
+            self.finish_history_turn_if_running();
+        }
+        true
+    }
+
+    pub fn resolve_agent_approval(&mut self, decision: ApprovalDecision) -> bool {
+        let Some(approval) = self.agent.pending_approval.clone() else {
+            return false;
+        };
+        let ok = match self.agent.backend.as_ref() {
+            Some(ActiveBackend::Api { handle, .. }) => {
+                handle.resolve_approval(approval.id, decision).is_ok()
+            }
+            Some(ActiveBackend::Cli { handle, .. }) => handle.decide(approval.id, decision).is_ok(),
+            None => false,
+        };
+        self.agent.pending_approval = None;
+        ok
+    }
+
+    pub fn toggle_agent_picker(&mut self, picker: AgentPicker) {
+        if self.agent.picker == Some(picker) {
+            self.agent.picker = None;
+        } else {
+            self.agent.picker = Some(picker);
+            self.agent.picker_selected = match picker {
+                AgentPicker::Model => self
+                    .agent
+                    .model_options
+                    .iter()
+                    .position(|o| {
+                        o.profile_id == self.agent.selected_profile_id
+                            && o.model_id == self.agent.selected_model_id
+                    })
+                    .unwrap_or(0),
+                AgentPicker::Effort => EffortLevel::ALL
+                    .iter()
+                    .position(|&l| l == self.agent.effort)
+                    .unwrap_or(0),
+                AgentPicker::Slash => 0,
+            };
+        }
+    }
+
+    pub fn select_agent_model_option(&mut self, idx: usize) -> bool {
+        let Some(opt) = self.agent.model_options.get(idx).cloned() else {
+            return false;
+        };
+        let prev_profile = self.agent.selected_profile_id.clone();
+        self.agent.selected_profile_id = opt.profile_id.clone();
+        self.agent.selected_model_id = opt.model_id.clone();
+        self.agent.picker = None;
+
+        if prev_profile != opt.profile_id {
+            if let Some(old) = self.agent.backend.take() {
+                old.close();
+                self.finish_history_turn_if_running();
+            }
+        } else if !opt.model_id.is_empty() {
+            match self.agent.backend.as_ref() {
+                Some(ActiveBackend::Api { handle, .. }) => {
+                    let _ = handle.set_model(opt.model_id.clone());
+                }
+                Some(ActiveBackend::Cli { handle, .. }) => {
+                    let _ = handle.set_model(opt.model_id.clone());
+                }
+                None => {}
+            }
+        }
+
+        if !opt.is_cli {
+            self.persist_active_api_model_and_effort();
+        }
+        self.toast = Some(format_model_switched(self.lang, &opt.display_full));
+        true
+    }
+
+    pub fn set_agent_effort(&mut self, effort: EffortLevel) -> bool {
+        if !self.agent.supports_effort() {
+            return false;
+        }
+        self.agent.effort = effort;
+        self.agent.picker = None;
+
+        match self.agent.backend.as_ref() {
+            Some(ActiveBackend::Api { handle, .. }) => {
+                let _ = handle.set_reasoning_effort(effort.as_api_str().map(str::to_owned));
+            }
+            Some(ActiveBackend::Cli {
+                handle, controls, ..
+            }) => {
+                if let Some(level_id) = match_cli_thought_level(controls, effort) {
+                    let _ = handle.set_thought_level(level_id);
+                }
+            }
+            None => {}
+        }
+
+        if self.agent.active_profile().is_some_and(|p| !p.is_cli()) {
+            self.persist_active_api_model_and_effort();
+        }
+        let lbl = tr(self.lang, effort.label_key());
+        self.toast = Some(format_effort_switched(self.lang, lbl));
+        true
+    }
+
+    pub fn cycle_agent_effort(&mut self) -> bool {
+        let next = self.agent.effort.cycle_next();
+        self.set_agent_effort(next)
+    }
+
+    pub fn set_agent_permission_mode(&mut self, mode: PermissionMode) {
+        self.agent.permission_mode = mode;
+        if mode == PermissionMode::ReadOnly
+            && let Some(approval) = self.agent.pending_approval.take()
+            && let Some(ActiveBackend::Cli { handle, .. }) = self.agent.backend.as_ref()
+        {
+            let _ = handle.decide(approval.id, ApprovalDecision::Deny);
+        }
+        match self.agent.backend.as_ref() {
+            Some(ActiveBackend::Api { handle, .. }) => {
+                let _ = handle.set_permission_mode(mode);
+            }
+            Some(ActiveBackend::Cli { handle, .. }) => {
+                let _ = handle.set_permission_mode(mode);
+            }
+            None => {}
+        }
+        let lbl = tr(self.lang, permission_label_key(mode));
+        self.toast = Some(format_perm_switched(self.lang, lbl));
+    }
+
+    pub fn cycle_agent_permission_mode(&mut self) -> PermissionMode {
+        let next = cycle_permission_mode(self.agent.permission_mode);
+        self.set_agent_permission_mode(next);
+        next
+    }
+
+    pub fn refresh_agent_models(&mut self) -> bool {
+        if self.agent.refreshing_models {
+            return false;
+        }
+        let target_api = match self.agent.active_profile() {
+            Some(ConfiguredProfile::Api(api)) => Some(api.clone()),
+            _ => self.agent.profiles.iter().find_map(|p| match p {
+                ConfiguredProfile::Api(api) => Some(api.clone()),
+                ConfiguredProfile::Cli(_) => None,
+            }),
+        };
+        let Some(api) = target_api else {
+            return false;
+        };
+        // Lazy secret read only when explicitly refreshing models.
+        let key_opt = self.secret_store.read_key(&api.id).ok().flatten();
+        let is_local = is_local_http_endpoint(&api.base_url);
+        let api_key = match key_opt.filter(|k| !k.trim().is_empty()) {
+            Some(k) => k,
+            None if is_local => String::new(),
+            None => {
+                self.toast = Some(tr(self.lang, Key::AgentMissingApiKey).to_owned());
+                return false;
+            }
+        };
+        let conn = build_api_connection(&api, api_key);
+        let fetcher = Arc::clone(&self.models_fetcher);
+        let profile_id = api.id.clone();
+        let (tx, rx) = mpsc::channel();
+        self.agent.refreshing_models = true;
+        self.agent.refresh_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("hortus-tui-models".into())
+            .spawn(move || {
+                let cancel = ApiCancellation::new();
+                let result = fetcher.fetch_models(conn, cancel);
+                let _ = tx.send(ModelsRefreshOutcome { profile_id, result });
+            })
+            .ok();
+        true
+    }
+
+    pub fn execute_agent_slash_command(&mut self, input: &str) -> bool {
+        let trimmed = input.trim();
+        let mut parts = trimmed.split_whitespace();
+        let Some(cmd) = parts.next() else {
+            return false;
+        };
+        let arg = parts.next().map(str::to_ascii_lowercase);
+        self.agent.draft.clear();
+        self.agent.picker = None;
+        match cmd.to_ascii_lowercase().as_str() {
+            "/model" => {
+                self.toggle_agent_picker(AgentPicker::Model);
+                true
+            }
+            "/think" | "/effort" => {
+                match arg.as_deref() {
+                    Some(a) if a == "default" || a == tr(Lang::Zh, Key::AgentEffortDefault) => {
+                        self.set_agent_effort(EffortLevel::Default);
+                    }
+                    Some(a) if a == "low" || a == tr(Lang::Zh, Key::AgentEffortLow) => {
+                        self.set_agent_effort(EffortLevel::Low);
+                    }
+                    Some(a) if a == "medium" || a == tr(Lang::Zh, Key::AgentEffortMedium) => {
+                        self.set_agent_effort(EffortLevel::Medium);
+                    }
+                    Some(a) if a == "high" || a == tr(Lang::Zh, Key::AgentEffortHigh) => {
+                        self.set_agent_effort(EffortLevel::High);
+                    }
+                    _ => self.toggle_agent_picker(AgentPicker::Effort),
+                }
+                true
+            }
+            "/mode" => {
+                match arg.as_deref() {
+                    Some(a)
+                        if matches!(a, "ask" | "interactive")
+                            || a == tr(Lang::Zh, Key::AgentPermAsk) =>
+                    {
+                        self.set_agent_permission_mode(PermissionMode::Interactive);
+                    }
+                    Some(a)
+                        if matches!(a, "readonly" | "read-only" | "read")
+                            || a == tr(Lang::Zh, Key::AgentPermReadOnly) =>
+                    {
+                        self.set_agent_permission_mode(PermissionMode::ReadOnly);
+                    }
+                    Some(a) if a == "auto" || a == tr(Lang::Zh, Key::AgentPermAuto) => {
+                        self.set_agent_permission_mode(PermissionMode::AutoApprove);
+                    }
+                    _ => {
+                        self.cycle_agent_permission_mode();
+                    }
+                }
+                true
+            }
+            "/clear" => {
+                self.clear_agent_conversation();
+                true
+            }
+            "/settings" => {
+                self.open_settings(SettingsTab::Agent);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn execute_agent_slash_spec(&mut self, cmd: SlashCmd) {
+        self.agent.draft.clear();
+        self.agent.picker = None;
+        match cmd {
+            SlashCmd::Model => self.toggle_agent_picker(AgentPicker::Model),
+            SlashCmd::Think => self.toggle_agent_picker(AgentPicker::Effort),
+            SlashCmd::Mode => {
+                self.cycle_agent_permission_mode();
+            }
+            SlashCmd::Clear => self.clear_agent_conversation(),
+            SlashCmd::Settings => self.open_settings(SettingsTab::Agent),
+        }
+    }
+
+    pub fn clear_agent_conversation(&mut self) {
+        self.finish_history_turn_if_running();
+        self.agent.clear_conversation();
+        self.toast = Some(tr(self.lang, Key::AgentStatusCleared).to_owned());
+    }
+
+    fn persist_active_api_model_and_effort(&mut self) {
+        let Some(store) = self.config_store.as_ref() else {
+            return;
+        };
+        let Some(ConfiguredProfile::Api(api)) = self.agent.active_profile().cloned() else {
+            return;
+        };
+        let model = if self.agent.selected_model_id.trim().is_empty() {
+            api.model.clone()
+        } else {
+            self.agent.selected_model_id.trim().to_owned()
+        };
+        let updated = ApiAgentProfile {
+            id: api.id.clone(),
+            name: canonical_api_profile_name(&api.id, &api.name),
+            format: api.format.clone(),
+            base_url: api.base_url.clone(),
+            model: model.clone(),
+            proxy: api.proxy.clone(),
+            reasoning_effort: self.agent.effort.as_api_str().map(str::to_owned),
+            temperature: api.temperature,
+            max_tokens: api.max_tokens,
+            max_steps: api.max_steps,
+        };
+        if store
+            .update_api_agent_profile_model_and_effort(&updated)
+            .is_ok()
+            && let Some(ConfiguredProfile::Api(slot)) =
+                self.agent.profiles.iter_mut().find(|p| p.id() == api.id)
+        {
+            slot.model = model;
+            slot.reasoning_effort = updated.reasoning_effort;
+        }
+    }
+
+    pub fn sync_after_agent_fs_change(&mut self) {
+        let Some(root) = self.folder_root().map(Path::to_path_buf) else {
+            return;
+        };
+        let Ok((scanned_root, files, search_index, knowledge_index)) = scan_folder_and_index(&root)
+        else {
+            return;
+        };
+        if let WorkspaceScope::Folder {
+            root: scope_root,
+            files: scope_files,
+        } = &mut self.scope
+        {
+            *scope_root = scanned_root.clone();
+            *scope_files = files.clone();
+        }
+        self.search_index = search_index;
+        self.knowledge_index = knowledge_index;
+
+        let mut dirty_disk_updated = false;
+        for tab in self.tabs.iter_mut() {
+            let TabKind::VaultNote { rel_path } = &tab.kind else {
+                continue;
+            };
+            let rel_path = rel_path.clone();
+            if rel_path.is_empty() {
+                continue;
+            }
+            tab.session
+                .retarget_folder_file(scanned_root.clone(), files.clone(), &rel_path);
+            let full = scanned_root.join(&rel_path);
+            let Ok(bytes) = fs::read(&full) else {
+                continue;
+            };
+            let disk = DiskVersion::new(bytes);
+            let disk_changed = tab
+                .session
+                .baseline
+                .as_ref()
+                .is_none_or(|b| !b.matches(&disk));
+            if disk_changed {
+                if tab.session.dirty {
+                    dirty_disk_updated = true;
+                } else {
+                    let _ = tab.session.reload_from_disk();
+                }
+            }
+        }
+        self.refresh_changes();
+        self.rebuild_quick_open_entries();
+        if dirty_disk_updated {
+            self.toast = Some(tr(self.lang, Key::AgentStatusDiskUpdatedDirty).to_owned());
+        }
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if let Some(backend) = self.agent.backend.take() {
+            backend.close();
+        }
+        self.finish_history_turn_if_running();
+    }
+}
+
+fn match_cli_thought_level(
+    controls: &hortus_agent::SessionControls,
+    effort: EffortLevel,
+) -> Option<String> {
+    let target = effort.as_api_str()?;
+    controls
+        .thought_levels
+        .iter()
+        .find(|lvl| lvl.id.eq_ignore_ascii_case(target) || lvl.name.eq_ignore_ascii_case(target))
+        .map(|lvl| lvl.id.clone())
 }
 
 fn effective_mode(cli: Option<Mode>, tui_cfg: &TuiConfig, is_folder: bool) -> Mode {
