@@ -491,5 +491,70 @@ mod tests {}
             self.assertEqual(len(cn_helper), 1, report["violations"])
 
 
+    def test_cfg_test_external_submodule_excluded_but_production_submodule_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            doc_dir = root / "crates/hortus-tui/src/doc"
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            (doc_dir / "mod.rs").write_text(
+                "mod layout;\npub mod prod;\n#[cfg(test)]\nmod tests;\n"
+                '#[cfg(test)]\n#[path = "spec_tests.rs"]\nmod spec;\n',
+                encoding="utf-8",
+            )
+            (doc_dir / "layout.rs").write_text(
+                'pub fn layout() -> &\'static str { "layout" }\n', encoding="utf-8"
+            )
+            (doc_dir / "tests.rs").write_text(
+                '// 外部测试子模块中的中文样本\nconst SAMPLE: &str = "**加粗重点** 与 [[目标文档]]";\n',
+                encoding="utf-8",
+            )
+            (doc_dir / "spec_tests.rs").write_text(
+                '// 路径属性测试模块中的中文样本\nconst SAMPLE: &str = "测试中的中文";\n',
+                encoding="utf-8",
+            )
+            (doc_dir / "prod.rs").write_text(
+                'pub fn bad() { let _ = "硬编码生产中文"; }\n', encoding="utf-8"
+            )
+
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            hits = [
+                v
+                for v in report["violations"]
+                if v["rule"] == "hardcoded_cn_ui_string"
+            ]
+            self.assertEqual(
+                {v["file"] for v in hits},
+                {"crates/hortus-tui/src/doc/prod.rs"},
+                report["violations"],
+            )
+            self.assertEqual(len(hits), 1)
+
+    def test_production_module_named_tests_is_still_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            lib_dir = root / "crates/hortus-tui/src/lib"
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            (lib_dir / "mod.rs").write_text("mod tests;\n", encoding="utf-8")
+            (lib_dir / "tests.rs").write_text(
+                'pub fn bad() { let _ = "生产模块中文"; }\n', encoding="utf-8"
+            )
+
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            hits = [
+                v
+                for v in report["violations"]
+                if v["rule"] == "hardcoded_cn_ui_string"
+            ]
+            self.assertEqual(
+                {v["file"] for v in hits},
+                {"crates/hortus-tui/src/lib/tests.rs"},
+                report["violations"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

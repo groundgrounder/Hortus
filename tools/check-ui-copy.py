@@ -194,6 +194,113 @@ def strip_rust_cfg_test_blocks(text: str) -> str:
         out.append(text[i])
         i += 1
     return "".join(out)
+RUST_MOD_DECL_RE = re.compile(
+    r"(?P<attrs>(?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*)"
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*;"
+)
+RUST_CFG_TEST_ATTR_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+RUST_PATH_ATTR_RE = re.compile(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]')
+
+
+def strip_rust_comments(text: str) -> str:
+    """Remove Rust line/block comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            j = text.find("\n", i)
+            i = n if j == -1 else j
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif text.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            out.append(" ")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def rust_module_declarations(path: Path) -> list[tuple[str, bool, str | None]]:
+    """Return (module_name, is_cfg_test, optional #[path]) for `mod name;` declarations."""
+    text = strip_rust_comments(path.read_text(encoding="utf-8", errors="ignore"))
+    declarations: list[tuple[str, bool, str | None]] = []
+    for match in RUST_MOD_DECL_RE.finditer(text):
+        attrs = match.group("attrs")
+        path_match = RUST_PATH_ATTR_RE.search(attrs)
+        declarations.append(
+            (
+                match.group("name"),
+                bool(RUST_CFG_TEST_ATTR_RE.search(attrs)),
+                path_match.group(1) if path_match else None,
+            )
+        )
+    return declarations
+
+
+def rust_module_child_files(
+    parent: Path, name: str, path_attr: str | None
+) -> list[Path]:
+    if path_attr:
+        return [(parent.parent / path_attr).resolve()]
+    if parent.name in ("mod.rs", "lib.rs", "main.rs"):
+        base = parent.parent
+    else:
+        base = parent.parent / parent.stem
+    return [(base / f"{name}.rs").resolve(), (base / name / "mod.rs").resolve()]
+
+
+def collect_rust_production_files(src_root: Path) -> list[Path]:
+    """Collect Rust files under `src_root`, excluding modules mounted only by `#[cfg(test)]`."""
+    files = sorted(src_root.rglob("*.rs"))
+    known = {f.resolve() for f in files}
+    incoming: dict[Path, list[tuple[Path, bool]]] = {}
+    for f in files:
+        parent = f.resolve()
+        for name, is_test, path_attr in rust_module_declarations(f):
+            for child in rust_module_child_files(f, name, path_attr):
+                if child in known:
+                    incoming.setdefault(child, []).append((parent, is_test))
+    test_only: set[Path] = set()
+    changed = True
+    while changed:
+        changed = False
+        for f in files:
+            resolved = f.resolve()
+            if resolved in test_only:
+                continue
+            edges = incoming.get(resolved, [])
+            if edges and all(
+                is_test or parent in test_only for parent, is_test in edges
+            ):
+                test_only.add(resolved)
+                changed = True
+    return [f for f in files if f.resolve() not in test_only]
 
 
 def scan_source_string_literals(path: Path, lang: str) -> list[tuple[int, str, str]]:
@@ -752,9 +859,9 @@ def check_linux(
     # Dead key check across production Rust source files
     prod_parts: list[str] = []
     prod_files: list[Path] = []
-    for f in sorted((root / "apps/linux/src").rglob("*.rs")):
+    for f in collect_rust_production_files(root / "apps/linux/src"):
         rel_parts = f.relative_to(root / "apps/linux/src").parts
-        if rel_parts[0] == "automation" or f.name.endswith("_tests.rs"):
+        if rel_parts[0] == "automation":
             continue
         txt = f.read_text(encoding="utf-8", errors="ignore")
         if f.name == "i18n.rs":
@@ -921,7 +1028,7 @@ def check_tui(
 
     prod_parts: list[str] = []
     prod_files: list[Path] = []
-    for f in sorted((root / "crates/hortus-tui/src").rglob("*.rs")):
+    for f in collect_rust_production_files(root / "crates/hortus-tui/src"):
         txt = f.read_text(encoding="utf-8", errors="ignore")
         if f.name == "i18n.rs":
             stripped = strip_rust_cfg_test_blocks(txt)
