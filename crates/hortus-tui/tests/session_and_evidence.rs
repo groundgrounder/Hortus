@@ -1,21 +1,42 @@
+mod common;
+
+use common::{open_ws_options, test_dirs};
+use hortus_config::InMemoryApiSecretStore;
+use hortus_tui::doc::layout::{LayoutParams, RowKind, build_visual_layout};
+use hortus_tui::doc::{Mode, SourcePos, source_pos_to_utf16, utf16_to_source_pos};
+use hortus_tui::graphics::Rasterizer;
 use hortus_tui::i18n::Lang;
-use hortus_tui::layout::{LayoutParams, RowKind, build_visual_layout};
-use hortus_tui::protocol::Proto;
-use hortus_tui::raster::Rasterizer;
-use hortus_tui::session::{DocSession, Mode, SourcePos, source_pos_to_utf16, utf16_to_source_pos};
 use hortus_tui::theme::CATPPUCCIN_MOCHA;
+use hortus_tui::tty::{Proto, ProtoArg};
+use hortus_tui::workspace::{LiveApiConnectionTester, Workspace, WorkspaceEnv};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
 fn directory_entries(dir: &Path) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for entry in fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        out.insert(entry.file_name().to_string_lossy().into_owned());
-    }
-    out
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn open_ws(target: &Path) -> Workspace {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = test_dirs(&tmp);
+    let env = WorkspaceEnv::for_dirs(
+        dirs,
+        Arc::new(InMemoryApiSecretStore::new()),
+        Arc::new(LiveApiConnectionTester),
+        false,
+    );
+    Workspace::open(
+        target,
+        open_ws_options(None, ProtoArg::Ascii, Lang::Zh),
+        env,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -35,7 +56,6 @@ flowchart LR
 ```
 ";
 
-    // 1. Folder mode
     let vault_dir = tempfile::tempdir().unwrap();
     let note_a = vault_dir.path().join("alpha.md");
     let note_b = vault_dir.path().join("beta.md");
@@ -44,21 +64,20 @@ flowchart LR
     let before_entries = directory_entries(vault_dir.path());
     assert_eq!(before_entries.len(), 2);
 
-    let mut folder = DocSession::open(vault_dir.path(), None).unwrap();
-    assert!(folder.is_folder());
-    assert_eq!(folder.mode, Mode::Read);
-    assert_eq!(folder.display_name, "alpha.md");
+    let mut ws = open_ws(vault_dir.path());
+    assert!(ws.is_folder());
+    assert_eq!(ws.active_session().mode, Mode::Read);
+    assert_eq!(ws.active_tab_ref().display_name, "alpha.md");
 
-    // Edit ordinary paragraph + Emoji surrogate pair + backspace + newline
+    let folder = ws.active_session_mut();
     folder.mode = Mode::Edit;
     folder.set_cursor_1based(7, 1);
     folder.insert_text("前导 😀");
-    folder.backspace(); // removes whole Emoji surrogate pair, never splits UTF-16
+    folder.backspace();
     folder.insert_text("🚀 ");
     folder.insert_newline();
     folder.insert_text("新行内容");
 
-    // Edit Mermaid diagram source inside drawer
     let lines: Vec<String> = folder.text().split('\n').map(str::to_owned).collect();
     let b_line_1 = lines.iter().position(|l| l.contains("B[终点]")).unwrap() + 1;
     folder.set_cursor_1based(b_line_1, 1);
@@ -66,7 +85,6 @@ flowchart LR
     folder.insert_newline();
     folder.insert_text("  B --> C[内联]");
 
-    // Confirm Mermaid drawer is active and re-renders updated source
     let mut raster = Rasterizer::new();
     let lyt = build_visual_layout(LayoutParams {
         text: &folder.text(),
@@ -102,40 +120,32 @@ flowchart LR
     assert!(expected_folder.contains("前导 🚀 "));
     assert!(expected_folder.contains("新行内容"));
     assert!(expected_folder.contains("B --> C[内联]"));
-    assert_eq!(
-        directory_entries(vault_dir.path()),
-        before_entries,
-        "vault must contain zero leftover hidden or temporary files"
-    );
+    assert_eq!(directory_entries(vault_dir.path()), before_entries);
 
-    // Folder switcher switches cleanly to beta.md
-    assert!(folder.switch_file(1).unwrap());
-    assert_eq!(folder.display_name, "beta.md");
-    assert!(folder.text().contains("Second note."));
+    // Multi-tab Workspace navigation switches to beta.md cleanly.
+    ws.open_note_tab("beta.md", None).unwrap();
+    assert_eq!(ws.active_tab_ref().display_name, "beta.md");
+    assert!(ws.active_session().text().contains("Second note."));
 
-    // 2. Standalone mode (defaults to Edit, does not scan parent)
+    // Standalone mode defaults to Edit and does not scan parent.
     let standalone_dir = tempfile::tempdir().unwrap();
     let solo_path = standalone_dir.path().join("solo.md");
-    let sibling_path = standalone_dir.path().join("sibling.md");
     fs::write(&solo_path, "# Solo\n\n原始正文\n").unwrap();
-    fs::write(&sibling_path, "# Sibling\n").unwrap();
+    fs::write(standalone_dir.path().join("sibling.md"), "# Sibling\n").unwrap();
     let before_solo = directory_entries(standalone_dir.path());
 
-    let mut solo = DocSession::open(&solo_path, None).unwrap();
-    assert!(!solo.is_folder());
-    assert_eq!(solo.mode, Mode::Edit);
-    assert!(solo.folder_files().is_empty());
+    let mut solo_ws = open_ws(&solo_path);
+    assert!(!solo_ws.is_folder());
+    assert_eq!(solo_ws.active_session().mode, Mode::Edit);
+    assert!(solo_ws.folder_files().is_empty());
+    let solo = solo_ws.active_session_mut();
     solo.set_cursor_1based(3, 1);
     solo.move_end();
     solo.insert_text(" + 追加");
     let expected_solo = solo.text();
     solo.save().expect("standalone atomic save");
     assert_eq!(fs::read_to_string(&solo_path).unwrap(), expected_solo);
-    assert_eq!(
-        directory_entries(standalone_dir.path()),
-        before_solo,
-        "standalone dir must contain zero leftover hidden or temporary files"
-    );
+    assert_eq!(directory_entries(standalone_dir.path()), before_solo);
 }
 
 #[test]
@@ -148,8 +158,7 @@ fn utf16_round_trip_handles_cjk_and_emoji_surrogate_pairs() {
                 byte_col,
             };
             let u16_off = source_pos_to_utf16(text, pos);
-            let back = utf16_to_source_pos(text, u16_off);
-            assert_eq!(back, pos, "utf16 round-trip failed for {pos:?}");
+            assert_eq!(utf16_to_source_pos(text, u16_off), pos);
         }
         let eol = SourcePos {
             line: line_idx,

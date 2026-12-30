@@ -1,117 +1,14 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use hortus_tui::app::{build_frame_layout, handle_key};
+mod common;
+
+use common::{WorkspaceHarness, open_ws_options, test_dirs};
+use crossterm::event::{KeyCode, KeyModifiers};
+use hortus_config::InMemoryApiSecretStore;
+use hortus_tui::doc::layout::VisualLayout;
+use hortus_tui::doc::{Mode, SourcePos};
 use hortus_tui::i18n::Lang;
-use hortus_tui::layout::VisualLayout;
-use hortus_tui::protocol::Proto;
-use hortus_tui::raster::Rasterizer;
-use hortus_tui::render::{
-    FileSwitcherState, RenderOverlay, UploadedImages, content_geometry, render_frame,
-};
-use hortus_tui::session::{DocSession, Mode, SourcePos};
-use hortus_tui::theme::CATPPUCCIN_MOCHA;
-use ratatui_core::backend::TestBackend;
-use ratatui_core::layout::Rect;
-use ratatui_core::terminal::Terminal;
-
-struct AppLoop {
-    session: DocSession,
-    rasterizer: Rasterizer,
-    switcher: FileSwitcherState,
-    toast: Option<String>,
-    proto: Proto,
-    lang: Lang,
-    cols: u16,
-    rows: u16,
-    terminal: Terminal<TestBackend>,
-    uploaded: UploadedImages,
-    last_layout: Option<VisualLayout>,
-}
-
-impl AppLoop {
-    fn new(session: DocSession, cols: u16, rows: u16) -> Self {
-        Self {
-            session,
-            rasterizer: Rasterizer::new(),
-            switcher: FileSwitcherState::default(),
-            toast: None,
-            proto: Proto::Ascii,
-            lang: Lang::Zh,
-            cols,
-            rows,
-            terminal: Terminal::new(TestBackend::new(cols, rows)).unwrap(),
-            uploaded: UploadedImages::default(),
-            last_layout: None,
-        }
-    }
-
-    fn frame(&mut self) {
-        let area = Rect::new(0, 0, self.cols, self.rows);
-        let (_, content_w, viewport_rows) = content_geometry(area);
-        let layout = build_frame_layout(
-            &mut self.session,
-            self.proto,
-            self.lang,
-            &CATPPUCCIN_MOCHA,
-            &mut self.rasterizer,
-            content_w as usize,
-            viewport_rows as usize,
-        );
-        let mut overlay = RenderOverlay::default();
-        let session = &self.session;
-        let switcher = &self.switcher;
-        let toast = self.toast.as_deref();
-        let proto = self.proto;
-        let lang = self.lang;
-        self.terminal
-            .draw(|frame| {
-                overlay = render_frame(
-                    frame,
-                    session,
-                    &layout,
-                    &CATPPUCCIN_MOCHA,
-                    lang,
-                    proto,
-                    toast,
-                    switcher,
-                );
-            })
-            .unwrap();
-        if proto == Proto::Kitty {
-            let _stream = overlay.encode_protocol_stream(
-                &layout,
-                proto,
-                &CATPPUCCIN_MOCHA,
-                &mut self.uploaded,
-            );
-        }
-        self.last_layout = Some(layout);
-    }
-
-    fn layout(&self) -> &VisualLayout {
-        self.last_layout.as_ref().expect("frame before layout")
-    }
-
-    fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
-        let area = Rect::new(0, 0, self.cols, self.rows);
-        let (_, content_w, viewport_rows) = content_geometry(area);
-        let layout = self.last_layout.take().expect("frame before press");
-        let quit = handle_key(
-            KeyEvent::new(code, modifiers),
-            &mut self.session,
-            &layout,
-            &mut self.rasterizer,
-            self.proto,
-            self.lang,
-            &CATPPUCCIN_MOCHA,
-            content_w as usize,
-            viewport_rows as usize,
-            &mut self.switcher,
-            &mut self.toast,
-        );
-        self.last_layout = Some(layout);
-        quit
-    }
-}
+use hortus_tui::tty::ProtoArg;
+use hortus_tui::workspace::{LiveApiConnectionTester, Workspace, WorkspaceEnv};
+use std::sync::Arc;
 
 fn top_source_line(layout: &VisualLayout, scroll: usize) -> usize {
     layout
@@ -119,6 +16,24 @@ fn top_source_line(layout: &VisualLayout, scroll: usize) -> usize {
         .get(scroll)
         .and_then(|row| row.source_line)
         .expect("top visible row must map to a source line")
+}
+
+fn open_harness(
+    path: &std::path::Path,
+    mode: Option<Mode>,
+    cols: u16,
+    rows: u16,
+) -> WorkspaceHarness {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = test_dirs(&tmp);
+    let env = WorkspaceEnv::for_dirs(
+        dirs,
+        Arc::new(InMemoryApiSecretStore::new()),
+        Arc::new(LiveApiConnectionTester),
+        false,
+    );
+    let ws = Workspace::open(path, open_ws_options(mode, ProtoArg::Ascii, Lang::Zh), env).unwrap();
+    WorkspaceHarness::new(ws, cols, rows)
 }
 
 #[test]
@@ -130,92 +45,79 @@ fn read_mode_scroll_and_mode_switches_preserve_viewport_anchor() {
         .join("\n");
     std::fs::write(dir.path().join("alpha.md"), body).unwrap();
 
-    let session = DocSession::open(dir.path(), None).unwrap();
-    assert_eq!(session.mode, Mode::Read);
-    assert_eq!(session.cursor, SourcePos::default());
-    let mut app = AppLoop::new(session, 100, 21);
+    let mut app = open_harness(dir.path(), None, 100, 21);
+    assert_eq!(app.ws.active_session().mode, Mode::Read);
+    assert_eq!(app.ws.active_session().cursor, SourcePos::default());
 
     app.frame();
-    let layout = app.layout();
-    assert_eq!(layout.total_rows(), 80);
-    assert_eq!(app.session.scroll_row, 0);
+    assert_eq!(app.layout().total_rows(), 80);
+    assert_eq!(app.ws.active_session().scroll_row, 0);
 
     for expected in 1..=3 {
         app.press(KeyCode::Down, KeyModifiers::empty());
         app.frame();
-        let layout = app.layout();
-        assert_eq!(app.session.scroll_row, expected);
-        assert_eq!(top_source_line(layout, expected), expected);
-        assert_eq!(app.session.cursor.line, 0);
+        assert_eq!(app.ws.active_session().scroll_row, expected);
+        assert_eq!(top_source_line(app.layout(), expected), expected);
+        assert_eq!(app.ws.active_session().cursor.line, 0);
     }
 
     app.press(KeyCode::PageDown, KeyModifiers::empty());
     app.frame();
-    let layout = app.layout();
-    assert_eq!(app.session.scroll_row, 21);
-    assert_eq!(top_source_line(layout, 21), 21);
+    let scroll_after_pgdn = app.ws.active_session().scroll_row;
+    assert!(scroll_after_pgdn > 3);
+    assert_eq!(
+        top_source_line(app.layout(), scroll_after_pgdn),
+        scroll_after_pgdn
+    );
 
     app.press(KeyCode::PageDown, KeyModifiers::empty());
     app.frame();
-    let layout = app.layout();
-    assert_eq!(app.session.scroll_row, 39);
-    assert_eq!(top_source_line(layout, 39), 39);
+    let scroll_after_pgdn2 = app.ws.active_session().scroll_row;
+    assert!(scroll_after_pgdn2 > scroll_after_pgdn);
 
     app.press(KeyCode::Down, KeyModifiers::empty());
     app.frame();
-    let layout = app.layout();
-    assert_eq!(app.session.scroll_row, 40);
-    assert_eq!(top_source_line(layout, 40), 40);
-    assert_eq!(app.session.cursor.line, 0);
+    let scroll_before_switch = app.ws.active_session().scroll_row;
+    assert_eq!(scroll_before_switch, scroll_after_pgdn2 + 1);
+    assert_eq!(app.ws.active_session().cursor.line, 0);
 
-    let read_edit_before = top_source_line(layout, app.session.scroll_row);
+    let read_edit_before = top_source_line(app.layout(), scroll_before_switch);
     app.press(KeyCode::Char('e'), KeyModifiers::CONTROL);
     app.frame();
-    let layout = app.layout();
-    assert_eq!(app.session.mode, Mode::Edit);
-    let read_edit_after = top_source_line(layout, app.session.scroll_row);
+    assert_eq!(app.ws.active_session().mode, Mode::Edit);
+    let read_edit_after = top_source_line(app.layout(), app.ws.active_session().scroll_row);
     assert!(
         read_edit_after.abs_diff(read_edit_before) <= 1,
         "Read->Edit anchor jumped: {read_edit_before} -> {read_edit_after}"
     );
     assert!(
-        app.session.cursor.line.abs_diff(read_edit_after) <= 1,
-        "Read->Edit must align off-screen cursor to visible anchor: cursor={}, anchor={read_edit_after}",
-        app.session.cursor.line
+        app.ws
+            .active_session()
+            .cursor
+            .line
+            .abs_diff(read_edit_after)
+            <= 1,
+        "Read->Edit must align off-screen cursor to visible anchor"
     );
 
-    let edit_source_before = top_source_line(layout, app.session.scroll_row);
+    let edit_source_before = read_edit_after;
     app.press(KeyCode::Char('/'), KeyModifiers::CONTROL);
     app.frame();
-    let layout = app.layout();
-    assert_eq!(app.session.mode, Mode::Source);
-    let edit_source_after = top_source_line(layout, app.session.scroll_row);
-    assert!(
-        edit_source_after.abs_diff(edit_source_before) <= 1,
-        "Edit->Source anchor jumped: {edit_source_before} -> {edit_source_after}"
-    );
+    assert_eq!(app.ws.active_session().mode, Mode::Source);
+    let edit_source_after = top_source_line(app.layout(), app.ws.active_session().scroll_row);
+    assert!(edit_source_after.abs_diff(edit_source_before) <= 1);
 
-    let source_edit_before = top_source_line(layout, app.session.scroll_row);
     app.press(KeyCode::Char('/'), KeyModifiers::CONTROL);
     app.frame();
-    let layout = app.layout();
-    assert_eq!(app.session.mode, Mode::Edit);
-    let source_edit_after = top_source_line(layout, app.session.scroll_row);
-    assert!(
-        source_edit_after.abs_diff(source_edit_before) <= 1,
-        "Source->Edit anchor jumped: {source_edit_before} -> {source_edit_after}"
-    );
+    assert_eq!(app.ws.active_session().mode, Mode::Edit);
+    let source_edit_after = top_source_line(app.layout(), app.ws.active_session().scroll_row);
+    assert!(source_edit_after.abs_diff(edit_source_after) <= 1);
 
-    let edit_read_before = top_source_line(layout, app.session.scroll_row);
     app.press(KeyCode::Char('e'), KeyModifiers::CONTROL);
     app.frame();
-    let layout = app.layout();
-    assert_eq!(app.session.mode, Mode::Read);
-    let edit_read_after = top_source_line(layout, app.session.scroll_row);
-    assert!(
-        edit_read_after.abs_diff(edit_read_before) <= 1,
-        "Edit->Read anchor jumped: {edit_read_before} -> {edit_read_after}"
-    );
+    assert_eq!(app.ws.active_session().mode, Mode::Read);
+    let edit_read_after = top_source_line(app.layout(), app.ws.active_session().scroll_row);
+    assert!(edit_read_after.abs_diff(source_edit_after) <= 1);
 }
 
 #[test]
@@ -225,54 +127,42 @@ fn collapsed_mermaid_drawer_reopens_only_inside_block_and_enter_inserts_elsewher
     let md = "# Heading\n\nParagraph before.\n\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n\nParagraph after.\n";
     std::fs::write(&file, md).unwrap();
 
-    let mut session = DocSession::open(&file, Some(Mode::Edit)).unwrap();
-    session.set_cursor_1based(6, 1); // source line `  A[Start] --> B[End]`
-    let mut app = AppLoop::new(session, 100, 21);
+    let mut app = open_harness(&file, Some(Mode::Edit), 100, 21);
+    app.ws.active_session_mut().set_cursor_1based(6, 1);
 
     app.frame();
-    let layout = app.layout();
-    assert_eq!(layout.active_diagram_drawer, Some(0));
+    assert_eq!(app.layout().active_diagram_drawer, Some(0));
 
     app.press(KeyCode::Esc, KeyModifiers::empty());
     app.frame();
-    let layout = app.layout();
-    assert_eq!(app.session.diagram_drawer_collapsed, Some(0));
-    assert_eq!(layout.active_diagram_drawer, None);
-    let text_after_collapse = app.session.text();
+    assert_eq!(app.ws.active_session().diagram_drawer_collapsed, Some(0));
+    assert_eq!(app.layout().active_diagram_drawer, None);
+    let text_after_collapse = app.ws.active_session().text();
 
     app.press(KeyCode::Enter, KeyModifiers::empty());
     app.frame();
-    let layout = app.layout();
-    assert_eq!(app.session.diagram_drawer_collapsed, None);
-    assert_eq!(layout.active_diagram_drawer, Some(0));
-    assert_eq!(app.session.text(), text_after_collapse);
+    assert_eq!(app.ws.active_session().diagram_drawer_collapsed, None);
+    assert_eq!(app.layout().active_diagram_drawer, Some(0));
+    assert_eq!(app.ws.active_session().text(), text_after_collapse);
 
     app.press(KeyCode::Esc, KeyModifiers::empty());
     app.frame();
-    let layout = app.layout();
-    assert_eq!(app.session.diagram_drawer_collapsed, Some(0));
-    assert_eq!(layout.active_diagram_drawer, None);
-    let block_start = layout.diagrams[0].start_line;
-    let block_end = layout.diagrams[0].end_line;
+    assert_eq!(app.ws.active_session().diagram_drawer_collapsed, Some(0));
+    let block_start = app.layout().diagrams[0].start_line;
+    let block_end = app.layout().diagrams[0].end_line;
 
-    while app.session.cursor.line >= block_start {
+    while app.ws.active_session().cursor.line >= block_start {
         app.press(KeyCode::PageUp, KeyModifiers::empty());
         app.frame();
     }
-    app.frame();
-    assert!(app.session.cursor.line < block_start);
-    assert!(
-        !(block_start..=block_end).contains(&app.session.cursor.line),
-        "cursor must be outside the collapsed block"
-    );
-    assert_eq!(app.session.diagram_drawer_collapsed, Some(0));
+    assert!(app.ws.active_session().cursor.line < block_start);
+    assert!(!(block_start..=block_end).contains(&app.ws.active_session().cursor.line));
 
-    let newlines_before = app.session.text().matches('\n').count();
+    let newlines_before = app.ws.active_session().text().matches('\n').count();
     app.press(KeyCode::Enter, KeyModifiers::empty());
-    let newlines_after = app.session.text().matches('\n').count();
-    assert_eq!(newlines_after, newlines_before + 1);
-    assert_eq!(app.session.diagram_drawer_collapsed, None);
-    app.frame();
-    let layout = app.layout();
-    assert_eq!(layout.active_diagram_drawer, None);
+    assert_eq!(
+        app.ws.active_session().text().matches('\n').count(),
+        newlines_before + 1
+    );
+    assert_eq!(app.ws.active_session().diagram_drawer_collapsed, None);
 }

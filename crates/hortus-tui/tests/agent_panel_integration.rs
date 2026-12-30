@@ -1,4 +1,7 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+mod common;
+
+use common::{WorkspaceHarness, assert_clean_snapshot};
+use crossterm::event::{KeyCode, KeyModifiers};
 use hortus_agent::api::{ApiCancellation, ApiConnectionConfig, ApiError};
 use hortus_agent::{
     Adapter, AgentRuntime, ExitOutcome, PermissionMode, RuntimeResult, SessionConfig, Timeouts,
@@ -9,23 +12,16 @@ use hortus_config::{
     InMemoryApiSecretStore, Store,
 };
 use hortus_history::SessionState;
-use hortus_tui::agent_panel::{
-    AgentPicker, ApiModelsFetcher, EffortLevel, build_cli_session_config,
-};
-use hortus_tui::app::{build_workspace_layout, handle_workspace_key, handle_workspace_mouse};
+use hortus_tui::doc::Mode;
 use hortus_tui::i18n::{Key, Lang, tr};
-use hortus_tui::layout::VisualLayout;
-use hortus_tui::protocol::ProtoArg;
-use hortus_tui::raster::Rasterizer;
-use hortus_tui::render::{RenderOverlay, render_workspace_frame, workspace_geometry};
-use hortus_tui::session::Mode;
+use hortus_tui::tty::ProtoArg;
+use hortus_tui::workspace::agent::{
+    AgentMessage, AgentPicker, ApiModelsFetcher, EffortLevel, build_cli_session_config,
+};
 use hortus_tui::workspace::{
     ApiConnectionTester, OpenOptions, SettingsTab, TabKind, Workspace, WorkspaceEnv,
 };
-use ratatui_core::backend::TestBackend;
-use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
-use ratatui_core::terminal::Terminal;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -36,8 +32,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-
-const FORBIDDEN_BOX_CHARS: [char; 10] = ['│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼'];
 
 struct DummyTester;
 impl ApiConnectionTester for DummyTester {
@@ -67,96 +61,34 @@ impl ApiModelsFetcher for MockModelsFetcher {
     }
 }
 
-struct Harness {
-    ws: Workspace,
-    rasterizer: Rasterizer,
-    cols: u16,
-    rows: u16,
-    terminal: Terminal<TestBackend>,
-    layout: Option<VisualLayout>,
-    overlay: RenderOverlay,
-}
+struct Harness(WorkspaceHarness);
 
 impl Harness {
     fn new(ws: Workspace, cols: u16, rows: u16) -> Self {
-        Self {
-            ws,
-            rasterizer: Rasterizer::new(),
-            cols,
-            rows,
-            terminal: Terminal::new(TestBackend::new(cols, rows)).unwrap(),
-            layout: None,
-            overlay: RenderOverlay::default(),
-        }
+        Self(WorkspaceHarness::new(ws, cols, rows))
     }
 
     fn frame(&mut self) -> String {
-        self.ws.last_frame_width = self.cols;
-        let area = Rect::new(0, 0, self.cols, self.rows);
-        let geom = workspace_geometry(area, &self.ws);
-        let layout = build_workspace_layout(
-            &mut self.ws,
-            &mut self.rasterizer,
-            geom.content_width as usize,
-            geom.viewport_rows as usize,
-        );
-        let mut overlay = RenderOverlay::default();
-        let ws = &self.ws;
-        let rasterizer = &mut self.rasterizer;
-        self.terminal
-            .draw(|f| {
-                overlay = render_workspace_frame(f, ws, &layout, rasterizer);
-            })
-            .unwrap();
-        self.layout = Some(layout);
-        self.overlay = overlay;
-        buffer_text(self.terminal.backend().buffer())
+        self.0.frame_text()
     }
 
     fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
-        let geom = workspace_geometry(Rect::new(0, 0, self.cols, self.rows), &self.ws);
-        let layout = self.layout.as_ref().expect("render frame before key");
-        handle_workspace_key(
-            KeyEvent::new(code, mods),
-            &mut self.ws,
-            layout,
-            &mut self.rasterizer,
-            geom.content_width as usize,
-            geom.viewport_rows as usize,
-            self.cols,
-        )
+        self.0.press_quit(code, mods)
     }
 
     fn type_text(&mut self, s: &str) {
-        for ch in s.chars() {
-            self.key(KeyCode::Char(ch), KeyModifiers::NONE);
-        }
+        self.0.type_str(s);
     }
 
     fn click(&mut self, rect: Rect) {
-        let geom = workspace_geometry(Rect::new(0, 0, self.cols, self.rows), &self.ws);
-        let layout = self.layout.as_ref().expect("render frame before click");
-        let mouse = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: rect.x,
-            row: rect.y,
-            modifiers: KeyModifiers::NONE,
-        };
-        handle_workspace_mouse(
-            mouse,
-            &mut self.ws,
-            layout,
-            &self.overlay,
-            geom.viewport_rows as usize,
-            self.cols,
-        );
+        self.0.click_rect(rect);
     }
 
     fn poll_until(&mut self, timeout: Duration, pred: impl Fn(&Workspace) -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            self.ws.poll_agent_events();
-            if pred(&self.ws) {
+            self.0.ws.poll_agent_events();
+            if pred(&self.0.ws) {
                 return true;
             }
             thread::sleep(Duration::from_millis(10));
@@ -165,31 +97,21 @@ impl Harness {
     }
 }
 
-fn buffer_text(buf: &Buffer) -> String {
-    let mut out = String::new();
-    for y in buf.area().y..buf.area().bottom() {
-        let mut x = buf.area().x;
-        while x < buf.area().right() {
-            let sym = buf.cell((x, y)).map_or(" ", |c| c.symbol());
-            if sym.is_empty() {
-                x += 1;
-                continue;
-            }
-            out.push_str(sym);
-            x += hortus_tui::layout::grapheme_width(sym).max(1) as u16;
-        }
-        out.push('\n');
+impl std::ops::Deref for Harness {
+    type Target = WorkspaceHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
-    out
+}
+
+impl std::ops::DerefMut for Harness {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 fn assert_no_box_chars(text: &str, label: &str) {
-    for ch in FORBIDDEN_BOX_CHARS {
-        assert!(
-            !text.contains(ch),
-            "{label} contains forbidden box-drawing char {ch:?}:\n{text}"
-        );
-    }
+    assert_clean_snapshot(text, label, "__no_secret_expected__");
 }
 
 fn temp_dirs(tmp: &tempfile::TempDir) -> Directories {
@@ -638,7 +560,7 @@ fn model_picker_refresh_effort_mode_slash_and_comment_preserving_writes() {
     h.key(KeyCode::Char('m'), KeyModifiers::CONTROL);
     let _ = h.frame();
     let refresh_rect = h
-        .overlay
+        .last_overlay
         .agent_refresh_models_trigger
         .expect("refresh button");
     h.click(refresh_rect);
@@ -708,7 +630,7 @@ fn model_picker_refresh_effort_mode_slash_and_comment_preserving_writes() {
 
     // Permission cycle via meta bar click: Interactive -> ReadOnly -> AutoApprove -> Interactive.
     let _ = h.frame();
-    let perm_rect = h.overlay.agent_perm_trigger.expect("perm trigger");
+    let perm_rect = h.last_overlay.agent_perm_trigger.expect("perm trigger");
     h.click(perm_rect);
     assert_eq!(h.ws.agent.permission_mode, PermissionMode::ReadOnly);
     h.click(perm_rect);
@@ -725,9 +647,7 @@ fn model_picker_refresh_effort_mode_slash_and_comment_preserving_writes() {
     h.key(KeyCode::Esc, KeyModifiers::NONE);
     assert_eq!(h.ws.agent.picker, None);
 
-    h.ws.agent
-        .messages
-        .push(hortus_tui::agent_panel::AgentMessage::user("hello".into()));
+    h.ws.agent.messages.push(AgentMessage::user("hello".into()));
     h.type_text("/clear");
     h.key(KeyCode::Enter, KeyModifiers::NONE);
     assert!(h.ws.agent.messages.is_empty());

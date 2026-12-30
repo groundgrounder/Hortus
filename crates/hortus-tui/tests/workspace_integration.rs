@@ -1,37 +1,55 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+mod common;
+
+use common::{FORBIDDEN_BOX_CHARS, WorkspaceHarness as WsHarness};
+use crossterm::event::{KeyCode, KeyModifiers};
 use hortus_agent::api::{ApiCancellation, ApiConnectionConfig, ApiError};
 use hortus_config::{
     API_KEYS_FILE_NAME, ApiSecretStore, Directories, FileApiSecretStore, InMemoryApiSecretStore,
     Store,
 };
 use hortus_history::review::ChangeKind;
-use hortus_tui::app::{build_workspace_layout, handle_workspace_key, handle_workspace_mouse};
+use hortus_tui::doc::{Mode, SourcePos};
 use hortus_tui::dump::dump_workspace_frame;
 use hortus_tui::i18n::Lang;
-use hortus_tui::layout::VisualLayout;
-use hortus_tui::protocol::{Proto, ProtoArg};
-use hortus_tui::raster::Rasterizer;
-use hortus_tui::render::{
-    RenderOverlay, UploadedImages, render_workspace_frame, workspace_geometry,
-};
-use hortus_tui::session::{Mode, SourcePos};
+use hortus_tui::render::{SettingsClick, UploadedImages, workspace_geometry};
 use hortus_tui::theme::CATPPUCCIN_MOCHA;
+use hortus_tui::tty::{Proto, ProtoArg};
 use hortus_tui::workspace::{
     AgentField, ApiConnectionTester, LeftTab, LiveApiConnectionTester, OpenOptions, QuickOpenEntry,
     RightTab, SettingsTab, TabKind, Workspace, WorkspaceEnv,
 };
-use ratatui_core::backend::TestBackend;
-use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::Modifier;
-use ratatui_core::terminal::Terminal;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
-const FORBIDDEN_BOX_CHARS: [char; 10] = ['│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼'];
+fn wait_conn_test(ws: &mut Workspace) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ws.settings.is_testing_connection() && Instant::now() < deadline {
+        if ws.poll_settings_connection() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !ws.settings.is_testing_connection(),
+        "connection test timed out"
+    );
+}
+
+fn assert_no_box(h: &WsHarness) {
+    let txt = h.buffer_text();
+    for ch in FORBIDDEN_BOX_CHARS {
+        assert!(
+            !txt.contains(ch),
+            "found forbidden box-drawing char {ch:?} in:\n{txt}"
+        );
+    }
+}
 
 struct MockTester {
     next: Mutex<Result<usize, ApiError>>,
@@ -45,130 +63,6 @@ impl ApiConnectionTester for MockTester {
         _cancel: ApiCancellation,
     ) -> Result<usize, ApiError> {
         *self.next.lock().unwrap()
-    }
-}
-
-struct WsHarness {
-    ws: Workspace,
-    rasterizer: Rasterizer,
-    cols: u16,
-    rows: u16,
-    terminal: Terminal<TestBackend>,
-    last_layout: Option<VisualLayout>,
-    last_overlay: RenderOverlay,
-}
-
-impl WsHarness {
-    fn new(ws: Workspace, cols: u16, rows: u16) -> Self {
-        Self {
-            ws,
-            rasterizer: Rasterizer::new(),
-            cols,
-            rows,
-            terminal: Terminal::new(TestBackend::new(cols, rows)).unwrap(),
-            last_layout: None,
-            last_overlay: RenderOverlay::default(),
-        }
-    }
-
-    fn resize(&mut self, cols: u16, rows: u16) {
-        self.cols = cols;
-        self.rows = rows;
-        self.terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
-    }
-
-    fn frame(&mut self) {
-        self.ws.last_frame_width = self.cols;
-        let area = Rect::new(0, 0, self.cols, self.rows);
-        let geom = workspace_geometry(area, &self.ws);
-        let layout = build_workspace_layout(
-            &mut self.ws,
-            &mut self.rasterizer,
-            geom.content_width as usize,
-            geom.viewport_rows as usize,
-        );
-        let mut overlay = RenderOverlay::default();
-        let ws = &self.ws;
-        let rasterizer = &mut self.rasterizer;
-        self.terminal
-            .draw(|f| {
-                overlay = render_workspace_frame(f, ws, &layout, rasterizer);
-            })
-            .unwrap();
-        self.last_layout = Some(layout);
-        self.last_overlay = overlay;
-    }
-
-    fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        let area = Rect::new(0, 0, self.cols, self.rows);
-        let geom = workspace_geometry(area, &self.ws);
-        let layout = self.last_layout.take().expect("frame before key");
-        handle_workspace_key(
-            KeyEvent::new(code, modifiers),
-            &mut self.ws,
-            &layout,
-            &mut self.rasterizer,
-            geom.content_width as usize,
-            geom.viewport_rows as usize,
-            self.cols,
-        );
-        self.last_layout = Some(layout);
-    }
-
-    fn click(&mut self, x: u16, y: u16) {
-        let area = Rect::new(0, 0, self.cols, self.rows);
-        let geom = workspace_geometry(area, &self.ws);
-        let layout = self.last_layout.take().expect("frame before click");
-        handle_workspace_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: x,
-                row: y,
-                modifiers: KeyModifiers::empty(),
-            },
-            &mut self.ws,
-            &layout,
-            &self.last_overlay,
-            geom.viewport_rows as usize,
-            self.cols,
-        );
-        self.last_layout = Some(layout);
-    }
-
-    fn type_str(&mut self, text: &str) {
-        for ch in text.chars() {
-            self.press(KeyCode::Char(ch), KeyModifiers::empty());
-        }
-    }
-
-    fn buffer(&self) -> &Buffer {
-        self.terminal.backend().buffer()
-    }
-
-    fn buffer_text(&self) -> String {
-        let buf = self.buffer();
-        let area = buf.area();
-        let mut out = String::new();
-        for y in area.y..area.bottom() {
-            let mut x = area.x;
-            while x < area.right() {
-                let sym = buf.cell((x, y)).map_or(" ", |c| c.symbol());
-                out.push_str(sym);
-                x += hortus_tui::layout::grapheme_width(sym).max(1) as u16;
-            }
-            out.push('\n');
-        }
-        out
-    }
-
-    fn assert_no_box_chars(&self) {
-        let txt = self.buffer_text();
-        for ch in FORBIDDEN_BOX_CHARS {
-            assert!(
-                !txt.contains(ch),
-                "found forbidden box-drawing char {ch:?} in:\n{txt}"
-            );
-        }
     }
 }
 
@@ -250,7 +144,7 @@ fn three_pane_layout_narrow_collapse_and_standalone_upgrade() {
     .unwrap();
     let mut h = WsHarness::new(ws, 140, 40);
     h.frame();
-    h.assert_no_box_chars();
+    assert_no_box(&h);
 
     let text = h.buffer_text();
     assert!(text.contains("文件"), "{text}");
@@ -352,7 +246,7 @@ fn three_pane_layout_narrow_collapse_and_standalone_upgrade() {
     assert_eq!(solo_ws.active_session().mode, Mode::Edit);
     let mut sh = WsHarness::new(solo_ws, 100, 32);
     sh.frame();
-    sh.assert_no_box_chars();
+    assert_no_box(&sh);
     assert_eq!(
         sh.buffer().cell((40, 31)).unwrap().bg,
         CATPPUCCIN_MOCHA.mantle_bg_color()
@@ -558,7 +452,7 @@ fn session_snapshot_tracks_changes_outside_vault_and_restores_atomically() {
 
     h.ws.select_right_tab(RightTab::Changes, 140);
     h.frame();
-    h.assert_no_box_chars();
+    assert_no_box(&h);
     assert_eq!(h.ws.changes.len(), 1);
     let chg_txt = h.buffer_text();
     assert!(chg_txt.contains("beta.md"), "{chg_txt}");
@@ -629,7 +523,7 @@ fn settings_panel_persists_theme_osc66_secret_tests_api_and_hot_reloads_config()
     // Open Settings -> Appearance and switch theme.
     h.press(KeyCode::Char(','), KeyModifiers::CONTROL);
     h.frame();
-    h.assert_no_box_chars();
+    assert_no_box(&h);
     assert!(h.ws.settings.open);
     h.ws.apply_theme_slug("tokyonight_night");
     assert_eq!(h.ws.palette.slug, "tokyonight_night");
@@ -668,10 +562,12 @@ fn settings_panel_persists_theme_osc66_secret_tests_api_and_hot_reloads_config()
     h.ws.open_settings(SettingsTab::Agent);
     h.ws.select_settings_profile(1); // OpenAI compatible
     let secret = "sk-test-secret-do-not-leak-98765";
-    h.ws.settings.base_url_draft = format!("http://127.0.0.1:{port}/v1");
+    h.ws.settings
+        .base_url_draft
+        .set(format!("http://127.0.0.1:{port}/v1"));
     assert!(h.ws.save_settings_base_url());
     h.ws.settings.editing_field = Some(AgentField::ApiKey);
-    h.ws.settings.api_key_draft = secret.into();
+    h.ws.settings.api_key_draft.set(secret);
     assert!(h.ws.save_settings_api_key());
     h.ws.settings.editing_field = None;
     h.frame();
@@ -718,6 +614,7 @@ fn settings_panel_persists_theme_osc66_secret_tests_api_and_hot_reloads_config()
     }
 
     h.ws.test_settings_connection();
+    wait_conn_test(&mut h.ws);
     server.join().unwrap();
     assert_eq!(
         h.ws.settings.feedback.as_deref(),
@@ -749,7 +646,11 @@ fn settings_panel_persists_theme_osc66_secret_tests_api_and_hot_reloads_config()
     });
     h.ws.api_tester = err_tester;
     h.ws.test_settings_connection();
-    assert_eq!(h.ws.settings.feedback.as_deref(), Some("请检查 API 密钥"));
+    wait_conn_test(&mut h.ws);
+    assert_eq!(
+        h.ws.settings.feedback.as_deref(),
+        Some("认证失败，请在设置中检查 API 密钥。")
+    );
 }
 
 fn env_for(dirs: Directories, create_history_snapshot: bool) -> WorkspaceEnv {
@@ -1008,7 +909,10 @@ fn settings_custom_theme_shows_real_path_and_save_activates_custom_palette() {
     h.frame();
     let trigger = h
         .last_overlay
-        .settings_custom_theme_trigger
+        .settings_controls
+        .iter()
+        .find(|(_, action)| *action == SettingsClick::OpenCustomTheme)
+        .map(|(rect, _)| *rect)
         .expect("custom theme action");
     h.click(trigger.x + trigger.width / 2, trigger.y);
     h.frame();
@@ -1078,7 +982,9 @@ custom_flag = "keep-unknown" # unknown comment
     let mut h = WsHarness::new(ws, 140, 40);
     h.ws.open_settings(SettingsTab::Agent);
     h.ws.select_settings_profile(1);
-    h.ws.settings.base_url_draft = "https://proxy.example.com/v1".into();
+    h.ws.settings
+        .base_url_draft
+        .set("https://proxy.example.com/v1");
     assert!(h.ws.save_settings_base_url());
     let contents = fs::read_to_string(&cfg_path).unwrap();
     for preserved in [
@@ -1143,10 +1049,14 @@ fn settings_agent_creating_builtin_profiles_uses_canonical_names_and_validates_u
     h.ws.open_settings(SettingsTab::Agent);
 
     h.ws.select_settings_profile(0);
-    h.ws.settings.base_url_draft = "https://anthropic.example/v1".into();
+    h.ws.settings
+        .base_url_draft
+        .set("https://anthropic.example/v1");
     assert!(h.ws.save_settings_base_url());
     h.ws.select_settings_profile(1);
-    h.ws.settings.base_url_draft = "https://openai.example/v1".into();
+    h.ws.settings
+        .base_url_draft
+        .set("https://openai.example/v1");
     assert!(h.ws.save_settings_base_url());
 
     let store = Store {
@@ -1173,7 +1083,7 @@ fn settings_agent_creating_builtin_profiles_uses_canonical_names_and_validates_u
 
     // Invalid URLs are rejected through normalized validation without rewriting config.
     h.ws.select_settings_profile(0);
-    h.ws.settings.base_url_draft = "https://".into();
+    h.ws.settings.base_url_draft.set("https://");
     assert!(!h.ws.save_settings_base_url());
     assert_eq!(h.ws.settings.feedback.as_deref(), Some("接口地址无效"));
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), contents);

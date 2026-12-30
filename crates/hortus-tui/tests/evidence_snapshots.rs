@@ -1,21 +1,23 @@
+mod common;
+
+use common::{assert_clean_snapshot, open_ws_options};
 use hortus_agent::{ApprovalId, PermissionMode};
 use hortus_config::{Directories, InMemoryApiSecretStore};
-use hortus_tui::agent_panel::{
+use hortus_tui::doc::Mode;
+use hortus_tui::dump::dump_workspace_frame;
+use hortus_tui::i18n::Lang;
+use hortus_tui::tty::ProtoArg;
+use hortus_tui::workspace::agent::{
     AgentApprovalState, AgentMessage, AgentPicker, AgentRole, AgentToolTrace, EffortLevel,
     ToolRunStatus,
 };
-use hortus_tui::dump::dump_workspace_frame;
-use hortus_tui::i18n::Lang;
-use hortus_tui::protocol::ProtoArg;
-use hortus_tui::session::Mode;
 use hortus_tui::workspace::{
-    LiveApiConnectionTester, OpenOptions, RightTab, SettingsTab, Workspace, WorkspaceEnv,
+    LiveApiConnectionTester, RightTab, SettingsTab, Workspace, WorkspaceEnv,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const FORBIDDEN_BOX_CHARS: [char; 10] = ['│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼'];
 const SNAPSHOT_CONFIG_DIR: &str = "/example/hortus-config";
 
 fn populate_vault(root: &Path) {
@@ -78,15 +80,6 @@ fn snapshot_env(dirs: Directories, create_history_snapshot: bool) -> WorkspaceEn
     )
 }
 
-fn open_options(mode: Option<Mode>, proto_arg: ProtoArg) -> OpenOptions {
-    OpenOptions {
-        mode,
-        proto_arg: Some(proto_arg),
-        theme: None,
-        lang: Lang::Zh,
-    }
-}
-
 fn write_snapshot(
     evidence_dir: &Path,
     name: &str,
@@ -110,23 +103,6 @@ fn write_snapshot(
     first
 }
 
-fn assert_clean_snapshot(content: &str, label: &str, secret: &str) {
-    for ch in FORBIDDEN_BOX_CHARS {
-        assert!(
-            !content.contains(ch),
-            "{label} contains forbidden box-drawing char {ch:?}"
-        );
-    }
-    assert!(
-        !content.contains(secret),
-        "{label} leaked a plaintext secret"
-    );
-    assert!(
-        !content.contains("sk-"),
-        "{label} contains a key-like plaintext token"
-    );
-}
-
 #[test]
 fn exports_and_validates_workspace_snapshots_when_evidence_dir_is_set() {
     let Ok(evidence) = std::env::var("ANULUS_EVIDENCE_DIR") else {
@@ -143,8 +119,12 @@ fn exports_and_validates_workspace_snapshots_when_evidence_dir_is_set() {
     populate_vault(&vault);
     let dirs = snapshot_dirs(&tmp);
     let env = snapshot_env(dirs, true);
-    let mut ws =
-        Workspace::open(&vault, open_options(Some(Mode::Read), ProtoArg::Kitty), env).unwrap();
+    let mut ws = Workspace::open(
+        &vault,
+        open_ws_options(Some(Mode::Read), ProtoArg::Kitty, Lang::Zh),
+        env,
+    )
+    .unwrap();
     let beta = vault.join("beta.md");
     let mut beta_text = fs::read_to_string(&beta).unwrap();
     beta_text.push_str("\n新增审阅行 evidence_change\n");
@@ -193,7 +173,7 @@ fn exports_and_validates_workspace_snapshots_when_evidence_dir_is_set() {
     let env = snapshot_env(dirs, false);
     let mut ws = Workspace::open(
         &vault.join("alpha.md"),
-        open_options(None, ProtoArg::Kitty),
+        open_ws_options(None, ProtoArg::Kitty, Lang::Zh),
         env,
     )
     .unwrap();
@@ -230,8 +210,12 @@ fn exports_and_validates_workspace_snapshots_when_evidence_dir_is_set() {
     populate_vault(&vault);
     let dirs = snapshot_dirs(&tmp);
     let env = snapshot_env(dirs, true);
-    let mut ws =
-        Workspace::open(&vault, open_options(Some(Mode::Read), ProtoArg::Kitty), env).unwrap();
+    let mut ws = Workspace::open(
+        &vault,
+        open_ws_options(Some(Mode::Read), ProtoArg::Kitty, Lang::Zh),
+        env,
+    )
+    .unwrap();
     ws.open_settings(SettingsTab::Appearance);
     let appearance_txt = write_snapshot(
         &evidence_dir,
@@ -285,10 +269,14 @@ fn exports_and_validates_workspace_snapshots_when_evidence_dir_is_set() {
     populate_vault(&vault);
     let dirs = snapshot_dirs(&tmp);
     let env = snapshot_env(dirs, true);
-    let mut ws =
-        Workspace::open(&vault, open_options(Some(Mode::Read), ProtoArg::Kitty), env).unwrap();
+    let mut ws = Workspace::open(
+        &vault,
+        open_ws_options(Some(Mode::Read), ProtoArg::Kitty, Lang::Zh),
+        env,
+    )
+    .unwrap();
     ws.open_settings(SettingsTab::Agent);
-    ws.settings.api_key_draft = secret.to_owned();
+    ws.settings.api_key_draft.set(secret);
     ws.settings.show_api_key = false;
     let agent_txt = write_snapshot(
         &evidence_dir,
@@ -333,8 +321,12 @@ fn exports_and_validates_workspace_snapshots_when_evidence_dir_is_set() {
     populate_vault(&vault);
     let dirs = snapshot_dirs(&tmp);
     let env = snapshot_env(dirs, true);
-    let mut ws =
-        Workspace::open(&vault, open_options(Some(Mode::Read), ProtoArg::Kitty), env).unwrap();
+    let mut ws = Workspace::open(
+        &vault,
+        open_ws_options(Some(Mode::Read), ProtoArg::Kitty, Lang::Zh),
+        env,
+    )
+    .unwrap();
     ws.select_right_tab(RightTab::Agent, 140);
     ws.agent.selected_profile_id = "anthropic".into();
     ws.agent.selected_model_id = "claude-sonnet-4-6".into();
