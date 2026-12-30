@@ -176,20 +176,17 @@ struct MockApiTransport {
     responses: Mutex<VecDeque<MockReply>>,
 }
 
-#[cfg(any(test, feature = "test-mocks"))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) struct RecordedRequest {
     pub(super) host: String,
     pub(super) path: String,
     pub(super) headers: HeaderMap,
 }
 
-#[cfg(any(test, feature = "test-mocks"))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 static RECORDED_REQUESTS: Mutex<Vec<RecordedRequest>> = Mutex::new(Vec::new());
 
-#[cfg(any(test, feature = "test-mocks"))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn take_recorded_requests(host: &str) -> Vec<RecordedRequest> {
     let mut recorded = RECORDED_REQUESTS
         .lock()
@@ -204,6 +201,7 @@ pub(super) fn take_recorded_requests(host: &str) -> Vec<RecordedRequest> {
 #[cfg(any(test, feature = "test-mocks"))]
 impl ApiHttpTransport for MockApiTransport {
     fn send(&self, request: Request) -> ResponseFuture<'_> {
+        #[cfg(test)]
         RECORDED_REQUESTS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
