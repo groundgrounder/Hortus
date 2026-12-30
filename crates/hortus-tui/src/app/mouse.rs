@@ -16,6 +16,7 @@ use crate::workspace::{
 use crossterm::event::{MouseEvent, MouseEventKind};
 use ratatui_core::layout::Rect;
 
+/// Handles mouse input and returns `true` only when visible workspace state changed.
 pub fn handle_workspace_mouse(
     mouse: MouseEvent,
     ws: &mut Workspace,
@@ -23,7 +24,14 @@ pub fn handle_workspace_mouse(
     overlay: &RenderOverlay,
     viewport_rows: usize,
     term_width: u16,
-) {
+) -> bool {
+    if matches!(
+        mouse.kind,
+        MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
+    ) {
+        return false;
+    }
+
     let contains = |rect: Rect| {
         mouse.column >= rect.x
             && mouse.column < rect.right()
@@ -36,79 +44,74 @@ pub fn handle_workspace_mouse(
             for &(rect, tab) in &overlay.settings_tabs {
                 if contains(rect) {
                     ws.switch_settings_tab(tab);
-                    return;
+                    return true;
                 }
             }
             if overlay.settings_close_trigger.is_some_and(contains) {
                 cancel_settings_edit(ws);
                 ws.settings.open = false;
-                return;
+                return true;
             }
             for &(rect, action) in &overlay.settings_controls {
                 if contains(rect) {
                     apply_settings_click(ws, action);
-                    return;
+                    return true;
                 }
             }
-            return;
+            return false;
         }
         if ws.diagram_viewer.open {
             for &(rect, action) in &overlay.diagram_viewer_controls {
                 if contains(rect) {
                     match action {
-                        DiagramViewerClick::ZoomOut => {
-                            ws.diagram_viewer.zoom =
-                                (ws.diagram_viewer.zoom - 0.15).clamp(0.6, 2.0);
-                        }
-                        DiagramViewerClick::ZoomIn => {
-                            ws.diagram_viewer.zoom =
-                                (ws.diagram_viewer.zoom + 0.15).clamp(0.6, 2.0);
-                        }
+                        DiagramViewerClick::ZoomOut => ws.diagram_viewer.zoom_by(-0.15),
+                        DiagramViewerClick::ZoomIn => ws.diagram_viewer.zoom_by(0.15),
                         DiagramViewerClick::Close => ws.diagram_viewer.open = false,
                     }
-                    return;
+                    return true;
                 }
             }
-            return;
+            return false;
         }
         if ws.quick_open.open {
             if overlay.quick_open_close_trigger.is_some_and(contains) {
                 ws.quick_open.open = false;
                 ws.quick_open.query.clear();
+                return true;
             }
-            return;
+            return false;
         }
         if overlay.status_theme_trigger.is_some_and(contains) {
             ws.open_settings(SettingsTab::Appearance);
-            return;
+            return true;
         }
         if overlay.status_settings_trigger.is_some_and(contains) {
             ws.open_settings(ws.settings.tab);
-            return;
+            return true;
         }
         if overlay.upgrade_folder_trigger.is_some_and(contains) {
             let _ = ws.upgrade_standalone_to_folder();
-            return;
+            return true;
         }
         if overlay.quick_open_trigger.is_some_and(contains) {
             ws.open_quick_open("");
-            return;
+            return true;
         }
         for &(rect, idx) in &overlay.doc_tabs {
             if contains(rect) {
                 ws.switch_tab(idx);
-                return;
+                return true;
             }
         }
         for &(rect, tab) in &overlay.left_tabs {
             if contains(rect) {
                 ws.select_left_tab(tab, term_width);
-                return;
+                return true;
             }
         }
         if overlay.clear_tag_rect.is_some_and(contains) {
             ws.active_tag_filter = None;
-            return;
+            return true;
         }
         for &(rect, idx) in &overlay.left_rows {
             if contains(rect) {
@@ -132,48 +135,48 @@ pub fn handle_workspace_mouse(
                         }
                     }
                 }
-                return;
+                return true;
             }
         }
         for &(rect, tab) in &overlay.right_tabs {
             if contains(rect) {
                 ws.select_right_tab(tab, term_width);
-                return;
+                return true;
             }
         }
         if overlay.agent_open_settings_trigger.is_some_and(contains) {
             ws.open_settings(SettingsTab::Agent);
-            return;
+            return true;
         }
         if ws.right_tab == RightTab::Agent {
             if overlay.agent_refresh_models_trigger.is_some_and(contains) {
                 ws.refresh_agent_models();
                 ws.focus = FocusPane::Right;
-                return;
+                return true;
             }
             if overlay.agent_effort_collapse_trigger.is_some_and(contains) {
                 ws.agent.picker = None;
                 ws.focus = FocusPane::Right;
-                return;
+                return true;
             }
             if overlay.agent_model_trigger.is_some_and(contains) {
                 ws.toggle_agent_picker(AgentPicker::Model);
                 ws.focus = FocusPane::Right;
-                return;
+                return true;
             }
             if overlay.agent_effort_trigger.is_some_and(contains) {
                 ws.toggle_agent_picker(AgentPicker::Effort);
                 ws.focus = FocusPane::Right;
-                return;
+                return true;
             }
             if overlay.agent_perm_trigger.is_some_and(contains) {
                 ws.cycle_agent_permission_mode();
                 ws.focus = FocusPane::Right;
-                return;
+                return true;
             }
             if overlay.agent_input_rect.is_some_and(contains) {
                 ws.focus = FocusPane::Right;
-                return;
+                return true;
             }
             for &(rect, idx) in &overlay.agent_picker_rows {
                 if contains(rect) {
@@ -195,28 +198,28 @@ pub fn handle_workspace_mouse(
                         None => {}
                     }
                     ws.focus = FocusPane::Right;
-                    return;
+                    return true;
                 }
             }
             for &(rect, msg_idx) in &overlay.agent_thought_toggles {
                 if contains(rect) {
                     ws.agent.toggle_thought_at(msg_idx);
                     ws.focus = FocusPane::Right;
-                    return;
+                    return true;
                 }
             }
             for &(rect, decision) in &overlay.agent_approval_buttons {
                 if contains(rect) {
                     ws.resolve_agent_approval(decision);
                     ws.focus = FocusPane::Right;
-                    return;
+                    return true;
                 }
             }
         }
         for &(rect, idx) in &overlay.restore_buttons {
             if contains(rect) {
                 ws.restore_change(idx);
-                return;
+                return true;
             }
         }
         for &(rect, idx) in &overlay.right_rows {
@@ -241,7 +244,7 @@ pub fn handle_workspace_mouse(
                     }
                     _ => {}
                 }
-                return;
+                return true;
             }
         }
         if ws.active_session().mode == Mode::Read {
@@ -252,23 +255,23 @@ pub fn handle_workspace_mouse(
                     && let Some(block) = layout.diagrams.get(diag_idx)
                 {
                     ws.open_diagram_viewer(diag_idx, block.source.clone());
-                    return;
+                    return true;
                 }
             }
         }
     }
 
     if ws.settings.open || ws.diagram_viewer.open || ws.quick_open.open {
-        return;
+        return false;
     }
 
     if matches!(
         mouse.kind,
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
     ) && ws.right_tab == RightTab::Agent
-        && ws.right_rail_visible(term_width)
-        && mouse.column >= overlay.content_origin_x + overlay.content_width
+        && overlay.right_rail_rect.is_some_and(contains)
     {
+        let prev = ws.agent.scroll_from_bottom;
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_add(3);
@@ -278,16 +281,32 @@ pub fn handle_workspace_mouse(
             }
             _ => {}
         }
-        return;
+        return ws.agent.scroll_from_bottom != prev;
     }
+
+    let prev_focus = ws.focus;
     let session = ws.active_session_mut();
     match mouse.kind {
         MouseEventKind::ScrollUp => {
+            let prev = session.scroll_row;
             session.scroll_row = session.scroll_row.saturating_sub(3);
+            if session.scroll_row != prev {
+                session.free_scroll = true;
+                true
+            } else {
+                false
+            }
         }
         MouseEventKind::ScrollDown => {
+            let prev = session.scroll_row;
             let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
             session.scroll_row = (session.scroll_row + 3).min(max_scroll);
+            if session.scroll_row != prev {
+                session.free_scroll = true;
+                true
+            } else {
+                false
+            }
         }
         MouseEventKind::Down(_) => {
             if mouse.row < overlay.content_origin_y
@@ -295,21 +314,45 @@ pub fn handle_workspace_mouse(
                 || mouse.column < overlay.content_origin_x
                 || mouse.column >= overlay.content_origin_x + overlay.content_width
             {
-                return;
+                return false;
             }
             let rel_row = mouse.row - overlay.content_origin_y;
             let vrow = session.scroll_row + rel_row as usize;
             let col = (mouse.column - overlay.content_origin_x) as usize;
-            let target = layout.visual_to_source(VisualPos { vrow, col });
+            let vpos = VisualPos { vrow, col };
+            let Some((target, affinity)) = layout.visual_to_source_with_affinity(vpos) else {
+                return false;
+            };
+            let table_cell = layout.visual_to_table_cell(vpos);
+            let prev_cursor = session.cursor;
+            let prev_aff = session.cursor_affinity;
+            let prev_cell = session.active_table_cell;
+            let prev_collapsed = session.collapsed_drawer;
             session.cursor = target;
+            session.cursor_affinity = affinity;
+            session.active_table_cell = table_cell;
             session.preferred_col = None;
             session.pending_table_space = None;
-            session.diagram_drawer_collapsed = None;
+            session.collapsed_drawer = None;
+            session.free_scroll = false;
             ws.focus = FocusPane::Center;
-            let off = ws.active_session().byte_offset_of_cursor();
-            let _ = ws.follow_wikilink_at(off);
+            let mut followed = false;
+            if ws.active_session().mode == Mode::Read
+                || mouse
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::ALT)
+            {
+                let off = ws.active_session().byte_offset_of_cursor();
+                followed = ws.follow_wikilink_at(off);
+            }
+            followed
+                || prev_focus != FocusPane::Center
+                || prev_cursor != target
+                || prev_aff != affinity
+                || prev_cell != table_cell
+                || prev_collapsed.is_some()
         }
-        _ => {}
+        _ => false,
     }
 }
 

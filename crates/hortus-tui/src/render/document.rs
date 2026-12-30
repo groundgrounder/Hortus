@@ -5,7 +5,9 @@
 //! Center document stream rendering, placeholder projection, and syntax styling.
 
 use crate::doc::Mode;
-use crate::doc::layout::{ImagePlacement, RowKind, SpanStyle, VisualLayout, VisualRow};
+use crate::doc::layout::{
+    ImagePlacement, RowKind, SpanStyle, VisualLayout, VisualRow, code_surface_tag_reserve,
+};
 use crate::doc::session::DocSession;
 use crate::i18n::{Key, Lang, tr};
 use crate::render::{Osc66Run, RenderOverlay, VisibleSlice};
@@ -59,10 +61,11 @@ pub(super) fn render_document_stream(
         render_row(
             buf,
             row,
+            vrow_idx,
             screen_y,
             origin_x,
             content_w,
-            viewport_rect.right(),
+            viewport_rect,
             layout,
             palette,
             proto,
@@ -96,7 +99,12 @@ pub(super) fn render_document_stream(
     }
 
     if session.mode != Mode::Read {
-        let cv = layout.source_to_visual(session.cursor);
+        let cv = layout.cursor_visual_pos(
+            session.cursor,
+            session.cursor_affinity,
+            session.active_table_cell,
+            session.pending_table_space,
+        );
         if cv.vrow >= top && cv.vrow < end {
             let cx = (origin_x + cv.col as u16).min(viewport_rect.right().saturating_sub(1));
             let cy = viewport_rect.y + (cv.vrow - top) as u16;
@@ -109,10 +117,11 @@ pub(super) fn render_document_stream(
 fn render_row(
     buf: &mut Buffer,
     row: &VisualRow,
+    vrow_idx: usize,
     screen_y: u16,
     origin_x: u16,
     content_w: u16,
-    area_right: u16,
+    viewport_rect: Rect,
     layout: &VisualLayout,
     palette: &Palette,
     proto: Proto,
@@ -120,6 +129,7 @@ fn render_row(
     overlay: &mut RenderOverlay,
     block_slice_ranges: &mut BTreeMap<usize, (u16, usize, usize)>,
 ) {
+    let area_right = viewport_rect.right();
     let right_limit = (origin_x + content_w).min(area_right);
     match &row.kind {
         RowKind::ScaledHeadingContinuation => {}
@@ -129,7 +139,18 @@ fn render_row(
                 .bg(palette.doc_bg_color())
                 .add_modifier(Modifier::BOLD);
             put_str(buf, origin_x, screen_y, right_limit, text, style);
-            if osc66_enabled && proto.supports_osc66() && *level == 1 {
+            let fits_width = display_width(text).saturating_mul(2) <= content_w as usize;
+            let has_full_continuation = screen_y.saturating_add(1) < viewport_rect.bottom()
+                && layout
+                    .rows
+                    .get(vrow_idx + 1)
+                    .is_some_and(|next| matches!(next.kind, RowKind::ScaledHeadingContinuation));
+            if osc66_enabled
+                && proto.supports_osc66()
+                && *level == 1
+                && fits_width
+                && has_full_continuation
+            {
                 overlay.osc66_runs.push(Osc66Run {
                     screen_row: screen_y,
                     screen_col: origin_x,
@@ -201,24 +222,16 @@ fn render_row(
                 content_w,
                 palette.mantle_bg_color(),
             );
-            let mut x = origin_x + 1;
-            let code_right = if let Some(tag) = lang {
-                let tw = display_width(tag) as u16;
-                if right_limit > origin_x + tw + 8 {
-                    right_limit.saturating_sub(tw + 2)
-                } else {
-                    right_limit.saturating_sub(1)
-                }
-            } else {
-                right_limit.saturating_sub(1)
-            };
+            let mut x = origin_x + row.indent_cols as u16;
+            let right_pad = code_surface_tag_reserve(content_w as usize, lang.as_deref()) as u16;
+            let code_right = right_limit.saturating_sub(right_pad);
             for span in &row.spans {
                 let st = style_for(span.style, palette.mantle_bg_color(), palette);
                 x = put_str(buf, x, screen_y, code_right, &span.text, st);
             }
             if let Some(tag) = lang {
                 let tw = display_width(tag) as u16;
-                if right_limit > origin_x + tw + 2 && x + 1 < right_limit - tw {
+                if content_w as usize > tw as usize + 8 && x + 1 < right_limit - tw {
                     put_str(
                         buf,
                         right_limit - tw - 1,
@@ -264,7 +277,7 @@ fn render_row(
                 content_w,
                 palette.mantle_bg_color(),
             );
-            let mut x = origin_x + 1;
+            let mut x = origin_x + row.indent_cols as u16;
             for span in &row.spans {
                 let st = Style::default()
                     .fg(palette.ink_secondary_color())
@@ -300,9 +313,6 @@ fn render_row(
                 fill_band(buf, origin_x, screen_y, content_w, row_bg);
             }
             let mut x = origin_x + row.indent_cols as u16;
-            if row.in_drawer {
-                x = x.saturating_add(1);
-            }
             for span in &row.spans {
                 if let Some(placement_idx) = span.inline_image_idx
                     && proto.supports_images()

@@ -4,13 +4,13 @@
 
 //! Keyboard routing for modals, rails, Agent composer, Settings, and document editing.
 
-use crate::app::sync_scroll_for_mode;
-use crate::doc::layout::{LayoutParams, VisualLayout, build_visual_layout, preserve_anchor_scroll};
+use crate::app::doc_keys::{handle_document_key, switch_workspace_mode};
+use crate::doc::layout::VisualLayout;
 use crate::doc::{Mode, SaveError, SourcePos};
 use crate::graphics::Rasterizer;
 use crate::i18n::{Key, tr};
 use crate::theme::THEME_FAMILIES;
-use crate::tty::Proto;
+use crate::tty::{CellMetrics, ImageRegistry, Proto};
 use crate::ui::{InputAction, SelectableList};
 use crate::workspace::agent::{AgentPicker, EffortLevel};
 use crate::workspace::{
@@ -19,11 +19,14 @@ use crate::workspace::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hortus_agent::ApprovalDecision;
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle_workspace_key(
     key: KeyEvent,
     ws: &mut Workspace,
     layout: &VisualLayout,
     rasterizer: &mut Rasterizer,
+    image_registry: &mut ImageRegistry,
+    cell_metrics: CellMetrics,
     content_w: usize,
     viewport_rows: usize,
     term_width: u16,
@@ -56,24 +59,12 @@ pub fn handle_workspace_key(
     if ws.diagram_viewer.open {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => ws.diagram_viewer.open = false,
-            KeyCode::Char('+') | KeyCode::Char('=') => {
-                ws.diagram_viewer.zoom = (ws.diagram_viewer.zoom + 0.15).clamp(0.6, 2.0);
-            }
-            KeyCode::Char('-') | KeyCode::Char('_') => {
-                ws.diagram_viewer.zoom = (ws.diagram_viewer.zoom - 0.15).clamp(0.6, 2.0);
-            }
-            KeyCode::Left => {
-                ws.diagram_viewer.pan_x = ws.diagram_viewer.pan_x.saturating_sub(4).max(0);
-            }
-            KeyCode::Right => {
-                ws.diagram_viewer.pan_x = ws.diagram_viewer.pan_x.saturating_add(4);
-            }
-            KeyCode::Up => {
-                ws.diagram_viewer.pan_y = ws.diagram_viewer.pan_y.saturating_sub(2).max(0);
-            }
-            KeyCode::Down => {
-                ws.diagram_viewer.pan_y = ws.diagram_viewer.pan_y.saturating_add(2);
-            }
+            KeyCode::Char('+') | KeyCode::Char('=') => ws.diagram_viewer.zoom_by(0.15),
+            KeyCode::Char('-') | KeyCode::Char('_') => ws.diagram_viewer.zoom_by(-0.15),
+            KeyCode::Left => ws.diagram_viewer.pan_by(-4, 0),
+            KeyCode::Right => ws.diagram_viewer.pan_by(4, 0),
+            KeyCode::Up => ws.diagram_viewer.pan_by(0, -2),
+            KeyCode::Down => ws.diagram_viewer.pan_by(0, 2),
             _ => {}
         }
         return false;
@@ -167,7 +158,16 @@ pub fn handle_workspace_key(
                 } else {
                     Mode::Read
                 };
-                switch_workspace_mode(ws, layout, next, rasterizer, content_w, viewport_rows);
+                switch_workspace_mode(
+                    ws,
+                    layout,
+                    next,
+                    rasterizer,
+                    image_registry,
+                    cell_metrics,
+                    content_w,
+                    viewport_rows,
+                );
                 ws.toast = None;
                 return false;
             }
@@ -177,7 +177,16 @@ pub fn handle_workspace_key(
                 } else {
                     Mode::Source
                 };
-                switch_workspace_mode(ws, layout, next, rasterizer, content_w, viewport_rows);
+                switch_workspace_mode(
+                    ws,
+                    layout,
+                    next,
+                    rasterizer,
+                    image_registry,
+                    cell_metrics,
+                    content_w,
+                    viewport_rows,
+                );
                 ws.toast = None;
                 return false;
             }
@@ -243,9 +252,11 @@ pub fn handle_workspace_key(
     }
 
     if key.code == KeyCode::Enter {
-        let byte_off = ws.active_session().byte_offset_of_cursor();
-        if ws.follow_wikilink_at(byte_off) {
-            return false;
+        if ws.active_session().mode == Mode::Read || alt {
+            let byte_off = ws.active_session().byte_offset_of_cursor();
+            if ws.follow_wikilink_at(byte_off) {
+                return false;
+            }
         }
         if ws.active_session().mode == Mode::Read
             && let Some(diag_idx) = layout.diagram_index_at_line(ws.active_session().cursor.line)
@@ -643,185 +654,4 @@ fn cycle_settings_row(ws: &mut Workspace, dir: isize) {
         }
         _ => {}
     }
-}
-
-fn handle_document_key(
-    key: KeyEvent,
-    ws: &mut Workspace,
-    layout: &VisualLayout,
-    viewport_rows: usize,
-) {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let mut clear_toast = false;
-    {
-        let session = ws.active_session_mut();
-        match key.code {
-            KeyCode::Esc => {
-                if session.mode == Mode::Edit
-                    && let Some(diag_idx) = layout.active_diagram_drawer
-                {
-                    session.diagram_drawer_collapsed = Some(diag_idx);
-                }
-            }
-            KeyCode::Tab if session.mode == Mode::Edit => {
-                if session.table_tab(key.modifiers.contains(KeyModifiers::SHIFT)) {
-                    clear_toast = true;
-                }
-            }
-            KeyCode::BackTab if session.mode == Mode::Edit => {
-                if session.table_tab(true) {
-                    clear_toast = true;
-                }
-            }
-            KeyCode::Up => {
-                if session.mode == Mode::Read {
-                    session.scroll_row = session.scroll_row.saturating_sub(1);
-                } else if !session.move_table_vertical(-1) {
-                    let prev_diag = layout.diagram_index_at_line(session.cursor.line);
-                    let mut pref = session.preferred_col;
-                    session.cursor = layout.move_vertical(session.cursor, -1, &mut pref);
-                    session.preferred_col = pref;
-                    if layout.diagram_index_at_line(session.cursor.line) != prev_diag {
-                        session.diagram_drawer_collapsed = None;
-                    }
-                }
-            }
-            KeyCode::Down => {
-                if session.mode == Mode::Read {
-                    let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
-                    session.scroll_row = (session.scroll_row + 1).min(max_scroll);
-                } else if !session.move_table_vertical(1) {
-                    let prev_diag = layout.diagram_index_at_line(session.cursor.line);
-                    let mut pref = session.preferred_col;
-                    session.cursor = layout.move_vertical(session.cursor, 1, &mut pref);
-                    session.preferred_col = pref;
-                    if layout.diagram_index_at_line(session.cursor.line) != prev_diag {
-                        session.diagram_drawer_collapsed = None;
-                    }
-                }
-            }
-            KeyCode::PageUp => {
-                let step = viewport_rows.saturating_sub(2).max(1) as isize;
-                if session.mode == Mode::Read {
-                    session.scroll_row = session.scroll_row.saturating_sub(step as usize);
-                } else {
-                    let mut pref = session.preferred_col;
-                    session.cursor = layout.move_vertical(session.cursor, -step, &mut pref);
-                    session.preferred_col = pref;
-                }
-            }
-            KeyCode::PageDown => {
-                let step = viewport_rows.saturating_sub(2).max(1) as isize;
-                if session.mode == Mode::Read {
-                    let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
-                    session.scroll_row = (session.scroll_row + step as usize).min(max_scroll);
-                } else {
-                    let mut pref = session.preferred_col;
-                    session.cursor = layout.move_vertical(session.cursor, step, &mut pref);
-                    session.preferred_col = pref;
-                }
-            }
-            KeyCode::Left if session.mode != Mode::Read => session.move_left(),
-            KeyCode::Right if session.mode != Mode::Read => session.move_right(),
-            KeyCode::Home if session.mode != Mode::Read => session.move_home(),
-            KeyCode::End if session.mode != Mode::Read => session.move_end(),
-            KeyCode::Enter if session.mode != Mode::Read => {
-                if session.table_enter() {
-                    ws.toast = None;
-                    return;
-                }
-                let reopen_drawer = session.diagram_drawer_collapsed.is_some_and(|diag_idx| {
-                    layout.diagrams.get(diag_idx).is_some_and(|block| {
-                        session.cursor.line >= block.start_line
-                            && session.cursor.line <= block.end_line
-                    })
-                });
-                session.diagram_drawer_collapsed = None;
-                if !reopen_drawer {
-                    session.insert_newline();
-                    clear_toast = true;
-                }
-            }
-            KeyCode::Backspace if session.mode != Mode::Read => {
-                session.backspace();
-                clear_toast = true;
-            }
-            KeyCode::Delete if session.mode != Mode::Read => {
-                session.delete_forward();
-                clear_toast = true;
-            }
-            KeyCode::Char(ch) if session.mode != Mode::Read && !ctrl => {
-                let mut buf = [0u8; 4];
-                session.insert_text(ch.encode_utf8(&mut buf));
-                clear_toast = true;
-            }
-            _ => {}
-        }
-    }
-    if clear_toast {
-        ws.toast = None;
-    }
-}
-
-fn switch_workspace_mode(
-    ws: &mut Workspace,
-    old_layout: &VisualLayout,
-    next_mode: Mode,
-    rasterizer: &mut Rasterizer,
-    content_w: usize,
-    viewport_rows: usize,
-) {
-    let proto = ws.proto;
-    let lang = ws.lang;
-    let osc66_heading_scale = ws.osc66_enabled;
-    let palette = ws.palette.clone();
-    let session = ws.active_session_mut();
-    let from_read = session.mode == Mode::Read;
-    let anchor_line = if from_read {
-        old_layout
-            .rows
-            .get(session.scroll_row)
-            .and_then(|r| r.source_line)
-            .unwrap_or(session.cursor.line)
-    } else {
-        session.cursor.line
-    };
-    if from_read {
-        let cursor_vrow = old_layout.source_to_visual(session.cursor).vrow;
-        let visible_end = session.scroll_row.saturating_add(viewport_rows);
-        if cursor_vrow < session.scroll_row || cursor_vrow >= visible_end {
-            session.cursor = SourcePos {
-                line: anchor_line,
-                byte_col: 0,
-            };
-            session.preferred_col = None;
-        }
-    }
-    session.mode = next_mode;
-    session.diagram_drawer_collapsed = None;
-    session.pending_table_space = None;
-    let text = session.text();
-    let new_layout = build_visual_layout(LayoutParams {
-        text: &text,
-        mode: next_mode,
-        proto,
-        lang,
-        cursor: session.cursor,
-        is_mmd: session.is_mmd,
-        syntax_lang: session.syntax_lang.as_deref(),
-        pending_table_space: None,
-        content_width: content_w,
-        diagram_drawer_collapsed: None,
-        osc66_heading_scale,
-        palette: &palette,
-        rasterizer,
-    });
-    session.scroll_row = preserve_anchor_scroll(
-        old_layout,
-        session.scroll_row,
-        anchor_line,
-        &new_layout,
-        viewport_rows,
-    );
-    sync_scroll_for_mode(&new_layout, session, viewport_rows);
 }

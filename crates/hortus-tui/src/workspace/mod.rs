@@ -517,6 +517,15 @@ impl Workspace {
             .collect()
     }
 
+    pub fn clamp_focus_for_width(&mut self, term_width: u16) {
+        if term_width < NARROW_WIDTH_BREAKPOINT
+            && self.narrow_overlay_pane.is_none()
+            && matches!(self.focus, FocusPane::Left | FocusPane::Right)
+        {
+            self.focus = FocusPane::Center;
+        }
+    }
+
     pub fn left_rail_visible(&self, term_width: u16) -> bool {
         self.is_folder()
             && if term_width < NARROW_WIDTH_BREAKPOINT {

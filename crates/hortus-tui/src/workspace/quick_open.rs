@@ -43,6 +43,8 @@ pub struct DiagramViewerState {
     pub zoom: f64,
     pub pan_x: isize,
     pub pan_y: isize,
+    pub max_pan_x: isize,
+    pub max_pan_y: isize,
 }
 
 impl Default for DiagramViewerState {
@@ -54,7 +56,32 @@ impl Default for DiagramViewerState {
             zoom: 1.0,
             pan_x: 0,
             pan_y: 0,
+            max_pan_x: 0,
+            max_pan_y: 0,
         }
+    }
+}
+
+impl DiagramViewerState {
+    pub fn set_pan_bounds(&mut self, max_pan_x: isize, max_pan_y: isize) {
+        self.max_pan_x = max_pan_x.max(0);
+        self.max_pan_y = max_pan_y.max(0);
+        self.clamp_pan();
+    }
+
+    pub fn clamp_pan(&mut self) {
+        self.pan_x = self.pan_x.clamp(0, self.max_pan_x);
+        self.pan_y = self.pan_y.clamp(0, self.max_pan_y);
+    }
+
+    pub fn pan_by(&mut self, dx: isize, dy: isize) {
+        self.pan_x = self.pan_x.saturating_add(dx).clamp(0, self.max_pan_x);
+        self.pan_y = self.pan_y.saturating_add(dy).clamp(0, self.max_pan_y);
+    }
+
+    pub fn zoom_by(&mut self, delta: f64) {
+        self.zoom = (self.zoom + delta).clamp(0.6, 2.0);
+        self.clamp_pan();
     }
 }
 
@@ -166,6 +193,8 @@ impl Workspace {
             zoom: 1.0,
             pan_x: 0,
             pan_y: 0,
+            max_pan_x: 0,
+            max_pan_y: 0,
         };
     }
 }

@@ -337,7 +337,9 @@ impl Workspace {
         };
         let s = self.active_session_mut();
         s.mode = mode;
-        s.diagram_drawer_collapsed = None;
+        s.collapsed_drawer = None;
+        s.active_table_cell = None;
+        s.free_scroll = false;
         s.pending_table_space = None;
         self.tui_config.default_mode = Some(key.to_owned());
         self.patch_tui_config(TuiConfigPatch {

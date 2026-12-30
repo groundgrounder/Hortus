@@ -2,8 +2,9 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Interactive terminal event loop powered by Ratatui and Crossterm.
+//! Dirty-gated interactive event loop delegating all terminal output to `FrameWriter`.
 
+mod doc_keys;
 mod keys;
 mod mouse;
 
@@ -16,22 +17,15 @@ use crate::doc::session::DocSession;
 use crate::graphics::Rasterizer;
 use crate::i18n::Lang;
 use crate::render::{
-    RenderOverlay, UploadedImages, render_workspace_frame, should_show_cursor, workspace_geometry,
+    RenderOverlay, render_workspace_frame, should_show_cursor, workspace_geometry,
 };
-use crate::tty::{Proto, ProtoArg, encode_virtual_delete};
+use crate::tty::frame_writer::Osc66Payload;
+use crate::tty::{CellMetrics, FrameCommit, FrameWriter, ImageRegistry, ProtoArg, TerminalGuard};
 use crate::workspace::{
     AgentField, FocusPane, LeftTab, OpenOptions, RightTab, Workspace, WorkspaceEnv,
 };
-use base64::Engine as _;
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
+use crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
 use ratatui_core::layout::Rect;
-use ratatui_core::terminal::Terminal;
-use ratatui_crossterm::CrosstermBackend;
-use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -41,25 +35,6 @@ pub struct RunOptions<'a> {
     pub proto_arg: Option<ProtoArg>,
     pub lang: Lang,
     pub theme: Option<&'a str>,
-}
-
-struct TerminalGuard {
-    uploaded: UploadedImages,
-    proto: Proto,
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let mut out = io::stdout();
-        if self.proto == Proto::Kitty {
-            for id in self.uploaded.image_ids() {
-                let _ = out.write_all(encode_virtual_delete(id).as_bytes());
-            }
-        }
-        let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen);
-        let _ = disable_raw_mode();
-        let _ = out.flush();
-    }
 }
 
 pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
@@ -75,75 +50,97 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    enable_raw_mode().map_err(|e| e.to_string())?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture).map_err(|e| e.to_string())?;
-    let mut guard = TerminalGuard {
-        uploaded: UploadedImages::default(),
-        proto: ws.proto,
-    };
-
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
+    let mut guard = TerminalGuard::enter(ws.proto)?;
+    let (init_w, init_h) = crossterm::terminal::size().map_err(|e| e.to_string())?;
+    let mut current_area = Rect::new(0, 0, init_w, init_h);
+    let mut writer = FrameWriter::new(current_area)?;
     let mut rasterizer = Rasterizer::new();
 
+    let mut dirty = true;
+    let mut last_layout: Option<VisualLayout> = None;
+    let mut last_overlay = RenderOverlay::default();
+    let mut last_geom = workspace_geometry(current_area, &ws);
+
     loop {
-        ws.poll_agent_events();
-        ws.poll_settings_connection();
-        let size = terminal.size().map_err(|e| e.to_string())?;
-        let area = Rect::new(0, 0, size.width, size.height);
-        ws.last_frame_width = size.width;
-        let geom = workspace_geometry(area, &ws);
-        let layout = build_workspace_layout(
-            &mut ws,
-            &mut rasterizer,
-            geom.content_width as usize,
-            geom.viewport_rows as usize,
-        );
+        if ws.poll_agent_events() {
+            dirty = true;
+        }
+        if ws.poll_settings_connection() {
+            dirty = true;
+        }
 
-        if ws.pending_raster_clear {
-            if guard.proto == Proto::Kitty {
-                let mut out = io::stdout();
-                for id in guard.uploaded.image_ids() {
-                    let _ = out.write_all(encode_virtual_delete(id).as_bytes());
-                }
-                let _ = out.flush();
+        if dirty {
+            let (cols, rows) = crossterm::terminal::size().map_err(|e| e.to_string())?;
+            current_area = Rect::new(0, 0, cols, rows);
+            guard.refresh_cell_metrics();
+            ws.last_frame_width = cols;
+            ws.clamp_focus_for_width(cols);
+
+            if ws.pending_raster_clear {
+                guard.registry.queue_clear_all();
+                guard.proto = ws.proto;
+                ws.pending_raster_clear = false;
             }
-            guard.uploaded.clear();
-            guard.proto = ws.proto;
-            ws.pending_raster_clear = false;
-        }
 
-        let mut overlay = RenderOverlay::default();
-        terminal
-            .draw(|frame| {
-                overlay = render_workspace_frame(frame, &ws, &layout, &mut rasterizer);
-            })
-            .map_err(|e| e.to_string())?;
-
-        if let Some(clip_text) = ws.pending_clipboard_osc52.take() {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(clip_text.as_bytes());
-            let mut out = io::stdout();
-            let _ = write!(out, "\x1b]52;c;{b64}\x07");
-            let _ = out.flush();
-        }
-
-        if ws.proto == Proto::Kitty {
-            let extra =
-                overlay.encode_protocol_stream(&layout, ws.proto, &ws.palette, &mut guard.uploaded);
-            if !extra.is_empty() {
-                let mut out = io::stdout();
-                out.write_all(extra.as_bytes()).map_err(|e| e.to_string())?;
-                out.flush().map_err(|e| e.to_string())?;
-            }
-        }
-        if should_show_cursor(&ws)
-            && let Some((cx, cy)) = overlay.cursor_screen
-        {
-            let _ = terminal.set_cursor_position((cx, cy));
-            let _ = terminal.show_cursor();
-        } else {
-            let _ = terminal.hide_cursor();
+            let geom = workspace_geometry(current_area, &ws);
+            let layout = build_workspace_layout(
+                &mut ws,
+                &mut rasterizer,
+                &mut guard.registry,
+                guard.cell_metrics,
+                geom.content_width as usize,
+                geom.viewport_rows as usize,
+            );
+            let clip_text = ws.pending_clipboard_osc52.take();
+            let proto = ws.proto;
+            let palette = ws.palette.clone();
+            let show_cursor = should_show_cursor(&ws);
+            let cell_metrics = guard.cell_metrics;
+            let (frame_overlay, cursor) =
+                writer.render(current_area, &mut guard.registry, |frame, reg| {
+                    let ov = render_workspace_frame(
+                        frame,
+                        &ws,
+                        &layout,
+                        &mut rasterizer,
+                        reg,
+                        cell_metrics,
+                    );
+                    let cur = show_cursor.then_some(ov.cursor_screen).flatten();
+                    (ov, cur)
+                })?;
+            let images = frame_overlay.collect_frame_images(&layout);
+            let osc66: Vec<Osc66Payload<'_>> = frame_overlay
+                .osc66_runs
+                .iter()
+                .map(|run| Osc66Payload {
+                    screen_row: run.screen_row,
+                    screen_col: run.screen_col,
+                    scale: run.scale,
+                    text: run.text.as_str(),
+                    fg: palette.heading_fg,
+                    bg: palette.doc_bg,
+                    ansi: palette.ansi,
+                })
+                .collect();
+            writer.flush_stdout(
+                &mut guard,
+                FrameCommit {
+                    proto,
+                    images,
+                    osc66,
+                    clipboard_osc52: clip_text.as_deref(),
+                    cursor,
+                },
+            )?;
+            ws.diagram_viewer.set_pan_bounds(
+                frame_overlay.diagram_viewer_max_pan.0,
+                frame_overlay.diagram_viewer_max_pan.1,
+            );
+            last_geom = geom;
+            last_layout = Some(layout);
+            last_overlay = frame_overlay;
+            dirty = false;
         }
 
         let poll_timeout = if ws.agent.is_busy() || ws.settings.is_testing_connection() {
@@ -154,66 +151,151 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
         if !event::poll(poll_timeout).map_err(|e| e.to_string())? {
             continue;
         }
-        match event::read().map_err(|e| e.to_string())? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if handle_workspace_key(
-                    key,
-                    &mut ws,
-                    &layout,
-                    &mut rasterizer,
-                    geom.content_width as usize,
-                    geom.viewport_rows as usize,
-                    size.width,
-                ) {
-                    break;
-                }
-            }
-            Event::Mouse(mouse) => {
-                handle_workspace_mouse(
-                    mouse,
-                    &mut ws,
-                    &layout,
-                    &overlay,
-                    geom.viewport_rows as usize,
-                    size.width,
-                );
-            }
-            Event::Paste(pasted) => {
-                if ws.settings.open {
-                    match ws.settings.editing_field {
-                        Some(AgentField::BaseUrl) => {
-                            ws.settings.base_url_draft.insert_str(&pasted);
+
+        let mut should_quit = false;
+        let mut first = Some(event::read().map_err(|e| e.to_string())?);
+        let mut pending_resize: Option<(u16, u16)> = None;
+
+        while let Some(ev) = first.take().or_else(|| {
+            event::poll(Duration::ZERO)
+                .ok()
+                .filter(|&ready| ready)
+                .and_then(|_| event::read().ok())
+        }) {
+            match ev {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if let Some(layout) = last_layout.as_ref() {
+                        if handle_workspace_key(
+                            key,
+                            &mut ws,
+                            layout,
+                            &mut rasterizer,
+                            &mut guard.registry,
+                            guard.cell_metrics,
+                            last_geom.content_width as usize,
+                            last_geom.viewport_rows as usize,
+                            current_area.width,
+                        ) {
+                            should_quit = true;
+                            break;
                         }
-                        Some(AgentField::ApiKey) => {
-                            ws.settings.api_key_draft.insert_str(&pasted);
-                        }
-                        None => {}
+                        dirty = true;
+                        break;
                     }
-                } else if ws.quick_open.open {
-                    ws.quick_open.query.insert_str(&pasted);
-                    ws.quick_open.selected = 0;
-                    ws.rebuild_quick_open_entries();
-                } else if ws.focus == FocusPane::Left && ws.left_tab == LeftTab::Search {
-                    ws.search_query.insert_str(&pasted);
-                    ws.left_selected = 0;
-                    ws.update_search_hits();
-                } else if ws.focus == FocusPane::Right && ws.right_tab == RightTab::Agent {
-                    ws.agent.draft.insert_str(&pasted);
-                    ws.agent.sync_slash_picker();
-                } else if ws.active_session().mode != Mode::Read {
-                    ws.active_session_mut().insert_text(&pasted);
-                    ws.toast = None;
+                }
+                Event::Key(_) | Event::FocusGained | Event::FocusLost => {}
+                Event::Resize(w, h) => {
+                    pending_resize = Some((w, h));
+                }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved
+                    | MouseEventKind::Up(_)
+                    | MouseEventKind::Drag(_)
+                    | MouseEventKind::ScrollLeft
+                    | MouseEventKind::ScrollRight => {}
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        if let Some(layout) = last_layout.as_ref()
+                            && handle_workspace_mouse(
+                                mouse,
+                                &mut ws,
+                                layout,
+                                &last_overlay,
+                                last_geom.viewport_rows as usize,
+                                current_area.width,
+                            )
+                        {
+                            dirty = true;
+                        }
+                    }
+                    MouseEventKind::Down(_) => {
+                        if let Some(layout) = last_layout.as_ref()
+                            && handle_workspace_mouse(
+                                mouse,
+                                &mut ws,
+                                layout,
+                                &last_overlay,
+                                last_geom.viewport_rows as usize,
+                                current_area.width,
+                            )
+                        {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                },
+                Event::Paste(pasted) => {
+                    if apply_paste_event(&mut ws, &pasted) {
+                        dirty = true;
+                        break;
+                    }
                 }
             }
-            _ => {}
+        }
+
+        if should_quit {
+            break;
+        }
+        if let Some((w, h)) = pending_resize {
+            let next_area = Rect::new(0, 0, w, h);
+            let metrics_changed = guard.refresh_cell_metrics();
+            if next_area != current_area || metrics_changed {
+                current_area = next_area;
+                ws.clamp_focus_for_width(w);
+                dirty = true;
+            }
         }
     }
     Ok(())
 }
 
+pub fn apply_paste_event(ws: &mut Workspace, pasted: &str) -> bool {
+    if pasted.is_empty() || ws.diagram_viewer.open {
+        return false;
+    }
+    if ws.settings.open {
+        return match ws.settings.editing_field {
+            Some(AgentField::BaseUrl) => ws.settings.base_url_draft.insert_str(pasted),
+            Some(AgentField::ApiKey) => ws.settings.api_key_draft.insert_str(pasted),
+            None => false,
+        };
+    }
+    if ws.quick_open.open {
+        if ws.quick_open.query.insert_str(pasted) {
+            ws.quick_open.selected = 0;
+            ws.rebuild_quick_open_entries();
+            return true;
+        }
+        return false;
+    }
+    if ws.focus == FocusPane::Left && ws.left_tab == LeftTab::Search {
+        if ws.search_query.insert_str(pasted) {
+            ws.left_selected = 0;
+            ws.update_search_hits();
+            return true;
+        }
+        return false;
+    }
+    if ws.focus == FocusPane::Right && ws.right_tab == RightTab::Agent {
+        if ws.agent.draft.insert_str(pasted) {
+            ws.agent.sync_slash_picker();
+            return true;
+        }
+        return false;
+    }
+    if ws.focus == FocusPane::Center && ws.active_session().mode != Mode::Read {
+        ws.active_session_mut().insert_text(pasted);
+        ws.toast = None;
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn build_workspace_layout(
     ws: &mut Workspace,
     rasterizer: &mut Rasterizer,
+    image_registry: &mut ImageRegistry,
+    cell_metrics: CellMetrics,
     content_width: usize,
     viewport_rows: usize,
 ) -> VisualLayout {
@@ -231,10 +313,13 @@ pub fn build_workspace_layout(
         cursor: session.cursor,
         is_mmd: session.is_mmd,
         syntax_lang: session.syntax_lang.as_deref(),
+        active_table_cell: session.active_table_cell,
         pending_table_space: session.pending_table_space,
         content_width,
-        diagram_drawer_collapsed: session.diagram_drawer_collapsed,
+        collapsed_drawer: session.collapsed_drawer,
         osc66_heading_scale: osc66,
+        cell_metrics,
+        image_registry,
         palette: &palette,
         rasterizer,
     });
@@ -255,9 +340,10 @@ pub(super) fn sync_scroll_for_mode(
             viewport_rows,
         );
         session.pending_scroll_to_cursor = false;
+        session.free_scroll = false;
         return;
     }
-    if session.mode == Mode::Read {
+    if session.mode == Mode::Read || session.free_scroll {
         let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
         session.scroll_row = session.scroll_row.min(max_scroll);
     } else {

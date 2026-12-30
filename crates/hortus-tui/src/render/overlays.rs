@@ -4,18 +4,20 @@
 
 //! Frameless modal overlays: Quick Open (`Ctrl+P`) and Diagram Viewer.
 
-use crate::doc::layout::{CELL_PX_H, CELL_PX_W};
-use crate::graphics::{Rasterizer, render_mermaid_ascii};
+use crate::graphics::{AssetKind, Rasterizer, render_mermaid_ascii};
 use crate::i18n::{Key, tr};
 use crate::render::document::write_placeholder_row_clipped;
 use crate::render::{DiagramViewerClick, RenderOverlay, VisibleSlice};
-use crate::tty::Proto;
-use crate::ui::{SelectableList, display_width, draw_hrule, fill_band, fill_rect, put_str};
+use crate::tty::{CellMetrics, ImageAssetKey, ImageRegistry, Proto};
+use crate::ui::{
+    SelectableList, display_width, draw_hrule, fill_band, fill_rect, grapheme_width, put_str,
+};
 use crate::workspace::{QuickOpenEntry, Workspace};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Modifier, Style};
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) fn render_quick_open(
     buf: &mut Buffer,
@@ -194,6 +196,8 @@ pub(super) fn render_diagram_viewer(
     area: Rect,
     ws: &Workspace,
     rasterizer: &mut Rasterizer,
+    image_registry: &mut ImageRegistry,
+    cell_metrics: CellMetrics,
     overlay: &mut RenderOverlay,
 ) {
     let palette = &ws.palette;
@@ -258,21 +262,34 @@ pub(super) fn render_diagram_viewer(
     fill_rect(buf, stage, palette.doc_bg_color());
 
     if ws.proto == Proto::Kitty {
-        let base_w = (f64::from(stage.width) * f64::from(CELL_PX_W) * 0.45).clamp(220.0, 900.0);
+        let base_w =
+            (f64::from(stage.width) * f64::from(cell_metrics.width_px) * 0.45).clamp(220.0, 900.0);
         let target_w = (base_w * ws.diagram_viewer.zoom).clamp(220.0, 1200.0);
-        match rasterizer.rasterize_mermaid(&ws.diagram_viewer.source, target_w, palette) {
-            Ok(image) => {
-                let img_cols = ((image.width_px as f32 / CELL_PX_W).ceil() as usize).max(1);
-                let img_rows = ((image.height_px as f32 / CELL_PX_H).ceil() as usize).max(1);
+        match rasterizer.rasterize_mermaid_scaled(
+            &ws.diagram_viewer.source,
+            target_w,
+            cell_metrics,
+            palette,
+        ) {
+            Ok((image, cols_u16, rows_u16)) => {
+                let img_cols = cols_u16 as usize;
+                let img_rows = rows_u16 as usize;
                 let max_pan_x = img_cols.saturating_sub(stage.width as usize) as isize;
                 let max_pan_y = img_rows.saturating_sub(stage.height as usize) as isize;
+                overlay.diagram_viewer_max_pan = (max_pan_x, max_pan_y);
                 let col_start = ws.diagram_viewer.pan_x.clamp(0, max_pan_x) as usize;
                 let row_start = ws.diagram_viewer.pan_y.clamp(0, max_pan_y) as usize;
                 let vis_cols = (img_cols - col_start).min(stage.width as usize);
                 let vis_rows = (img_rows - row_start).min(stage.height as usize);
                 let draw_x = stage.x + stage.width.saturating_sub(vis_cols as u16) / 2;
                 let draw_y = stage.y + stage.height.saturating_sub(vis_rows as u16) / 2;
-                let image_id = 900_000 + ws.diagram_viewer.diagram_idx as u32;
+                let image_id = image_registry.id_for(ImageAssetKey::new(
+                    AssetKind::Diagram,
+                    &ws.diagram_viewer.source,
+                    image.width_px,
+                    image.height_px,
+                    palette.cache_fingerprint(),
+                ));
                 let placement_id = 1u32;
                 for dy in 0..vis_rows {
                     write_placeholder_row_clipped(
@@ -292,8 +309,8 @@ pub(super) fn render_diagram_viewer(
                 overlay.extra_images.push((
                     image_id,
                     placement_id,
-                    img_cols as u16,
-                    img_rows as u16,
+                    cols_u16,
+                    rows_u16,
                     Arc::clone(&image),
                 ));
                 overlay.visible_slices.push(VisibleSlice {
@@ -311,6 +328,7 @@ pub(super) fn render_diagram_viewer(
                 });
             }
             Err(_) => {
+                overlay.diagram_viewer_max_pan = (0, 0);
                 put_str(
                     buf,
                     stage.x + 2,
@@ -324,9 +342,13 @@ pub(super) fn render_diagram_viewer(
     } else {
         let lines = render_mermaid_ascii(&ws.diagram_viewer.source)
             .unwrap_or_else(|_| vec![tr(lang, Key::UnsupportedDiagram).to_owned()]);
+        let max_line_w = lines.iter().map(|l| display_width(l)).max().unwrap_or(0);
+        let stage_inner_w = stage.width.saturating_sub(3) as usize;
+        let max_pan_x = max_line_w.saturating_sub(stage_inner_w) as isize;
         let max_pan_y = lines.len().saturating_sub(stage.height as usize) as isize;
+        overlay.diagram_viewer_max_pan = (max_pan_x, max_pan_y);
         let row_start = ws.diagram_viewer.pan_y.clamp(0, max_pan_y) as usize;
-        let col_start = ws.diagram_viewer.pan_x.max(0) as usize;
+        let col_start = ws.diagram_viewer.pan_x.clamp(0, max_pan_x) as usize;
         let st = Style::default()
             .fg(palette.ink_secondary_color())
             .bg(palette.doc_bg_color());
@@ -336,13 +358,13 @@ pub(super) fn render_diagram_viewer(
             .take(stage.height as usize)
             .enumerate()
         {
-            let sliced: String = line.chars().skip(col_start).collect();
+            let sliced = slice_from_display_col(line, col_start);
             put_str(
                 buf,
                 stage.x + 2,
                 stage.y + dy as u16,
                 stage.right() - 1,
-                &sliced,
+                sliced,
                 st,
             );
         }
@@ -356,4 +378,15 @@ pub(super) fn render_diagram_viewer(
         tr(lang, Key::DiagramViewerHint),
         muted,
     );
+}
+
+fn slice_from_display_col(line: &str, start_col: usize) -> &str {
+    let mut col = 0usize;
+    for (idx, g) in line.grapheme_indices(true) {
+        if col >= start_col {
+            return &line[idx..];
+        }
+        col += grapheme_width(g);
+    }
+    ""
 }

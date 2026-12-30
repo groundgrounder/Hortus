@@ -9,10 +9,10 @@ use crate::doc::layout::{LayoutParams, VisualLayout, build_visual_layout, ensure
 use crate::graphics::Rasterizer;
 use crate::i18n::Lang;
 use crate::render::{
-    RenderOverlay, UploadedImages, render_workspace_frame, should_show_cursor, workspace_geometry,
+    RenderOverlay, render_workspace_frame, should_show_cursor, workspace_geometry,
 };
 use crate::theme::Palette;
-use crate::tty::{PLACEHOLDER_CHAR, ProtoArg};
+use crate::tty::{CellMetrics, ImageRegistry, PLACEHOLDER_CHAR, ProtoArg};
 use crate::ui::grapheme_width;
 use crate::workspace::agent::AgentPicker;
 use crate::workspace::{LeftTab, OpenOptions, RightTab, SettingsTab, Workspace, WorkspaceEnv};
@@ -110,6 +110,8 @@ pub fn dump_workspace_frame(
     let area = Rect::new(0, 0, cols, rows);
     let geom = workspace_geometry(area, ws);
     let mut rasterizer = Rasterizer::new();
+    let mut image_registry = ImageRegistry::default();
+    let cell_metrics = CellMetrics::DEFAULT;
     let proto = ws.proto;
     let lang = ws.lang;
     let osc66 = ws.osc66_enabled;
@@ -125,10 +127,13 @@ pub fn dump_workspace_frame(
             cursor: session.cursor,
             is_mmd: session.is_mmd,
             syntax_lang: session.syntax_lang.as_deref(),
+            active_table_cell: session.active_table_cell,
             pending_table_space: session.pending_table_space,
             content_width: geom.content_width as usize,
-            diagram_drawer_collapsed: session.diagram_drawer_collapsed,
+            collapsed_drawer: session.collapsed_drawer,
             osc66_heading_scale: osc66,
+            cell_metrics,
+            image_registry: &mut image_registry,
             palette: &palette_clone,
             rasterizer: &mut rasterizer,
         });
@@ -148,13 +153,37 @@ pub fn dump_workspace_frame(
     let mut overlay = RenderOverlay::default();
     terminal
         .draw(|frame| {
-            overlay = render_workspace_frame(frame, ws, &layout, &mut rasterizer);
+            overlay = render_workspace_frame(
+                frame,
+                ws,
+                &layout,
+                &mut rasterizer,
+                &mut image_registry,
+                cell_metrics,
+            );
         })
         .map_err(|e| e.to_string())?;
 
-    let mut uploaded = UploadedImages::default();
-    let proto_stream =
-        overlay.encode_protocol_stream(&layout, ws.proto, &ws.palette, &mut uploaded);
+    let mut proto_buf = Vec::new();
+    let frame_imgs = overlay.collect_frame_images(&layout);
+    image_registry.sync_frame_resources(&frame_imgs, ws.proto, &mut proto_buf);
+    let proto_stream_len = proto_buf.len()
+        + overlay
+            .osc66_runs
+            .iter()
+            .map(|r| {
+                crate::tty::encode_osc66_heading(
+                    r.scale,
+                    &r.text,
+                    r.screen_row,
+                    r.screen_col,
+                    ws.palette.heading_fg,
+                    ws.palette.doc_bg,
+                    ws.palette.ansi,
+                )
+                .len()
+            })
+            .sum::<usize>();
 
     let buffer = terminal.backend().buffer();
     let is_svg = out_path
@@ -164,7 +193,7 @@ pub fn dump_workspace_frame(
     Ok(if is_svg {
         render_frame_svg(buffer, &layout, &overlay, &ws.palette, cols, rows, ws)
     } else {
-        render_frame_text(buffer, &layout, &overlay, ws, proto_stream.len())
+        render_frame_text(buffer, &layout, &overlay, ws, proto_stream_len)
     })
 }
 

@@ -15,10 +15,7 @@ use crate::doc::layout::VisualLayout;
 use crate::graphics::{RasterImage, Rasterizer};
 use crate::i18n::{Key, tr};
 use crate::theme::Palette;
-use crate::tty::{
-    PLACEHOLDER_CHAR, Proto, encode_image_upload, encode_osc66_heading, encode_placeholder_slice,
-    encode_virtual_placement,
-};
+use crate::tty::{CellMetrics, FrameImageRef, ImageRegistry, PLACEHOLDER_CHAR, Proto};
 use crate::ui::{display_width, fill_band, fill_rect, put_str};
 use crate::workspace::{FocusPane, LeftTab, RightTab, SettingsTab, Workspace};
 use document::render_document_stream;
@@ -26,10 +23,9 @@ use overlays::{render_diagram_viewer, render_quick_open};
 use rails::{render_left_rail, render_right_rail};
 use ratatui_core::buffer::{Buffer, CellDiffOption};
 use ratatui_core::layout::Rect;
-use ratatui_core::style::{Modifier, Style};
+use ratatui_core::style::{Color, Modifier, Style};
 use ratatui_core::terminal::Frame;
 use settings::render_settings_dialog;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -123,7 +119,7 @@ pub fn workspace_geometry(area: Rect, ws: &Workspace) -> WorkspaceGeometry {
         )
     });
     let center_x = area.x + left_w;
-    let center_w = area.width.saturating_sub(left_w + right_w).max(20);
+    let center_w = area.width.saturating_sub(left_w + right_w);
     let center_rect = Rect::new(center_x, area.y, center_w, body_h);
 
     let (tabline_rect, standalone_banner_rect, doc_y, doc_h) = if body_h > 1 {
@@ -147,7 +143,11 @@ pub fn workspace_geometry(area: Rect, ws: &Workspace) -> WorkspaceGeometry {
     };
 
     let doc_viewport_rect = Rect::new(center_x, doc_y, center_w, doc_h);
-    let max_content = center_w.saturating_sub(4).max(20);
+    let max_content = if center_w >= 24 {
+        center_w.saturating_sub(4)
+    } else {
+        center_w
+    };
     let content_w = max_content.min(84);
     let content_origin_x = center_x + center_w.saturating_sub(content_w) / 2;
 
@@ -185,32 +185,18 @@ pub fn should_show_cursor(ws: &Workspace) -> bool {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct UploadedImages {
-    data: HashSet<u32>,
-    placements: HashSet<(u32, u32, u16, u16)>,
-}
-
-impl UploadedImages {
-    pub fn image_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.data.iter().copied()
-    }
-
-    pub fn clear(&mut self) {
-        self.data.clear();
-        self.placements.clear();
-    }
-}
-
-#[derive(Clone, Debug, Default)]
 pub struct RenderOverlay {
     pub visible_slices: Vec<VisibleSlice>,
     pub extra_images: Vec<(u32, u32, u16, u16, Arc<RasterImage>)>,
     pub osc66_runs: Vec<Osc66Run>,
+    pub left_rail_rect: Option<Rect>,
+    pub right_rail_rect: Option<Rect>,
     pub content_origin_x: u16,
     pub content_origin_y: u16,
     pub content_width: u16,
     pub viewport_rows: u16,
     pub cursor_screen: Option<(u16, u16)>,
+    pub diagram_viewer_max_pan: (isize, isize),
     pub left_tabs: Vec<(Rect, LeftTab)>,
     pub left_rows: Vec<(Rect, usize)>,
     pub clear_tag_rect: Option<Rect>,
@@ -241,71 +227,59 @@ pub struct RenderOverlay {
 }
 
 impl RenderOverlay {
-    pub fn encode_protocol_stream(
-        &self,
-        layout: &VisualLayout,
-        proto: Proto,
-        palette: &Palette,
-        uploaded: &mut UploadedImages,
-    ) -> String {
-        if proto != Proto::Kitty {
-            return String::new();
-        }
-        let mut out = String::new();
+    /// Collects image upload/placement descriptors referenced by the current frame.
+    ///
+    /// Placeholders themselves are written exclusively via the Ratatui `Buffer` diff so every
+    /// `U+10EEEE` cell carries the theme `doc_bg` background and zero underline attribute.
+    pub fn collect_frame_images<'a>(&'a self, layout: &'a VisualLayout) -> Vec<FrameImageRef<'a>> {
+        let mut refs = Vec::with_capacity(self.visible_slices.len());
         for slice in &self.visible_slices {
-            let (image_id, placement_id, cols, rows, png) =
-                if let Some(extra_idx) = slice.extra_image_idx {
-                    let Some((id, pid, c, r, img)) = self.extra_images.get(extra_idx) else {
-                        continue;
-                    };
-                    (*id, *pid, *c, *r, img.png.as_slice())
-                } else {
-                    let Some(placement) = layout.placements.get(slice.placement_idx) else {
-                        continue;
-                    };
-                    (
-                        placement.image_id,
-                        placement.placement_id,
-                        placement.cols,
-                        placement.rows,
-                        placement.image.png.as_slice(),
-                    )
-                };
-            if uploaded.data.insert(image_id) {
-                out.push_str(&encode_image_upload(image_id, png));
+            if let Some(extra_idx) = slice.extra_image_idx {
+                if let Some((id, pid, cols, rows, img)) = self.extra_images.get(extra_idx) {
+                    refs.push(FrameImageRef {
+                        image_id: *id,
+                        placement_id: *pid,
+                        cols: *cols,
+                        rows: *rows,
+                        png: img.png.as_slice(),
+                    });
+                }
+            } else if let Some(placement) = layout.placements.get(slice.placement_idx) {
+                refs.push(FrameImageRef {
+                    image_id: placement.image_id,
+                    placement_id: placement.placement_id,
+                    cols: placement.cols,
+                    rows: placement.rows,
+                    png: placement.image.png.as_slice(),
+                });
             }
-            let key = (image_id, placement_id, cols, rows);
-            if uploaded.placements.insert(key) {
-                out.push_str(&encode_virtual_placement(
-                    image_id,
-                    placement_id,
-                    cols,
-                    rows,
-                ));
-            }
-            out.push_str(&encode_placeholder_slice(
-                image_id,
-                placement_id,
-                slice.screen_x,
-                slice.screen_y,
-                slice.img_row_start,
-                slice.img_row_end,
-                slice.img_col_start,
-                slice.img_col_end,
-            ));
         }
-        for run in &self.osc66_runs {
-            out.push_str(&encode_osc66_heading(
-                run.scale,
-                &run.text,
-                run.screen_row,
-                run.screen_col,
-                palette.heading_fg,
-                palette.doc_bg,
-                palette.ansi,
-            ));
-        }
-        out
+        refs
+    }
+
+    fn clear_underlying_hits(&mut self) {
+        self.left_tabs.clear();
+        self.left_rows.clear();
+        self.clear_tag_rect = None;
+        self.doc_tabs.clear();
+        self.quick_open_trigger = None;
+        self.upgrade_folder_trigger = None;
+        self.right_tabs.clear();
+        self.right_rows.clear();
+        self.restore_buttons.clear();
+        self.agent_open_settings_trigger = None;
+        self.agent_thought_toggles.clear();
+        self.agent_approval_buttons.clear();
+        self.agent_picker_rows.clear();
+        self.agent_effort_collapse_trigger = None;
+        self.agent_refresh_models_trigger = None;
+        self.agent_model_trigger = None;
+        self.agent_effort_trigger = None;
+        self.agent_perm_trigger = None;
+        self.agent_input_rect = None;
+        self.status_theme_trigger = None;
+        self.status_settings_trigger = None;
+        self.image_slice_rects.clear();
     }
 }
 
@@ -314,6 +288,8 @@ pub fn render_workspace_frame(
     ws: &Workspace,
     layout: &VisualLayout,
     rasterizer: &mut Rasterizer,
+    image_registry: &mut ImageRegistry,
+    cell_metrics: CellMetrics,
 ) -> RenderOverlay {
     let area = frame.area();
     let buf = frame.buffer_mut();
@@ -323,12 +299,30 @@ pub fn render_workspace_frame(
     fill_rect(buf, area, palette.doc_bg_color());
 
     let mut overlay = RenderOverlay {
+        left_rail_rect: geom.left_rect,
+        right_rail_rect: geom.right_rect,
         content_origin_x: geom.content_origin_x,
         content_origin_y: geom.doc_viewport_rect.y,
         content_width: geom.content_width,
         viewport_rows: geom.viewport_rows,
         ..RenderOverlay::default()
     };
+
+    if area.width < 20 || area.height < 4 {
+        let msg = tr(ws.lang, Key::EmptyFolder);
+        let hint = if area.width >= 6 { msg } else { "…" };
+        put_str(
+            buf,
+            area.x,
+            area.y,
+            area.right(),
+            hint,
+            Style::default()
+                .fg(palette.ink_muted_color())
+                .bg(palette.doc_bg_color()),
+        );
+        return overlay;
+    }
 
     if let Some(tab_rect) = geom.tabline_rect {
         render_tabline(buf, tab_rect, ws, &mut overlay);
@@ -358,13 +352,23 @@ pub fn render_workspace_frame(
         render_right_rail(buf, right_rect, ws, &mut overlay);
     }
 
-    if ws.diagram_viewer.open || ws.settings.open || ws.quick_open.open {
+    let modal_open = ws.diagram_viewer.open || ws.settings.open || ws.quick_open.open;
+    if modal_open {
         overlay.visible_slices.clear();
         overlay.osc66_runs.clear();
         overlay.cursor_screen = None;
+        overlay.clear_underlying_hits();
         dim_backdrop_for_modal(buf, area, palette);
         if ws.diagram_viewer.open {
-            render_diagram_viewer(buf, area, ws, rasterizer, &mut overlay);
+            render_diagram_viewer(
+                buf,
+                area,
+                ws,
+                rasterizer,
+                image_registry,
+                cell_metrics,
+                &mut overlay,
+            );
         } else if ws.settings.open {
             render_settings_dialog(buf, area, ws, &mut overlay);
         } else if ws.quick_open.open {
@@ -373,6 +377,10 @@ pub fn render_workspace_frame(
     }
 
     render_statusline_workspace(buf, geom.statusline_rect, ws, &mut overlay);
+    if modal_open {
+        overlay.status_theme_trigger = None;
+        overlay.status_settings_trigger = None;
+    }
     overlay
 }
 
@@ -552,7 +560,8 @@ fn dim_backdrop_for_modal(buf: &mut Buffer, area: Rect, palette: &Palette) {
                 }
                 cell.set_bg(dim_bg);
                 cell.set_fg(dim_fg);
-                cell.modifier.remove(Modifier::BOLD | Modifier::UNDERLINED);
+                cell.underline_color = Color::Reset;
+                cell.modifier = Modifier::empty();
             }
         }
     }
