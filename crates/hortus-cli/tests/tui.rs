@@ -139,3 +139,128 @@ $$
     assert!(!stxt.contains("  Text  "), "{stxt}");
     assert!(!stxt.contains('\x1b'));
 }
+
+#[test]
+fn tui_cli_supports_presets_ansi_custom_theme_config_and_booktabs_output() {
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let themes_dir = cfg_dir.join("themes");
+    fs::create_dir_all(&themes_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "font_size = 15.0\n[tui]\ntheme = \"custom\"\n",
+    )
+    .unwrap();
+    fs::write(
+        themes_dir.join("custom.toml"),
+        r##"
+inherits = "kanagawa_wave"
+"ui.background" = { bg = "bg" }
+"ui.panel" = { bg = "mantle" }
+"ui.text" = "fg"
+"ui.selection" = { fg = "accent" }
+"markup.heading" = { fg = "heading", modifiers = ["bold"] }
+"markup.link.url" = { fg = "link" }
+"keyword" = "keyword"
+"constant.numeric" = "constant"
+
+[palette]
+bg = "#142028"
+mantle = "#101820"
+fg = "#E6EDF3"
+accent = "#58A6FF"
+heading = "#D2A8FF"
+link = "#79C0FF"
+keyword = "#FF7B72"
+constant = "#FFA657"
+"##,
+    )
+    .unwrap();
+
+    let note = tmp.path().join("sample.md");
+    fs::write(
+        &note,
+        "\
+# Theme Check
+
+| 项目 | 数值 | 说明 |
+| :--- | :---: | ---: |
+| 延迟 | 16ms | 无竖线 |
+
+```rust
+pub fn render() -> bool {
+    let ok = true;
+    ok
+}
+```
+",
+    )
+    .unwrap();
+
+    // Reads [tui] theme = "custom" from isolated HORTUS_CONFIG_DIR.
+    let custom_out = tmp.path().join("custom.txt");
+    let res = Command::new(bin)
+        .env("HORTUS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "tui",
+            note.to_str().unwrap(),
+            "--mode",
+            "edit",
+            "--proto",
+            "ascii",
+            "--lang",
+            "zh",
+            "--cursor",
+            "9:5",
+            "--dump-frame",
+            "120x36",
+            "--out-svg-or-txt",
+            custom_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let out = fs::read_to_string(&custom_out).unwrap();
+    assert!(out.contains("custom.toml  UTF-8  "), "{out}");
+    assert!(out.contains('─'), "{out}");
+    assert!(!out.contains('│'), "{out}");
+    assert!(!out.contains("| --- |"), "{out}");
+    assert!(!out.contains("```"), "{out}");
+    assert!(out.contains("rust"), "{out}");
+
+    // CLI --theme overrides config.toml.
+    for slug in ["catppuccin_latte", "gruvbox_dark_medium", "ansi"] {
+        let p = tmp.path().join(format!("{slug}.txt"));
+        let r = Command::new(bin)
+            .env("HORTUS_CONFIG_DIR", &cfg_dir)
+            .args([
+                "tui",
+                note.to_str().unwrap(),
+                "--mode",
+                "read",
+                "--proto",
+                "ascii",
+                "--lang",
+                "zh",
+                "--theme",
+                slug,
+                "--dump-frame",
+                "120x36",
+                "--out-svg-or-txt",
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let txt = fs::read_to_string(&p).unwrap();
+        assert!(
+            txt.contains(&format!("{slug}  UTF-8  ")),
+            "missing {slug} in:\n{txt}"
+        );
+    }
+}
