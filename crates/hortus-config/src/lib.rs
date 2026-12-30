@@ -25,6 +25,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub(crate) const LEGACY_CONFIG_ENV: &str = "MARKNOTE_CONFIG_DIR";
+pub(crate) const LEGACY_CACHE_ENV: &str = "MARKNOTE_CACHE_DIR";
+pub(crate) const LEGACY_CONFIG_REL: &str = ".config/marknote";
+pub(crate) const LEGACY_MACOS_CACHE_REL: &str = "Library/Caches/MarkNote";
+pub(crate) const LEGACY_XDG_CACHE_NAME: &str = "marknote";
+
 pub const DEFAULT_CONFIG: &str = "\
 # Hortus general settings. Layout and session state live in layout.toml and the system cache directory.
 # Body font size in points.

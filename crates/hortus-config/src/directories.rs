@@ -28,19 +28,19 @@ impl Directories {
         // 空值视同未设置：launchctl setenv 留下的空字符串不能变成相对路径而阻止启动。
         let get = |key: &str| lookup(key).filter(|path| !path.as_os_str().is_empty());
         let home = get("HOME").ok_or_else(|| io::Error::other("config.home_missing"))?;
-        let old_config = get("MARKNOTE_CONFIG_DIR").or_else(|| {
+        let old_config = get(crate::LEGACY_CONFIG_ENV).or_else(|| {
             get("HORTUS_CONFIG_DIR")
                 .is_none()
-                .then(|| home.join(".config/marknote"))
+                .then(|| home.join(crate::LEGACY_CONFIG_REL))
         });
-        let old_cache = get("MARKNOTE_CACHE_DIR").or_else(|| {
+        let old_cache = get(crate::LEGACY_CACHE_ENV).or_else(|| {
             get("HORTUS_CACHE_DIR").is_none().then(|| {
                 if cfg!(target_os = "macos") {
-                    home.join("Library/Caches/MarkNote")
+                    home.join(crate::LEGACY_MACOS_CACHE_REL)
                 } else {
                     get("XDG_CACHE_HOME")
                         .unwrap_or_else(|| home.join(".cache"))
-                        .join("marknote")
+                        .join(crate::LEGACY_XDG_CACHE_NAME)
                 }
             })
         });
