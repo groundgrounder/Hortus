@@ -259,3 +259,42 @@ fn empty_indented_fenced_code_preserves_opening_indent_on_first_line() {
     assert!(model.set_body("let x = 1;"));
     assert_eq!(model.serialize(), "  ```rust\n  let x = 1;\n  ```");
 }
+
+#[test]
+fn quoted_fence_rejects_trailing_prose_double_fence_and_preserves_per_line_offsets() {
+    let trailing = "> ~~~\n> a\n> ~~~\n> tail";
+    assert!(FencedCodeModel::parse(trailing).is_none());
+    let first_len = single_fenced_block_byte_len(trailing).expect("first block bounded");
+    assert_eq!(&trailing[..first_len], "> ~~~\n> a\n> ~~~");
+
+    let double = "> ~~~\n> a\n> ~~~\n> ~~~\n> b\n> ~~~";
+    assert!(FencedCodeModel::parse(double).is_none());
+    let double_first_len = single_fenced_block_byte_len(double).expect("double first bounded");
+    assert_eq!(&double[..double_first_len], "> ~~~\n> a\n> ~~~");
+
+    let dropped_depth = "> ```rust\n> let x = 1;\n```\n";
+    assert!(FencedCodeModel::parse(dropped_depth).is_none());
+    assert!(single_fenced_block_byte_len(dropped_depth).is_none());
+
+    let uneven = "> ~~~rs\n>abc\n> ~~~";
+    let u_model = FencedCodeModel::parse(uneven).expect("uneven quote fence");
+    assert_eq!(u_model.body(), "abc");
+    assert_eq!(u_model.body_char_offset_to_source_offset(0), 9);
+    assert_eq!(u_model.serialize(), uneven);
+
+    let leading_space = ">~~~\n>  x\n>~~~";
+    let ls_model = FencedCodeModel::parse(leading_space).expect("leading space quote fence");
+    assert_eq!(ls_model.body(), " x");
+    assert_eq!(ls_model.serialize(), leading_space);
+    let ls_reparsed = FencedCodeModel::parse(&ls_model.serialize()).unwrap();
+    assert_eq!(ls_reparsed.body(), " x");
+
+    let mut tight = FencedCodeModel::parse(">~~~\n>abc\n>~~~").expect("tight quote fence");
+    assert!(tight.set_body(" x"));
+    assert_eq!(tight.serialize(), ">~~~\n>  x\n>~~~");
+    assert_eq!(tight.body_char_offset_to_source_offset(0), 7);
+    assert_eq!(
+        FencedCodeModel::parse(&tight.serialize()).unwrap().body(),
+        " x"
+    );
+}

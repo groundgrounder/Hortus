@@ -22,6 +22,7 @@ use crate::render::embed::{EmbedRequest, PreparedEmbed, prepare_embed_bg};
 use crate::render::math::{MathRenderService, PreparedMathBlock};
 use crate::render::media::{PreparedMedia, prepare_media_blocks_bg};
 use gtk4::gdk;
+use hortus_document::code_syntax::single_fenced_block_byte_len;
 use hortus_ffi::{
     DiagramEngine, DiagramIdentity, DocumentSession, ResolvedLinkInfo, VaultHandle, WorkspaceCore,
 };
@@ -719,9 +720,22 @@ fn extract_fenced_code_blocks_for_edit(
             {
                 return;
             }
+            let Some(rel_end) = source_text
+                .get(fence_b0..blk_src_b1)
+                .and_then(single_fenced_block_byte_len)
+            else {
+                return;
+            };
+            let end_b1 = (fence_b0 + rel_end).min(blk_src_b1);
+            let Some(fence_raw) = source_text.get(fence_b0..end_b1) else {
+                return;
+            };
+            if FencedCodeModel::parse(fence_raw).is_none() {
+                return;
+            }
             let start_u16 = src_mapper.byte_to_utf16(fence_b0) as u64;
-            let end_u16 = blk_src_end_u16.max(body_end_u16);
-            if end_u16 > start_u16 {
+            let end_u16 = (src_mapper.byte_to_utf16(end_b1) as u64).min(blk_src_end_u16);
+            if end_u16 > start_u16 && body_end_u16 <= end_u16 {
                 out.push((
                     start_u16,
                     end_u16 - start_u16,

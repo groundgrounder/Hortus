@@ -4,8 +4,8 @@
 
 //! Thin re-export of the shared lossless GFM table model in `hortus-document`.
 
-#[cfg(test)]
-pub use hortus_document::table_model::source_width;
 pub use hortus_document::table_model::{
-    TableAction, TableAlign, TableEditorModel, escape_cell_for_gfm, source_cell_span,
+    TableAction, TableAlign, TableEditorModel, escape_cell_for_padded_gfm, source_cell_span,
 };
+#[cfg(test)]
+pub use hortus_document::table_model::{escape_cell_for_gfm, source_width};

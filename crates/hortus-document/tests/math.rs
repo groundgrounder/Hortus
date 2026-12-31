@@ -50,8 +50,13 @@ fn display_math_uses_visible_newlines_and_preserves_code_spaces() {
 fn gfm_table_double_backslash_pipe_matches_display_source() {
     let (_, table) = hortus_document::media::Table::parse("| $a\\\\|b$ |\n|---|\n").unwrap();
     let formula = &table.rows[0][0].math[0];
-    assert_eq!(formula.latex, r"a\|b");
-    assert_eq!(formula.display_source, r"$a\|b$");
+    assert_eq!(formula.latex, r"a\\|b");
+    assert_eq!(formula.display_source, r"$a\\|b$");
+
+    let (_, odd_table) = hortus_document::media::Table::parse("| $a\\\\\\|b$ |\n|---|\n").unwrap();
+    let odd_formula = &odd_table.rows[0][0].math[0];
+    assert_eq!(odd_formula.latex, r"a\|b");
+    assert_eq!(odd_formula.display_source, r"$a\|b$");
 }
 
 #[test]

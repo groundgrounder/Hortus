@@ -352,6 +352,10 @@ fn table_editor_01_model_parse_escape_cjk_alignment_roundtrip_and_guards() {
     assert!(model.set_cell(1, 0, "A | B \\| C\nD"));
     assert_eq!(model.cell(1, 0), "A \\| B \\| C<br>D");
     assert!(!model.set_cell(1, 0, "A | B \\| C\nD"));
+    // 奇数尾反斜杠在填充表格原样提交时保持 unchanged，不翻倍改写
+    let mut path_tbl = TableEditorModel::parse("| P |\n| --- |\n| path\\ |\n").unwrap();
+    assert!(!path_tbl.set_cell(1, 0, "path\\"));
+    assert_eq!(path_tbl.cell(1, 0), "path\\");
 
     let out = model.serialize();
     assert!(out.contains("\r\n"));

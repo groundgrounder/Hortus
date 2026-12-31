@@ -233,3 +233,32 @@ fn pipe_ranges_and_column_lookup_handle_escaped_pipes() {
     assert_eq!(column_at_byte(line, ranges[2].0), 2);
     assert_eq!(source_cell_byte_span(line, 1).unwrap().1, r"a \| b");
 }
+
+#[test]
+fn reading_inline_matches_table_odd_backslash_decoding_and_set_cell_preserves_trailing_backslash() {
+    let c0 = crate::reading::inline(r"a \| b");
+    assert_eq!(c0.text, "a | b");
+    let c1 = crate::reading::inline(r"a \\\| b");
+    assert_eq!(c1.text, r"a \| b");
+    let c2 = crate::reading::inline(r"a \\\\\| b");
+    assert_eq!(c2.text, r"a \\| b");
+
+    let mut tbl = TableEditorModel::parse("| F |\n| --- |\n| old |\n").unwrap();
+    assert!(tbl.set_display_cell(1, 0, r"$\|x\|$"));
+    let md = tbl.serialize();
+    let doc = crate::Document::new(&md);
+    let _ = doc;
+    let stored_cell = TableEditorModel::parse(&md).unwrap().cell(1, 0).to_owned();
+    assert_eq!(stored_cell, r"$\\\|x\\\|$");
+    let math_content = crate::reading::inline(&stored_cell);
+    assert_eq!(math_content.math.len(), 1);
+    assert_eq!(math_content.math[0].latex, r"\|x\|");
+    assert_eq!(math_content.math[0].display_source, r"$\|x\|$");
+
+    // Trailing single backslash stays unchanged when submitted back through `set_cell`.
+    let mut path_tbl = TableEditorModel::parse("| P |\n| --- |\n| path\\ |\n").unwrap();
+    assert!(!path_tbl.set_cell(1, 0, r"path\"));
+    assert_eq!(path_tbl.cell(1, 0), r"path\");
+    // Bare `escape_cell_for_gfm` contract remains unchanged.
+    assert_eq!(escape_cell_for_gfm(r"path\"), r"path\\");
+}

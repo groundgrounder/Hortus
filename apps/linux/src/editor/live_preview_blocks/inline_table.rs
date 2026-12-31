@@ -373,7 +373,7 @@ impl LivePreviewBlocksController {
         };
         dr == r
             && dc == c
-            && crate::editor::table_editor_model::escape_cell_for_gfm(&draft) != expected
+            && crate::editor::table_editor_model::escape_cell_for_padded_gfm(&draft) != expected
     }
 
     pub(super) fn close_table_editor_to_source_cursor(

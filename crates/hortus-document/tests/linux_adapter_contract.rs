@@ -45,8 +45,8 @@ fn linux_code_syntax_adapter_exports_and_highlights() {
 fn linux_table_editor_model_adapter_exports_and_round_trips() {
     use hortus_document::table_model::{source_columns, unescape_cell_for_display};
     use linux_table_model::{
-        TableAction, TableAlign, TableEditorModel, escape_cell_for_gfm, source_cell_span,
-        source_width,
+        TableAction, TableAlign, TableEditorModel, escape_cell_for_gfm, escape_cell_for_padded_gfm,
+        source_cell_span, source_width,
     };
 
     let _ = TableAction::InsertRowBelow;
@@ -57,6 +57,9 @@ fn linux_table_editor_model_adapter_exports_and_round_trips() {
     assert_eq!(escape_cell_for_gfm(r"a \| b"), r"a \| b");
     assert_eq!(escape_cell_for_gfm(r"a \\| b"), r"a \\\| b");
     assert_eq!(escape_cell_for_gfm(r"$\alpha$"), r"$\alpha$");
+    assert_eq!(escape_cell_for_gfm(r"path\"), r"path\\");
+    assert_eq!(escape_cell_for_padded_gfm(r"path\"), r"path\");
+    assert_eq!(escape_cell_for_padded_gfm("a | b"), r"a \| b");
     assert_eq!(unescape_cell_for_display("`<br>`"), "`<br>`");
 
     let mut model = TableEditorModel::parse("| H |\n| :--- |\n| v |\n").unwrap();

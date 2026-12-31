@@ -329,6 +329,20 @@ fn code_block_editor_01_model_lossless_roundtrip_and_fence_collision_expansion()
     assert!(FencedCodeModel::parse("    let indented = 1;").is_none());
     assert!(FencedCodeModel::parse("plain paragraph").is_none());
     assert!(FencedCodeModel::parse("```rust`bad\nlet x = 1;\n```").is_none());
+    assert!(FencedCodeModel::parse("> ~~~\n> a\n> ~~~\n> tail").is_none());
+    assert!(FencedCodeModel::parse("> ~~~\n> a\n> ~~~\n> ~~~\n> b\n> ~~~").is_none());
+    assert_eq!(
+        FencedCodeModel::parse("> ~~~rs\n>abc\n> ~~~")
+            .unwrap()
+            .body_char_offset_to_source_offset(0),
+        9
+    );
+    assert_eq!(
+        FencedCodeModel::parse(">~~~\n>  x\n>~~~")
+            .unwrap()
+            .serialize(),
+        ">~~~\n>  x\n>~~~"
+    );
 
     // 3. 正文无冲突时严格保持原围栏长度
     let mut no_conflict = FencedCodeModel::parse("```rust\nlet a = 1;\n```").unwrap();

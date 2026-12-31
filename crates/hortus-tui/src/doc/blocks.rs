@@ -6,7 +6,9 @@
 
 use crate::doc::cache::{byte_to_line, compute_line_starts};
 use hortus_diagram::mermaid_blocks;
-use hortus_document::code_syntax::extract_fence_language;
+use hortus_document::code_syntax::{
+    blockquote_depth_and_prefix, extract_fence_language, strip_blockquote_prefix_len,
+};
 use hortus_document::math as doc_math;
 
 #[cfg(test)]
@@ -122,22 +124,14 @@ pub fn detect_frontmatter_end(lines: &[&str]) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
-fn strip_blockquote_prefix(mut line: &str) -> &str {
-    loop {
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
-        if indent > 3 {
-            return line;
-        }
-        let rest = &line[indent..];
-        let Some(after) = rest.strip_prefix('>') else {
-            return line;
-        };
-        line = after.strip_prefix(' ').unwrap_or(after);
-    }
+fn strip_blockquote_prefix(line: &str) -> &str {
+    &line[strip_blockquote_prefix_len(line)..]
 }
 
-fn parse_fence_opener_prefix(line: &str) -> Option<(char, usize)> {
-    let raw = strip_blockquote_prefix(line.trim_end_matches('\r'));
+fn parse_fence_opener_prefix(line: &str) -> Option<(usize, char, usize)> {
+    let trimmed_cr = line.trim_end_matches('\r');
+    let (depth, prefix) = blockquote_depth_and_prefix(trimmed_cr);
+    let raw = &trimmed_cr[prefix.len()..];
     let indent = raw.bytes().take_while(|&b| b == b' ').count();
     if indent > 3 {
         return None;
@@ -148,18 +142,23 @@ fn parse_fence_opener_prefix(line: &str) -> Option<(char, usize)> {
         if rest[width - 3..].contains('`') {
             None
         } else {
-            Some(('`', width))
+            Some((depth, '`', width))
         }
     } else if let Some(rest) = trimmed.strip_prefix("~~~") {
         let width = 3 + rest.bytes().take_while(|&b| b == b'~').count();
-        Some(('~', width))
+        Some((depth, '~', width))
     } else {
         None
     }
 }
 
-fn is_closing_fence_line(sym: char, width: usize, candidate: &str) -> bool {
-    let c_raw = strip_blockquote_prefix(candidate.trim_end_matches('\r'));
+fn is_closing_fence_line(open_depth: usize, sym: char, width: usize, candidate: &str) -> bool {
+    let trimmed_cr = candidate.trim_end_matches('\r');
+    let (cand_depth, prefix) = blockquote_depth_and_prefix(trimmed_cr);
+    if cand_depth != open_depth {
+        return false;
+    }
+    let c_raw = &trimmed_cr[prefix.len()..];
     let ci = c_raw.bytes().take_while(|&b| b == b' ').count();
     if ci > 3 {
         return false;
@@ -180,7 +179,9 @@ fn detect_diagrams(text: &str, lines: &[&str], line_starts: &[usize]) -> Vec<Dia
                     .get(start_line)
                     .and_then(|l| parse_fence_opener_prefix(l))
                     .zip(lines.get(end_line))
-                    .is_some_and(|((sym, width), end_l)| is_closing_fence_line(sym, width, end_l));
+                    .is_some_and(|((open_depth, sym, width), end_l)| {
+                        is_closing_fence_line(open_depth, sym, width, end_l)
+                    });
             DiagramBlockInfo {
                 start_line,
                 end_line,
@@ -273,21 +274,27 @@ fn detect_code_blocks(
         }
         let line_raw = strip_blockquote_prefix(lines[i].trim_end_matches('\r'));
         let indent = line_raw.bytes().take_while(|&b| b == b' ').count();
-        let fence_info = parse_fence_opener_prefix(lines[i]).map(|(sym, width)| {
+        let fence_info = parse_fence_opener_prefix(lines[i]).map(|(open_depth, sym, width)| {
             let trimmed = &line_raw[indent..];
             (
+                open_depth,
                 sym,
                 width,
                 extract_fence_language(trimmed).unwrap_or_default(),
             )
         });
-        if let Some((sym, width, lang)) = fence_info
+        if let Some((open_depth, sym, width, lang)) = fence_info
             && !lang.eq_ignore_ascii_case("mermaid")
         {
             let mut end = lines.len().saturating_sub(1);
             let mut has_closing_fence = false;
             for (j, cand) in lines.iter().enumerate().skip(i + 1) {
-                if is_closing_fence_line(sym, width, cand) {
+                let (cand_depth, _) = blockquote_depth_and_prefix(cand.trim_end_matches('\r'));
+                if open_depth > 0 && cand_depth < open_depth {
+                    end = j.saturating_sub(1);
+                    break;
+                }
+                if is_closing_fence_line(open_depth, sym, width, cand) {
                     end = j;
                     has_closing_fence = true;
                     break;

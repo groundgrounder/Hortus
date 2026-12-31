@@ -7,10 +7,9 @@
 //! contiguous table block detection.
 
 mod escape;
-use self::escape::escape_cell_for_padded_gfm;
 pub use self::escape::{
-    display_byte_to_source_byte, escape_cell_for_gfm, escape_display_cell_for_gfm,
-    source_byte_to_display_byte, unescape_cell_for_display,
+    display_byte_to_source_byte, escape_cell_for_gfm, escape_cell_for_padded_gfm,
+    escape_display_cell_for_gfm, source_byte_to_display_byte, unescape_cell_for_display,
 };
 pub use crate::media::{source_columns, source_width};
 
@@ -458,12 +457,13 @@ impl TableEditorModel {
             .unwrap_or(TableAlign::Left)
     }
 
-    /// Updates cell source with idempotent raw GFM escaping; returns true if the cell changed.
+    /// Updates cell source with idempotent padded GFM escaping (preserving a single trailing
+    /// backslash since `serialize()` always emits `" |"`); returns true if the cell changed.
     pub fn set_cell(&mut self, row: usize, col: usize, raw_value: &str) -> bool {
         let Some(slot) = self.rows.get_mut(row).and_then(|r| r.get_mut(col)) else {
             return false;
         };
-        let escaped = escape_cell_for_gfm(raw_value);
+        let escaped = escape_cell_for_padded_gfm(raw_value);
         if *slot == escaped {
             false
         } else {

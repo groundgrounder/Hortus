@@ -12,6 +12,8 @@ pub struct FencedCodeModel {
     closing_fence_len: usize,
     has_closing_fence: bool,
     quote_prefix: String,
+    body_quote_prefixes: Vec<String>,
+    closing_quote_prefix: String,
     opening_indent: String,
     body_indent: String,
     info_string: String,
@@ -77,6 +79,68 @@ pub fn strip_n_quote_levels(line: &str, max_depth: usize) -> Option<usize> {
     Some(off)
 }
 
+/// Returns the byte length of the single fenced code block starting at byte 0 of `raw`,
+/// stopping at the end of its closing fence line (excluding any trailing line ending).
+/// Returns `None` if `raw` does not open a valid fence, if blockquote depth drops before
+/// closing, or if a quoted fence is unclosed within `raw`.
+pub fn single_fenced_block_byte_len(raw: &str) -> Option<usize> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut lines_iter = raw.split_inclusive('\n');
+    let first_with_nl = lines_iter.next()?;
+    let first_no_nl = first_with_nl.strip_suffix('\n').unwrap_or(first_with_nl);
+    let first_line = first_no_nl.strip_suffix('\r').unwrap_or(first_no_nl);
+    let (quote_depth, quote_prefix) = blockquote_depth_and_prefix(first_line);
+    let open_line = &first_line[quote_prefix.len()..];
+    let indent_len = open_line.bytes().take_while(|&b| b == b' ').count();
+    if indent_len > 3 {
+        return None;
+    }
+    let rest = &open_line[indent_len..];
+    let first_char = rest.chars().next()?;
+    if first_char != '`' && first_char != '~' {
+        return None;
+    }
+    let opening_fence_len = rest.chars().take_while(|&c| c == first_char).count();
+    if opening_fence_len < 3 {
+        return None;
+    }
+    let info_string = &rest[opening_fence_len..];
+    if first_char == '`' && info_string.contains('`') {
+        return None;
+    }
+
+    let mut pos = first_with_nl.len();
+    for line_with_nl in lines_iter {
+        let line_no_nl = line_with_nl.strip_suffix('\n').unwrap_or(line_with_nl);
+        let line_no_cr = line_no_nl.strip_suffix('\r').unwrap_or(line_no_nl);
+        let unquoted = if quote_depth > 0 {
+            let off = strip_n_quote_levels(line_no_cr, quote_depth)?;
+            &line_no_cr[off..]
+        } else {
+            line_no_cr
+        };
+        if parse_closing_fence_line(unquoted, first_char, opening_fence_len).is_some() {
+            return Some(pos + line_no_cr.len());
+        }
+        pos += line_with_nl.len();
+    }
+    if quote_depth == 0 {
+        Some(raw.len())
+    } else {
+        None
+    }
+}
+
+fn line_quote_parts(line_prefix: &str, starts_with_space: bool) -> (&str, &'static str) {
+    if line_prefix.ends_with('>') && starts_with_space {
+        (line_prefix, " ")
+    } else {
+        (line_prefix, "")
+    }
+}
+
 impl FencedCodeModel {
     pub fn parse(raw: &str) -> Option<Self> {
         if raw.is_empty() {
@@ -117,43 +181,60 @@ impl FencedCodeModel {
             return None;
         }
 
-        let last_unquoted = if quote_depth > 0 {
-            strip_n_quote_levels(lines[lines.len() - 1], quote_depth)
-                .map(|off| &lines[lines.len() - 1][off..])
+        // Every subsequent line must keep at least `quote_depth` blockquote markers.
+        let mut stripped_tail: Vec<(&str, &str)> =
+            Vec::with_capacity(lines.len().saturating_sub(1));
+        for &l in &lines[1..] {
+            if quote_depth == 0 {
+                stripped_tail.push(("", l));
+            } else {
+                let off = strip_n_quote_levels(l, quote_depth)?;
+                stripped_tail.push((&l[..off], &l[off..]));
+            }
+        }
+
+        // Reject slices where an intermediate line already closes the fence (trailing prose or a second fence).
+        if stripped_tail.len() >= 2 {
+            for &(_, cand) in &stripped_tail[..stripped_tail.len() - 1] {
+                if parse_closing_fence_line(cand, first_char, opening_fence_len).is_some() {
+                    return None;
+                }
+            }
+        }
+
+        let (
+            has_closing_fence,
+            closing_quote_prefix,
+            closing_indent,
+            closing_fence_len,
+            closing_trailing,
+            body_pairs,
+        ) = if let Some(&(last_prefix, last_unquoted)) = stripped_tail.last()
+            && let Some((c_indent, c_len, c_trail)) =
+                parse_closing_fence_line(last_unquoted, first_char, opening_fence_len)
+        {
+            (
+                true,
+                last_prefix.to_string(),
+                c_indent,
+                c_len,
+                c_trail,
+                &stripped_tail[..stripped_tail.len() - 1],
+            )
         } else {
-            Some(lines[lines.len() - 1])
+            (
+                false,
+                quote_prefix.clone(),
+                String::new(),
+                opening_fence_len,
+                String::new(),
+                &stripped_tail[..],
+            )
         };
 
-        let (has_closing_fence, closing_indent, closing_fence_len, closing_trailing, body_lines) =
-            if lines.len() >= 2
-                && let Some(cand) = last_unquoted
-                && let Some((c_indent, c_len, c_trail)) =
-                    parse_closing_fence_line(cand, first_char, opening_fence_len)
-            {
-                (true, c_indent, c_len, c_trail, &lines[1..lines.len() - 1])
-            } else {
-                (
-                    false,
-                    String::new(),
-                    opening_fence_len,
-                    String::new(),
-                    &lines[1..],
-                )
-            };
-
-        let unquoted_body: Vec<&str> = body_lines
-            .iter()
-            .map(|l| {
-                if quote_depth == 0 {
-                    *l
-                } else if let Some(off) = strip_n_quote_levels(l, quote_depth) {
-                    &l[off..]
-                } else {
-                    let off = strip_blockquote_prefix_len(l);
-                    &l[off..]
-                }
-            })
-            .collect();
+        let body_quote_prefixes: Vec<String> =
+            body_pairs.iter().map(|(p, _)| (*p).to_string()).collect();
+        let unquoted_body: Vec<&str> = body_pairs.iter().map(|(_, u)| *u).collect();
 
         let opening_indent = open_line[..indent_len].to_string();
         let body_indent = if !opening_indent.is_empty()
@@ -182,6 +263,8 @@ impl FencedCodeModel {
             closing_fence_len,
             has_closing_fence,
             quote_prefix,
+            body_quote_prefixes,
+            closing_quote_prefix,
             opening_indent,
             body_indent,
             info_string: info_string.to_string(),
@@ -256,6 +339,20 @@ impl FencedCodeModel {
         }
     }
 
+    fn body_line_quote(&self, line_idx: usize, line: &str) -> (&str, &'static str) {
+        let raw_prefix = self
+            .body_quote_prefixes
+            .get(line_idx)
+            .map(String::as_str)
+            .unwrap_or(&self.quote_prefix);
+        let starts_with_space = if !line.is_empty() && !self.body_indent.is_empty() {
+            self.body_indent.starts_with(' ')
+        } else {
+            line.starts_with(' ')
+        };
+        line_quote_parts(raw_prefix, starts_with_space)
+    }
+
     pub fn serialize(&self) -> String {
         let eff_open = self.effective_fence_len();
         let eff_close = self.closing_fence_len.max(eff_open);
@@ -269,9 +366,11 @@ impl FencedCodeModel {
         out.push_str(&self.info_string);
 
         if !(self.body.is_empty() && self.had_zero_body_lines) {
-            for line in self.body.split('\n') {
+            for (idx, line) in self.body.split('\n').enumerate() {
                 out.push_str(self.line_ending);
-                out.push_str(&self.quote_prefix);
+                let (q, sep) = self.body_line_quote(idx, line);
+                out.push_str(q);
+                out.push_str(sep);
                 if !line.is_empty() && !self.body_indent.is_empty() {
                     out.push_str(&self.body_indent);
                 }
@@ -281,7 +380,12 @@ impl FencedCodeModel {
 
         if self.has_closing_fence {
             out.push_str(self.line_ending);
-            out.push_str(&self.quote_prefix);
+            let (q, sep) = line_quote_parts(
+                &self.closing_quote_prefix,
+                self.closing_indent.starts_with(' '),
+            );
+            out.push_str(q);
+            out.push_str(sep);
             out.push_str(&self.closing_indent);
             out.push_str(&close_fence);
             out.push_str(&self.closing_trailing);
@@ -293,12 +397,12 @@ impl FencedCodeModel {
         out
     }
 
-    /// Maps a Unicode scalar offset in `body` to the corresponding offset in `serialize()`.
+    /// Maps a Unicode scalar offset in `body` to the corresponding offset in `serialize()`
+    /// (which equals the original source offset when unmodified).
     pub fn body_char_offset_to_source_offset(&self, body_char_off: usize) -> usize {
         let eff_open = self.effective_fence_len();
         let line_ending_chars = self.line_ending.chars().count();
-        let quote_chars = self.quote_prefix.chars().count();
-        let mut src_off = quote_chars
+        let mut src_off = self.quote_prefix.chars().count()
             + self.opening_indent.chars().count()
             + eff_open
             + self.info_string.chars().count();
@@ -307,8 +411,9 @@ impl FencedCodeModel {
         }
         let body_indent_chars = self.body_indent.chars().count();
         let mut rem = body_char_off.min(self.body.chars().count());
-        for line in self.body.split('\n') {
-            src_off += line_ending_chars + quote_chars;
+        for (idx, line) in self.body.split('\n').enumerate() {
+            let (q, sep) = self.body_line_quote(idx, line);
+            src_off += line_ending_chars + q.chars().count() + sep.len();
             let line_chars = line.chars().count();
             if !line.is_empty() {
                 src_off += body_indent_chars;

@@ -46,9 +46,10 @@ pub fn escape_cell_for_gfm(raw: &str) -> String {
     escape_cell_pipes(raw, true, true)
 }
 
-/// Idempotent variant used by `TableEditorModel::serialize()`, which always emits `" |"`
-/// after every cell so an odd trailing backslash is never adjacent to a pipe delimiter.
-pub(super) fn escape_cell_for_padded_gfm(raw: &str) -> String {
+/// Idempotent variant used by `TableEditorModel::set_cell` and `TableEditorModel::serialize()`,
+/// which always emit `" |"` after every cell so an odd trailing backslash is never adjacent to
+/// a pipe delimiter.
+pub fn escape_cell_for_padded_gfm(raw: &str) -> String {
     escape_cell_pipes(raw, true, false)
 }
 

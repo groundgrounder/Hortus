@@ -782,25 +782,53 @@ fn render_simple(text: &str, spans: &[(Kind, Range<usize>)]) -> Content {
     result
 }
 
+fn unescape_table_pipe_backslashes(text: &str) -> String {
+    if !text.contains("\\|") {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'\\').count();
+            if bytes.get(i + run) == Some(&b'|') && !run.is_multiple_of(2) {
+                for _ in 0..(run / 2) {
+                    out.push('\\');
+                }
+            } else {
+                out.push_str(&text[i..i + run]);
+            }
+            i += run;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub(crate) fn inline(text: &str) -> Content {
     let mut spans = markdown::inline_spans(text);
     for (index, _) in text.match_indices("\\|") {
-        if text[..index]
+        let prev_bs = text[..index]
             .bytes()
             .rev()
             .take_while(|b| *b == b'\\')
-            .count()
-            % 2
-            == 0
-        {
-            spans.push((Kind::Marker, index..index + 1));
+            .count();
+        let run = prev_bs + 1;
+        if !run.is_multiple_of(2) {
+            let bs_start = index + 1 - run;
+            let keep = run / 2;
+            spans.push((Kind::Marker, bs_start + keep..index + 1));
         }
     }
     spans.sort_by_key(|(_, range)| (range.start, range.end));
     let mut content = render_full_inner(text, false, false, false, &spans, &[], true);
     for formula in &mut content.math {
-        formula.latex = formula.latex.replace("\\|", "|");
-        formula.display_source = formula.display_source.replace("\\|", "|");
+        // `display_source` already strips `Kind::Marker` bytes during rendering; only `latex` is raw.
+        formula.latex = unescape_table_pipe_backslashes(&formula.latex);
     }
     content
 }

@@ -27,23 +27,25 @@ pub(super) fn analyze_inline(
     let mut protected = vec![false; len];
     let mut accepted_math = Vec::new();
 
-    let body_start = if let Some((level, prefix_len)) = heading_prefix(line_text) {
-        let p = prefix_len.min(len);
-        for st in &mut styles {
+    let quote_len = hortus_document::code_syntax::strip_blockquote_prefix_len(line_text).min(len);
+    let after_quote = &line_text[quote_len..];
+    let body_start = if let Some((level, prefix_len)) = heading_prefix(after_quote) {
+        let p = (quote_len + prefix_len).min(len);
+        for st in &mut styles[quote_len..] {
             st.heading = level;
             st.bold = level <= 2;
         }
-        for st in &mut styles[..p] {
+        for st in &mut styles[quote_len..p] {
             st.marker = true;
         }
         if !reveal {
-            concealed[..p].fill(true);
+            concealed[quote_len..p].fill(true);
         }
         p
-    } else if let Some(prefix_len) = list_item_prefix_len(line_text) {
-        prefix_len.min(len)
+    } else if let Some(prefix_len) = list_item_prefix_len(after_quote) {
+        (quote_len + prefix_len).min(len)
     } else {
-        0
+        quote_len
     };
 
     let body = &line_text[body_start..];
@@ -196,7 +198,7 @@ pub(super) fn analyze_inline(
         if bytes.get(s) != Some(&b'[') || protected[s] {
             continue;
         }
-        let Some(close_bracket) = find_matching_link_bracket(line_text, s, e) else {
+        let Some(close_bracket) = find_matching_link_bracket(line_text, s, e, &protected) else {
             continue;
         };
         if bytes.get(close_bracket + 1) != Some(&b'(')
@@ -400,11 +402,20 @@ fn list_item_prefix_len(line: &str) -> Option<usize> {
     Some(end)
 }
 
-fn find_matching_link_bracket(line: &str, open: usize, limit: usize) -> Option<usize> {
+fn find_matching_link_bracket(
+    line: &str,
+    open: usize,
+    limit: usize,
+    protected: &[bool],
+) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut depth = 0usize;
     let mut i = open;
     while i < limit.min(bytes.len()) {
+        if i != open && protected[i] {
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'\\' {
             i += 2;
             continue;
