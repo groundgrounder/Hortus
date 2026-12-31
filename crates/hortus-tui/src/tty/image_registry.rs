@@ -118,6 +118,10 @@ impl ImageRegistry {
         self.uploaded.len()
     }
 
+    pub fn uploaded_bytes(&self) -> usize {
+        self.total_uploaded_bytes
+    }
+
     pub fn all_uploaded_ids(&self) -> Vec<u32> {
         let mut ids: Vec<u32> = self.uploaded.keys().copied().collect();
         ids.sort_unstable();
@@ -159,6 +163,11 @@ impl ImageRegistry {
             let deletes = std::mem::take(&mut self.pending_deletes);
             for id in deletes {
                 self.active_placements.retain(|(aid, _), _| *aid != id);
+                if !self.uploaded.contains_key(&id)
+                    && let Some(key) = self.id_to_key.remove(&id)
+                {
+                    self.key_to_id.remove(&key);
+                }
                 out.extend_from_slice(encode_virtual_delete(id).as_bytes());
             }
         }
@@ -181,7 +190,9 @@ impl ImageRegistry {
                 self.evict_for(png_len, &protected, out);
                 out.extend_from_slice(encode_image_upload(item.image_id, item.png).as_bytes());
                 let tick = self.next_tick();
-                if png_len <= self.max_bytes {
+                let fits_limits = self.uploaded.len() < self.max_images
+                    && self.total_uploaded_bytes.saturating_add(png_len) <= self.max_bytes;
+                if fits_limits {
                     self.uploaded.insert(
                         item.image_id,
                         UploadedEntry {

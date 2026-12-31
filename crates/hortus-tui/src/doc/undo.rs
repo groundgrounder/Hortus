@@ -5,7 +5,7 @@
 //! Bounded transactional undo/redo history with coalescing, byte cap, and clean-baseline tracking.
 
 use crate::doc::{PendingTableSpace, SourcePos, WrapAffinity};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 pub const DEFAULT_UNDO_CAPACITY: usize = 256;
@@ -44,14 +44,8 @@ struct UndoEntry {
     after: UndoSnapshot,
 }
 
-fn entry_text_bytes(entry: &UndoEntry) -> usize {
-    let before_len = entry.before.text.len();
-    let after_len = if Arc::ptr_eq(&entry.before.text, &entry.after.text) {
-        0
-    } else {
-        entry.after.text.len()
-    };
-    before_len.saturating_add(after_len)
+fn text_ptr_key(text: &Arc<str>) -> usize {
+    Arc::as_ptr(text).cast::<()>() as usize
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +53,7 @@ pub struct UndoStack {
     capacity: usize,
     max_bytes: usize,
     retained_bytes: usize,
+    text_refs: HashMap<usize, (usize, usize)>,
     undo_entries: VecDeque<UndoEntry>,
     redo_entries: Vec<UndoEntry>,
     open_group: Option<UndoGroupKind>,
@@ -84,6 +79,7 @@ impl UndoStack {
             capacity: capacity.max(1),
             max_bytes: max_bytes.max(1),
             retained_bytes: 0,
+            text_refs: HashMap::new(),
             undo_entries: VecDeque::new(),
             redo_entries: Vec::new(),
             open_group: None,
@@ -92,6 +88,62 @@ impl UndoStack {
             saved_version: 0,
             next_version: 1,
         }
+    }
+
+    fn track_text(&mut self, text: &Arc<str>) {
+        let len = text.len();
+        if len == 0 {
+            return;
+        }
+        let key = text_ptr_key(text);
+        if let Some((count, _)) = self.text_refs.get_mut(&key) {
+            *count += 1;
+        } else {
+            self.text_refs.insert(key, (1, len));
+            self.retained_bytes = self.retained_bytes.saturating_add(len);
+        }
+    }
+
+    fn untrack_text(&mut self, text: &Arc<str>) {
+        let len = text.len();
+        if len == 0 {
+            return;
+        }
+        let key = text_ptr_key(text);
+        let remove = if let Some((count, _)) = self.text_refs.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove && let Some((_, removed_len)) = self.text_refs.remove(&key) {
+            self.retained_bytes = self.retained_bytes.saturating_sub(removed_len);
+        }
+    }
+
+    fn track_entry(&mut self, entry: &UndoEntry) {
+        self.track_text(&entry.before.text);
+        self.track_text(&entry.after.text);
+    }
+
+    fn untrack_entry(&mut self, entry: &UndoEntry) {
+        self.untrack_text(&entry.before.text);
+        self.untrack_text(&entry.after.text);
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_byte_ledger(&self) {
+        let mut unique: HashMap<usize, usize> = HashMap::new();
+        for entry in self.undo_entries.iter().chain(self.redo_entries.iter()) {
+            if !entry.before.text.is_empty() {
+                unique.insert(text_ptr_key(&entry.before.text), entry.before.text.len());
+            }
+            if !entry.after.text.is_empty() {
+                unique.insert(text_ptr_key(&entry.after.text), entry.after.text.len());
+            }
+        }
+        let expected: usize = unique.values().copied().fold(0usize, usize::saturating_add);
+        debug_assert_eq!(self.retained_bytes, expected);
     }
 
     pub fn current_version(&self) -> u64 {
@@ -149,6 +201,7 @@ impl UndoStack {
     pub fn reset(&mut self) {
         self.undo_entries.clear();
         self.redo_entries.clear();
+        self.text_refs.clear();
         self.retained_bytes = 0;
         self.open_group = None;
         self.compound_active = false;
@@ -175,22 +228,22 @@ impl UndoStack {
         self.next_version = self.next_version.saturating_add(1);
         after.version_id = new_version;
         self.current_version = new_version;
-        for redo in self.redo_entries.drain(..) {
-            self.retained_bytes = self.retained_bytes.saturating_sub(entry_text_bytes(&redo));
+        let drained: Vec<UndoEntry> = self.redo_entries.drain(..).collect();
+        for redo in &drained {
+            self.untrack_entry(redo);
         }
 
         if self.compound_active
-            && let Some(last) = self.undo_entries.back_mut()
-            && last.after.version_id == before.version_id
+            && let Some(last_version) = self.undo_entries.back().map(|e| e.after.version_id)
+            && last_version == before.version_id
         {
-            let old_bytes = entry_text_bytes(last);
-            last.after = after;
-            let new_bytes = entry_text_bytes(last);
-            self.retained_bytes = self
-                .retained_bytes
-                .saturating_sub(old_bytes)
-                .saturating_add(new_bytes);
+            self.track_text(&after.text);
+            let old_after =
+                std::mem::replace(&mut self.undo_entries.back_mut().unwrap().after, after);
+            self.untrack_text(&old_after.text);
             self.evict_overflow();
+            #[cfg(debug_assertions)]
+            self.assert_byte_ledger();
             return;
         }
 
@@ -202,28 +255,30 @@ impl UndoStack {
         );
         if can_coalesce
             && self.open_group == Some(kind)
-            && let Some(last) = self.undo_entries.back_mut()
-            && last.after.version_id == before.version_id
-            && last.after.cursor == before.cursor
-            && last.after.active_table_cell == before.active_table_cell
-            && last.after.pending_table_space == before.pending_table_space
+            && self.undo_entries.back().is_some_and(|last| {
+                last.after.version_id == before.version_id
+                    && last.after.cursor == before.cursor
+                    && last.after.active_table_cell == before.active_table_cell
+                    && last.after.pending_table_space == before.pending_table_space
+            })
         {
-            let old_bytes = entry_text_bytes(last);
-            last.after = after;
-            let new_bytes = entry_text_bytes(last);
-            self.retained_bytes = self
-                .retained_bytes
-                .saturating_sub(old_bytes)
-                .saturating_add(new_bytes);
+            self.track_text(&after.text);
+            let old_after =
+                std::mem::replace(&mut self.undo_entries.back_mut().unwrap().after, after);
+            self.untrack_text(&old_after.text);
             self.evict_overflow();
+            #[cfg(debug_assertions)]
+            self.assert_byte_ledger();
             return;
         }
 
         let entry = UndoEntry { before, after };
-        self.retained_bytes = self.retained_bytes.saturating_add(entry_text_bytes(&entry));
+        self.track_entry(&entry);
         self.undo_entries.push_back(entry);
         self.evict_overflow();
         self.open_group = can_coalesce.then_some(kind);
+        #[cfg(debug_assertions)]
+        self.assert_byte_ledger();
     }
 
     fn evict_overflow(&mut self) {
@@ -233,9 +288,7 @@ impl UndoStack {
             let Some(dropped) = self.undo_entries.pop_front() else {
                 break;
             };
-            self.retained_bytes = self
-                .retained_bytes
-                .saturating_sub(entry_text_bytes(&dropped));
+            self.untrack_entry(&dropped);
         }
     }
 
@@ -248,6 +301,8 @@ impl UndoStack {
         self.current_version = target.version_id;
         let clean = self.is_at_saved_baseline(target.version_id);
         self.redo_entries.push(entry);
+        #[cfg(debug_assertions)]
+        self.assert_byte_ledger();
         Some((target, clean))
     }
 
@@ -260,6 +315,8 @@ impl UndoStack {
         self.current_version = target.version_id;
         let clean = self.is_at_saved_baseline(target.version_id);
         self.undo_entries.push_back(entry);
+        #[cfg(debug_assertions)]
+        self.assert_byte_ledger();
         Some((target, clean))
     }
 }
