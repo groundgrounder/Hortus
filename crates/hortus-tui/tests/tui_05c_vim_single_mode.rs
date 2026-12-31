@@ -645,9 +645,14 @@ fn vim_empty_frontmatter_and_change_operators_expand_drawers_safely() {
     h2.press(KeyCode::Char('c'), KeyModifiers::NONE);
     assert_eq!(
         h2.ws.active_session().expanded_drawer,
-        Some(DrawerId::Diagram(0))
+        None,
+        "first `c` must defer drawer expansion until motion is confirmed"
     );
     h2.press(KeyCode::Char('w'), KeyModifiers::NONE);
+    assert_eq!(
+        h2.ws.active_session().expanded_drawer,
+        Some(DrawerId::Diagram(0))
+    );
     h2.type_str("graph");
     h2.press(KeyCode::Esc, KeyModifiers::NONE);
     assert!(

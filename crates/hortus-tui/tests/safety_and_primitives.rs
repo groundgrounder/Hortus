@@ -264,7 +264,7 @@ fn dirty_restore_and_quit_confirm_invalidate_after_further_edits() {
     assert!(!h.ws.tabs.is_empty());
     assert_eq!(fs::read_to_string(&note).unwrap(), "# Alpha\n\nbase\n");
 
-    // W2: Ctrl+Q and Ctrl+C require matching dirty snapshot.
+    // W2: Ctrl+Q requires matching dirty snapshot; Ctrl+C never quits and hints Ctrl+Q.
     h.ws.active_session_mut().insert_text("unsaved_exit");
     h.frame();
     assert!(!h.press_quit(KeyCode::Char('q'), KeyModifiers::CONTROL));
@@ -275,7 +275,12 @@ fn dirty_restore_and_quit_confirm_invalidate_after_further_edits() {
     // Edit invalidates old quit confirmation.
     h.ws.active_session_mut().insert_text("_more");
     assert!(!h.press_quit(KeyCode::Char('c'), KeyModifiers::CONTROL));
-    // Repeating with unchanged snapshot allows exit.
+    assert_eq!(
+        h.ws.toast.as_deref(),
+        Some(tr(Lang::Zh, Key::StatusPressCtrlQToQuit))
+    );
+    // First Ctrl+Q after Ctrl+C prompts again; repeating with unchanged snapshot exits.
+    assert!(!h.press_quit(KeyCode::Char('q'), KeyModifiers::CONTROL));
     assert!(h.press_quit(KeyCode::Char('q'), KeyModifiers::CONTROL));
 }
 

@@ -175,7 +175,7 @@ fn three_pane_layout_narrow_collapse_and_standalone_upgrade() {
         CATPPUCCIN_MOCHA.mantle_bg_color()
     );
     assert_eq!(
-        h.buffer().cell((geom.center_rect.x + 1, 0)).unwrap().bg,
+        h.buffer().cell((geom.center_rect.x + 2, 0)).unwrap().bg,
         CATPPUCCIN_MOCHA.doc_bg_color()
     );
     assert_eq!(

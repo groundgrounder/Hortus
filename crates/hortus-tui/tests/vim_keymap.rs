@@ -997,7 +997,7 @@ fn fence_motions_and_jumps_without_trailing_newline_and_empty_code_slot() {
             h.ws.active_session().cursor.line,
             h.ws.active_session().cursor.byte_col
         ),
-        (0, 0)
+        (1, 0)
     );
     h.ws.active_session_mut().set_cursor_1based(2, 3);
     h.frame();

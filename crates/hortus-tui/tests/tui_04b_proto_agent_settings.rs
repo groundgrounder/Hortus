@@ -692,11 +692,12 @@ fn agent_readonly_auto_deny_chunked_secret_redaction_and_bare_keys() {
     }
     assert!(h.ws.agent.pending_approval.is_some());
 
-    // Bare 'a'/'y'/'n' write into draft without approving.
+    // With a non-empty draft, 'a'/'y'/'n' write into draft without approving.
+    h.press(KeyCode::Char('x'), KeyModifiers::NONE);
     for ch in ['a', 'y', 'n'] {
         h.press(KeyCode::Char(ch), KeyModifiers::NONE);
     }
-    assert_eq!(h.ws.agent.draft.as_str(), "ayn");
+    assert_eq!(h.ws.agent.draft.as_str(), "xayn");
     assert!(h.ws.agent.pending_approval.is_some());
 
     // Switching permission mode to ReadOnly auto-denies without deadlock.

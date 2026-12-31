@@ -409,12 +409,14 @@ fn api_loopback_stream_approval_history_lifecycle_transcript_and_restore() {
     assert!(collapsed.contains("▸ 思考"));
     h.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
 
-    // Bare `y` must type into the draft rather than approving; `Alt+Y` approves once.
+    // Non-empty draft keeps typing `y`; empty draft `y` approves AllowOnce directly.
+    h.key(KeyCode::Char('x'), KeyModifiers::NONE);
     h.key(KeyCode::Char('y'), KeyModifiers::NONE);
-    assert_eq!(h.ws.agent.draft.as_str(), "y");
+    assert_eq!(h.ws.agent.draft.as_str(), "xy");
     assert!(h.ws.agent.pending_approval.is_some());
     h.key(KeyCode::Backspace, KeyModifiers::NONE);
-    h.key(KeyCode::Char('y'), KeyModifiers::ALT);
+    h.key(KeyCode::Backspace, KeyModifiers::NONE);
+    h.key(KeyCode::Char('y'), KeyModifiers::NONE);
     assert!(
         h.poll_until(Duration::from_secs(5), |w| w.agent.active_turn.is_none()),
         "turn 1 must finish after approval"
@@ -461,11 +463,14 @@ fn api_loopback_stream_approval_history_lifecycle_transcript_and_restore() {
             .is_some()),
         "expected second approval request"
     );
+    // Non-empty draft keeps typing `n`; empty draft `n` denies directly.
+    h.key(KeyCode::Char('x'), KeyModifiers::NONE);
     h.key(KeyCode::Char('n'), KeyModifiers::NONE);
-    assert_eq!(h.ws.agent.draft.as_str(), "n");
+    assert_eq!(h.ws.agent.draft.as_str(), "xn");
     assert!(h.ws.agent.pending_approval.is_some());
     h.key(KeyCode::Backspace, KeyModifiers::NONE);
-    h.key(KeyCode::Char('n'), KeyModifiers::ALT);
+    h.key(KeyCode::Backspace, KeyModifiers::NONE);
+    h.key(KeyCode::Char('n'), KeyModifiers::NONE);
     assert!(
         h.poll_until(Duration::from_secs(5), |w| w.agent.active_turn.is_none()),
         "turn 2 must finish after deny"
@@ -864,12 +869,25 @@ env_unset = ["HORTUS_DROP_ME"]
     // No thought levels declared -> shows Built-in label.
     assert!(screen.contains("工具内置"));
 
-    // Esc cancels the turn without exiting the app.
+    // Single Esc on Agent rail returns focus to Center without cancelling the running turn.
     let should_quit = h.key(KeyCode::Esc, KeyModifiers::NONE);
     assert!(!should_quit);
+    assert_eq!(h.ws.focus, hortus_tui::workspace::FocusPane::Center);
+    assert!(
+        !cancelled.load(Ordering::SeqCst),
+        "Esc must not cancel the running Agent turn"
+    );
+    assert!(h.ws.agent.active_turn.is_some());
+
+    // Refocus Agent rail and stop the turn explicitly via `/stop`.
+    h.ws.select_right_tab(hortus_tui::workspace::RightTab::Agent, 120);
+    for ch in "/stop".chars() {
+        assert!(!h.key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    assert!(!h.key(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
         cancelled.load(Ordering::SeqCst),
-        "Esc must send session/cancel"
+        "/stop must send session/cancel"
     );
     assert!(
         h.poll_until(Duration::from_secs(5), |w| w.agent.active_turn.is_none()),

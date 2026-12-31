@@ -290,13 +290,16 @@ fn table_backslash_and_pipe_round_trip_is_lossless() {
         r"a \ b",
         r"a \\ b",
         r"a | b",
+        r"a \| b",
+        r"$\|x\|$",
         r"$\alpha + \beta$",
         r"$\begin{matrix} a \\ b \end{matrix}$",
         "`<br>`",
         r"path\",
+        r"a \\",
         r"path\to|cell\\end",
     ] {
-        let escaped = escape_cell_for_gfm(raw);
+        let escaped = hortus_document::table_model::escape_display_cell_for_gfm(raw);
         assert_eq!(unescape_cell_for_display(&escaped), raw, "round-trip {raw}");
     }
     // Already-escaped pipes stay idempotent (matching Linux table_editor_tests).
@@ -598,14 +601,18 @@ flowchart LR
             .starts_with("---\ntitle: demo\n---")
     );
 
-    // Single-line $$E = mc^2$$ is editable.
+    // Single-line $$E = mc^2$$ is protected when collapsed and expands in place on Enter.
     h.ws.active_session_mut().cursor = SourcePos {
         line: 3,
         byte_col: 0,
     };
     h.frame();
-    h.press(KeyCode::Char('l'), KeyModifiers::NONE);
-    assert_eq!(h.ws.active_session().cursor.byte_col, 1);
+    h.press(KeyCode::Char('x'), KeyModifiers::NONE);
+    assert!(h.ws.active_session().text().contains("$$E = mc^2$$"));
+    h.press(KeyCode::Enter, KeyModifiers::NONE);
+    h.frame();
+    assert_eq!(h.ws.active_session().cursor.line, 3);
+    assert_eq!(h.ws.active_session().cursor.byte_col, 2);
 
     // Unclosed mermaid last line is editable.
     let last_line = h.ws.active_session().text().lines().count() - 1;
