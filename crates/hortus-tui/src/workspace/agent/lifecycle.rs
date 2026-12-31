@@ -554,7 +554,7 @@ impl Workspace {
         let (dirty_disk_updated, reloaded_active) =
             self.sync_or_close_folder_tabs(&scanned_root, None);
         if reloaded_active {
-            self.vim.reset_to_normal();
+            self.leave_vim_insert_and_seal_undo();
         }
         if let Some(tab) = self.tabs.get(self.active_tab)
             && let TabKind::VaultNote { rel_path } = &tab.kind

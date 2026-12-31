@@ -102,15 +102,15 @@ pub fn workspace_geometry(area: Rect, ws: &Workspace) -> WorkspaceGeometry {
 
     let (left_w, right_w) = if !ws.is_folder() {
         (0, 0)
-    } else if area.width >= 120 {
+    } else if area.width >= 124 {
         (
             if show_left { 24u16 } else { 0 },
-            if show_right { 30u16 } else { 0 },
+            if show_right { 37u16 } else { 0 },
         )
     } else {
         (
             if show_left { 22u16.min(area.width) } else { 0 },
-            if show_right { 26u16.min(area.width) } else { 0 },
+            if show_right { 34u16.min(area.width) } else { 0 },
         )
     };
 
@@ -220,6 +220,7 @@ pub struct RenderOverlay {
     pub osc66_runs: Vec<Osc66Run>,
     pub left_rail_rect: Option<Rect>,
     pub right_rail_rect: Option<Rect>,
+    pub center_rect: Rect,
     pub content_origin_x: u16,
     pub content_origin_y: u16,
     pub content_width: u16,
@@ -333,6 +334,7 @@ pub fn render_workspace_frame(
     let mut overlay = RenderOverlay {
         left_rail_rect: geom.left_rect,
         right_rail_rect: geom.right_rect,
+        center_rect: geom.center_rect,
         content_origin_x: geom.content_origin_x,
         content_origin_y: geom.doc_viewport_rect.y,
         content_width: geom.content_width,
@@ -432,7 +434,21 @@ fn render_tabline(buf: &mut Buffer, rect: Rect, ws: &Workspace, overlay: &mut Re
     let right_reserved = if rect.width > qw + 12 { qw + 3 } else { 0 };
     let tabs_right = rect.right().saturating_sub(right_reserved);
 
-    let mut x = rect.x;
+    if ws.focus == FocusPane::Center && rect.width > 0 {
+        put_str(
+            buf,
+            rect.x,
+            rect.y,
+            rect.right(),
+            "▍",
+            Style::default()
+                .fg(palette.accent_color())
+                .bg(mantle)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+
+    let mut x = rect.x.saturating_add(2);
     for (idx, tab) in ws.tabs.iter().enumerate() {
         let active = idx == ws.active_tab;
         let name = if tab.display_name.is_empty() {

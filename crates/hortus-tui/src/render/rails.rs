@@ -30,6 +30,19 @@ pub(super) fn render_left_rail(
     }
 
     let focused = ws.focus == FocusPane::Left;
+    if focused {
+        put_str(
+            buf,
+            rect.x,
+            rect.y,
+            rect.right(),
+            "▍",
+            Style::default()
+                .fg(palette.accent_color())
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
     let mut tx = rect.x + 2;
     for (tab, key) in [
         (LeftTab::Files, Key::LeftTabFiles),
@@ -139,7 +152,7 @@ pub(super) fn render_left_rail(
         }
         LeftTab::Search => {
             let prompt_y = rect.y + 1;
-            let glyph_st = if focused {
+            let glyph_st = if focused && !modal_open {
                 accent.add_modifier(Modifier::BOLD)
             } else {
                 muted
@@ -331,13 +344,92 @@ pub(super) fn render_right_rail(
     }
 
     let focused = ws.focus == FocusPane::Right;
-    let mut tx = rect.x + 2;
-    for (tab, key) in [
+    if focused {
+        put_str(
+            buf,
+            rect.x,
+            rect.y,
+            rect.right(),
+            "▍",
+            Style::default()
+                .fg(palette.accent_color())
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+    let tabs = [
         (RightTab::Outline, Key::RightTabOutline),
         (RightTab::Backlinks, Key::RightTabBacklinks),
         (RightTab::Changes, Key::RightTabChanges),
         (RightTab::Agent, Key::RightTabAgent),
-    ] {
+    ];
+    let gap = if rect.width >= 37 { 2u16 } else { 1u16 };
+    let right_lim = rect.right().saturating_sub(1);
+    let tx_start = rect.x.saturating_add(2);
+    let avail = right_lim.saturating_sub(tx_start);
+    let total_w: u16 = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, key))| display_width(tr(ws.lang, key)) as u16 + if i > 0 { gap } else { 0 })
+        .sum();
+    let (win_start, win_end) = if total_w <= avail || rect.width >= 34 {
+        (0usize, tabs.len())
+    } else {
+        let active_idx = tabs
+            .iter()
+            .position(|&(t, _)| t == ws.right_tab)
+            .unwrap_or(0);
+        let mut s = active_idx;
+        let mut e = active_idx + 1;
+        let mut used = display_width(tr(ws.lang, tabs[active_idx].1)) as u16;
+        let reserve = |start: usize, end: usize| {
+            let left = if start > 0 { 1u16 } else { 0 };
+            let right = if end < tabs.len() { 1u16 } else { 0 };
+            left + right
+        };
+        loop {
+            let mut grew = false;
+            if e < tabs.len() {
+                let add = display_width(tr(ws.lang, tabs[e].1)) as u16 + gap;
+                let r = reserve(s, e + 1);
+                if used + add + r <= avail {
+                    used += add;
+                    e += 1;
+                    grew = true;
+                }
+            }
+            if s > 0 {
+                let add = display_width(tr(ws.lang, tabs[s - 1].1)) as u16 + gap;
+                let r = reserve(s - 1, e);
+                if used + add + r <= avail {
+                    used += add;
+                    s -= 1;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        (s, e)
+    };
+    let mut tx = tx_start;
+    if win_start > 0 && tx < right_lim {
+        tx = put_str(
+            buf,
+            rect.x.saturating_add(1),
+            rect.y,
+            right_lim,
+            "‹",
+            Style::default().fg(palette.ink_muted_color()).bg(bg),
+        );
+    }
+    let tab_lim = if win_end < tabs.len() {
+        right_lim.saturating_sub(1)
+    } else {
+        right_lim
+    };
+    for &(tab, key) in &tabs[win_start..win_end] {
         let label = tr(ws.lang, key);
         let active = ws.right_tab == tab;
         let st = Style::default()
@@ -352,11 +444,21 @@ pub(super) fn render_right_rail(
             } else {
                 Modifier::empty()
             });
-        let end_x = put_str(buf, tx, rect.y, rect.right() - 1, label, st);
+        let end_x = put_str(buf, tx, rect.y, tab_lim, label, st);
         overlay
             .right_tabs
             .push((Rect::new(tx, rect.y, end_x.saturating_sub(tx), 1), tab));
-        tx = end_x + 2;
+        tx = end_x.saturating_add(gap);
+    }
+    if win_end < tabs.len() && right_lim < rect.right() {
+        put_str(
+            buf,
+            right_lim.saturating_sub(1),
+            rect.y,
+            right_lim,
+            "›",
+            Style::default().fg(palette.ink_muted_color()).bg(bg),
+        );
     }
 
     let body_y = rect.y + 2;

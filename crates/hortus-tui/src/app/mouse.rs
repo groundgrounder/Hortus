@@ -140,12 +140,13 @@ pub fn handle_workspace_mouse(
             return true;
         }
         if ws.left_tab == LeftTab::Search && overlay.search_input_rect.is_some_and(contains) {
+            ws.leave_vim_insert_and_seal_undo();
             ws.focus = FocusPane::Left;
-            ws.vim.reset_to_normal();
             return true;
         }
         for &(rect, idx) in &overlay.left_rows {
             if contains(rect) {
+                ws.leave_vim_insert_and_seal_undo();
                 ws.left_selected = idx;
                 ws.focus = FocusPane::Left;
                 activate_left_rail_item(ws, idx);
@@ -168,36 +169,43 @@ pub fn handle_workspace_mouse(
         }
         if ws.right_tab == RightTab::Agent {
             if overlay.agent_refresh_models_trigger.is_some_and(contains) {
+                ws.leave_vim_insert_and_seal_undo();
                 ws.refresh_agent_models();
                 ws.focus = FocusPane::Right;
                 return true;
             }
             if overlay.agent_effort_collapse_trigger.is_some_and(contains) {
+                ws.leave_vim_insert_and_seal_undo();
                 ws.agent.picker = None;
                 ws.focus = FocusPane::Right;
                 return true;
             }
             if overlay.agent_model_trigger.is_some_and(contains) {
+                ws.leave_vim_insert_and_seal_undo();
                 ws.toggle_agent_picker(AgentPicker::Model);
                 ws.focus = FocusPane::Right;
                 return true;
             }
             if overlay.agent_effort_trigger.is_some_and(contains) {
+                ws.leave_vim_insert_and_seal_undo();
                 ws.toggle_agent_picker(AgentPicker::Effort);
                 ws.focus = FocusPane::Right;
                 return true;
             }
             if overlay.agent_perm_trigger.is_some_and(contains) {
+                ws.leave_vim_insert_and_seal_undo();
                 ws.cycle_agent_permission_mode();
                 ws.focus = FocusPane::Right;
                 return true;
             }
             if overlay.agent_input_rect.is_some_and(contains) {
+                ws.leave_vim_insert_and_seal_undo();
                 ws.focus = FocusPane::Right;
                 return true;
             }
             for &(rect, idx) in &overlay.agent_picker_rows {
                 if contains(rect) {
+                    ws.leave_vim_insert_and_seal_undo();
                     match ws.agent.picker {
                         Some(AgentPicker::Model) => {
                             ws.select_agent_model_option(idx);
@@ -221,6 +229,7 @@ pub fn handle_workspace_mouse(
             }
             for &(rect, msg_idx) in &overlay.agent_thought_toggles {
                 if contains(rect) {
+                    ws.leave_vim_insert_and_seal_undo();
                     ws.agent.toggle_thought_at(msg_idx);
                     ws.focus = FocusPane::Right;
                     return true;
@@ -228,6 +237,7 @@ pub fn handle_workspace_mouse(
             }
             for &(rect, decision) in &overlay.agent_approval_buttons {
                 if contains(rect) {
+                    ws.leave_vim_insert_and_seal_undo();
                     ws.resolve_agent_approval(decision);
                     ws.focus = FocusPane::Right;
                     return true;
@@ -236,12 +246,14 @@ pub fn handle_workspace_mouse(
         }
         for &(rect, idx) in &overlay.restore_buttons {
             if contains(rect) {
+                ws.leave_vim_insert_and_seal_undo();
                 ws.restore_change(idx);
                 return true;
             }
         }
         for &(rect, idx) in &overlay.right_rows {
             if contains(rect) {
+                ws.leave_vim_insert_and_seal_undo();
                 ws.right_selected = idx;
                 ws.focus = FocusPane::Right;
                 activate_right_rail_item(ws, idx, false);
@@ -259,6 +271,20 @@ pub fn handle_workspace_mouse(
                     return true;
                 }
             }
+        }
+        if overlay.left_rail_rect.is_some_and(contains) {
+            let prev = ws.focus;
+            let was_insert = ws.vim.mode == crate::app::vim::VimMode::Insert;
+            ws.leave_vim_insert_and_seal_undo();
+            ws.focus = FocusPane::Left;
+            return prev != FocusPane::Left || was_insert;
+        }
+        if overlay.right_rail_rect.is_some_and(contains) {
+            let prev = ws.focus;
+            let was_insert = ws.vim.mode == crate::app::vim::VimMode::Insert;
+            ws.leave_vim_insert_and_seal_undo();
+            ws.focus = FocusPane::Right;
+            return prev != FocusPane::Right || was_insert;
         }
     }
 
@@ -330,6 +356,7 @@ pub fn handle_workspace_mouse(
     }
 
     let prev_focus = ws.focus;
+    let was_insert = ws.vim.mode == crate::app::vim::VimMode::Insert;
     let closed_drawer = if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
         && mouse.row >= overlay.content_origin_y
         && mouse.row < overlay.content_origin_y + overlay.viewport_rows
@@ -340,9 +367,9 @@ pub fn handle_workspace_mouse(
     } else {
         false
     };
-    let session = ws.active_session_mut();
     match mouse.kind {
         MouseEventKind::ScrollUp => {
+            let session = ws.active_session_mut();
             let prev = session.scroll_row;
             session.scroll_row = session.scroll_row.saturating_sub(3);
             if session.scroll_row != prev {
@@ -353,6 +380,7 @@ pub fn handle_workspace_mouse(
             }
         }
         MouseEventKind::ScrollDown => {
+            let session = ws.active_session_mut();
             let prev = session.scroll_row;
             let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
             session.scroll_row = (session.scroll_row + 3).min(max_scroll);
@@ -364,22 +392,30 @@ pub fn handle_workspace_mouse(
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            if !contains(overlay.center_rect) {
+                return false;
+            }
             if mouse.row < overlay.content_origin_y
                 || mouse.row >= overlay.content_origin_y + overlay.viewport_rows
                 || mouse.column < overlay.content_origin_x
                 || mouse.column >= overlay.content_origin_x + overlay.content_width
             {
-                return false;
+                let closed = ws.narrow_overlay_pane.take().is_some();
+                ws.leave_vim_insert_and_seal_undo();
+                ws.focus = FocusPane::Center;
+                return closed || prev_focus != FocusPane::Center || was_insert;
             }
             let rel_row = mouse.row - overlay.content_origin_y;
-            let vrow = session.scroll_row + rel_row as usize;
+            let vrow = ws.active_session().scroll_row + rel_row as usize;
             let col = (mouse.column - overlay.content_origin_x) as usize;
             let vpos = VisualPos { vrow, col };
             let Some((target, affinity)) = layout.visual_to_source_with_affinity(vpos) else {
+                ws.leave_vim_insert_and_seal_undo();
                 ws.focus = FocusPane::Center;
-                return closed_drawer || prev_focus != FocusPane::Center;
+                return closed_drawer || prev_focus != FocusPane::Center || was_insert;
             };
             let table_cell = layout.visual_to_table_cell(vpos);
+            let session = ws.active_session_mut();
             let prev_cursor = session.cursor;
             let prev_aff = session.cursor_affinity;
             let prev_cell = session.active_table_cell;
@@ -393,7 +429,7 @@ pub fn handle_workspace_mouse(
             session.sync_expanded_drawer_for_cursor();
             session.free_scroll = false;
             session.break_undo_group();
-            ws.vim.reset_to_normal();
+            ws.leave_vim_insert_and_seal_undo();
             ws.focus = FocusPane::Center;
             let mut followed = false;
             if ws.active_session().mode == Mode::Read
@@ -407,6 +443,7 @@ pub fn handle_workspace_mouse(
             followed
                 || closed_drawer
                 || prev_focus != FocusPane::Center
+                || was_insert
                 || prev_cursor != target
                 || prev_aff != affinity
                 || prev_cell != table_cell

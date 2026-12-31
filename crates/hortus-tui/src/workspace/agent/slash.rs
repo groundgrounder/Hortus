@@ -64,6 +64,12 @@ impl Workspace {
                 }
                 true
             }
+            "/stop" | "/cancel" => {
+                if self.agent.active_turn.is_some() || self.agent.starting_cli() {
+                    self.cancel_agent_turn();
+                }
+                true
+            }
             "/clear" => {
                 self.clear_agent_conversation();
                 true
@@ -84,6 +90,11 @@ impl Workspace {
             SlashCmd::Think => self.toggle_agent_picker(AgentPicker::Effort),
             SlashCmd::Mode => {
                 self.cycle_agent_permission_mode();
+            }
+            SlashCmd::Stop => {
+                if self.agent.active_turn.is_some() || self.agent.starting_cli() {
+                    self.cancel_agent_turn();
+                }
             }
             SlashCmd::Clear => self.clear_agent_conversation(),
             SlashCmd::Settings => self.open_settings(SettingsTab::Agent),

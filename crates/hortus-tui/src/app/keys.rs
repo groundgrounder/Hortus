@@ -7,7 +7,7 @@
 use crate::app::doc_keys::{handle_document_key, switch_workspace_mode};
 use crate::app::rail_keys::{handle_left_rail_key, handle_right_rail_key};
 use crate::app::settings_keys::{cancel_settings_edit, close_settings, handle_settings_key};
-use crate::app::vim::{VimMode, handle_vim_key, is_redo_key, step_back_on_insert_exit};
+use crate::app::vim::{VimMode, handle_vim_key, is_redo_key};
 use crate::doc::Mode;
 use crate::doc::layout::VisualLayout;
 use crate::graphics::Rasterizer;
@@ -64,6 +64,8 @@ pub fn handle_workspace_key(
         if !is_press {
             return false;
         }
+        ws.pending_ctrl_w = false;
+        ws.pending_rail_g = false;
         if ws.settings.open {
             if ws.settings.editing_field.is_some() {
                 cancel_settings_edit(ws);
@@ -89,18 +91,9 @@ pub fn handle_workspace_key(
             ws.vim.prompt = None;
             return false;
         }
-        if ws.agent.active_turn.is_some() || ws.agent.starting_cli() {
-            ws.cancel_agent_turn();
-            return false;
-        }
         if ws.keymap == Keymap::Vim && ws.focus == FocusPane::Center {
             if ws.vim.mode != VimMode::Normal {
-                if ws.vim.mode == VimMode::Insert {
-                    let s = ws.active_session_mut();
-                    s.break_undo_group();
-                    step_back_on_insert_exit(s);
-                }
-                ws.vim.reset_to_normal();
+                ws.leave_vim_insert_and_seal_undo();
                 return false;
             }
             if ws.vim.has_pending() {
@@ -108,24 +101,36 @@ pub fn handle_workspace_key(
                 return false;
             }
         }
+        if ws.focus == FocusPane::Right
+            && ws.right_tab == RightTab::Agent
+            && !ws.agent.draft.is_empty()
+        {
+            ws.agent.draft.clear();
+            ws.agent.picker = None;
+            return false;
+        }
+        if ws.agent.active_turn.is_some() || ws.agent.starting_cli() {
+            ws.cancel_agent_turn();
+            return false;
+        }
         if ws.narrow_overlay_pane.is_some() {
             ws.narrow_overlay_pane = None;
             ws.focus = FocusPane::Center;
             return false;
         }
-        ws.pending_close_tab = None;
-        ws.pending_restore_confirm = None;
-        ws.pending_force_save = None;
-        let snap = ws.dirty_tabs_snapshot();
-        if !snap.is_empty() && ws.pending_quit_confirm.as_ref() != Some(&snap) {
-            ws.pending_quit_confirm = Some(snap);
-            ws.toast = Some(tr(ws.lang, Key::StatusQuitDirtyPrompt).to_owned());
-            return false;
-        }
-        return true;
+        ws.clear_pending_confirms();
+        ws.toast = Some(tr(ws.lang, Key::StatusPressCtrlQToQuit).to_owned());
+        return false;
     }
 
-    let is_close_tab = pure_ctrl && key.code == KeyCode::Char('w') && ws.is_folder();
+    let is_ctrl_w_prefix_ctx = (ws.keymap == Keymap::Vim
+        && ws.focus == FocusPane::Center
+        && ws.vim.mode == VimMode::Normal
+        && ws.vim.prompt.is_none())
+        || (ws.focus == FocusPane::Left && ws.left_tab != LeftTab::Search)
+        || (ws.focus == FocusPane::Right && ws.right_tab != RightTab::Agent);
+    let is_close_tab =
+        pure_ctrl && key.code == KeyCode::Char('w') && ws.is_folder() && !is_ctrl_w_prefix_ctx;
     let is_changes_restore = !ws.settings.open
         && !ws.quick_open.open
         && !ws.diagram_viewer.open
@@ -205,6 +210,45 @@ pub fn handle_workspace_key(
         return false;
     }
 
+    if ws.pending_ctrl_w {
+        if !is_press {
+            return false;
+        }
+        ws.pending_ctrl_w = false;
+        if !alt && !shift {
+            match key.code {
+                KeyCode::Char('h') => ws.focus_direction_pane(FocusPane::Left, term_width),
+                KeyCode::Char('l') => ws.focus_direction_pane(FocusPane::Right, term_width),
+                KeyCode::Char('w') => ws.cycle_next_pane_expanding(term_width),
+                _ => {}
+            }
+        }
+        return false;
+    }
+
+    if key.code == KeyCode::F(6) && !ctrl && !alt {
+        if is_press {
+            ws.cycle_focus_visible(term_width, !shift);
+        }
+        return false;
+    }
+
+    if pure_ctrl && ws.is_folder() && !ws.tabs.is_empty() {
+        match key.code {
+            KeyCode::PageUp => {
+                let len = ws.tabs.len();
+                ws.switch_tab((ws.active_tab + len - 1) % len);
+                return false;
+            }
+            KeyCode::PageDown => {
+                let len = ws.tabs.len();
+                ws.switch_tab((ws.active_tab + 1) % len);
+                return false;
+            }
+            _ => {}
+        }
+    }
+
     if alt && !ctrl {
         match key.code {
             KeyCode::Char('r') | KeyCode::Char('R') if ws.is_folder() => {
@@ -248,6 +292,13 @@ pub fn handle_workspace_key(
                 ws.toggle_left_rail(term_width);
                 return false;
             }
+            KeyCode::Char('w') if is_ctrl_w_prefix_ctx => {
+                if is_press {
+                    ws.pending_ctrl_w = true;
+                    ws.pending_rail_g = false;
+                }
+                return false;
+            }
             KeyCode::Char('w') if ws.is_folder() => {
                 if is_press {
                     ws.close_active_tab();
@@ -263,7 +314,6 @@ pub fn handle_workspace_key(
             KeyCode::Char('e') => {
                 if ws.keymap == Keymap::Vim {
                     if ws.active_session().mode == Mode::Source {
-                        ws.vim.reset_to_normal();
                         switch_workspace_mode(
                             ws,
                             layout,
@@ -275,16 +325,8 @@ pub fn handle_workspace_key(
                             viewport_rows,
                         );
                     } else {
-                        let vim_mode = ws.vim.mode;
-                        let s = ws.active_session_mut();
-                        if vim_mode == VimMode::Insert {
-                            s.break_undo_group();
-                            step_back_on_insert_exit(s);
-                        } else if vim_mode != VimMode::Normal {
-                            s.break_undo_group();
-                        }
-                        s.expanded_drawer = None;
-                        ws.vim.reset_to_normal();
+                        ws.leave_vim_insert_and_seal_undo();
+                        ws.active_session_mut().expanded_drawer = None;
                     }
                     ws.toast = None;
                     return false;
@@ -294,7 +336,6 @@ pub fn handle_workspace_key(
                 } else {
                     Mode::Read
                 };
-                ws.vim.reset_to_normal();
                 switch_workspace_mode(
                     ws,
                     layout,
@@ -314,7 +355,6 @@ pub fn handle_workspace_key(
                 } else {
                     Mode::Source
                 };
-                ws.vim.reset_to_normal();
                 switch_workspace_mode(
                     ws,
                     layout,
@@ -386,14 +426,14 @@ pub fn handle_workspace_key(
     }
 
     if ws.focus == FocusPane::Left {
-        handle_left_rail_key(key, ws);
+        handle_left_rail_key(key, ws, term_width);
         return false;
     }
     if ws.focus == FocusPane::Right {
         if is_changes_restore && !is_press {
             return false;
         }
-        handle_right_rail_key(key, ws);
+        handle_right_rail_key(key, ws, term_width);
         return false;
     }
 

@@ -193,14 +193,12 @@ pub(super) fn render_agent_rail(
     // 5. Frameless `❯` prompt row backed by `SingleLineInput`.
     let meta_y = rect.bottom().saturating_sub(1);
     if cy < meta_y {
-        let gx = put_str(
-            buf,
-            pad_x,
-            cy,
-            right_lim,
-            "❯ ",
-            accent.add_modifier(Modifier::BOLD),
-        );
+        let prompt_st = if focused && !modal_open {
+            accent.add_modifier(Modifier::BOLD)
+        } else {
+            muted
+        };
+        let gx = put_str(buf, pad_x, cy, right_lim, "❯ ", prompt_st);
         let avail_cols = right_lim.saturating_sub(gx);
         if let Some(cursor) = render_single_line_input(
             buf,

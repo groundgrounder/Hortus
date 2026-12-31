@@ -54,6 +54,7 @@ pub enum Key {
     StatusSettings,
     StatusCloseDirtyPrompt,
     StatusQuitDirtyPrompt,
+    StatusPressCtrlQToQuit,
     StatusRestoreDirtyPrompt,
     StatusReloadedConfig,
     StatusReloadedTheme,
@@ -199,6 +200,7 @@ pub enum Key {
     AgentSlashThinkDesc,
     AgentSlashModeDesc,
     AgentSlashClearDesc,
+    AgentSlashStopDesc,
     AgentSlashSettingsDesc,
     AgentApprovalAllowOnce,
     AgentApprovalAllowAlways,
@@ -310,6 +312,8 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::StatusCloseDirtyPrompt) => "有未保存内容 · 再按 Ctrl+W 关闭",
         (Lang::En, Key::StatusQuitDirtyPrompt) => "Unsaved changes · press Ctrl+Q again to quit",
         (Lang::Zh, Key::StatusQuitDirtyPrompt) => "有未保存内容 · 再按 Ctrl+Q 退出",
+        (Lang::En, Key::StatusPressCtrlQToQuit) => "Press Ctrl+Q to quit",
+        (Lang::Zh, Key::StatusPressCtrlQToQuit) => "按 Ctrl+Q 退出",
         (Lang::En, Key::StatusRestoreDirtyPrompt) => {
             "Unsaved changes · press Restore again to replace"
         }
@@ -614,6 +618,8 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::AgentSlashModeDesc) => "切换会话权限",
         (Lang::En, Key::AgentSlashClearDesc) => "Clear conversation",
         (Lang::Zh, Key::AgentSlashClearDesc) => "清空当前对话",
+        (Lang::En, Key::AgentSlashStopDesc) => "Stop active turn",
+        (Lang::Zh, Key::AgentSlashStopDesc) => "停止当前轮次",
         (Lang::En, Key::AgentSlashSettingsDesc) => "Open settings",
         (Lang::Zh, Key::AgentSlashSettingsDesc) => "打开设置",
         (Lang::En, Key::AgentApprovalAllowOnce) => "Allow once",

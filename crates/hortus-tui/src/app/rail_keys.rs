@@ -47,7 +47,7 @@ pub(crate) fn activate_right_rail_item(ws: &mut Workspace, idx: usize, from_keyb
                     },
                     true,
                 );
-                ws.vim.reset_to_normal();
+                ws.leave_vim_insert_and_seal_undo();
                 ws.focus = FocusPane::Center;
                 if from_keyboard {
                     ws.narrow_overlay_pane = None;
@@ -67,18 +67,114 @@ pub(crate) fn activate_right_rail_item(ws: &mut Workspace, idx: usize, from_keyb
     }
 }
 
-pub(super) fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace) {
+fn cycle_left_tab(ws: &mut Workspace, term_width: u16, forward: bool) {
+    let next = match (ws.left_tab, forward) {
+        (LeftTab::Files, true) | (LeftTab::Tags, false) => LeftTab::Search,
+        (LeftTab::Search, true) | (LeftTab::Files, false) => LeftTab::Tags,
+        (LeftTab::Tags, true) | (LeftTab::Search, false) => LeftTab::Files,
+    };
+    ws.select_left_tab(next, term_width);
+}
+
+fn cycle_right_tab(ws: &mut Workspace, term_width: u16, forward: bool) {
+    let next = match (ws.right_tab, forward) {
+        (RightTab::Outline, true) | (RightTab::Changes, false) => RightTab::Backlinks,
+        (RightTab::Backlinks, true) | (RightTab::Agent, false) => RightTab::Changes,
+        (RightTab::Changes, true) | (RightTab::Outline, false) => RightTab::Agent,
+        (RightTab::Agent, true) | (RightTab::Backlinks, false) => RightTab::Outline,
+    };
+    ws.select_right_tab(next, term_width);
+}
+
+fn left_list_len(ws: &Workspace) -> usize {
+    match ws.left_tab {
+        LeftTab::Files => ws.filtered_files().len(),
+        LeftTab::Search => ws.search_hits.len(),
+        LeftTab::Tags => ws.tags().len(),
+    }
+}
+
+fn right_list_len(ws: &Workspace) -> usize {
+    match ws.right_tab {
+        RightTab::Outline => ws.outline_items().len(),
+        RightTab::Backlinks => ws.backlinks().len(),
+        RightTab::Changes => ws.changes.len(),
+        RightTab::Agent => 0,
+    }
+}
+
+pub(super) fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace, term_width: u16) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let shortcut = has_shortcut_modifier(key.modifiers);
+
+    if !ctrl && !alt {
+        if key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && shift) {
+            cycle_left_tab(ws, term_width, false);
+            return;
+        }
+        if key.code == KeyCode::Tab {
+            cycle_left_tab(ws, term_width, true);
+            return;
+        }
+    }
+
+    if ws.left_tab != LeftTab::Search {
+        if ws.pending_rail_g {
+            ws.pending_rail_g = false;
+            if key.code == KeyCode::Char('g') && !shortcut {
+                ws.left_selected = 0;
+                return;
+            }
+        }
+        if !shortcut {
+            match key.code {
+                KeyCode::Char('[') => {
+                    cycle_left_tab(ws, term_width, false);
+                    return;
+                }
+                KeyCode::Char(']') => {
+                    cycle_left_tab(ws, term_width, true);
+                    return;
+                }
+                KeyCode::Char('j') => {
+                    let len = left_list_len(ws);
+                    SelectableList::move_down(&mut ws.left_selected, len);
+                    return;
+                }
+                KeyCode::Char('k') => {
+                    SelectableList::move_up(&mut ws.left_selected);
+                    return;
+                }
+                KeyCode::Char('g') => {
+                    ws.pending_rail_g = true;
+                    return;
+                }
+                KeyCode::Char('G') => {
+                    ws.left_selected = left_list_len(ws).saturating_sub(1);
+                    return;
+                }
+                KeyCode::Char('i') => {
+                    ws.focus = FocusPane::Center;
+                    ws.narrow_overlay_pane = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    } else {
+        ws.pending_rail_g = false;
+    }
+
     match key.code {
         KeyCode::Up => SelectableList::move_up(&mut ws.left_selected),
         KeyCode::Down => {
-            let len = match ws.left_tab {
-                LeftTab::Files => ws.filtered_files().len(),
-                LeftTab::Search => ws.search_hits.len(),
-                LeftTab::Tags => ws.tags().len(),
-            };
+            let len = left_list_len(ws);
             SelectableList::move_down(&mut ws.left_selected, len);
         }
         KeyCode::Esc => {
+            ws.pending_rail_g = false;
             ws.focus = FocusPane::Center;
             ws.narrow_overlay_pane = None;
         }
@@ -93,37 +189,92 @@ pub(super) fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace) {
     }
 }
 
-pub(super) fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace) {
+pub(super) fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace, term_width: u16) {
     if ws.right_tab == RightTab::Agent {
-        handle_agent_rail_key(key, ws);
+        ws.pending_rail_g = false;
+        handle_agent_rail_key(key, ws, term_width);
         return;
     }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let shortcut = has_shortcut_modifier(key.modifiers);
+
+    if !ctrl && !alt {
+        if key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && shift) {
+            cycle_right_tab(ws, term_width, false);
+            return;
+        }
+        if key.code == KeyCode::Tab {
+            cycle_right_tab(ws, term_width, true);
+            return;
+        }
+    }
+
+    if ws.pending_rail_g {
+        ws.pending_rail_g = false;
+        if key.code == KeyCode::Char('g') && !shortcut {
+            ws.right_selected = 0;
+            return;
+        }
+    }
+
+    if !shortcut {
+        match key.code {
+            KeyCode::Char('[') => {
+                cycle_right_tab(ws, term_width, false);
+                return;
+            }
+            KeyCode::Char(']') => {
+                cycle_right_tab(ws, term_width, true);
+                return;
+            }
+            KeyCode::Char('j') => {
+                let len = right_list_len(ws);
+                SelectableList::move_down(&mut ws.right_selected, len);
+                return;
+            }
+            KeyCode::Char('k') => {
+                SelectableList::move_up(&mut ws.right_selected);
+                return;
+            }
+            KeyCode::Char('g') => {
+                ws.pending_rail_g = true;
+                return;
+            }
+            KeyCode::Char('G') => {
+                ws.right_selected = right_list_len(ws).saturating_sub(1);
+                return;
+            }
+            KeyCode::Char('i') => {
+                ws.focus = FocusPane::Center;
+                ws.narrow_overlay_pane = None;
+                return;
+            }
+            _ => {}
+        }
+    }
+
     match key.code {
         KeyCode::Esc => {
+            ws.pending_rail_g = false;
             ws.focus = FocusPane::Center;
             ws.narrow_overlay_pane = None;
         }
         KeyCode::Up => SelectableList::move_up(&mut ws.right_selected),
         KeyCode::Down => {
-            let len = match ws.right_tab {
-                RightTab::Outline => ws.outline_items().len(),
-                RightTab::Backlinks => ws.backlinks().len(),
-                RightTab::Changes => ws.changes.len(),
-                RightTab::Agent => 0,
-            };
+            let len = right_list_len(ws);
             SelectableList::move_down(&mut ws.right_selected, len);
         }
         KeyCode::Enter => activate_right_rail_item(ws, ws.right_selected, true),
-        KeyCode::Char('r')
-            if ws.right_tab == RightTab::Changes && !has_shortcut_modifier(key.modifiers) =>
-        {
+        KeyCode::Char('r') if ws.right_tab == RightTab::Changes && !shortcut => {
             ws.restore_change(ws.right_selected);
         }
         _ => {}
     }
 }
 
-fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace) {
+fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace, term_width: u16) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -136,13 +287,15 @@ fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace) {
         ws.cycle_agent_effort();
         return;
     }
+    if key.code == KeyCode::Tab && !ctrl && !alt && !shift && ws.agent.picker.is_none() {
+        ws.select_right_tab(RightTab::Outline, term_width);
+        return;
+    }
 
     match key.code {
         KeyCode::Esc => {
             if ws.agent.picker.is_some() {
                 ws.agent.picker = None;
-            } else if ws.agent.active_turn.is_some() {
-                ws.cancel_agent_turn();
             } else {
                 ws.focus = FocusPane::Center;
                 ws.narrow_overlay_pane = None;
@@ -173,12 +326,12 @@ fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace) {
         KeyCode::PageDown => {
             ws.agent.scroll_from_bottom = ws.agent.scroll_from_bottom.saturating_sub(8);
         }
-        KeyCode::Left if ws.agent.draft.is_empty() && ws.agent.pending_approval.is_some() => {
+        KeyCode::Left if !ctrl && !alt && ws.agent.pending_approval.is_some() => {
             if let Some(approval) = ws.agent.pending_approval.as_mut() {
                 approval.selected = (approval.selected + 2) % 3;
             }
         }
-        KeyCode::Right if ws.agent.draft.is_empty() && ws.agent.pending_approval.is_some() => {
+        KeyCode::Right if !ctrl && !alt && ws.agent.pending_approval.is_some() => {
             if let Some(approval) = ws.agent.pending_approval.as_mut() {
                 approval.selected = (approval.selected + 1) % 3;
             }
@@ -222,18 +375,27 @@ fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace) {
                 ws.resolve_agent_approval(decision);
             }
         }
-        KeyCode::Char(ch) if alt && !ctrl && ws.agent.pending_approval.is_some() => match ch {
-            'y' | 'Y' => {
-                ws.resolve_agent_approval(ApprovalDecision::AllowOnce);
+        KeyCode::Char(ch)
+            if !ctrl
+                && ws.agent.pending_approval.is_some()
+                && (alt || (ws.agent.draft.is_empty() && ws.agent.picker.is_none())) =>
+        {
+            match ch {
+                'y' | 'Y' => {
+                    ws.resolve_agent_approval(ApprovalDecision::AllowOnce);
+                }
+                'a' | 'A' => {
+                    ws.resolve_agent_approval(ApprovalDecision::AllowAlways);
+                }
+                'n' | 'N' => {
+                    ws.resolve_agent_approval(ApprovalDecision::Deny);
+                }
+                _ if !alt && ws.agent.draft.handle_key(key) == InputAction::Changed => {
+                    ws.agent.sync_slash_picker();
+                }
+                _ => {}
             }
-            'a' | 'A' => {
-                ws.resolve_agent_approval(ApprovalDecision::AllowAlways);
-            }
-            'n' | 'N' => {
-                ws.resolve_agent_approval(ApprovalDecision::Deny);
-            }
-            _ => {}
-        },
+        }
         _ => {
             if ws.agent.draft.handle_key(key) == InputAction::Changed {
                 ws.agent.sync_slash_picker();

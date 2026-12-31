@@ -94,6 +94,7 @@ pub enum SlashCmd {
     Model,
     Think,
     Mode,
+    Stop,
     Clear,
     Settings,
 }
@@ -105,7 +106,7 @@ pub struct SlashCmdSpec {
     pub desc_key: Key,
 }
 
-pub const SLASH_COMMANDS: [SlashCmdSpec; 5] = [
+pub const SLASH_COMMANDS: [SlashCmdSpec; 6] = [
     SlashCmdSpec {
         cmd: SlashCmd::Model,
         name: "/model",
@@ -120,6 +121,11 @@ pub const SLASH_COMMANDS: [SlashCmdSpec; 5] = [
         cmd: SlashCmd::Mode,
         name: "/mode",
         desc_key: Key::AgentSlashModeDesc,
+    },
+    SlashCmdSpec {
+        cmd: SlashCmd::Stop,
+        name: "/stop",
+        desc_key: Key::AgentSlashStopDesc,
     },
     SlashCmdSpec {
         cmd: SlashCmd::Clear,
