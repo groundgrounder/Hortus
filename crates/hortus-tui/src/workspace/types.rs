@@ -92,6 +92,7 @@ pub struct BufferTab {
 pub enum WorkspaceScope {
     Folder {
         root: PathBuf,
+        root_id: crate::doc::staging::DirIdentity,
         files: Vec<String>,
     },
     Standalone {

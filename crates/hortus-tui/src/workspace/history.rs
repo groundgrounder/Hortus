@@ -177,6 +177,7 @@ impl Workspace {
         let Some(scanned_root) = self.rescan_folder_after_disk_change() else {
             return false;
         };
+        let root_id = self.folder_root_id();
 
         let mut reload_failed = false;
         if change == ChangeKind::Added {
@@ -194,7 +195,12 @@ impl Workspace {
                 let id = self.next_tab_id;
                 self.next_tab_id += 1;
                 let tab = if let Some(first) = self.folder_files().first().cloned() {
-                    match DocSession::open_folder_file(&scanned_root, &first, mode) {
+                    match DocSession::open_folder_file_with_identity(
+                        &scanned_root,
+                        root_id,
+                        &first,
+                        mode,
+                    ) {
                         Ok(session) => BufferTab {
                             id,
                             kind: TabKind::VaultNote {
@@ -211,7 +217,11 @@ impl Workspace {
                                     rel_path: String::new(),
                                 },
                                 display_name: String::new(),
-                                session: DocSession::empty_folder(scanned_root.clone(), mode),
+                                session: DocSession::empty_folder_with_identity(
+                                    scanned_root.clone(),
+                                    root_id,
+                                    mode,
+                                ),
                             }
                         }
                     }
@@ -222,7 +232,11 @@ impl Workspace {
                             rel_path: String::new(),
                         },
                         display_name: String::new(),
-                        session: DocSession::empty_folder(scanned_root.clone(), mode),
+                        session: DocSession::empty_folder_with_identity(
+                            scanned_root.clone(),
+                            root_id,
+                            mode,
+                        ),
                     }
                 };
                 Some(tab)
@@ -291,8 +305,16 @@ impl Workspace {
                             rel_path: old_path.to_owned(),
                         };
                         tab.display_name = old_path.to_owned();
-                        tab.session
-                            .retarget_folder_file(scanned_root.clone(), old_path);
+                        if let Some(id) = root_id {
+                            tab.session.retarget_folder_file_with_identity(
+                                scanned_root.clone(),
+                                id,
+                                old_path,
+                            );
+                        } else {
+                            tab.session
+                                .retarget_folder_file(scanned_root.clone(), old_path);
+                        }
                     }
                 }
             }
@@ -311,8 +333,13 @@ impl Workspace {
                 ChangeKind::Renamed => rel_path == rel_before.unwrap_or(rel_after),
                 _ => rel_path == rel_after || rel_before == Some(rel_path.as_str()),
             };
-            tab.session
-                .retarget_folder_file(scanned_root.clone(), &rel_path);
+            if let Some(id) = root_id {
+                tab.session
+                    .retarget_folder_file_with_identity(scanned_root.clone(), id, &rel_path);
+            } else {
+                tab.session
+                    .retarget_folder_file(scanned_root.clone(), &rel_path);
+            }
             if should_reload && tab.session.reload_from_disk().is_err() {
                 reload_failed = true;
             }
@@ -326,26 +353,31 @@ pub(crate) fn init_history_session(
     data_dir: Option<&Path>,
     config_store: Option<&Store>,
     create_new: bool,
-) -> (Option<HistoryStore>, Option<String>, Option<Key>) {
+) -> (Option<HistoryStore>, Option<String>, Option<Key>, bool) {
     let Some(data_dir) = data_dir else {
-        return (None, None, Some(Key::StatusSnapshotUnavailable));
+        return (None, None, Some(Key::StatusSnapshotUnavailable), false);
     };
-    if crate::doc::staging::path_inside_vault(data_dir, vault_root) {
-        return (None, None, Some(Key::StatusHistorySkippedVault));
+    if crate::doc::staging::path_inside_vault(data_dir, vault_root)
+        || crate::doc::staging::state_subpath_overlaps_vault(
+            &data_dir.join("agent-sessions"),
+            vault_root,
+        )
+    {
+        return (None, None, Some(Key::StatusHistorySkippedVault), false);
     }
     if let Some(store) = config_store
         && store.validate_vault(vault_root).is_err()
     {
-        return (None, None, Some(Key::StatusHistorySkippedVault));
+        return (None, None, Some(Key::StatusHistorySkippedVault), false);
     }
     let hs = HistoryStore::new(data_dir.to_path_buf());
     let Ok(canonical_vault) = fs::canonicalize(vault_root) else {
-        return (Some(hs), None, Some(Key::StatusSnapshotUnavailable));
+        return (Some(hs), None, Some(Key::StatusSnapshotUnavailable), false);
     };
     if create_new {
         match hs.begin(&canonical_vault, None) {
-            Ok(rec) => (Some(hs), Some(rec.id), None),
-            Err(_) => (Some(hs), None, Some(Key::StatusSnapshotUnavailable)),
+            Ok(rec) => (Some(hs), Some(rec.id), None, true),
+            Err(_) => (Some(hs), None, Some(Key::StatusSnapshotUnavailable), false),
         }
     } else {
         let vault_str = canonical_vault.to_string_lossy().into_owned();
@@ -359,7 +391,7 @@ pub(crate) fn init_history_session(
                     .max_by_key(|r| r.created_at_ms)
             })
             .map(|r| r.id);
-        (Some(hs), existing, None)
+        (Some(hs), existing, None, false)
     }
 }
 

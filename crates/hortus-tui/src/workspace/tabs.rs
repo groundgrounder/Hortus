@@ -9,7 +9,7 @@ use crate::doc::{Mode, SaveError, SourcePos};
 use crate::i18n::{Key, tr};
 use crate::theme::{custom_theme_toml_for_palette, resolve_theme_from_config};
 use crate::workspace::history::init_history_session;
-use crate::workspace::index::{scan_folder_and_index, upsert_indexes};
+use crate::workspace::index::{scan_folder_and_index_with_identity, upsert_indexes};
 use crate::workspace::{
     BufferTab, FocusPane, LeftTab, RightTab, TabKind, Workspace, WorkspaceScope,
     resolve_effective_osc66, resolve_effective_proto, resolve_keymap, resolve_language,
@@ -21,7 +21,10 @@ use std::path::Path;
 
 impl Workspace {
     pub fn open_note_tab(&mut self, rel_path: &str, target_line: Option<usize>) -> io::Result<()> {
-        let Some(root) = self.folder_root().map(Path::to_path_buf) else {
+        let (Some(root), root_id) = (
+            self.folder_root().map(Path::to_path_buf),
+            self.folder_root_id(),
+        ) else {
             return Ok(());
         };
         if let Some(pos) = self.tabs.iter().position(
@@ -30,7 +33,7 @@ impl Workspace {
             self.active_tab = pos;
         } else {
             let mode = self.default_note_mode();
-            let session = DocSession::open_folder_file(&root, rel_path, mode)?;
+            let session = DocSession::open_folder_file_with_identity(&root, root_id, rel_path, mode)?;
             let id = self.next_tab_id;
             self.next_tab_id += 1;
             self.tabs.push(BufferTab {
@@ -92,10 +95,22 @@ impl Workspace {
             WorkspaceScope::Standalone { canonical_path, .. } => canonical_path.clone(),
             WorkspaceScope::Folder { .. } => return Ok(false),
         };
+        let Some(standalone_idx) = self.tabs.iter().position(|t| {
+            matches!(&t.kind, TabKind::StandaloneFile { path } if path == &canonical)
+                && matches!(
+                    &t.session.scope,
+                    crate::doc::SessionScope::Standalone { canonical_path, .. }
+                        if canonical_path == &canonical
+                )
+                && t.session.open_path.as_deref() == Some(canonical.as_path())
+        }) else {
+            return Ok(false);
+        };
         let Some(parent) = canonical.parent() else {
             return Ok(false);
         };
-        let (root, files, search_index, knowledge_index) = scan_folder_and_index(parent)?;
+        let (root, root_id, files, search_index, knowledge_index) =
+            scan_folder_and_index_with_identity(parent, None)?;
         let rel = canonical
             .strip_prefix(&root)
             .ok()
@@ -107,28 +122,24 @@ impl Workspace {
             })
             .unwrap_or_default();
 
-        let current_text = self.active_session().text();
+        let current_text = self.tabs[standalone_idx].session.text();
         let keymap = self.keymap;
-        let tab = self.active_tab_mut();
-        tab.session.upgrade_to_folder(root.clone(), rel.clone());
+        let tab = &mut self.tabs[standalone_idx];
+        tab.session
+            .upgrade_to_folder_with_identity(root.clone(), root_id, rel.clone());
         tab.session.mode = crate::workspace::normalize_mode_for_keymap(tab.session.mode, keymap);
         tab.kind = TabKind::VaultNote {
             rel_path: rel.clone(),
         };
         tab.display_name = rel.clone();
 
-        let config_inside = self
-            .config_dir
-            .as_deref()
-            .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &root));
-        let data_inside = self
-            .data_dir
-            .as_deref()
-            .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &root));
-        let cache_inside = self
-            .cache_dir
-            .as_deref()
-            .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &root));
+        let (config_inside, data_inside, cache_inside) =
+            crate::doc::staging::check_state_dirs_against_vault(
+                self.config_dir.as_deref(),
+                self.data_dir.as_deref(),
+                self.cache_dir.as_deref(),
+                &root,
+            );
         if config_inside {
             self.config_vault_isolated = true;
             self.config_store = None;
@@ -141,13 +152,21 @@ impl Workspace {
         if cache_inside {
             self.cache_dir = None;
         }
-        let (hs, sid, note) = init_history_session(
-            &root,
-            self.data_dir.as_deref(),
-            self.config_store.as_ref(),
-            true,
-        );
-        self.scope = WorkspaceScope::Folder { root, files };
+        let (hs, sid, note, created_by_self) = if data_inside {
+            (None, None, Some(Key::StatusHistorySkippedVault), false)
+        } else {
+            init_history_session(
+                &root,
+                self.data_dir.as_deref(),
+                self.config_store.as_ref(),
+                true,
+            )
+        };
+        self.scope = WorkspaceScope::Folder {
+            root,
+            root_id,
+            files,
+        };
         self.search_index = search_index;
         self.knowledge_index = knowledge_index;
         upsert_indexes(
@@ -159,6 +178,8 @@ impl Workspace {
         self.history_store = hs;
         self.history_session_id = sid;
         self.history_note = note;
+        self.history_session_created_by_self = created_by_self;
+        self.history_turn_started = false;
         self.left_tab = LeftTab::Files;
         self.right_tab = RightTab::Changes;
         self.focus = FocusPane::Center;
@@ -178,6 +199,27 @@ impl Workspace {
 
     fn save_active_tab_inner(&mut self, force: bool) -> Result<(), SaveError> {
         let kind = self.active_tab_ref().kind.clone();
+        let scope_ok = match (&kind, &self.active_session().scope) {
+            (TabKind::VaultNote { rel_path }, crate::doc::SessionScope::Folder { .. }) => {
+                self.active_session().display_name == *rel_path
+            }
+            (
+                TabKind::StandaloneFile { path }
+                | TabKind::ConfigToml { path }
+                | TabKind::CustomThemeToml { path },
+                crate::doc::SessionScope::Standalone {
+                    canonical_path,
+                    display_path,
+                },
+            ) => {
+                (canonical_path == path || display_path == path)
+                    && self.active_session().open_path.as_deref() == Some(canonical_path.as_path())
+            }
+            _ => false,
+        };
+        if !scope_ok {
+            return Err(SaveError::Io(io::Error::other("note.scope_mismatch")));
+        }
         let cache_dir = self.cache_dir.clone();
         if force {
             self.active_session_mut()
@@ -277,6 +319,13 @@ impl Workspace {
             self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
             return Err(io::Error::other("config.inside_vault"));
         }
+        if let (Some(dir), Some(root)) = (self.config_dir.as_deref(), self.folder_root())
+            && (crate::doc::staging::path_inside_vault(dir, root)
+                || crate::doc::staging::path_inside_vault(&dir.join("config.toml"), root))
+        {
+            self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
+            return Err(io::Error::other("config.inside_vault"));
+        }
         let Some(store) = self.config_store.as_ref() else {
             return Err(io::Error::other("config directory unavailable"));
         };
@@ -297,8 +346,15 @@ impl Workspace {
             return Err(io::Error::other("config directory unavailable"));
         };
         let themes_dir = dir.join("themes");
-        fs::create_dir_all(&themes_dir)?;
         let path = themes_dir.join("custom.toml");
+        if let Some(root) = self.folder_root()
+            && (crate::doc::staging::path_inside_vault(&themes_dir, root)
+                || crate::doc::staging::path_inside_vault(&path, root))
+        {
+            self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
+            return Err(io::Error::other("config.theme_inside_vault"));
+        }
+        fs::create_dir_all(&themes_dir)?;
         if !path.exists() {
             hortus_config::atomic_write(
                 &path,
@@ -462,6 +518,18 @@ impl Workspace {
         let mut reloaded_or_closed_active = false;
         let mut to_close = Vec::new();
         let active_idx = self.active_tab;
+        let expected_root_id = self.folder_root_id();
+        let Ok(verified_root_id) =
+            crate::doc::staging::verify_vault_root(scanned_root, expected_root_id)
+        else {
+            for tab in &mut self.tabs {
+                if matches!(tab.kind, TabKind::VaultNote { .. }) && tab.session.dirty {
+                    tab.session.baseline = None;
+                    dirty_disk_updated = true;
+                }
+            }
+            return (dirty_disk_updated, false);
+        };
 
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
             if Some(idx) == skip_idx {
@@ -474,12 +542,19 @@ impl Workspace {
             if rel_path.is_empty() {
                 continue;
             }
-            let checked = hortus_vault::note::note_path(scanned_root, &rel_path)
-                .and_then(|p| crate::doc::staging::read_file_nofollow_bounded(&p));
+            let checked = crate::doc::staging::verify_folder_note_path(
+                scanned_root,
+                Some(verified_root_id),
+                &rel_path,
+            )
+            .and_then(|p| crate::doc::staging::read_file_nofollow_bounded(&p));
             match checked {
                 Ok(bytes) => {
-                    tab.session
-                        .retarget_folder_file(scanned_root.to_path_buf(), &rel_path);
+                    tab.session.retarget_folder_file_with_identity(
+                        scanned_root.to_path_buf(),
+                        verified_root_id,
+                        &rel_path,
+                    );
                     let disk = hortus_vault::note::DiskVersion::new(bytes);
                     if tab
                         .session
@@ -496,8 +571,11 @@ impl Workspace {
                 }
                 Err(_) => {
                     if tab.session.dirty {
-                        tab.session
-                            .retarget_folder_file(scanned_root.to_path_buf(), &rel_path);
+                        tab.session.retarget_folder_file_with_identity(
+                            scanned_root.to_path_buf(),
+                            verified_root_id,
+                            &rel_path,
+                        );
                         tab.session.baseline = None;
                         dirty_disk_updated = true;
                     } else {
@@ -525,7 +603,11 @@ impl Workspace {
                         rel_path: String::new(),
                     },
                     display_name: String::new(),
-                    session: DocSession::empty_folder(scanned_root.to_path_buf(), mode),
+                    session: DocSession::empty_folder_with_identity(
+                        scanned_root.to_path_buf(),
+                        Some(verified_root_id),
+                        mode,
+                    ),
                 });
                 self.active_tab = 0;
             } else if self.active_tab >= self.tabs.len() {

@@ -4,6 +4,7 @@
 
 //! Folder scanning, search/knowledge indexes, shared Markdown outline, and wikilink jumps.
 
+use crate::doc::staging::DirIdentity;
 use crate::doc::utf16_to_source_pos;
 use crate::i18n::{Key, tr};
 use crate::workspace::{LeftTab, TabKind, Workspace, WorkspaceScope};
@@ -14,7 +15,6 @@ use hortus_vault::note::Format;
 use hortus_vault::{
     FileKind, PLAIN_TEXT_SEARCH_MAX_BYTES, Vault, compare_names, file_kind, is_knowledge_note,
 };
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -100,15 +100,20 @@ impl Workspace {
     }
 
     pub(crate) fn rescan_folder_after_disk_change(&mut self) -> Option<PathBuf> {
-        let root = self.folder_root().map(Path::to_path_buf)?;
-        let (scanned_root, files, search_index, knowledge_index) =
-            scan_folder_and_index(&root).ok()?;
+        let (root, root_id) = match &self.scope {
+            WorkspaceScope::Folder { root, root_id, .. } => (root.clone(), *root_id),
+            WorkspaceScope::Standalone { .. } => return None,
+        };
+        let (scanned_root, scanned_id, files, search_index, knowledge_index) =
+            scan_folder_and_index_with_identity(&root, Some(root_id)).ok()?;
         if let WorkspaceScope::Folder {
             root: scope_root,
+            root_id: scope_root_id,
             files: scope_files,
         } = &mut self.scope
         {
             *scope_root = scanned_root.clone();
+            *scope_root_id = scanned_id;
             *scope_files = files;
         }
         self.search_index = search_index;
@@ -209,11 +214,20 @@ impl Workspace {
     }
 }
 
-pub(crate) fn scan_folder_and_index(
+pub(crate) fn scan_folder_and_index_with_identity(
     dir: &Path,
-) -> io::Result<(PathBuf, Vec<String>, SearchIndex, KnowledgeIndex)> {
+    expected_id: Option<DirIdentity>,
+) -> io::Result<(
+    PathBuf,
+    DirIdentity,
+    Vec<String>,
+    SearchIndex,
+    KnowledgeIndex,
+)> {
+    let initial_id = crate::doc::staging::verify_vault_root(dir, expected_id)?;
     let vault = Vault::open(dir)?;
     let root = vault.root().to_path_buf();
+    let root_id = crate::doc::staging::verify_vault_root(&root, Some(initial_id))?;
     let mut files = Vec::new();
     loop {
         let batches = vault.wait_for_batches();
@@ -251,20 +265,20 @@ pub(crate) fn scan_folder_and_index(
     let mut search_index = SearchIndex::new();
     let mut knowledge_index = KnowledgeIndex::new();
     for rel in &files {
-        let full = root.join(rel);
-        let Ok(meta) = fs::metadata(&full) else {
+        crate::doc::staging::verify_vault_root(&root, Some(root_id))?;
+        let Ok(full) = hortus_vault::note::note_path(&root, rel) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > PLAIN_TEXT_SEARCH_MAX_BYTES {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&full) else {
+        let Ok(bytes) = crate::doc::staging::read_file_nofollow_bounded_limit(
+            &full,
+            PLAIN_TEXT_SEARCH_MAX_BYTES,
+        ) else {
             continue;
         };
         let (_, text, _) = Format::decode(&bytes);
         upsert_indexes(&mut search_index, &mut knowledge_index, rel, &text);
     }
-    Ok((root, files, search_index, knowledge_index))
+    Ok((root, root_id, files, search_index, knowledge_index))
 }
 
 pub(crate) fn upsert_indexes(

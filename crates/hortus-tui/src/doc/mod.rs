@@ -80,6 +80,7 @@ pub struct PendingTableSpace {
 pub enum SessionScope {
     Folder {
         root: PathBuf,
+        root_id: Option<staging::DirIdentity>,
     },
     Standalone {
         canonical_path: PathBuf,
@@ -91,6 +92,7 @@ pub enum SessionScope {
 pub enum SaveError {
     Changed,
     Missing,
+    TooLarge,
     Io(io::Error),
 }
 

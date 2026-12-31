@@ -47,7 +47,7 @@ use hortus_config::{
 use hortus_history::HistoryStore;
 use hortus_links::KnowledgeIndex;
 use hortus_search::SearchIndex;
-use index::scan_folder_and_index;
+use index::scan_folder_and_index_with_identity;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,8 @@ pub struct Workspace {
     pub history_store: Option<HistoryStore>,
     pub history_session_id: Option<String>,
     pub history_note: Option<Key>,
+    pub(crate) history_session_created_by_self: bool,
+    pub(crate) history_turn_started: bool,
     pub changes: Vec<ChangeItem>,
     pub quick_open: QuickOpenState,
     pub diagram_viewer: DiagramViewerState,
@@ -167,18 +169,16 @@ impl Workspace {
             .clone()
             .or_else(|| env.dirs.as_ref().map(|d| d.data.clone()));
         let mut cache_dir = env.dirs.as_ref().map(|d| d.cache.clone());
-        let config_inside_vault = is_dir
-            && config_dir
-                .as_deref()
-                .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &abs));
-        let data_inside_vault = is_dir
-            && data_dir
-                .as_deref()
-                .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &abs));
-        let cache_inside_vault = is_dir
-            && cache_dir
-                .as_deref()
-                .is_some_and(|d| crate::doc::staging::path_inside_vault(d, &abs));
+        let (config_inside_vault, data_inside_vault, cache_inside_vault) = if is_dir {
+            crate::doc::staging::check_state_dirs_against_vault(
+                config_dir.as_deref(),
+                data_dir.as_deref(),
+                cache_dir.as_deref(),
+                &abs,
+            )
+        } else {
+            (false, false, false)
+        };
         let config_store = if config_inside_vault {
             None
         } else {
@@ -242,16 +242,43 @@ impl Workspace {
             history_store,
             history_session_id,
             history_note,
+            history_session_created_by_self,
         ) = if is_dir {
-            let (root, files, search_index, knowledge_index) = scan_folder_and_index(&abs)?;
-            let tab = if let Some(first) = files.first() {
-                let session = DocSession::open_folder_file(&root, first, default_mode)?;
+            let (root, root_id, files, search_index, knowledge_index) =
+                scan_folder_and_index_with_identity(&abs, None)?;
+            let mut opened = None;
+            let mut open_warning: Option<String> = None;
+            for candidate in &files {
+                match DocSession::open_folder_file_with_identity(
+                    &root,
+                    Some(root_id),
+                    candidate,
+                    default_mode,
+                ) {
+                    Ok(session) => {
+                        opened = Some((candidate.clone(), session));
+                        break;
+                    }
+                    Err(err) => {
+                        let key = if err.to_string() == "vault.file_too_large" {
+                            Key::StatusFileTooLarge
+                        } else {
+                            Key::StatusExternalReloadFailed
+                        };
+                        open_warning.get_or_insert_with(|| tr(lang, key).to_owned());
+                    }
+                }
+            }
+            if startup_warning.is_none() {
+                startup_warning = open_warning;
+            }
+            let tab = if let Some((rel, session)) = opened {
                 BufferTab {
                     id: 1,
                     kind: TabKind::VaultNote {
-                        rel_path: first.clone(),
+                        rel_path: rel.clone(),
                     },
-                    display_name: first.clone(),
+                    display_name: rel,
                     session,
                 }
             } else {
@@ -261,11 +288,15 @@ impl Workspace {
                         rel_path: String::new(),
                     },
                     display_name: String::new(),
-                    session: DocSession::empty_folder(root.clone(), default_mode),
+                    session: DocSession::empty_folder_with_identity(
+                        root.clone(),
+                        Some(root_id),
+                        default_mode,
+                    ),
                 }
             };
-            let (hs, sid, note) = if data_inside_vault {
-                (None, None, Some(Key::StatusHistorySkippedVault))
+            let (hs, sid, note, created_by_self) = if data_inside_vault {
+                (None, None, Some(Key::StatusHistorySkippedVault), false)
             } else {
                 init_history_session(
                     &root,
@@ -275,13 +306,18 @@ impl Workspace {
                 )
             };
             (
-                WorkspaceScope::Folder { root, files },
+                WorkspaceScope::Folder {
+                    root,
+                    root_id,
+                    files,
+                },
                 vec![tab],
                 search_index,
                 knowledge_index,
                 hs,
                 sid,
                 note,
+                created_by_self,
             )
         } else {
             let session = DocSession::open_standalone(&abs, Some(default_mode))?;
@@ -312,6 +348,7 @@ impl Workspace {
                 None,
                 None,
                 None,
+                false,
             )
         };
 
@@ -336,6 +373,8 @@ impl Workspace {
             history_store,
             history_session_id,
             history_note,
+            history_session_created_by_self,
+            history_turn_started: false,
             changes: Vec::new(),
             quick_open: QuickOpenState::default(),
             diagram_viewer: DiagramViewerState::default(),
@@ -389,6 +428,13 @@ impl Workspace {
     pub fn folder_root(&self) -> Option<&Path> {
         match &self.scope {
             WorkspaceScope::Folder { root, .. } => Some(root.as_path()),
+            WorkspaceScope::Standalone { .. } => None,
+        }
+    }
+
+    pub(crate) fn folder_root_id(&self) -> Option<crate::doc::staging::DirIdentity> {
+        match &self.scope {
+            WorkspaceScope::Folder { root_id, .. } => Some(*root_id),
             WorkspaceScope::Standalone { .. } => None,
         }
     }
@@ -575,7 +621,10 @@ impl Workspace {
     }
 
     pub(crate) fn cleanup_empty_ready_history_session(&mut self) {
-        if !self.agent.messages.is_empty() || !self.changes.is_empty() {
+        if !self.history_session_created_by_self
+            || self.history_turn_started
+            || !self.changes.is_empty()
+        {
             return;
         }
         let (Some(store), Some(sid)) = (
@@ -592,6 +641,8 @@ impl Workspace {
                 .is_ok_and(|summary| summary.entries.is_empty())
         {
             let _ = store.delete_session(sid);
+            self.history_session_created_by_self = false;
+            self.history_session_id = None;
         }
     }
 }

@@ -45,6 +45,7 @@ pub enum Key {
     MathErrorPrefix,
     StatusSaved,
     StatusSaveFailed,
+    StatusFileTooLarge,
     StatusConflict,
     StatusConflictForcePrompt,
     StatusMissing,
@@ -287,6 +288,8 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::StatusSaved) => "已保存",
         (Lang::En, Key::StatusSaveFailed) => "Save failed",
         (Lang::Zh, Key::StatusSaveFailed) => "保存失败",
+        (Lang::En, Key::StatusFileTooLarge) => "File exceeds 4 MB limit · trim content to save",
+        (Lang::Zh, Key::StatusFileTooLarge) => "文件超过 4 MB 上限 · 请删减后保存",
         (Lang::En, Key::StatusConflict) => "File changed on disk",
         (Lang::Zh, Key::StatusConflict) => "文件已在磁盘改动",
         (Lang::En, Key::StatusConflictForcePrompt) => {

@@ -539,6 +539,11 @@ fn save_with_toast(ws: &mut Workspace, force: bool) -> bool {
             ws.toast = Some(tr(ws.lang, Key::StatusMissing).to_owned());
             false
         }
+        Err(SaveError::TooLarge) => {
+            ws.pending_force_save = None;
+            ws.toast = Some(tr(ws.lang, Key::StatusFileTooLarge).to_owned());
+            false
+        }
         Err(SaveError::Io(_)) => {
             ws.pending_force_save = None;
             ws.toast = Some(tr(ws.lang, Key::StatusSaveFailed).to_owned());

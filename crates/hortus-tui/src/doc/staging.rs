@@ -55,6 +55,100 @@ impl StagingGuard {
     }
 }
 
+/// Device and inode identity used to detect vault root replacement or symlink swaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirIdentity {
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+}
+
+pub(crate) fn dir_identity(path: &Path) -> io::Result<DirIdentity> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::other("vault.symlink_unsupported"));
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::other("vault.not_dir"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(DirIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(DirIdentity {})
+    }
+}
+
+pub(crate) fn verify_vault_root(
+    root: &Path,
+    expected: Option<DirIdentity>,
+) -> io::Result<DirIdentity> {
+    let current = dir_identity(root)?;
+    if let Some(exp) = expected
+        && current != exp
+    {
+        return Err(io::Error::other("vault.root_changed"));
+    }
+    let canon = fs::canonicalize(root)?;
+    let canon_id = dir_identity(&canon)?;
+    if canon_id != current {
+        return Err(io::Error::other("vault.root_changed"));
+    }
+    Ok(current)
+}
+
+pub(crate) fn verify_folder_note_path(
+    root: &Path,
+    root_id: Option<DirIdentity>,
+    rel_path: &str,
+) -> io::Result<PathBuf> {
+    let _ = verify_vault_root(root, root_id)?;
+    hortus_vault::note::note_path(root, rel_path)
+}
+
+pub(crate) fn verify_regular_nofollow(path: &Path) -> io::Result<()> {
+    let pre_meta = fs::symlink_metadata(path)?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(io::Error::other("note.symlink"));
+    }
+    if !pre_meta.file_type().is_file() {
+        return Err(io::Error::other("note.not_file"));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_OPEN_FLAGS);
+    }
+    let file = opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(UNIX_ELOOP) {
+            return io::Error::other("note.symlink");
+        }
+        err
+    })?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::other("note.not_file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != pre_meta.dev() || meta.ino() != pre_meta.ino() {
+            return Err(io::Error::other("note.symlink"));
+        }
+    }
+    Ok(())
+}
+
 /// Fail-closed check: returns `true` when `candidate` resolves inside `vault_root`
 /// or when either path cannot be canonicalized.
 pub(crate) fn path_inside_vault(candidate: &Path, vault_root: &Path) -> bool {
@@ -66,6 +160,46 @@ pub(crate) fn path_inside_vault(candidate: &Path, vault_root: &Path) -> bool {
         return true;
     };
     cand_canon.starts_with(&vault_canon)
+}
+
+/// Fail-closed bidirectional overlap check: returns `true` when `candidate` is inside
+/// `vault_root`, `vault_root` is inside `candidate`, or either cannot be canonicalized.
+pub(crate) fn state_subpath_overlaps_vault(candidate: &Path, vault_root: &Path) -> bool {
+    let Ok(vault_canon) = fs::canonicalize(vault_root) else {
+        return true;
+    };
+    let abs = std::path::absolute(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let Ok(cand_canon) = canonicalize_allow_missing(&abs) else {
+        return true;
+    };
+    cand_canon.starts_with(&vault_canon) || vault_canon.starts_with(&cand_canon)
+}
+
+/// Checks config, data, and cache roots plus concrete final subpaths against `vault_root`.
+pub(crate) fn check_state_dirs_against_vault(
+    config_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+    vault_root: &Path,
+) -> (bool, bool, bool) {
+    let config_inside = config_dir.is_some_and(|d| {
+        path_inside_vault(d, vault_root)
+            || path_inside_vault(&d.join("config.toml"), vault_root)
+            || path_inside_vault(&d.join("themes"), vault_root)
+            || path_inside_vault(&d.join("themes").join("custom.toml"), vault_root)
+    });
+    let data_inside = data_dir.is_some_and(|d| {
+        path_inside_vault(d, vault_root)
+            || path_inside_vault(&d.join(hortus_config::API_KEYS_FILE_NAME), vault_root)
+            || path_inside_vault(&d.join(hortus_config::API_MODELS_FILE_NAME), vault_root)
+            || state_subpath_overlaps_vault(&d.join("agent-sessions"), vault_root)
+    });
+    let cache_inside = cache_dir.is_some_and(|d| {
+        path_inside_vault(d, vault_root)
+            || path_inside_vault(&d.join("staging"), vault_root)
+            || path_inside_vault(&d.join("rollback-tmp"), vault_root)
+    });
+    (config_inside, data_inside, cache_inside)
 }
 
 pub(crate) fn choose_same_volume_staging(
@@ -200,6 +334,11 @@ pub(crate) fn same_filesystem(a: &Path, b: &Path) -> bool {
 
 /// Reads a regular non-symlink file bounded to `PLAIN_TEXT_MAX_BYTES` (4 MiB).
 pub(crate) fn read_file_nofollow_bounded(path: &Path) -> io::Result<Vec<u8>> {
+    read_file_nofollow_bounded_limit(path, PLAIN_TEXT_MAX_BYTES)
+}
+
+/// Reads a regular non-symlink file via a single `O_NOFOLLOW` descriptor bounded to `max_bytes`.
+pub(crate) fn read_file_nofollow_bounded_limit(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let pre_meta = fs::symlink_metadata(path)?;
     if pre_meta.file_type().is_symlink() {
         return Err(io::Error::other("note.symlink"));
@@ -207,7 +346,7 @@ pub(crate) fn read_file_nofollow_bounded(path: &Path) -> io::Result<Vec<u8>> {
     if !pre_meta.file_type().is_file() {
         return Err(io::Error::other("note.not_file"));
     }
-    if pre_meta.len() > PLAIN_TEXT_MAX_BYTES {
+    if pre_meta.len() > max_bytes {
         return Err(io::Error::other("vault.file_too_large"));
     }
 
@@ -236,13 +375,13 @@ pub(crate) fn read_file_nofollow_bounded(path: &Path) -> io::Result<Vec<u8>> {
             return Err(io::Error::other("note.symlink"));
         }
     }
-    if meta.len() > PLAIN_TEXT_MAX_BYTES {
+    if meta.len() > max_bytes {
         return Err(io::Error::other("vault.file_too_large"));
     }
     let mut bytes = Vec::new();
-    file.take(PLAIN_TEXT_MAX_BYTES.saturating_add(1))
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > PLAIN_TEXT_MAX_BYTES {
+    if bytes.len() as u64 > max_bytes {
         return Err(io::Error::other("vault.file_too_large"));
     }
     Ok(bytes)

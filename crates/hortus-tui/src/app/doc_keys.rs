@@ -35,6 +35,10 @@ pub(crate) fn handle_save_key(ws: &mut Workspace) {
             ws.pending_force_save = Some(snap);
             Some(tr(ws.lang, Key::StatusMissingForcePrompt).to_owned())
         }
+        Err(SaveError::TooLarge) => {
+            ws.pending_force_save = None;
+            Some(tr(ws.lang, Key::StatusFileTooLarge).to_owned())
+        }
         Err(SaveError::Io(_)) => {
             ws.pending_force_save = None;
             Some(tr(ws.lang, Key::StatusSaveFailed).to_owned())

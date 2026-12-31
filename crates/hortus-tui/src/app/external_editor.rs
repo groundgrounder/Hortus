@@ -190,6 +190,33 @@ impl Workspace {
             self.toast = Some(tr(self.lang, Key::StatusExternalDirtyPrompt).to_owned());
             return false;
         }
+        let target_valid = match (&self.active_tab_ref().kind, &self.active_session().scope) {
+            (
+                TabKind::VaultNote { rel_path },
+                crate::doc::SessionScope::Folder { root, root_id },
+            ) if !rel_path.is_empty() => {
+                let expected_root_id = self.folder_root_id().or(*root_id);
+                crate::doc::staging::verify_folder_note_path(root, expected_root_id, rel_path)
+                    .is_ok_and(|checked| {
+                        checked == open_path
+                            && crate::doc::staging::verify_regular_nofollow(&checked).is_ok()
+                    })
+            }
+            (
+                TabKind::StandaloneFile { .. }
+                | TabKind::ConfigToml { .. }
+                | TabKind::CustomThemeToml { .. },
+                crate::doc::SessionScope::Standalone { canonical_path, .. },
+            ) => {
+                canonical_path == &open_path
+                    && crate::doc::staging::verify_regular_nofollow(&open_path).is_ok()
+            }
+            _ => false,
+        };
+        if !target_valid {
+            self.toast = Some(tr(self.lang, Key::StatusExternalNoFile).to_owned());
+            return false;
+        }
         let (line_1, col_1) = self.active_session().cursor_1based_display();
         if let Some(cfg) = self
             .config_store

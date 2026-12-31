@@ -48,15 +48,66 @@ pub struct DumpOptions<'a> {
     pub agent_picker: Option<AgentPicker>,
 }
 
+/// Rejects `--out-svg-or-txt` targets matching the input file (including hardlinks/symlinks)
+/// or landing inside an input folder.
+pub fn validate_dump_output_path(input: &Path, out: &Path) -> Result<(), String> {
+    let input_abs = std::path::absolute(input).map_err(|e| e.to_string())?;
+    let out_abs = std::path::absolute(out).map_err(|e| e.to_string())?;
+    let input_canon = fs::canonicalize(&input_abs).unwrap_or(input_abs);
+    let out_canon = hortus_config::canonicalize_allow_missing(&out_abs).unwrap_or(out_abs.clone());
+    if out_canon == input_canon {
+        return Err("refusing to overwrite input path with --out-svg-or-txt".into());
+    }
+    let symlink_target_canon =
+        if fs::symlink_metadata(&out_abs).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            fs::read_link(&out_abs).ok().map(|target| {
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    out_abs
+                        .parent()
+                        .unwrap_or_else(|| Path::new("/"))
+                        .join(target)
+                };
+                hortus_config::canonicalize_allow_missing(&resolved).unwrap_or(resolved)
+            })
+        } else {
+            None
+        };
+    if let Some(target_canon) = symlink_target_canon.as_deref()
+        && target_canon == input_canon
+    {
+        return Err("refusing to overwrite input path with --out-svg-or-txt".into());
+    }
+    if input_canon.is_dir()
+        && (out_canon.starts_with(&input_canon)
+            || symlink_target_canon
+                .as_deref()
+                .is_some_and(|t| t.starts_with(&input_canon)))
+    {
+        return Err("refusing to write --out-svg-or-txt inside input folder".into());
+    }
+    #[cfg(unix)]
+    if input_canon.is_file()
+        && let Ok(input_meta) = fs::metadata(&input_canon)
+    {
+        use std::os::unix::fs::MetadataExt;
+        for cand in [Some(out_canon.as_path()), symlink_target_canon.as_deref()] {
+            if let Some(path) = cand
+                && let Ok(out_meta) = fs::metadata(path)
+                && out_meta.dev() == input_meta.dev()
+                && out_meta.ino() == input_meta.ino()
+            {
+                return Err("refusing to overwrite input file with --out-svg-or-txt".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
     if let Some(out) = opts.out_path {
-        let input_abs = std::path::absolute(opts.path).map_err(|e| e.to_string())?;
-        let out_abs = std::path::absolute(out).map_err(|e| e.to_string())?;
-        let input_canon = fs::canonicalize(&input_abs).unwrap_or(input_abs);
-        let out_canon = hortus_config::canonicalize_allow_missing(&out_abs).unwrap_or(out_abs);
-        if out_canon == input_canon {
-            return Err("refusing to overwrite input path with --out-svg-or-txt".into());
-        }
+        validate_dump_output_path(opts.path, out)?;
     }
 
     let mut ws = Workspace::open_with_cli_options(
@@ -104,6 +155,7 @@ pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
         opts.out_path,
     )?;
     if let Some(out) = opts.out_path {
+        validate_dump_output_path(opts.path, out)?;
         if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }

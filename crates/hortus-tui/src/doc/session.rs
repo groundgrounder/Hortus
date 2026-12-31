@@ -66,77 +66,30 @@ fn syntax_lang_for_name(name: &str, kind: DocumentKind) -> Option<String> {
     label_for_extension(ext).map(str::to_owned)
 }
 
+pub(super) struct FolderSessionInit {
+    pub(super) root: PathBuf,
+    pub(super) root_id: Option<crate::doc::staging::DirIdentity>,
+    pub(super) doc: Document,
+    pub(super) format: Format,
+    pub(super) baseline: Option<DiskVersion>,
+    pub(super) open_path: Option<PathBuf>,
+    pub(super) display_name: String,
+    pub(super) kind: DocumentKind,
+    pub(super) syntax_lang: Option<String>,
+    pub(super) mode: Mode,
+}
+
 impl DocSession {
     /// Creates an empty in-memory folder session without rescanning the vault directory.
     pub fn empty_folder(root: PathBuf, mode: Mode) -> Self {
-        Self {
-            scope: SessionScope::Folder { root },
-            doc: Document::new(""),
-            format: Format::default(),
-            baseline: None,
-            dirty: false,
-            mode,
-            cursor: SourcePos::default(),
-            cursor_affinity: WrapAffinity::Downstream,
-            preferred_col: None,
-            scroll_row: 0,
-            free_scroll: false,
-            pending_scroll_to_cursor: false,
-            collapsed_drawer: None,
-            expanded_drawer: None,
-            active_table_cell: None,
-            pending_table_space: None,
-            last_viewport_rows: 0,
-            last_scroll_row: 0,
-            last_scroll_anchor_line: 0,
-            last_cursor_in_viewport: true,
-            open_path: None,
-            display_name: String::new(),
-            kind: DocumentKind::Markdown,
-            syntax_lang: None,
-            undo: UndoStack::default(),
-            cache: RefCell::new(None),
-        }
+        let root_id = crate::doc::staging::dir_identity(&root).ok();
+        Self::empty_folder_with_identity(root, root_id, mode)
     }
 
     /// Opens a specific relative path inside a folder root.
     pub fn open_folder_file(root: &Path, rel_path: &str, mode: Mode) -> io::Result<Self> {
-        let full = hortus_vault::note::note_path(root, rel_path)?;
-        let (doc, format, baseline) = read_document(&full)?;
-        let kind = file_kind_to_document_kind(file_kind(rel_path));
-        let syntax_lang = syntax_lang_for_name(rel_path, kind);
-        let mut session = Self {
-            scope: SessionScope::Folder {
-                root: root.to_path_buf(),
-            },
-            doc,
-            format,
-            baseline,
-            dirty: false,
-            mode,
-            cursor: SourcePos::default(),
-            cursor_affinity: WrapAffinity::Downstream,
-            preferred_col: None,
-            scroll_row: 0,
-            free_scroll: false,
-            pending_scroll_to_cursor: false,
-            collapsed_drawer: None,
-            expanded_drawer: None,
-            active_table_cell: None,
-            pending_table_space: None,
-            last_viewport_rows: 0,
-            last_scroll_row: 0,
-            last_scroll_anchor_line: 0,
-            last_cursor_in_viewport: true,
-            open_path: Some(full),
-            display_name: rel_path.to_owned(),
-            kind,
-            syntax_lang,
-            undo: UndoStack::default(),
-            cache: RefCell::new(None),
-        };
-        let _ = session.ensure_parsed_mut();
-        Ok(session)
+        let root_id = crate::doc::staging::verify_vault_root(root, None)?;
+        Self::open_folder_file_with_identity(root, Some(root_id), rel_path, mode)
     }
 
     pub fn open_standalone(file: &Path, explicit_mode: Option<Mode>) -> io::Result<Self> {
@@ -208,13 +161,48 @@ impl DocSession {
         matches!(self.scope, SessionScope::Folder { .. })
     }
 
-    pub fn upgrade_to_folder(&mut self, root: PathBuf, rel_path: String) {
-        self.retarget_folder_file(root, &rel_path);
+    pub(super) fn build_folder_session(init: FolderSessionInit) -> Self {
+        Self {
+            scope: SessionScope::Folder {
+                root: init.root,
+                root_id: init.root_id,
+            },
+            doc: init.doc,
+            format: init.format,
+            baseline: init.baseline,
+            dirty: false,
+            mode: init.mode,
+            cursor: SourcePos::default(),
+            cursor_affinity: WrapAffinity::Downstream,
+            preferred_col: None,
+            scroll_row: 0,
+            free_scroll: false,
+            pending_scroll_to_cursor: false,
+            collapsed_drawer: None,
+            expanded_drawer: None,
+            active_table_cell: None,
+            pending_table_space: None,
+            last_viewport_rows: 0,
+            last_scroll_row: 0,
+            last_scroll_anchor_line: 0,
+            last_cursor_in_viewport: true,
+            open_path: init.open_path,
+            display_name: init.display_name,
+            kind: init.kind,
+            syntax_lang: init.syntax_lang,
+            undo: UndoStack::default(),
+            cache: RefCell::new(None),
+        }
     }
 
-    pub fn retarget_folder_file(&mut self, root: PathBuf, rel_path: &str) {
-        let full = hortus_vault::note::note_path(&root, rel_path).ok();
-        self.scope = SessionScope::Folder { root };
+    pub(super) fn apply_folder_target(
+        &mut self,
+        root: PathBuf,
+        root_id: Option<crate::doc::staging::DirIdentity>,
+        rel_path: &str,
+    ) {
+        let full = crate::doc::staging::verify_folder_note_path(&root, root_id, rel_path).ok();
+        self.scope = SessionScope::Folder { root, root_id };
         self.open_path = full;
         self.kind = file_kind_to_document_kind(file_kind(rel_path));
         self.syntax_lang = syntax_lang_for_name(rel_path, self.kind);
@@ -223,6 +211,16 @@ impl DocSession {
         self.pending_table_space = None;
         self.collapsed_drawer = None;
         self.expanded_drawer = None;
+    }
+
+    pub fn upgrade_to_folder(&mut self, root: PathBuf, rel_path: String) {
+        let root_id = crate::doc::staging::dir_identity(&root).ok();
+        self.apply_folder_target(root, root_id, &rel_path);
+    }
+
+    pub fn retarget_folder_file(&mut self, root: PathBuf, rel_path: &str) {
+        let root_id = crate::doc::staging::dir_identity(&root).ok();
+        self.apply_folder_target(root, root_id, rel_path);
     }
 
     pub(crate) fn sync_expanded_drawer_for_cursor(&mut self) {
@@ -321,11 +319,15 @@ impl DocSession {
 
     pub fn reload_from_disk(&mut self) -> io::Result<()> {
         let path = match &self.scope {
-            SessionScope::Folder { root } => {
+            SessionScope::Folder { root, root_id } => {
                 if self.display_name.is_empty() {
                     return Ok(());
                 }
-                let checked = hortus_vault::note::note_path(root, &self.display_name)?;
+                let checked = crate::doc::staging::verify_folder_note_path(
+                    root,
+                    *root_id,
+                    &self.display_name,
+                )?;
                 self.open_path = Some(checked.clone());
                 checked
             }
