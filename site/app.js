@@ -76,9 +76,9 @@
 
       hero_title: "Native Markdown workspace",
       hero_subtitle:
-        "Offline Markdown app built on one Rust core and three native frontends: macOS (AppKit + SwiftUI), Linux (GTK4 + libadwaita), and Android (Jetpack Compose). Open local folders directly without hidden files, or edit individual files in standalone windows.",
-      hero_cta_download: "Download Hortus v1.6.1",
-      hero_cta_download_os: "Download for {os} · v1.6.1",
+        "Offline Markdown app built on one Rust core and four native frontends: macOS (AppKit + SwiftUI), Linux (GTK4 + libadwaita), Android (Jetpack Compose), and Terminal (hortus tui via ratatui). Open local folders directly without hidden files, or edit individual files in standalone windows.",
+      hero_cta_download: "Download Hortus v1.7.0",
+      hero_cta_download_os: "Download for {os} · v1.7.0",
 
       hero_tabs_aria: "Platforms",
       ws_views_aria: "Workspace layout views",
@@ -192,13 +192,13 @@
         "Native Agent panel streaming Markdown, math, and Mermaid diagrams beside the active note.",
       step1_title: "Direct API",
       step1_body:
-        "Built-in OpenAI-compatible and Anthropic sessions on macOS, Linux, and Android with 13 folder tools. Desktop also runs 13 local ACP and Codex CLI presets.",
+        "Built-in OpenAI-compatible and Anthropic sessions on macOS, Linux, Android, and Terminal (hortus tui) with 13 folder tools. Desktop and Terminal also run 13 local ACP and Codex CLI presets.",
       step2_title: "Folder snapshots",
       step2_body:
         "Saves a full-folder snapshot in app data before the first message. Inspect line-level edits in Changes and restore by block, file, or session.",
       step3_title: "Offline CLI",
       step3_body:
-        "Desktop apps bundle a built-in terminal alongside the read-only hortus CLI and stdio MCP server.",
+        "Desktop apps bundle a built-in terminal alongside the hortus CLI, including the read-only query subcommands, stdio MCP server, and interactive hortus tui workspace.",
       code_tabs_aria: "CLI and MCP examples",
       code_tab_mcp: "MCP Config",
       code_tab_cli: "CLI Queries",
@@ -216,7 +216,8 @@
       dl_all_releases: "All assets & SHA-256 digests →",
       rec_badge: "Detected OS",
       mac_req: "macOS 26.0+ · Apple Silicon",
-      mac_desc: "AppKit and SwiftUI workspace. Ad-hoc signed DMG with bundled hortus CLI.",
+      mac_desc:
+        "AppKit and SwiftUI workspace. Ad-hoc signed DMG with bundled hortus CLI and hortus tui terminal workspace.",
       mac_btn: "Download .dmg",
       mac_cli: "Standalone CLI (.tar.gz)",
       mac_note: "First launch requires approval in System Settings or terminal: ",
@@ -224,7 +225,7 @@
 
       linux_req: "x86_64 · GTK4 ≥ 4.16 · libadwaita ≥ 1.6 · VTE4 ≥ 0.76",
       linux_desc:
-        "GTK4, libadwaita, and VTE4 desktop app with bundled hortus CLI and fcitx5 support.",
+        "GTK4, libadwaita, and VTE4 desktop app with bundled hortus CLI, hortus tui terminal workspace, and fcitx5 support.",
       linux_btn: "Download .deb",
       linux_cli: "CLI (.tar.gz)",
       linux_note: "Debian 13+, Ubuntu 25.04+, Fedora 42+, and NixOS.",
@@ -261,9 +262,9 @@
 
       hero_title: "原生 Markdown 工作区",
       hero_subtitle:
-        "离线运行的 Markdown 应用，由一套 Rust 内核驱动 macOS（AppKit + SwiftUI）、Linux（GTK4 + libadwaita）和 Android（Jetpack Compose）三套原生前端。可直接打开本地文件夹而不写入隐藏文件，也支持单文件独立窗口编辑。",
-      hero_cta_download: "下载 Hortus v1.6.1",
-      hero_cta_download_os: "下载 {os} 版 · v1.6.1",
+        "离线运行的 Markdown 应用，由一套 Rust 内核驱动 macOS（AppKit + SwiftUI）、Linux（GTK4 + libadwaita）、Android（Jetpack Compose）和终端（hortus tui，基于 ratatui）四套原生前端。可直接打开本地文件夹而不写入隐藏文件，也支持单文件独立窗口编辑。",
+      hero_cta_download: "下载 Hortus v1.7.0",
+      hero_cta_download_os: "下载 {os} 版 · v1.7.0",
 
       hero_tabs_aria: "操作系统平台",
       ws_views_aria: "工作区视图切换",
@@ -337,12 +338,13 @@
       agent_shot_caption: "在当前笔记旁流式渲染 Markdown、公式和 Mermaid 图表的对话面板。",
       step1_title: "直连 API",
       step1_body:
-        "三端均内置 OpenAI 兼容和 Anthropic 双协议直连 API Agent，提供 13 项文件夹读写工具。桌面端另支持 13 项本机 ACP 和 Codex CLI 预设。",
+        "macOS, Linux, Android 和终端（hortus tui）均内置 OpenAI 兼容和 Anthropic 双协议直连 API Agent，提供 13 项文件夹读写工具。桌面端和终端另支持 13 项本机 ACP 和 Codex CLI 预设。",
       step2_title: "文件夹快照",
       step2_body:
         "发送首条消息前自动在应用数据目录保存文件夹快照。可在「改动」面板查看行级差异，按块、单文件或整场会话恢复。",
       step3_title: "离线命令行",
-      step3_body: "桌面端内置终端，附带离线只读的 hortus 命令行和 stdio MCP 服务。",
+      step3_body:
+        "桌面端内置终端，附带 hortus 命令行，提供只读查询子命令、stdio MCP 服务以及交互式 hortus tui 终端工作区。",
       code_tabs_aria: "CLI 和 MCP 示例",
       code_tab_mcp: "MCP 配置",
       code_tab_cli: "CLI 查询",
@@ -360,14 +362,14 @@
       dl_all_releases: "全部发布包和 SHA-256 摘要 →",
       rec_badge: "当前系统",
       mac_req: "macOS 26.0+ · Apple 芯片",
-      mac_desc: "AppKit 和 SwiftUI 原生工作区，ad-hoc 签名 DMG，内置 hortus CLI。",
+      mac_desc: "AppKit 和 SwiftUI 原生工作区，ad-hoc 签名 DMG，内置 hortus CLI 和 hortus tui 终端工作区。",
       mac_btn: "下载 .dmg",
       mac_cli: "独立 CLI（.tar.gz）",
       mac_note: "首次打开需在系统设置或终端放行：",
       mac_note_link: "README 步骤",
 
       linux_req: "x86_64 · GTK4 ≥ 4.16 · libadwaita ≥ 1.6 · VTE4 ≥ 0.76",
-      linux_desc: "GTK4, libadwaita 和 VTE4 桌面应用，内置 hortus CLI，支持 fcitx5 输入法。",
+      linux_desc: "GTK4, libadwaita 和 VTE4 桌面应用，内置 hortus CLI 和 hortus tui 终端工作区，支持 fcitx5 输入法。",
       linux_btn: "下载 .deb",
       linux_cli: "独立 CLI（.tar.gz）",
       linux_note: "支持 Debian 13+, Ubuntu 25.04+, Fedora 42+ 和 NixOS。",
@@ -1008,7 +1010,7 @@
         }
       }
     } catch (_) {
-      /* Offline or API rate-limited: preserve valid v1.6.1 links */
+      /* Offline or API rate-limited: preserve valid v1.7.0 links */
     } finally {
       clearTimeout(timeoutId);
     }

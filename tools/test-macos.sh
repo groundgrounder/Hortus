@@ -88,10 +88,11 @@ restore_generated() {
   rm -rf "$generated_backup"
 }
 trap restore_generated EXIT
+rm -f "$PWD/target/test-mocks/release/libhortus_ffi.dylib" "$PWD/target/test-mocks/release/deps/libhortus_ffi.dylib"
 MACOSX_DEPLOYMENT_TARGET=26.0 CARGO_PROFILE_RELEASE_STRIP=none \
   CARGO_TARGET_DIR="$PWD/target/test-mocks" cargo build --release -p hortus-ffi --features test-mocks
 MACOSX_DEPLOYMENT_TARGET=26.0 CARGO_PROFILE_RELEASE_STRIP=none \
-  CARGO_TARGET_DIR="$PWD/target/test-mocks" cargo run --release -p hortus-ffi --features bindgen,test-mocks --bin hortus-bindgen -- generate \
+  CARGO_TARGET_DIR="$PWD/target/test-mocks-bindgen" cargo run --release -p hortus-ffi --features bindgen,test-mocks --bin hortus-bindgen -- generate \
     --library "$PWD/target/test-mocks/release/libhortus_ffi.dylib" --language swift \
     --config crates/hortus-ffi/uniffi.toml --out-dir apps/apple/Generated/bindings
 cp apps/apple/Generated/bindings/HortusCore.swift apps/apple/Generated/HortusCore/

@@ -4,7 +4,7 @@
 
 [Back to README](../README.md)
 
-Hortus uses a single Rust workspace (`crates/`) shared by three native clients (`apps/macos/`, `apps/linux/`, `apps/android/`) and the offline `hortus` CLI. No client embeds a WebView, JavaScript runtime, or runtime telemetry.
+Hortus uses a single Rust workspace (`crates/`) shared by four native frontends (`apps/macos/`, `apps/linux/`, `apps/android/`, and `crates/hortus-tui/` via `hortus tui`) and the `hortus` CLI. No client embeds a WebView, JavaScript runtime, or runtime telemetry.
 
 <p align="center">
   <picture>
@@ -30,7 +30,7 @@ flowchart TD
   math[Math: native LaTeX via RaTeX]
   search[Search, Quick Open]
   history[History: snapshots, diff, restore]
-  cli[CLI / MCP: offline read-only JSON]
+  cli[CLI / MCP: read-only JSON, hortus tui]
   config[Settings, agent profiles, guide]
   core --> vault
   core --> doc
@@ -44,9 +44,11 @@ flowchart TD
   mac[macOS: AppKit, SwiftUI, TextKit 2, SwiftTerm]
   linux[Linux: GTK4, libadwaita, VTE4, Cairo/Pango]
   android[Android: Jetpack Compose, Material 3, Canvas, UniFFI]
+  tui[Terminal: hortus tui, ratatui, Kitty graphics]
   clients --> mac
   clients --> linux
   clients --> android
+  clients --> tui
 ```
 
 </details>
@@ -62,7 +64,8 @@ flowchart TD
 - **`hortus-history`**: Full-folder copy-on-write snapshots, line-level comparisons, and digest-verified restores.
 - **`hortus-agent`**: Cross-platform direct API Agent runtime (plus desktop ACP and Codex runtimes), turn state, approvals, and transcript storage.
 - **`hortus-config`**: XDG configuration, per-folder layout persistence, Agent profiles, and effective guide loading.
-- **`hortus-cli`**: Offline JSON query CLI and stdio `hortus mcp` server.
+- **`hortus-tui`**: Pure-Rust `ratatui` terminal workspace frontend with in-place editing, Kitty graphics inline diagrams and math, optional Vim mode, 5 theme families, and Agent panel.
+- **`hortus-cli`**: Offline JSON query CLI, stdio `hortus mcp` server, and entry point for `hortus tui`.
 - **`hortus-ffi`**: UniFFI bindings exposing the Rust core to Swift, Kotlin, and desktop integrations.
 
 ## Native clients
@@ -70,6 +73,7 @@ flowchart TD
 - **macOS** (`apps/macos/`): AppKit, SwiftUI, TextKit 2, and SwiftTerm with native Liquid Glass split-view sidebars and toolbar separators.
 - **Linux** (`apps/linux/`): GTK4, libadwaita, VTE4, and Cairo/Pango with a single-row three-column title bar, Portal dialogs, and `fcitx5` support.
 - **Android** (`apps/android/`): Jetpack Compose, Material 3, Canvas, and UniFFI bindings; declares `INTERNET` permission only for user-configured API Agent endpoints.
+- **Terminal** (`crates/hortus-tui/`): Launched via `hortus tui` on macOS and Linux using pure-Rust `ratatui-core` and `crossterm`, rendering inline Mermaid diagrams and RaTeX math via `tiny-skia` and Kitty Unicode placeholders with optional Vim mode and 5 built-in theme families.
 
 ## CI checks
 

@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = 'aarch64-apple-darwin'
 # 多选一时优先用的许可证，靠前的先选
 PREFERENCE = ['MIT', 'Apache-2.0', 'BSD-3-Clause', 'BSD-2-Clause', 'ISC', 'Zlib', 'Unicode-3.0',
-              'CC0-1.0', 'Unlicense', 'MPL-2.0', 'Apache-2.0 WITH LLVM-exception']
+              'CC0-1.0', 'Unlicense', 'MPL-2.0', 'LGPL-2.1-only', 'LGPL-2.1-or-later', 'AGPL-3.0-only',
+              'Apache-2.0 WITH LLVM-exception']
 # 原文里能认出许可证的句子
 SIGNATURES = {
     # 先认特征明显的；Unicode 许可证里也有 MIT 那句 "Permission is hereby granted"
@@ -32,6 +33,8 @@ SIGNATURES = {
     'MIT': r'Permission is hereby granted, free of charge',
     'BSD-3-Clause': r'Neither the name of',
     'BSD-2-Clause': r'Redistributions in binary form must reproduce',
+    'AGPL-3.0-only': r'GNU AFFERO GENERAL PUBLIC LICENSE\s+Version 3',
+    'LGPL-2.1': r'GNU LESSER GENERAL PUBLIC LICENSE\s+Version 2\.1',
 }
 SEPARATOR = '=' * 78
 LICENSE_FILE = re.compile(r'(?i)^(licen[cs]e|copying|copyright|unlicense)')
@@ -39,6 +42,7 @@ NOTICE_FILE = re.compile(r'(?i)^notice')
 BUNDLED = {
     'MPL-2.0': ROOT / 'tools/licenses/MPL-2.0.txt',
     'Apache-2.0': ROOT / 'tools/licenses/Apache-2.0.txt',
+    'AGPL-3.0-only': ROOT / 'LICENSE',
 }
 
 
@@ -70,17 +74,28 @@ def license_text(directory, spdx, name):
     if name in {'ratex-font', 'ratex-layout', 'ratex-lexer', 'ratex-parser', 'ratex-types'} and base == 'MIT':
         return (ROOT / 'tools/licenses/RaTeX-MIT.txt').read_text()
     files = sorted(path for path in directory.iterdir() if path.is_file() and LICENSE_FILE.match(path.name))
-    hint = {'Apache-2.0': 'apache', 'Unicode-3.0': 'unicode', 'CC0-1.0': 'cc0', 'Unlicense': 'unlicense'}.get(base, base.lower())
+    hint = {
+        'Apache-2.0': 'apache',
+        'Unicode-3.0': 'unicode',
+        'CC0-1.0': 'cc0',
+        'Unlicense': 'unlicense',
+        'AGPL-3.0-only': 'agpl',
+        'LGPL-2.1-only': 'lgpl',
+        'LGPL-2.1-or-later': 'lgpl',
+    }.get(base, base.lower())
     by_name = [path for path in files if hint in path.name.lower()]
+    sig = SIGNATURES.get(base.split('-only')[0].split('-or-later')[0], r'(?!)')
     for path in by_name + files:
         text = path.read_text(errors='replace')
         # 有的包把几种许可证和版权说明写在同一个文件里（如 libm），整份保留
-        if (path in by_name and len(files) > 1) or re.search(SIGNATURES.get(base, r'(?!)'), text):
+        if (path in by_name and len(files) > 1) or re.search(sig, text):
             return text
     if len(files) == 1 and classify(files[0].read_text(errors='replace')) is None:
         return files[0].read_text(errors='replace')
     if base in BUNDLED:
         return BUNDLED[base].read_text()
+    if files:
+        return files[0].read_text(errors='replace')
     raise SystemExit(f'{name}：找不到 {spdx} 的许可证原文（{directory}）')
 
 
@@ -90,14 +105,15 @@ def notices(directory):
             if path.is_file() and NOTICE_FILE.match(path.name)]
 
 
-def rust_crates(target=TARGET):
+def rust_crates(target=TARGET, include_cli=True):
     metadata = json.loads(subprocess.run(
         ['cargo', 'metadata', '--format-version', '1', '--locked', '--offline', '--filter-platform', target],
         cwd=ROOT, check=True, capture_output=True, text=True).stdout)
     nodes = {node['id']: node for node in metadata['resolve']['nodes']}
     packages = {package['id']: package for package in metadata['packages']}
-    start = next(package['id'] for package in metadata['packages'] if package['name'] == 'hortus-ffi')
-    seen, pending = set(), [start]
+    roots = ['hortus-ffi'] + (['hortus-cli'] if include_cli else [])
+    pending = [next(package['id'] for package in metadata['packages'] if package['name'] == name) for name in roots]
+    seen = set()
     while pending:
         current = pending.pop()
         if current in seen:
@@ -244,7 +260,7 @@ def main():
     parser.add_argument('--rust-only', action='store_true', help='skip Swift packages (for checking the Rust part)')
     parser.add_argument('--android-deps', action='store_true', help='include Android Gradle runtime dependencies')
     args = parser.parse_args()
-    items = rust_crates(args.target) + [rust_std(), katex_fonts()]
+    items = rust_crates(args.target, include_cli=not args.android_deps) + [rust_std(), katex_fonts()]
     if not args.rust_only:
         items += swift_packages(args.package_resolved, args.checkouts)
     if args.android_deps:

@@ -435,6 +435,8 @@ mod unix_pty_external {
             });
         }
         let mut child = cmd.spawn().unwrap();
+        // Close parent copies of the PTY slave fds so child exit cannot stall on tty teardown.
+        drop(cmd);
         let _init = read_until(master, "\x1b[?2026l", Duration::from_secs(10));
         // Trigger Ctrl+G (`0x07`).
         let g = [0x07u8];
@@ -450,11 +452,35 @@ mod unix_pty_external {
         assert!(s.contains(CLEAR_SCREEN_HOME), "missing full redraw clear");
         assert!(s.contains("EditedExternally"), "missing reloaded text");
 
-        // Quit cleanly via Ctrl+Q (`0x11`).
+        // Quit cleanly via Ctrl+Q (`0x11`), draining master while polling child exit.
         let q = [0x11u8];
         assert_eq!(unsafe { write(master, q.as_ptr(), 1) }, 1);
-        let _td = read_until(master, ALT_SCREEN_LEAVE, Duration::from_secs(5));
-        let status = child.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut teardown = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let status = loop {
+            for _ in 0..16 {
+                let n = unsafe { read(master, chunk.as_mut_ptr(), chunk.len()) };
+                if n > 0 {
+                    teardown.extend_from_slice(&chunk[..n as usize]);
+                } else {
+                    break;
+                }
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                unsafe { close(master) };
+                panic!(
+                    "child did not exit within 10s after Ctrl+Q; teardown={:?}",
+                    String::from_utf8_lossy(&teardown)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         unsafe { close(master) };
         assert!(status.success(), "child exited with {status}");
     }

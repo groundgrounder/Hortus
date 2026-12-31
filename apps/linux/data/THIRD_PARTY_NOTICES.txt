@@ -5216,7 +5216,7 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-Rust standard library 1.96.1 — MIT (chosen from MIT OR Apache-2.0)
+Rust standard library 1.95.0 — MIT (chosen from MIT OR Apache-2.0)
   Source: https://github.com/rust-lang/rust
 
 MIT License
@@ -5350,7 +5350,7 @@ font licensing follows OFL as described in KaTeX's documentation and
 upstream repository.
 
 ==============================================================================
-Hortus Linux application (hortus-gtk) 1.6.1 — AGPL-3.0-only
+Hortus Linux application (hortus-gtk) 1.7.0 — AGPL-3.0-only
   Source: https://github.com/groundgrounder/Hortus
 
 GNU AFFERO GENERAL PUBLIC LICENSE

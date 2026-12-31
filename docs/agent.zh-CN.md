@@ -46,11 +46,12 @@ macOS, Linux 和 Android 三端均内置基于共享 Rust 内核的直连 API Ag
 
 ## 命令行
 
-`hortus` CLI 随 macOS 和 Linux 桌面端提供。macOS 版在 `Hortus.app` 中内置 `Contents/Helpers/hortus`（可在「设置 → Agent」软链至 `~/.local/bin/hortus`），Linux 安装包内置同级 `hortus` 命令。除 `guide` 和 `--version` 外，所有子命令均离线输出结构化 JSON：
+`hortus` CLI 随 macOS 和 Linux 桌面端提供。macOS 版在 `Hortus.app` 中内置 `Contents/Helpers/hortus`（可在「设置 → Agent」软链至 `~/.local/bin/hortus`），Linux 安装包内置同级 `hortus` 命令。除 `guide` 和 `--version` 外，所有查询子命令和 `hortus mcp` 均保持离线只读并输出结构化 JSON；`hortus tui` 则启动可编辑的交互式终端工作区：
 
 | 命令 | 用途 |
 | --- | --- |
 | `hortus --version`（`-V`） | 输出 CLI 版本号 |
+| `hortus tui [FILE_OR_DIR] [--mode read\|edit\|source] [--proto auto\|kitty\|ascii] [--lang en\|zh] [--keymap default\|vim] [--theme NAME]` | 启动交互式终端工作区，打开文件夹或单个文件（支持原位编辑、内联图表公式、Vim 模式、配色和 Agent 面板） |
 | `hortus guide` | 输出内置或用户覆写的 `agent-guide.md` |
 | `hortus mcp [--vault DIR]` | 启动只读 stdio MCP 服务 |
 | `hortus mermaid render <note.md\|diagram.mmd> [参数] --out diagram.svg` | 渲染图表（支持 `--block N`, `--width 700`, `--theme light\|dark`, `--collapse id,id`, `--metrics metrics.json`, `--scene scene.json`） |

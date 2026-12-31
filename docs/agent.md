@@ -46,11 +46,12 @@ Available on macOS and Linux desktop workspaces. Press `` ⌃` `` on macOS or `C
 
 ## CLI reference
 
-The `hortus` CLI ships on macOS and Linux desktop builds. On macOS, `Hortus.app` bundles `Contents/Helpers/hortus` (symlinkable to `~/.local/bin/hortus` from **Settings → Agent**). Linux packages ship the companion `hortus` command. All subcommands run offline and print structured JSON (except `guide` and `--version`):
+The `hortus` CLI ships on macOS and Linux desktop builds. On macOS, `Hortus.app` bundles `Contents/Helpers/hortus` (symlinkable to `~/.local/bin/hortus` from **Settings → Agent**). Linux packages ship the companion `hortus` command. Query subcommands and `hortus mcp` stay offline, read-only, and print structured JSON (except `guide` and `--version`), while `hortus tui` launches the interactive terminal workspace:
 
 | Command | Purpose |
 | --- | --- |
 | `hortus --version` (`-V`) | Print the CLI version string |
+| `hortus tui [FILE_OR_DIR] [--mode read\|edit\|source] [--proto auto\|kitty\|ascii] [--lang en\|zh] [--keymap default\|vim] [--theme NAME]` | Launch the interactive terminal workspace for a folder or single file (in-place editing, inline diagrams and math, optional Vim mode, themes, and Agent panel) |
 | `hortus guide` | Output the built-in or user-overridden `agent-guide.md` |
 | `hortus mcp [--vault DIR]` | Start the read-only stdio MCP server |
 | `hortus mermaid render <note.md\|diagram.mmd> [options] --out diagram.svg` | Render a diagram (`--block N`, `--width 700`, `--theme light\|dark`, `--collapse id,id`, `--metrics metrics.json`, `--scene scene.json`) |

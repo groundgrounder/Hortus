@@ -33,9 +33,10 @@ if (( debug_inspection )); then
   ffi_features=(--features test-mocks)
   bindgen_features=(bindgen test-mocks)
 fi
+rm -f target/release/libhortus_ffi.dylib target/release/deps/libhortus_ffi.dylib
 cargo build --release -p hortus-ffi "${ffi_features[@]}"
 cargo build --release -p hortus-cli
-cargo run --release -p hortus-ffi --features "${(j:,:)bindgen_features}" --bin hortus-bindgen -- generate \
+cargo run --release --target-dir target/bindgen -p hortus-ffi --features "${(j:,:)bindgen_features}" --bin hortus-bindgen -- generate \
   --library target/release/libhortus_ffi.dylib --language swift \
   --config crates/hortus-ffi/uniffi.toml --out-dir apps/apple/Generated/bindings
 mkdir -p apps/apple/Generated/HortusCore apps/apple/Generated/HortusFFI

@@ -143,13 +143,14 @@ host_ext="dylib"
 if [[ "$(uname -s)" == "Linux" ]]; then
   host_ext="so"
 fi
+rm -f "$target_dir/release/libhortus_ffi.${host_ext}" "$target_dir/release/deps/libhortus_ffi.${host_ext}"
 env CARGO_ENCODED_RUSTFLAGS="$base_rust_flags" \
   cargo build --locked --release -p hortus-ffi --lib ${ffi_features[@]+"${ffi_features[@]}"}
 kotlin_out="apps/android/app/build/generated/uniffi/kotlin"
 rm -rf "$kotlin_out"
 mkdir -p "$kotlin_out"
 env CARGO_ENCODED_RUSTFLAGS="$base_rust_flags" \
-  cargo run --locked --release -p hortus-ffi --features "$bindgen_features" --bin hortus-bindgen -- generate \
+  cargo run --locked --release --target-dir "$target_dir/android-bindgen" -p hortus-ffi --features "$bindgen_features" --bin hortus-bindgen -- generate \
     --library "$target_dir/release/libhortus_ffi.${host_ext}" \
     --language kotlin \
     --config crates/hortus-ffi/uniffi.toml \
