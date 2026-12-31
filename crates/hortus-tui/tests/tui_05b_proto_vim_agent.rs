@@ -553,7 +553,10 @@ fn external_editor_config_template_missing_visual_and_unchanged_undo_preserved()
     };
     assert!(ws_cfg.queue_external_editor_with_env(Some("/nonexistent-visual-bin"), None, None));
     let launch = ws_cfg.pending_external_editor.take().unwrap();
-    assert_eq!(launch.program, "/bin/sh");
+    assert_eq!(
+        Path::new(&launch.program).canonicalize().unwrap(),
+        Path::new("/bin/sh").canonicalize().unwrap()
+    );
     assert_eq!(
         Path::new(&launch.args[2]).canonicalize().unwrap(),
         note.canonicalize().unwrap()
