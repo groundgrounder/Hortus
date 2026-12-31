@@ -361,19 +361,90 @@ impl ApiModelsFetcher for LiveApiModelsFetcher {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionFingerprint {
+    Api {
+        profile_id: String,
+        format: String,
+        base_url: String,
+        proxy_mode: Option<String>,
+        proxy_url: Option<String>,
+        proxy_profile: Option<String>,
+    },
+    Cli {
+        profile_id: String,
+        adapter: Option<String>,
+        home_mode: Option<String>,
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        env_unset: Vec<String>,
+        proxy_mode: Option<String>,
+        proxy_url: Option<String>,
+        proxy_profile: Option<String>,
+    },
+}
+
+impl ConnectionFingerprint {
+    pub(crate) fn from_api(p: &ApiAgentProfile) -> Self {
+        Self::Api {
+            profile_id: p.id.clone(),
+            format: p.format.clone(),
+            base_url: p.base_url.clone(),
+            proxy_mode: p.proxy.as_ref().map(|x| x.mode.clone()),
+            proxy_url: p.proxy.as_ref().and_then(|x| x.url.clone()),
+            proxy_profile: p.proxy.as_ref().and_then(|x| x.profile.clone()),
+        }
+    }
+
+    pub(crate) fn from_cli(p: &AgentProfile) -> Self {
+        Self::Cli {
+            profile_id: p.id.clone(),
+            adapter: p.adapter.clone(),
+            home_mode: p.home_mode.clone(),
+            command: p.command.clone(),
+            args: p.args.clone(),
+            env: p.env.clone(),
+            env_unset: p.env_unset.clone(),
+            proxy_mode: p.proxy.as_ref().map(|x| x.mode.clone()),
+            proxy_url: p.proxy.as_ref().and_then(|x| x.url.clone()),
+            proxy_profile: p.proxy.as_ref().and_then(|x| x.profile.clone()),
+        }
+    }
+
+    pub(crate) fn from_profile(p: &ConfiguredProfile) -> Self {
+        match p {
+            ConfiguredProfile::Api(api) => Self::from_api(api),
+            ConfiguredProfile::Cli(cli) => Self::from_cli(cli),
+        }
+    }
+}
+
 pub struct ModelsRefreshOutcome {
+    pub generation: u64,
     pub profile_id: String,
+    pub(crate) fingerprint: ConnectionFingerprint,
     pub result: Result<Vec<String>, ApiError>,
+}
+
+pub(crate) struct PendingModelsRefresh {
+    pub(crate) generation: u64,
+    pub(crate) profile_id: String,
+    pub(crate) fingerprint: ConnectionFingerprint,
+    pub(crate) cancel: ApiCancellation,
+    pub(crate) rx: Receiver<ModelsRefreshOutcome>,
 }
 
 pub(crate) enum ActiveBackend {
     Api {
         profile_id: String,
+        fingerprint: ConnectionFingerprint,
         secret_key: String,
         handle: ApiSessionHandle,
     },
     Cli {
         profile_id: String,
+        fingerprint: ConnectionFingerprint,
         handle: SessionHandle,
         controls: SessionControls,
     },
@@ -383,6 +454,12 @@ impl ActiveBackend {
     pub(crate) fn profile_id(&self) -> &str {
         match self {
             Self::Api { profile_id, .. } | Self::Cli { profile_id, .. } => profile_id,
+        }
+    }
+
+    pub(crate) fn fingerprint(&self) -> &ConnectionFingerprint {
+        match self {
+            Self::Api { fingerprint, .. } | Self::Cli { fingerprint, .. } => fingerprint,
         }
     }
 
@@ -406,10 +483,14 @@ impl ActiveBackend {
 }
 
 pub(crate) struct PendingCliStart {
+    pub(crate) generation: u64,
     pub(crate) profile_id: String,
+    pub(crate) fingerprint: ConnectionFingerprint,
+    pub(crate) permission_mode: PermissionMode,
     pub(crate) prompt_text: String,
     pub(crate) cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) rx: Receiver<Result<SessionHandle, hortus_agent::RuntimeError>>,
+    pub(crate) join: Option<std::thread::JoinHandle<()>>,
 }
 
 pub struct AgentPanelState {
@@ -431,8 +512,9 @@ pub struct AgentPanelState {
     pub history_turn_running: bool,
     pub(crate) backend: Option<ActiveBackend>,
     pub(crate) cli_start: Option<PendingCliStart>,
-    pub(crate) refresh_rx: Option<Receiver<ModelsRefreshOutcome>>,
-    pub(crate) refresh_cancel: Option<ApiCancellation>,
+    pub(crate) cli_start_gen: u64,
+    pub(crate) pending_models_refresh: Option<PendingModelsRefresh>,
+    pub(crate) models_refresh_gen: u64,
     pub(crate) cli_controls: BTreeMap<String, SessionControls>,
     pub(crate) session_secrets: BTreeSet<String>,
 }
@@ -458,8 +540,9 @@ impl Default for AgentPanelState {
             history_turn_running: false,
             backend: None,
             cli_start: None,
-            refresh_rx: None,
-            refresh_cancel: None,
+            cli_start_gen: 0,
+            pending_models_refresh: None,
+            models_refresh_gen: 0,
             cli_controls: BTreeMap::new(),
             session_secrets: BTreeSet::new(),
         }
@@ -483,18 +566,28 @@ impl AgentPanelState {
     }
 
     pub fn cancel_models_refresh(&mut self) {
-        if let Some(cancel) = self.refresh_cancel.take() {
-            cancel.cancel();
+        if let Some(pending) = self.pending_models_refresh.take() {
+            pending.cancel.cancel();
         }
-        self.refresh_rx = None;
+        self.models_refresh_gen = self.models_refresh_gen.wrapping_add(1);
         self.refreshing_models = false;
     }
 
     pub fn cancel_pending_cli_start(&mut self) {
-        if let Some(pending) = self.cli_start.take() {
+        if let Some(mut pending) = self.cli_start.take() {
             pending
                 .cancel_flag
                 .store(true, std::sync::atomic::Ordering::Release);
+            // Explicitly close any handle that completed handshake before cancellation took effect.
+            while let Ok(res) = pending.rx.try_recv() {
+                if let Ok(handle) = res {
+                    let _ = handle.close();
+                }
+            }
+            drop(pending.rx);
+            if let Some(join) = pending.join.take() {
+                let _ = join.join();
+            }
         }
     }
 
@@ -588,19 +681,21 @@ impl AgentPanelState {
     }
 
     pub fn build_api_history(&self) -> Vec<ApiHistoryMessage> {
+        let secrets = self.all_active_secrets();
+        self.build_api_history_with_secrets(&secrets)
+    }
+
+    pub fn build_api_history_with_secrets(&self, secrets: &[String]) -> Vec<ApiHistoryMessage> {
         let mut out = Vec::new();
         for msg in &self.messages {
             if msg.text.trim().is_empty() || msg.show_open_settings || msg.error_note.is_some() {
                 continue;
             }
+            let text = redact_secrets(&msg.text, secrets.iter().map(String::as_str));
             match &msg.role {
-                AgentRole::User => out.push(ApiHistoryMessage::User {
-                    text: msg.text.clone(),
-                }),
+                AgentRole::User => out.push(ApiHistoryMessage::User { text }),
                 AgentRole::Assistant { model_short } if !model_short.is_empty() => {
-                    out.push(ApiHistoryMessage::Assistant {
-                        text: msg.text.clone(),
-                    });
+                    out.push(ApiHistoryMessage::Assistant { text });
                 }
                 AgentRole::Assistant { .. } => {}
             }

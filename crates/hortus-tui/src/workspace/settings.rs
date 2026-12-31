@@ -545,6 +545,7 @@ impl Workspace {
         }
         match self.secret_store.save_key(&id, &key) {
             Ok(()) => {
+                self.agent.record_secret(&key);
                 self.settings.api_key_draft.set(key);
                 self.settings.api_key_draft.commit_edit();
                 self.invalidate_agent_profile_backend(&id);
@@ -567,7 +568,25 @@ impl Workspace {
         {
             self.close_backend_and_finish_history();
         }
+        if self
+            .agent
+            .cli_start
+            .as_ref()
+            .is_some_and(|p| p.profile_id == profile_id)
+        {
+            self.agent.cancel_pending_cli_start();
+            self.finish_history_turn_if_running();
+        }
+        if self
+            .agent
+            .pending_models_refresh
+            .as_ref()
+            .is_some_and(|p| p.profile_id == profile_id)
+        {
+            self.agent.cancel_models_refresh();
+        }
         if self.agent.selected_profile_id == profile_id {
+            self.agent.models_refresh_gen = self.agent.models_refresh_gen.wrapping_add(1);
             self.agent.models_refreshed = false;
         }
     }

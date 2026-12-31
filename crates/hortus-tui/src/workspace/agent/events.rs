@@ -140,38 +140,96 @@ pub(super) fn flush_stream_tail(display: &mut String, tail: &mut String, secrets
     if tail.is_empty() {
         return;
     }
-    let chunk = std::mem::take(tail);
+    let chunk = redact_stream_buffer(tail, secrets, true);
     display.push_str(&chunk);
     if !secrets.is_empty() {
         *display = redact_secrets(display, secrets.iter().map(String::as_str));
     }
 }
 
-fn longest_secret_prefix_len(text: &str, secrets: &[String]) -> usize {
-    let max_hold = text.len().min(
-        secrets
-            .iter()
-            .map(|s| s.len().saturating_sub(1))
-            .max()
-            .unwrap_or(0),
-    );
-    let mut best = 0usize;
-    for secret in secrets {
-        let cap = secret.len().saturating_sub(1).min(max_hold);
-        for len in (1..=cap).rev() {
-            if len <= best {
-                break;
-            }
-            if text.len() >= len
-                && text.is_char_boundary(text.len() - len)
-                && secret.starts_with(&text[text.len() - len..])
-            {
-                best = len;
-                break;
-            }
-        }
+fn sorted_unique_secrets(secrets: &[String]) -> Vec<&str> {
+    let mut unique: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    unique.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    unique.dedup();
+    unique
+}
+
+fn redact_stream_buffer(buf: &mut String, secrets: &[String], flush: bool) -> String {
+    let unique = sorted_unique_secrets(secrets);
+    if unique.is_empty() {
+        return std::mem::take(buf);
     }
-    best
+    let mut safe = String::new();
+    while !buf.is_empty() {
+        // Pick longest full match first to prevent shorter prefix secrets from truncating longer keys.
+        let best_match = unique
+            .iter()
+            .filter_map(|s| buf.find(s).map(|pos| (pos, s.len())))
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+        if let Some((match_start, match_len)) = best_match {
+            if !flush {
+                let match_end = match_start + match_len;
+                let hold_pos = buf.char_indices().find_map(|(pos, _)| {
+                    if pos >= match_end {
+                        return None;
+                    }
+                    let tail = &buf[pos..];
+                    unique
+                        .iter()
+                        .any(|s| s.len() > tail.len() && s.starts_with(tail))
+                        .then_some(pos)
+                });
+                if let Some(pos) = hold_pos {
+                    let emit = pos.min(match_start);
+                    safe.push_str(&buf[..emit]);
+                    buf.drain(..emit);
+                    return safe;
+                }
+            }
+            safe.push_str(&buf[..match_start]);
+            safe.push_str("<redacted>");
+            buf.drain(..match_start + match_len);
+            continue;
+        }
+        if flush {
+            let masked_start = buf.char_indices().find_map(|(pos, _)| {
+                let suffix = &buf[pos..];
+                (suffix.len() >= 6
+                    && unique
+                        .iter()
+                        .any(|s| s.len() >= 8 && suffix.len() < s.len() && s.starts_with(suffix)))
+                .then_some(pos)
+            });
+            if let Some(pos) = masked_start {
+                safe.push_str(&buf[..pos]);
+                safe.push_str("[REDACTED]");
+            } else {
+                safe.push_str(buf);
+            }
+            buf.clear();
+            return safe;
+        }
+        let hold_pos = buf.char_indices().find_map(|(pos, _)| {
+            let suffix = &buf[pos..];
+            unique
+                .iter()
+                .any(|s| s.len() > suffix.len() && s.starts_with(suffix))
+                .then_some(pos)
+        });
+        if let Some(pos) = hold_pos {
+            safe.push_str(&buf[..pos]);
+            buf.drain(..pos);
+        } else {
+            safe.push_str(buf);
+            buf.clear();
+        }
+        return safe;
+    }
+    safe
 }
 
 fn append_stream_redacted(
@@ -185,21 +243,8 @@ fn append_stream_redacted(
         return;
     }
     tail.push_str(delta);
-    let redacted = redact_secrets(tail, secrets.iter().map(String::as_str));
-    let hold = longest_secret_prefix_len(&redacted, secrets);
-    let split = redacted.len().saturating_sub(hold);
-    let split = if redacted.is_char_boundary(split) {
-        split
-    } else {
-        redacted.len()
-    };
-    display.push_str(&redacted[..split]);
-    tail.clear();
-    tail.push_str(&redacted[split..]);
-    // Also catch any secret that completed right across `display` boundary.
-    if display.len() <= 256 {
-        *display = redact_secrets(display, secrets.iter().map(String::as_str));
-    }
+    let emitted = redact_stream_buffer(tail, secrets, false);
+    display.push_str(&emitted);
 }
 
 fn push_thought(agent: &mut AgentPanelState, turn: TurnId, delta: &str) {

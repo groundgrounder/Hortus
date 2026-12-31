@@ -8,9 +8,10 @@ use crate::i18n::{Key, tr};
 use crate::workspace::Workspace;
 use crate::workspace::agent::catalog::{collect_cli_sensitive_env_values, match_cli_thought_level};
 use crate::workspace::agent::{
-    ActiveBackend, AgentMessage, ConfiguredProfile, EffortLevel, PendingCliStart,
-    build_api_connection, build_cli_session_config, build_model_options, is_local_http_endpoint,
-    localized_api_error, localized_runtime_error, merge_configured_profiles,
+    ActiveBackend, AgentMessage, ConfiguredProfile, ConnectionFingerprint, EffortLevel,
+    PendingCliStart, build_api_connection, build_cli_session_config, build_model_options,
+    is_local_http_endpoint, localized_api_error, localized_runtime_error,
+    merge_configured_profiles, redact_secrets,
 };
 use hortus_agent::TurnInput;
 use hortus_agent::api::{ApiError, ApiSessionConfig};
@@ -18,18 +19,41 @@ use hortus_config::{AgentProfile, ApiAgentProfile};
 use hortus_history::SessionState;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 impl Workspace {
+    pub(crate) fn collect_all_known_secrets(&mut self) -> Vec<String> {
+        let mut extra = Vec::new();
+        for profile in &self.agent.profiles {
+            match profile {
+                ConfiguredProfile::Api(api) => {
+                    if let Ok(Some(k)) = self.secret_store.read_key(&api.id)
+                        && !k.trim().is_empty()
+                    {
+                        extra.push(k);
+                    }
+                }
+                ConfiguredProfile::Cli(cli) => {
+                    extra.extend(collect_cli_sensitive_env_values(cli));
+                }
+            }
+        }
+        for s in extra {
+            self.agent.record_secret(&s);
+        }
+        self.agent.all_active_secrets()
+    }
+
     pub(crate) fn refresh_agent_catalog_from(
         &mut self,
         saved_api: Vec<ApiAgentProfile>,
         saved_cli: Vec<AgentProfile>,
         saved_default: Option<String>,
     ) {
+        let prev_selected = self.agent.selected_profile_id.clone();
         let had_selection = self
             .agent
             .profiles
@@ -70,6 +94,72 @@ impl Workspace {
         }
         self.agent.profiles = profiles;
         self.agent.model_options = options;
+
+        let selection_changed = self.agent.selected_profile_id != prev_selected;
+        let backend_stale = self.agent.backend.as_ref().is_some_and(|backend| {
+            let Some(new_profile) = self
+                .agent
+                .profiles
+                .iter()
+                .find(|p| p.id() == backend.profile_id())
+            else {
+                return true;
+            };
+            if ConnectionFingerprint::from_profile(new_profile) != *backend.fingerprint() {
+                return true;
+            }
+            if matches!(backend, ActiveBackend::Api { .. }) {
+                let live_key = self
+                    .secret_store
+                    .read_key(backend.profile_id())
+                    .ok()
+                    .flatten()
+                    .filter(|k| !k.trim().is_empty())
+                    .unwrap_or_default();
+                return live_key != backend.secret_key();
+            }
+            false
+        });
+        if backend_stale {
+            self.close_backend_and_finish_history();
+        }
+
+        let cli_start_stale = self.agent.cli_start.as_ref().is_some_and(|pending| {
+            let Some(new_profile) = self
+                .agent
+                .profiles
+                .iter()
+                .find(|p| p.id() == pending.profile_id)
+            else {
+                return true;
+            };
+            ConnectionFingerprint::from_profile(new_profile) != pending.fingerprint
+        });
+        if cli_start_stale {
+            self.agent.cancel_pending_cli_start();
+            self.finish_history_turn_if_running();
+        }
+
+        let refresh_stale = selection_changed
+            || self
+                .agent
+                .pending_models_refresh
+                .as_ref()
+                .is_some_and(|pending| {
+                    let Some(new_profile) = self
+                        .agent
+                        .profiles
+                        .iter()
+                        .find(|p| p.id() == pending.profile_id)
+                    else {
+                        return true;
+                    };
+                    ConnectionFingerprint::from_profile(new_profile) != pending.fingerprint
+                });
+        if refresh_stale {
+            self.agent.cancel_models_refresh();
+            self.agent.models_refreshed = false;
+        }
     }
 
     pub(crate) fn read_agent_profiles_from_config(
@@ -115,6 +205,8 @@ impl Workspace {
         match store.begin(&canonical, None) {
             Ok(rec) => {
                 self.history_session_id = Some(rec.id.clone());
+                self.history_session_created_by_self = true;
+                self.history_turn_started = false;
                 self.history_note = None;
                 Some(rec.id)
             }
@@ -126,7 +218,7 @@ impl Workspace {
     }
 
     /// Reads the live API secret *before* finishing/saving the redacted transcript (`S1`).
-    pub(super) fn finish_history_turn_if_running(&mut self) {
+    pub(crate) fn finish_history_turn_if_running(&mut self) {
         if !self.agent.history_turn_running {
             return;
         }
@@ -159,6 +251,79 @@ impl Workspace {
         }
     }
 
+    pub(super) fn spawn_cli_start(
+        &mut self,
+        cli: AgentProfile,
+        root: PathBuf,
+        prompt_text: String,
+        append_messages: bool,
+    ) -> bool {
+        let all_secrets = self.collect_all_known_secrets();
+        let runtime_factory = Arc::clone(&self.cli_runtime_factory);
+        let fingerprint = ConnectionFingerprint::from_cli(&cli);
+        let permission_mode = self.agent.permission_mode;
+        let mut cfg = build_cli_session_config(&cli, root);
+        cfg.permission_mode = permission_mode;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel_flag);
+        let (tx, rx) = mpsc::channel();
+        let spawn_res = std::thread::Builder::new()
+            .name("hortus-tui-cli-start".into())
+            .spawn(move || {
+                let runtime = runtime_factory();
+                match runtime.start_cancellable(cfg, Arc::clone(&cancel_worker)) {
+                    Ok(handle) => {
+                        if cancel_worker.load(Ordering::Acquire) {
+                            let _ = handle.close();
+                            return;
+                        }
+                        if let Err(err) = tx.send(Ok(handle))
+                            && let Ok(handle) = err.0
+                        {
+                            let _ = handle.close();
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                    }
+                }
+            });
+        let Ok(join) = spawn_res else {
+            self.finish_history_turn_if_running();
+            let msg = tr(self.lang, Key::AgentErrSpawnFailed).to_owned();
+            self.agent
+                .messages
+                .push(AgentMessage::notice(msg.clone(), false));
+            self.toast = Some(msg);
+            return false;
+        };
+        if append_messages {
+            self.agent.draft.clear();
+            self.agent.picker = None;
+            let redacted_user =
+                redact_secrets(&prompt_text, all_secrets.iter().map(String::as_str));
+            self.agent.messages.push(AgentMessage::user(redacted_user));
+            let short = self.agent.current_model_short();
+            self.agent
+                .messages
+                .push(AgentMessage::assistant(short, self.agent.effort, None));
+            self.agent.scroll_from_bottom = 0;
+        }
+        self.agent.cli_start_gen = self.agent.cli_start_gen.wrapping_add(1);
+        let generation = self.agent.cli_start_gen;
+        self.agent.cli_start = Some(PendingCliStart {
+            generation,
+            profile_id: cli.id.clone(),
+            fingerprint,
+            permission_mode,
+            prompt_text,
+            cancel_flag,
+            rx,
+            join: Some(join),
+        });
+        true
+    }
+
     pub fn send_agent_message(&mut self, raw_text: String) -> bool {
         let text = raw_text.trim().to_owned();
         if text.is_empty() {
@@ -189,14 +354,17 @@ impl Workspace {
             return false;
         };
 
-        if self
+        let target_fp = ConnectionFingerprint::from_profile(&profile);
+        let backend_mismatch = self
             .agent
             .backend
             .as_ref()
-            .is_some_and(|b| b.profile_id() != profile.id())
-        {
+            .is_some_and(|b| b.profile_id() != profile.id() || *b.fingerprint() != target_fp);
+        if backend_mismatch {
             self.close_backend_and_finish_history();
         }
+
+        let all_secrets = self.collect_all_known_secrets();
 
         match profile {
             ConfiguredProfile::Api(api) => {
@@ -205,24 +373,35 @@ impl Workspace {
                 } else {
                     api.model.clone()
                 };
+                let key_opt = self.secret_store.read_key(&api.id).ok().flatten();
+                let is_local_keyless = super::catalog::api_format_from_str(&api.format)
+                    == hortus_agent::api::ApiFormat::OpenAi
+                    && is_local_http_endpoint(&api.base_url);
+                let live_key = match key_opt.filter(|k| !k.trim().is_empty()) {
+                    Some(k) => Some(k),
+                    None if is_local_keyless => Some(String::new()),
+                    None => None,
+                };
+                if let Some(ActiveBackend::Api { secret_key, .. }) = self.agent.backend.as_ref()
+                    && live_key.as_deref() != Some(secret_key.as_str())
+                {
+                    self.close_backend_and_finish_history();
+                }
                 if self.agent.backend.is_none() {
-                    let key_opt = self.secret_store.read_key(&api.id).ok().flatten();
-                    let is_local_keyless = super::catalog::api_format_from_str(&api.format)
-                        == hortus_agent::api::ApiFormat::OpenAi
-                        && is_local_http_endpoint(&api.base_url);
-                    let api_key = match key_opt.filter(|k| !k.trim().is_empty()) {
-                        Some(k) => k,
-                        None if is_local_keyless => String::new(),
-                        None => {
-                            let notice = tr(self.lang, Key::AgentMissingApiKey).to_owned();
-                            self.agent
-                                .messages
-                                .push(AgentMessage::notice(notice.clone(), true));
-                            self.toast = Some(notice);
-                            self.agent.scroll_from_bottom = 0;
-                            return false;
-                        }
+                    let Some(api_key) = live_key else {
+                        let notice = tr(self.lang, Key::AgentMissingApiKey).to_owned();
+                        self.agent
+                            .messages
+                            .push(AgentMessage::notice(notice.clone(), true));
+                        self.toast = Some(notice);
+                        self.agent.scroll_from_bottom = 0;
+                        return false;
                     };
+                    self.agent.record_secret(&api_key);
+                    let mut history_secrets = all_secrets;
+                    if !api_key.is_empty() && !history_secrets.contains(&api_key) {
+                        history_secrets.push(api_key.clone());
+                    }
                     let cfg = ApiSessionConfig {
                         connection: build_api_connection(&api, api_key.clone()),
                         vault_root: root,
@@ -232,13 +411,15 @@ impl Workspace {
                         max_tokens: api.max_tokens,
                         max_steps: api.max_steps,
                         permission_mode: self.agent.permission_mode,
-                        initial_messages: self.agent.build_api_history(),
+                        initial_messages: self
+                            .agent
+                            .build_api_history_with_secrets(&history_secrets),
                     };
                     match self.api_runtime.start(cfg) {
                         Ok(handle) => {
-                            self.agent.record_secret(&api_key);
                             self.agent.backend = Some(ActiveBackend::Api {
                                 profile_id: api.id.clone(),
+                                fingerprint: target_fp,
                                 secret_key: api_key,
                                 handle,
                             });
@@ -280,61 +461,10 @@ impl Workspace {
                     self.close_backend_and_finish_history();
                 }
                 if self.agent.backend.is_none() {
-                    for secret in collect_cli_sensitive_env_values(&cli) {
-                        self.agent.record_secret(&secret);
-                    }
                     if !self.resume_history_turn(&session_id) {
                         return false;
                     }
-                    let runtime_factory = Arc::clone(&self.cli_runtime_factory);
-                    let mut cfg = build_cli_session_config(&cli, root);
-                    cfg.permission_mode = self.agent.permission_mode;
-                    let cancel_flag = Arc::new(AtomicBool::new(false));
-                    let cancel_worker = Arc::clone(&cancel_flag);
-                    let (tx, rx) = mpsc::channel();
-                    let spawn_res = std::thread::Builder::new()
-                        .name("hortus-tui-cli-start".into())
-                        .spawn(move || {
-                            let runtime = runtime_factory();
-                            match runtime.start(cfg) {
-                                Ok(handle) => {
-                                    if cancel_worker.load(Ordering::Acquire) {
-                                        let _ = handle.close();
-                                        return;
-                                    }
-                                    let _ = tx.send(Ok(handle));
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(Err(err));
-                                }
-                            }
-                        });
-                    if spawn_res.is_err() {
-                        self.finish_history_turn_if_running();
-                        let msg = tr(self.lang, Key::AgentErrSpawnFailed).to_owned();
-                        self.agent
-                            .messages
-                            .push(AgentMessage::notice(msg.clone(), false));
-                        self.toast = Some(msg);
-                        return false;
-                    }
-                    self.agent.draft.clear();
-                    self.agent.picker = None;
-                    self.agent.messages.push(AgentMessage::user(text.clone()));
-                    let short = self.agent.current_model_short();
-                    self.agent.messages.push(AgentMessage::assistant(
-                        short,
-                        self.agent.effort,
-                        None,
-                    ));
-                    self.agent.scroll_from_bottom = 0;
-                    self.agent.cli_start = Some(PendingCliStart {
-                        profile_id: cli.id.clone(),
-                        prompt_text: text,
-                        cancel_flag,
-                        rx,
-                    });
-                    return true;
+                    return self.spawn_cli_start(cli, root, text, true);
                 } else if let Some(ActiveBackend::Cli {
                     handle, controls, ..
                 }) = self.agent.backend.as_ref()
@@ -374,6 +504,7 @@ impl Workspace {
                 return false;
             }
             self.agent.history_turn_running = true;
+            self.history_turn_started = true;
         }
         true
     }
@@ -385,9 +516,11 @@ impl Workspace {
     ) -> bool {
         match res {
             Ok(turn_id) => {
+                let secrets = self.agent.all_active_secrets();
+                let redacted_user = redact_secrets(&text, secrets.iter().map(String::as_str));
                 self.agent.draft.clear();
                 self.agent.picker = None;
-                self.agent.messages.push(AgentMessage::user(text));
+                self.agent.messages.push(AgentMessage::user(redacted_user));
                 let short = self.agent.current_model_short();
                 self.agent.messages.push(AgentMessage::assistant(
                     short,

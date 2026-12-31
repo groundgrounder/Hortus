@@ -7,9 +7,10 @@
 use crate::i18n::{Key, format_effort_switched, format_model_switched, format_perm_switched, tr};
 use crate::workspace::agent::catalog::{match_cli_thought_level, redact_secrets};
 use crate::workspace::agent::{
-    ActiveBackend, AgentMessage, AgentPicker, ConfiguredProfile, EffortLevel, ModelsRefreshOutcome,
-    apply_api_event, apply_cli_event, build_api_connection, canonical_api_profile_name,
-    cycle_permission_mode, is_local_http_endpoint, localized_runtime_error, permission_label_key,
+    ActiveBackend, AgentMessage, AgentPicker, ConfiguredProfile, ConnectionFingerprint,
+    EffortLevel, ModelsRefreshOutcome, PendingModelsRefresh, apply_api_event, apply_cli_event,
+    build_api_connection, canonical_api_profile_name, cycle_permission_mode,
+    is_local_http_endpoint, localized_runtime_error, permission_label_key,
 };
 use crate::workspace::index::upsert_indexes;
 use crate::workspace::{TabKind, Workspace};
@@ -31,52 +32,84 @@ impl Workspace {
         let cli_start_state = self.agent.cli_start.as_ref().map(|p| p.rx.try_recv());
         match cli_start_state {
             Some(Ok(Ok(handle))) => {
-                if let Some(pending) = self.agent.cli_start.take() {
+                if let Some(mut pending) = self.agent.cli_start.take() {
+                    if let Some(join) = pending.join.take() {
+                        let _ = join.join();
+                    }
                     changed = true;
-                    let controls = handle.controls();
-                    if !self.agent.selected_model_id.is_empty() {
-                        let _ = handle.set_model(self.agent.selected_model_id.clone());
-                    }
-                    if let Some(level_id) = match_cli_thought_level(&controls, self.agent.effort) {
-                        let _ = handle.set_thought_level(level_id);
-                    }
-                    self.agent
-                        .cli_controls
-                        .insert(pending.profile_id.clone(), controls.clone());
-                    self.agent.backend = Some(ActiveBackend::Cli {
-                        profile_id: pending.profile_id,
-                        handle,
-                        controls,
-                    });
-                    self.rebuild_agent_model_options();
-                    let submit_res = match self.agent.backend.as_ref() {
-                        Some(ActiveBackend::Cli { handle, .. }) => handle.submit(TurnInput {
-                            text: pending.prompt_text,
-                        }),
-                        _ => unreachable!(),
-                    };
-                    match submit_res {
-                        Ok(turn_id) => {
-                            if let Some(msg) = self.agent.messages.last_mut()
-                                && msg.turn_id.is_none()
-                            {
-                                msg.turn_id = Some(turn_id.0);
-                            }
-                            self.agent.active_turn = Some(turn_id);
-                        }
-                        Err(err) => {
+                    let current_fp = self
+                        .agent
+                        .active_profile()
+                        .map(ConnectionFingerprint::from_profile);
+                    let stale = pending.generation != self.agent.cli_start_gen
+                        || pending.profile_id != self.agent.selected_profile_id
+                        || current_fp.as_ref() != Some(&pending.fingerprint);
+                    if stale {
+                        let _ = handle.close();
+                        self.finish_history_turn_if_running();
+                    } else if pending.permission_mode != self.agent.permission_mode {
+                        let _ = handle.close();
+                        if let (Some(ConfiguredProfile::Cli(cli)), Some(root)) = (
+                            self.agent.active_profile().cloned(),
+                            self.folder_root().map(std::path::Path::to_path_buf),
+                        ) {
+                            let _ = self.spawn_cli_start(cli, root, pending.prompt_text, false);
+                        } else {
                             self.finish_history_turn_if_running();
-                            let msg = localized_runtime_error(self.lang, &err).to_owned();
-                            self.agent
-                                .messages
-                                .push(AgentMessage::notice(msg.clone(), false));
-                            self.toast = Some(msg);
+                        }
+                    } else {
+                        let controls = handle.controls();
+                        if !self.agent.selected_model_id.is_empty() {
+                            let _ = handle.set_model(self.agent.selected_model_id.clone());
+                        }
+                        if let Some(level_id) =
+                            match_cli_thought_level(&controls, self.agent.effort)
+                        {
+                            let _ = handle.set_thought_level(level_id);
+                        }
+                        self.agent
+                            .cli_controls
+                            .insert(pending.profile_id.clone(), controls.clone());
+                        self.agent.backend = Some(ActiveBackend::Cli {
+                            profile_id: pending.profile_id,
+                            fingerprint: pending.fingerprint,
+                            handle,
+                            controls,
+                        });
+                        self.rebuild_agent_model_options();
+                        let submit_res = match self.agent.backend.as_ref() {
+                            Some(ActiveBackend::Cli { handle, .. }) => handle.submit(TurnInput {
+                                text: pending.prompt_text,
+                            }),
+                            _ => unreachable!(),
+                        };
+                        match submit_res {
+                            Ok(turn_id) => {
+                                if let Some(msg) = self.agent.messages.last_mut()
+                                    && msg.turn_id.is_none()
+                                {
+                                    msg.turn_id = Some(turn_id.0);
+                                }
+                                self.agent.active_turn = Some(turn_id);
+                            }
+                            Err(err) => {
+                                self.finish_history_turn_if_running();
+                                let msg = localized_runtime_error(self.lang, &err).to_owned();
+                                self.agent
+                                    .messages
+                                    .push(AgentMessage::notice(msg.clone(), false));
+                                self.toast = Some(msg);
+                            }
                         }
                     }
                 }
             }
             Some(Ok(Err(err))) => {
-                self.agent.cli_start = None;
+                if let Some(mut pending) = self.agent.cli_start.take()
+                    && let Some(join) = pending.join.take()
+                {
+                    let _ = join.join();
+                }
                 self.finish_history_turn_if_running();
                 let secrets = self.agent.all_active_secrets();
                 let msg = redact_secrets(
@@ -90,7 +123,11 @@ impl Workspace {
                 changed = true;
             }
             Some(Err(TryRecvError::Disconnected)) => {
-                self.agent.cli_start = None;
+                if let Some(mut pending) = self.agent.cli_start.take()
+                    && let Some(join) = pending.join.take()
+                {
+                    let _ = join.join();
+                }
                 self.finish_history_turn_if_running();
                 let msg = tr(self.lang, Key::AgentErrSpawnFailed).to_owned();
                 self.agent
@@ -152,13 +189,24 @@ impl Workspace {
         }
 
         // Distinguish `Empty` from `Disconnected` so a crashed worker never wedges busy (`W4`).
-        let refresh_state = self.agent.refresh_rx.as_ref().map(|rx| rx.try_recv());
+        let refresh_state = self
+            .agent
+            .pending_models_refresh
+            .as_ref()
+            .map(|p| (p.generation, p.rx.try_recv()));
         match refresh_state {
-            Some(Ok(outcome)) => {
-                self.agent.refresh_rx = None;
-                self.agent.refresh_cancel = None;
+            Some((pending_gen, Ok(outcome))) => {
+                self.agent.pending_models_refresh = None;
                 self.agent.refreshing_models = false;
-                if outcome.profile_id == self.agent.selected_profile_id {
+                let current_fp = self
+                    .agent
+                    .active_profile()
+                    .map(ConnectionFingerprint::from_profile);
+                if pending_gen == self.agent.models_refresh_gen
+                    && outcome.generation == pending_gen
+                    && outcome.profile_id == self.agent.selected_profile_id
+                    && current_fp.as_ref() == Some(&outcome.fingerprint)
+                {
                     changed = true;
                     match outcome.result {
                         Ok(models) => {
@@ -183,14 +231,13 @@ impl Workspace {
                     }
                 }
             }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.agent.refresh_rx = None;
-                self.agent.refresh_cancel = None;
+            Some((_, Err(TryRecvError::Disconnected))) => {
+                self.agent.pending_models_refresh = None;
                 self.agent.refreshing_models = false;
                 self.toast = Some(tr(self.lang, Key::AgentErrRefreshFailed).to_owned());
                 changed = true;
             }
-            Some(Err(TryRecvError::Empty)) | None => {}
+            Some((_, Err(TryRecvError::Empty))) | None => {}
         }
         changed
     }
@@ -274,6 +321,8 @@ impl Workspace {
         self.agent.picker = None;
 
         if prev_profile != opt.profile_id {
+            self.agent.cancel_models_refresh();
+            self.agent.models_refreshed = false;
             self.close_backend_and_finish_history();
         } else if !opt.model_id.is_empty() {
             match self.agent.backend.as_ref() {
@@ -341,6 +390,31 @@ impl Workspace {
                 None => {}
             }
         }
+        if self
+            .agent
+            .cli_start
+            .as_ref()
+            .is_some_and(|pending| pending.permission_mode != mode)
+        {
+            let prompt_text = self.agent.cli_start.as_ref().map(|p| p.prompt_text.clone());
+            let pending_pid = self.agent.cli_start.as_ref().map(|p| p.profile_id.clone());
+            self.agent.cancel_pending_cli_start();
+            let renegotiated = if let (Some(pid), Some(prompt), Some(root)) = (
+                pending_pid,
+                prompt_text,
+                self.folder_root().map(std::path::Path::to_path_buf),
+            ) && pid == self.agent.selected_profile_id
+                && let Some(ConfiguredProfile::Cli(cli)) =
+                    self.agent.profiles.iter().find(|p| p.id() == pid).cloned()
+            {
+                self.spawn_cli_start(cli, root, prompt, false)
+            } else {
+                false
+            };
+            if !renegotiated {
+                self.finish_history_turn_if_running();
+            }
+        }
         let needs_cli_restart = match self.agent.backend.as_ref() {
             Some(ActiveBackend::Api { handle, .. }) => {
                 let _ = handle.set_permission_mode(mode);
@@ -368,14 +442,7 @@ impl Workspace {
         if self.agent.refreshing_models {
             return false;
         }
-        let target_api = match self.agent.active_profile() {
-            Some(ConfiguredProfile::Api(api)) => Some(api.clone()),
-            _ => self.agent.profiles.iter().find_map(|p| match p {
-                ConfiguredProfile::Api(api) => Some(api.clone()),
-                ConfiguredProfile::Cli(_) => None,
-            }),
-        };
-        let Some(api) = target_api else {
+        let Some(ConfiguredProfile::Api(api)) = self.agent.active_profile().cloned() else {
             return false;
         };
         let key_opt = self.secret_store.read_key(&api.id).ok().flatten();
@@ -392,26 +459,39 @@ impl Workspace {
                 return false;
             }
         };
+        let fingerprint = ConnectionFingerprint::from_api(&api);
         let conn = build_api_connection(&api, api_key);
         let fetcher = Arc::clone(&self.models_fetcher);
         let profile_id = api.id.clone();
+        let worker_fp = fingerprint.clone();
+        self.agent.models_refresh_gen = self.agent.models_refresh_gen.wrapping_add(1);
+        let generation = self.agent.models_refresh_gen;
         let cancel = ApiCancellation::new();
         let cancel_worker = cancel.clone();
         let (tx, rx) = mpsc::channel();
         self.agent.refreshing_models = true;
-        self.agent.refresh_rx = Some(rx);
-        self.agent.refresh_cancel = Some(cancel);
+        self.agent.pending_models_refresh = Some(PendingModelsRefresh {
+            generation,
+            profile_id: profile_id.clone(),
+            fingerprint,
+            cancel,
+            rx,
+        });
         if std::thread::Builder::new()
             .name("hortus-tui-models".into())
             .spawn(move || {
                 let result = fetcher.fetch_models(conn, cancel_worker);
-                let _ = tx.send(ModelsRefreshOutcome { profile_id, result });
+                let _ = tx.send(ModelsRefreshOutcome {
+                    generation,
+                    profile_id,
+                    fingerprint: worker_fp,
+                    result,
+                });
             })
             .is_err()
         {
             self.agent.refreshing_models = false;
-            self.agent.refresh_rx = None;
-            self.agent.refresh_cancel = None;
+            self.agent.pending_models_refresh = None;
             self.toast = Some(tr(self.lang, Key::AgentErrRefreshFailed).to_owned());
             return false;
         }
@@ -426,6 +506,8 @@ impl Workspace {
         self.agent.draft.clear();
         self.cleanup_empty_ready_history_session();
         self.history_session_id = None;
+        self.history_session_created_by_self = false;
+        self.history_turn_started = false;
         self.toast = Some(tr(self.lang, Key::AgentStatusCleared).to_owned());
     }
 
