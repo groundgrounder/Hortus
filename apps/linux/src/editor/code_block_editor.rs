@@ -10,7 +10,7 @@
 //! - 全程仅持弱引用，`teardown()` 彻底断开信号、移除控制器与防抖定时器，确保零引用循环。
 
 use crate::render::code_block::{
-    CodeBlockCard, apply_code_plain_only, apply_code_syntax_highlighting, extract_fence_language,
+    CodeBlockCard, apply_code_plain_only, apply_code_syntax_highlighting,
 };
 use gtk4::gdk;
 use gtk4::glib;

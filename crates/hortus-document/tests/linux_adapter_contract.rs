@@ -12,9 +12,9 @@ mod linux_table_model;
 
 #[test]
 fn linux_code_syntax_adapter_exports_and_highlights() {
+    use hortus_document::code_syntax::CodeLanguage;
     use linux_code_syntax::{
-        CodeLanguage, SyntaxKind, SyntaxSpan, extract_fence_language, find_opening_fence_line,
-        highlight_code,
+        SyntaxKind, SyntaxSpan, extract_fence_language, find_opening_fence_line, highlight_code,
     };
 
     assert_eq!(CodeLanguage::from_label(Some("rs")), CodeLanguage::Rust);
@@ -43,9 +43,10 @@ fn linux_code_syntax_adapter_exports_and_highlights() {
 
 #[test]
 fn linux_table_editor_model_adapter_exports_and_round_trips() {
+    use hortus_document::table_model::{source_columns, unescape_cell_for_display};
     use linux_table_model::{
         TableAction, TableAlign, TableEditorModel, escape_cell_for_gfm, source_cell_span,
-        source_columns, source_width, unescape_cell_for_display,
+        source_width,
     };
 
     let _ = TableAction::InsertRowBelow;

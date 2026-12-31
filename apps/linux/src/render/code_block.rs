@@ -20,6 +20,7 @@ use std::time::Duration;
 
 const COPY_FEEDBACK_MS: u64 = 1600;
 
+#[cfg(test)]
 pub use crate::render::code_syntax::extract_fence_language;
 
 /// 格式化代码卡片底色与各语法类别的 WCAG 2.1 对比度摘要（用于遥测与验收日志）。

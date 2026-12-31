@@ -5,9 +5,10 @@
 //! Thin adapter re-exporting `hortus_config` secret/model stores with an async write queue.
 
 pub use hortus_config::{
-    API_KEYS_FILE_NAME, API_MODELS_FILE_NAME, ApiModelsStore, ApiSecretStore, ApiSecretStoreError,
-    FileApiModelsStore, FileApiSecretStore, InMemoryApiSecretStore,
+    API_MODELS_FILE_NAME, ApiModelsStore, ApiSecretStore, FileApiModelsStore, FileApiSecretStore,
 };
+#[cfg(test)]
+pub use hortus_config::{ApiSecretStoreError, InMemoryApiSecretStore};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

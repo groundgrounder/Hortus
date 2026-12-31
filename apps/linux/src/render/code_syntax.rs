@@ -4,9 +4,7 @@
 
 //! Thin adapter over `hortus_document::code_syntax` providing `i32` GTK offsets.
 
-pub use hortus_document::code_syntax::{
-    CodeLanguage, extract_fence_language, find_opening_fence_line,
-};
+pub use hortus_document::code_syntax::{extract_fence_language, find_opening_fence_line};
 pub type SyntaxKind = hortus_document::code_syntax::SyntaxTokenKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

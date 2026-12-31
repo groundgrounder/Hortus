@@ -42,7 +42,8 @@ impl AppServices {
         let font_warning = ensure_katex_fonts_registered_sync().err();
         let windows = Arc::new(WindowRegistry::new());
         let config = ConfigService::new(Arc::clone(&core), Arc::clone(&windows));
-        let data_dir = std::path::Path::new(core.data_directory());
+        let data_dir_str = core.data_directory();
+        let data_dir = std::path::Path::new(&data_dir_str);
         let api_secrets: Arc<dyn ApiSecretStore> =
             Arc::new(FileApiSecretStore::in_data_dir(data_dir));
         let api_models_cache = ApiModelsCache::file(

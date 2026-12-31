@@ -684,8 +684,7 @@ impl WindowInner {
                     return glib::ControlFlow::Break;
                 };
                 let mut edit = tab.edit_state.borrow_mut();
-                should_run_checkpoint(&mut edit)
-                    .and_then(|seq| tab.session.clone().map(|s| (seq, s)))
+                should_run_checkpoint(&mut edit).zip(tab.session.clone())
             };
             if let Some((attempted_seq, session)) = dispatch {
                 let weak_done = Rc::downgrade(&win);
