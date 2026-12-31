@@ -129,11 +129,8 @@ pub fn resolve_startup_target(
     dirs: Option<&Directories>,
 ) -> Result<(PathBuf, Option<Key>), String> {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let is_dir_like = match fs::metadata(&abs) {
-        Ok(meta) => meta.is_dir(),
-        Err(_) => false,
-    };
-    if !is_dir_like || !is_forbidden_folder_root(&abs) {
+    let is_existing_file = fs::metadata(&abs).is_ok_and(|meta| meta.is_file());
+    if is_existing_file || !is_forbidden_folder_root(&abs) {
         return Ok((path.to_path_buf(), None));
     }
     if !explicit_path
