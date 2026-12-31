@@ -6,8 +6,24 @@
 
 use fontdb::{Database, Family, ID, Query, Source, Weight};
 use hortus_math::GlyphMetrics;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+
+const MAX_CACHED_FONT_FILES: usize = 32;
+const MAX_FALLBACK_CANDIDATES: usize = 12;
+const FALLBACK_FAMILIES: &[&str] = &[
+    "STIX Two Math",
+    "Apple Symbols",
+    "Symbol",
+    "DejaVu Sans",
+    "Noto Sans Symbols",
+    "Noto Sans Symbols 2",
+    "Noto Sans Math",
+    "Cambria Math",
+    "Segoe UI Symbol",
+    "Arial Unicode MS",
+    "Hiragino Sans",
+];
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tiny_skia::{Path, PathBuilder};
@@ -158,6 +174,7 @@ pub struct FontAtlas {
     faces: HashMap<ID, LoadedFace>,
     katex_faces: HashMap<&'static str, Face<'static>>,
     files: HashMap<PathBuf, FontBytes>,
+    file_order: VecDeque<PathBuf>,
     selections: HashMap<(char, u16, bool), ID>,
     missing_codepoints: HashSet<char>,
     ui: String,
@@ -265,6 +282,7 @@ impl FontAtlas {
             faces: HashMap::new(),
             katex_faces,
             files: HashMap::new(),
+            file_order: VecDeque::new(),
             selections: HashMap::new(),
             missing_codepoints: HashSet::new(),
             ui,
@@ -273,96 +291,138 @@ impl FontAtlas {
         }
     }
 
+    pub fn cached_file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    fn cache_font_file(&mut self, path: &std::path::Path, data: FontBytes) {
+        if self.files.contains_key(path) {
+            self.file_order.retain(|p| p != path);
+            self.file_order.push_back(path.to_path_buf());
+            return;
+        }
+        while self.files.len() >= MAX_CACHED_FONT_FILES {
+            let Some(oldest) = self.file_order.pop_front() else {
+                break;
+            };
+            self.files.remove(&oldest);
+        }
+        let owned = path.to_path_buf();
+        self.files.insert(owned.clone(), data);
+        self.file_order.push_back(owned);
+    }
+
+    fn load_face_data(&self, id: ID) -> Option<(FontBytes, u32, Option<PathBuf>)> {
+        let info = self.db.face(id)?;
+        let index = info.index;
+        match &info.source {
+            Source::Binary(bytes) | Source::SharedFile(_, bytes) => {
+                Some((bytes.clone(), index, None))
+            }
+            Source::File(path) => {
+                if let Some(cached) = self.files.get(path) {
+                    Some((cached.clone(), index, Some(path.clone())))
+                } else {
+                    let raw = std::fs::read(path).ok()?;
+                    Some((Arc::new(raw), index, Some(path.clone())))
+                }
+            }
+        }
+    }
+
     fn load_face(&mut self, id: ID) -> bool {
         if self.faces.contains_key(&id) {
             return true;
         }
-        let Some(info) = self.db.face(id) else {
+        let Some((data, index, path)) = self.load_face_data(id) else {
             return false;
-        };
-        let index = info.index;
-        let data: FontBytes = match &info.source {
-            Source::Binary(bytes) | Source::SharedFile(_, bytes) => bytes.clone(),
-            Source::File(path) => {
-                if let Some(cached) = self.files.get(path) {
-                    cached.clone()
-                } else {
-                    let Ok(raw) = std::fs::read(path) else {
-                        return false;
-                    };
-                    let arc: FontBytes = Arc::new(raw);
-                    self.files.insert(path.clone(), arc.clone());
-                    arc
-                }
-            }
         };
         if Face::parse(data.as_ref().as_ref(), index).is_err() {
             return false;
+        }
+        if let Some(path) = path {
+            self.cache_font_file(&path, data.clone());
         }
         self.faces.insert(id, LoadedFace { data, index });
         true
     }
 
     fn face_supports(&mut self, id: ID, ch: char) -> bool {
-        if !self.load_face(id) {
-            return false;
+        if let Some(loaded) = self.faces.get(&id) {
+            return face_has_outline(loaded.data.as_ref().as_ref(), loaded.index, ch);
         }
-        let loaded = &self.faces[&id];
-        let Ok(face) = Face::parse(loaded.data.as_ref().as_ref(), loaded.index) else {
+        let Some(info) = self.db.face(id) else {
             return false;
         };
-        let Some(glyph) = face.glyph_index(ch) else {
+        if is_skipped_fallback_face(&info.post_script_name) {
+            return false;
+        }
+        let Some((data, index, path)) = self.load_face_data(id) else {
             return false;
         };
-        if glyph.0 == 0 {
+        if !face_has_outline(data.as_ref().as_ref(), index, ch) {
             return false;
         }
-        if ch.is_whitespace() {
-            return true;
+        if let Some(path) = path {
+            self.cache_font_file(&path, data.clone());
         }
-        let mut probe = NullOutline;
-        face.outline_glyph(glyph, &mut probe).is_some()
+        self.faces.insert(id, LoadedFace { data, index });
+        true
     }
 
     fn select(&mut self, ch: char, weight: u16, mono: bool) -> Option<ID> {
         if let Some(id) = self.selections.get(&(ch, weight, mono)) {
             return Some(*id);
         }
+        if is_non_outline_symbol(ch) || self.missing_codepoints.contains(&ch) {
+            return None;
+        }
         let primary = if ch.is_ascii() {
             if mono { &self.mono } else { &self.ui }
         } else {
             &self.cjk
         };
-        let mut candidates: Vec<ID> = self
-            .db
-            .query(&Query {
-                families: &[Family::Name(primary)],
+        let mut seen = HashSet::new();
+        let mut candidates: Vec<ID> = Vec::new();
+        let mut push_unique = |id: ID| {
+            if seen.insert(id) {
+                candidates.push(id);
+            }
+        };
+        for fam in [primary.as_str(), self.ui.as_str(), self.cjk.as_str()] {
+            if let Some(id) = self.db.query(&Query {
+                families: &[Family::Name(fam)],
                 weight: Weight(weight),
                 ..Query::default()
-            })
-            .into_iter()
-            .collect();
-        candidates.extend(self.db.query(&Query {
-            families: &[Family::Name(&self.ui)],
-            weight: Weight(weight),
-            ..Query::default()
-        }));
-        candidates.extend(self.db.query(&Query {
-            families: &[Family::Name(&self.cjk)],
-            weight: Weight(weight),
-            ..Query::default()
-        }));
+            }) {
+                push_unique(id);
+            }
+        }
         let fallback_id = candidates.first().copied();
         let mut selected = candidates
             .into_iter()
             .find(|id| self.face_supports(*id, ch));
-        if selected.is_none() && !self.missing_codepoints.contains(&ch) {
-            let others: Vec<ID> = self
-                .db
-                .faces()
-                .filter(|f| f.weight.0 == 400 && !f.post_script_name.contains("LastResort"))
-                .map(|f| f.id)
-                .collect();
+        if selected.is_none() {
+            let mut others: Vec<ID> = Vec::new();
+            for fam in FALLBACK_FAMILIES {
+                if others.len() >= MAX_FALLBACK_CANDIDATES {
+                    break;
+                }
+                if let Some(id) = self.db.query(&Query {
+                    families: &[Family::Name(fam)],
+                    weight: Weight(400),
+                    ..Query::default()
+                }) && seen.insert(id)
+                {
+                    let skip = self
+                        .db
+                        .face(id)
+                        .is_some_and(|f| is_skipped_fallback_face(&f.post_script_name));
+                    if !skip {
+                        others.push(id);
+                    }
+                }
+            }
             selected = others.into_iter().find(|id| self.face_supports(*id, ch));
             if selected.is_none() {
                 self.missing_codepoints.insert(ch);
@@ -518,6 +578,34 @@ impl Default for FontAtlas {
 }
 
 struct NullOutline;
+
+fn is_non_outline_symbol(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x200D | 0xFE0E..=0xFE0F | 0x1F000..=0x1FAFF | 0x1FC00..=0x1FFFD | 0xE0020..=0xE007F
+    )
+}
+
+fn is_skipped_fallback_face(post_script_name: &str) -> bool {
+    post_script_name.contains("LastResort") || post_script_name.contains("Emoji")
+}
+
+fn face_has_outline(data: &[u8], index: u32, ch: char) -> bool {
+    let Ok(face) = Face::parse(data, index) else {
+        return false;
+    };
+    let Some(glyph) = face.glyph_index(ch) else {
+        return false;
+    };
+    if glyph.0 == 0 {
+        return false;
+    }
+    if ch.is_whitespace() {
+        return true;
+    }
+    let mut probe = NullOutline;
+    face.outline_glyph(glyph, &mut probe).is_some()
+}
 
 impl OutlineBuilder for NullOutline {
     fn move_to(&mut self, _x: f32, _y: f32) {}

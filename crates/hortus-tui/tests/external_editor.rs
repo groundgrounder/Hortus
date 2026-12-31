@@ -369,6 +369,7 @@ mod unix_pty_external {
         let doc = std::env::var("HORTUS_EXT_TEST_DOC").unwrap();
         run_interactive(RunOptions {
             path: Path::new(&doc),
+            explicit_path: true,
             mode: Some(Mode::Edit),
             proto_arg: Some(ProtoArg::Ascii),
             lang: Some(Lang::En),

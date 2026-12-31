@@ -109,6 +109,12 @@ pub(super) fn render_settings_dialog(
 ) {
     let palette = &ws.palette;
     let lang = ws.lang;
+    if area.height <= 6
+        && let Some(field) = ws.settings.editing_field
+    {
+        super::settings_compact::render_settings_compact_edit(buf, area, ws, field, overlay);
+        return;
+    }
     let desired_h = match ws.settings.tab {
         SettingsTab::Appearance => 16u16,
         SettingsTab::Agent => 17u16,

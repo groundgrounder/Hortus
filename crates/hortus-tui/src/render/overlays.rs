@@ -28,10 +28,23 @@ pub(super) fn render_quick_open(
 ) {
     let palette = &ws.palette;
     let lang = ws.lang;
-    let w = area.width.saturating_sub(6).clamp(1, 64).min(area.width);
-    let h = area.height.saturating_sub(6).clamp(1, 16).min(area.height);
+    let compact = area.height <= 6;
+    let w = if compact {
+        area.width.saturating_sub(2).clamp(16, 64).min(area.width)
+    } else {
+        area.width.saturating_sub(6).clamp(1, 64).min(area.width)
+    };
+    let h = if compact {
+        area.height.saturating_sub(1).clamp(1, 16)
+    } else {
+        area.height.saturating_sub(6).clamp(1, 16).min(area.height)
+    };
     let x = area.x + area.width.saturating_sub(w) / 2;
-    let y = area.y + area.height.saturating_sub(h) / 4;
+    let y = if compact {
+        area.y
+    } else {
+        area.y + area.height.saturating_sub(h) / 4
+    };
     let rect = Rect::new(x, y, w, h);
     let bg = palette.mantle_bg_color();
     fill_rect(buf, rect, bg);
@@ -39,34 +52,53 @@ pub(super) fn render_quick_open(
     let muted = Style::default().fg(palette.ink_muted_color()).bg(bg);
     let primary = Style::default().fg(palette.ink_primary_color()).bg(bg);
     let accent = Style::default().fg(palette.accent_color()).bg(bg);
-    let right_lim = rect.right().saturating_sub(2).max(x);
+    let pad_x = if compact && rect.width < 24 { 1 } else { 2 };
+    let right_lim = rect.right().saturating_sub(pad_x).max(x.saturating_add(1));
 
-    overlay.quick_open_close_trigger = render_modal_header(
-        buf,
-        x + 2,
-        y + 1,
-        rect.width,
-        right_lim,
-        tr(lang, Key::QuickOpenTitle),
-        tr(lang, Key::CloseEscAction),
-        primary,
-        muted,
-    );
-
-    let prompt_y = y + 3;
+    let prompt_y = if compact {
+        if rect.height >= 3 {
+            overlay.quick_open_close_trigger = render_modal_header(
+                buf,
+                x + pad_x,
+                y,
+                rect.width,
+                right_lim,
+                tr(lang, Key::QuickOpenTitle),
+                tr(lang, Key::CloseEscAction),
+                primary,
+                muted,
+            );
+            y + 1
+        } else {
+            y
+        }
+    } else {
+        overlay.quick_open_close_trigger = render_modal_header(
+            buf,
+            x + pad_x,
+            y + 1,
+            rect.width,
+            right_lim,
+            tr(lang, Key::QuickOpenTitle),
+            tr(lang, Key::CloseEscAction),
+            primary,
+            muted,
+        );
+        y + 3
+    };
     if prompt_y >= rect.bottom() {
         return;
     }
-    put_str(
+    let input_x = put_str(
         buf,
-        x + 2,
+        x + pad_x,
         prompt_y,
         right_lim,
         "❯ ",
         accent.add_modifier(Modifier::BOLD),
-    );
-    let input_x = (x + 4).min(right_lim);
-    let input_w = right_lim.saturating_sub(input_x);
+    )
+    .min(right_lim.saturating_sub(1));
+    let input_w = right_lim.saturating_sub(input_x).max(1);
     overlay.cursor_screen = render_single_line_input(
         buf,
         SingleLineInputView {
@@ -84,11 +116,18 @@ pub(super) fn render_quick_open(
         },
     );
 
-    let list_y = prompt_y + 2;
+    let list_y = if compact { prompt_y + 1 } else { prompt_y + 2 };
     if list_y >= rect.bottom() {
         return;
     }
-    let max_rows = rect.bottom().saturating_sub(list_y + 1) as usize;
+    let max_rows = if compact {
+        rect.bottom().saturating_sub(list_y) as usize
+    } else {
+        rect.bottom().saturating_sub(list_y + 1) as usize
+    };
+    if max_rows == 0 {
+        return;
+    }
     if ws.quick_open.entries.is_empty() {
         put_str(
             buf,

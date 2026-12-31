@@ -506,6 +506,7 @@ mod unix_pty {
         let path = std::env::var("HORTUS_PTY_TEST_DOC").expect("doc path");
         run_interactive(RunOptions {
             path: Path::new(&path),
+            explicit_path: true,
             mode: Some(Mode::Edit),
             proto_arg: Some(ProtoArg::Kitty),
             lang: Some(Lang::En),

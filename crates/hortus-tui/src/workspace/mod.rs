@@ -5,10 +5,12 @@
 //! Multi-tab workspace state coordinating navigation, history snapshots, settings, and Agent pools.
 
 pub mod agent;
+mod focus;
 mod history;
 pub(crate) mod index;
 pub mod quick_open;
 pub mod settings;
+pub mod startup;
 mod tabs;
 mod types;
 
@@ -48,6 +50,7 @@ use hortus_history::HistoryStore;
 use hortus_links::KnowledgeIndex;
 use hortus_search::SearchIndex;
 use index::scan_folder_and_index_with_identity;
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -72,6 +75,7 @@ pub struct Workspace {
     pub search_hits: Vec<SearchHitItem>,
     pub search_index: SearchIndex,
     pub knowledge_index: KnowledgeIndex,
+    pub pending_index_files: VecDeque<String>,
     pub history_store: Option<HistoryStore>,
     pub history_session_id: Option<String>,
     pub history_note: Option<Key>,
@@ -114,6 +118,8 @@ pub struct Workspace {
     pub pending_ctrl_w: bool,
     pub pending_rail_g: bool,
     pub last_frame_width: u16,
+    pub last_frame_height: u16,
+    pub(crate) wide_overlay_cycle: bool,
     pub pending_raster_clear: bool,
     pub pending_clipboard_osc52: Option<String>,
 }
@@ -157,13 +163,20 @@ impl Workspace {
         env: WorkspaceEnv,
     ) -> io::Result<Self> {
         let abs = std::path::absolute(target)?;
-        let meta = fs::metadata(&abs)?;
-        let is_dir = meta.is_dir();
-        if !is_dir && !meta.is_file() {
-            return Err(io::Error::other(
-                "target path is neither a file nor a directory",
-            ));
-        }
+        let is_dir = match fs::symlink_metadata(&abs) {
+            Ok(_) => {
+                let meta = fs::metadata(&abs)?;
+                let dir = meta.is_dir();
+                if !dir && !meta.is_file() {
+                    return Err(io::Error::other(
+                        "target path is neither a file nor a directory",
+                    ));
+                }
+                dir
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
 
         let config_dir = env.dirs.as_ref().map(|d| d.config.clone());
         let mut data_dir = env
@@ -241,13 +254,21 @@ impl Workspace {
             tabs,
             search_index,
             knowledge_index,
+            pending_index_files,
             history_store,
             history_session_id,
             history_note,
             history_session_created_by_self,
         ) = if is_dir {
-            let (root, root_id, files, search_index, knowledge_index) =
-                scan_folder_and_index_with_identity(&abs, None)?;
+            let scan = scan_folder_and_index_with_identity(&abs, None)?;
+            let (root, root_id, files, search_index, knowledge_index, pending_index_files) = (
+                scan.root,
+                scan.root_id,
+                scan.files,
+                scan.search_index,
+                scan.knowledge_index,
+                scan.pending_index_files,
+            );
             let mut opened = None;
             let mut open_warning: Option<String> = None;
             for candidate in &files {
@@ -316,13 +337,14 @@ impl Workspace {
                 vec![tab],
                 search_index,
                 knowledge_index,
+                pending_index_files,
                 hs,
                 sid,
                 note,
                 created_by_self,
             )
         } else {
-            let session = DocSession::open_standalone(&abs, Some(default_mode))?;
+            let session = DocSession::open_standalone_or_new(target, Some(default_mode))?;
             let canonical_path = session
                 .standalone_path()
                 .map(Path::to_path_buf)
@@ -347,6 +369,7 @@ impl Workspace {
                 }],
                 SearchIndex::new(),
                 KnowledgeIndex::new(),
+                VecDeque::new(),
                 None,
                 None,
                 None,
@@ -372,6 +395,7 @@ impl Workspace {
             search_hits: Vec::new(),
             search_index,
             knowledge_index,
+            pending_index_files,
             history_store,
             history_session_id,
             history_note,
@@ -414,6 +438,8 @@ impl Workspace {
             pending_ctrl_w: false,
             pending_rail_g: false,
             last_frame_width: 140,
+            last_frame_height: 42,
+            wide_overlay_cycle: false,
             pending_raster_clear: false,
             pending_clipboard_osc52: None,
         };
@@ -499,93 +525,6 @@ impl Workspace {
             .collect()
     }
 
-    pub fn clamp_focus_for_width(&mut self, term_width: u16) {
-        if term_width < NARROW_WIDTH_BREAKPOINT {
-            if self.narrow_overlay_pane.is_none()
-                && matches!(self.focus, FocusPane::Left | FocusPane::Right)
-            {
-                self.focus = FocusPane::Center;
-                self.pending_ctrl_w = false;
-                self.pending_rail_g = false;
-            }
-        } else {
-            self.narrow_overlay_pane = None;
-            if (self.focus == FocusPane::Left && !self.left_rail_visible(term_width))
-                || (self.focus == FocusPane::Right && !self.right_rail_visible(term_width))
-            {
-                self.focus = FocusPane::Center;
-                self.pending_ctrl_w = false;
-                self.pending_rail_g = false;
-            }
-        }
-    }
-
-    pub fn left_rail_visible(&self, term_width: u16) -> bool {
-        self.is_folder()
-            && if term_width < NARROW_WIDTH_BREAKPOINT {
-                self.narrow_overlay_pane == Some(FocusPane::Left)
-            } else {
-                self.left_rail_manual.unwrap_or(true)
-            }
-    }
-
-    pub fn right_rail_visible(&self, term_width: u16) -> bool {
-        self.is_folder()
-            && if term_width < NARROW_WIDTH_BREAKPOINT {
-                self.narrow_overlay_pane == Some(FocusPane::Right)
-            } else {
-                self.right_rail_manual.unwrap_or(true)
-            }
-    }
-
-    pub fn toggle_left_rail(&mut self, term_width: u16) {
-        if !self.is_folder() {
-            return;
-        }
-        self.pending_ctrl_w = false;
-        self.pending_rail_g = false;
-        if term_width < NARROW_WIDTH_BREAKPOINT {
-            self.narrow_overlay_pane = if self.narrow_overlay_pane == Some(FocusPane::Left) {
-                self.focus = FocusPane::Center;
-                None
-            } else {
-                self.leave_vim_insert_and_seal_undo();
-                self.focus = FocusPane::Left;
-                Some(FocusPane::Left)
-            };
-        } else {
-            let cur = self.left_rail_manual.unwrap_or(true);
-            self.left_rail_manual = Some(!cur);
-            if cur && self.focus == FocusPane::Left {
-                self.focus = FocusPane::Center;
-            }
-        }
-    }
-
-    pub fn toggle_right_rail(&mut self, term_width: u16) {
-        if !self.is_folder() {
-            return;
-        }
-        self.pending_ctrl_w = false;
-        self.pending_rail_g = false;
-        if term_width < NARROW_WIDTH_BREAKPOINT {
-            self.narrow_overlay_pane = if self.narrow_overlay_pane == Some(FocusPane::Right) {
-                self.focus = FocusPane::Center;
-                None
-            } else {
-                self.leave_vim_insert_and_seal_undo();
-                self.focus = FocusPane::Right;
-                Some(FocusPane::Right)
-            };
-        } else {
-            let cur = self.right_rail_manual.unwrap_or(true);
-            self.right_rail_manual = Some(!cur);
-            if cur && self.focus == FocusPane::Right {
-                self.focus = FocusPane::Center;
-            }
-        }
-    }
-
     pub(crate) fn leave_vim_insert_and_seal_undo(&mut self) {
         if self.vim.mode == crate::app::vim::VimMode::Insert {
             let s = self.active_session_mut();
@@ -597,137 +536,6 @@ impl Workspace {
         self.vim.reset_to_normal();
         self.pending_ctrl_w = false;
         self.pending_rail_g = false;
-    }
-
-    pub fn step_focus_pane(&mut self, right: bool, term_width: u16) {
-        if !self.is_folder() {
-            return;
-        }
-        let target = match (self.focus, right) {
-            (FocusPane::Left, true) | (FocusPane::Right, false) => FocusPane::Center,
-            (FocusPane::Center, false) => FocusPane::Left,
-            (FocusPane::Center, true) => FocusPane::Right,
-            (FocusPane::Left, false) => FocusPane::Left,
-            (FocusPane::Right, true) => FocusPane::Right,
-        };
-        self.focus_direction_pane(target, term_width);
-    }
-
-    pub fn focus_direction_pane(&mut self, target: FocusPane, term_width: u16) {
-        if !self.is_folder() || target == FocusPane::Center {
-            if self.focus != FocusPane::Center {
-                self.leave_vim_insert_and_seal_undo();
-            } else {
-                self.pending_ctrl_w = false;
-                self.pending_rail_g = false;
-            }
-            self.focus = FocusPane::Center;
-            self.narrow_overlay_pane = None;
-            return;
-        }
-        self.leave_vim_insert_and_seal_undo();
-        match target {
-            FocusPane::Left => {
-                if term_width < NARROW_WIDTH_BREAKPOINT {
-                    self.narrow_overlay_pane = Some(FocusPane::Left);
-                } else if self.left_rail_manual == Some(false) {
-                    self.left_rail_manual = Some(true);
-                }
-                self.focus = FocusPane::Left;
-            }
-            FocusPane::Right => {
-                if term_width < NARROW_WIDTH_BREAKPOINT {
-                    self.narrow_overlay_pane = Some(FocusPane::Right);
-                } else if self.right_rail_manual == Some(false) {
-                    self.right_rail_manual = Some(true);
-                }
-                self.focus = FocusPane::Right;
-                if self.right_tab == RightTab::Changes {
-                    self.refresh_changes();
-                }
-            }
-            FocusPane::Center => {}
-        }
-    }
-
-    pub fn cycle_next_pane_expanding(&mut self, term_width: u16) {
-        if !self.is_folder() {
-            return;
-        }
-        let next = match self.focus {
-            FocusPane::Left => FocusPane::Center,
-            FocusPane::Center => FocusPane::Right,
-            FocusPane::Right => FocusPane::Left,
-        };
-        self.focus_direction_pane(next, term_width);
-    }
-
-    pub fn cycle_focus_visible(&mut self, term_width: u16, forward: bool) {
-        let mut panes = Vec::with_capacity(3);
-        if self.left_rail_visible(term_width) {
-            panes.push(FocusPane::Left);
-        }
-        panes.push(FocusPane::Center);
-        if self.right_rail_visible(term_width) {
-            panes.push(FocusPane::Right);
-        }
-        let cur_idx = panes.iter().position(|&p| p == self.focus).unwrap_or(0);
-        let next_idx = if forward {
-            (cur_idx + 1) % panes.len()
-        } else {
-            (cur_idx + panes.len() - 1) % panes.len()
-        };
-        let next = panes[next_idx];
-        self.pending_ctrl_w = false;
-        self.pending_rail_g = false;
-        if next != self.focus {
-            self.leave_vim_insert_and_seal_undo();
-            self.focus = next;
-            if next == FocusPane::Center {
-                self.narrow_overlay_pane = None;
-            }
-            if next == FocusPane::Right && self.right_tab == RightTab::Changes {
-                self.refresh_changes();
-            }
-        } else if next == FocusPane::Center {
-            self.narrow_overlay_pane = None;
-        }
-    }
-
-    pub fn select_left_tab(&mut self, tab: LeftTab, term_width: u16) {
-        if !self.is_folder() {
-            return;
-        }
-        self.leave_vim_insert_and_seal_undo();
-        self.left_tab = tab;
-        self.left_selected = 0;
-        self.focus = FocusPane::Left;
-        if term_width < NARROW_WIDTH_BREAKPOINT {
-            self.narrow_overlay_pane = Some(FocusPane::Left);
-        } else if self.left_rail_manual == Some(false) {
-            self.left_rail_manual = Some(true);
-        }
-        if tab == LeftTab::Search {
-            self.update_search_hits();
-        }
-    }
-
-    pub fn select_right_tab(&mut self, tab: RightTab, term_width: u16) {
-        if !self.is_folder() {
-            return;
-        }
-        self.leave_vim_insert_and_seal_undo();
-        self.right_tab = tab;
-        self.right_selected = 0;
-        self.focus = FocusPane::Right;
-        if term_width < NARROW_WIDTH_BREAKPOINT {
-            self.narrow_overlay_pane = Some(FocusPane::Right);
-        } else if self.right_rail_manual == Some(false) {
-            self.right_rail_manual = Some(true);
-        }
-        if tab == RightTab::Changes {
-            self.refresh_changes();
-        }
     }
 
     pub fn default_note_mode(&self) -> Mode {

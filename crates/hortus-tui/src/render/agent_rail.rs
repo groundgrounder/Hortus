@@ -55,7 +55,99 @@ pub(super) fn render_agent_rail(
     let pad_x = rect.x.saturating_add(1);
     let right_lim = rect.right().saturating_sub(1);
     let inner_w = right_lim.saturating_sub(pad_x) as usize;
-    if inner_w < 8 || body_y >= rect.bottom() {
+    if inner_w < 4 || body_y >= rect.bottom() {
+        return;
+    }
+
+    let avail_h = rect.bottom().saturating_sub(body_y);
+    if avail_h <= 3 {
+        let prompt_y = if avail_h >= 2 {
+            rect.bottom().saturating_sub(2)
+        } else {
+            body_y
+        };
+        if avail_h >= 3 {
+            if let Some(picker) = agent.picker {
+                render_inline_picker(
+                    buf, pad_x, body_y, right_lim, 1, picker, agent, lang, palette, overlay,
+                );
+            } else if let Some(approval) = agent.pending_approval.as_ref() {
+                let title = truncate_with_ellipsis(&approval.title, inner_w);
+                put_str(
+                    buf,
+                    pad_x,
+                    body_y,
+                    right_lim,
+                    &title,
+                    primary.add_modifier(Modifier::BOLD),
+                );
+            } else {
+                let lines = build_timeline_lines(agent, inner_w, lang);
+                if let Some(last) = lines.last() {
+                    let text = match last {
+                        TimelineLine::Role { text, .. }
+                        | TimelineLine::ThoughtHeader { text, .. }
+                        | TimelineLine::ThoughtBody { text }
+                        | TimelineLine::Body { text }
+                        | TimelineLine::Trace { text }
+                        | TimelineLine::Notice { text }
+                        | TimelineLine::OpenSettingsAction { text } => text.as_str(),
+                        TimelineLine::Blank => "",
+                    };
+                    if !text.is_empty() {
+                        put_str(buf, pad_x, body_y, right_lim, text, secondary);
+                    }
+                }
+            }
+        }
+        let prompt_st = if focused && !modal_open {
+            accent.add_modifier(Modifier::BOLD)
+        } else {
+            muted
+        };
+        let gx = put_str(buf, pad_x, prompt_y, right_lim, "❯ ", prompt_st)
+            .min(right_lim.saturating_sub(1));
+        let avail_cols = right_lim.saturating_sub(gx).max(1);
+        if let Some(cursor) = render_single_line_input(
+            buf,
+            SingleLineInputView {
+                x: gx,
+                y: prompt_y,
+                width: avail_cols,
+                input: &agent.draft,
+                placeholder: tr(lang, Key::AgentPromptPlaceholder),
+                masked: false,
+                show_cursor: focused && !modal_open,
+                text_style: primary,
+                placeholder_style: muted,
+                rule_color: None,
+                bg,
+            },
+        ) {
+            overlay.cursor_screen = Some(cursor);
+        }
+        overlay.agent_input_rect = Some(Rect::new(
+            pad_x,
+            prompt_y,
+            right_lim.saturating_sub(pad_x),
+            1,
+        ));
+        if avail_h >= 2 {
+            let meta_y = rect.bottom().saturating_sub(1);
+            let perm_lbl = tr(lang, permission_label_key(agent.permission_mode));
+            let perm_w = display_width(perm_lbl) as u16;
+            let perm_x = right_lim.saturating_sub(perm_w);
+            put_str(buf, perm_x, meta_y, right_lim, perm_lbl, secondary);
+            overlay.agent_perm_trigger = Some(Rect::new(perm_x, meta_y, perm_w, 1));
+            let left_lim = perm_x.saturating_sub(1);
+            let model_budget = left_lim.saturating_sub(pad_x + 2) as usize;
+            let model_short =
+                truncate_with_ellipsis(&agent.current_model_short(), model_budget.max(4));
+            let model_lbl = format!("{model_short} ▾");
+            let mx_end = put_str(buf, pad_x, meta_y, left_lim, &model_lbl, secondary);
+            overlay.agent_model_trigger =
+                Some(Rect::new(pad_x, meta_y, mx_end.saturating_sub(pad_x), 1));
+        }
         return;
     }
 

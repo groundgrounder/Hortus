@@ -9,11 +9,11 @@ use crate::doc::staging::{
     DirIdentity, choose_same_volume_staging, read_document, read_file_nofollow_bounded,
     verify_folder_note_path,
 };
-use crate::doc::{Mode, SaveError, SessionScope};
+use crate::doc::{Mode, SaveError, SessionScope, SourcePos, WrapAffinity};
 use hortus_document::code_syntax::label_for_extension;
 use hortus_document::{Document, DocumentKind};
 use hortus_vault::note::{DiskVersion, Format, atomic_replace, atomic_replace_standalone};
-use hortus_vault::{FileKind, PLAIN_TEXT_MAX_BYTES, file_kind};
+use hortus_vault::{FileKind, PLAIN_TEXT_MAX_BYTES, file_kind, standalone_file_kind};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,114 @@ fn kind_and_lang(rel_path: &str) -> (DocumentKind, Option<String>) {
     (kind, lang)
 }
 
+fn file_has_trailing_separator(path: &Path) -> bool {
+    let raw = path.as_os_str().as_encoded_bytes();
+    matches!(raw.last(), Some(b'/')) || (cfg!(windows) && matches!(raw.last(), Some(b'\\')))
+}
+
+fn is_os_root_symlink_alias(path: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+}
+
 impl DocSession {
+    /// Opens an existing standalone file or creates an unsaved buffer bound to a valid new path.
+    pub(crate) fn open_standalone_or_new(
+        file: &Path,
+        explicit_mode: Option<Mode>,
+    ) -> io::Result<Self> {
+        let abs = std::path::absolute(file)?;
+        match fs::symlink_metadata(&abs) {
+            Ok(_) => return Self::open_standalone(file, explicit_mode),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        if file_has_trailing_separator(file) {
+            return Err(io::Error::other("document.not_file"));
+        }
+        let Some(raw_name) = abs.file_name() else {
+            return Err(io::Error::other("document.invalid_name"));
+        };
+        let Some(name_str) = raw_name.to_str() else {
+            return Err(io::Error::other("document.invalid_name"));
+        };
+        if name_str.is_empty()
+            || name_str == "."
+            || name_str == ".."
+            || name_str.chars().any(char::is_control)
+        {
+            return Err(io::Error::other("document.invalid_name"));
+        }
+        let kind = match standalone_file_kind(&abs) {
+            Some(FileKind::Markdown) => DocumentKind::Markdown,
+            Some(FileKind::Mermaid) => DocumentKind::Mermaid,
+            Some(FileKind::PlainText) => DocumentKind::PlainText,
+            None => return Err(io::Error::other("document.unsupported_file")),
+        };
+        let Some(parent) = abs.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Err(io::Error::other("note.missing_parent"));
+        };
+        let parent_meta = fs::symlink_metadata(parent)?;
+        if parent_meta.file_type().is_symlink() && !is_os_root_symlink_alias(parent) {
+            return Err(io::Error::other("note.symlink"));
+        }
+        if !fs::metadata(parent)?.is_dir() {
+            return Err(io::Error::other("note.missing_parent"));
+        }
+        let canonical_parent = fs::canonicalize(parent)?;
+        let canonical_path = canonical_parent.join(raw_name);
+        match fs::symlink_metadata(&canonical_path) {
+            Ok(_) => return Err(io::Error::other("note.already_exists")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let syntax_lang = if kind == DocumentKind::PlainText {
+            Path::new(name_str)
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(label_for_extension)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let display_name = name_str.to_owned();
+        let mode = explicit_mode.unwrap_or(Mode::Edit);
+        let mut session = Self {
+            open_path: Some(canonical_path.clone()),
+            scope: SessionScope::Standalone {
+                canonical_path,
+                display_path: abs,
+            },
+            doc: Document::new(""),
+            format: Format::default(),
+            baseline: None,
+            dirty: false,
+            mode,
+            cursor: SourcePos::default(),
+            cursor_affinity: WrapAffinity::Downstream,
+            preferred_col: None,
+            scroll_row: 0,
+            free_scroll: false,
+            pending_scroll_to_cursor: false,
+            collapsed_drawer: None,
+            expanded_drawer: None,
+            active_table_cell: None,
+            pending_table_space: None,
+            last_viewport_rows: 0,
+            last_scroll_row: 0,
+            last_scroll_anchor_line: 0,
+            last_cursor_in_viewport: true,
+            display_name,
+            kind,
+            syntax_lang,
+            undo: crate::doc::undo::UndoStack::default(),
+            cache: std::cell::RefCell::new(None),
+        };
+        let _ = session.ensure_parsed_mut();
+        session.cursor = SourcePos::default();
+        session.cursor_affinity = WrapAffinity::Downstream;
+        Ok(session)
+    }
+
     /// Creates an empty folder session pinned to an already-verified vault root identity.
     pub(crate) fn empty_folder_with_identity(
         root: PathBuf,

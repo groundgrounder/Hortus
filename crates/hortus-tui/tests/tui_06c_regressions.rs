@@ -875,7 +875,11 @@ fn quoted_fence_depth_nested_list_table_soft_wrap_br_nav_and_inline_edges() {
 
     // 3. CJK soft-wrapped table cell `Up` never loops.
     let cjk_t = tmp.path().join("cjk_t.md");
-    fs::write(&cjk_t, "| abc界xy | x |\n| --- | --- |\n| 1 | 2 |\n").unwrap();
+    fs::write(
+        &cjk_t,
+        "| abcdefghijklmn界xy | x |\n| --- | --- |\n| 1 | 2 |\n",
+    )
+    .unwrap();
     let mut ht = WorkspaceHarness::new(
         open_ws(
             &cjk_t,
@@ -884,13 +888,13 @@ fn quoted_fence_depth_nested_list_table_soft_wrap_br_nav_and_inline_edges() {
             Some(Keymap::Default),
             Some(Lang::En),
         ),
-        9,
+        20,
         24,
     );
     ht.ws.active_session_mut().active_table_cell = Some((0, 0, 0));
     ht.ws.active_session_mut().cursor = SourcePos {
         line: 0,
-        byte_col: 9,
+        byte_col: 19,
     };
     ht.frame();
     let v_before = ht.layout().cursor_visual_pos(

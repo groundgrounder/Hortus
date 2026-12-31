@@ -103,12 +103,15 @@ impl WorkspaceHarness {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.cols = cols;
         self.rows = rows;
+        self.ws.last_frame_width = cols;
+        self.ws.last_frame_height = rows;
         self.ws.clamp_focus_for_width(cols);
         self.terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
     }
 
     pub fn frame(&mut self) {
         self.ws.last_frame_width = self.cols;
+        self.ws.last_frame_height = self.rows;
         self.ws.clamp_focus_for_width(self.cols);
         let area = Rect::new(0, 0, self.cols, self.rows);
         let geom = workspace_geometry(area, &self.ws);

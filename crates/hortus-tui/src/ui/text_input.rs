@@ -95,7 +95,7 @@ impl SingleLineInput {
     }
 
     pub fn insert_char(&mut self, ch: char) -> bool {
-        if ch.is_control() {
+        if is_c0_or_c1_control(ch) || is_private_use(ch) {
             return false;
         }
         let mut buf = [0u8; 4];
@@ -293,8 +293,38 @@ pub(crate) fn render_single_line_input(
     cursor
 }
 
+/// Returns `true` for C0/C1 control characters (`U+0000..=U+001F`, `U+007F..=U+009F`).
+pub fn is_c0_or_c1_control(ch: char) -> bool {
+    ch.is_control()
+}
+
+/// Returns `true` for Unicode Private Use Area codepoints (BMP, Plane 15, and Plane 16).
+pub fn is_private_use(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
+}
+
 pub fn sanitize_single_line(raw: &str) -> String {
-    raw.chars().filter(|ch| !ch.is_control()).collect()
+    raw.chars()
+        .filter(|&ch| !is_c0_or_c1_control(ch) && !is_private_use(ch))
+        .collect()
+}
+
+/// Normalizes CRLF/CR to LF, keeps `\n` and `\t`, and strips C0/C1 controls and PUA codepoints.
+pub fn sanitize_doc_text(raw: &str) -> String {
+    let normalized = if raw.contains('\r') {
+        std::borrow::Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    normalized
+        .chars()
+        .filter(|&ch| {
+            matches!(ch, '\n' | '\t') || (!is_c0_or_c1_control(ch) && !is_private_use(ch))
+        })
+        .collect()
 }
 
 #[cfg(test)]

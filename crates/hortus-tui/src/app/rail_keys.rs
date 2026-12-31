@@ -26,6 +26,7 @@ pub(crate) fn activate_left_rail_item(ws: &mut Workspace, idx: usize) {
             }
         }
         LeftTab::Tags => {
+            ws.flush_pending_index();
             if let Some(tag) = ws.tags().get(idx) {
                 let t = tag.tag.clone();
                 ws.toggle_tag_filter(&t);
@@ -56,6 +57,7 @@ pub(crate) fn activate_right_rail_item(ws: &mut Workspace, idx: usize, from_keyb
             }
         }
         RightTab::Backlinks => {
+            ws.flush_pending_index();
             if let Some(item) = ws.backlinks().get(idx).cloned() {
                 let _ = ws.open_note_tab(&item.source, Some(item.line));
             }
@@ -86,18 +88,24 @@ fn cycle_right_tab(ws: &mut Workspace, term_width: u16, forward: bool) {
     ws.select_right_tab(next, term_width);
 }
 
-fn left_list_len(ws: &Workspace) -> usize {
+fn left_list_len(ws: &mut Workspace) -> usize {
     match ws.left_tab {
         LeftTab::Files => ws.filtered_files().len(),
         LeftTab::Search => ws.search_hits.len(),
-        LeftTab::Tags => ws.tags().len(),
+        LeftTab::Tags => {
+            ws.flush_pending_index();
+            ws.tags().len()
+        }
     }
 }
 
-fn right_list_len(ws: &Workspace) -> usize {
+fn right_list_len(ws: &mut Workspace) -> usize {
     match ws.right_tab {
         RightTab::Outline => ws.outline_items().len(),
-        RightTab::Backlinks => ws.backlinks().len(),
+        RightTab::Backlinks => {
+            ws.flush_pending_index();
+            ws.backlinks().len()
+        }
         RightTab::Changes => ws.changes.len(),
         RightTab::Agent => 0,
     }
@@ -125,8 +133,8 @@ pub(super) fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace, term_width
             ws.pending_rail_g = false;
             if key.code == KeyCode::Char('g') && !shortcut {
                 ws.left_selected = 0;
-                return;
             }
+            return;
         }
         if !shortcut {
             match key.code {
@@ -156,6 +164,7 @@ pub(super) fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace, term_width
                     return;
                 }
                 KeyCode::Char('i') => {
+                    ws.wide_overlay_cycle = false;
                     ws.focus = FocusPane::Center;
                     ws.narrow_overlay_pane = None;
                     return;
@@ -175,6 +184,7 @@ pub(super) fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace, term_width
         }
         KeyCode::Esc => {
             ws.pending_rail_g = false;
+            ws.wide_overlay_cycle = false;
             ws.focus = FocusPane::Center;
             ws.narrow_overlay_pane = None;
         }
@@ -215,8 +225,8 @@ pub(super) fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace, term_widt
         ws.pending_rail_g = false;
         if key.code == KeyCode::Char('g') && !shortcut {
             ws.right_selected = 0;
-            return;
         }
+        return;
     }
 
     if !shortcut {
@@ -258,6 +268,7 @@ pub(super) fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace, term_widt
     match key.code {
         KeyCode::Esc => {
             ws.pending_rail_g = false;
+            ws.wide_overlay_cycle = false;
             ws.focus = FocusPane::Center;
             ws.narrow_overlay_pane = None;
         }
@@ -283,11 +294,31 @@ fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace, term_width: u16) {
         ws.agent.toggle_latest_thought();
         return;
     }
+    if let Some(picker) = ws.agent.picker
+        && !ctrl
+        && !alt
+        && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+    {
+        let len = match picker {
+            AgentPicker::Model => ws.agent.model_options.len(),
+            AgentPicker::Effort => EffortLevel::ALL.len(),
+            AgentPicker::Slash => ws.agent.filtered_slash_commands().len(),
+        };
+        if len > 0 {
+            let forward = key.code == KeyCode::Tab && !shift;
+            ws.agent.picker_selected = if forward {
+                (ws.agent.picker_selected + 1) % len
+            } else {
+                (ws.agent.picker_selected + len - 1) % len
+            };
+        }
+        return;
+    }
     if key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && shift) {
         ws.cycle_agent_effort();
         return;
     }
-    if key.code == KeyCode::Tab && !ctrl && !alt && !shift && ws.agent.picker.is_none() {
+    if key.code == KeyCode::Tab && !ctrl && !alt && !shift {
         ws.select_right_tab(RightTab::Outline, term_width);
         return;
     }
@@ -297,6 +328,7 @@ fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace, term_width: u16) {
             if ws.agent.picker.is_some() {
                 ws.agent.picker = None;
             } else {
+                ws.wide_overlay_cycle = false;
                 ws.focus = FocusPane::Center;
                 ws.narrow_overlay_pane = None;
             }
@@ -366,7 +398,14 @@ fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace, term_width: u16) {
             } else if !ws.agent.draft.as_str().trim().is_empty() {
                 let draft = ws.agent.draft.as_str().to_owned();
                 ws.send_agent_message(draft);
-            } else if let Some(approval) = ws.agent.pending_approval.as_ref() {
+            } else if !ctrl
+                && !alt
+                && !shift
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META)
+                && let Some(approval) = ws.agent.pending_approval.as_ref()
+            {
                 let decision = match approval.selected {
                     0 => ApprovalDecision::AllowOnce,
                     1 => ApprovalDecision::AllowAlways,

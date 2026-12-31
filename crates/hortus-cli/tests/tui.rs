@@ -828,3 +828,303 @@ fn tui_dump_frame_blocks_hardlink_overwrite_and_multihop_dangling_symlinks() {
     assert!(!res_dir.status.success(), "dangling dir symlink must fail");
     assert!(!vault.join("missing_sub").exists());
 }
+
+#[test]
+fn tui_non_tty_exits_nonzero_with_zero_stdout_bytes() {
+    use std::process::Stdio;
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let tmp = tempfile::tempdir().unwrap();
+    let note = tmp.path().join("demo.md");
+    fs::write(&note, "# Hello\n").unwrap();
+
+    let out = Command::new(bin)
+        .args(["tui", note.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "non-TTY tui must exit non-zero");
+    assert!(
+        out.stdout.is_empty(),
+        "non-TTY tui wrote {} bytes to stdout: {:?}",
+        out.stdout.len(),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("interactive terminal"),
+        "unexpected stderr: {err}"
+    );
+}
+
+#[cfg(unix)]
+fn run_pty_script(script: &str, envs: &[(&str, &str)], cwd: &std::path::Path) -> (i32, Vec<u8>) {
+    let out = Command::new("python3")
+        .args(["-B", "-c", script])
+        .current_dir(cwd)
+        .envs(envs.iter().copied())
+        .output()
+        .expect("python3 pty harness");
+    let stdout = out.stdout;
+    assert!(
+        out.status.success(),
+        "python pty harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // First line is exit code integer, remaining bytes are raw PTY stream.
+    let nl = stdout.iter().position(|&b| b == b'\n').unwrap();
+    let code: i32 = std::str::from_utf8(&stdout[..nl]).unwrap().parse().unwrap();
+    (code, stdout[nl + 1..].to_vec())
+}
+
+#[cfg(unix)]
+#[test]
+fn tui_pty_home_guard_fallback_new_file_and_paste_sanitization() {
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("home");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("cache");
+    let notes_dir = tmp.path().join("notes");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&notes_dir).unwrap();
+    fs::write(notes_dir.join("fallback_marker.md"), "# Fallback Ready\n").unwrap();
+
+    let base_envs = [
+        ("HOME", fake_home.to_str().unwrap()),
+        ("HORTUS_CONFIG_DIR", cfg_dir.to_str().unwrap()),
+        ("HORTUS_DATA_DIR", data_dir.to_str().unwrap()),
+        ("HORTUS_CACHE_DIR", cache_dir.to_str().unwrap()),
+        ("TERM", "xterm-256color"),
+    ];
+
+    // 1. Simulated HOME with no session.toml rejects immediately (no alt-screen, < 50 ms over --help baseline) inside a real PTY.
+    let pty_reject_script = format!(
+        r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+t_help = time.monotonic()
+subprocess.run([{bin:?}, "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+help_ms = (time.monotonic() - t_help) * 1000.0
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+t0 = time.monotonic()
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    os.dup2(slave, 0); os.dup2(slave, 1); os.dup2(slave, 2)
+    os.close(master); os.close(slave)
+    os.execv({bin:?}, [{bin:?}, "tui", "--proto", "ascii"])
+os.close(slave)
+chunks = []
+rc = None
+deadline = t0 + 3.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        rc = os.waitstatus_to_exitcode(st)
+        break
+else:
+    os.kill(pid, 9); os.waitpid(pid, 0); rc = -9
+if rc is None:
+    _, st = os.waitpid(pid, 0)
+    rc = os.waitstatus_to_exitcode(st)
+os.close(master)
+elapsed_ms = (time.monotonic() - t0) * 1000.0
+sys.stdout.buffer.write(f"{{rc}}\n".encode())
+sys.stdout.buffer.write(f"MS={{elapsed_ms:.2f}} HELP={{help_ms:.2f}}\n".encode())
+sys.stdout.buffer.write(b"".join(chunks))
+"#
+    );
+    let (rc, raw) = run_pty_script(&pty_reject_script, &base_envs, &fake_home);
+    assert_ne!(rc, 0, "HOME without session.toml must refuse to open");
+    let raw_str = String::from_utf8_lossy(&raw);
+    let header = raw_str.lines().next().unwrap();
+    let mut parts = header.split_whitespace();
+    let ms: f64 = parts
+        .next()
+        .unwrap()
+        .strip_prefix("MS=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let help_ms: f64 = parts
+        .next()
+        .unwrap()
+        .strip_prefix("HELP=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    eprintln!("PTY HOME rejection elapsed: {ms:.2} ms (help baseline: {help_ms:.2} ms)");
+    assert!(
+        ms < help_ms + 50.0,
+        "PTY HOME rejection took {ms:.2} ms (help={help_ms:.2} ms): {raw_str}"
+    );
+    assert!(
+        !raw_str.contains("\x1b[?1049h"),
+        "HOME rejection must not enter alt screen: {raw_str}"
+    );
+    assert!(
+        raw_str.contains("refusing to open"),
+        "expected refusal guidance: {raw_str}"
+    );
+
+    // 2. With session.toml last_vault, launching from HOME opens that folder cleanly.
+    let session_toml = format!(
+        "last_vault = {:?}\nrecent = []\n",
+        notes_dir.to_string_lossy()
+    );
+    fs::write(cache_dir.join("session.toml"), session_toml).unwrap();
+    let pty_fallback_script = format!(
+        r#"
+import fcntl, os, pty, select, struct, sys, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    os.dup2(slave, 0); os.dup2(slave, 1); os.dup2(slave, 2)
+    os.close(master); os.close(slave)
+    os.execv({bin:?}, [{bin:?}, "tui", "--proto", "ascii", "--lang", "en"])
+os.close(slave)
+chunks = []
+sent_quit = False
+deadline = time.monotonic() + 5.0
+rc = None
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+        buf = b"".join(chunks)
+        if not sent_quit and b"Fallback Ready" in buf:
+            os.write(master, b"\x11")
+            sent_quit = True
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        rc = os.waitstatus_to_exitcode(st)
+        break
+else:
+    os.kill(pid, 9); os.waitpid(pid, 0); rc = -9
+if rc is None:
+    _, st = os.waitpid(pid, 0)
+    rc = os.waitstatus_to_exitcode(st)
+os.close(master)
+sys.stdout.buffer.write(f"{{rc}}\n".encode())
+sys.stdout.buffer.write(b"".join(chunks))
+"#
+    );
+    let (rc2, raw2) = run_pty_script(&pty_fallback_script, &base_envs, &fake_home);
+    assert_eq!(rc2, 0, "fallback launch must exit 0");
+    let text2 = String::from_utf8_lossy(&raw2);
+    assert!(
+        text2.contains("Fallback Ready"),
+        "fallback note not rendered"
+    );
+    assert!(
+        text2.contains("Opened last note folder"),
+        "missing fallback toast"
+    );
+
+    // 3. New non-existent file opens, accepts sanitized bracketed paste, saves, and leaks zero raw controls/PUA.
+    let new_note = tmp.path().join("new_note.md");
+    assert!(!new_note.exists());
+    let pty_new_paste_script = format!(
+        r#"
+import fcntl, os, pty, select, struct, sys, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    os.dup2(slave, 0); os.dup2(slave, 1); os.dup2(slave, 2)
+    os.close(master); os.close(slave)
+    os.execv({bin:?}, [{bin:?}, "tui", {note:?}, "--proto", "ascii", "--lang", "en"])
+os.close(slave)
+chunks = []
+stage = 0
+stage_at = 0.0
+deadline = time.monotonic() + 6.0
+rc = None
+paste_start = 0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    joined = b"".join(chunks)
+    if stage == 0 and b"new_note.md" in joined:
+        paste_start = len(joined)
+        payload = b"\x1b[200~PASTE_A\x01\x03\x17\x1b[31m\xf4\x8e\xbb\xae\xee\x80\x80PASTE_B\x1b[201~"
+        os.write(master, payload)
+        stage = 1
+        stage_at = time.monotonic()
+    elif stage == 1 and (b"PASTE_B" in joined[paste_start:] or time.monotonic() - stage_at > 1.0):
+        os.write(master, b"\x13")  # Ctrl+S
+        stage = 2
+        stage_at = time.monotonic()
+    elif stage == 2 and (b"Saved" in joined[paste_start:] or time.monotonic() - stage_at > 1.0):
+        os.write(master, b"\x11")  # Ctrl+Q
+        stage = 3
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        rc = os.waitstatus_to_exitcode(st)
+        break
+else:
+    os.kill(pid, 9); os.waitpid(pid, 0); rc = -9
+if rc is None:
+    _, st = os.waitpid(pid, 0)
+    rc = os.waitstatus_to_exitcode(st)
+os.close(master)
+after_paste = b"".join(chunks)[paste_start:]
+sys.stdout.buffer.write(f"{{rc}}\n".encode())
+sys.stdout.buffer.write(after_paste)
+"#,
+        note = new_note.to_str().unwrap()
+    );
+    let (rc3, after_paste) = run_pty_script(&pty_new_paste_script, &base_envs, tmp.path());
+    assert_eq!(rc3, 0, "new file PTY session must exit 0");
+    assert!(new_note.exists(), "new_note.md must be created on Ctrl+S");
+    assert_eq!(fs::read_to_string(&new_note).unwrap(), "PASTE_A[31mPASTE_B");
+    for forbidden_bytes in [
+        &b"\x01"[..],
+        &b"\x03"[..],
+        &b"\x17"[..],
+        &b"\x1b[31m"[..],
+        "\u{10EEEE}".as_bytes(),
+        "\u{E000}".as_bytes(),
+    ] {
+        assert!(
+            !after_paste
+                .windows(forbidden_bytes.len())
+                .any(|w| w == forbidden_bytes),
+            "PTY output leaked {forbidden_bytes:?}"
+        );
+    }
+}

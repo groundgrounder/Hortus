@@ -15,8 +15,12 @@ use hortus_vault::note::Format;
 use hortus_vault::{
     FileKind, PLAIN_TEXT_SEARCH_MAX_BYTES, Vault, compare_names, file_kind, is_knowledge_note,
 };
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
+
+pub(crate) const SYNC_INDEX_LIMIT: usize = 512;
+pub(crate) const INDEX_IDLE_CHUNK: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct SearchHitItem {
@@ -55,6 +59,8 @@ impl Workspace {
             self.left_selected = 0;
             return;
         }
+        self.flush_pending_index();
+        let q = self.search_query.as_str().trim();
         let mut hits = Vec::new();
         for res in self.search_index.search(q, 2) {
             let full_text = self.search_index.text(&res.path).unwrap_or("");
@@ -99,13 +105,59 @@ impl Workspace {
         self.left_selected = 0;
     }
 
+    pub fn index_next_batch(&mut self, max_files: usize) -> usize {
+        if max_files == 0 || self.pending_index_files.is_empty() {
+            return 0;
+        }
+        let (Some(root), root_id) = (
+            self.folder_root().map(Path::to_path_buf),
+            self.folder_root_id(),
+        ) else {
+            self.pending_index_files.clear();
+            return 0;
+        };
+        let mut processed = 0usize;
+        while processed < max_files {
+            let Some(rel) = self.pending_index_files.pop_front() else {
+                break;
+            };
+            if crate::doc::staging::verify_vault_root(&root, root_id).is_err() {
+                self.pending_index_files.clear();
+                break;
+            }
+            if let Ok(full) = hortus_vault::note::note_path(&root, &rel)
+                && let Ok(bytes) = crate::doc::staging::read_file_nofollow_bounded_limit(
+                    &full,
+                    PLAIN_TEXT_SEARCH_MAX_BYTES,
+                )
+            {
+                let (_, text, _) = Format::decode(&bytes);
+                upsert_indexes(
+                    &mut self.search_index,
+                    &mut self.knowledge_index,
+                    &rel,
+                    &text,
+                );
+            }
+            processed += 1;
+        }
+        processed
+    }
+
+    pub fn flush_pending_index(&mut self) {
+        let remaining = self.pending_index_files.len();
+        if remaining > 0 {
+            self.index_next_batch(remaining);
+        }
+    }
+
     pub(crate) fn rescan_folder_after_disk_change(&mut self) -> Option<PathBuf> {
         let (root, root_id) = match &self.scope {
             WorkspaceScope::Folder { root, root_id, .. } => (root.clone(), *root_id),
             WorkspaceScope::Standalone { .. } => return None,
         };
-        let (scanned_root, scanned_id, files, search_index, knowledge_index) =
-            scan_folder_and_index_with_identity(&root, Some(root_id)).ok()?;
+        let scan = scan_folder_and_index_with_identity(&root, Some(root_id)).ok()?;
+        let scanned_root = scan.root;
         if let WorkspaceScope::Folder {
             root: scope_root,
             root_id: scope_root_id,
@@ -113,11 +165,15 @@ impl Workspace {
         } = &mut self.scope
         {
             *scope_root = scanned_root.clone();
-            *scope_root_id = scanned_id;
-            *scope_files = files;
+            *scope_root_id = scan.root_id;
+            *scope_files = scan.files;
         }
-        self.search_index = search_index;
-        self.knowledge_index = knowledge_index;
+        self.search_index = scan.search_index;
+        self.knowledge_index = scan.knowledge_index;
+        self.pending_index_files = scan.pending_index_files;
+        if self.left_tab == LeftTab::Tags {
+            self.flush_pending_index();
+        }
         self.update_search_hits();
         let visible_len = match self.left_tab {
             LeftTab::Files => self.filtered_files().len(),
@@ -167,6 +223,7 @@ impl Workspace {
         if !self.is_folder() {
             return false;
         }
+        self.flush_pending_index();
         let TabKind::VaultNote { rel_path } = &self.active_tab_ref().kind else {
             return false;
         };
@@ -214,16 +271,19 @@ impl Workspace {
     }
 }
 
+pub(crate) struct FolderScanResult {
+    pub root: PathBuf,
+    pub root_id: DirIdentity,
+    pub files: Vec<String>,
+    pub search_index: SearchIndex,
+    pub knowledge_index: KnowledgeIndex,
+    pub pending_index_files: VecDeque<String>,
+}
+
 pub(crate) fn scan_folder_and_index_with_identity(
     dir: &Path,
     expected_id: Option<DirIdentity>,
-) -> io::Result<(
-    PathBuf,
-    DirIdentity,
-    Vec<String>,
-    SearchIndex,
-    KnowledgeIndex,
-)> {
+) -> io::Result<FolderScanResult> {
     let initial_id = crate::doc::staging::verify_vault_root(dir, expected_id)?;
     let vault = Vault::open(dir)?;
     let root = vault.root().to_path_buf();
@@ -264,7 +324,8 @@ pub(crate) fn scan_folder_and_index_with_identity(
 
     let mut search_index = SearchIndex::new();
     let mut knowledge_index = KnowledgeIndex::new();
-    for rel in &files {
+    let sync_end = files.len().min(SYNC_INDEX_LIMIT);
+    for rel in &files[..sync_end] {
         crate::doc::staging::verify_vault_root(&root, Some(root_id))?;
         let Ok(full) = hortus_vault::note::note_path(&root, rel) else {
             continue;
@@ -278,7 +339,15 @@ pub(crate) fn scan_folder_and_index_with_identity(
         let (_, text, _) = Format::decode(&bytes);
         upsert_indexes(&mut search_index, &mut knowledge_index, rel, &text);
     }
-    Ok((root, root_id, files, search_index, knowledge_index))
+    let pending_index_files: VecDeque<String> = files[sync_end..].iter().cloned().collect();
+    Ok(FolderScanResult {
+        root,
+        root_id,
+        files,
+        search_index,
+        knowledge_index,
+        pending_index_files,
+    })
 }
 
 pub(crate) fn upsert_indexes(

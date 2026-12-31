@@ -140,6 +140,7 @@ impl VimState {
 
     pub fn has_pending(&self) -> bool {
         self.pending_op.is_some()
+            || self.op_count.is_some()
             || self.pending_count.is_some()
             || self.pending_g
             || self.pending_replace

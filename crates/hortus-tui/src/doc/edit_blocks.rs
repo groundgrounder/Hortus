@@ -202,7 +202,10 @@ impl DocSession {
             return;
         }
         self.collapsed_drawer = None;
-        let normalized = insertion.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = crate::ui::sanitize_doc_text(insertion);
+        if normalized.is_empty() {
+            return;
+        }
         let before = self.snapshot_for_undo_mut();
         let is_single_char = normalized.chars().count() == 1
             && normalized

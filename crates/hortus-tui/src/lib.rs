@@ -62,6 +62,7 @@ Keys:
 #[derive(Clone, Debug)]
 pub struct TuiArgs {
     pub path: PathBuf,
+    pub explicit_path: bool,
     pub mode: Option<Mode>,
     pub proto: Option<ProtoArg>,
     pub lang: Option<Lang>,
@@ -116,6 +117,7 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
             "-h" | "--help" => {
                 return Ok(TuiArgs {
                     path: PathBuf::from("."),
+                    explicit_path: false,
                     mode: None,
                     proto: None,
                     lang: None,
@@ -212,8 +214,10 @@ pub fn parse_args(args: Vec<String>) -> Result<TuiArgs, String> {
         }
     }
 
+    let explicit_path = path.is_some();
     Ok(TuiArgs {
         path: path.unwrap_or_else(|| PathBuf::from(".")),
+        explicit_path,
         mode,
         proto,
         lang,
@@ -267,6 +271,7 @@ pub fn run(args: TuiArgs) -> Result<(), String> {
 
     app::run_interactive(app::RunOptions {
         path: &args.path,
+        explicit_path: args.explicit_path,
         mode: args.mode,
         proto_arg: args.proto,
         lang: args.lang,

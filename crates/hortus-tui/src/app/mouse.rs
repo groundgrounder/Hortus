@@ -11,7 +11,7 @@ use crate::app::settings_keys::cancel_settings_edit;
 use crate::doc::Mode;
 use crate::doc::layout::{VisualLayout, VisualPos};
 use crate::i18n::{Key, tr};
-use crate::render::{DiagramViewerClick, RenderOverlay, SettingsClick};
+use crate::render::{DiagramViewerClick, RenderOverlay, SettingsClick, is_viewport_too_small};
 use crate::ui::SelectableList;
 use crate::workspace::agent::{AgentPicker, EffortLevel};
 use crate::workspace::{AgentField, FocusPane, LeftTab, RightTab, SettingsTab, Workspace};
@@ -31,6 +31,15 @@ pub fn handle_workspace_mouse(
         mouse.kind,
         MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
     ) {
+        return false;
+    }
+    if overlay.frame_area.width > 0
+        && overlay.frame_area.height > 0
+        && is_viewport_too_small(overlay.frame_area)
+    {
+        ws.pending_ctrl_w = false;
+        ws.pending_rail_g = false;
+        ws.clear_pending_confirms();
         return false;
     }
 
@@ -341,7 +350,10 @@ pub fn handle_workspace_mouse(
             let len = match ws.left_tab {
                 LeftTab::Files => ws.filtered_files().len(),
                 LeftTab::Search => ws.search_hits.len(),
-                LeftTab::Tags => ws.tags().len(),
+                LeftTab::Tags => {
+                    ws.flush_pending_index();
+                    ws.tags().len()
+                }
             };
             let prev = ws.left_selected;
             match mouse.kind {
@@ -369,7 +381,10 @@ pub fn handle_workspace_mouse(
             }
             let len = match ws.right_tab {
                 RightTab::Outline => ws.outline_items().len(),
-                RightTab::Backlinks => ws.backlinks().len(),
+                RightTab::Backlinks => {
+                    ws.flush_pending_index();
+                    ws.backlinks().len()
+                }
                 RightTab::Changes => ws.changes.len(),
                 RightTab::Agent => 0,
             };

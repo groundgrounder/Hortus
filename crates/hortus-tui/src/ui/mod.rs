@@ -9,7 +9,10 @@ pub mod text_input;
 pub mod text_wrap;
 
 pub use list::SelectableList;
-pub use text_input::{InputAction, SingleLineInput};
+pub use text_input::{
+    InputAction, SingleLineInput, is_c0_or_c1_control, is_private_use, sanitize_doc_text,
+    sanitize_single_line,
+};
 pub(crate) use text_input::{SingleLineInputView, render_single_line_input};
 pub use text_wrap::{
     display_width, expand_tabs, grapheme_width, tab_stop_width, truncate_with_ellipsis,
@@ -152,10 +155,20 @@ pub(crate) fn put_str(
     } else {
         std::borrow::Cow::Borrowed(text)
     };
+    let clean = if expanded.chars().any(is_c0_or_c1_control) {
+        std::borrow::Cow::Owned(
+            expanded
+                .chars()
+                .filter(|&ch| !is_c0_or_c1_control(ch))
+                .collect::<String>(),
+        )
+    } else {
+        expanded
+    };
     let mut x = start_x;
     let mut total_end = start_x;
     let mut wrote_any = false;
-    for g in expanded.graphemes(true) {
+    for g in clean.graphemes(true) {
         let w = grapheme_width(g) as u16;
         if w == 0 {
             continue;

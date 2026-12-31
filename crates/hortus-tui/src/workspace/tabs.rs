@@ -110,8 +110,15 @@ impl Workspace {
         let Some(parent) = canonical.parent() else {
             return Ok(false);
         };
-        let (root, root_id, files, search_index, knowledge_index) =
-            scan_folder_and_index_with_identity(parent, None)?;
+        let scan = scan_folder_and_index_with_identity(parent, None)?;
+        let (root, root_id, files, search_index, knowledge_index, pending_index_files) = (
+            scan.root,
+            scan.root_id,
+            scan.files,
+            scan.search_index,
+            scan.knowledge_index,
+            scan.pending_index_files,
+        );
         let rel = canonical
             .strip_prefix(&root)
             .ok()
@@ -198,6 +205,7 @@ impl Workspace {
         };
         self.search_index = search_index;
         self.knowledge_index = knowledge_index;
+        self.pending_index_files = pending_index_files;
         upsert_indexes(
             &mut self.search_index,
             &mut self.knowledge_index,

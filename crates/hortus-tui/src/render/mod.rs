@@ -5,10 +5,12 @@
 //! Frameless Ratatui workspace renderer and protocol stream encoder.
 
 mod agent_rail;
+mod bars;
 mod document;
 mod overlays;
 mod rails;
 mod settings;
+mod settings_compact;
 
 use crate::app::vim::VimMode;
 use crate::doc::Mode;
@@ -17,10 +19,9 @@ use crate::graphics::{RasterImage, Rasterizer};
 use crate::i18n::{Key, Lang, tr};
 use crate::theme::Palette;
 use crate::tty::{CellMetrics, CursorShape, FrameImageRef, ImageRegistry, PLACEHOLDER_CHAR, Proto};
-use crate::ui::{
-    SingleLineInputView, display_width, fill_band, fill_rect, put_str, render_single_line_input,
-};
+use crate::ui::{fill_rect, put_str};
 use crate::workspace::{FocusPane, Keymap, LeftTab, RightTab, SettingsTab, Workspace};
+use bars::{render_standalone_banner, render_statusline_workspace, render_tabline};
 use document::render_document_stream;
 use overlays::{render_diagram_viewer, render_quick_open};
 use rails::{render_left_rail, render_right_rail};
@@ -170,6 +171,14 @@ pub fn workspace_geometry(area: Rect, ws: &Workspace) -> WorkspaceGeometry {
     }
 }
 
+pub const MIN_INTERACTIVE_WIDTH: u16 = 20;
+pub const MIN_INTERACTIVE_HEIGHT: u16 = 4;
+
+/// Returns `true` when the terminal viewport is too small for interactive workspace input.
+pub const fn is_viewport_too_small(area: Rect) -> bool {
+    area.width < MIN_INTERACTIVE_WIDTH || area.height < MIN_INTERACTIVE_HEIGHT
+}
+
 /// Canonical cursor visibility predicate shared by interactive loop and headless frame dumper.
 pub fn should_show_cursor(ws: &Workspace) -> bool {
     ws.quick_open.open
@@ -221,6 +230,7 @@ pub struct RenderOverlay {
     pub left_rail_rect: Option<Rect>,
     pub right_rail_rect: Option<Rect>,
     pub center_rect: Rect,
+    pub frame_area: Rect,
     pub content_origin_x: u16,
     pub content_origin_y: u16,
     pub content_width: u16,
@@ -337,6 +347,7 @@ pub fn render_workspace_frame(
         left_rail_rect: geom.left_rect,
         right_rail_rect: geom.right_rect,
         center_rect: geom.center_rect,
+        frame_area: area,
         content_origin_x: geom.content_origin_x,
         content_origin_y: geom.doc_viewport_rect.y,
         content_width: geom.content_width,
@@ -344,7 +355,7 @@ pub fn render_workspace_frame(
         ..RenderOverlay::default()
     };
 
-    if area.width < 20 || area.height < 4 {
+    if is_viewport_too_small(area) {
         let msg = tr(ws.lang, Key::ViewportTooSmall);
         let hint = if area.width >= 4 { msg } else { "…" };
         put_str(
@@ -423,259 +434,6 @@ pub fn render_workspace_frame(
         overlay.status_settings_trigger = None;
     }
     overlay
-}
-
-fn render_tabline(buf: &mut Buffer, rect: Rect, ws: &Workspace, overlay: &mut RenderOverlay) {
-    let palette = &ws.palette;
-    let mantle = palette.mantle_bg_color();
-    let doc_bg = palette.doc_bg_color();
-    fill_rect(buf, rect, mantle);
-
-    let quick_lbl = tr(ws.lang, Key::TabQuickOpenAction);
-    let qw = display_width(quick_lbl) as u16;
-    let right_reserved = if rect.width > qw + 12 { qw + 3 } else { 0 };
-    let tabs_right = rect.right().saturating_sub(right_reserved);
-
-    if ws.focus == FocusPane::Center && rect.width > 0 {
-        put_str(
-            buf,
-            rect.x,
-            rect.y,
-            rect.right(),
-            "▍",
-            Style::default()
-                .fg(palette.accent_color())
-                .bg(mantle)
-                .add_modifier(Modifier::BOLD),
-        );
-    }
-
-    let mut x = rect.x.saturating_add(2);
-    for (idx, tab) in ws.tabs.iter().enumerate() {
-        let active = idx == ws.active_tab;
-        let name = if tab.display_name.is_empty() {
-            tr(ws.lang, Key::TabUntitled)
-        } else {
-            &tab.display_name
-        };
-        let label = if tab.session.dirty {
-            format!(" {name} {} ", tr(ws.lang, Key::StatusModified))
-        } else {
-            format!(" {name} ")
-        };
-        let lw = display_width(&label) as u16;
-        if x >= tabs_right {
-            break;
-        }
-        let end_x = x.saturating_add(lw).min(tabs_right);
-        let bg = if active { doc_bg } else { mantle };
-        let fg = if active {
-            palette.ink_primary_color()
-        } else {
-            palette.ink_muted_color()
-        };
-        fill_band(buf, x, rect.y, end_x.saturating_sub(x), bg);
-        let mut st = Style::default().fg(fg).bg(bg);
-        if active {
-            st = st.add_modifier(Modifier::BOLD);
-        }
-        put_str(buf, x, rect.y, end_x, &label, st);
-        overlay
-            .doc_tabs
-            .push((Rect::new(x, rect.y, end_x.saturating_sub(x), 1), idx));
-        x = end_x;
-    }
-
-    if right_reserved > 0 {
-        let qx = rect.right() - qw - 2;
-        put_str(
-            buf,
-            qx,
-            rect.y,
-            rect.right() - 1,
-            quick_lbl,
-            Style::default().fg(palette.ink_muted_color()).bg(mantle),
-        );
-        overlay.quick_open_trigger = Some(Rect::new(qx, rect.y, qw, 1));
-    }
-}
-
-fn render_standalone_banner(
-    buf: &mut Buffer,
-    rect: Rect,
-    ws: &Workspace,
-    overlay: &mut RenderOverlay,
-) {
-    let palette = &ws.palette;
-    let mantle = palette.mantle_bg_color();
-    fill_rect(buf, rect, mantle);
-
-    let msg = tr(ws.lang, Key::StandaloneBannerLabel);
-    let action = tr(ws.lang, Key::StandaloneOpenFolderAction);
-    let aw = display_width(action) as u16;
-    let left_limit = rect.right().saturating_sub(aw + 4);
-    put_str(
-        buf,
-        rect.x + 2,
-        rect.y,
-        left_limit,
-        msg,
-        Style::default().fg(palette.ink_muted_color()).bg(mantle),
-    );
-    if rect.width > aw + 6 {
-        let ax = rect.right() - aw - 2;
-        put_str(
-            buf,
-            ax,
-            rect.y,
-            rect.right() - 1,
-            action,
-            Style::default().fg(palette.link_fg_color()).bg(mantle),
-        );
-        overlay.upgrade_folder_trigger = Some(Rect::new(ax, rect.y, aw, 1));
-    }
-}
-
-fn render_statusline_workspace(
-    buf: &mut Buffer,
-    rect: Rect,
-    ws: &Workspace,
-    overlay: &mut RenderOverlay,
-) {
-    if rect.height == 0 {
-        return;
-    }
-    let y = rect.y;
-    let palette = &ws.palette;
-    let session = ws.active_session();
-    let bar_bg = palette.mantle_bg_color();
-    fill_rect(buf, rect, bar_bg);
-
-    let bar_fg = Style::default().fg(palette.ink_primary_color()).bg(bar_bg);
-    let bar_muted = Style::default().fg(palette.ink_muted_color()).bg(bar_bg);
-
-    let (line_1, col_1) = session.cursor_1based_display();
-    let enc = tr(ws.lang, Key::EncodingUtf8);
-    let settings_lbl = tr(ws.lang, Key::StatusSettings);
-    let theme_slug = palette.slug.as_ref();
-    let pending_vim = if ws.pending_ctrl_w {
-        Some("^W".to_owned())
-    } else {
-        (ws.keymap == Keymap::Vim && ws.vim.prompt.is_none())
-            .then(|| ws.vim.pending_indicator())
-            .filter(|s| !s.is_empty())
-    };
-    let suffix = if let Some(ref pend) = pending_vim {
-        format!("  {pend}  {enc}  {line_1}:{col_1}  ")
-    } else {
-        format!("  {enc}  {line_1}:{col_1}  ")
-    };
-    let right_full = format!("{theme_slug}{suffix}{settings_lbl} ");
-    let right_w = display_width(&right_full) as u16;
-    let left_limit = if rect.width > right_w + 4 {
-        rect.right() - right_w - 2
-    } else {
-        rect.right()
-    };
-
-    let modal_open = ws.diagram_viewer.open || ws.settings.open || ws.quick_open.open;
-    if ws.keymap == Keymap::Vim
-        && ws.focus == FocusPane::Center
-        && !modal_open
-        && let Some(prompt) = ws.vim.prompt.as_ref()
-    {
-        let mut prefix_buf = [0u8; 4];
-        let prefix = prompt.prefix().encode_utf8(&mut prefix_buf);
-        let px = put_str(
-            buf,
-            rect.x + 1,
-            y,
-            left_limit,
-            prefix,
-            Style::default()
-                .fg(palette.accent_color())
-                .bg(bar_bg)
-                .add_modifier(Modifier::BOLD),
-        );
-        let input_max = left_limit.saturating_sub(px);
-        overlay.cursor_screen = render_single_line_input(
-            buf,
-            SingleLineInputView {
-                x: px,
-                y,
-                width: input_max,
-                input: &prompt.input,
-                placeholder: "",
-                masked: false,
-                show_cursor: true,
-                text_style: bar_fg,
-                placeholder_style: bar_muted,
-                rule_color: None,
-                bg: bar_bg,
-            },
-        );
-    } else {
-        let badge_style = Style::default()
-            .fg(palette.accent_on_fill_color())
-            .bg(palette.accent_fill_color())
-            .add_modifier(Modifier::BOLD);
-        let mut left_x = if ws.keymap == Keymap::Vim {
-            let vim_lbl = tr(ws.lang, ws.vim.status_badge_key());
-            let badge = format!(" {vim_lbl} ");
-            let mut x = put_str(buf, rect.x, y, rect.right(), &badge, badge_style);
-            if session.mode == Mode::Source {
-                x = put_str(
-                    buf,
-                    x + 1,
-                    y,
-                    left_limit,
-                    tr(ws.lang, Key::ModeSource),
-                    Style::default()
-                        .fg(palette.accent_color())
-                        .bg(bar_bg)
-                        .add_modifier(Modifier::BOLD),
-                );
-            }
-            x
-        } else {
-            let mode_label = match session.mode {
-                Mode::Read => tr(ws.lang, Key::ModeRead),
-                Mode::Edit => tr(ws.lang, Key::ModeEdit),
-                Mode::Source => tr(ws.lang, Key::ModeSource),
-            };
-            let badge = format!(" {mode_label} ");
-            put_str(buf, rect.x, y, rect.right(), &badge, badge_style)
-        };
-
-        let display_name = &ws.active_tab_ref().display_name;
-        if !display_name.is_empty() {
-            left_x = put_str(buf, left_x + 2, y, left_limit, display_name, bar_fg);
-        }
-        if session.dirty {
-            left_x = put_str(
-                buf,
-                left_x + 1,
-                y,
-                left_limit,
-                tr(ws.lang, Key::StatusModified),
-                Style::default().fg(palette.accent_color()).bg(bar_bg),
-            );
-        }
-        if let Some(msg) = ws.toast.as_deref().filter(|m| !m.is_empty()) {
-            put_str(buf, left_x + 2, y, left_limit, msg, bar_muted);
-        }
-    }
-
-    if rect.width > right_w + 4 {
-        let start_x = rect.right() - right_w;
-        let t_end = put_str(buf, start_x, y, rect.right(), theme_slug, bar_muted);
-        overlay.status_theme_trigger =
-            Some(Rect::new(start_x, y, t_end.saturating_sub(start_x), 1));
-        let s_end = put_str(buf, t_end, y, rect.right(), &suffix, bar_muted);
-        let st_end = put_str(buf, s_end, y, rect.right(), settings_lbl, bar_muted);
-        overlay.status_settings_trigger =
-            Some(Rect::new(s_end, y, st_end.saturating_sub(s_end), 1));
-    }
 }
 
 fn dim_backdrop_for_modal(buf: &mut Buffer, area: Rect, palette: &Palette) {

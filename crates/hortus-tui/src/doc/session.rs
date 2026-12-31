@@ -47,7 +47,7 @@ pub struct DocSession {
     pub kind: DocumentKind,
     pub syntax_lang: Option<String>,
     pub undo: UndoStack,
-    cache: RefCell<Option<Arc<ParsedDoc>>>,
+    pub(super) cache: RefCell<Option<Arc<ParsedDoc>>>,
 }
 
 fn file_kind_to_document_kind(kind: Option<FileKind>) -> DocumentKind {

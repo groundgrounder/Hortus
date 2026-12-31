@@ -12,12 +12,14 @@ use crate::doc::Mode;
 use crate::doc::layout::VisualLayout;
 use crate::graphics::Rasterizer;
 use crate::i18n::{Key, tr};
+use crate::render::is_viewport_too_small;
 use crate::tty::{CellMetrics, ImageRegistry};
 use crate::ui::text_input::has_shortcut_modifier;
 use crate::ui::{InputAction, SelectableList};
 use crate::workspace::agent::AgentPicker;
 use crate::workspace::{FocusPane, Keymap, LeftTab, RightTab, Workspace};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui_core::layout::Rect;
 
 pub(crate) use crate::app::rail_keys::{activate_left_rail_item, activate_right_rail_item};
 pub(crate) use crate::app::settings_keys::close_settings as close_settings_modal;
@@ -44,10 +46,39 @@ pub fn handle_workspace_key(
     let pure_ctrl = ctrl && !alt && !shift;
     let is_press = key.kind == KeyEventKind::Press;
 
+    if is_viewport_too_small(Rect::new(0, 0, term_width, ws.last_frame_height)) {
+        ws.pending_ctrl_w = false;
+        ws.pending_rail_g = false;
+        if pure_ctrl && key.code == KeyCode::Char('q') {
+            if !is_press {
+                return false;
+            }
+            ws.pending_close_tab = None;
+            ws.pending_restore_confirm = None;
+            ws.pending_force_save = None;
+            let snap = ws.dirty_tabs_snapshot();
+            if !snap.is_empty() && ws.pending_quit_confirm.as_ref() != Some(&snap) {
+                ws.pending_quit_confirm = Some(snap);
+                ws.toast = Some(tr(ws.lang, Key::StatusQuitDirtyPrompt).to_owned());
+                return false;
+            }
+            return true;
+        }
+        ws.clear_pending_confirms();
+        if (key.code == KeyCode::Esc && !ctrl && !alt)
+            || (pure_ctrl && key.code == KeyCode::Char('c'))
+        {
+            ws.toast = None;
+        }
+        return false;
+    }
+
     if pure_ctrl && key.code == KeyCode::Char('q') {
         if !is_press {
             return false;
         }
+        ws.pending_ctrl_w = false;
+        ws.pending_rail_g = false;
         ws.pending_close_tab = None;
         ws.pending_restore_confirm = None;
         ws.pending_force_save = None;
@@ -126,13 +157,12 @@ pub fn handle_workspace_key(
         return false;
     }
 
+    let modal_open = ws.diagram_viewer.open || ws.settings.open || ws.quick_open.open;
     let is_ctrl_w_prefix_ctx = ws.is_folder()
         && ws.keymap == Keymap::Vim
-        && ((ws.focus == FocusPane::Center
-            && ws.vim.mode == VimMode::Normal
-            && ws.vim.prompt.is_none())
-            || (ws.focus == FocusPane::Left && ws.left_tab != LeftTab::Search)
-            || (ws.focus == FocusPane::Right && ws.right_tab != RightTab::Agent));
+        && !modal_open
+        && (ws.focus != FocusPane::Center
+            || (ws.vim.mode != VimMode::Insert && ws.vim.prompt.is_none()));
     let is_close_tab = pure_ctrl
         && key.code == KeyCode::Char('w')
         && ws.is_folder()
@@ -224,6 +254,10 @@ pub fn handle_workspace_key(
         }
         ws.pending_ctrl_w = false;
         ws.pending_rail_g = false;
+        if key.code == KeyCode::F(6) && !ctrl && !alt {
+            ws.cycle_focus_visible(term_width, !shift);
+            return false;
+        }
         if !alt && !shift {
             match key.code {
                 KeyCode::Char('h') => ws.step_focus_pane(false, term_width),

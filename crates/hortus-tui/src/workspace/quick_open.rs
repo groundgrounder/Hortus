@@ -137,7 +137,13 @@ impl Workspace {
         }
 
         if self.is_folder() && !cmd_prefix {
-            let hits = self.search_index.quick_open(q, 24);
+            let query_owned = (!q.is_empty()).then(|| q.to_owned());
+            if query_owned.is_some() {
+                self.flush_pending_index();
+            }
+            let hits = self
+                .search_index
+                .quick_open(query_owned.as_deref().unwrap_or(""), 24);
             if !hits.is_empty() {
                 for hit in hits {
                     entries.push(QuickOpenEntry::Note {
@@ -145,7 +151,7 @@ impl Workspace {
                         title: hit.title,
                     });
                 }
-            } else if q.is_empty() {
+            } else if query_owned.is_none() {
                 for file in self.folder_files().iter().take(24) {
                     entries.push(QuickOpenEntry::Note {
                         path: file.clone(),

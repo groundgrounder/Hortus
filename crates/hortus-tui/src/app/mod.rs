@@ -21,23 +21,27 @@ use crate::doc::session::DocSession;
 use crate::graphics::Rasterizer;
 use crate::i18n::Lang;
 use crate::render::{
-    RenderOverlay, desired_cursor_shape, render_workspace_frame, should_show_cursor,
-    workspace_geometry,
+    RenderOverlay, desired_cursor_shape, is_viewport_too_small, render_workspace_frame,
+    should_show_cursor, workspace_geometry,
 };
 use crate::tty::frame_writer::Osc66Payload;
 use crate::tty::{
     CellMetrics, FrameCommit, FrameWriter, ImageRegistry, Proto, ProtoArg, TerminalGuard,
 };
+use crate::workspace::index::INDEX_IDLE_CHUNK;
+use crate::workspace::startup::{record_last_opened_folder, resolve_startup_target};
 use crate::workspace::{
     AgentField, CliOpenOptions, FocusPane, Keymap, LeftTab, RightTab, Workspace, WorkspaceEnv,
 };
 use crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
 use ratatui_core::layout::Rect;
+use std::io::IsTerminal as _;
 use std::path::Path;
 use std::time::Duration;
 
 pub struct RunOptions<'a> {
     pub path: &'a Path,
+    pub explicit_path: bool,
     pub mode: Option<Mode>,
     pub proto_arg: Option<ProtoArg>,
     pub lang: Option<Lang>,
@@ -46,8 +50,19 @@ pub struct RunOptions<'a> {
 }
 
 pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(
+            "hortus tui requires an interactive terminal (stdin and stdout must be TTYs)".into(),
+        );
+    }
+
+    let env = WorkspaceEnv::from_env(true);
+    let save_last_folder = env.create_history_snapshot;
+    let (resolved_path, startup_toast_key) =
+        resolve_startup_target(opts.path, opts.explicit_path, env.dirs.as_ref())?;
+
     let mut ws = Workspace::open_with_cli_options(
-        opts.path,
+        &resolved_path,
         CliOpenOptions {
             mode: opts.mode,
             proto_arg: opts.proto_arg,
@@ -55,13 +70,26 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
             lang: opts.lang,
             keymap: opts.keymap,
         },
-        WorkspaceEnv::from_env(true),
+        env,
     )
     .map_err(|e| e.to_string())?;
+    if save_last_folder
+        && ws.is_folder()
+        && let Some(root) = ws.folder_root()
+    {
+        record_last_opened_folder(ws.cache_dir.as_deref(), root);
+    }
+    if ws.toast.is_none()
+        && let Some(key) = startup_toast_key
+    {
+        ws.toast = Some(crate::i18n::tr(ws.lang, key).to_owned());
+    }
 
     let mut guard = TerminalGuard::enter(ws.proto)?;
     let (init_w, init_h) = crossterm::terminal::size().map_err(|e| e.to_string())?;
     let mut current_area = Rect::new(0, 0, init_w, init_h);
+    ws.last_frame_width = init_w;
+    ws.last_frame_height = init_h;
     let mut writer = FrameWriter::new(current_area)?;
     if ws.proto.supports_images() {
         Rasterizer::warm_fonts_async();
@@ -94,7 +122,13 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
             current_area = Rect::new(0, 0, cols, rows);
             guard.refresh_cell_metrics();
             ws.last_frame_width = cols;
+            ws.last_frame_height = rows;
             ws.clamp_focus_for_width(cols);
+            if is_viewport_too_small(current_area) {
+                ws.pending_ctrl_w = false;
+                ws.pending_rail_g = false;
+                ws.clear_pending_confirms();
+            }
 
             if ws.pending_raster_clear {
                 guard.registry.queue_clear_all();
@@ -112,6 +146,11 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                 geom.viewport_rows as usize,
             );
             let clip_text = ws.pending_clipboard_osc52.take();
+            if (ws.left_tab == LeftTab::Tags || ws.right_tab == RightTab::Backlinks)
+                && !ws.pending_index_files.is_empty()
+            {
+                ws.flush_pending_index();
+            }
             let proto = ws.proto;
             let palette = ws.palette.clone();
             let show_cursor = should_show_cursor(&ws);
@@ -165,7 +204,9 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
             dirty = false;
         }
 
-        let poll_timeout = if ws.agent.active_thought_tenth_sec().is_some() {
+        let poll_timeout = if !ws.pending_index_files.is_empty() {
+            Duration::from_millis(8)
+        } else if ws.agent.active_thought_tenth_sec().is_some() {
             Duration::from_millis(100)
         } else if ws.agent.is_busy() || ws.settings.is_testing_connection() {
             Duration::from_millis(32)
@@ -173,6 +214,22 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
             Duration::from_millis(500)
         };
         if !event::poll(poll_timeout).map_err(|e| e.to_string())? {
+            if !ws.pending_index_files.is_empty() {
+                let indexed = ws.index_next_batch(INDEX_IDLE_CHUNK);
+                if indexed > 0 {
+                    if ws.left_tab == LeftTab::Search && !ws.search_query.as_str().trim().is_empty()
+                    {
+                        ws.update_search_hits();
+                        dirty = true;
+                    } else if ws.left_tab == LeftTab::Tags || ws.right_tab == RightTab::Backlinks {
+                        dirty = true;
+                    } else if ws.quick_open.open && !ws.quick_open.query.as_str().trim().is_empty()
+                    {
+                        ws.rebuild_quick_open_entries();
+                        dirty = true;
+                    }
+                }
+            }
             continue;
         }
 
@@ -192,7 +249,13 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                     if next_area != current_area || metrics_changed {
                         current_area = next_area;
                         ws.last_frame_width = w;
+                        ws.last_frame_height = h;
                         ws.clamp_focus_for_width(w);
+                        if is_viewport_too_small(next_area) {
+                            ws.pending_ctrl_w = false;
+                            ws.pending_rail_g = false;
+                            ws.clear_pending_confirms();
+                        }
                         last_geom = workspace_geometry(current_area, &ws);
                         dirty = true;
                         break;
@@ -219,44 +282,49 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                     }
                 }
                 Event::Key(_) | Event::FocusGained | Event::FocusLost => {}
-                Event::Mouse(mouse) => match mouse.kind {
-                    MouseEventKind::Moved
-                    | MouseEventKind::Up(_)
-                    | MouseEventKind::Drag(_)
-                    | MouseEventKind::ScrollLeft
-                    | MouseEventKind::ScrollRight => {}
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                        if let Some(layout) = last_layout.as_ref()
-                            && handle_workspace_mouse(
-                                mouse,
-                                &mut ws,
-                                layout,
-                                &last_overlay,
-                                last_geom.viewport_rows as usize,
-                                current_area.width,
-                            )
-                        {
-                            dirty = true;
-                            break;
-                        }
+                Event::Mouse(mouse) => {
+                    if is_viewport_too_small(current_area) {
+                        continue;
                     }
-                    MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                        if let Some(layout) = last_layout.as_ref()
-                            && handle_workspace_mouse(
-                                mouse,
-                                &mut ws,
-                                layout,
-                                &last_overlay,
-                                last_geom.viewport_rows as usize,
-                                current_area.width,
-                            )
-                        {
-                            dirty = true;
-                            break;
+                    match mouse.kind {
+                        MouseEventKind::Moved
+                        | MouseEventKind::Up(_)
+                        | MouseEventKind::Drag(_)
+                        | MouseEventKind::ScrollLeft
+                        | MouseEventKind::ScrollRight => {}
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                            if let Some(layout) = last_layout.as_ref()
+                                && handle_workspace_mouse(
+                                    mouse,
+                                    &mut ws,
+                                    layout,
+                                    &last_overlay,
+                                    last_geom.viewport_rows as usize,
+                                    current_area.width,
+                                )
+                            {
+                                dirty = true;
+                                break;
+                            }
                         }
+                        MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                            if let Some(layout) = last_layout.as_ref()
+                                && handle_workspace_mouse(
+                                    mouse,
+                                    &mut ws,
+                                    layout,
+                                    &last_overlay,
+                                    last_geom.viewport_rows as usize,
+                                    current_area.width,
+                                )
+                            {
+                                dirty = true;
+                                break;
+                            }
+                        }
+                        MouseEventKind::Down(_) => {}
                     }
-                    MouseEventKind::Down(_) => {}
-                },
+                }
                 Event::Paste(pasted) => {
                     if apply_paste_event(&mut ws, &pasted) {
                         dirty = true;
@@ -292,6 +360,12 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
 }
 
 pub fn apply_paste_event(ws: &mut Workspace, pasted: &str) -> bool {
+    if is_viewport_too_small(Rect::new(0, 0, ws.last_frame_width, ws.last_frame_height)) {
+        ws.pending_ctrl_w = false;
+        ws.pending_rail_g = false;
+        ws.clear_pending_confirms();
+        return false;
+    }
     if pasted.is_empty() || ws.diagram_viewer.open {
         return false;
     }
@@ -392,6 +466,11 @@ pub fn build_workspace_layout(
     content_width: usize,
     viewport_rows: usize,
 ) -> VisualLayout {
+    if (ws.left_tab == LeftTab::Tags || ws.right_tab == RightTab::Backlinks)
+        && !ws.pending_index_files.is_empty()
+    {
+        ws.flush_pending_index();
+    }
     let proto = ws.proto;
     let lang = ws.lang;
     let osc66 = ws.osc66_enabled;
