@@ -138,6 +138,54 @@ pub struct SessionRecord {
     pub updated_at_ms: Option<i64>,
 }
 
+fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::Component;
+    enum OwnedComponent {
+        Normal(OsString),
+        CurDir,
+        ParentDir,
+    }
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return Ok(resolved);
+    }
+    let abs = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    let mut current = abs;
+    loop {
+        match fs::canonicalize(&current) {
+            Ok(mut resolved) => {
+                for comp in missing.into_iter().rev() {
+                    match comp {
+                        OwnedComponent::Normal(name) => resolved.push(name),
+                        OwnedComponent::CurDir => {}
+                        OwnedComponent::ParentDir => {
+                            resolved.pop();
+                        }
+                    }
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let comp = current.components().next_back().ok_or(err)?;
+                match comp {
+                    Component::Normal(name) => {
+                        missing.push(OwnedComponent::Normal(name.to_os_string()));
+                    }
+                    Component::CurDir => missing.push(OwnedComponent::CurDir),
+                    Component::ParentDir => missing.push(OwnedComponent::ParentDir),
+                    _ => return Err(io::Error::new(io::ErrorKind::NotFound, "not found")),
+                }
+                current = current
+                    .parent()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not found"))?
+                    .to_path_buf();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub struct HistoryStore {
     data: PathBuf,
 }
@@ -175,14 +223,19 @@ impl HistoryStore {
     /// `cancel` 在每个条目处理前检查；取消时快照作废并标记 `cancelled`，
     /// 迟到的完成结果不会变成可启动会话。
     pub fn begin(&self, vault: &Path, cancel: Option<&AtomicBool>) -> io::Result<SessionRecord> {
-        let sessions = self.sessions_directory();
-        fs::create_dir_all(&sessions)?;
-        let sessions_dir = open_session_root(&sessions)?;
-        sessions_dir.set_permissions(fs::Permissions::from_mode(0o700))?;
         let vault = fs::canonicalize(vault)?;
-        if fs::canonicalize(&sessions)?.starts_with(&vault) {
+        let sessions = self.sessions_directory();
+        let sessions_canon = canonicalize_allow_missing(&sessions)?;
+        if sessions_canon.starts_with(&vault) || vault.starts_with(&sessions_canon) {
             return Err(io::Error::other("history.invalid_session"));
         }
+        fs::create_dir_all(&sessions)?;
+        let sessions_real = fs::canonicalize(&sessions)?;
+        if sessions_real.starts_with(&vault) || vault.starts_with(&sessions_real) {
+            return Err(io::Error::other("history.invalid_session"));
+        }
+        let sessions_dir = open_session_root(&sessions)?;
+        sessions_dir.set_permissions(fs::Permissions::from_mode(0o700))?;
         let id = new_session_id()?;
         let directory = self.session_directory(&id)?;
         fs::DirBuilder::new().mode(0o700).create(&directory)?;
@@ -932,5 +985,30 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].state, SessionState::Failed);
         assert!(!sessions[0].state.usable());
+    }
+
+    #[test]
+    fn begin_rejects_overlapping_sessions_and_vault_without_chmod() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let sessions = data.join("agent-sessions");
+        let nested = sessions.join("vault");
+        fs::create_dir_all(&nested).unwrap();
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = HistoryStore::new(&data);
+        let err_same = store.begin(&sessions, None).unwrap_err();
+        assert_eq!(err_same.to_string(), "history.invalid_session");
+        let err_nested = store.begin(&nested, None).unwrap_err();
+        assert_eq!(err_nested.to_string(), "history.invalid_session");
+        let err_parent = store.begin(&data, None).unwrap_err();
+        assert_eq!(err_parent.to_string(), "history.invalid_session");
+
+        let sessions_mode = fs::metadata(&sessions).unwrap().permissions().mode() & 0o777;
+        let nested_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sessions_mode, 0o755);
+        assert_eq!(nested_mode, 0o755);
+        assert_eq!(fs::read_dir(&sessions).unwrap().count(), 1);
     }
 }

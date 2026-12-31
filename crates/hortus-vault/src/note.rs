@@ -147,6 +147,91 @@ pub fn read(path: &Path) -> io::Result<Option<DiskVersion>> {
     }
 }
 
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = ();
+
+struct ReadNoFollow {
+    version: DiskVersion,
+    #[cfg(unix)]
+    id: Option<FileId>,
+}
+
+fn read_nofollow(path: &Path) -> io::Result<Option<ReadNoFollow>> {
+    use std::io::Read;
+    let pre = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if pre.file_type().is_symlink() {
+        return Err(io::Error::other("note.symlink"));
+    }
+    if !pre.is_file() {
+        return Err(io::Error::other("note.not_file"));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match opts.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::other("note.symlink"));
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("note.not_file"));
+    }
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != pre.dev() || meta.ino() != pre.ino() {
+            return Err(io::Error::other("note.symlink"));
+        }
+        Some((meta.dev(), meta.ino()))
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(ReadNoFollow {
+        version: DiskVersion::new(bytes),
+        #[cfg(unix)]
+        id,
+    }))
+}
+
+fn verify_vault_dir_identity(vault: &Path, expected: Option<FileId>) -> io::Result<Option<FileId>> {
+    let meta = fs::symlink_metadata(vault)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::other("vault.symlink_unsupported"));
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::other("vault.not_dir"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = (meta.dev(), meta.ino());
+        if expected.is_some_and(|exp| exp != id) {
+            return Err(io::Error::other("vault.root_changed"));
+        }
+        Ok(Some(id))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected;
+        Ok(None)
+    }
+}
+
 fn metadata_writable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| {
         #[cfg(unix)]
@@ -213,7 +298,15 @@ pub fn atomic_replace(
     permissions: Option<fs::Permissions>,
 ) -> Result<DiskVersion, WriteFailure> {
     let temporary = fs::canonicalize(temporary)?;
+    let vault_id = verify_vault_dir_identity(vault, None)?;
     let vault = fs::canonicalize(vault)?;
+    let _ = verify_vault_dir_identity(&vault, vault_id)?;
+    let rel_components: Option<Vec<std::ffi::OsString>> =
+        path.strip_prefix(&vault).ok().map(|rel| {
+            rel.components()
+                .map(|c| c.as_os_str().to_os_string())
+                .collect()
+        });
     if temporary.starts_with(&vault) && !volume_root_replacement(&temporary, &vault) {
         return Err(io::Error::other("note.temp_inside_vault").into());
     }
@@ -303,7 +396,39 @@ pub fn atomic_replace(
         copy_access_acl(source, staged.as_file())?;
     }
     staged.as_file().sync_all()?;
-    let current = read(path)?;
+    let _ = verify_vault_dir_identity(&vault, vault_id)?;
+    if let Some(components) = rel_components.as_ref() {
+        let mut cur = vault.clone();
+        for comp in components {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(io::Error::other("note.symlink").into());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let current = match read_nofollow(path)? {
+        Some(found) => {
+            #[cfg(all(
+                unix,
+                any(target_os = "macos", target_os = "linux", target_os = "android")
+            ))]
+            if let Some(source) = source_file.as_ref()
+                && let Ok(src_meta) = source.metadata()
+            {
+                use std::os::unix::fs::MetadataExt;
+                if found.id != Some((src_meta.dev(), src_meta.ino())) {
+                    return Err(WriteFailure::Changed);
+                }
+            }
+            Some(found.version)
+        }
+        None => None,
+    };
     if !same_version(baseline, current.as_ref()) {
         return Err(if current.is_none() {
             WriteFailure::Missing
@@ -443,9 +568,10 @@ fn write_standalone(
         if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
             return Err(WriteFailure::Changed);
         }
-        let Some(current) = read(path)? else {
+        let Some(found) = read_nofollow(path)? else {
             return Err(WriteFailure::Missing);
         };
+        let current = found.version;
         if !baseline.matches(&current) {
             return Err(WriteFailure::Changed);
         }
