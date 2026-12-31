@@ -379,7 +379,7 @@ num = "#FFA657"
         };
         let has_color = |img: &RasterImage, c: Rgb, tol: u8| {
             let (_, _, rgba) = decode_png_rgba(&img.png);
-            rgba.chunks_exact(4).any(|px| {
+            rgba.as_chunks::<4>().0.iter().any(|px| {
                 px[0].abs_diff(c.r) <= tol
                     && px[1].abs_diff(c.g) <= tol
                     && px[2].abs_diff(c.b) <= tol

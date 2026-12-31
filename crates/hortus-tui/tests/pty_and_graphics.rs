@@ -404,8 +404,8 @@ mod unix_pty {
         fn close(fd: c_int) -> c_int;
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-        fn read(fd: c_int, buf: *mut u8, count: usize) -> isize;
-        fn write(fd: c_int, buf: *const u8, count: usize) -> isize;
+        fn read(fd: c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const std::ffi::c_void, count: usize) -> isize;
         fn setsid() -> c_int;
     }
 
@@ -447,7 +447,7 @@ mod unix_pty {
         let mut saw_sync_end = false;
         loop {
             // SAFETY: `master` is a valid non-blocking PTY master fd.
-            let n = unsafe { read(master, buf.as_mut_ptr(), buf.len()) };
+            let n = unsafe { read(master, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
                 out.extend_from_slice(&buf[..n as usize]);
                 if out
@@ -476,7 +476,7 @@ mod unix_pty {
         let end = Instant::now() + dur;
         while Instant::now() < end {
             // SAFETY: `master` is a valid non-blocking PTY master fd.
-            let n = unsafe { read(master, buf.as_mut_ptr(), buf.len()) };
+            let n = unsafe { read(master, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
                 out.extend_from_slice(&buf[..n as usize]);
             } else {
@@ -490,7 +490,7 @@ mod unix_pty {
         let mut off = 0;
         while off < bytes.len() {
             // SAFETY: `master` is a valid PTY master fd.
-            let n = unsafe { write(master, bytes[off..].as_ptr(), bytes.len() - off) };
+            let n = unsafe { write(master, bytes[off..].as_ptr().cast(), bytes.len() - off) };
             if n > 0 {
                 off += n as usize;
             } else {

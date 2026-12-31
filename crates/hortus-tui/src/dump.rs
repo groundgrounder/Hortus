@@ -331,20 +331,18 @@ pub fn dump_workspace_frame(
         geom.viewport_rows as usize,
     );
 
-    let mut terminal = Terminal::new(TestBackend::new(cols, rows)).map_err(|e| e.to_string())?;
+    let Ok(mut terminal) = Terminal::new(TestBackend::new(cols, rows));
     let mut overlay = RenderOverlay::default();
-    terminal
-        .draw(|frame| {
-            overlay = render_workspace_frame(
-                frame,
-                ws,
-                &layout,
-                &mut rasterizer,
-                &mut image_registry,
-                cell_metrics,
-            );
-        })
-        .map_err(|e| e.to_string())?;
+    let Ok(_) = terminal.draw(|frame| {
+        overlay = render_workspace_frame(
+            frame,
+            ws,
+            &layout,
+            &mut rasterizer,
+            &mut image_registry,
+            cell_metrics,
+        );
+    });
 
     let mut proto_buf = Vec::new();
     let frame_imgs = overlay.collect_frame_images(&layout);

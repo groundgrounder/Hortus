@@ -311,8 +311,8 @@ mod unix_pty_external {
             termp: *const std::ffi::c_void,
             winp: *const Winsize,
         ) -> c_int;
-        fn read(fd: c_int, buf: *mut u8, count: usize) -> isize;
-        fn write(fd: c_int, buf: *const u8, count: usize) -> isize;
+        fn read(fd: c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const std::ffi::c_void, count: usize) -> isize;
         fn close(fd: c_int) -> c_int;
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         fn setsid() -> c_int;
@@ -350,7 +350,7 @@ mod unix_pty_external {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         while start.elapsed() < timeout {
-            let n = unsafe { read(fd, chunk.as_mut_ptr(), chunk.len()) };
+            let n = unsafe { read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
             if n > 0 {
                 buf.extend_from_slice(&chunk[..n as usize]);
                 if String::from_utf8_lossy(&buf).contains(needle) {
@@ -440,7 +440,7 @@ mod unix_pty_external {
         let _init = read_until(master, "\x1b[?2026l", Duration::from_secs(10));
         // Trigger Ctrl+G (`0x07`).
         let g = [0x07u8];
-        assert_eq!(unsafe { write(master, g.as_ptr(), 1) }, 1);
+        assert_eq!(unsafe { write(master, g.as_ptr().cast(), 1) }, 1);
         let resumed = read_until(master, "EditedExternally", Duration::from_secs(10));
         let s = String::from_utf8_lossy(&resumed);
         assert!(
@@ -454,13 +454,13 @@ mod unix_pty_external {
 
         // Quit cleanly via Ctrl+Q (`0x11`), draining master while polling child exit.
         let q = [0x11u8];
-        assert_eq!(unsafe { write(master, q.as_ptr(), 1) }, 1);
+        assert_eq!(unsafe { write(master, q.as_ptr().cast(), 1) }, 1);
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut teardown = Vec::new();
         let mut chunk = [0u8; 4096];
         let status = loop {
             for _ in 0..16 {
-                let n = unsafe { read(master, chunk.as_mut_ptr(), chunk.len()) };
+                let n = unsafe { read(master, chunk.as_mut_ptr().cast(), chunk.len()) };
                 if n > 0 {
                     teardown.extend_from_slice(&chunk[..n as usize]);
                 } else {

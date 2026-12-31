@@ -496,7 +496,9 @@ mod tests {
 
     fn count_non_bg(img: &RasterImage, bg: Rgb) -> usize {
         let (_, _, rgba) = decode_png_rgba(&img.png);
-        rgba.chunks_exact(4)
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| {
                 px[0].abs_diff(bg.r) > 6 || px[1].abs_diff(bg.g) > 6 || px[2].abs_diff(bg.b) > 6
             })
@@ -505,7 +507,7 @@ mod tests {
 
     fn has_near_color(img: &RasterImage, target: Rgb, tol: u8) -> bool {
         let (_, _, rgba) = decode_png_rgba(&img.png);
-        rgba.chunks_exact(4).any(|px| {
+        rgba.as_chunks::<4>().0.iter().any(|px| {
             px[0].abs_diff(target.r) <= tol
                 && px[1].abs_diff(target.g) <= tol
                 && px[2].abs_diff(target.b) <= tol
