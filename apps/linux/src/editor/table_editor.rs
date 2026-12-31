@@ -415,6 +415,7 @@ impl EditableTableCard {
             };
             f64::from(pt.y()).max(0.0)
         };
+        self.record_allocated_row_heights();
         let (header_h, row_offset, row_h) = {
             let row_heights = self.inner.row_heights.borrow();
             let header_h = row_heights
@@ -435,7 +436,9 @@ impl EditableTableCard {
         let target = if row_top < cur + header_h {
             (row_top - header_h).max(adj.lower())
         } else if row_bot > cur + page {
-            (row_bot - page).max(adj.lower())
+            (row_bot - page + row_h)
+                .min((row_top - header_h).max(adj.lower()))
+                .max(adj.lower())
         } else {
             return;
         };

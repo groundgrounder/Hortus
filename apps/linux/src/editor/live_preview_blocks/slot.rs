@@ -267,6 +267,12 @@ impl LiveBlockSlot {
             .min_content_height(height)
             .child(&original)
             .build();
+        if let Some(vp) = scroll
+            .child()
+            .and_then(|c| c.downcast::<gtk4::Viewport>().ok())
+        {
+            vp.set_scroll_to_focus(false);
+        }
         scroll.set_parent(self);
         *imp.child.borrow_mut() = Some(scroll.upcast());
         *imp.limited_content.borrow_mut() = Some(original);
