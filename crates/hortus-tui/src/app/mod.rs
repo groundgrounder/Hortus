@@ -16,7 +16,9 @@ pub use keys::handle_workspace_key;
 pub use mouse::handle_workspace_mouse;
 
 use crate::doc::Mode;
-use crate::doc::layout::{LayoutParams, VisualLayout, build_visual_layout, ensure_cursor_visible};
+use crate::doc::layout::{
+    LayoutParams, VisualLayout, build_visual_layout, ensure_visual_pos_visible,
+};
 use crate::doc::session::DocSession;
 use crate::graphics::Rasterizer;
 use crate::i18n::Lang;
@@ -498,29 +500,23 @@ pub(crate) fn sync_scroll_for_mode(
     session: &mut DocSession,
     viewport_rows: usize,
 ) {
+    let cv = layout.cursor_visual_pos(
+        session.cursor,
+        session.cursor_affinity,
+        session.active_table_cell,
+        session.pending_table_space,
+    );
     if session.pending_scroll_to_cursor {
-        ensure_cursor_visible(
-            layout,
-            session.cursor,
-            &mut session.scroll_row,
-            viewport_rows,
-        );
+        ensure_visual_pos_visible(layout, cv, &mut session.scroll_row, viewport_rows);
         session.pending_scroll_to_cursor = false;
         session.free_scroll = false;
     } else if session.mode == Mode::Read || session.free_scroll {
         let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
         session.scroll_row = session.scroll_row.min(max_scroll);
     } else {
-        ensure_cursor_visible(
-            layout,
-            session.cursor,
-            &mut session.scroll_row,
-            viewport_rows,
-        );
+        ensure_visual_pos_visible(layout, cv, &mut session.scroll_row, viewport_rows);
     }
-    let cursor_vrow = layout
-        .source_to_visual_with_affinity(session.cursor, session.cursor_affinity)
-        .vrow;
+    let cursor_vrow = cv.vrow;
     let anchor_line = layout
         .rows
         .iter()

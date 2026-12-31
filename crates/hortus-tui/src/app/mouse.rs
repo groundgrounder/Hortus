@@ -84,6 +84,10 @@ pub fn handle_workspace_mouse(
                     return true;
                 }
             }
+            if overlay.modal_rect.is_some_and(|r| !contains(r)) {
+                close_settings(ws);
+                return true;
+            }
             return false;
         }
         if ws.diagram_viewer.open {
@@ -96,6 +100,10 @@ pub fn handle_workspace_mouse(
                     }
                     return true;
                 }
+            }
+            if overlay.modal_rect.is_some_and(|r| !contains(r)) {
+                ws.diagram_viewer.open = false;
+                return true;
             }
             return false;
         }
@@ -111,6 +119,11 @@ pub fn handle_workspace_mouse(
                     ws.execute_quick_open_selected();
                     return true;
                 }
+            }
+            if overlay.modal_rect.is_some_and(|r| !contains(r)) {
+                ws.quick_open.open = false;
+                ws.quick_open.query.clear();
+                return true;
             }
             return false;
         }
@@ -310,6 +323,15 @@ pub fn handle_workspace_mouse(
                     return true;
                 }
             }
+            for &(rect, source_line) in &overlay.ascii_diagram_rects {
+                if contains(rect)
+                    && let Some(diag_idx) = layout.diagram_index_at_line(source_line)
+                    && let Some(block) = layout.diagrams.get(diag_idx)
+                {
+                    ws.open_diagram_viewer(diag_idx, block.source.clone());
+                    return true;
+                }
+            }
         }
         if overlay.left_rail_rect.is_some_and(contains) {
             let prev = ws.focus;
@@ -324,6 +346,19 @@ pub fn handle_workspace_mouse(
             ws.leave_vim_insert_and_seal_undo();
             ws.focus = FocusPane::Right;
             return prev != FocusPane::Right || was_insert;
+        }
+        if ws.active_session().mode == Mode::Edit {
+            for &(rect, drawer_id) in &overlay.drawer_caption_rects {
+                if contains(rect) {
+                    ws.leave_vim_insert_and_seal_undo();
+                    let session = ws.active_session_mut();
+                    session.expanded_drawer = None;
+                    session.collapsed_drawer = Some(drawer_id);
+                    session.break_undo_group();
+                    ws.focus = FocusPane::Center;
+                    return true;
+                }
+            }
         }
     }
 
@@ -455,26 +490,100 @@ pub fn handle_workspace_mouse(
             let col = (mouse.column - overlay.content_origin_x) as usize;
             let vpos = VisualPos { vrow, col };
             let Some((target, affinity)) = layout.visual_to_source_with_affinity(vpos) else {
+                if let Some(row) = layout.rows.get(vpos.vrow)
+                    && matches!(row.kind, crate::doc::layout::RowKind::TableRule)
+                    && let Some(rule_line) = row.source_line
+                    && let Some(tbl_start) = ws
+                        .active_session()
+                        .parsed()
+                        .table_at_line(rule_line)
+                        .map(|t| t.start_line)
+                {
+                    let keep_vim_insert = ws.keymap == crate::workspace::Keymap::Vim
+                        && ws.vim.mode == crate::app::vim::VimMode::Insert
+                        && ws.active_session().mode != Mode::Read;
+                    let session = ws.active_session_mut();
+                    let prev_cursor = session.cursor;
+                    let prev_cell = session.active_table_cell;
+                    session.collapsed_drawer = None;
+                    session.expanded_drawer = None;
+                    session.free_scroll = false;
+                    session.focus_table_cell(tbl_start, 0, 0, false);
+                    session.break_undo_group();
+                    let next_cursor = session.cursor;
+                    let next_cell = session.active_table_cell;
+                    if keep_vim_insert {
+                        ws.pending_ctrl_w = false;
+                        ws.pending_rail_g = false;
+                    } else {
+                        ws.leave_vim_insert_and_seal_undo();
+                    }
+                    ws.focus = FocusPane::Center;
+                    return closed_drawer
+                        || prev_focus != FocusPane::Center
+                        || (was_insert && !keep_vim_insert)
+                        || prev_cursor != next_cursor
+                        || prev_cell != next_cell;
+                }
                 ws.leave_vim_insert_and_seal_undo();
                 ws.focus = FocusPane::Center;
                 return closed_drawer || prev_focus != FocusPane::Center || was_insert;
             };
             let table_cell = layout.visual_to_table_cell(vpos);
+            let keep_vim_insert = ws.keymap == crate::workspace::Keymap::Vim
+                && ws.vim.mode == crate::app::vim::VimMode::Insert
+                && ws.active_session().mode != Mode::Read;
+            let clicked_collapsed = (ws.active_session().mode == Mode::Edit)
+                .then(|| {
+                    layout.foldables.iter().copied().find(|f| {
+                        f.collapsed && target.line >= f.start_line && target.line <= f.end_line
+                    })
+                })
+                .flatten();
             let session = ws.active_session_mut();
             let prev_cursor = session.cursor;
             let prev_aff = session.cursor_affinity;
             let prev_cell = session.active_table_cell;
             let prev_collapsed = session.collapsed_drawer;
-            session.cursor = target;
-            session.cursor_affinity = affinity;
-            session.active_table_cell = table_cell;
-            session.preferred_col = None;
-            session.pending_table_space = None;
-            session.collapsed_drawer = None;
-            session.sync_expanded_drawer_for_cursor();
+            let prev_expanded = session.expanded_drawer;
+            if let Some(fb) = clicked_collapsed {
+                let body_line = if fb.end_line > fb.start_line + 1 {
+                    fb.start_line + 1
+                } else {
+                    fb.start_line
+                };
+                session.cursor = crate::doc::SourcePos {
+                    line: body_line,
+                    byte_col: 0,
+                };
+                session.cursor_affinity = crate::doc::WrapAffinity::Downstream;
+                session.active_table_cell = None;
+                session.pending_table_space = None;
+                session.preferred_col = None;
+                session.collapsed_drawer = None;
+                session.expanded_drawer = Some(fb.id);
+                session.clamp_cursor();
+            } else {
+                session.cursor = target;
+                session.cursor_affinity = affinity;
+                session.active_table_cell = table_cell;
+                session.preferred_col = None;
+                session.pending_table_space = None;
+                session.collapsed_drawer = None;
+                session.sync_expanded_drawer_for_cursor();
+            }
             session.free_scroll = false;
             session.break_undo_group();
-            ws.leave_vim_insert_and_seal_undo();
+            let next_cursor = session.cursor;
+            let next_aff = session.cursor_affinity;
+            let next_cell = session.active_table_cell;
+            let next_expanded = session.expanded_drawer;
+            if keep_vim_insert {
+                ws.pending_ctrl_w = false;
+                ws.pending_rail_g = false;
+            } else {
+                ws.leave_vim_insert_and_seal_undo();
+            }
             ws.focus = FocusPane::Center;
             let mut followed = false;
             if ws.active_session().mode == Mode::Read
@@ -488,11 +597,12 @@ pub fn handle_workspace_mouse(
             followed
                 || closed_drawer
                 || prev_focus != FocusPane::Center
-                || was_insert
-                || prev_cursor != target
-                || prev_aff != affinity
-                || prev_cell != table_cell
+                || (was_insert && !keep_vim_insert)
+                || prev_cursor != next_cursor
+                || prev_aff != next_aff
+                || prev_cell != next_cell
                 || prev_collapsed.is_some()
+                || prev_expanded != next_expanded
         }
         _ => false,
     }

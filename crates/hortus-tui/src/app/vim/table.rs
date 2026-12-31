@@ -5,7 +5,8 @@
 //! Cell-scoped Vim motions and edits protecting GFM pipe and delimiter rows.
 
 use super::motions::{
-    first_non_blank_col, word_backward_in_line, word_end_in_line, word_forward_in_line,
+    WordClass, first_non_blank_col, line_graphemes, motion_word_backward, motion_word_end,
+    motion_word_forward, word_backward_in_line, word_end_in_line, word_forward_in_line,
 };
 use super::{VimMode, VimOperator, VimRegister, store_register};
 use crate::doc::session::DocSession;
@@ -15,17 +16,153 @@ use crate::doc::{
 use crate::workspace::Workspace;
 use crossterm::event::KeyCode;
 
+fn first_word_end_in_line(line: &str) -> usize {
+    let gs = line_graphemes(line);
+    if let Some(mut i) = gs.iter().position(|(_, _, c)| *c != WordClass::Space) {
+        let cls = gs[i].2;
+        while i + 1 < gs.len() && gs[i + 1].2 == cls {
+            i += 1;
+        }
+        gs[i].0
+    } else {
+        0
+    }
+}
+
+fn last_word_start_in_line(line: &str) -> usize {
+    let gs = line_graphemes(line);
+    if gs.is_empty() {
+        return 0;
+    }
+    let mut i = gs.len() - 1;
+    while i > 0 && gs[i].2 == WordClass::Space {
+        i -= 1;
+    }
+    let cls = gs[i].2;
+    while i > 0 && gs[i - 1].2 == cls {
+        i -= 1;
+    }
+    gs[i].0
+}
+
 pub(super) fn table_word_move(session: &mut DocSession, count: usize, mode: char) {
-    let Some((block, row, col)) = session.table_at_cursor() else {
-        return;
-    };
-    let (disp, disp_cur) = session.current_table_cell_display(&block, row, col);
-    let next = match mode {
-        'w' => word_forward_in_line(&disp, disp_cur, count, false),
-        'b' => word_backward_in_line(&disp, disp_cur, count),
-        _ => word_end_in_line(&disp, disp_cur, count),
-    };
-    session.focus_table_cell_display_byte(&block, row, col, next);
+    for _ in 0..count.max(1) {
+        let Some((block, row, col)) = session.table_at_cursor() else {
+            let parsed = session.parsed();
+            session.cursor = match mode {
+                'w' => motion_word_forward(&parsed, session.cursor, 1, false),
+                'b' => motion_word_backward(&parsed, session.cursor, 1),
+                _ => motion_word_end(&parsed, session.cursor, 1),
+            };
+            session.active_table_cell = None;
+            session.pending_table_space = None;
+            session.preferred_col = None;
+            session.break_undo_group();
+            continue;
+        };
+        let (disp, disp_cur) = session.current_table_cell_display(&block, row, col);
+        let next = match mode {
+            'w' => word_forward_in_line(&disp, disp_cur, 1, false),
+            'b' => word_backward_in_line(&disp, disp_cur, 1),
+            _ => word_end_in_line(&disp, disp_cur, 1),
+        };
+        let at_edge = next == disp_cur
+            || (matches!(mode, 'w' | 'e')
+                && next > disp_cur
+                && disp.get(next..).is_some_and(|s| s.trim().is_empty()));
+        if !at_edge {
+            session.focus_table_cell_display_byte(&block, row, col, next);
+            continue;
+        }
+        if mode == 'b' {
+            if col > 0 {
+                let prev_disp = block.model.display_cell(row, col - 1);
+                let byte = last_word_start_in_line(&prev_disp);
+                session.focus_table_cell_display_byte(&block, row, col - 1, byte);
+            } else if row > 0 {
+                let nc = block.model.col_count().saturating_sub(1);
+                let prev_disp = block.model.display_cell(row - 1, nc);
+                let byte = last_word_start_in_line(&prev_disp);
+                session.focus_table_cell_display_byte(&block, row - 1, nc, byte);
+            } else {
+                let parsed = session.parsed();
+                let prev_line = (0..block.start_line)
+                    .rev()
+                    .find(|&l| !parsed.line_role(l).is_protected());
+                if let Some(pl) = prev_line {
+                    if let Some(pt) = parsed.table_at_line(pl) {
+                        let pts = pt.start_line;
+                        let pr = pt.model.row_count().saturating_sub(1);
+                        let pc = pt.model.col_count().saturating_sub(1);
+                        drop(parsed);
+                        session.focus_table_cell(pts, pr, pc, false);
+                    } else {
+                        let col_b = last_word_start_in_line(parsed.line_str(pl));
+                        drop(parsed);
+                        session.active_table_cell = None;
+                        session.pending_table_space = None;
+                        session.preferred_col = None;
+                        session.cursor = SourcePos {
+                            line: pl,
+                            byte_col: col_b,
+                        };
+                        session.break_undo_group();
+                    }
+                } else {
+                    drop(parsed);
+                    session.focus_table_cell_display_byte(&block, row, col, 0);
+                    break;
+                }
+            }
+        } else if col + 1 < block.model.col_count() {
+            let next_disp = block.model.display_cell(row, col + 1);
+            let byte = if mode == 'e' {
+                first_word_end_in_line(&next_disp)
+            } else {
+                first_non_blank_col(&next_disp)
+            };
+            session.focus_table_cell_display_byte(&block, row, col + 1, byte);
+        } else if row + 1 < block.model.row_count() {
+            let next_disp = block.model.display_cell(row + 1, 0);
+            let byte = if mode == 'e' {
+                first_word_end_in_line(&next_disp)
+            } else {
+                first_non_blank_col(&next_disp)
+            };
+            session.focus_table_cell_display_byte(&block, row + 1, 0, byte);
+        } else {
+            let parsed = session.parsed();
+            let next_line = ((block.end_line + 1)..parsed.line_starts.len())
+                .find(|&l| !parsed.line_role(l).is_protected());
+            if let Some(nl) = next_line {
+                if let Some(nt) = parsed.table_at_line(nl) {
+                    let nts = nt.start_line;
+                    drop(parsed);
+                    session.focus_table_cell(nts, 0, 0, false);
+                } else {
+                    let line_text = parsed.line_str(nl);
+                    let col_b = if mode == 'e' {
+                        first_word_end_in_line(line_text)
+                    } else {
+                        first_non_blank_col(line_text)
+                    };
+                    drop(parsed);
+                    session.active_table_cell = None;
+                    session.pending_table_space = None;
+                    session.preferred_col = None;
+                    session.cursor = SourcePos {
+                        line: nl,
+                        byte_col: col_b,
+                    };
+                    session.break_undo_group();
+                }
+            } else {
+                drop(parsed);
+                session.focus_table_cell_display_byte(&block, row, col, next);
+                break;
+            }
+        }
+    }
 }
 
 pub(super) fn table_first_non_blank(session: &mut DocSession) {
@@ -215,6 +352,14 @@ pub(super) fn table_delete_or_yank_row(ws: &mut Workspace, delete: bool) {
         let _ = ws
             .active_session_mut()
             .mutate_active_table_model(|b, r, c| b.model.delete_row(r, c));
+    } else if delete && crate::doc::edit_blocks::is_empty_single_row_table(&block) {
+        let _ = super::edits::delete_line_span_atomic(
+            ws.active_session_mut(),
+            block.start_line,
+            block.end_line,
+            true,
+            false,
+        );
     }
 }
 

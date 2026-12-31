@@ -338,6 +338,21 @@ pub(super) fn render_statusline_workspace(
             && left_x + 2 < lim
         {
             put_str(buf, left_x + 2, y, lim, msg, bar_muted);
+        } else if ws.toast.is_none()
+            && !modal_open
+            && ws.focus == FocusPane::Center
+            && session.mode == Mode::Edit
+            && overlay.cursor_in_collapsed_drawer
+            && left_x + 2 < lim
+        {
+            put_str(
+                buf,
+                left_x + 2,
+                y,
+                lim,
+                tr(ws.lang, Key::StatusCollapsedBlockHint),
+                bar_muted,
+            );
         }
         (t, lim)
     };

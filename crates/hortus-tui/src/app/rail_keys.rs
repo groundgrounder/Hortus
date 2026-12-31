@@ -50,8 +50,8 @@ pub(crate) fn activate_right_rail_item(ws: &mut Workspace, idx: usize, from_keyb
                 );
                 ws.leave_vim_insert_and_seal_undo();
                 ws.focus = FocusPane::Center;
+                ws.narrow_overlay_pane = None;
                 if from_keyboard {
-                    ws.narrow_overlay_pane = None;
                     ws.toast = Some(format_jumped_heading(ws.lang, &title));
                 }
             }

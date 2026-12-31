@@ -46,6 +46,7 @@ pub(super) fn render_quick_open(
         area.y + area.height.saturating_sub(h) / 4
     };
     let rect = Rect::new(x, y, w, h);
+    overlay.modal_rect = Some(rect);
     let bg = palette.mantle_bg_color();
     fill_rect(buf, rect, bg);
 
@@ -253,6 +254,7 @@ pub(super) fn render_diagram_viewer(
         vw,
         vh,
     );
+    overlay.modal_rect = Some(rect);
     let bg = palette.mantle_bg_color();
     fill_rect(buf, rect, bg);
     let muted = Style::default().fg(palette.ink_muted_color()).bg(bg);

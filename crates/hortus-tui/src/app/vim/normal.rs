@@ -64,6 +64,22 @@ pub(super) fn handle_insert_key(
         return;
     }
     handle_document_key(key, ws, layout, viewport_rows);
+    if matches!(
+        key.code,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+    ) && let Some(fb) = collapsed_foldable_at_cursor(ws.active_session(), layout)
+        && expand_drawer_to_body(ws.active_session_mut(), fb, true)
+    {
+        ws.active_session_mut().undo.begin_compound_group();
+        ws.toast = None;
+    }
 }
 
 pub(crate) fn step_back_on_insert_exit(session: &mut crate::doc::session::DocSession) {

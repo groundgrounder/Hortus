@@ -267,7 +267,11 @@ pub struct RenderOverlay {
     pub settings_close_trigger: Option<Rect>,
     pub settings_controls: Vec<(Rect, SettingsClick)>,
     pub diagram_viewer_controls: Vec<(Rect, DiagramViewerClick)>,
+    pub modal_rect: Option<Rect>,
     pub image_slice_rects: Vec<(Rect, usize)>,
+    pub ascii_diagram_rects: Vec<(Rect, usize)>,
+    pub drawer_caption_rects: Vec<(Rect, crate::doc::DrawerId)>,
+    pub cursor_in_collapsed_drawer: bool,
 }
 
 impl RenderOverlay {
@@ -325,6 +329,9 @@ impl RenderOverlay {
         self.status_theme_trigger = None;
         self.status_settings_trigger = None;
         self.image_slice_rects.clear();
+        self.ascii_diagram_rects.clear();
+        self.drawer_caption_rects.clear();
+        self.cursor_in_collapsed_drawer = false;
     }
 }
 

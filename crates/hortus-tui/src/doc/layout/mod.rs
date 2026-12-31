@@ -770,10 +770,23 @@ pub fn ensure_cursor_visible(
     scroll_row: &mut usize,
     viewport_rows: usize,
 ) {
+    ensure_visual_pos_visible(
+        layout,
+        layout.source_to_visual(cursor),
+        scroll_row,
+        viewport_rows,
+    );
+}
+
+pub fn ensure_visual_pos_visible(
+    layout: &VisualLayout,
+    cur: VisualPos,
+    scroll_row: &mut usize,
+    viewport_rows: usize,
+) {
     if viewport_rows == 0 {
         return;
     }
-    let cur = layout.source_to_visual(cursor);
     if cur.vrow < *scroll_row {
         *scroll_row = cur.vrow;
     } else if cur.vrow >= *scroll_row + viewport_rows {

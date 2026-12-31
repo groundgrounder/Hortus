@@ -56,6 +56,7 @@ pub(super) fn render_document_stream(
     let top = session.scroll_row;
     let end = (top + viewport_rect.height as usize).min(layout.total_rows());
     let mut block_slice_ranges: BTreeMap<usize, (u16, usize, usize)> = BTreeMap::new();
+    let mut ascii_diag_ranges: BTreeMap<usize, (u16, u16)> = BTreeMap::new();
 
     for (screen_dy, vrow_idx) in (top..end).enumerate() {
         let screen_y = viewport_rect.y + screen_dy as u16;
@@ -75,6 +76,7 @@ pub(super) fn render_document_stream(
             selection,
             overlay,
             &mut block_slice_ranges,
+            &mut ascii_diag_ranges,
         );
         if let Some(sel) = selection {
             apply_selection_highlight(
@@ -88,6 +90,18 @@ pub(super) fn render_document_stream(
                 palette.active_row_bg_color(),
             );
         }
+    }
+
+    for (source_line, (first_y, last_y)) in ascii_diag_ranges {
+        overlay.ascii_diagram_rects.push((
+            Rect::new(
+                origin_x,
+                first_y,
+                content_w,
+                last_y.saturating_sub(first_y).saturating_add(1),
+            ),
+            source_line,
+        ));
     }
 
     for (placement_idx, (screen_y, img_row_start, img_row_end)) in block_slice_ranges {
@@ -117,39 +131,58 @@ pub(super) fn render_document_stream(
         f.collapsed && session.cursor.line >= f.start_line && session.cursor.line <= f.end_line
     });
     let in_collapsed_drawer = focused_foldable.is_some();
+    overlay.cursor_in_collapsed_drawer = session.mode == Mode::Edit && in_collapsed_drawer;
     if session.mode == Mode::Edit
         && let Some(fb) = focused_foldable
-        && origin_x > viewport_rect.x
     {
-        let bar_x = if origin_x >= viewport_rect.x + 2 {
-            origin_x - 2
-        } else {
-            origin_x - 1
-        };
         let bar_style = Style::default()
             .fg(palette.accent_color())
             .bg(palette.doc_bg_color());
-        let vis_start = fb.vrow_start.max(top);
-        let vis_end = fb.vrow_end.saturating_add(1).min(end);
-        if vis_start < vis_end {
-            for vrow_idx in vis_start..vis_end {
-                let screen_y = viewport_rect.y + (vrow_idx - top) as u16;
+        if origin_x > viewport_rect.x {
+            let bar_x = if origin_x >= viewport_rect.x + 2 {
+                origin_x - 2
+            } else {
+                origin_x - 1
+            };
+            let vis_start = fb.vrow_start.max(top);
+            let vis_end = fb.vrow_end.saturating_add(1).min(end);
+            if vis_start < vis_end {
+                for vrow_idx in vis_start..vis_end {
+                    let screen_y = viewport_rect.y + (vrow_idx - top) as u16;
+                    if let Some(cell) = buf.cell_mut((bar_x, screen_y)) {
+                        cell.set_symbol("▍");
+                        cell.set_style(bar_style);
+                        cell.set_diff_option(CellDiffOption::None);
+                    }
+                }
+            } else if fb.vrow_start >= top && fb.vrow_start < end {
+                let screen_y = viewport_rect.y + (fb.vrow_start - top) as u16;
                 if let Some(cell) = buf.cell_mut((bar_x, screen_y)) {
                     cell.set_symbol("▍");
                     cell.set_style(bar_style);
                     cell.set_diff_option(CellDiffOption::None);
                 }
             }
-        } else if fb.vrow_start >= top && fb.vrow_start < end {
-            let screen_y = viewport_rect.y + (fb.vrow_start - top) as u16;
-            if let Some(cell) = buf.cell_mut((bar_x, screen_y)) {
+        } else if viewport_rect.width > 0
+            && viewport_rect.height > 0
+            && fb.vrow_start < end
+            && fb.vrow_end >= top
+        {
+            let vis_start = fb.vrow_start.max(top);
+            let screen_y = viewport_rect.y + (vis_start - top) as u16;
+            crate::ui::sanitize_span_edges(buf, viewport_rect.x, viewport_rect.x + 1, screen_y);
+            if let Some(cell) = buf.cell_mut((viewport_rect.x, screen_y)) {
                 cell.set_symbol("▍");
                 cell.set_style(bar_style);
                 cell.set_diff_option(CellDiffOption::None);
             }
         }
     }
-    if session.mode != Mode::Read && !in_collapsed_drawer {
+    if session.mode != Mode::Read
+        && !in_collapsed_drawer
+        && viewport_rect.width > 0
+        && viewport_rect.height > 0
+    {
         let cv = layout.cursor_visual_pos(
             session.cursor,
             session.cursor_affinity,
@@ -187,6 +220,7 @@ fn render_row(
     selection: Option<VisualSelection>,
     overlay: &mut RenderOverlay,
     block_slice_ranges: &mut BTreeMap<usize, (u16, usize, usize)>,
+    ascii_diag_ranges: &mut BTreeMap<usize, (u16, u16)>,
 ) {
     let area_right = viewport_rect.right();
     let right_limit = (origin_x + content_w).min(area_right);
@@ -253,6 +287,11 @@ fn render_row(
                     right,
                     muted,
                 );
+            }
+            if let Some(drawer_id) = layout.active_drawer {
+                overlay
+                    .drawer_caption_rects
+                    .push((Rect::new(origin_x, screen_y, content_w, 1), drawer_id));
             }
         }
         RowKind::FrontmatterSummary { summary } => {
@@ -342,6 +381,14 @@ fn render_row(
             }
         }
         RowKind::AsciiDiagram => {
+            if let Some(src_line) = row.source_line {
+                ascii_diag_ranges
+                    .entry(src_line)
+                    .and_modify(|entry| {
+                        entry.1 = entry.1.max(screen_y);
+                    })
+                    .or_insert((screen_y, screen_y));
+            }
             fill_band(
                 buf,
                 origin_x,

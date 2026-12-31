@@ -32,6 +32,86 @@ pub(crate) fn drawer_range_in_parsed(
     }
 }
 
+pub(crate) fn drawer_id_at_line(
+    parsed: &crate::doc::cache::ParsedDoc,
+    line: usize,
+) -> Option<crate::doc::DrawerId> {
+    if parsed.scanned.frontmatter_end.is_some_and(|e| line <= e) {
+        return Some(crate::doc::DrawerId::Frontmatter);
+    }
+    if let Some(idx) = parsed
+        .scanned
+        .diagrams
+        .iter()
+        .position(|b| line >= b.start_line && line <= b.end_line)
+    {
+        return Some(crate::doc::DrawerId::Diagram(idx));
+    }
+    if let Some(idx) = parsed
+        .scanned
+        .display_math
+        .iter()
+        .position(|b| line >= b.start_line && line <= b.end_line)
+    {
+        return Some(crate::doc::DrawerId::Math(idx));
+    }
+    None
+}
+
+pub(crate) fn empty_drawer_shell_range(
+    parsed: &crate::doc::cache::ParsedDoc,
+    line: usize,
+) -> Option<(usize, usize)> {
+    use crate::doc::cache::LineRole;
+    let (block_start, block_end) = match parsed.line_role(line) {
+        LineRole::DrawerFence {
+            block_start,
+            block_end,
+        }
+        | LineRole::DrawerBody {
+            block_start,
+            block_end,
+        } => (block_start, block_end),
+        LineRole::Editable => {
+            // `pulldown-cmark` stops DisplayMath across a blank line, so recognize `$$\n\n$$`.
+            if line > 0
+                && line + 1 < parsed.line_starts.len()
+                && parsed.line_str(line).is_empty()
+                && parsed.line_str(line - 1).trim() == "$$"
+                && parsed.line_str(line + 1).trim() == "$$"
+                && parsed.line_role(line - 1) == LineRole::Editable
+                && parsed.line_role(line + 1) == LineRole::Editable
+                && parsed.table_at_line(line).is_none()
+            {
+                return Some((line - 1, line + 1));
+            }
+            return None;
+        }
+        _ => return None,
+    };
+    if parsed.is_editable_unclosed_opener(block_start) {
+        return None;
+    }
+    if let Some(diag) = parsed
+        .scanned
+        .diagrams
+        .iter()
+        .find(|d| d.start_line == block_start && d.end_line == block_end)
+        && !diag.has_closing_fence
+    {
+        return None;
+    }
+    let is_empty_two_line = block_end == block_start + 1;
+    let is_sole_empty_body =
+        block_end == block_start + 2 && parsed.line_str(block_start + 1).is_empty();
+    (is_empty_two_line || is_sole_empty_body).then_some((block_start, block_end))
+}
+
+pub(crate) fn is_empty_single_row_table(block: &hortus_document::table_model::TableBlock) -> bool {
+    block.model.row_count() == 1
+        && (0..block.model.col_count()).all(|c| block.model.display_cell(0, c).trim().is_empty())
+}
+
 impl DocSession {
     /// Returns `(start_line, end_line, model)` when in `Edit` mode inside a closed non-Mermaid fenced code block.
     fn code_block_at_cursor(&self) -> Option<(usize, usize, FencedCodeModel)> {
@@ -70,6 +150,85 @@ impl DocSession {
             parsed.line_role(self.cursor.line),
             crate::doc::cache::LineRole::DrawerFence { .. }
         ) && !parsed.is_editable_unclosed_opener(self.cursor.line)
+    }
+
+    fn drawer_fence_redirect(&self) -> Option<(usize, usize, usize, bool)> {
+        if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
+            return None;
+        }
+        let parsed = self.parsed();
+        let crate::doc::cache::LineRole::DrawerFence {
+            block_start,
+            block_end,
+        } = parsed.line_role(self.cursor.line)
+        else {
+            return None;
+        };
+        if parsed.is_editable_unclosed_opener(self.cursor.line) {
+            return None;
+        }
+        if block_end <= block_start + 1 {
+            let ins_byte = parsed.line_starts[block_start] + parsed.line_str(block_start).len();
+            Some((ins_byte, block_start + 1, 0, true))
+        } else if self.cursor.line <= block_start {
+            Some((0, block_start + 1, 0, false))
+        } else {
+            let target_line = block_end - 1;
+            let col = parsed.line_str(target_line).len();
+            Some((0, target_line, col, false))
+        }
+    }
+
+    pub(crate) fn delete_block_lines_atomic(&mut self, start_line: usize, end_line: usize) -> bool {
+        let parsed = self.parsed();
+        let line_count = parsed.line_starts.len();
+        if line_count == 0 {
+            return false;
+        }
+        let lo = start_line.min(end_line).min(line_count - 1);
+        let hi = start_line.max(end_line).min(line_count - 1);
+        let starts = &parsed.line_starts;
+        let slice_start = starts[lo];
+        let slice_end = starts[hi] + parsed.line_str(hi).len();
+        let (del_s, del_e, next_cursor) = if lo == 0 && hi + 1 == line_count {
+            (
+                slice_start,
+                slice_end,
+                SourcePos {
+                    line: 0,
+                    byte_col: 0,
+                },
+            )
+        } else if hi + 1 < line_count {
+            (
+                slice_start,
+                starts[hi + 1],
+                SourcePos {
+                    line: lo,
+                    byte_col: 0,
+                },
+            )
+        } else {
+            let prev_line = lo - 1;
+            let prev_len = parsed.line_str(prev_line).len();
+            (
+                starts[prev_line] + prev_len,
+                slice_end,
+                SourcePos {
+                    line: prev_line,
+                    byte_col: prev_len,
+                },
+            )
+        };
+        drop(parsed);
+        let ok = self.replace_doc_byte_range_atomic(del_s, del_e, "", next_cursor);
+        if ok {
+            self.expanded_drawer = None;
+            self.collapsed_drawer = None;
+            self.sanitize_edit_cursor_landing();
+            self.sync_expanded_drawer_for_cursor();
+        }
+        ok
     }
 
     pub(super) fn replace_line_range(
@@ -198,13 +357,42 @@ impl DocSession {
             self.collapsed_drawer = None;
             return;
         }
-        if self.on_protected_drawer_fence() {
-            return;
-        }
         self.collapsed_drawer = None;
         let normalized = crate::ui::sanitize_doc_text(insertion);
         if normalized.is_empty() {
             return;
+        }
+        if let Some((ins_byte, target_line, target_col, is_empty_2line)) =
+            self.drawer_fence_redirect()
+        {
+            if is_empty_2line {
+                let before = self.snapshot_for_undo_mut();
+                let payload = format!("\n{normalized}");
+                let parsed = self.ensure_parsed_mut();
+                let u16_pos = parsed.text[..ins_byte.min(parsed.text.len())]
+                    .encode_utf16()
+                    .count();
+                if self.doc.replace(u16_pos, 0, &payload).is_err() {
+                    return;
+                }
+                self.dirty = true;
+                self.preferred_col = None;
+                self.active_table_cell = None;
+                self.pending_table_space = None;
+                let new_u16 = u16_pos + payload.encode_utf16().count();
+                let updated = self.ensure_parsed_mut();
+                self.cursor = updated.utf16_to_pos(new_u16);
+                self.sync_expanded_drawer_for_cursor();
+                self.record_undo(before, UndoGroupKind::Atomic);
+                return;
+            }
+            self.cursor = SourcePos {
+                line: target_line,
+                byte_col: target_col,
+            };
+            self.active_table_cell = None;
+            self.pending_table_space = None;
+            self.preferred_col = None;
         }
         let before = self.snapshot_for_undo_mut();
         let is_single_char = normalized.chars().count() == 1
@@ -264,7 +452,43 @@ impl DocSession {
         let new_u16 = u16_pos + normalized.encode_utf16().count();
         let updated = self.ensure_parsed_mut();
         self.cursor = updated.utf16_to_pos(new_u16);
-        self.record_undo(before, group_kind);
+        let mut final_group = group_kind;
+        if self.sanitize_hidden_fence_after_edit(true) {
+            final_group = UndoGroupKind::Atomic;
+        }
+        self.sync_expanded_drawer_for_cursor();
+        self.record_undo(before, final_group);
+    }
+
+    pub(super) fn sanitize_hidden_fence_after_edit(&mut self, append_eof_newline: bool) -> bool {
+        if self.mode != Mode::Edit || self.kind != DocumentKind::Markdown {
+            return false;
+        }
+        let updated = self.ensure_parsed_mut();
+        let role = updated.line_role(self.cursor.line);
+        if let crate::doc::cache::LineRole::HiddenCodeFence { block_end, .. } = role
+            && !updated.is_editable_unclosed_opener(self.cursor.line)
+        {
+            if append_eof_newline
+                && self.cursor.line == block_end
+                && block_end + 1 == updated.line_starts.len()
+            {
+                let end_u16 = updated.total_u16_len;
+                drop(updated);
+                if self.doc.replace(end_u16, 0, "\n").is_ok() {
+                    let _ = self.ensure_parsed_mut();
+                    self.cursor = SourcePos {
+                        line: block_end + 1,
+                        byte_col: 0,
+                    };
+                    return true;
+                }
+            } else {
+                drop(updated);
+            }
+            self.sanitize_edit_cursor_landing();
+        }
+        false
     }
 
     pub fn insert_newline(&mut self) {
@@ -278,8 +502,38 @@ impl DocSession {
             self.collapsed_drawer = None;
             return;
         }
-        if self.on_protected_drawer_fence() {
-            return;
+        if let Some((ins_byte, target_line, target_col, is_empty_2line)) =
+            self.drawer_fence_redirect()
+        {
+            self.collapsed_drawer = None;
+            if is_empty_2line {
+                let before = self.snapshot_for_undo_mut();
+                let parsed = self.ensure_parsed_mut();
+                let u16_pos = parsed.text[..ins_byte.min(parsed.text.len())]
+                    .encode_utf16()
+                    .count();
+                if self.doc.replace(u16_pos, 0, "\n").is_err() {
+                    return;
+                }
+                self.dirty = true;
+                self.preferred_col = None;
+                self.active_table_cell = None;
+                self.pending_table_space = None;
+                self.cursor = SourcePos {
+                    line: target_line,
+                    byte_col: 0,
+                };
+                self.sync_expanded_drawer_for_cursor();
+                self.record_undo(before, UndoGroupKind::Atomic);
+                return;
+            }
+            self.cursor = SourcePos {
+                line: target_line,
+                byte_col: target_col,
+            };
+            self.active_table_cell = None;
+            self.pending_table_space = None;
+            self.preferred_col = None;
         }
         self.collapsed_drawer = None;
 
@@ -331,7 +585,11 @@ impl DocSession {
             return;
         }
         if self.on_protected_drawer_fence() {
-            self.undo.break_group();
+            if let Some((bs, be)) = empty_drawer_shell_range(&self.parsed(), self.cursor.line) {
+                self.delete_block_lines_atomic(bs, be);
+            } else {
+                self.undo.break_group();
+            }
             return;
         }
         self.collapsed_drawer = None;
@@ -339,7 +597,11 @@ impl DocSession {
         if let Some((block, row, col)) = self.table_at_cursor() {
             let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
             if disp_cursor == 0 {
-                self.undo.break_group();
+                if is_empty_single_row_table(&block) {
+                    self.delete_block_lines_atomic(block.start_line, block.end_line);
+                } else {
+                    self.undo.break_group();
+                }
                 return;
             }
             let before = self.snapshot_for_undo_mut();
@@ -365,15 +627,7 @@ impl DocSession {
                     && model.had_zero_body_lines()
                     && model.has_closing_fence()
                 {
-                    let before = self.snapshot_for_undo_mut();
-                    if self.replace_line_range(start_line, end_line, "") {
-                        self.cursor = SourcePos {
-                            line: start_line,
-                            byte_col: 0,
-                        };
-                        self.preferred_col = None;
-                        self.record_undo(before, UndoGroupKind::Atomic);
-                    }
+                    self.delete_block_lines_atomic(start_line, end_line);
                     return;
                 }
                 self.undo.break_group();
@@ -395,6 +649,15 @@ impl DocSession {
             return;
         }
 
+        if self.mode == Mode::Edit
+            && self.kind == DocumentKind::Markdown
+            && self.cursor.byte_col == 0
+            && let Some((bs, be)) = empty_drawer_shell_range(&self.parsed(), self.cursor.line)
+        {
+            self.delete_block_lines_atomic(bs, be);
+            return;
+        }
+
         let parsed = self.ensure_parsed_mut();
         let line_text = parsed.line_str(self.cursor.line);
         if self.cursor.byte_col > 0 {
@@ -411,6 +674,8 @@ impl DocSession {
                     self.cursor.byte_col = prev;
                     self.dirty = true;
                     self.preferred_col = None;
+                    self.sanitize_hidden_fence_after_edit(false);
+                    self.sync_expanded_drawer_for_cursor();
                     self.record_undo(
                         before,
                         UndoGroupKind::DeleteBackward {
@@ -439,6 +704,8 @@ impl DocSession {
                 };
                 self.dirty = true;
                 self.preferred_col = None;
+                self.sanitize_hidden_fence_after_edit(false);
+                self.sync_expanded_drawer_for_cursor();
                 self.record_undo(before, UndoGroupKind::Atomic);
             }
         }
@@ -456,7 +723,11 @@ impl DocSession {
             return;
         }
         if self.on_protected_drawer_fence() {
-            self.undo.break_group();
+            if let Some((bs, be)) = empty_drawer_shell_range(&self.parsed(), self.cursor.line) {
+                self.delete_block_lines_atomic(bs, be);
+            } else {
+                self.undo.break_group();
+            }
             return;
         }
         self.collapsed_drawer = None;
@@ -464,7 +735,11 @@ impl DocSession {
         if let Some((block, row, col)) = self.table_at_cursor() {
             let (mut disp, disp_cursor) = self.current_table_cell_display(&block, row, col);
             if disp_cursor >= disp.len() {
-                self.undo.break_group();
+                if is_empty_single_row_table(&block) {
+                    self.delete_block_lines_atomic(block.start_line, block.end_line);
+                } else {
+                    self.undo.break_group();
+                }
                 return;
             }
             let before = self.snapshot_for_undo_mut();
@@ -491,15 +766,7 @@ impl DocSession {
                     && model.had_zero_body_lines()
                     && model.has_closing_fence()
                 {
-                    let before = self.snapshot_for_undo_mut();
-                    if self.replace_line_range(start_line, end_line, "") {
-                        self.cursor = SourcePos {
-                            line: start_line,
-                            byte_col: 0,
-                        };
-                        self.preferred_col = None;
-                        self.record_undo(before, UndoGroupKind::Atomic);
-                    }
+                    self.delete_block_lines_atomic(start_line, end_line);
                     return;
                 }
                 self.undo.break_group();
@@ -520,6 +787,14 @@ impl DocSession {
             return;
         }
 
+        if self.mode == Mode::Edit
+            && self.kind == DocumentKind::Markdown
+            && let Some((bs, be)) = empty_drawer_shell_range(&self.parsed(), self.cursor.line)
+        {
+            self.delete_block_lines_atomic(bs, be);
+            return;
+        }
+
         let parsed = self.ensure_parsed_mut();
         let line_text = parsed.line_str(self.cursor.line);
         if self.cursor.byte_col < line_text.len() {
@@ -535,6 +810,8 @@ impl DocSession {
                     let line = self.cursor.line;
                     self.dirty = true;
                     self.preferred_col = None;
+                    self.sanitize_hidden_fence_after_edit(false);
+                    self.sync_expanded_drawer_for_cursor();
                     self.record_undo(
                         before,
                         UndoGroupKind::DeleteForward {
@@ -556,6 +833,8 @@ impl DocSession {
             if self.doc.replace(start_u16, 1, "").is_ok() {
                 self.dirty = true;
                 self.preferred_col = None;
+                self.sanitize_hidden_fence_after_edit(false);
+                self.sync_expanded_drawer_for_cursor();
                 self.record_undo(before, UndoGroupKind::Atomic);
             }
         }

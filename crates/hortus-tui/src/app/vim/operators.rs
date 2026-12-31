@@ -4,7 +4,10 @@
 
 //! Vim operator-pending dispatch (`d`/`c`/`y`, `f`/`t`/`F`/`T`, `iw`/`aw`).
 
-use super::edits::{operate_byte_range, operate_line_range};
+use super::edits::{
+    delete_line_span_atomic, empty_block_shell_at_line, is_empty_code_body, operate_byte_range,
+    operate_line_range,
+};
 use super::motions::{
     editable_line_text, first_non_blank_col, motion_word_backward, motion_word_end,
     motion_word_forward,
@@ -24,9 +27,21 @@ pub(super) fn handle_operator_pending(
     layout: &VisualLayout,
 ) -> bool {
     if op == VimOperator::Delete
-        && super::drawers::collapsed_foldable_at_cursor(ws.active_session(), layout).is_some()
+        && let Some(fb) = super::drawers::collapsed_foldable_at_cursor(ws.active_session(), layout)
     {
         ws.vim.clear_pending();
+        if code == KeyCode::Char('d')
+            && let Some(reg) = delete_line_span_atomic(
+                ws.active_session_mut(),
+                fb.start_line,
+                fb.end_line,
+                true,
+                false,
+            )
+        {
+            store_register(ws, reg);
+            ws.toast = None;
+        }
         return true;
     }
     if code == KeyCode::Char('g') {
@@ -108,6 +123,20 @@ pub(super) fn handle_operator_pending(
             ws.toast = None;
             return true;
         }
+    }
+    if op == VimOperator::Delete
+        && code == KeyCode::Char('d')
+        && let Some((bs, be)) = {
+            let s = ws.active_session();
+            empty_block_shell_at_line(&s.parsed(), s.cursor.line)
+        }
+    {
+        ws.vim.clear_pending();
+        if let Some(reg) = delete_line_span_atomic(ws.active_session_mut(), bs, be, true, false) {
+            store_register(ws, reg);
+            ws.toast = None;
+        }
+        return true;
     }
     let count = ws.vim.take_total_count();
     ws.vim.pending_op = None;
@@ -284,6 +313,11 @@ pub(super) fn apply_word_object_op(
 }
 
 pub(super) fn apply_line_operator(ws: &mut Workspace, op: VimOperator, target_line: usize) {
+    if op == VimOperator::Change && is_empty_code_body(ws.active_session()) {
+        ws.active_session_mut().break_undo_group();
+        ws.vim.mode = VimMode::Insert;
+        return;
+    }
     let cur_line = ws.active_session().cursor.line;
     let delete = op != VimOperator::Yank;
     let clear_for_change = op == VimOperator::Change;
@@ -374,7 +408,7 @@ fn finish_byte_op(ws: &mut Workspace, op: VimOperator, s_b: usize, e_b: usize) {
         if ws.active_session().doc.revision() != before_rev {
             ws.active_session_mut().undo.begin_compound_group();
             ws.vim.mode = VimMode::Insert;
-        } else if !protected {
+        } else if !protected || is_empty_code_body(ws.active_session()) {
             ws.active_session_mut().break_undo_group();
             ws.vim.mode = VimMode::Insert;
         }

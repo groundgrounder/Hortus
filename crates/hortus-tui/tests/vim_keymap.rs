@@ -635,12 +635,15 @@ targetcase
     h.press(KeyCode::Char('k'), KeyModifiers::empty());
     assert!(h.ws.active_session().cursor.byte_col < after_gj);
 
-    // Empty code block: `dd`/`x` do not eat fences; `o` inserts strictly inside fences.
+    // Empty code block: `x` does not eat fences; `dd` atomically deletes (undoable); `o` inserts strictly inside fences.
     h.ws.active_session_mut().set_cursor_1based(4, 1);
     h.frame();
     h.press(KeyCode::Char('x'), KeyModifiers::empty());
+    assert!(h.ws.active_session().text().contains("```rust\n```"));
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
+    assert!(!h.ws.active_session().text().contains("```rust\n```"));
+    h.press(KeyCode::Char('u'), KeyModifiers::empty());
     assert!(h.ws.active_session().text().contains("```rust\n```"));
     h.press(KeyCode::Char('o'), KeyModifiers::empty());
     h.type_str("fn f() {}");

@@ -242,13 +242,14 @@ fn unclosed_and_empty_code_blocks_and_drawer_fence_protection() {
     fs::write(&empty_code, "```rust\n```\n").unwrap();
     let (_t2, mut h2) = open_ws(&empty_code, Mode::Edit, ProtoArg::Ascii, 80, 24);
     h2.press(KeyCode::Backspace, KeyModifiers::NONE);
-    assert_eq!(h2.ws.active_session().text().as_ref(), "\n");
+    assert_eq!(h2.ws.active_session().text().as_ref(), "");
     h2.press(KeyCode::Char('z'), KeyModifiers::CONTROL);
     assert_eq!(h2.ws.active_session().text().as_ref(), "```rust\n```\n");
     h2.press(KeyCode::Delete, KeyModifiers::NONE);
-    assert_eq!(h2.ws.active_session().text().as_ref(), "\n");
+    assert_eq!(h2.ws.active_session().text().as_ref(), "");
 
-    // 3. Mode::Edit protects closed DrawerFence from insert/backspace/delete.
+    // 3. Mode::Edit protects non-empty closed DrawerFence from backspace/delete,
+    // while typing redirects cleanly into the drawer body.
     let drawer = vault.path().join("drawer.md");
     fs::write(&drawer, "---\ntitle: hi\n---\n\nbody\n").unwrap();
     let (_t3, mut h3) = open_ws(&drawer, Mode::Edit, ProtoArg::Ascii, 80, 24);
@@ -258,10 +259,14 @@ fn unclosed_and_empty_code_blocks_and_drawer_fence_protection() {
     };
     let before = h3.ws.active_session().text();
     h3.ws.active_session_mut().collapsed_drawer = None;
-    h3.press(KeyCode::Char('X'), KeyModifiers::NONE);
     h3.press(KeyCode::Backspace, KeyModifiers::NONE);
     h3.press(KeyCode::Delete, KeyModifiers::NONE);
     assert_eq!(h3.ws.active_session().text(), before);
+    h3.press(KeyCode::Char('X'), KeyModifiers::NONE);
+    assert_eq!(
+        h3.ws.active_session().text().as_ref(),
+        "---\nXtitle: hi\n---\n\nbody\n"
+    );
 
     // 4. Collapsed drawer edit only expands without modifying source text.
     let math_note = vault.path().join("dm.md");

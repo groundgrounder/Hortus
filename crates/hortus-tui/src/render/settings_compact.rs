@@ -26,6 +26,7 @@ pub(super) fn render_settings_compact_edit(
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y;
     let rect = Rect::new(x, y, w, h);
+    overlay.modal_rect = Some(rect);
     let bg = palette.mantle_bg_color();
     fill_rect(buf, rect, bg);
 

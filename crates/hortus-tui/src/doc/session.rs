@@ -410,6 +410,7 @@ impl DocSession {
         self.collapsed_drawer = None;
         self.dirty = !clean;
         self.clamp_cursor();
+        self.sanitize_hidden_fence_after_edit(false);
         self.sync_expanded_drawer_for_cursor();
         let _ = self.ensure_parsed_mut();
         true
@@ -470,6 +471,18 @@ impl DocSession {
         if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
             return false;
         }
+        if text.get(s..e) == Some(replacement) {
+            self.cursor = next_cursor;
+            self.cursor_affinity = WrapAffinity::Downstream;
+            self.active_table_cell = None;
+            self.pending_table_space = None;
+            self.preferred_col = None;
+            self.free_scroll = false;
+            self.collapsed_drawer = None;
+            self.clamp_cursor();
+            self.sync_expanded_drawer_for_cursor();
+            return true;
+        }
         let before = self.snapshot_for_undo();
         let start_u16 = text[..s].encode_utf16().count();
         let del_u16 = text[s..e].encode_utf16().count();
@@ -485,6 +498,7 @@ impl DocSession {
         self.collapsed_drawer = None;
         self.dirty = true;
         self.clamp_cursor();
+        self.sanitize_hidden_fence_after_edit(false);
         self.sync_expanded_drawer_for_cursor();
         self.record_undo(before, UndoGroupKind::Atomic);
         true

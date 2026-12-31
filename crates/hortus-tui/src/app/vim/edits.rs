@@ -16,6 +16,144 @@ fn is_vim_guarded_line(parsed: &ParsedDoc, line: usize) -> bool {
     parsed.line_role(line).is_protected() || parsed.table_at_line(line).is_some()
 }
 
+pub(super) fn is_empty_code_body(session: &DocSession) -> bool {
+    matches!(
+        session.parsed().line_role(session.cursor.line),
+        LineRole::CodeBody { is_empty: true, .. }
+    )
+}
+
+pub(super) fn empty_block_shell_at_line(parsed: &ParsedDoc, line: usize) -> Option<(usize, usize)> {
+    if let LineRole::CodeBody {
+        block_start,
+        block_end,
+        is_empty: true,
+    } = parsed.line_role(line)
+    {
+        return Some((block_start, block_end));
+    }
+    if let Some(range) = crate::doc::edit_blocks::empty_drawer_shell_range(parsed, line) {
+        return Some(range);
+    }
+    parsed
+        .table_at_line(line)
+        .filter(|t| crate::doc::edit_blocks::is_empty_single_row_table(t))
+        .map(|t| (t.start_line, t.end_line))
+}
+
+pub(super) fn visual_line_covers_complete_blocks(parsed: &ParsedDoc, lo: usize, hi: usize) -> bool {
+    let mut has_block = false;
+    let mut check_block = |s: usize, e: usize| -> bool {
+        if lo <= e && s <= hi {
+            has_block = true;
+            lo <= s && e <= hi
+        } else {
+            true
+        }
+    };
+    if let Some(fm_end) = parsed.scanned.frontmatter_end
+        && !check_block(0, fm_end)
+    {
+        return false;
+    }
+    for d in &parsed.scanned.diagrams {
+        if !check_block(d.start_line, d.end_line) {
+            return false;
+        }
+    }
+    for m in &parsed.scanned.display_math {
+        if !check_block(m.start_line, m.end_line) {
+            return false;
+        }
+    }
+    for c in &parsed.scanned.code_blocks {
+        if !check_block(c.start_line, c.end_line) {
+            return false;
+        }
+    }
+    for t in &parsed.tables {
+        if !check_block(t.start_line, t.end_line) {
+            return false;
+        }
+    }
+    has_block
+}
+
+/// Atomically deletes/yanks/changes an arbitrary inclusive line range `[raw_start..=raw_end]`.
+/// Callers must verify that the range either represents a complete block/shell or safe lines.
+pub(super) fn delete_line_span_atomic(
+    session: &mut DocSession,
+    raw_start: usize,
+    raw_end: usize,
+    delete: bool,
+    clear_for_change: bool,
+) -> Option<VimRegister> {
+    let parsed = session.parsed();
+    let line_count = parsed.line_starts.len();
+    if line_count == 0 {
+        return None;
+    }
+    let lo = raw_start.min(raw_end).min(line_count - 1);
+    let hi = raw_start.max(raw_end).min(line_count - 1);
+    let starts = &parsed.line_starts;
+    let slice_start = starts[lo];
+    let slice_end = starts[hi] + parsed.line_str(hi).len();
+    let reg = VimRegister {
+        text: format!("{}\n", &parsed.text[slice_start..slice_end]),
+        linewise: true,
+    };
+    if !delete {
+        return Some(reg);
+    }
+    let (del_s, del_e, next_cursor) = if clear_for_change || (lo == 0 && hi + 1 == line_count) {
+        (
+            slice_start,
+            slice_end,
+            SourcePos {
+                line: lo,
+                byte_col: 0,
+            },
+        )
+    } else if hi + 1 < line_count {
+        let next_col = if is_vim_guarded_line(&parsed, hi + 1) {
+            0
+        } else {
+            first_non_blank_col(parsed.line_str(hi + 1))
+        };
+        (
+            slice_start,
+            starts[hi + 1],
+            SourcePos {
+                line: lo,
+                byte_col: next_col,
+            },
+        )
+    } else {
+        let prev_line = lo - 1;
+        let prev_str = parsed.line_str(prev_line);
+        let next_col = if is_vim_guarded_line(&parsed, prev_line) {
+            0
+        } else {
+            first_non_blank_col(prev_str)
+        };
+        (
+            starts[prev_line] + prev_str.len(),
+            slice_end,
+            SourcePos {
+                line: prev_line,
+                byte_col: next_col,
+            },
+        )
+    };
+    drop(parsed);
+    session.replace_doc_byte_range_atomic(del_s, del_e, "", next_cursor);
+    session.expanded_drawer = None;
+    session.collapsed_drawer = None;
+    session.sanitize_edit_cursor_landing();
+    session.sync_expanded_drawer_for_cursor();
+    Some(reg)
+}
+
 /// Inserts a blank line strictly inside hidden code/drawer fences when executing `o` or `O`.
 pub(super) fn open_line(session: &mut DocSession, above: bool) -> bool {
     let parsed = session.parsed();

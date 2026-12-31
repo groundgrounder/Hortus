@@ -585,15 +585,24 @@ flowchart LR
     fs::write(&note, src).unwrap();
     let (_t, mut h) = open_ws(&note, Mode::Edit, Keymap::Vim, 100, 35);
 
-    // Frontmatter `---` protected from dd and x.
+    // Collapsed frontmatter protects `x`, while `dd` atomically deletes the whole block (undoable).
     h.ws.active_session_mut().cursor = SourcePos {
         line: 0,
         byte_col: 0,
     };
     h.frame();
-    h.press(KeyCode::Char('d'), KeyModifiers::NONE);
-    h.press(KeyCode::Char('d'), KeyModifiers::NONE);
     h.press(KeyCode::Char('x'), KeyModifiers::NONE);
+    h.frame();
+    assert!(
+        h.ws.active_session()
+            .text()
+            .starts_with("---\ntitle: demo\n---")
+    );
+    h.press(KeyCode::Char('d'), KeyModifiers::NONE);
+    h.press(KeyCode::Char('d'), KeyModifiers::NONE);
+    h.frame();
+    assert!(!h.ws.active_session().text().contains("title: demo"));
+    h.press(KeyCode::Char('u'), KeyModifiers::NONE);
     h.frame();
     assert!(
         h.ws.active_session()

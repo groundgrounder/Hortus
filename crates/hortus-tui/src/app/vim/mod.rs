@@ -373,10 +373,17 @@ fn execute_search(ws: &mut Workspace, raw: &str, forward: bool) {
                 .min(tbl.model.col_count().saturating_sub(1));
         (tbl.start_line, row, col)
     });
+    let hit_drawer = crate::doc::edit_blocks::drawer_id_at_line(&parsed, hit.line);
     ws.vim.search_highlight_suppressed = false;
     let s = ws.active_session_mut();
     s.jump_to_pos(hit, true);
     s.active_table_cell = table_cell;
+    if s.mode == crate::doc::Mode::Edit
+        && let Some(drawer_id) = hit_drawer
+    {
+        s.expanded_drawer = Some(drawer_id);
+        s.collapsed_drawer = None;
+    }
     ws.toast = None;
 }
 

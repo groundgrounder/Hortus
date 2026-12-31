@@ -412,28 +412,40 @@ tail",
         }
     );
 
-    // Clicking DrawerCaption or TableRule must NOT jump to (0, 0).
+    // Clicking DrawerCaption collapses the expanded drawer without moving the cursor.
     let cap_vrow = h
         .layout()
         .rows
         .iter()
         .position(|r| matches!(r.kind, RowKind::DrawerCaption { .. }))
         .unwrap();
+    let cur_before = h.ws.active_session().cursor;
+    let cy_cap =
+        h.last_overlay.content_origin_y + (cap_vrow - h.ws.active_session().scroll_row) as u16;
+    h.click(h.last_overlay.content_origin_x + 2, cy_cap);
+    assert_eq!(h.ws.active_session().cursor, cur_before);
+    assert_eq!(
+        h.ws.active_session().collapsed_drawer,
+        Some(DrawerId::Diagram(0))
+    );
+    h.frame();
+
+    // Clicking TableRule focuses cell (0, 0) of that table instead of jumping to (0, 0).
     let rule_vrow = h
         .layout()
         .rows
         .iter()
         .position(|r| matches!(r.kind, RowKind::TableRule))
         .unwrap();
-    let cur_before = h.ws.active_session().cursor;
-    let cy_cap =
-        h.last_overlay.content_origin_y + (cap_vrow - h.ws.active_session().scroll_row) as u16;
-    h.click(h.last_overlay.content_origin_x + 2, cy_cap);
-    assert_eq!(h.ws.active_session().cursor, cur_before);
+    let tbl_start = h.layout().rows[rule_vrow].source_line.unwrap() - 1;
     let cy_rule =
         h.last_overlay.content_origin_y + (rule_vrow - h.ws.active_session().scroll_row) as u16;
     h.click(h.last_overlay.content_origin_x + 2, cy_rule);
-    assert_eq!(h.ws.active_session().cursor, cur_before);
+    assert_eq!(h.ws.active_session().cursor.line, tbl_start);
+    assert_eq!(
+        h.ws.active_session().active_table_cell,
+        Some((tbl_start, 0, 0))
+    );
 
     // Clicking blank area below document end lands at EOL of last line ("tail").
     let below_y = h.last_overlay.content_origin_y + h.last_overlay.viewport_rows - 1;
