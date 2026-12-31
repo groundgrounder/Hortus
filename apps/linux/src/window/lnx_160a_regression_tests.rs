@@ -32,9 +32,7 @@ use crate::services::api_secret_store::{
 use crate::settings::dialog::{ApiRuntimeFactory, SettingsDialog};
 use crate::window::HortusWindow;
 use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
-use crate::window::l19b_reading_dblclick_tests::{
-    find_text_point_for_substring, scroll_reading_widget_into_middle,
-};
+use crate::window::l19b_reading_dblclick_tests::scroll_reading_widget_into_middle;
 use crate::window::source_nav::{SourceLink, bind_text_source_links, link_at_point_for_test};
 use gtk4::{gio, glib, prelude::*};
 use hortus_config::{AgentProfile, ApiAgentProfile};
@@ -1362,7 +1360,11 @@ fn lnx_160a_a5_heavy_doc_hotpaths_and_embedded_relative_link() {
             );
             find.teardown();
             heavy_win.close();
-            pump_ms(100);
+            let _ = pump_until(1000, || !heavy_win.is_mapped());
+            if heavy_win.is_visible() {
+                heavy_win.destroy();
+                pump_ms(60);
+            }
 
             // 3. 点击内嵌 `![[sub/child]]` 内的相对链接 `[sib](./sibling.md)` 必须打开 `sub/sibling.md` 而非根目录 `sibling.md`。
             let vault_for_app = vault.clone();
@@ -1426,29 +1428,74 @@ fn lnx_160a_a5_heavy_doc_hotpaths_and_embedded_relative_link() {
                         .expect("EmbedCard");
                     (card, tab.reading_scrolled.clone())
                 };
-                let (embed_tv, lx, ly) = embed_card
+                // 1. 先在 EmbedCard 内定位含 `sib` 的嵌入式 TextView/TextBuffer。
+                let (embed_tv, embed_buf) = embed_card
                     .embedded_text_views()
                     .into_iter()
                     .find_map(|(tv, buf)| {
-                        find_text_point_for_substring(&tv, &buf, "sib").map(|(x, y)| (tv, x, y))
+                        buf.text(&buf.start_iter(), &buf.end_iter(), true)
+                            .contains("sib")
+                            .then_some((tv, buf))
                     })
                     .expect("embedded TextView containing `sib`");
-                scroll_reading_widget_into_middle(&scrolled, embed_tv.upcast_ref(), ly);
-                pump_ms(80);
-                win.present();
                 assert!(pump_until(2000, || {
                     embed_tv.is_mapped() && embed_tv.width() > 0 && embed_tv.height() > 0
                 }));
+
+                // 2. 解析 `sib` 的字符区间与中段字符 `'i'` 偏移，等待 Pango 排版落定。
+                let embed_text = embed_buf
+                    .text(&embed_buf.start_iter(), &embed_buf.end_iter(), true)
+                    .to_string();
+                let sib_byte = embed_text.find("sib").expect("`sib` in embedded buffer");
+                let sib_start = embed_text[..sib_byte].chars().count() as i32;
+                let sib_end = sib_start + "sib".chars().count() as i32;
+                let sib_mid = sib_start + 1;
+                assert!(pump_until(2000, || {
+                    embed_tv
+                        .iter_location(&embed_buf.iter_at_offset(sib_mid))
+                        .height()
+                        > 0
+                }));
+
+                // 3. 先按当前排版把 `sib` 中段滚到阅读区中部，再置顶窗口并泵事件直到布局稳定。
+                let pre_rect = embed_tv.iter_location(&embed_buf.iter_at_offset(sib_mid));
+                let (_, pre_ly) = embed_tv.buffer_to_window_coords(
+                    gtk4::TextWindowType::Widget,
+                    pre_rect.x() + pre_rect.width().max(2) / 2,
+                    pre_rect.y() + pre_rect.height().max(2) / 2,
+                );
+                scroll_reading_widget_into_middle(&scrolled, embed_tv.upcast_ref(), pre_ly as f32);
+                win.present();
+                pump_ms(160);
+
+                // 4. 稳定后重新采样 `sib` 中段的窗口坐标，并反查字符偏移严格落在 `sib` 内。
+                let rect = embed_tv.iter_location(&embed_buf.iter_at_offset(sib_mid));
+                let (lx, ly) = embed_tv.buffer_to_window_coords(
+                    gtk4::TextWindowType::Widget,
+                    rect.x() + rect.width().max(2) / 2,
+                    rect.y() + rect.height().max(2) / 2,
+                );
+                let (bx, by) =
+                    embed_tv.window_to_buffer_coords(gtk4::TextWindowType::Widget, lx, ly);
+                let hit_offset = embed_tv.iter_at_location(bx, by).map(|it| it.offset());
+                assert!(
+                    hit_offset.is_some_and(|off| off >= sib_start && off < sib_end),
+                    "click target (lx={lx}, ly={ly}) must resolve inside `sib` char range {sib_start}..{sib_end}, got offset {hit_offset:?}"
+                );
+
+                // 5. XTest 真实点击前映射为根坐标，失败时附诊断信息。
                 let mut xtest = XTestClient::connect();
-                let (rx, ry) = xtest.widget_point_to_root(&embed_tv, lx, ly);
+                let (rx, ry) = xtest.widget_point_to_root(&embed_tv, lx as f32, ly as f32);
                 xtest.click_at(rx, ry, pump_ms);
 
                 assert!(
                     pump_until(4000, || {
                         win.inner.active_tab_path().as_deref() == Some("sub/sibling.md")
                     }),
-                    "clicking [sib](./sibling.md) inside ![[sub/child]] must open sub/sibling.md, got {:?}",
-                    win.inner.active_tab_path()
+                    "clicking [sib](./sibling.md) inside ![[sub/child]] must open sub/sibling.md, got {:?} (lx={lx}, ly={ly}, rx={rx}, ry={ry}, embed_tv={}x{})",
+                    win.inner.active_tab_path(),
+                    embed_tv.width(),
+                    embed_tv.height()
                 );
 
                 force_close_window(win);

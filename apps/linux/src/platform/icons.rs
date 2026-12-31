@@ -83,7 +83,7 @@ pub(crate) fn bind_paintable_theme_invalidation<P: IsA<gdk::Paintable>>(
         slot.extend([h1, h2, h3]);
     });
     widget.connect_unmap(move |_| {
-        let taken: Vec<_> = handlers.borrow_mut().drain(..).collect();
+        let taken = std::mem::take(&mut *handlers.borrow_mut());
         if !taken.is_empty() && adw::is_initialized() {
             let mgr = adw::StyleManager::default();
             for id in taken {

@@ -228,7 +228,7 @@ impl UndoStack {
         self.next_version = self.next_version.saturating_add(1);
         after.version_id = new_version;
         self.current_version = new_version;
-        let drained: Vec<UndoEntry> = self.redo_entries.drain(..).collect();
+        let drained = std::mem::take(&mut self.redo_entries);
         for redo in &drained {
             self.untrack_entry(redo);
         }
