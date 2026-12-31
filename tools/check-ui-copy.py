@@ -164,6 +164,10 @@ def extract_linux_placeholders(text: str) -> list[str]:
     return sorted(set(re.findall(r"\{\d+\}|\{guide\}", text)))
 
 
+def extract_tui_placeholders(text: str) -> list[str]:
+    return _extract_rust_format_placeholders(text)
+
+
 def extract_android_placeholders(text: str) -> list[str]:
     cleaned = text.replace("%%", "")
     return sorted(re.findall(r"%(?:\d+\$)?(?:\.\d+)?[sdf]", cleaned))
@@ -385,43 +389,121 @@ def scan_source_string_literals(path: Path, lang: str) -> list[tuple[int, str, s
     text = path.read_text(encoding="utf-8", errors="ignore")
     if lang == "rust":
         text = strip_rust_cfg_test_blocks(text)
+    raw_lines = text.splitlines()
     results: list[tuple[int, str, str]] = []
-    in_block = False
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
-        s = raw_line
-        if in_block:
-            if "*/" in s:
-                s = s.split("*/", 1)[1]
-                in_block = False
-            else:
-                continue
-        while "/*" in s:
-            before, after = s.split("/*", 1)
-            if "*/" in after:
-                s = before + after.split("*/", 1)[1]
-            else:
-                s = before
-                in_block = True
-                break
-        i = 0
-        n = len(s)
-        while i < n:
-            if s[i] == "/" and i + 1 < n and s[i + 1] == "/":
-                break
-            if s[i] == '"':
-                j = i + 1
-                while j < n:
-                    if s[j] == "\\":
-                        j += 2
-                        continue
-                    if s[j] == '"':
-                        break
-                    j += 1
-                if j < n:
-                    results.append((lineno, s[i + 1 : j], raw_line))
-                i = j + 1
-                continue
+    i = 0
+    n = len(text)
+    lineno = 1
+
+    def raw_line_at(ln: int) -> str:
+        return raw_lines[ln - 1] if 1 <= ln <= len(raw_lines) else ""
+
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            lineno += 1
             i += 1
+            continue
+        # Line comment `//...`
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            j = text.find("\n", i + 2)
+            if j == -1:
+                break
+            lineno += 1
+            i = j + 1
+            continue
+        # Block comment `/* ... */` (nested for Rust/Swift/Kotlin safety)
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text[j] == "\n":
+                    lineno += 1
+                    j += 1
+                elif text.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif text.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            i = j
+            continue
+        # Rust raw string literal: r"...", r#"..."#, br"...", br#"..."#
+        is_ident_prev = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+        if (
+            lang == "rust"
+            and not is_ident_prev
+            and (ch == "r" or (ch == "b" and i + 1 < n and text[i + 1] == "r"))
+        ):
+            j = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                start_ln = lineno
+                close = '"' + ("#" * hashes)
+                end = text.find(close, j + 1)
+                if end == -1:
+                    break
+                lit = text[j + 1 : end]
+                results.append((start_ln, lit, raw_line_at(start_ln)))
+                lineno += lit.count("\n")
+                i = end + len(close)
+                continue
+        # Char or byte literal (ignoring Rust lifetimes like 'a / 'static)
+        if ch == "'" or (
+            lang == "rust"
+            and not is_ident_prev
+            and ch == "b"
+            and i + 1 < n
+            and text[i + 1] == "'"
+        ):
+            j = i + (2 if ch == "b" else 1)
+            if j < n and text[j] == "\\":
+                k = j + 2
+                while k < n and k <= j + 12 and text[k] != "\n":
+                    if text[k] == "'":
+                        i = k + 1
+                        break
+                    k += 1
+                else:
+                    i += 1
+                continue
+            if j + 1 < n and text[j + 1] == "'" and text[j] != "\n":
+                i = j + 2
+                continue
+        # Normal or byte double-quoted string literal
+        if ch == '"' or (
+            lang == "rust"
+            and not is_ident_prev
+            and ch == "b"
+            and i + 1 < n
+            and text[i + 1] == '"'
+        ):
+            start_ln = lineno
+            j = i + (2 if ch == "b" else 1)
+            while j < n:
+                if text[j] == "\\":
+                    if j + 1 < n and text[j + 1] == "\n":
+                        lineno += 1
+                    j += 2
+                    continue
+                if text[j] == "\n":
+                    lineno += 1
+                if text[j] == '"':
+                    results.append(
+                        (start_ln, text[i + (2 if ch == "b" else 1) : j], raw_line_at(start_ln))
+                    )
+                    i = j + 1
+                    break
+                j += 1
+            else:
+                break
+            continue
+        i += 1
     return results
 
 
@@ -569,6 +651,28 @@ def check_entry(
                 file=file_rel,
                 locale="en",
             )
+
+    # Cross-platform exception exclusivity
+    platform_exceptions: dict[str, list[str]] = glossary.get("platform_exceptions", {})
+    if not key_is_allowlisted and isinstance(platform_exceptions, dict):
+        for owner_plat, terms in platform_exceptions.items():
+            if owner_plat == platform or not isinstance(terms, list):
+                continue
+            for pterm in terms:
+                if not isinstance(pterm, str) or not pterm:
+                    continue
+                hit = (zh.strip() == pterm) if len(pterm) == 1 else term_matches(pterm, zh)
+                if hit:
+                    add_violation(
+                        violations,
+                        "glossary_and_forbidden",
+                        platform,
+                        key,
+                        "platform_exception_leak",
+                        f"Platform-exclusive term '{pterm}' (owned by {owner_plat}) used on {platform} ('{zh}')",
+                        file=file_rel,
+                        locale="zh-Hans",
+                    )
 
     # Diagnostic terms strictly restricted to diagnostic scope or explicit key_allowlists
     if not key_is_diag and not key_is_allowlisted:
@@ -720,6 +824,8 @@ def check_entry(
         pe, pz = extract_apple_placeholders(en), extract_apple_placeholders(zh)
     elif placeholder_kind == "linux":
         pe, pz = extract_linux_placeholders(en), extract_linux_placeholders(zh)
+    elif placeholder_kind == "tui":
+        pe, pz = extract_tui_placeholders(en), extract_tui_placeholders(zh)
     else:
         pe, pz = extract_android_placeholders(en), extract_android_placeholders(zh)
     if pe != pz:
@@ -1100,13 +1206,15 @@ def check_tui(
 
     for key, en, zh in entries:
         check_entry(
-            "tui", rel_i18n, key, en, zh, glossary, set(), "linux", violations
+            "tui", rel_i18n, key, en, zh, glossary, set(), "tui", violations
         )
 
     prod_parts: list[str] = []
     prod_files: list[Path] = []
     helper_sources: list[tuple[str, str, int, str]] = []
     for f in collect_rust_production_files(root / "crates/hortus-tui/src"):
+        if f.name == "dump.rs":
+            continue
         txt = f.read_text(encoding="utf-8", errors="ignore")
         rel_f = f.relative_to(root).as_posix()
         if f.name == "i18n.rs":
@@ -1130,7 +1238,7 @@ def check_tui(
     prod_corpus = "\n".join(prod_parts)
     other_corpus_parts: list[str] = []
     for f in collect_rust_production_files(root / "crates/hortus-tui/src"):
-        if f.name in ("i18n.rs", "i18n_format.rs"):
+        if f.name in ("i18n.rs", "i18n_format.rs", "dump.rs"):
             continue
         other_corpus_parts.append(
             strip_rust_cfg_test_blocks(f.read_text(encoding="utf-8", errors="ignore"))
@@ -1417,9 +1525,11 @@ def _check_helper_literal(
 
 
 def _find_rust_fn_bodies(text: str) -> list[tuple[str, int, int, str]]:
-    """Return `(fn_name, start_char, end_char, body)` for `pub fn format_*`."""
+    """Return `(fn_name, start_char, end_char, body)` for `format_*` functions (any visibility)."""
     results: list[tuple[str, int, int, str]] = []
-    for m in re.finditer(r"\bpub\s+fn\s+(format_[A-Za-z0-9_]+)\s*\(", text):
+    for m in re.finditer(
+        r"\b(?:pub(?:\s*\([^)]*\))?\s+)?fn\s+(format_[A-Za-z0-9_]+)\s*\(", text
+    ):
         fn_name = m.group(1)
         brace = text.find("{", m.end())
         if brace == -1:
@@ -1467,12 +1577,50 @@ def _check_match_lang_placeholders(
         block = fn_body[open_idx + 1 : j - 1]
         block_line = fn_base_line + fn_body[:open_idx].count("\n")
         pairs: dict[str, dict[str, list[str]]] = {}
-        for arm in re.finditer(
-            r"Lang::(En|Zh)((?:\s+if\s+[^=]+)?)\s*=>\s*(?:format!\s*\(\s*)?\"((?:[^\"\\]|\\.)*)\"",
-            block,
-        ):
-            loc, cond, lit = arm.group(1), re.sub(r"\s+", " ", arm.group(2).strip()), arm.group(3)
-            pairs.setdefault(cond, {})[loc] = _extract_rust_format_placeholders(lit)
+        for arm in re.finditer(r"Lang::(En|Zh)((?:\s+if\s+[^=]+)?)\s*=>\s*", block):
+            loc = arm.group(1)
+            cond = re.sub(r"\s+", " ", arm.group(2).strip())
+            pos = arm.end()
+            if pos >= len(block):
+                continue
+            if block[pos] == "{":
+                d = 1
+                k = pos + 1
+                while k < len(block) and d > 0:
+                    sk = _skip_rust_string_or_comment(block, k)
+                    if sk != k:
+                        k = sk
+                        continue
+                    if block[k] == "{":
+                        d += 1
+                    elif block[k] == "}":
+                        d -= 1
+                    k += 1
+                rhs = block[pos + 1 : k - 1]
+            else:
+                d = 0
+                k = pos
+                while k < len(block):
+                    sk = _skip_rust_string_or_comment(block, k)
+                    if sk != k:
+                        k = sk
+                        continue
+                    c = block[k]
+                    if c in "([{":
+                        d += 1
+                    elif c in ")]}":
+                        d = max(0, d - 1)
+                    elif c == "," and d == 0:
+                        break
+                    k += 1
+                rhs = block[pos:k]
+            lits = _iter_rust_string_literals(rhs)
+            if not lits:
+                continue
+            ph: list[str] = []
+            for lit in lits:
+                ph.extend(_extract_rust_format_placeholders(lit))
+            pairs.setdefault(cond, {})[loc] = sorted(ph)
         for cond, by_loc in pairs.items():
             if "En" in by_loc and "Zh" in by_loc and by_loc["En"] != by_loc["Zh"]:
                 label = f"{fn_name} ({cond})" if cond else fn_name

@@ -658,6 +658,106 @@ pub fn draw(lang: Lang) {
         self.assertNotIn("const R", stripped)
         self.assertIn("pub fn prod()", stripped)
 
+    def test_negative_9_lexer_strings_platform_exceptions_braced_match_named_placeholders_and_dump(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+
+            # 1. String literal containing `/*` and Rust raw string `r#"..."#`
+            render = root / "crates/hortus-tui/src/render.rs"
+            render.write_text(
+                render.read_text(encoding="utf-8")
+                + '\npub fn tricky() {\n'
+                + '    let pat = "/*";\n'
+                + '    let bad = "硬编码中文";\n'
+                + '    let raw = r#"https://x "原始硬编码""#;\n'
+                + '    let _ = (pat, bad, raw);\n'
+                + '}\n',
+                encoding="utf-8",
+            )
+
+            # 2. Cross-platform exception leak: macOS-exclusive "废纸篓" used on Linux
+            linux_i18n = root / "apps/linux/src/i18n.rs"
+            linux_i18n.write_text(
+                linux_i18n.read_text(encoding="utf-8").replace(
+                    'Key::SettingsPageAppearance => ("Appearance", "外观"),',
+                    'Key::SettingsPageAppearance => ("Trash", "废纸篓"),',
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. TUI {named} placeholder mismatch, braced match lang, pub(crate)/private fn, and dump.rs exclusion
+            tui_i18n = root / "crates/hortus-tui/src/i18n.rs"
+            tui_i18n.write_text(
+                """
+pub enum Key {
+    ModeRead,
+    AgentOpenSettingsAction,
+    DumpOnlyKey,
+}
+
+pub fn tr(lang: Lang, key: Key) -> &'static str {
+    match (lang, key) {
+        (Lang::En, Key::ModeRead) => "Open {name}",
+        (Lang::Zh, Key::ModeRead) => "打开 {other}",
+
+        (Lang::En, Key::AgentOpenSettingsAction) => "Open settings",
+        (Lang::Zh, Key::AgentOpenSettingsAction) => "打开设置",
+
+        (Lang::En, Key::DumpOnlyKey) => "Dump",
+        (Lang::Zh, Key::DumpOnlyKey) => "导出",
+    }
+}
+
+pub(crate) fn format_braced_mismatch(lang: Lang, a: &str, b: &str) -> String {
+    match lang {
+        Lang::En => {
+            format!("{a}")
+        }
+        Lang::Zh => {
+            format!("{b}")
+        }
+    }
+}
+
+fn format_private_mismatch(lang: Lang, a: &str, b: &str) -> String {
+    match lang {
+        Lang::En => { format!("En {a}") }
+        Lang::Zh => { format!("中 {b}") }
+    }
+}
+
+#[cfg(test)]
+mod tests {}
+""",
+                encoding="utf-8",
+            )
+            (root / "crates/hortus-tui/src/dump.rs").write_text(
+                "pub fn dump() { let _ = Key::DumpOnlyKey; }\n",
+                encoding="utf-8",
+            )
+            render.write_text(
+                render.read_text(encoding="utf-8")
+                + '\npub fn call_helpers(lang: Lang) { let _ = (format_braced_mismatch(lang, "1", "2"), format_private_mismatch(lang, "1", "2")); }\n',
+                encoding="utf-8",
+            )
+
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            tuples = {(v["platform"], v["rule"], v["key"]) for v in report["violations"]}
+            self.assertIn(("linux", "platform_exception_leak", "SettingsPageAppearance"), tuples)
+            self.assertIn(("tui", "placeholder_mismatch", "ModeRead"), tuples)
+            self.assertIn(("tui", "placeholder_mismatch", "format_braced_mismatch"), tuples)
+            self.assertIn(("tui", "placeholder_mismatch", "format_private_mismatch"), tuples)
+            self.assertIn(("tui", "dead_l10n_key", "DumpOnlyKey"), tuples)
+            hardcoded = [
+                v["message"]
+                for v in report["violations"]
+                if v["platform"] == "tui" and v["rule"] == "hardcoded_cn_ui_string"
+            ]
+            self.assertTrue(any("硬编码中文" in m for m in hardcoded), hardcoded)
+            self.assertTrue(any("原始硬编码" in m for m in hardcoded), hardcoded)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
