@@ -4,6 +4,7 @@
 
 //! Optional 80/20 Vim modal keymap layered cleanly over `DocSession` and WYSIWYG boundaries.
 
+mod drawers;
 mod edits;
 mod motions;
 mod normal;

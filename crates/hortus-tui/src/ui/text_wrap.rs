@@ -37,7 +37,7 @@ pub fn grapheme_width(g: &str) -> usize {
     if g == "\t" {
         return 4;
     }
-    if g.contains('\u{200d}') || g.chars().any(is_emoji_base) {
+    if g.chars().any(is_emoji_base) {
         return 2;
     }
     if g.contains('\u{fe0f}')

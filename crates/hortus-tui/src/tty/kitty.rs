@@ -125,11 +125,7 @@ pub fn encode_osc66_heading(
     let expanded = crate::ui::expand_tabs(text);
     let mut sanitized = String::with_capacity(expanded.len().min(4096));
     for ch in expanded.chars() {
-        let next = if ch.is_control() || ch == ';' {
-            ' '
-        } else {
-            ch
-        };
+        let next = if ch.is_control() { ' ' } else { ch };
         if sanitized.len() + next.len_utf8() <= 4096 {
             sanitized.push(next);
         } else {
@@ -188,7 +184,7 @@ mod tests {
             crate::theme::CATPPUCCIN_MOCHA.doc_bg,
             false,
         );
-        assert!(seq.contains("\x1b]66;s=2;Title with ctrl\x1b\\"));
+        assert!(seq.contains("\x1b]66;s=2;Title;with ctrl\x1b\\"));
 
         let huge = format!("{};{}", "界".repeat(2000), "\x1b".repeat(500));
         let bounded = encode_osc66_heading(

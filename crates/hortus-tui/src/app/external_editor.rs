@@ -270,15 +270,39 @@ impl Workspace {
         let active_was_clean = !self.active_session().dirty;
         let active_changed_on_disk = {
             let session = self.active_session();
-            match session.open_path.as_deref() {
-                Some(path) => match crate::doc::staging::read_file_nofollow_bounded(path) {
-                    Ok(bytes) => {
-                        let disk = hortus_vault::note::DiskVersion::new(bytes);
-                        session.baseline.as_ref().is_none_or(|b| !b.matches(&disk))
+            match &session.scope {
+                crate::doc::SessionScope::Folder { root, root_id }
+                    if !session.display_name.is_empty() =>
+                {
+                    match crate::doc::staging::verify_vault_root(root, *root_id).and_then(|id| {
+                        crate::doc::staging::verify_folder_note_path(
+                            root,
+                            Some(id),
+                            &session.display_name,
+                        )
+                    }) {
+                        Ok(checked) => {
+                            match crate::doc::staging::read_file_nofollow_bounded(&checked) {
+                                Ok(bytes) => {
+                                    let disk = hortus_vault::note::DiskVersion::new(bytes);
+                                    session.baseline.as_ref().is_none_or(|b| !b.matches(&disk))
+                                }
+                                Err(_) => true,
+                            }
+                        }
+                        Err(_) => true,
                     }
-                    Err(_) => true,
+                }
+                _ => match session.open_path.as_deref() {
+                    Some(path) => match crate::doc::staging::read_file_nofollow_bounded(path) {
+                        Ok(bytes) => {
+                            let disk = hortus_vault::note::DiskVersion::new(bytes);
+                            session.baseline.as_ref().is_none_or(|b| !b.matches(&disk))
+                        }
+                        Err(_) => true,
+                    },
+                    None => false,
                 },
-                None => false,
             }
         };
         let reload_res = if active_changed_on_disk {
@@ -331,7 +355,7 @@ impl Workspace {
         self.pending_quit_confirm = None;
         self.pending_restore_confirm = None;
         self.pending_force_save = None;
-        self.vim.reset_to_normal();
+        self.leave_vim_insert_and_seal_undo();
 
         if self.is_folder() {
             let _ = self.rescan_folder_after_disk_change();

@@ -81,6 +81,7 @@ impl DocSession {
             mode,
         });
         let _ = session.ensure_parsed_mut();
+        session.sanitize_edit_cursor_landing();
         Ok(session)
     }
 

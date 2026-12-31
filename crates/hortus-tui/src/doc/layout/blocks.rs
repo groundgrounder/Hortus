@@ -123,23 +123,41 @@ pub(super) fn emit_code_surface(
         });
         rows.push(row);
     } else {
-        let open_line = lines.get(cblock.start_line).copied().unwrap_or("");
+        let open_raw = lines.get(cblock.start_line).copied().unwrap_or("");
+        let (quote_depth, open_q_prefix) =
+            hortus_document::code_syntax::blockquote_depth_and_prefix(open_raw);
+        let open_line = &open_raw[open_q_prefix.len()..];
         let open_indent_len = open_line.bytes().take_while(|&b| b == b' ').count();
+        let unquoted_lines: Vec<(&str, usize)> = body_lines
+            .iter()
+            .map(|l| {
+                if quote_depth == 0 {
+                    (*l, 0)
+                } else if let Some(q_len) =
+                    hortus_document::code_syntax::strip_n_quote_levels(l, quote_depth)
+                {
+                    (&l[q_len..], q_len)
+                } else {
+                    let q_len = hortus_document::code_syntax::strip_blockquote_prefix_len(l);
+                    (&l[q_len..], q_len)
+                }
+            })
+            .collect();
         let body_indent = if (1..=3).contains(&open_indent_len)
-            && body_lines
+            && unquoted_lines
                 .iter()
-                .all(|l| l.is_empty() || l.starts_with(&open_line[..open_indent_len]))
+                .all(|(l, _)| l.is_empty() || l.starts_with(&open_line[..open_indent_len]))
         {
             &open_line[..open_indent_len]
         } else {
             ""
         };
         let stripped_lines: Vec<&str> = if body_indent.is_empty() {
-            body_lines.to_vec()
+            unquoted_lines.iter().map(|(l, _)| *l).collect()
         } else {
-            body_lines
+            unquoted_lines
                 .iter()
-                .map(|l| l.strip_prefix(body_indent).unwrap_or(l))
+                .map(|(l, _)| l.strip_prefix(body_indent).unwrap_or(l))
                 .collect()
         };
         let token_spans = scan_code_tokens(&stripped_lines.join("\n"), lang_opt);
@@ -148,15 +166,16 @@ pub(super) fn emit_code_surface(
         let body_wrap_w = content_width.saturating_sub(indent_cols + 1).max(4);
         let mut line_char_offset = 0usize;
         let mut emitted_lang = false;
-        for (rel_idx, (raw_line, body_line)) in
-            body_lines.iter().zip(stripped_lines.iter()).enumerate()
+        for (rel_idx, ((raw_unquoted, q_len), body_line)) in
+            unquoted_lines.iter().zip(stripped_lines.iter()).enumerate()
         {
             let l = body_start + rel_idx;
-            let byte_bias = if !body_indent.is_empty() && raw_line.starts_with(body_indent) {
-                body_indent.len()
-            } else {
-                0
-            };
+            let byte_bias = q_len
+                + if !body_indent.is_empty() && raw_unquoted.starts_with(body_indent) {
+                    body_indent.len()
+                } else {
+                    0
+                };
             line_to_first_vrow[l] = rows.len();
             let line_chars = body_line.chars().count();
             let before = rows.len();

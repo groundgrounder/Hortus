@@ -49,6 +49,7 @@ pub(super) fn open_line(session: &mut DocSession, above: bool) -> bool {
                 (starts[block_end], block_end)
             }
         }
+        LineRole::SingleLineMath { .. } => return false,
         LineRole::Editable | LineRole::CodeBody { .. } | LineRole::DrawerBody { .. } => {
             if above {
                 (starts[line], line)
@@ -364,6 +365,56 @@ pub(super) fn paste_register(
             .collect::<Vec<_>>()
             .join("\n");
         let first_line_col = first_non_blank_col(unit);
+        if let Some(cblock) = match role {
+            LineRole::CodeBody { block_start, .. }
+            | LineRole::HiddenCodeFence { block_start, .. } => parsed
+                .scanned
+                .code_blocks
+                .iter()
+                .find(|c| c.start_line == block_start && c.has_closing_fence),
+            _ => None,
+        } {
+            let raw = parsed.lines()[cblock.start_line..=cblock.end_line].join("\n");
+            if let Some(mut model) = hortus_document::code_syntax::FencedCodeModel::parse(&raw) {
+                let mut body_lines: Vec<String> =
+                    if model.body().is_empty() && model.had_zero_body_lines() {
+                        Vec::new()
+                    } else {
+                        model.body().split('\n').map(str::to_owned).collect()
+                    };
+                let insert_at = if body_lines.is_empty() || cur_line == cblock.start_line {
+                    0
+                } else if cur_line >= cblock.end_line {
+                    body_lines.len()
+                } else {
+                    let body_idx = cur_line - cblock.start_line - 1;
+                    if after {
+                        (body_idx + 1).min(body_lines.len())
+                    } else {
+                        body_idx.min(body_lines.len())
+                    }
+                };
+                let pasted_lines: Vec<String> = payload.split('\n').map(str::to_owned).collect();
+                let target_line = cblock.start_line + 1 + insert_at;
+                body_lines.splice(insert_at..insert_at, pasted_lines);
+                let new_body = body_lines.join("\n");
+                let start_b = starts[cblock.start_line];
+                let end_b = starts[cblock.end_line] + parsed.line_str(cblock.end_line).len();
+                let target_col =
+                    model.quote_prefix().len() + model.body_indent().len() + first_line_col;
+                model.set_body(&new_body);
+                let serialized = model.serialize();
+                return session.replace_doc_byte_range_atomic(
+                    start_b,
+                    end_b,
+                    &serialized,
+                    SourcePos {
+                        line: target_line,
+                        byte_col: target_col,
+                    },
+                );
+            }
+        }
         let (ins_byte, ins_text, next_line) = match role {
             LineRole::CodeBody {
                 block_end,

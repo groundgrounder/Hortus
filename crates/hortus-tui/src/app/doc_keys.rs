@@ -63,11 +63,106 @@ fn drawer_containing_line(layout: &VisualLayout, line: usize) -> Option<DrawerId
     None
 }
 
+fn try_move_within_table_cell(
+    session: &mut DocSession,
+    layout: &VisualLayout,
+    delta: isize,
+) -> bool {
+    let Some((block, row, col)) = session.table_at_cursor() else {
+        return false;
+    };
+    let target_cell = (block.start_line, row, col);
+    let src_line = if row == 0 {
+        block.start_line
+    } else {
+        block.start_line + 1 + row
+    };
+    let cell_vrows: Vec<usize> = layout
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            matches!(r.kind, crate::doc::layout::RowKind::TableRow { .. })
+                && r.source_line == Some(src_line)
+                && r.slots
+                    .iter()
+                    .any(|s| s.table_cell == Some(target_cell) && !s.is_cell_pad)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if cell_vrows.len() <= 1 {
+        return false;
+    }
+    let cur = layout.cursor_visual_pos(
+        session.cursor,
+        session.cursor_affinity,
+        session.active_table_cell,
+        session.pending_table_space,
+    );
+    let Some(pos) = cell_vrows.iter().position(|&vr| vr == cur.vrow) else {
+        return false;
+    };
+    let next_idx = if delta > 0 {
+        if pos + 1 >= cell_vrows.len() {
+            return false;
+        }
+        pos + 1
+    } else if pos == 0 {
+        return false;
+    } else {
+        pos - 1
+    };
+    let target_vrow = cell_vrows[next_idx];
+    let target_col = *session.preferred_col.get_or_insert(cur.col);
+    let vrow_ref = &layout.rows[target_vrow];
+    let mut best: Option<&crate::doc::layout::Slot> = None;
+    let mut first: Option<&crate::doc::layout::Slot> = None;
+    let mut exact: Option<&crate::doc::layout::Slot> = None;
+    for slot in &vrow_ref.slots {
+        if slot.table_cell != Some(target_cell) || slot.is_cell_pad || !slot.visible {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(slot);
+        }
+        if slot.width > 0 && target_col >= slot.col && target_col < slot.col + slot.width {
+            exact = Some(slot);
+            break;
+        }
+        if slot.col <= target_col {
+            best = Some(slot);
+        }
+    }
+    let next_byte_col = if let Some(s) = exact {
+        s.byte_start
+    } else if let Some(s) = best {
+        s.byte_end
+    } else if let Some(s) = first {
+        s.byte_start
+    } else {
+        return false;
+    };
+    session.cursor = SourcePos {
+        line: src_line,
+        byte_col: next_byte_col,
+    };
+    session.cursor_affinity = WrapAffinity::Downstream;
+    session.active_table_cell = Some(target_cell);
+    session.pending_table_space = None;
+    session.free_scroll = false;
+    true
+}
+
 pub(crate) fn move_vertical_doc(session: &mut DocSession, layout: &VisualLayout, delta: isize) {
     session.free_scroll = false;
     session.break_undo_group();
-    if delta.abs() == 1 && session.move_table_vertical(delta) {
-        return;
+    if delta.abs() == 1 {
+        if try_move_within_table_cell(session, layout, delta) {
+            return;
+        }
+        if session.move_table_vertical(delta) {
+            return;
+        }
     }
     session.active_table_cell = None;
     session.pending_table_space = None;
@@ -209,6 +304,7 @@ pub(super) fn switch_workspace_mode(
     content_w: usize,
     viewport_rows: usize,
 ) {
+    ws.leave_vim_insert_and_seal_undo();
     let proto = ws.proto;
     let lang = ws.lang;
     let osc66_heading_scale = ws.osc66_enabled;
@@ -246,6 +342,7 @@ pub(super) fn switch_workspace_mode(
     session.pending_table_space = None;
     session.free_scroll = false;
     session.cursor_affinity = WrapAffinity::Downstream;
+    session.sanitize_edit_cursor_landing();
     let new_layout = build_session_layout(
         session,
         proto,

@@ -27,6 +27,7 @@ impl Workspace {
         ) else {
             return Ok(());
         };
+        self.leave_vim_insert_and_seal_undo();
         if let Some(pos) = self.tabs.iter().position(
             |t| matches!(&t.kind, TabKind::VaultNote { rel_path: existing } if existing == rel_path),
         ) {
@@ -54,17 +55,16 @@ impl Workspace {
         self.pending_force_save = None;
         self.focus = FocusPane::Center;
         self.narrow_overlay_pane = None;
-        self.vim.reset_to_normal();
         Ok(())
     }
 
     pub fn switch_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
+            self.leave_vim_insert_and_seal_undo();
             self.active_tab = idx;
             self.pending_close_tab = None;
             self.pending_force_save = None;
             self.focus = FocusPane::Center;
-            self.vim.reset_to_normal();
         }
     }
 
@@ -79,13 +79,13 @@ impl Workspace {
             self.toast = Some(tr(self.lang, Key::StatusCloseDirtyPrompt).to_owned());
             return false;
         }
+        self.leave_vim_insert_and_seal_undo();
         self.tabs.remove(idx);
         self.pending_close_tab = None;
         self.pending_force_save = None;
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
-        self.vim.reset_to_normal();
         self.toast = None;
         true
     }
@@ -375,13 +375,14 @@ impl Workspace {
         path: &Path,
     ) -> io::Result<()> {
         if let Some(pos) = self.tabs.iter().position(|t| t.kind == kind) {
+            self.leave_vim_insert_and_seal_undo();
             self.active_tab = pos;
             self.focus = FocusPane::Center;
             self.narrow_overlay_pane = None;
-            self.vim.reset_to_normal();
             return Ok(());
         }
         let session = DocSession::open_external_file(path, display_name, Mode::Source)?;
+        self.leave_vim_insert_and_seal_undo();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(BufferTab {
@@ -393,7 +394,6 @@ impl Workspace {
         self.active_tab = self.tabs.len() - 1;
         self.focus = FocusPane::Center;
         self.narrow_overlay_pane = None;
-        self.vim.reset_to_normal();
         Ok(())
     }
 
@@ -401,10 +401,10 @@ impl Workspace {
         &mut self,
         prefer_config_over_cli: bool,
     ) -> io::Result<Option<String>> {
-        let Some(dir) = self.config_dir.as_deref() else {
+        let Some(dir) = self.config_dir.clone() else {
             return Ok(None);
         };
-        let cfg = hortus_config::read_tui_config_from_config(dir)?;
+        let cfg = hortus_config::read_tui_config_from_config(&dir)?;
         self.tui_config = cfg;
         if prefer_config_over_cli {
             if self.tui_config.language.is_some() {
@@ -424,13 +424,14 @@ impl Workspace {
         let needs_normalize =
             next_keymap != self.keymap || next_keymap == crate::workspace::Keymap::Vim;
         if next_keymap != self.keymap {
+            self.leave_vim_insert_and_seal_undo();
             self.keymap = next_keymap;
             self.vim.reset_for_keymap(next_keymap);
         }
         let resolved = resolve_theme_from_config(
             self.cli_theme_override.as_deref(),
             self.tui_config.theme.as_deref(),
-            Some(dir),
+            Some(&dir),
         );
         if needs_normalize {
             self.normalize_tabs_for_keymap();
@@ -502,6 +503,7 @@ impl Workspace {
                 s.free_scroll = false;
                 s.break_undo_group();
                 s.clamp_cursor();
+                s.sanitize_edit_cursor_landing();
             }
         }
     }

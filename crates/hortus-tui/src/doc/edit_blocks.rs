@@ -121,6 +121,7 @@ impl DocSession {
         if body_line_idx >= body_lines.len() {
             return body.len();
         }
+        let q_len = model.quote_prefix().len();
         let indent_len = if !body_lines[body_line_idx].is_empty() {
             model.body_indent().len()
         } else {
@@ -130,7 +131,17 @@ impl DocSession {
         for line in &body_lines[..body_line_idx] {
             off += line.len() + 1;
         }
-        let local = self.cursor.byte_col.saturating_sub(indent_len);
+        let prefix_len = if self.cursor.byte_col >= q_len {
+            q_len + indent_len
+        } else {
+            let trimmed_q = model.quote_prefix().trim_end().len();
+            if self.cursor.byte_col >= trimmed_q {
+                trimmed_q + indent_len
+            } else {
+                0
+            }
+        };
+        let local = self.cursor.byte_col.saturating_sub(prefix_len);
         off + snap_to_grapheme_boundary(body_lines[body_line_idx], local)
     }
 
@@ -531,7 +542,9 @@ impl DocSession {
                 }
             }
         } else if self.cursor.line + 1 < parsed.line_starts.len() {
-            if parsed.line_role(self.cursor.line + 1).is_protected() {
+            if parsed.line_role(self.cursor.line + 1).is_protected()
+                && !parsed.is_editable_unclosed_opener(self.cursor.line + 1)
+            {
                 self.undo.break_group();
                 return;
             }

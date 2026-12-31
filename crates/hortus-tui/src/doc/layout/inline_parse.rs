@@ -40,6 +40,8 @@ pub(super) fn analyze_inline(
             concealed[..p].fill(true);
         }
         p
+    } else if let Some(prefix_len) = list_item_prefix_len(line_text) {
+        prefix_len.min(len)
     } else {
         0
     };
@@ -178,9 +180,7 @@ pub(super) fn analyze_inline(
         }
         match ev {
             Event::Start(Tag::Link { link_type, .. }) => {
-                if !matches!(link_type, LinkType::Autolink | LinkType::Email)
-                    && !protected[s..e].iter().any(|&p| p)
-                {
+                if !matches!(link_type, LinkType::Autolink | LinkType::Email) {
                     link_spans.push((s, e));
                 }
             }
@@ -193,13 +193,16 @@ pub(super) fn analyze_inline(
 
     // Apply links first and protect `](url)` so underscores/stars in URLs are never styled.
     for (s, e) in link_spans {
-        if bytes.get(s) != Some(&b'[') {
+        if bytes.get(s) != Some(&b'[') || protected[s] {
             continue;
         }
         let Some(close_bracket) = find_matching_link_bracket(line_text, s, e) else {
             continue;
         };
-        if bytes.get(close_bracket + 1) != Some(&b'(') || bytes.get(e - 1) != Some(&b')') {
+        if bytes.get(close_bracket + 1) != Some(&b'(')
+            || bytes.get(e - 1) != Some(&b')')
+            || protected[close_bracket..e].iter().any(|&p| p)
+        {
             continue;
         }
         for st in &mut styles[s..close_bracket] {
@@ -213,6 +216,7 @@ pub(super) fn analyze_inline(
             concealed[s] = true;
             concealed[close_bracket..e].fill(true);
         }
+        protected[s] = true;
         protected[close_bracket..e].fill(true);
     }
 
@@ -264,7 +268,8 @@ pub(super) fn analyze_inline(
             continue;
         }
         for i in s..e {
-            if protected[i] {
+            if (protected[i] && !styles[i].inline_code && !styles[i].wiki_link) || styles[i].marker
+            {
                 continue;
             }
             match kind {
@@ -329,7 +334,9 @@ pub(super) fn analyze_inline(
     }
 }
 
-/// CommonMark ATX heading prefix allowing `0..=3` leading ASCII spaces.
+/// CommonMark ATX heading prefix allowing `0..=3` leading ASCII spaces and consuming
+/// all horizontal whitespace (`' '` / `'\t'`) after `#` so `pulldown-cmark` never turns
+/// `#     Title` into an indented code block.
 pub(super) fn heading_prefix(line: &str) -> Option<(u8, usize)> {
     let bytes = line.as_bytes();
     let indent = bytes.iter().take_while(|&&b| b == b' ').count();
@@ -338,8 +345,59 @@ pub(super) fn heading_prefix(line: &str) -> Option<(u8, usize)> {
     }
     let hashes = bytes[indent..].iter().take_while(|&&b| b == b'#').count();
     let after = indent + hashes;
-    ((1..=6).contains(&hashes) && matches!(bytes.get(after), Some(b' ' | b'\t')))
-        .then_some((hashes as u8, after + 1))
+    if !(1..=6).contains(&hashes) || !matches!(bytes.get(after), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let mut end = after + 1;
+    while matches!(bytes.get(end), Some(b' ' | b'\t')) {
+        end += 1;
+    }
+    Some((hashes as u8, end))
+}
+
+/// Returns byte length of an indented unordered/ordered/task list item prefix so nested
+/// `4+`-space or `\t`-indented items are parsed as inline Markdown rather than code blocks.
+fn list_item_prefix_len(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = bytes
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t'))
+        .count();
+    if i >= bytes.len() {
+        return None;
+    }
+    let marker_end = if matches!(bytes[i], b'-' | b'+' | b'*') {
+        i + 1
+    } else {
+        let digits_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() && i - digits_start < 9 {
+            i += 1;
+        }
+        if i == digits_start || i >= bytes.len() || !matches!(bytes[i], b'.' | b')') {
+            return None;
+        }
+        i + 1
+    };
+    if !matches!(bytes.get(marker_end), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let mut end = marker_end + 1;
+    while matches!(bytes.get(end), Some(b' ' | b'\t')) {
+        end += 1;
+    }
+    // Optional GFM task checkbox (`[ ] `, `[x] `, `[X] `).
+    if end + 4 <= bytes.len()
+        && bytes[end] == b'['
+        && matches!(bytes[end + 1], b' ' | b'x' | b'X')
+        && bytes[end + 2] == b']'
+        && matches!(bytes[end + 3], b' ' | b'\t')
+    {
+        end += 4;
+        while matches!(bytes.get(end), Some(b' ' | b'\t')) {
+            end += 1;
+        }
+    }
+    Some(end)
 }
 
 fn find_matching_link_bracket(line: &str, open: usize, limit: usize) -> Option<usize> {

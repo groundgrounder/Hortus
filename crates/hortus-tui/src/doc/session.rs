@@ -135,6 +135,7 @@ impl DocSession {
             cache: RefCell::new(None),
         };
         let _ = session.ensure_parsed_mut();
+        session.sanitize_edit_cursor_landing();
         Ok(session)
     }
 
@@ -354,6 +355,7 @@ impl DocSession {
         *self.cache.borrow_mut() = None;
         let _ = self.ensure_parsed_mut();
         self.clamp_cursor();
+        self.sanitize_edit_cursor_landing();
         Ok(())
     }
 
@@ -531,6 +533,7 @@ impl DocSession {
         }
         self.undo.break_group();
         self.clamp_cursor();
+        self.sanitize_edit_cursor_landing();
         self.sync_expanded_drawer_for_cursor();
     }
 

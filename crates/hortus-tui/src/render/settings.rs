@@ -143,7 +143,7 @@ pub(super) fn render_settings_dialog(
     };
 
     // Header: Settings + tabs + Done Esc
-    let head_y = y + 1;
+    let head_y = if rect.height >= 3 { y + 1 } else { y };
     let close_lbl = tr(lang, Key::DoneEscAction);
     let close_w = display_width(close_lbl) as u16;
     let close_reserve = if rect.width > close_w + 10 {
@@ -152,44 +152,47 @@ pub(super) fn render_settings_dialog(
         0
     };
     let tabs_lim = right_lim.saturating_sub(close_reserve);
-    let mut hx = put_str(
-        buf,
-        ctx.label_x,
-        head_y,
-        tabs_lim,
-        tr(lang, Key::SettingsTitle),
-        ctx.primary.add_modifier(Modifier::BOLD),
-    )
-    .saturating_add(3);
-    for (tab, label_key) in [
-        (SettingsTab::Appearance, Key::SettingsTabAppearance),
-        (SettingsTab::Editor, Key::SettingsTabEditor),
-        (SettingsTab::Agent, Key::SettingsTabAgent),
-    ] {
-        if hx >= tabs_lim {
-            break;
+    if head_y < rect.bottom() {
+        let mut hx = put_str(
+            buf,
+            ctx.label_x,
+            head_y,
+            tabs_lim,
+            tr(lang, Key::SettingsTitle),
+            ctx.primary.add_modifier(Modifier::BOLD),
+        )
+        .saturating_add(3);
+        for (tab, label_key) in [
+            (SettingsTab::Appearance, Key::SettingsTabAppearance),
+            (SettingsTab::Editor, Key::SettingsTabEditor),
+            (SettingsTab::Agent, Key::SettingsTabAgent),
+        ] {
+            if hx >= tabs_lim {
+                break;
+            }
+            let active = ws.settings.tab == tab;
+            let st = if active {
+                ctx.primary.add_modifier(Modifier::BOLD)
+            } else {
+                ctx.muted
+            };
+            let end_x = put_str(buf, hx, head_y, tabs_lim, tr(lang, label_key), st);
+            let tw = end_x.saturating_sub(hx);
+            overlay
+                .settings_tabs
+                .push((Rect::new(hx, head_y, tw, 1), tab));
+            if active && tw > 0 && head_y + 1 < rect.bottom() {
+                draw_hrule(buf, hx, head_y + 1, tw, palette.accent_color(), bg);
+            }
+            hx = end_x.saturating_add(2);
         }
-        let active = ws.settings.tab == tab;
-        let st = if active {
-            ctx.primary.add_modifier(Modifier::BOLD)
-        } else {
-            ctx.muted
-        };
-        let end_x = put_str(buf, hx, head_y, tabs_lim, tr(lang, label_key), st);
-        let tw = end_x.saturating_sub(hx);
-        overlay
-            .settings_tabs
-            .push((Rect::new(hx, head_y, tw, 1), tab));
-        if active && tw > 0 {
-            draw_hrule(buf, hx, head_y + 1, tw, palette.accent_color(), bg);
-        }
-        hx = end_x.saturating_add(2);
+        overlay.settings_close_trigger =
+            render_modal_close_action(buf, rect.width, right_lim, head_y, close_lbl, 10, ctx.muted);
     }
-    overlay.settings_close_trigger =
-        render_modal_close_action(buf, rect.width, right_lim, head_y, close_lbl, 10, ctx.muted);
 
     let body_y = y + 4;
     let foot_y = rect.bottom().saturating_sub(2);
+    let show_footer = rect.height >= 6 && foot_y > head_y + 1;
     let sel = ws.settings.selected_row;
     match ws.settings.tab {
         SettingsTab::Appearance => {
@@ -678,6 +681,9 @@ pub(super) fn render_settings_dialog(
         }
     }
 
+    if !show_footer {
+        return;
+    }
     let (foot_text, foot_st) = if let Some(fb) = ws.settings.feedback.as_deref() {
         (fb, ctx.accent)
     } else {

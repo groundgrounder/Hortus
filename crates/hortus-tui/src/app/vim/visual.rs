@@ -299,13 +299,13 @@ pub(super) fn handle_visual_key(
         }
         KeyCode::Char('i') => ws.vim.pending_text_obj = Some(true),
         KeyCode::Char('a') => ws.vim.pending_text_obj = Some(false),
-        KeyCode::Char('d') | KeyCode::Char('x') => apply_visual_op(ws, true, false, false),
-        KeyCode::Char('D') => apply_visual_op(ws, true, false, true),
-        KeyCode::Char('c') => apply_visual_op(ws, true, true, false),
-        KeyCode::Char('C') | KeyCode::Char('S') => apply_visual_op(ws, true, true, true),
-        KeyCode::Char('y') => apply_visual_op(ws, false, false, false),
-        KeyCode::Char('Y') => apply_visual_op(ws, false, false, true),
-        KeyCode::Char('p') => apply_visual_paste(ws),
+        KeyCode::Char('d') | KeyCode::Char('x') => apply_visual_op(ws, layout, true, false, false),
+        KeyCode::Char('D') => apply_visual_op(ws, layout, true, false, true),
+        KeyCode::Char('c') => apply_visual_op(ws, layout, true, true, false),
+        KeyCode::Char('C') | KeyCode::Char('S') => apply_visual_op(ws, layout, true, true, true),
+        KeyCode::Char('y') => apply_visual_op(ws, layout, false, false, false),
+        KeyCode::Char('Y') => apply_visual_op(ws, layout, false, false, true),
+        KeyCode::Char('p') => apply_visual_paste(ws, layout),
         _ => ws.vim.clear_pending(),
     }
 }
@@ -351,11 +351,23 @@ fn same_table_cell(
     Some((tbl.start_line, row, col_s, d_s, d_e))
 }
 
-fn apply_visual_op(ws: &mut Workspace, delete: bool, enter_insert: bool, force_linewise: bool) {
+fn apply_visual_op(
+    ws: &mut Workspace,
+    layout: &VisualLayout,
+    delete: bool,
+    enter_insert: bool,
+    force_linewise: bool,
+) {
     let Some(sel) = ws.vim.visual_selection(ws.active_session().cursor) else {
         ws.vim.reset_to_normal();
         return;
     };
+    if delete && super::drawers::collapsed_foldable_at_cursor(ws.active_session(), layout).is_some()
+    {
+        ws.vim.reset_to_normal();
+        return;
+    }
+    let before_rev = ws.active_session().doc.revision();
     let parsed = ws.active_session().parsed();
     let reg =
         if !force_linewise && let Some((tbl_s, r, c, d_s, d_e)) = same_table_cell(&parsed, sel) {
@@ -413,18 +425,19 @@ fn apply_visual_op(ws: &mut Workspace, delete: bool, enter_insert: bool, force_l
                 None => None,
             }
         };
+    let changed = reg.is_some() && ws.active_session().doc.revision() != before_rev;
     if let Some(reg) = reg {
         store_register(ws, reg);
         ws.toast = None;
     }
     ws.vim.reset_to_normal();
-    if enter_insert {
+    if enter_insert && changed {
         ws.active_session_mut().undo.begin_compound_group();
         ws.vim.mode = VimMode::Insert;
     }
 }
 
-fn apply_visual_paste(ws: &mut Workspace) {
+fn apply_visual_paste(ws: &mut Workspace, layout: &VisualLayout) {
     let Some(new_reg) = ws.vim.register.clone() else {
         ws.vim.reset_to_normal();
         return;
@@ -433,6 +446,10 @@ fn apply_visual_paste(ws: &mut Workspace) {
         ws.vim.reset_to_normal();
         return;
     };
+    if super::drawers::collapsed_foldable_at_cursor(ws.active_session(), layout).is_some() {
+        ws.vim.reset_to_normal();
+        return;
+    }
     let parsed = ws.active_session().parsed();
     if let Some((tbl_s, r, c, d_s, d_e)) = same_table_cell(&parsed, sel) {
         let s = ws.active_session_mut();

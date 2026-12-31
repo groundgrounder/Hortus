@@ -448,41 +448,32 @@ pub(super) fn find_search_match(
     if matches.is_empty() {
         return None;
     }
+    let valid_hit = |b: usize| {
+        let pos = byte_to_pos(text, starts, b);
+        if parsed.line_role(pos.line).is_fence() {
+            return false;
+        }
+        if parsed
+            .table_at_line(pos.line)
+            .is_some_and(|t| pos.line == t.start_line + 1)
+        {
+            return false;
+        }
+        true
+    };
     let target_byte = if forward {
         matches
             .iter()
             .copied()
-            .find(|&b| {
-                if b <= from_byte {
-                    return false;
-                }
-                let pos = byte_to_pos(text, starts, b);
-                !parsed.line_role(pos.line).is_hidden_code_fence()
-            })
-            .or_else(|| {
-                matches.iter().copied().find(|&b| {
-                    let pos = byte_to_pos(text, starts, b);
-                    !parsed.line_role(pos.line).is_hidden_code_fence()
-                })
-            })?
+            .find(|&b| b > from_byte && valid_hit(b))
+            .or_else(|| matches.iter().copied().find(|&b| valid_hit(b)))?
     } else {
         matches
             .iter()
             .rev()
             .copied()
-            .find(|&b| {
-                if b >= from_byte {
-                    return false;
-                }
-                let pos = byte_to_pos(text, starts, b);
-                !parsed.line_role(pos.line).is_hidden_code_fence()
-            })
-            .or_else(|| {
-                matches.iter().rev().copied().find(|&b| {
-                    let pos = byte_to_pos(text, starts, b);
-                    !parsed.line_role(pos.line).is_hidden_code_fence()
-                })
-            })?
+            .find(|&b| b < from_byte && valid_hit(b))
+            .or_else(|| matches.iter().rev().copied().find(|&b| valid_hit(b)))?
     };
     Some(byte_to_pos(text, starts, target_byte))
 }

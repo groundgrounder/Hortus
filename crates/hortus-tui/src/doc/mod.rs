@@ -6,6 +6,7 @@
 
 pub mod blocks;
 pub mod cache;
+mod cursor_landing;
 pub mod edit_blocks;
 mod edit_table;
 pub mod layout;

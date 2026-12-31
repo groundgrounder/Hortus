@@ -292,10 +292,19 @@ pub(super) fn layout_markdown_line(
     }
 
     let (mut spans, mut slots, mut col, mut skip_until) = (Vec::new(), Vec::new(), 0usize, 0usize);
-    for (b_start, g) in line_text.grapheme_indices(true) {
-        if b_start < skip_until {
-            continue;
-        }
+    for (raw_start, raw_g) in line_text.grapheme_indices(true) {
+        let raw_end = raw_start + raw_g.len();
+        let (b_start, g) = if raw_start < skip_until {
+            if raw_end <= skip_until {
+                continue;
+            }
+            let tail = &line_text[skip_until..raw_end];
+            let ts = skip_until;
+            skip_until = 0;
+            (ts, tail)
+        } else {
+            (raw_start, raw_g)
+        };
         let b_end = b_start + g.len();
         if !reveal
             && let Some((_, m_end, latex, img_idx)) =
@@ -402,10 +411,19 @@ pub(super) fn layout_scaled_heading(
     let mut unscaled_col = 0usize;
     let mut skip_until = 0usize;
 
-    for (b_start, g) in line_text.grapheme_indices(true) {
-        if b_start < skip_until {
-            continue;
-        }
+    for (raw_start, raw_g) in line_text.grapheme_indices(true) {
+        let raw_end = raw_start + raw_g.len();
+        let (b_start, g) = if raw_start < skip_until {
+            if raw_end <= skip_until {
+                continue;
+            }
+            let tail = &line_text[skip_until..raw_end];
+            let ts = skip_until;
+            skip_until = 0;
+            (ts, tail)
+        } else {
+            (raw_start, raw_g)
+        };
         let b_end = b_start + g.len();
         if let Some(&(_, m_end, orig_idx)) = analysis
             .accepted_math

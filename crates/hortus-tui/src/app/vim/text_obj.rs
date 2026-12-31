@@ -90,13 +90,11 @@ pub(super) fn find_char_in_line(
         idx
     };
     let land_col = gs[land_idx].0;
-    let (lo_idx, hi_idx) = if cur_idx <= land_idx {
-        (cur_idx, land_idx)
+    let (op_start, op_end) = if cur_idx <= land_idx {
+        (gs[cur_idx].0, gs[land_idx].1)
     } else {
-        (land_idx, cur_idx)
+        (gs[land_idx].0, gs[cur_idx].0)
     };
-    let op_start = gs[lo_idx].0;
-    let op_end = gs[hi_idx].1;
     Some((land_col, op_start, op_end))
 }
 

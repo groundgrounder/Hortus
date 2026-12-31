@@ -58,10 +58,40 @@ pub(super) fn handle_operator_pending(
         return true;
     }
     if code == KeyCode::Char('G') {
+        if op == VimOperator::Change
+            && let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout)
+        {
+            ws.vim.clear_pending();
+            ws.vim.mode = VimMode::Insert;
+            return true;
+        }
         let raw_count = ws.vim.take_raw_count();
         ws.vim.pending_op = None;
         let target = target_editable_line(ws.active_session(), raw_count, false);
         apply_line_operator(ws, op, target);
+        return true;
+    }
+    if op == VimOperator::Delete
+        && super::drawers::collapsed_foldable_at_cursor(ws.active_session(), layout).is_some()
+    {
+        ws.vim.clear_pending();
+        return true;
+    }
+    if op == VimOperator::Change
+        && matches!(
+            code,
+            KeyCode::Char('c' | 'j' | 'k' | 'h' | 'l' | '$' | '0' | '^' | 'w' | 'b' | 'e')
+                | KeyCode::Down
+                | KeyCode::Up
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::End
+                | KeyCode::Home
+        )
+        && let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout)
+    {
+        ws.vim.clear_pending();
+        ws.vim.mode = VimMode::Insert;
         return true;
     }
     let count = ws.vim.take_total_count();
@@ -134,11 +164,19 @@ pub(super) fn handle_operator_pending(
 
 pub(super) fn apply_find_motion_or_op(
     ws: &mut Workspace,
+    layout: &VisualLayout,
     ch: char,
     count: usize,
     find: VimFind,
     op: Option<VimOperator>,
 ) {
+    if op == Some(VimOperator::Change)
+        && let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout)
+    {
+        ws.vim.clear_pending();
+        ws.vim.mode = VimMode::Insert;
+        return;
+    }
     if let Some((block, row, col)) = ws.active_session().table_at_cursor() {
         let (disp, cur) = ws
             .active_session()
@@ -171,7 +209,19 @@ pub(super) fn apply_find_motion_or_op(
     }
 }
 
-pub(super) fn apply_word_object_op(ws: &mut Workspace, op: VimOperator, inner: bool) {
+pub(super) fn apply_word_object_op(
+    ws: &mut Workspace,
+    layout: &VisualLayout,
+    op: VimOperator,
+    inner: bool,
+) {
+    if op == VimOperator::Change
+        && let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout)
+    {
+        ws.vim.clear_pending();
+        ws.vim.mode = VimMode::Insert;
+        return;
+    }
     if let Some((block, row, col)) = ws.active_session().table_at_cursor() {
         let (disp, cur) = ws
             .active_session()
@@ -196,6 +246,7 @@ pub(super) fn apply_line_operator(ws: &mut Workspace, op: VimOperator, target_li
     let cur_line = ws.active_session().cursor.line;
     let delete = op != VimOperator::Yank;
     let clear_for_change = op == VimOperator::Change;
+    let before_rev = ws.active_session().doc.revision();
     if let Some(reg) = operate_line_range(
         ws.active_session_mut(),
         cur_line,
@@ -206,7 +257,11 @@ pub(super) fn apply_line_operator(ws: &mut Workspace, op: VimOperator, target_li
         store_register(ws, reg);
         ws.toast = None;
         if op == VimOperator::Change {
-            ws.active_session_mut().undo.begin_compound_group();
+            if ws.active_session().doc.revision() != before_rev {
+                ws.active_session_mut().undo.begin_compound_group();
+            } else {
+                ws.active_session_mut().break_undo_group();
+            }
             ws.vim.mode = VimMode::Insert;
         }
     }
@@ -265,24 +320,39 @@ fn apply_horiz_op(ws: &mut Workspace, op: VimOperator, count: usize, backward: b
 
 fn finish_byte_op(ws: &mut Workspace, op: VimOperator, s_b: usize, e_b: usize) {
     let delete = op != VimOperator::Yank;
+    let before_rev = ws.active_session().doc.revision();
     if let Some(reg) = operate_byte_range(ws.active_session_mut(), s_b, e_b, delete) {
         store_register(ws, reg);
         ws.toast = None;
     }
     if op == VimOperator::Change {
-        ws.active_session_mut().undo.begin_compound_group();
-        ws.vim.mode = VimMode::Insert;
+        let protected = {
+            let s = ws.active_session();
+            s.parsed().line_role(s.cursor.line).is_protected()
+        };
+        if ws.active_session().doc.revision() != before_rev {
+            ws.active_session_mut().undo.begin_compound_group();
+            ws.vim.mode = VimMode::Insert;
+        } else if !protected {
+            ws.active_session_mut().break_undo_group();
+            ws.vim.mode = VimMode::Insert;
+        }
     }
 }
 
 fn finish_table_op(ws: &mut Workspace, op: VimOperator, lo: usize, hi: usize) {
     let delete = op != VimOperator::Yank;
+    let before_rev = ws.active_session().doc.revision();
     if let Some(reg) = table_operate_cell_span(ws.active_session_mut(), lo, hi, delete) {
         store_register(ws, reg);
         ws.toast = None;
     }
     if op == VimOperator::Change {
-        ws.active_session_mut().undo.begin_compound_group();
+        if ws.active_session().doc.revision() != before_rev {
+            ws.active_session_mut().undo.begin_compound_group();
+        } else {
+            ws.active_session_mut().break_undo_group();
+        }
         ws.vim.mode = VimMode::Insert;
     }
 }

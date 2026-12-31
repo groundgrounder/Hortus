@@ -150,7 +150,7 @@ impl Workspace {
             Ok(()) => {
                 let reloaded =
                     self.sync_after_restore(&root, rel_after, rel_before, item.entry.change);
-                self.vim.reset_to_normal();
+                self.leave_vim_insert_and_seal_undo();
                 self.refresh_changes();
                 self.rebuild_quick_open_entries();
                 self.toast = Some(if reloaded {

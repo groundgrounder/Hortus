@@ -34,6 +34,9 @@ pub enum LineRole {
         block_start: usize,
         block_end: usize,
     },
+    SingleLineMath {
+        math_idx: usize,
+    },
 }
 
 impl LineRole {
@@ -49,7 +52,11 @@ impl LineRole {
     }
 
     pub fn is_protected(self) -> bool {
-        self.is_fence() || matches!(self, Self::CodeBody { is_empty: true, .. })
+        self.is_fence()
+            || matches!(
+                self,
+                Self::CodeBody { is_empty: true, .. } | Self::SingleLineMath { .. }
+            )
     }
 }
 
@@ -161,17 +168,41 @@ impl ParsedDoc {
             return 0;
         }
         let open_line = self.line_str(c.start_line);
-        let indent_len = open_line.bytes().take_while(|&b| b == b' ').count();
-        if indent_len == 0 || indent_len > 3 {
-            return 0;
-        }
-        let open_indent = &open_line[..indent_len];
+        let q_len = hortus_document::code_syntax::strip_blockquote_prefix_len(open_line);
+        let after_q = &open_line[q_len..];
+        let indent_len = after_q.bytes().take_while(|&b| b == b' ').count();
         let body_start = c.start_line + 1;
         let body_end_excl = if c.has_closing_fence {
             c.end_line
         } else {
             (c.end_line + 1).min(self.line_starts.len())
         };
+        if q_len > 0 {
+            let line_str = self.line_str(line);
+            let lq = hortus_document::code_syntax::strip_blockquote_prefix_len(line_str);
+            if lq == 0 {
+                return 0;
+            }
+            if indent_len == 0 || indent_len > 3 || body_start >= body_end_excl {
+                return lq;
+            }
+            let open_indent = &after_q[..indent_len];
+            let all_indented = (body_start..body_end_excl).all(|l| {
+                let s = self.line_str(l);
+                let sq = hortus_document::code_syntax::strip_blockquote_prefix_len(s);
+                let rest = &s[sq..];
+                rest.is_empty() || rest.starts_with(open_indent)
+            });
+            return if all_indented && !line_str[lq..].is_empty() {
+                lq + indent_len
+            } else {
+                lq
+            };
+        }
+        if indent_len == 0 || indent_len > 3 {
+            return 0;
+        }
+        let open_indent = &open_line[..indent_len];
         if body_start >= body_end_excl {
             return 0;
         }
@@ -331,8 +362,16 @@ fn build_line_roles(
     for d in &scanned.diagrams {
         mark_drawer_roles(&mut roles, d.start_line, d.end_line, d.has_closing_fence);
     }
-    for m in &scanned.display_math {
-        mark_drawer_roles(&mut roles, m.start_line, m.end_line, true);
+    for (math_idx, m) in scanned.display_math.iter().enumerate() {
+        if m.start_line == m.end_line {
+            if let Some(slot) = roles.get_mut(m.start_line)
+                && *slot == LineRole::Editable
+            {
+                *slot = LineRole::SingleLineMath { math_idx };
+            }
+        } else {
+            mark_drawer_roles(&mut roles, m.start_line, m.end_line, true);
+        }
     }
     roles
 }

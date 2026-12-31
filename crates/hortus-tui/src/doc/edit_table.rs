@@ -121,7 +121,7 @@ impl DocSession {
             let adj = new_disp_cursor.saturating_sub(lead_spaces);
             (keep_lead, keep_trail, adj)
         };
-        if block.model.set_cell(row, col, new_display) {
+        if block.model.set_display_cell(row, col, new_display) {
             block.model.line_ending = "\n".into();
             block.model.trailing_newline = false;
             let serialized = block.model.serialize();

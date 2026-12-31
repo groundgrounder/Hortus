@@ -147,12 +147,17 @@ pub(super) fn table_apply_to_end(ws: &mut Workspace, op: VimOperator) {
         .active_session()
         .current_table_cell_display(&block, row, col);
     let delete = op != VimOperator::Yank;
+    let before_rev = ws.active_session().doc.revision();
     if let Some(reg) = table_operate_cell_span(ws.active_session_mut(), cur, disp.len(), delete) {
         store_register(ws, reg);
         ws.toast = None;
     }
     if op == VimOperator::Change {
-        ws.active_session_mut().undo.begin_compound_group();
+        if ws.active_session().doc.revision() != before_rev {
+            ws.active_session_mut().undo.begin_compound_group();
+        } else {
+            ws.active_session_mut().break_undo_group();
+        }
         ws.vim.mode = VimMode::Insert;
     }
 }
@@ -175,12 +180,17 @@ pub(super) fn table_clear_cell(ws: &mut Workspace, delete: bool, enter_insert: b
         ws.toast = None;
         return;
     }
+    let before_rev = ws.active_session().doc.revision();
     if let Some(reg) = table_operate_cell_span(ws.active_session_mut(), 0, disp.len(), true) {
         store_register(ws, reg);
         ws.toast = None;
     }
     if enter_insert {
-        ws.active_session_mut().undo.begin_compound_group();
+        if ws.active_session().doc.revision() != before_rev {
+            ws.active_session_mut().undo.begin_compound_group();
+        } else {
+            ws.active_session_mut().break_undo_group();
+        }
         ws.vim.mode = VimMode::Insert;
     }
 }
@@ -337,12 +347,17 @@ pub(super) fn table_operator_motion(
         }
         _ => return false,
     };
+    let before_rev = ws.active_session().doc.revision();
     if let Some(reg) = table_operate_cell_span(ws.active_session_mut(), span.0, span.1, delete) {
         store_register(ws, reg);
         ws.toast = None;
     }
     if op == VimOperator::Change {
-        ws.active_session_mut().undo.begin_compound_group();
+        if ws.active_session().doc.revision() != before_rev {
+            ws.active_session_mut().undo.begin_compound_group();
+        } else {
+            ws.active_session_mut().break_undo_group();
+        }
         ws.vim.mode = VimMode::Insert;
     }
     true

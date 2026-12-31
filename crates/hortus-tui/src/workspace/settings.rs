@@ -169,7 +169,7 @@ pub fn current_family_variant(slug: &str, dark: bool) -> &'static str {
 
 impl Workspace {
     pub fn open_settings(&mut self, tab: SettingsTab) {
-        self.vim.reset_to_normal();
+        self.leave_vim_insert_and_seal_undo();
         self.settings.open = true;
         self.settings.tab = tab;
         self.settings.selected_row = 0;
@@ -364,7 +364,7 @@ impl Workspace {
             Mode::Source => "source",
         };
         self.cli_mode_override = None;
-        self.vim.reset_to_normal();
+        self.leave_vim_insert_and_seal_undo();
         let is_raw_config = matches!(
             self.active_tab_ref().kind,
             crate::workspace::TabKind::ConfigToml { .. }
@@ -413,6 +413,7 @@ impl Workspace {
 
     pub fn apply_keymap(&mut self, keymap: Keymap) {
         let value = keymap.as_config_str();
+        self.leave_vim_insert_and_seal_undo();
         self.keymap = keymap;
         self.cli_keymap_override = None;
         self.vim.reset_for_keymap(keymap);
