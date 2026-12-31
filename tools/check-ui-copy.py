@@ -198,12 +198,12 @@ def _skip_rust_string_or_comment(text: str, i: int) -> int:
             else:
                 j += 1
         return j
-    # Raw string literal: r"...", r#"..."#, br"...", br#"..."#
+    # Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
     is_ident_prev = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
     if not is_ident_prev and (
-        ch == "r" or (ch == "b" and i + 1 < n and text[i + 1] == "r")
+        ch == "r" or (ch in ("b", "c") and i + 1 < n and text[i + 1] == "r")
     ):
-        j = i + (2 if ch == "b" else 1)
+        j = i + (2 if ch in ("b", "c") else 1)
         hashes = 0
         while j < n and text[j] == "#":
             hashes += 1
@@ -212,11 +212,11 @@ def _skip_rust_string_or_comment(text: str, i: int) -> int:
             close = '"' + ("#" * hashes)
             end = text.find(close, j + 1)
             return n if end == -1 else end + len(close)
-    # Normal or byte string literal
+    # Normal, byte, or C string literal
     if ch == '"' or (
-        not is_ident_prev and ch == "b" and i + 1 < n and text[i + 1] == '"'
+        not is_ident_prev and ch in ("b", "c") and i + 1 < n and text[i + 1] == '"'
     ):
-        j = i + (2 if ch == "b" else 1)
+        j = i + (2 if ch in ("b", "c") else 1)
         while j < n:
             if text[j] == "\\":
                 j += 2
@@ -226,17 +226,26 @@ def _skip_rust_string_or_comment(text: str, i: int) -> int:
             j += 1
         return n
     # Char or byte literal (ignoring Rust lifetimes like 'a / 'static)
+    return _skip_rust_char_literal(text, i)
+
+
+def _skip_rust_char_literal(text: str, i: int) -> int:
+    n = len(text)
+    if i >= n:
+        return i
+    ch = text[i]
+    is_ident_prev = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
     if ch == "'" or (
         not is_ident_prev and ch == "b" and i + 1 < n and text[i + 1] == "'"
     ):
         j = i + (2 if ch == "b" else 1)
         if j < n and text[j] == "\\":
             k = j + 2
-            while k < n and k <= j + 12:
+            while k < n and k <= j + 12 and text[k] != "\n":
                 if text[k] == "'":
                     return k + 1
                 k += 1
-        elif j + 1 < n and text[j + 1] == "'":
+        elif j + 1 < n and text[j + 1] == "'" and text[j] != "\n":
             return j + 2
     return i
 
@@ -430,14 +439,14 @@ def scan_source_string_literals(path: Path, lang: str) -> list[tuple[int, str, s
                     j += 1
             i = j
             continue
-        # Rust raw string literal: r"...", r#"..."#, br"...", br#"..."#
+        # Rust raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
         is_ident_prev = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
         if (
             lang == "rust"
             and not is_ident_prev
-            and (ch == "r" or (ch == "b" and i + 1 < n and text[i + 1] == "r"))
+            and (ch == "r" or (ch in ("b", "c") and i + 1 < n and text[i + 1] == "r"))
         ):
-            j = i + (2 if ch == "b" else 1)
+            j = i + (2 if ch in ("b", "c") else 1)
             hashes = 0
             while j < n and text[j] == "#":
                 hashes += 1
@@ -453,15 +462,64 @@ def scan_source_string_literals(path: Path, lang: str) -> list[tuple[int, str, s
                 lineno += lit.count("\n")
                 i = end + len(close)
                 continue
+        # Swift extended/raw and multiline string literals: #"..."#, #"""..."""#, """..."""
+        if lang == "swift" and (ch == "#" or text.startswith('"""', i)):
+            j = i
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if text.startswith('"""', j):
+                start_ln = lineno
+                open_end = j + 3
+                close = '"""' + ("#" * hashes)
+                if hashes > 0:
+                    end = text.find(close, open_end)
+                    if end == -1:
+                        break
+                else:
+                    k = open_end
+                    end = -1
+                    while k < n:
+                        if text[k] == "\\":
+                            if k + 1 < n and text[k + 1] == "\n":
+                                lineno += 1
+                            k += 2
+                            continue
+                        if text.startswith('"""', k):
+                            end = k
+                            break
+                        if text[k] == "\n":
+                            lineno += 1
+                        k += 1
+                    if end == -1:
+                        break
+                lit = text[open_end:end]
+                results.append((start_ln, lit, raw_line_at(start_ln)))
+                if hashes > 0:
+                    lineno += lit.count("\n")
+                i = end + len(close)
+                continue
+            if hashes > 0 and j < n and text[j] == '"':
+                start_ln = lineno
+                close = '"' + ("#" * hashes)
+                end = text.find(close, j + 1)
+                if end == -1:
+                    break
+                lit = text[j + 1 : end]
+                results.append((start_ln, lit, raw_line_at(start_ln)))
+                lineno += lit.count("\n")
+                i = end + len(close)
+                continue
         # Char or byte literal (ignoring Rust lifetimes like 'a / 'static)
-        if ch == "'" or (
-            lang == "rust"
-            and not is_ident_prev
-            and ch == "b"
-            and i + 1 < n
-            and text[i + 1] == "'"
-        ):
-            j = i + (2 if ch == "b" else 1)
+        if lang == "rust":
+            after_char = _skip_rust_char_literal(text, i)
+            if after_char != i:
+                lineno += text[i:after_char].count("\n")
+                i = after_char
+                continue
+        elif ch == "'":
+            j = i + 1
             if j < n and text[j] == "\\":
                 k = j + 2
                 while k < n and k <= j + 12 and text[k] != "\n":
@@ -475,16 +533,17 @@ def scan_source_string_literals(path: Path, lang: str) -> list[tuple[int, str, s
             if j + 1 < n and text[j + 1] == "'" and text[j] != "\n":
                 i = j + 2
                 continue
-        # Normal or byte double-quoted string literal
+        # Normal, byte, or C double-quoted string literal
         if ch == '"' or (
             lang == "rust"
             and not is_ident_prev
-            and ch == "b"
+            and ch in ("b", "c")
             and i + 1 < n
             and text[i + 1] == '"'
         ):
             start_ln = lineno
-            j = i + (2 if ch == "b" else 1)
+            prefix_len = 2 if (lang == "rust" and ch in ("b", "c")) else 1
+            j = i + prefix_len
             while j < n:
                 if text[j] == "\\":
                     if j + 1 < n and text[j + 1] == "\n":
@@ -494,9 +553,7 @@ def scan_source_string_literals(path: Path, lang: str) -> list[tuple[int, str, s
                 if text[j] == "\n":
                     lineno += 1
                 if text[j] == '"':
-                    results.append(
-                        (start_ln, text[i + (2 if ch == "b" else 1) : j], raw_line_at(start_ln))
-                    )
+                    results.append((start_ln, text[i + prefix_len : j], raw_line_at(start_ln)))
                     i = j + 1
                     break
                 j += 1
@@ -1292,8 +1349,10 @@ def _iter_rust_string_literals(code: str) -> list[str]:
     while i < n:
         ch = code[i]
         is_ident_prev = i > 0 and (code[i - 1].isalnum() or code[i - 1] == "_")
-        if not is_ident_prev and ch == "r":
-            j = i + 1
+        if not is_ident_prev and (
+            ch == "r" or (ch in ("b", "c") and i + 1 < n and code[i + 1] == "r")
+        ):
+            j = i + (2 if ch in ("b", "c") else 1)
             hashes = 0
             while j < n and code[j] == "#":
                 hashes += 1
@@ -1305,14 +1364,21 @@ def _iter_rust_string_literals(code: str) -> list[str]:
                     lits.append(code[j + 1 : end])
                     i = end + len(close)
                     continue
-        if ch == '"':
-            j = i + 1
+        after_char = _skip_rust_char_literal(code, i)
+        if after_char != i:
+            i = after_char
+            continue
+        if ch == '"' or (
+            not is_ident_prev and ch in ("b", "c") and i + 1 < n and code[i + 1] == '"'
+        ):
+            prefix_len = 2 if ch in ("b", "c") else 1
+            j = i + prefix_len
             while j < n:
                 if code[j] == "\\":
                     j += 2
                     continue
                 if code[j] == '"':
-                    lits.append(code[i + 1 : j])
+                    lits.append(code[i + prefix_len : j])
                     i = j + 1
                     break
                 j += 1
@@ -1577,7 +1643,11 @@ def _check_match_lang_placeholders(
         block = fn_body[open_idx + 1 : j - 1]
         block_line = fn_base_line + fn_body[:open_idx].count("\n")
         pairs: dict[str, dict[str, list[str]]] = {}
-        for arm in re.finditer(r"Lang::(En|Zh)((?:\s+if\s+[^=]+)?)\s*=>\s*", block):
+        for arm in re.finditer(
+            r"Lang::(En|Zh)((?:\s+if\s+(?:(?!=>).)*?)?)\s*=>\s*",
+            block,
+            flags=re.DOTALL,
+        ):
             loc = arm.group(1)
             cond = re.sub(r"\s+", " ", arm.group(2).strip())
             pos = arm.end()

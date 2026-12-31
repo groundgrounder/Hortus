@@ -23,6 +23,12 @@ pub(super) fn handle_operator_pending(
     ws: &mut Workspace,
     layout: &VisualLayout,
 ) -> bool {
+    if op == VimOperator::Delete
+        && super::drawers::collapsed_foldable_at_cursor(ws.active_session(), layout).is_some()
+    {
+        ws.vim.clear_pending();
+        return true;
+    }
     if code == KeyCode::Char('g') {
         ws.vim.pending_g = true;
         return true;
@@ -58,23 +64,24 @@ pub(super) fn handle_operator_pending(
         return true;
     }
     if code == KeyCode::Char('G') {
-        if op == VimOperator::Change
-            && let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout)
-        {
-            ws.vim.clear_pending();
-            ws.vim.mode = VimMode::Insert;
-            return true;
+        if op == VimOperator::Change {
+            if let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout) {
+                ws.vim.clear_pending();
+                ws.vim.mode = VimMode::Insert;
+                return true;
+            }
+            if super::drawers::ensure_cursor_off_drawer_fence(ws.active_session_mut(), false) {
+                ws.active_session_mut().undo.begin_compound_group();
+                ws.vim.clear_pending();
+                ws.vim.mode = VimMode::Insert;
+                ws.toast = None;
+                return true;
+            }
         }
         let raw_count = ws.vim.take_raw_count();
         ws.vim.pending_op = None;
         let target = target_editable_line(ws.active_session(), raw_count, false);
         apply_line_operator(ws, op, target);
-        return true;
-    }
-    if op == VimOperator::Delete
-        && super::drawers::collapsed_foldable_at_cursor(ws.active_session(), layout).is_some()
-    {
-        ws.vim.clear_pending();
         return true;
     }
     if op == VimOperator::Change
@@ -88,11 +95,19 @@ pub(super) fn handle_operator_pending(
                 | KeyCode::End
                 | KeyCode::Home
         )
-        && let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout)
     {
-        ws.vim.clear_pending();
-        ws.vim.mode = VimMode::Insert;
-        return true;
+        if let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout) {
+            ws.vim.clear_pending();
+            ws.vim.mode = VimMode::Insert;
+            return true;
+        }
+        if super::drawers::ensure_cursor_off_drawer_fence(ws.active_session_mut(), false) {
+            ws.active_session_mut().undo.begin_compound_group();
+            ws.vim.clear_pending();
+            ws.vim.mode = VimMode::Insert;
+            ws.toast = None;
+            return true;
+        }
     }
     let count = ws.vim.take_total_count();
     ws.vim.pending_op = None;
@@ -170,12 +185,25 @@ pub(super) fn apply_find_motion_or_op(
     find: VimFind,
     op: Option<VimOperator>,
 ) {
-    if op == Some(VimOperator::Change)
-        && let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout)
+    if op == Some(VimOperator::Delete)
+        && super::drawers::collapsed_foldable_at_cursor(ws.active_session(), layout).is_some()
     {
         ws.vim.clear_pending();
-        ws.vim.mode = VimMode::Insert;
         return;
+    }
+    if op == Some(VimOperator::Change) {
+        if let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout) {
+            ws.vim.clear_pending();
+            ws.vim.mode = VimMode::Insert;
+            return;
+        }
+        if super::drawers::ensure_cursor_off_drawer_fence(ws.active_session_mut(), false) {
+            ws.active_session_mut().undo.begin_compound_group();
+            ws.vim.clear_pending();
+            ws.vim.mode = VimMode::Insert;
+            ws.toast = None;
+            return;
+        }
     }
     if let Some((block, row, col)) = ws.active_session().table_at_cursor() {
         let (disp, cur) = ws
@@ -215,12 +243,25 @@ pub(super) fn apply_word_object_op(
     op: VimOperator,
     inner: bool,
 ) {
-    if op == VimOperator::Change
-        && let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout)
+    if op == VimOperator::Delete
+        && super::drawers::collapsed_foldable_at_cursor(ws.active_session(), layout).is_some()
     {
         ws.vim.clear_pending();
-        ws.vim.mode = VimMode::Insert;
         return;
+    }
+    if op == VimOperator::Change {
+        if let Some(true) = super::drawers::prepare_collapsed_change_target(ws, layout) {
+            ws.vim.clear_pending();
+            ws.vim.mode = VimMode::Insert;
+            return;
+        }
+        if super::drawers::ensure_cursor_off_drawer_fence(ws.active_session_mut(), false) {
+            ws.active_session_mut().undo.begin_compound_group();
+            ws.vim.clear_pending();
+            ws.vim.mode = VimMode::Insert;
+            ws.toast = None;
+            return;
+        }
     }
     if let Some((block, row, col)) = ws.active_session().table_at_cursor() {
         let (disp, cur) = ws
@@ -337,6 +378,8 @@ fn finish_byte_op(ws: &mut Workspace, op: VimOperator, s_b: usize, e_b: usize) {
             ws.active_session_mut().break_undo_group();
             ws.vim.mode = VimMode::Insert;
         }
+    } else if op == VimOperator::Delete {
+        super::drawers::clamp_normal_cursor_eol(ws.active_session_mut());
     }
 }
 

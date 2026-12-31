@@ -188,9 +188,26 @@ pub(super) fn paste_outside_collapsed_drawer(
     )
 }
 
-/// Clamps a Normal-mode cursor on an editable non-table line to `last_grapheme_col(line)`.
+/// Clamps a Normal-mode cursor on an editable line to `last_grapheme_col`
+/// (including within a `<br>` sub-line inside a table cell so `x`/`r` never eats `<br>`).
 pub(super) fn clamp_normal_cursor_eol(session: &mut DocSession) {
-    if session.table_at_cursor().is_some() {
+    if let Some((block, row, col)) = session.table_at_cursor() {
+        let (disp, disp_col) = session.current_table_cell_display(&block, row, col);
+        let sub_start = disp[..disp_col.min(disp.len())]
+            .rfind('\n')
+            .map_or(0, |i| i + 1);
+        let sub_end = disp[sub_start..]
+            .find('\n')
+            .map_or(disp.len(), |i| sub_start + i);
+        let sub_line = &disp[sub_start..sub_end];
+        let max_disp = if sub_line.is_empty() {
+            sub_start
+        } else {
+            sub_start + last_grapheme_col(sub_line)
+        };
+        if disp_col > max_disp {
+            session.focus_table_cell_display_byte(&block, row, col, max_disp);
+        }
         return;
     }
     let parsed = session.parsed();
@@ -240,12 +257,15 @@ pub(super) fn handle_open_line_key(
     above: bool,
 ) {
     ws.vim.clear_pending();
-    let opened_drawer = collapsed_fb
+    let mut opened_drawer = collapsed_fb
         .map(|fb| fb.id)
         .or(ws.active_session().expanded_drawer);
     let ok = if let Some(fb) = collapsed_fb {
         let s = ws.active_session_mut();
-        if fb.end_line <= fb.start_line + 1 {
+        if fb.start_line == fb.end_line {
+            opened_drawer = None;
+            super::edits::open_line(s, above)
+        } else if fb.end_line == fb.start_line + 1 {
             expand_drawer_to_body(s, fb, true)
         } else {
             s.expanded_drawer = Some(fb.id);

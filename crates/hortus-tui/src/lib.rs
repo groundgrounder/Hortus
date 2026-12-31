@@ -31,28 +31,32 @@ pub const TUI_USAGE: &str = "\
 Usage: hortus tui [FILE_OR_DIR] [OPTIONS]
 
 Options:
-  --mode <read|edit|source>              Initial view mode (default: read for folder, edit for file)
+  --mode <read|edit|source>              Initial view mode (default: read for folder, edit for file; vim omits Read)
   --proto <auto|kitty|ascii>             Graphics protocol override (default: config or auto)
   --lang <en|zh>                         Interface language (default: config or en)
-  --keymap <default|vim>                 Keyboard editing mode (default: config or default)
+  --keymap <default|vim>                 Keyboard editing mode (default: config or default; vim merges Read/Edit)
   --theme <NAME>                         Theme preset, ansi, or custom theme name
   -h, --help                             Show this help message
 
 Keys:
-  Ctrl+E                                 Toggle Read and Edit
+  Ctrl+E                                 Toggle Read and Edit (vim: collapse drawer or leave Source)
   Ctrl+/                                 Toggle Edit and Source
   Ctrl+P                                 Open quick open
   Ctrl+, / F2                            Open settings
   Ctrl+S                                 Save current buffer
   Ctrl+Z / Ctrl+Y                        Undo or redo edits (Ctrl+Shift+Z also redoes)
   Ctrl+G                                 Open current file in external editor
-  Ctrl+W                                 Close active tab
+  F6 / Shift+F6                          Cycle focus across visible panes
+  Ctrl+W                                 Close active tab (vim: Ctrl+W h/l/w step/cycle panes, c close tab)
+  Ctrl+PageUp / Ctrl+PageDown            Switch buffer tab (vim: gt / gT)
+  Tab / Shift+Tab                        Cycle focused rail tabs (Agent keeps Shift+Tab for effort)
   Ctrl+B / Alt+R                         Toggle left or right rail
   Ctrl+M / Ctrl+T                        Toggle Agent model picker or latest thought
   Alt+1..9                               Switch buffer tab
   1..3 / 4..7                            Switch left or right rail tabs
   Ctrl+O                                 Open containing folder (standalone mode)
-  Esc                                    Close overlay or collapse drawer
+  Esc                                    Close overlay, collapse drawer, or return from rail/Agent (keeps turn)
+  Ctrl+C                                 Cancel active prompt/draft/turn (does not quit)
   Ctrl+Q                                 Quit";
 
 #[derive(Clone, Debug)]

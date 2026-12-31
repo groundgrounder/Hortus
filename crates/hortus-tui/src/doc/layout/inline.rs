@@ -353,17 +353,51 @@ pub(super) fn layout_markdown_line(
             continue;
         }
         if analysis.concealed[b_start] {
-            slots.push(Slot {
-                source_line: line_idx,
-                byte_start: b_start,
-                byte_end: b_end,
-                col,
-                width: 0,
-                visible: false,
-                table_cell: None,
-                is_pending_space: false,
-                is_cell_pad: false,
-            });
+            let vis_off = g
+                .char_indices()
+                .find(|&(rel, _)| !analysis.concealed[b_start + rel])
+                .map(|(rel, _)| rel);
+            if let Some(rel) = vis_off {
+                slots.push(Slot {
+                    source_line: line_idx,
+                    byte_start: b_start,
+                    byte_end: b_start + rel,
+                    col,
+                    width: 0,
+                    visible: false,
+                    table_cell: None,
+                    is_pending_space: false,
+                    is_cell_pad: false,
+                });
+                let vis_tail = &g[rel..];
+                let vis_start = b_start + rel;
+                let w = grapheme_display_and_width(vis_tail, col).1;
+                push_styled(&mut spans, vis_tail, analysis.styles[vis_start], w, None);
+                slots.push(Slot {
+                    source_line: line_idx,
+                    byte_start: vis_start,
+                    byte_end: b_end,
+                    col,
+                    width: w,
+                    visible: true,
+                    table_cell: None,
+                    is_pending_space: false,
+                    is_cell_pad: false,
+                });
+                col += w;
+            } else {
+                slots.push(Slot {
+                    source_line: line_idx,
+                    byte_start: b_start,
+                    byte_end: b_end,
+                    col,
+                    width: 0,
+                    visible: false,
+                    table_cell: None,
+                    is_pending_space: false,
+                    is_cell_pad: false,
+                });
+            }
             continue;
         }
         let mut w = grapheme_display_and_width(g, col).1;
@@ -449,17 +483,51 @@ pub(super) fn layout_scaled_heading(
             continue;
         }
         if analysis.concealed[b_start] {
-            slots.push(Slot {
-                source_line: line_idx,
-                byte_start: b_start,
-                byte_end: b_end,
-                col: unscaled_col.saturating_mul(2),
-                width: 0,
-                visible: false,
-                table_cell: None,
-                is_pending_space: false,
-                is_cell_pad: false,
-            });
+            let vis_off = g
+                .char_indices()
+                .find(|&(rel, _)| !analysis.concealed[b_start + rel])
+                .map(|(rel, _)| rel);
+            if let Some(rel) = vis_off {
+                slots.push(Slot {
+                    source_line: line_idx,
+                    byte_start: b_start,
+                    byte_end: b_start + rel,
+                    col: unscaled_col.saturating_mul(2),
+                    width: 0,
+                    visible: false,
+                    table_cell: None,
+                    is_pending_space: false,
+                    is_cell_pad: false,
+                });
+                let vis_tail = &g[rel..];
+                let vis_start = b_start + rel;
+                let w = grapheme_display_and_width(vis_tail, unscaled_col).1;
+                out.push_str(vis_tail);
+                slots.push(Slot {
+                    source_line: line_idx,
+                    byte_start: vis_start,
+                    byte_end: b_end,
+                    col: unscaled_col.saturating_mul(2),
+                    width: w.saturating_mul(2),
+                    visible: true,
+                    table_cell: None,
+                    is_pending_space: false,
+                    is_cell_pad: false,
+                });
+                unscaled_col += w;
+            } else {
+                slots.push(Slot {
+                    source_line: line_idx,
+                    byte_start: b_start,
+                    byte_end: b_end,
+                    col: unscaled_col.saturating_mul(2),
+                    width: 0,
+                    visible: false,
+                    table_cell: None,
+                    is_pending_space: false,
+                    is_cell_pad: false,
+                });
+            }
             continue;
         }
         let w = grapheme_display_and_width(g, unscaled_col).1;

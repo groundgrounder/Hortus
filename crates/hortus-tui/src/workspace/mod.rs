@@ -500,11 +500,23 @@ impl Workspace {
     }
 
     pub fn clamp_focus_for_width(&mut self, term_width: u16) {
-        if term_width < NARROW_WIDTH_BREAKPOINT
-            && self.narrow_overlay_pane.is_none()
-            && matches!(self.focus, FocusPane::Left | FocusPane::Right)
-        {
-            self.focus = FocusPane::Center;
+        if term_width < NARROW_WIDTH_BREAKPOINT {
+            if self.narrow_overlay_pane.is_none()
+                && matches!(self.focus, FocusPane::Left | FocusPane::Right)
+            {
+                self.focus = FocusPane::Center;
+                self.pending_ctrl_w = false;
+                self.pending_rail_g = false;
+            }
+        } else {
+            self.narrow_overlay_pane = None;
+            if (self.focus == FocusPane::Left && !self.left_rail_visible(term_width))
+                || (self.focus == FocusPane::Right && !self.right_rail_visible(term_width))
+            {
+                self.focus = FocusPane::Center;
+                self.pending_ctrl_w = false;
+                self.pending_rail_g = false;
+            }
         }
     }
 
@@ -530,6 +542,8 @@ impl Workspace {
         if !self.is_folder() {
             return;
         }
+        self.pending_ctrl_w = false;
+        self.pending_rail_g = false;
         if term_width < NARROW_WIDTH_BREAKPOINT {
             self.narrow_overlay_pane = if self.narrow_overlay_pane == Some(FocusPane::Left) {
                 self.focus = FocusPane::Center;
@@ -552,6 +566,8 @@ impl Workspace {
         if !self.is_folder() {
             return;
         }
+        self.pending_ctrl_w = false;
+        self.pending_rail_g = false;
         if term_width < NARROW_WIDTH_BREAKPOINT {
             self.narrow_overlay_pane = if self.narrow_overlay_pane == Some(FocusPane::Right) {
                 self.focus = FocusPane::Center;
@@ -575,12 +591,26 @@ impl Workspace {
             let s = self.active_session_mut();
             crate::app::vim::step_back_on_insert_exit(s);
             s.break_undo_group();
-        } else if self.vim.mode != crate::app::vim::VimMode::Normal {
+        } else {
             self.active_session_mut().break_undo_group();
         }
         self.vim.reset_to_normal();
         self.pending_ctrl_w = false;
         self.pending_rail_g = false;
+    }
+
+    pub fn step_focus_pane(&mut self, right: bool, term_width: u16) {
+        if !self.is_folder() {
+            return;
+        }
+        let target = match (self.focus, right) {
+            (FocusPane::Left, true) | (FocusPane::Right, false) => FocusPane::Center,
+            (FocusPane::Center, false) => FocusPane::Left,
+            (FocusPane::Center, true) => FocusPane::Right,
+            (FocusPane::Left, false) => FocusPane::Left,
+            (FocusPane::Right, true) => FocusPane::Right,
+        };
+        self.focus_direction_pane(target, term_width);
     }
 
     pub fn focus_direction_pane(&mut self, target: FocusPane, term_width: u16) {
@@ -653,9 +683,14 @@ impl Workspace {
         if next != self.focus {
             self.leave_vim_insert_and_seal_undo();
             self.focus = next;
+            if next == FocusPane::Center {
+                self.narrow_overlay_pane = None;
+            }
             if next == FocusPane::Right && self.right_tab == RightTab::Changes {
                 self.refresh_changes();
             }
+        } else if next == FocusPane::Center {
+            self.narrow_overlay_pane = None;
         }
     }
 

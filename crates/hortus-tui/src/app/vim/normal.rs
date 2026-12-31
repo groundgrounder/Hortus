@@ -199,12 +199,25 @@ pub(super) fn handle_normal_key(
         match key.code {
             KeyCode::Char('g') => {
                 let op = ws.vim.pending_op.take();
-                if op == Some(VimOperator::Change)
-                    && let Some(true) = prepare_collapsed_change_target(ws, layout)
+                if op == Some(VimOperator::Delete)
+                    && collapsed_foldable_at_cursor(ws.active_session(), layout).is_some()
                 {
                     ws.vim.clear_pending();
-                    ws.vim.mode = VimMode::Insert;
                     return false;
+                }
+                if op == Some(VimOperator::Change) {
+                    if let Some(true) = prepare_collapsed_change_target(ws, layout) {
+                        ws.vim.clear_pending();
+                        ws.vim.mode = VimMode::Insert;
+                        return false;
+                    }
+                    if ensure_cursor_off_drawer_fence(ws.active_session_mut(), false) {
+                        ws.active_session_mut().undo.begin_compound_group();
+                        ws.vim.clear_pending();
+                        ws.vim.mode = VimMode::Insert;
+                        ws.toast = None;
+                        return false;
+                    }
                 }
                 let count = ws.vim.take_raw_count();
                 let target_line = target_editable_line(ws.active_session(), count, true);
@@ -574,6 +587,7 @@ pub(super) fn handle_normal_key(
             };
             if let Some(reg) = reg {
                 store_register(ws, reg);
+                clamp_normal_cursor_eol(ws.active_session_mut());
                 ws.toast = None;
             }
         }
@@ -589,6 +603,7 @@ pub(super) fn handle_normal_key(
             };
             if let Some(reg) = reg {
                 store_register(ws, reg);
+                clamp_normal_cursor_eol(ws.active_session_mut());
                 ws.toast = None;
             }
         }
@@ -675,6 +690,7 @@ pub(super) fn handle_normal_key(
             } else {
                 apply_to_line_end(ws, VimOperator::Delete);
             }
+            clamp_normal_cursor_eol(ws.active_session_mut());
         }
         KeyCode::Char('C') => {
             ws.vim.clear_pending();

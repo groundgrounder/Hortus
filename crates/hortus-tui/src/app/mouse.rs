@@ -136,6 +136,8 @@ pub fn handle_workspace_mouse(
             }
         }
         if overlay.clear_tag_rect.is_some_and(contains) {
+            ws.pending_ctrl_w = false;
+            ws.pending_rail_g = false;
             ws.active_tag_filter = None;
             return true;
         }
@@ -152,6 +154,34 @@ pub fn handle_workspace_mouse(
                 activate_left_rail_item(ws, idx);
                 return true;
             }
+        }
+        if overlay.right_tab_prev_trigger.is_some_and(contains) {
+            let order = [
+                RightTab::Outline,
+                RightTab::Backlinks,
+                RightTab::Changes,
+                RightTab::Agent,
+            ];
+            if let Some(pos) = order.iter().position(|&t| t == ws.right_tab)
+                && pos > 0
+            {
+                ws.select_right_tab(order[pos - 1], term_width);
+            }
+            return true;
+        }
+        if overlay.right_tab_next_trigger.is_some_and(contains) {
+            let order = [
+                RightTab::Outline,
+                RightTab::Backlinks,
+                RightTab::Changes,
+                RightTab::Agent,
+            ];
+            if let Some(pos) = order.iter().position(|&t| t == ws.right_tab)
+                && pos + 1 < order.len()
+            {
+                ws.select_right_tab(order[pos + 1], term_width);
+            }
+            return true;
         }
         for &(rect, tab) in &overlay.right_tabs {
             if contains(rect) {

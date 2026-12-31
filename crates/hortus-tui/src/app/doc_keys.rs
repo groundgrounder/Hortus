@@ -133,12 +133,25 @@ fn try_move_within_table_cell(
             best = Some(slot);
         }
     }
-    let next_byte_col = if let Some(s) = exact {
-        s.byte_start
+    let (next_byte_col, next_affinity) = if let Some(s) = exact {
+        (s.byte_start, WrapAffinity::Downstream)
     } else if let Some(s) = best {
-        s.byte_end
+        // When `best.byte_end` equals the first slot `byte_start` on the next visual sub-row
+        // (soft-wrap boundary without `<br>`), land on `best.byte_start` to avoid bouncing back down.
+        let wraps_into_next = cell_vrows.get(next_idx + 1).is_some_and(|&nv| {
+            layout.rows[nv]
+                .slots
+                .iter()
+                .find(|ns| ns.table_cell == Some(target_cell) && !ns.is_cell_pad && ns.visible)
+                .is_some_and(|ns| ns.byte_start == s.byte_end)
+        });
+        if wraps_into_next {
+            (s.byte_start, WrapAffinity::Upstream)
+        } else {
+            (s.byte_end, WrapAffinity::Downstream)
+        }
     } else if let Some(s) = first {
-        s.byte_start
+        (s.byte_start, WrapAffinity::Downstream)
     } else {
         return false;
     };
@@ -146,23 +159,94 @@ fn try_move_within_table_cell(
         line: src_line,
         byte_col: next_byte_col,
     };
-    session.cursor_affinity = WrapAffinity::Downstream;
+    session.cursor_affinity = next_affinity;
     session.active_table_cell = Some(target_cell);
     session.pending_table_space = None;
     session.free_scroll = false;
     true
 }
 
+fn focus_bottom_subline_of_table_cell(session: &mut DocSession, layout: &VisualLayout) {
+    let Some((block, row, col)) = session.table_at_cursor() else {
+        return;
+    };
+    let target_cell = (block.start_line, row, col);
+    let src_line = if row == 0 {
+        block.start_line
+    } else {
+        block.start_line + 1 + row
+    };
+    let last_vrow = layout.rows.iter().rposition(|r| {
+        matches!(r.kind, crate::doc::layout::RowKind::TableRow { .. })
+            && r.source_line == Some(src_line)
+            && r.slots
+                .iter()
+                .any(|s| s.table_cell == Some(target_cell) && !s.is_cell_pad && s.visible)
+    });
+    if let Some(vr) = last_vrow
+        && let Some(first) = layout.rows[vr]
+            .slots
+            .iter()
+            .find(|s| s.table_cell == Some(target_cell) && !s.is_cell_pad && s.visible)
+    {
+        session.cursor = SourcePos {
+            line: src_line,
+            byte_col: first.byte_start,
+        };
+        session.cursor_affinity = WrapAffinity::Downstream;
+        session.active_table_cell = Some(target_cell);
+        session.pending_table_space = None;
+    }
+}
+
 pub(crate) fn move_vertical_doc(session: &mut DocSession, layout: &VisualLayout, delta: isize) {
     session.free_scroll = false;
     session.break_undo_group();
-    if delta.abs() == 1 {
-        if try_move_within_table_cell(session, layout, delta) {
+    if delta != 0 && session.table_at_cursor().is_some() {
+        let step = delta.signum();
+        let mut remaining = delta.unsigned_abs();
+        while remaining > 0 {
+            if session.table_at_cursor().is_none() {
+                break;
+            }
+            if try_move_within_table_cell(session, layout, step) {
+                remaining -= 1;
+                continue;
+            }
+            let prev_cell = session
+                .table_at_cursor()
+                .map(|(b, r, c)| (b.start_line, r, c));
+            if session.move_table_vertical(step) {
+                if step < 0
+                    && let Some(prev) = prev_cell
+                    && let Some((nb, nr, nc)) = session.table_at_cursor()
+                    && (nb.start_line, nr, nc) != prev
+                {
+                    focus_bottom_subline_of_table_cell(session, layout);
+                }
+                remaining -= 1;
+                continue;
+            }
+            break;
+        }
+        if remaining == 0 {
             return;
         }
-        if session.move_table_vertical(delta) {
-            return;
+        let rem_delta = step * remaining as isize;
+        let prev_pos = session.cursor;
+        let prev_drawer = drawer_containing_line(layout, prev_pos.line);
+        let mut pref = session.preferred_col;
+        let (next_pos, next_aff, next_cell) =
+            layout.move_vertical_target(prev_pos, session.cursor_affinity, rem_delta, &mut pref);
+        session.cursor = next_pos;
+        session.cursor_affinity = next_aff;
+        session.active_table_cell = next_cell;
+        session.preferred_col = pref;
+        if next_pos != prev_pos && drawer_containing_line(layout, next_pos.line) != prev_drawer {
+            session.collapsed_drawer = None;
+            session.expanded_drawer = None;
         }
+        return;
     }
     session.active_table_cell = None;
     session.pending_table_space = None;

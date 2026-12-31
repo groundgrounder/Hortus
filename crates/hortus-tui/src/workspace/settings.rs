@@ -378,6 +378,9 @@ impl Workspace {
             s.active_table_cell = None;
             s.free_scroll = false;
             s.pending_table_space = None;
+            if mode == Mode::Edit {
+                s.sanitize_edit_cursor_landing();
+            }
         }
         self.tui_config.default_mode = Some(key.to_owned());
         self.patch_tui_config(TuiConfigPatch {

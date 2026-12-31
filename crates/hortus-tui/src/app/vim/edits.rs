@@ -49,8 +49,10 @@ pub(super) fn open_line(session: &mut DocSession, above: bool) -> bool {
                 (starts[block_end], block_end)
             }
         }
-        LineRole::SingleLineMath { .. } => return false,
-        LineRole::Editable | LineRole::CodeBody { .. } | LineRole::DrawerBody { .. } => {
+        LineRole::Editable
+        | LineRole::CodeBody { .. }
+        | LineRole::DrawerBody { .. }
+        | LineRole::SingleLineMath { .. } => {
             if above {
                 (starts[line], line)
             } else {

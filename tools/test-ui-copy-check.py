@@ -758,6 +758,66 @@ mod tests {}
             self.assertTrue(any("硬编码中文" in m for m in hardcoded), hardcoded)
             self.assertTrue(any("原始硬编码" in m for m in hardcoded), hardcoded)
 
+    def test_negative_guard_eq_rust_char_cr_and_swift_raw_multiline(self):
+        # 1. `_check_match_lang_placeholders` detects mismatch when guard uses `==`, `!=`, `<=`, `>=`.
+        body = """
+        match lang {
+            Lang::En if count == 0 => format!("No {a}"),
+            Lang::Zh if count == 0 => format!("无 {b}"),
+            Lang::En if count != 1 && count >= 2 && count <= 9 => format!("{x}"),
+            Lang::Zh if count != 1 && count >= 2 && count <= 9 => format!("{y}"),
+            _ => String::new(),
+        }
+        """
+        violations: list[dict] = []
+        CHECKER._check_match_lang_placeholders(
+            "crates/hortus-tui/src/i18n_format.rs",
+            "format_guarded",
+            body,
+            1,
+            violations,
+        )
+        rules = {(v["rule"], v["key"]) for v in violations}
+        self.assertIn(("placeholder_mismatch", "format_guarded (if count == 0)"), rules)
+        self.assertIn(
+            ("placeholder_mismatch", "format_guarded (if count != 1 && count >= 2 && count <= 9)"),
+            rules,
+        )
+
+        # 2. `_iter_rust_string_literals` skips `'"'` / `'\"'` and reads `br#"..."#` / `cr#"..."#`.
+        rust_snippet = r'''
+        let q = '"';
+        let esc = '\"';
+        let msg = format!("硬编码 {a}");
+        let raw_b = br#"inner "硬编码2""#;
+        let raw_c = cr#"C原始 "中文""#;
+        '''
+        lits = CHECKER._iter_rust_string_literals(rust_snippet)
+        self.assertIn("硬编码 {a}", lits)
+        self.assertIn('inner "硬编码2"', lits)
+        self.assertIn('C原始 "中文"', lits)
+
+        # 3. `scan_source_string_literals` handles Rust `cr#"..."#` and Swift `#"..."#` / `"""..."""`.
+        with tempfile.TemporaryDirectory() as tmp:
+            rs_file = Path(tmp) / "sample.rs"
+            rs_file.write_text(rust_snippet, encoding="utf-8")
+            rs_lits = [lit for _, lit, _ in CHECKER.scan_source_string_literals(rs_file, "rust")]
+            self.assertIn('C原始 "中文"', rs_lits)
+            self.assertIn("硬编码 {a}", rs_lits)
+            self.assertIn('inner "硬编码2"', rs_lits)
+
+            sw_file = Path(tmp) / "sample.swift"
+            sw_file.write_text(
+                'let a = #"say "硬编码Swift""#\n'
+                'let b = """\n多行 "Swift多行"\n"""\n'
+                'let c = #"""\n原始多行 "Swift原始多行"\n"""#\n',
+                encoding="utf-8",
+            )
+            sw_lits = [lit for _, lit, _ in CHECKER.scan_source_string_literals(sw_file, "swift")]
+            self.assertTrue(any('say "硬编码Swift"' in lit for lit in sw_lits), sw_lits)
+            self.assertTrue(any('多行 "Swift多行"' in lit for lit in sw_lits), sw_lits)
+            self.assertTrue(any('原始多行 "Swift原始多行"' in lit for lit in sw_lits), sw_lits)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

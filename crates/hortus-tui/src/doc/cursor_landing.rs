@@ -26,17 +26,29 @@ impl DocSession {
         let line = self.cursor.line.min(parsed.line_starts.len() - 1);
         let role = parsed.line_role(line);
 
-        if role.is_hidden_code_fence()
-            && !parsed.is_editable_unclosed_opener(line)
-            && let Some(target) = parsed
-                .hidden_fence_skip_target(line, 1)
-                .or_else(|| parsed.hidden_fence_skip_target(line, -1))
-        {
-            self.cursor = target;
-            self.active_table_cell = None;
-            self.pending_table_space = None;
-            self.preferred_col = None;
-            return;
+        if role.is_hidden_code_fence() && !parsed.is_editable_unclosed_opener(line) {
+            let line_count = parsed.line_starts.len();
+            let is_hidden = |l: usize| {
+                parsed.line_role(l).is_hidden_code_fence() && !parsed.is_editable_unclosed_opener(l)
+            };
+            let target_line = ((line + 1)..line_count)
+                .find(|&l| !is_hidden(l))
+                .or_else(|| (0..line).rev().find(|&l| !is_hidden(l)));
+            if let Some(tline) = target_line {
+                let col = if tline > line {
+                    parsed.code_body_indent_len(tline)
+                } else {
+                    parsed.line_str(tline).len()
+                };
+                self.cursor = SourcePos {
+                    line: tline,
+                    byte_col: col,
+                };
+                self.active_table_cell = None;
+                self.pending_table_space = None;
+                self.preferred_col = None;
+                return;
+            }
         }
 
         if let Some(tbl) = parsed.table_at_line(line)

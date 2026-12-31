@@ -236,6 +236,8 @@ pub struct RenderOverlay {
     pub quick_open_rows: Vec<(Rect, usize)>,
     pub upgrade_folder_trigger: Option<Rect>,
     pub right_tabs: Vec<(Rect, RightTab)>,
+    pub right_tab_prev_trigger: Option<Rect>,
+    pub right_tab_next_trigger: Option<Rect>,
     pub right_rows: Vec<(Rect, usize)>,
     pub restore_buttons: Vec<(Rect, usize)>,
     pub agent_open_settings_trigger: Vec<Rect>,
@@ -556,9 +558,13 @@ fn render_statusline_workspace(
     let enc = tr(ws.lang, Key::EncodingUtf8);
     let settings_lbl = tr(ws.lang, Key::StatusSettings);
     let theme_slug = palette.slug.as_ref();
-    let pending_vim = (ws.keymap == Keymap::Vim && ws.vim.prompt.is_none())
-        .then(|| ws.vim.pending_indicator())
-        .filter(|s| !s.is_empty());
+    let pending_vim = if ws.pending_ctrl_w {
+        Some("^W".to_owned())
+    } else {
+        (ws.keymap == Keymap::Vim && ws.vim.prompt.is_none())
+            .then(|| ws.vim.pending_indicator())
+            .filter(|s| !s.is_empty())
+    };
     let suffix = if let Some(ref pend) = pending_vim {
         format!("  {pend}  {enc}  {line_1}:{col_1}  ")
     } else {

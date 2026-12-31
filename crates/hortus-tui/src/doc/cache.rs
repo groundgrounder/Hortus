@@ -52,11 +52,7 @@ impl LineRole {
     }
 
     pub fn is_protected(self) -> bool {
-        self.is_fence()
-            || matches!(
-                self,
-                Self::CodeBody { is_empty: true, .. } | Self::SingleLineMath { .. }
-            )
+        self.is_fence() || matches!(self, Self::CodeBody { is_empty: true, .. })
     }
 }
 

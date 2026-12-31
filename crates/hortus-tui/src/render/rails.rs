@@ -415,14 +415,16 @@ pub(super) fn render_right_rail(
     };
     let mut tx = tx_start;
     if win_start > 0 && tx < right_lim {
+        let arrow_x = rect.x.saturating_add(1);
         tx = put_str(
             buf,
-            rect.x.saturating_add(1),
+            arrow_x,
             rect.y,
             right_lim,
             "‹",
             Style::default().fg(palette.ink_muted_color()).bg(bg),
         );
+        overlay.right_tab_prev_trigger = Some(Rect::new(arrow_x, rect.y, 1, 1));
     }
     let tab_lim = if win_end < tabs.len() {
         right_lim.saturating_sub(1)
@@ -451,14 +453,16 @@ pub(super) fn render_right_rail(
         tx = end_x.saturating_add(gap);
     }
     if win_end < tabs.len() && right_lim < rect.right() {
+        let arrow_x = right_lim.saturating_sub(1);
         put_str(
             buf,
-            right_lim.saturating_sub(1),
+            arrow_x,
             rect.y,
             right_lim,
             "›",
             Style::default().fg(palette.ink_muted_color()).bg(bg),
         );
+        overlay.right_tab_next_trigger = Some(Rect::new(arrow_x, rect.y, 1, 1));
     }
 
     let body_y = rect.y + 2;

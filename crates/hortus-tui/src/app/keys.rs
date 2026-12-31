@@ -64,8 +64,11 @@ pub fn handle_workspace_key(
         if !is_press {
             return false;
         }
-        ws.pending_ctrl_w = false;
-        ws.pending_rail_g = false;
+        if ws.pending_ctrl_w || ws.pending_rail_g {
+            ws.pending_ctrl_w = false;
+            ws.pending_rail_g = false;
+            return false;
+        }
         if ws.settings.open {
             if ws.settings.editing_field.is_some() {
                 cancel_settings_edit(ws);
@@ -123,14 +126,17 @@ pub fn handle_workspace_key(
         return false;
     }
 
-    let is_ctrl_w_prefix_ctx = (ws.keymap == Keymap::Vim
-        && ws.focus == FocusPane::Center
-        && ws.vim.mode == VimMode::Normal
-        && ws.vim.prompt.is_none())
-        || (ws.focus == FocusPane::Left && ws.left_tab != LeftTab::Search)
-        || (ws.focus == FocusPane::Right && ws.right_tab != RightTab::Agent);
-    let is_close_tab =
-        pure_ctrl && key.code == KeyCode::Char('w') && ws.is_folder() && !is_ctrl_w_prefix_ctx;
+    let is_ctrl_w_prefix_ctx = ws.is_folder()
+        && ws.keymap == Keymap::Vim
+        && ((ws.focus == FocusPane::Center
+            && ws.vim.mode == VimMode::Normal
+            && ws.vim.prompt.is_none())
+            || (ws.focus == FocusPane::Left && ws.left_tab != LeftTab::Search)
+            || (ws.focus == FocusPane::Right && ws.right_tab != RightTab::Agent));
+    let is_close_tab = pure_ctrl
+        && key.code == KeyCode::Char('w')
+        && ws.is_folder()
+        && ws.keymap == Keymap::Default;
     let is_changes_restore = !ws.settings.open
         && !ws.quick_open.open
         && !ws.diagram_viewer.open
@@ -157,6 +163,8 @@ pub fn handle_workspace_key(
     }
 
     if (pure_ctrl && matches!(key.code, KeyCode::Char(',' | '，'))) || key.code == KeyCode::F(2) {
+        ws.pending_ctrl_w = false;
+        ws.pending_rail_g = false;
         if ws.settings.open {
             close_settings(ws);
         } else {
@@ -215,11 +223,15 @@ pub fn handle_workspace_key(
             return false;
         }
         ws.pending_ctrl_w = false;
+        ws.pending_rail_g = false;
         if !alt && !shift {
             match key.code {
-                KeyCode::Char('h') => ws.focus_direction_pane(FocusPane::Left, term_width),
-                KeyCode::Char('l') => ws.focus_direction_pane(FocusPane::Right, term_width),
+                KeyCode::Char('h') => ws.step_focus_pane(false, term_width),
+                KeyCode::Char('l') => ws.step_focus_pane(true, term_width),
                 KeyCode::Char('w') => ws.cycle_next_pane_expanding(term_width),
+                KeyCode::Char('c') if !ctrl => {
+                    ws.close_active_tab();
+                }
                 _ => {}
             }
         }
@@ -252,10 +264,14 @@ pub fn handle_workspace_key(
     if alt && !ctrl {
         match key.code {
             KeyCode::Char('r') | KeyCode::Char('R') if ws.is_folder() => {
+                ws.pending_ctrl_w = false;
+                ws.pending_rail_g = false;
                 ws.toggle_right_rail(term_width);
                 return false;
             }
             KeyCode::Char(d @ '1'..='9') if ws.is_folder() => {
+                ws.pending_ctrl_w = false;
+                ws.pending_rail_g = false;
                 ws.switch_tab((d as u8 - b'1') as usize);
                 return false;
             }
@@ -264,6 +280,7 @@ pub fn handle_workspace_key(
     }
 
     if pure_ctrl {
+        ws.pending_rail_g = false;
         match key.code {
             KeyCode::Char('p') => {
                 ws.open_quick_open("");
@@ -299,7 +316,7 @@ pub fn handle_workspace_key(
                 }
                 return false;
             }
-            KeyCode::Char('w') if ws.is_folder() => {
+            KeyCode::Char('w') if ws.is_folder() && ws.keymap == Keymap::Default => {
                 if is_press {
                     ws.close_active_tab();
                 }

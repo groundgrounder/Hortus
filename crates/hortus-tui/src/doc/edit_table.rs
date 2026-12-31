@@ -271,7 +271,14 @@ impl DocSession {
         self.free_scroll = false;
         if delta < 0 {
             if row > 0 {
-                self.focus_table_cell(block.start_line, row - 1, col, false);
+                let target_row = row - 1;
+                let disp = block.model.display_cell(target_row, col);
+                let last_sub_start = disp.rfind('\n').map_or(0, |i| i + 1);
+                if last_sub_start > 0 {
+                    self.focus_table_cell_display_byte(&block, target_row, col, last_sub_start);
+                } else {
+                    self.focus_table_cell(block.start_line, target_row, col, false);
+                }
             } else if block.start_line > 0 {
                 self.active_table_cell = None;
                 let parsed = self.parsed();
