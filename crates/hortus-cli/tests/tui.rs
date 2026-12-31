@@ -99,6 +99,60 @@ fn tui_dump_frame_refuses_to_overwrite_input_file() {
             "dump must refuse overwriting via symlink"
         );
         assert_eq!(fs::read_to_string(&note).unwrap(), "# Keep me\n");
+
+        let hardlink = dir.path().join("hardlink.md");
+        fs::hard_link(&note, &hardlink).unwrap();
+        let res_hl = Command::new(bin)
+            .args([
+                "tui",
+                note.to_str().unwrap(),
+                "--dump-frame",
+                "80x24",
+                "--out-svg-or-txt",
+                hardlink.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res_hl.status.success(),
+            "dump must refuse overwriting input hardlink"
+        );
+        assert_eq!(fs::read_to_string(&note).unwrap(), "# Keep me\n");
+
+        let res_dir_note = Command::new(bin)
+            .args([
+                "tui",
+                dir.path().to_str().unwrap(),
+                "--dump-frame",
+                "80x24",
+                "--out-svg-or-txt",
+                note.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res_dir_note.status.success(),
+            "dump must refuse writing over a note inside input folder"
+        );
+        assert_eq!(fs::read_to_string(&note).unwrap(), "# Keep me\n");
+
+        let new_inside = dir.path().join("frame.txt");
+        let res_dir_new = Command::new(bin)
+            .args([
+                "tui",
+                dir.path().to_str().unwrap(),
+                "--dump-frame",
+                "80x24",
+                "--out-svg-or-txt",
+                new_inside.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res_dir_new.status.success(),
+            "dump must refuse creating a file inside input folder"
+        );
+        assert!(!new_inside.exists());
     }
 }
 
@@ -161,8 +215,8 @@ $$
 ";
     fs::write(&note, content).unwrap();
 
-    // Read mode (folder) - txt & svg
-    let read_txt = dir.path().join("read.txt");
+    // Read mode (folder) - txt & svg (output kept outside input folder)
+    let read_txt = state_dir.path().join("read.txt");
     let read_res = Command::new(bin)
         .env("HORTUS_CONFIG_DIR", &cfg_dir)
         .env("HORTUS_DATA_DIR", &data_dir)
