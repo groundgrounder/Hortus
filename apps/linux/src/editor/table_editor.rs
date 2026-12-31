@@ -391,14 +391,30 @@ impl EditableTableCard {
         }
         let Some(outer) = outer_scroll else { return };
         let Some(child) = outer.child() else { return };
-        let Some(pt) = self
-            .inner
-            .scroll
-            .compute_point(&child, &graphene::Point::new(0.0, 0.0))
-        else {
-            return;
-        };
         let adj = outer.vadjustment();
+        let card_top = if child.is::<gtk4::TextView>() {
+            let Some(pt) = self
+                .inner
+                .scroll
+                .compute_point(&child, &graphene::Point::new(0.0, 0.0))
+            else {
+                return;
+            };
+            (adj.value() + f64::from(pt.y())).max(0.0)
+        } else {
+            let doc_root = match child.downcast::<gtk4::Viewport>() {
+                Ok(vp) => vp.child().unwrap_or_else(|| vp.upcast()),
+                Err(other) => other,
+            };
+            let Some(pt) = self
+                .inner
+                .scroll
+                .compute_point(&doc_root, &graphene::Point::new(0.0, 0.0))
+            else {
+                return;
+            };
+            f64::from(pt.y()).max(0.0)
+        };
         let (header_h, row_offset, row_h) = {
             let row_heights = self.inner.row_heights.borrow();
             let header_h = row_heights
@@ -412,7 +428,6 @@ impl EditableTableCard {
                 .unwrap_or(TABLE_VIRTUAL_EST_ROW_HEIGHT);
             (header_h, row_offset, row_h)
         };
-        let card_top = (adj.value() + f64::from(pt.y())).max(0.0);
         let row_top = card_top + header_h + row_offset;
         let row_bot = row_top + row_h;
         let page = adj.page_size().max(240.0);

@@ -309,8 +309,18 @@ impl FrameWriter {
         render_fn: impl FnOnce(&mut Frame<'_>, &mut ImageRegistry) -> (T, Option<(u16, u16)>),
     ) -> Result<(T, Option<(u16, u16)>), String> {
         if area != self.last_area {
-            self.terminal.resize(area).map_err(|e| e.to_string())?;
+            self.diff_buf.0.borrow_mut().clear();
+            let backend = CrosstermBackend::new(self.diff_buf.clone());
+            self.terminal = Terminal::with_options(
+                backend,
+                TerminalOptions {
+                    viewport: Viewport::Fixed(area),
+                },
+            )
+            .map_err(|e| e.to_string())?;
             self.last_area = area;
+            self.pending_clear_screen = true;
+            self.last_osc66.clear();
         }
         self.diff_buf.0.borrow_mut().clear();
         self.pending_osc_rows.clear();
