@@ -26,7 +26,8 @@ fn escape_and_unescape_preserve_latex_matrix_pipes_and_code_span_breaks() {
     );
 
     assert_eq!(unescape_cell_for_display(r"a \| b"), "a | b");
-    assert_eq!(unescape_cell_for_display(r"a \\\| b"), r"a \\| b");
+    assert_eq!(unescape_cell_for_display(r"a \\\| b"), r"a \| b");
+    assert_eq!(unescape_cell_for_display(r"$\\\|x\\\|$"), r"$\|x\|$");
     assert_eq!(
         unescape_cell_for_display(r"$\alpha + \beta$"),
         r"$\alpha + \beta$"
@@ -35,7 +36,8 @@ fn escape_and_unescape_preserve_latex_matrix_pipes_and_code_span_breaks() {
         unescape_cell_for_display(r"$\begin{matrix} a \\ b \end{matrix}$"),
         r"$\begin{matrix} a \\ b \end{matrix}$"
     );
-    assert_eq!(unescape_cell_for_display(r"path\\"), r"path\");
+    assert_eq!(unescape_cell_for_display(r"a \\"), r"a \\");
+    assert_eq!(unescape_cell_for_display(r"path\"), r"path\");
     assert_eq!(
         unescape_cell_for_display("a<br>b<BR/>c<br />d"),
         "a\nb\nc\nd"
@@ -56,17 +58,20 @@ fn escape_and_unescape_preserve_latex_matrix_pipes_and_code_span_breaks() {
     for sample in [
         r"$\alpha + \beta$",
         r"$\begin{matrix} a \\ b \end{matrix}$",
+        r"$\|x\|$",
         r"a | b",
+        r"a \| b",
+        r"a \\",
         r"C:\tmp\x|y",
         r"path\",
         "`<br>`",
         "top\n`<br>`\nbottom",
     ] {
-        let escaped = escape_cell_for_gfm(sample);
+        let escaped = escape_display_cell_for_gfm(sample);
         assert_eq!(
             unescape_cell_for_display(&escaped),
             sample,
-            "round-trip failed for {sample:?} -> {escaped:?}"
+            "display round-trip failed for {sample:?} -> {escaped:?}"
         );
     }
 
@@ -78,6 +83,18 @@ fn escape_and_unescape_preserve_latex_matrix_pipes_and_code_span_breaks() {
         assert_eq!(source_byte_to_display_byte(raw, src_off), disp_off);
     }
     assert_eq!(display_byte_to_source_byte(raw, disp.len()), raw.len());
+
+    let norm_raw = r"a \\\| b";
+    let norm_disp = unescape_cell_for_display(norm_raw);
+    assert_eq!(norm_disp, r"a \| b");
+    for (disp_off, _) in norm_disp.char_indices() {
+        let src_off = display_byte_to_source_byte(norm_raw, disp_off);
+        assert_eq!(source_byte_to_display_byte(norm_raw, src_off), disp_off);
+    }
+    assert_eq!(
+        display_byte_to_source_byte(norm_raw, norm_disp.len()),
+        norm_raw.len()
+    );
 }
 
 #[test]

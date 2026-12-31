@@ -215,7 +215,9 @@ mod lexer;
 mod markup_lexer;
 mod scanner;
 
-pub use fence::FencedCodeModel;
+pub use fence::{
+    FencedCodeModel, blockquote_depth_and_prefix, strip_blockquote_prefix_len, strip_n_quote_levels,
+};
 pub use lexer::scan_code_tokens;
 
 #[cfg(test)]
