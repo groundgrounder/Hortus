@@ -217,6 +217,10 @@ impl Workspace {
             self.toast = Some(tr(self.lang, Key::StatusExternalNoFile).to_owned());
             return false;
         }
+        if self.state_tab_blocked_by_vault(&self.active_tab_ref().kind, &open_path) {
+            self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
+            return false;
+        }
         let (line_1, col_1) = self.active_session().cursor_1based_display();
         if let Some(cfg) = self
             .config_store

@@ -23,6 +23,20 @@ fn tui_help_and_default_build_isolate_internal_dump_flags() {
     for flag in ["--mode", "--proto", "--lang", "--theme", "--keymap"] {
         assert!(help_out.contains(flag), "missing {flag} in:\n{help_out}");
     }
+    for hint in [
+        "F6 / Shift+F6",
+        "Ctrl+PageUp / Ctrl+PageDown",
+        "gt / gT",
+        "Tab / Shift+Tab",
+        "Ctrl+W h/l/w step/cycle panes, c close tab",
+        "Ctrl+C",
+        "Ctrl+Q",
+        "vim omits Read",
+        "vim merges Read/Edit",
+        "keeps turn",
+    ] {
+        assert!(help_out.contains(hint), "missing {hint:?} in:\n{help_out}");
+    }
     for internal in [
         "--dump-frame",
         "--cursor",
@@ -170,6 +184,20 @@ fn tui_help_and_headless_dump_frames_cover_all_modes_and_protocols() {
     assert!(help_out.contains("hortus tui"), "{help_out}");
     for flag in ["--mode", "--proto", "--lang", "--theme", "--keymap"] {
         assert!(help_out.contains(flag), "missing {flag} in:\n{help_out}");
+    }
+    for hint in [
+        "F6 / Shift+F6",
+        "Ctrl+PageUp / Ctrl+PageDown",
+        "gt / gT",
+        "Tab / Shift+Tab",
+        "Ctrl+W h/l/w step/cycle panes, c close tab",
+        "Ctrl+C",
+        "Ctrl+Q",
+        "vim omits Read",
+        "vim merges Read/Edit",
+        "keeps turn",
+    ] {
+        assert!(help_out.contains(hint), "missing {hint:?} in:\n{help_out}");
     }
     for internal in [
         "--dump-frame",
@@ -696,4 +724,107 @@ fn tui_language_defaults_to_english_ignoring_locale_and_honors_config_and_cli() 
     assert!(cfg_vim.contains("Normal"), "{cfg_vim}");
     let cli_default = run(&["--mode", "edit", "--keymap", "default"]);
     assert!(!cli_default.contains("Normal"), "{cli_default}");
+}
+
+#[cfg(all(feature = "automation", unix))]
+#[test]
+fn tui_dump_frame_blocks_hardlink_overwrite_and_multihop_dangling_symlinks() {
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("vault");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let note_a = vault.join("a.md");
+    fs::write(&note_a, "ORIGINAL_VAULT_CONTENT\n").unwrap();
+
+    // 1. External hardlink pointing to `<vault>/a.md`: atomic rename replaces dir entry,
+    // leaving `<vault>/a.md` completely untouched.
+    let ext_hl = outside.join("hl.txt");
+    fs::hard_link(&note_a, &ext_hl).unwrap();
+    let res_hl = Command::new(bin)
+        .args([
+            "tui",
+            vault.to_str().unwrap(),
+            "--proto",
+            "ascii",
+            "--dump-frame",
+            "50x12",
+            "--out-svg-or-txt",
+            ext_hl.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fs::read_to_string(&note_a).unwrap() == "ORIGINAL_VAULT_CONTENT\n",
+        "dump overwrote vault file through external hardlink (status={:?})",
+        res_hl.status
+    );
+
+    // 2. Multi-hop dangling symlink `b -> a -> <vault>/new.md`: refused, zero file created in vault.
+    let vault_new = vault.join("new.md");
+    let hop_a = outside.join("hop_a");
+    let hop_b = outside.join("hop_b");
+    std::os::unix::fs::symlink(&vault_new, &hop_a).unwrap();
+    std::os::unix::fs::symlink(&hop_a, &hop_b).unwrap();
+    let res_hop = Command::new(bin)
+        .args([
+            "tui",
+            vault.to_str().unwrap(),
+            "--proto",
+            "ascii",
+            "--dump-frame",
+            "50x12",
+            "--out-svg-or-txt",
+            hop_b.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !res_hop.status.success(),
+        "multi-hop symlink into vault must fail"
+    );
+    assert!(
+        !vault_new.exists(),
+        "multi-hop symlink must not create file in vault"
+    );
+
+    // 3. Symlink loop `loop_x -> loop_y -> loop_x`: refused.
+    let loop_x = outside.join("loop_x");
+    let loop_y = outside.join("loop_y");
+    std::os::unix::fs::symlink(&loop_y, &loop_x).unwrap();
+    std::os::unix::fs::symlink(&loop_x, &loop_y).unwrap();
+    let res_loop = Command::new(bin)
+        .args([
+            "tui",
+            vault.to_str().unwrap(),
+            "--proto",
+            "ascii",
+            "--dump-frame",
+            "50x12",
+            "--out-svg-or-txt",
+            loop_x.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!res_loop.status.success(), "symlink loop must fail");
+
+    // 4. Dangling directory symlink ancestor `dir_link -> <vault>/missing_sub`: refused.
+    let dir_link = outside.join("dir_link");
+    std::os::unix::fs::symlink(vault.join("missing_sub"), &dir_link).unwrap();
+    let res_dir = Command::new(bin)
+        .args([
+            "tui",
+            vault.to_str().unwrap(),
+            "--proto",
+            "ascii",
+            "--dump-frame",
+            "50x12",
+            "--out-svg-or-txt",
+            dir_link.join("frame.txt").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!res_dir.status.success(), "dangling dir symlink must fail");
+    assert!(!vault.join("missing_sub").exists());
 }

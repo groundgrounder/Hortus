@@ -213,7 +213,8 @@ fn mux_fallback_oversized_registry_ascii_diagrams_math_limits_and_ansi_alpha() {
         );
     }
 
-    // 2. Oversized ImageRegistry asset still emits `a=p,U=1` on frame 2.
+    // 2. Oversized ImageRegistry asset stays live without delete/re-upload churn across frames,
+    // and is reclaimed once it leaves the frame.
     let mut reg = ImageRegistry::new(16, 4);
     let key = ImageAssetKey::new(AssetKind::Diagram, "big", 10, 10, 10, 0);
     let id = reg.id_for(key);
@@ -227,6 +228,11 @@ fn mux_fallback_oversized_registry_ascii_diagrams_math_limits_and_ansi_alpha() {
     };
     let mut f1 = Vec::new();
     reg.sync_frame_resources(&[item], Proto::Kitty, &mut f1);
+    let f1_str = String::from_utf8_lossy(&f1);
+    assert!(
+        f1_str.contains("a=t") && f1_str.contains("a=p") && f1_str.contains("U=1"),
+        "frame 1 missing upload/placement for oversized asset: {f1_str:?}"
+    );
     let mut f2 = Vec::new();
     let item2 = FrameImageRef {
         image_id: id,
@@ -236,10 +242,17 @@ fn mux_fallback_oversized_registry_ascii_diagrams_math_limits_and_ansi_alpha() {
         png: &png,
     };
     reg.sync_frame_resources(&[item2], Proto::Kitty, &mut f2);
-    let f2_str = String::from_utf8_lossy(&f2);
     assert!(
-        f2_str.contains("a=p") && f2_str.contains("U=1"),
-        "frame 2 missing placement for oversized asset: {f2_str:?}"
+        f2.is_empty(),
+        "frame 2 should avoid delete/re-upload churn while oversized asset stays visible: {:?}",
+        String::from_utf8_lossy(&f2)
+    );
+    let mut f3 = Vec::new();
+    reg.sync_frame_resources(&[], Proto::Kitty, &mut f3);
+    let f3_str = String::from_utf8_lossy(&f3);
+    assert!(
+        f3_str.contains(&format!("a=d,d=I,i={id}")),
+        "frame 3 should reclaim oversized asset once hidden: {f3_str:?}"
     );
 
     // 3. diagram_ascii outputs zero box-drawing chars.

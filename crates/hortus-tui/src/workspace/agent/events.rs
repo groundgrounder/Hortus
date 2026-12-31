@@ -165,38 +165,13 @@ fn redact_stream_buffer(buf: &mut String, secrets: &[String], flush: bool) -> St
     }
     let mut safe = String::new();
     while !buf.is_empty() {
-        // Pick longest full match first to prevent shorter prefix secrets from truncating longer keys.
+        // Pick earliest match start first, breaking ties by longest secret.
         let best_match = unique
             .iter()
             .filter_map(|s| buf.find(s).map(|pos| (pos, s.len())))
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
-        if let Some((match_start, match_len)) = best_match {
-            if !flush {
-                let match_end = match_start + match_len;
-                let hold_pos = buf.char_indices().find_map(|(pos, _)| {
-                    if pos >= match_end {
-                        return None;
-                    }
-                    let tail = &buf[pos..];
-                    unique
-                        .iter()
-                        .any(|s| s.len() > tail.len() && s.starts_with(tail))
-                        .then_some(pos)
-                });
-                if let Some(pos) = hold_pos {
-                    let emit = pos.min(match_start);
-                    safe.push_str(&buf[..emit]);
-                    buf.drain(..emit);
-                    return safe;
-                }
-            }
-            safe.push_str(&buf[..match_start]);
-            safe.push_str("<redacted>");
-            buf.drain(..match_start + match_len);
-            continue;
-        }
+            .min_by_key(|&(pos, len)| (pos, std::cmp::Reverse(len)));
         if flush {
-            let masked_start = buf.char_indices().find_map(|(pos, _)| {
+            let masked_prefix_pos = buf.char_indices().find_map(|(pos, _)| {
                 let suffix = &buf[pos..];
                 (suffix.len() >= 6
                     && unique
@@ -204,14 +179,55 @@ fn redact_stream_buffer(buf: &mut String, secrets: &[String], flush: bool) -> St
                         .any(|s| s.len() >= 8 && suffix.len() < s.len() && s.starts_with(suffix)))
                 .then_some(pos)
             });
-            if let Some(pos) = masked_start {
-                safe.push_str(&buf[..pos]);
-                safe.push_str("[REDACTED]");
-            } else {
-                safe.push_str(buf);
+            match (best_match, masked_prefix_pos) {
+                (Some((match_start, _)), Some(prefix_pos)) if prefix_pos <= match_start => {
+                    safe.push_str(&buf[..prefix_pos]);
+                    safe.push_str("[REDACTED]");
+                    buf.clear();
+                    return safe;
+                }
+                (Some((match_start, match_len)), _) => {
+                    safe.push_str(&buf[..match_start]);
+                    safe.push_str("<redacted>");
+                    buf.drain(..match_start + match_len);
+                    continue;
+                }
+                (None, Some(prefix_pos)) => {
+                    safe.push_str(&buf[..prefix_pos]);
+                    safe.push_str("[REDACTED]");
+                    buf.clear();
+                    return safe;
+                }
+                (None, None) => {
+                    safe.push_str(buf);
+                    buf.clear();
+                    return safe;
+                }
             }
-            buf.clear();
-            return safe;
+        }
+        if let Some((match_start, match_len)) = best_match {
+            let match_end = match_start + match_len;
+            // Hold if `buf[pos..]` (starting before `match_end`) is an incomplete prefix of a longer key.
+            let hold_pos = buf.char_indices().find_map(|(pos, _)| {
+                if pos >= match_end {
+                    return None;
+                }
+                let tail = &buf[pos..];
+                unique
+                    .iter()
+                    .any(|s| s.len() > tail.len() && s.starts_with(tail))
+                    .then_some(pos)
+            });
+            if let Some(pos) = hold_pos {
+                let emit = pos.min(match_start);
+                safe.push_str(&buf[..emit]);
+                buf.drain(..emit);
+                return safe;
+            }
+            safe.push_str(&buf[..match_start]);
+            safe.push_str("<redacted>");
+            buf.drain(..match_start + match_len);
+            continue;
         }
         let hold_pos = buf.char_indices().find_map(|(pos, _)| {
             let suffix = &buf[pos..];

@@ -48,59 +48,201 @@ pub struct DumpOptions<'a> {
     pub agent_picker: Option<AgentPicker>,
 }
 
-/// Rejects `--out-svg-or-txt` targets matching the input file (including hardlinks/symlinks)
-/// or landing inside an input folder.
-pub fn validate_dump_output_path(input: &Path, out: &Path) -> Result<(), String> {
-    let input_abs = std::path::absolute(input).map_err(|e| e.to_string())?;
-    let out_abs = std::path::absolute(out).map_err(|e| e.to_string())?;
-    let input_canon = fs::canonicalize(&input_abs).unwrap_or(input_abs);
-    let out_canon = hortus_config::canonicalize_allow_missing(&out_abs).unwrap_or(out_abs.clone());
-    if out_canon == input_canon {
-        return Err("refusing to overwrite input path with --out-svg-or-txt".into());
+fn clean_lexical_abs(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
-    let symlink_target_canon =
-        if fs::symlink_metadata(&out_abs).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            fs::read_link(&out_abs).ok().map(|target| {
-                let resolved = if target.is_absolute() {
-                    target
-                } else {
-                    out_abs
-                        .parent()
-                        .unwrap_or_else(|| Path::new("/"))
-                        .join(target)
-                };
-                hortus_config::canonicalize_allow_missing(&resolved).unwrap_or(resolved)
-            })
-        } else {
-            None
-        };
-    if let Some(target_canon) = symlink_target_canon.as_deref()
-        && target_canon == input_canon
-    {
+    out
+}
+
+/// Recursively expands all existing symlink ancestors (up to `MAX_SYMLINK_DEPTH`) and rejects
+/// symlink loops or unresolvable dangling symlink chains.
+fn resolve_dump_target_strict(
+    out: &Path,
+) -> Result<(std::path::PathBuf, std::ffi::OsString), String> {
+    const MAX_SYMLINK_DEPTH: usize = 40;
+    let out_abs = std::path::absolute(out).map_err(|e| e.to_string())?;
+    let file_name = out_abs
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .ok_or_else(|| "invalid --out-svg-or-txt target path".to_string())?;
+    if fs::symlink_metadata(&out_abs).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("refusing to follow symlink output path with --out-svg-or-txt".into());
+    }
+    let parent = out_abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+
+    let mut current = parent.to_path_buf();
+    let mut depth = 0usize;
+    let parent_canon = loop {
+        if let Ok(canon) = fs::canonicalize(&current) {
+            break canon;
+        }
+        let mut rebuilt = std::path::PathBuf::new();
+        let mut expanded = false;
+        let comps: Vec<_> = current.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            rebuilt.push(comp.as_os_str());
+            match fs::symlink_metadata(&rebuilt) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    depth += 1;
+                    if depth > MAX_SYMLINK_DEPTH {
+                        return Err("symlink loop while resolving --out-svg-or-txt".into());
+                    }
+                    let target = fs::read_link(&rebuilt).map_err(|e| e.to_string())?;
+                    if fs::metadata(&rebuilt).is_err() {
+                        return Err(
+                            "refusing to follow dangling symlink in --out-svg-or-txt".into()
+                        );
+                    }
+                    let mut next = if target.is_absolute() {
+                        target
+                    } else {
+                        rebuilt
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .join(target)
+                    };
+                    for rem in &comps[idx + 1..] {
+                        next.push(rem.as_os_str());
+                    }
+                    current = std::path::absolute(&next).map_err(|e| e.to_string())?;
+                    expanded = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        if !expanded {
+            break clean_lexical_abs(&current);
+        }
+    };
+    let final_candidate = parent_canon.join(&file_name);
+    if fs::symlink_metadata(&final_candidate).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("refusing to follow symlink output path with --out-svg-or-txt".into());
+    }
+    Ok((parent_canon, file_name))
+}
+
+fn check_not_input_target(
+    input_canon: &Path,
+    parent_canon: &Path,
+    file_name: &std::ffi::OsStr,
+) -> Result<std::path::PathBuf, String> {
+    let target = parent_canon.join(file_name);
+    if target == input_canon {
         return Err("refusing to overwrite input path with --out-svg-or-txt".into());
     }
     if input_canon.is_dir()
-        && (out_canon.starts_with(&input_canon)
-            || symlink_target_canon
-                .as_deref()
-                .is_some_and(|t| t.starts_with(&input_canon)))
+        && (parent_canon.starts_with(input_canon) || target.starts_with(input_canon))
     {
         return Err("refusing to write --out-svg-or-txt inside input folder".into());
     }
     #[cfg(unix)]
     if input_canon.is_file()
-        && let Ok(input_meta) = fs::metadata(&input_canon)
+        && let Ok(input_meta) = fs::metadata(input_canon)
+        && let Ok(out_meta) = fs::symlink_metadata(&target)
     {
         use std::os::unix::fs::MetadataExt;
-        for cand in [Some(out_canon.as_path()), symlink_target_canon.as_deref()] {
-            if let Some(path) = cand
-                && let Ok(out_meta) = fs::metadata(path)
-                && out_meta.dev() == input_meta.dev()
-                && out_meta.ino() == input_meta.ino()
-            {
-                return Err("refusing to overwrite input file with --out-svg-or-txt".into());
-            }
+        if out_meta.dev() == input_meta.dev() && out_meta.ino() == input_meta.ino() {
+            return Err("refusing to overwrite input file with --out-svg-or-txt".into());
         }
+    }
+    Ok(target)
+}
+
+/// Rejects `--out-svg-or-txt` targets matching the input file (including hardlinks/symlinks),
+/// using terminal/dangling/looping symlinks, or landing inside an input folder.
+pub fn validate_dump_output_path(input: &Path, out: &Path) -> Result<(), String> {
+    let input_abs = std::path::absolute(input).map_err(|e| e.to_string())?;
+    let input_canon = fs::canonicalize(&input_abs).unwrap_or(input_abs);
+    let (parent_canon, file_name) = resolve_dump_target_strict(out)?;
+    let _ = check_not_input_target(&input_canon, &parent_canon, &file_name)?;
+    Ok(())
+}
+
+/// Writes `bytes` to a brand-new exclusive temp file inside the verified outside-vault parent
+/// directory and atomically renames it over the target directory entry (never truncating shared inodes).
+fn write_dump_atomic(input: &Path, out: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let input_abs = std::path::absolute(input).map_err(|e| e.to_string())?;
+    let input_canon = fs::canonicalize(&input_abs).unwrap_or(input_abs);
+    let (parent_canon, file_name) = resolve_dump_target_strict(out)?;
+    let _ = check_not_input_target(&input_canon, &parent_canon, &file_name)?;
+    fs::create_dir_all(&parent_canon).map_err(|e| e.to_string())?;
+    let verified_parent = fs::canonicalize(&parent_canon).map_err(|e| e.to_string())?;
+    let target = check_not_input_target(&input_canon, &verified_parent, &file_name)?;
+    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("refusing to follow symlink output path with --out-svg-or-txt".into());
+    }
+
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for attempt in 0..32u32 {
+        let cand = verified_parent.join(format!(".hortus-dump-{pid}-{nanos}-{attempt}.tmp"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(crate::doc::staging::UNIX_OPEN_FLAGS);
+        }
+        match opts.open(&cand) {
+            Ok(file) => {
+                tmp_path = Some(cand);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    let (Some(tmp_path), Some(mut file)) = (tmp_path, tmp_file) else {
+        return Err("failed to create temporary output file for --out-svg-or-txt".into());
+    };
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .map_err(|e| e.to_string());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    let final_check =
+        check_not_input_target(&input_canon, &verified_parent, &file_name).and_then(|checked| {
+            if fs::symlink_metadata(&checked).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                Err("refusing to follow symlink output path with --out-svg-or-txt".into())
+            } else {
+                Ok(checked)
+            }
+        });
+    let checked = match final_check {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    if let Err(err) = fs::rename(&tmp_path, &checked) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
     }
     Ok(())
 }
@@ -155,11 +297,7 @@ pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
         opts.out_path,
     )?;
     if let Some(out) = opts.out_path {
-        validate_dump_output_path(opts.path, out)?;
-        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(out, output.as_bytes()).map_err(|e| e.to_string())?;
+        write_dump_atomic(opts.path, out, output.as_bytes())?;
     } else {
         print!("{output}");
     }

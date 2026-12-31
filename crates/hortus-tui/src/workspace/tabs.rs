@@ -65,6 +65,7 @@ impl Workspace {
             self.pending_close_tab = None;
             self.pending_force_save = None;
             self.focus = FocusPane::Center;
+            self.narrow_overlay_pane = None;
         }
     }
 
@@ -114,13 +115,41 @@ impl Workspace {
         let rel = canonical
             .strip_prefix(&root)
             .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .map(|p| {
+                #[cfg(windows)]
+                {
+                    p.to_string_lossy().replace('\\', "/")
+                }
+                #[cfg(not(windows))]
+                {
+                    p.to_string_lossy().into_owned()
+                }
+            })
             .or_else(|| {
                 canonical
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
             })
             .unwrap_or_default();
+        let rebuilt = crate::doc::staging::verify_folder_note_path(&root, Some(root_id), &rel)?;
+        let rebuilt_canon = fs::canonicalize(&rebuilt)?;
+        if rebuilt_canon != canonical {
+            return Err(io::Error::other("note.path_mismatch"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let orig_meta = fs::symlink_metadata(&canonical)?;
+            let rebuilt_meta = fs::symlink_metadata(&rebuilt_canon)?;
+            if orig_meta.file_type().is_symlink()
+                || rebuilt_meta.file_type().is_symlink()
+                || orig_meta.dev() != rebuilt_meta.dev()
+                || orig_meta.ino() != rebuilt_meta.ino()
+            {
+                return Err(io::Error::other("note.identity_mismatch"));
+            }
+        }
+        self.leave_vim_insert_and_seal_undo();
 
         let current_text = self.tabs[standalone_idx].session.text();
         let keymap = self.keymap;
@@ -197,6 +226,39 @@ impl Workspace {
         self.save_active_tab_inner(true)
     }
 
+    pub(crate) fn state_tab_blocked_by_vault(&self, kind: &TabKind, open_path: &Path) -> bool {
+        let tab_path = match kind {
+            TabKind::ConfigToml { path } | TabKind::CustomThemeToml { path } => path.as_path(),
+            _ => return false,
+        };
+        let Some(root) = self.folder_root() else {
+            return false;
+        };
+        if self.config_vault_isolated {
+            return true;
+        }
+        let mut blocked = crate::doc::staging::path_inside_vault(tab_path, root)
+            || crate::doc::staging::path_inside_vault(open_path, root);
+        if let Some(dir) = self.config_dir.as_deref() {
+            blocked = blocked
+                || crate::doc::staging::path_inside_vault(dir, root)
+                || match kind {
+                    TabKind::ConfigToml { .. } => {
+                        crate::doc::staging::path_inside_vault(&dir.join("config.toml"), root)
+                    }
+                    TabKind::CustomThemeToml { .. } => {
+                        crate::doc::staging::path_inside_vault(&dir.join("themes"), root)
+                            || crate::doc::staging::path_inside_vault(
+                                &dir.join("themes").join("custom.toml"),
+                                root,
+                            )
+                    }
+                    _ => false,
+                };
+        }
+        blocked
+    }
+
     fn save_active_tab_inner(&mut self, force: bool) -> Result<(), SaveError> {
         let kind = self.active_tab_ref().kind.clone();
         let scope_ok = match (&kind, &self.active_session().scope) {
@@ -219,6 +281,12 @@ impl Workspace {
         };
         if !scope_ok {
             return Err(SaveError::Io(io::Error::other("note.scope_mismatch")));
+        }
+        if let Some(open_path) = self.active_session().open_path.clone()
+            && self.state_tab_blocked_by_vault(&kind, &open_path)
+        {
+            self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
+            return Err(SaveError::Io(io::Error::other("config.inside_vault")));
         }
         let cache_dir = self.cache_dir.clone();
         if force {

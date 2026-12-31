@@ -155,6 +155,7 @@ impl Workspace {
                         return true;
                     };
                     ConnectionFingerprint::from_profile(new_profile) != pending.fingerprint
+                        || self.live_api_key_digest(new_profile) != Some(pending.secret_digest)
                 });
         if refresh_stale {
             self.agent.cancel_models_refresh();
@@ -188,6 +189,11 @@ impl Workspace {
 
     pub fn ensure_usable_history_snapshot(&mut self) -> Option<String> {
         let root = self.folder_root().map(Path::to_path_buf)?;
+        let root_id = self.folder_root_id();
+        if crate::doc::staging::verify_vault_root(&root, root_id).is_err() {
+            self.history_note = Some(Key::StatusSnapshotUnavailable);
+            return None;
+        }
         let store = self.history_store.as_ref()?;
         if let Some(sid) = self.history_session_id.clone()
             && let Ok(rec) = store.record(&sid)
@@ -494,6 +500,17 @@ impl Workspace {
     }
 
     fn resume_history_turn(&mut self, session_id: &str) -> bool {
+        if let Some(root) = self.folder_root()
+            && crate::doc::staging::verify_vault_root(root, self.folder_root_id()).is_err()
+        {
+            self.history_note = Some(Key::StatusSnapshotUnavailable);
+            let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
+            self.agent
+                .messages
+                .push(AgentMessage::notice(msg.clone(), false));
+            self.toast = Some(msg);
+            return false;
+        }
         if let Some(store) = self.history_store.as_ref() {
             if store.resume_session(session_id).is_err() {
                 let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();

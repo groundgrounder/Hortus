@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
     target_os = "openbsd",
     target_os = "netbsd",
 ))]
-const UNIX_OPEN_FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+pub(crate) const UNIX_OPEN_FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -35,12 +35,12 @@ const UNIX_ELOOP: i32 = 62;
     any(target_os = "linux", target_os = "android"),
     target_arch = "aarch64"
 ))]
-const UNIX_OPEN_FLAGS: i32 = 0x8000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
+pub(crate) const UNIX_OPEN_FLAGS: i32 = 0x8000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     not(target_arch = "aarch64")
 ))]
-const UNIX_OPEN_FLAGS: i32 = 0x20000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
+pub(crate) const UNIX_OPEN_FLAGS: i32 = 0x20000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const UNIX_ELOOP: i32 = 40;
 

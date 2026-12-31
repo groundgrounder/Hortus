@@ -8,8 +8,8 @@ use crate::i18n::{Key, format_effort_switched, format_model_switched, format_per
 use crate::workspace::agent::catalog::{match_cli_thought_level, redact_secrets};
 use crate::workspace::agent::{
     ActiveBackend, AgentMessage, AgentPicker, ConfiguredProfile, ConnectionFingerprint,
-    EffortLevel, ModelsRefreshOutcome, PendingModelsRefresh, apply_api_event, apply_cli_event,
-    build_api_connection, canonical_api_profile_name, cycle_permission_mode,
+    EffortLevel, ModelsRefreshOutcome, PendingModelsRefresh, api_key_digest, apply_api_event,
+    apply_cli_event, build_api_connection, canonical_api_profile_name, cycle_permission_mode,
     is_local_http_endpoint, localized_runtime_error, permission_label_key,
 };
 use crate::workspace::index::upsert_indexes;
@@ -22,6 +22,23 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 impl Workspace {
+    pub(super) fn live_api_key_digest(&self, profile: &ConfiguredProfile) -> Option<(u64, u64)> {
+        let ConfiguredProfile::Api(api) = profile else {
+            return None;
+        };
+        let key_opt = self.secret_store.read_key(&api.id).ok().flatten();
+        match key_opt.filter(|k| !k.trim().is_empty()) {
+            Some(k) => Some(api_key_digest(&k)),
+            None if super::catalog::api_format_from_str(&api.format)
+                == hortus_agent::api::ApiFormat::OpenAi
+                && is_local_http_endpoint(&api.base_url) =>
+            {
+                Some(api_key_digest(""))
+            }
+            None => None,
+        }
+    }
+
     pub fn poll_agent_events(&mut self) -> bool {
         let mut changed = false;
         let mut need_fs_sync = false;
@@ -198,14 +215,14 @@ impl Workspace {
             Some((pending_gen, Ok(outcome))) => {
                 self.agent.pending_models_refresh = None;
                 self.agent.refreshing_models = false;
-                let current_fp = self
-                    .agent
-                    .active_profile()
-                    .map(ConnectionFingerprint::from_profile);
+                let active = self.agent.active_profile();
+                let current_fp = active.map(ConnectionFingerprint::from_profile);
+                let current_key_digest = active.and_then(|p| self.live_api_key_digest(p));
                 if pending_gen == self.agent.models_refresh_gen
                     && outcome.generation == pending_gen
                     && outcome.profile_id == self.agent.selected_profile_id
                     && current_fp.as_ref() == Some(&outcome.fingerprint)
+                    && current_key_digest == Some(outcome.secret_digest)
                 {
                     changed = true;
                     match outcome.result {
@@ -460,6 +477,7 @@ impl Workspace {
             }
         };
         let fingerprint = ConnectionFingerprint::from_api(&api);
+        let secret_digest = api_key_digest(&api_key);
         let conn = build_api_connection(&api, api_key);
         let fetcher = Arc::clone(&self.models_fetcher);
         let profile_id = api.id.clone();
@@ -474,6 +492,7 @@ impl Workspace {
             generation,
             profile_id: profile_id.clone(),
             fingerprint,
+            secret_digest,
             cancel,
             rx,
         });
@@ -485,6 +504,7 @@ impl Workspace {
                     generation,
                     profile_id,
                     fingerprint: worker_fp,
+                    secret_digest,
                     result,
                 });
             })

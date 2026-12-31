@@ -426,10 +426,24 @@ impl ConnectionFingerprint {
     }
 }
 
+pub(crate) fn api_key_digest(key: &str) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    0xA5A5_5A5A_u64.hash(&mut h1);
+    key.len().hash(&mut h1);
+    key.as_bytes().hash(&mut h1);
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    0x3C6E_F372_u64.hash(&mut h2);
+    key.as_bytes().iter().rev().for_each(|b| b.hash(&mut h2));
+    key.len().hash(&mut h2);
+    (h1.finish(), h2.finish())
+}
+
 pub struct ModelsRefreshOutcome {
     pub generation: u64,
     pub profile_id: String,
     pub(crate) fingerprint: ConnectionFingerprint,
+    pub(crate) secret_digest: (u64, u64),
     pub result: Result<Vec<String>, ApiError>,
 }
 
@@ -437,6 +451,7 @@ pub(crate) struct PendingModelsRefresh {
     pub(crate) generation: u64,
     pub(crate) profile_id: String,
     pub(crate) fingerprint: ConnectionFingerprint,
+    pub(crate) secret_digest: (u64, u64),
     pub(crate) cancel: ApiCancellation,
     pub(crate) rx: Receiver<ModelsRefreshOutcome>,
 }
@@ -519,6 +534,7 @@ pub struct AgentPanelState {
     pub(crate) backend: Option<ActiveBackend>,
     pub(crate) cli_start: Option<PendingCliStart>,
     pub(crate) cli_start_gen: u64,
+    cli_reapers: Vec<std::thread::JoinHandle<()>>,
     pub(crate) pending_models_refresh: Option<PendingModelsRefresh>,
     pub(crate) models_refresh_gen: u64,
     pub(crate) cli_controls: BTreeMap<String, SessionControls>,
@@ -547,6 +563,7 @@ impl Default for AgentPanelState {
             backend: None,
             cli_start: None,
             cli_start_gen: 0,
+            cli_reapers: Vec::new(),
             pending_models_refresh: None,
             models_refresh_gen: 0,
             cli_controls: BTreeMap::new(),
@@ -559,6 +576,7 @@ impl Drop for AgentPanelState {
     fn drop(&mut self) {
         self.cancel_models_refresh();
         self.cancel_pending_cli_start();
+        self.join_cli_reapers();
     }
 }
 
@@ -580,20 +598,38 @@ impl AgentPanelState {
     }
 
     pub fn cancel_pending_cli_start(&mut self) {
+        self.cli_reapers.retain(|h| !h.is_finished());
         if let Some(mut pending) = self.cli_start.take() {
+            self.cli_start_gen = self.cli_start_gen.wrapping_add(1);
             pending
                 .cancel_flag
                 .store(true, std::sync::atomic::Ordering::Release);
-            // Explicitly close any handle that completed handshake before cancellation took effect.
-            while let Ok(res) = pending.rx.try_recv() {
-                if let Ok(handle) = res {
-                    let _ = handle.close();
+            let rx = pending.rx;
+            let join = pending.join.take();
+            let reap = move || {
+                // Explicitly close any handle that completed handshake before cancellation took effect.
+                while let Ok(res) = rx.try_recv() {
+                    if let Ok(handle) = res {
+                        let _ = handle.close();
+                    }
                 }
+                drop(rx);
+                if let Some(handle) = join {
+                    let _ = handle.join();
+                }
+            };
+            if let Ok(reaper) = std::thread::Builder::new()
+                .name("hortus-tui-cli-reap".into())
+                .spawn(reap)
+            {
+                self.cli_reapers.push(reaper);
             }
-            drop(pending.rx);
-            if let Some(join) = pending.join.take() {
-                let _ = join.join();
-            }
+        }
+    }
+
+    pub fn join_cli_reapers(&mut self) {
+        for reaper in self.cli_reapers.drain(..) {
+            let _ = reaper.join();
         }
     }
 

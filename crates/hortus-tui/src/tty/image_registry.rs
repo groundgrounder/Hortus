@@ -159,9 +159,46 @@ impl ImageRegistry {
         proto: Proto,
         out: &mut Vec<u8>,
     ) {
+        let protected: HashSet<u32> = if proto == Proto::Kitty {
+            items.iter().map(|i| i.image_id).collect()
+        } else {
+            HashSet::new()
+        };
+        let items_by_id: HashMap<u32, &FrameImageRef<'_>> = if proto == Proto::Kitty {
+            items.iter().map(|i| (i.image_id, i)).collect()
+        } else {
+            HashMap::new()
+        };
+        let mut retained_transient: HashSet<u32> = HashSet::new();
+        let mut next_pending_deletes = Vec::new();
         if !self.pending_deletes.is_empty() {
             let deletes = std::mem::take(&mut self.pending_deletes);
             for id in deletes {
+                if proto == Proto::Kitty
+                    && !self.uploaded.contains_key(&id)
+                    && let Some(item) = items_by_id.get(&id)
+                {
+                    let png_len = item.png.len();
+                    self.evict_for(png_len, &protected, out);
+                    let fits_limits = self.uploaded.len() < self.max_images
+                        && self.total_uploaded_bytes.saturating_add(png_len) <= self.max_bytes;
+                    if fits_limits {
+                        let tick = self.next_tick();
+                        self.uploaded.insert(
+                            id,
+                            UploadedEntry {
+                                bytes: png_len,
+                                last_used: tick,
+                            },
+                        );
+                        self.total_uploaded_bytes =
+                            self.total_uploaded_bytes.saturating_add(png_len);
+                    } else {
+                        retained_transient.insert(id);
+                        next_pending_deletes.push(id);
+                    }
+                    continue;
+                }
                 self.active_placements.retain(|(aid, _), _| *aid != id);
                 if !self.uploaded.contains_key(&id)
                     && let Some(key) = self.id_to_key.remove(&id)
@@ -176,15 +213,14 @@ impl ImageRegistry {
             return;
         }
 
-        let protected: HashSet<u32> = items.iter().map(|i| i.image_id).collect();
         let active_pairs: HashSet<(u32, u32)> =
             items.iter().map(|i| (i.image_id, i.placement_id)).collect();
         self.active_placements
             .retain(|pair, _| active_pairs.contains(pair));
 
-        let mut transient_deletes = Vec::new();
         for item in items {
-            let needs_upload = !self.uploaded.contains_key(&item.image_id);
+            let needs_upload = !self.uploaded.contains_key(&item.image_id)
+                && !retained_transient.contains(&item.image_id);
             if needs_upload {
                 let png_len = item.png.len();
                 self.evict_for(png_len, &protected, out);
@@ -202,7 +238,7 @@ impl ImageRegistry {
                     );
                     self.total_uploaded_bytes = self.total_uploaded_bytes.saturating_add(png_len);
                 } else {
-                    transient_deletes.push(item.image_id);
+                    next_pending_deletes.push(item.image_id);
                 }
             } else if let Some(entry) = self.uploaded.get_mut(&item.image_id) {
                 self.tick = self.tick.wrapping_add(1);
@@ -224,8 +260,8 @@ impl ImageRegistry {
                 self.active_placements.insert(pair, dims);
             }
         }
-        // Oversized single frames are scheduled for reclamation on the next frame commit.
-        self.pending_deletes.extend(transient_deletes);
+        // Oversized single frames are scheduled for reclamation (or promotion) on the next commit.
+        self.pending_deletes = next_pending_deletes;
     }
 
     fn evict_for(&mut self, incoming_bytes: usize, protected: &HashSet<u32>, out: &mut Vec<u8>) {
@@ -416,6 +452,65 @@ mod tests {
             String::from_utf8(out_evict)
                 .unwrap()
                 .contains(&format!("a=d,d=I,i={id_b}"))
+        );
+    }
+
+    #[test]
+    fn promotes_continuously_visible_oversized_image_without_delete_reupload_churn() {
+        let mut reg = ImageRegistry::new(1, 1024);
+        let id_a = reg.id_for(ImageAssetKey::new(AssetKind::Diagram, "A", 16, 16, 0, 1));
+        let id_b = reg.id_for(ImageAssetKey::new(AssetKind::Diagram, "B", 16, 16, 0, 1));
+        let a = FrameImageRef {
+            image_id: id_a,
+            placement_id: 1,
+            cols: 2,
+            rows: 1,
+            png: b"AAA",
+        };
+        let b = FrameImageRef {
+            image_id: id_b,
+            placement_id: 1,
+            cols: 2,
+            rows: 1,
+            png: b"BBB",
+        };
+
+        let mut out1 = Vec::new();
+        reg.sync_frame_resources(&[a, b], Proto::Kitty, &mut out1);
+
+        let mut out2 = Vec::new();
+        reg.sync_frame_resources(
+            &[FrameImageRef {
+                image_id: id_b,
+                placement_id: 1,
+                cols: 2,
+                rows: 1,
+                png: b"BBB",
+            }],
+            Proto::Kitty,
+            &mut out2,
+        );
+        let s2 = String::from_utf8(out2).unwrap();
+        assert!(s2.contains(&format!("a=d,d=I,i={id_a}")), "{s2}");
+        assert!(!s2.contains(&format!("a=d,d=I,i={id_b}")), "{s2}");
+        assert!(!s2.contains(&format!("a=t,f=100,i={id_b}")), "{s2}");
+
+        let mut out3 = Vec::new();
+        reg.sync_frame_resources(
+            &[FrameImageRef {
+                image_id: id_b,
+                placement_id: 1,
+                cols: 2,
+                rows: 1,
+                png: b"BBB",
+            }],
+            Proto::Kitty,
+            &mut out3,
+        );
+        assert!(out3.is_empty(), "frame 3 should be zero bytes");
+        assert_eq!(
+            reg.id_for(ImageAssetKey::new(AssetKind::Diagram, "B", 16, 16, 0, 1)),
+            id_b
         );
     }
 }
