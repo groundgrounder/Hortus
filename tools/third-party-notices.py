@@ -106,9 +106,18 @@ def notices(directory):
 
 
 def rust_crates(target=TARGET, include_cli=True):
-    metadata = json.loads(subprocess.run(
-        ['cargo', 'metadata', '--format-version', '1', '--locked', '--offline', '--filter-platform', target],
-        cwd=ROOT, check=True, capture_output=True, text=True).stdout)
+    # 先离线解析；缓存不全（如干净 CI runner）时去掉 --offline 补齐锁定依赖，仍保持 --locked
+    base = ['cargo', 'metadata', '--format-version', '1', '--locked']
+    metadata = None
+    result = None
+    for offline in (['--offline'], []):
+        result = subprocess.run(base + offline + ['--filter-platform', target],
+                                cwd=ROOT, capture_output=True, text=True)
+        if result.returncode == 0:
+            metadata = json.loads(result.stdout)
+            break
+    if metadata is None:
+        raise SystemExit(f"cargo metadata 失败（退出码 {result.returncode}）：\n{result.stderr.rstrip()}")
     nodes = {node['id']: node for node in metadata['resolve']['nodes']}
     packages = {package['id']: package for package in metadata['packages']}
     roots = ['hortus-ffi'] + (['hortus-cli'] if include_cli else [])
