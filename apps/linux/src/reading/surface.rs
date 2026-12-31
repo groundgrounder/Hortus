@@ -548,9 +548,14 @@ fn alloc_surface_id() -> u64 {
     NEXT_SURFACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+const TEXT_RESIZE_RETRY_LIMIT: u8 = 3;
+const TEXT_RESIZE_RETRY_DELAY_MS: u64 = 35;
+const TEXT_RESIZE_SHORT_TEXT_MAX_CHARS: i32 = 8192;
+
 #[derive(Clone, Default)]
 struct TextResizeCoalescer {
     pending: Rc<std::cell::Cell<bool>>,
+    retries_left: Rc<std::cell::Cell<u8>>,
     views: Rc<RefCell<Vec<glib::WeakRef<gtk4::TextView>>>>,
 }
 
@@ -565,44 +570,94 @@ impl TextResizeCoalescer {
     }
 
     fn schedule(&self, container: glib::WeakRef<gtk4::Box>) {
-        if self.views.borrow().is_empty() || self.pending.replace(true) {
+        if self.views.borrow().is_empty() {
+            return;
+        }
+        self.retries_left.set(TEXT_RESIZE_RETRY_LIMIT);
+        if self.pending.replace(true) {
             return;
         }
         let this = self.clone();
         glib::idle_add_local_once(move || {
             this.pending.set(false);
-            let mut queued = false;
-            let mut views = this.views.borrow_mut();
+            this.recheck(container);
+        });
+    }
+
+    /// 仅在主循环空闲/延迟回调中执行：不在 `allocate` 周期内同步触发 `queue_resize`。
+    fn recheck(&self, container: glib::WeakRef<gtk4::Box>) {
+        let mut queued = false;
+        let mut layout_pending = false;
+        {
+            let mut views = self.views.borrow_mut();
             views.retain(|weak| {
                 let Some(tv) = weak.upgrade() else {
                     return false;
                 };
-                if tv.is_mapped() {
-                    let w = tv.width();
-                    let h = tv.height();
-                    // GtkTextView(WordChar) 上报 ConstantSize + measure(H, -1) = (0, 0)，
-                    // 首次映射/切宽后可能滞留在 0px 塌缩态或单字折行超高态；仅在高度失配时补一次重排。
-                    let needs_resize = if w > 0 {
-                        let (_, nat_h, _, _) = tv.measure(gtk4::Orientation::Vertical, w);
-                        (h - nat_h).abs() > 1
+                if !tv.is_mapped() {
+                    return true;
+                }
+                let w = tv.width();
+                let h = tv.height();
+                let buf = tv.buffer();
+                // 仅对短文本读取内容底边；长文档绝不调用 `iter_location`/逐行扫描。
+                let content_min_h = if w > 0 && buf.char_count() <= TEXT_RESIZE_SHORT_TEXT_MAX_CHARS
+                {
+                    let end_rect = tv.iter_location(&buf.end_iter());
+                    if end_rect.height() > 0 {
+                        let (_, end_bottom) = tv.buffer_to_window_coords(
+                            gtk4::TextWindowType::Widget,
+                            0,
+                            end_rect.y() + end_rect.height(),
+                        );
+                        Some(end_bottom + tv.bottom_margin())
                     } else {
-                        true
-                    };
-                    if needs_resize {
-                        tv.queue_resize();
-                        queued = true;
+                        layout_pending = true;
+                        None
                     }
+                } else {
+                    if w == 0 {
+                        layout_pending = true;
+                    }
+                    None
+                };
+                // GtkTextView(WordChar) 上报 ConstantSize + measure(H, -1) = (0, 0)，
+                // 首次映射/切宽后可能滞留在 0px 塌缩态、单字折行超高态或分配高度小于内容底边。
+                let needs_resize = if w > 0 {
+                    let (_, nat_h, _, _) = tv.measure(gtk4::Orientation::Vertical, w);
+                    (h - nat_h).abs() > 1 || content_min_h.is_some_and(|min_h| h < min_h)
+                } else {
+                    true
+                };
+                if needs_resize {
+                    tv.queue_resize();
+                    if let Some(parent) = tv.parent() {
+                        parent.queue_resize();
+                    }
+                    queued = true;
                 }
                 true
             });
-            drop(views);
-            if queued
-                && let Some(box_w) = container.upgrade()
-                && box_w.is_mapped()
-            {
-                box_w.queue_resize();
+        }
+        if queued
+            && let Some(box_w) = container.upgrade()
+            && box_w.is_mapped()
+        {
+            box_w.queue_resize();
+        }
+        if (queued || layout_pending) && self.retries_left.get() > 0 {
+            self.retries_left.set(self.retries_left.get() - 1);
+            if !self.pending.replace(true) {
+                let this = self.clone();
+                glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(TEXT_RESIZE_RETRY_DELAY_MS),
+                    move || {
+                        this.pending.set(false);
+                        this.recheck(container);
+                    },
+                );
             }
-        });
+        }
     }
 }
 
@@ -1871,6 +1926,9 @@ pub fn build_embedded_note_body(
     let text_resize = TextResizeCoalescer::default();
     let segments =
         mount_assembled_segments(&body_box, assembled, env, true, None, &text_resize, None);
+    let tr = text_resize.clone();
+    let bw = body_box.downgrade();
+    let text_resize_cb: Rc<dyn Fn()> = Rc::new(move || tr.schedule(bw.clone()));
     let mut nested_diagrams = Vec::new();
     let mut code_cards = Vec::new();
     let mut text_views = Vec::new();
@@ -1957,6 +2015,7 @@ pub fn build_embedded_note_body(
         hr_separators,
         nested_embeds,
         link_hit_checks,
+        text_resize: text_resize_cb,
     }
 }
 

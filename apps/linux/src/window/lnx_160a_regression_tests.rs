@@ -1468,6 +1468,45 @@ fn lnx_160a_a5_heavy_doc_hotpaths_and_embedded_relative_link() {
                 win.present();
                 pump_ms(160);
 
+                // 3b. 等待内嵌 TextView 高度收敛到内容底边内，`sib` 中段坐标必须落入分配高度且命中自身字符区间。
+                let converged = pump_until(2000, || {
+                    let rect = embed_tv.iter_location(&embed_buf.iter_at_offset(sib_mid));
+                    let (lx, ly) = embed_tv.buffer_to_window_coords(
+                        gtk4::TextWindowType::Widget,
+                        rect.x() + rect.width().max(2) / 2,
+                        rect.y() + rect.height().max(2) / 2,
+                    );
+                    if ly < 0 || ly >= embed_tv.height() {
+                        return false;
+                    }
+                    let (bx, by) =
+                        embed_tv.window_to_buffer_coords(gtk4::TextWindowType::Widget, lx, ly);
+                    embed_tv
+                        .iter_at_location(bx, by)
+                        .map(|it| it.offset())
+                        .is_some_and(|off| off >= sib_start && off < sib_end)
+                });
+                if !converged {
+                    let rect = embed_tv.iter_location(&embed_buf.iter_at_offset(sib_mid));
+                    let (_, ly) = embed_tv.buffer_to_window_coords(
+                        gtk4::TextWindowType::Widget,
+                        rect.x() + rect.width().max(2) / 2,
+                        rect.y() + rect.height().max(2) / 2,
+                    );
+                    let end_rect = embed_tv.iter_location(&embed_buf.end_iter());
+                    let (_, end_bottom) = embed_tv.buffer_to_window_coords(
+                        gtk4::TextWindowType::Widget,
+                        0,
+                        end_rect.y() + end_rect.height(),
+                    );
+                    let w = embed_tv.width();
+                    let h = embed_tv.height();
+                    let nat_h = embed_tv.measure(gtk4::Orientation::Vertical, w).1;
+                    panic!(
+                        "embed_tv height did not converge: embed_tv={w}x{h}, nat_h={nat_h}, ly={ly}, end_bottom={end_bottom}"
+                    );
+                }
+
                 // 4. 稳定后重新采样 `sib` 中段的窗口坐标，并反查字符偏移严格落在 `sib` 内。
                 let rect = embed_tv.iter_location(&embed_buf.iter_at_offset(sib_mid));
                 let (lx, ly) = embed_tv.buffer_to_window_coords(

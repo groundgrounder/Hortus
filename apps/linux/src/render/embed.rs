@@ -68,6 +68,7 @@ pub struct EmbedBodyResult {
     pub hr_separators: Vec<gtk4::Separator>,
     pub nested_embeds: Vec<EmbedCard>,
     pub link_hit_checks: Vec<EmbedInteractiveCheck>,
+    pub text_resize: Rc<dyn Fn()>,
 }
 
 #[derive(Default)]
@@ -79,6 +80,7 @@ struct EmbedInnerRefs {
     hr_separators: Vec<gtk4::Separator>,
     nested_embeds: Vec<EmbedCard>,
     link_hit_checks: Vec<EmbedInteractiveCheck>,
+    text_resizes: Vec<Rc<dyn Fn()>>,
 }
 
 /// 由 `reading` 层注入的子正文构建回调，避免 `render` 反向依赖 `reading`。
@@ -160,15 +162,26 @@ impl EmbedCard {
 
     pub fn relayout_to_width(&self, avail_w: f64) {
         let body_w = EmbedRequest::content_width(avail_w);
-        let refs = self.refs.borrow();
-        for relayout_list in &refs.list_relayouts {
+        let (list_relayouts, diagrams, nested_embeds, text_resizes) = {
+            let refs = self.refs.borrow();
+            (
+                refs.list_relayouts.clone(),
+                refs.diagrams.clone(),
+                refs.nested_embeds.clone(),
+                refs.text_resizes.clone(),
+            )
+        };
+        for relayout_list in &list_relayouts {
             relayout_list(body_w);
         }
-        for card in &refs.diagrams {
+        for card in &diagrams {
             card.relayout_to_width(body_w);
         }
-        for nested in &refs.nested_embeds {
+        for nested in &nested_embeds {
             nested.relayout_to_width(body_w);
+        }
+        for text_resize in &text_resizes {
+            text_resize();
         }
     }
 
@@ -573,15 +586,20 @@ fn populate_embed_card(
                 &prepared.diagrams,
                 callbacks,
             );
+            let text_resize = body.text_resize.clone();
             body_slot.append(&body.widget);
-            let mut refs = refs_out.borrow_mut();
-            refs.diagrams.extend(body.diagrams);
-            refs.code_cards.extend(body.code_cards);
-            refs.text_views.extend(body.text_views);
-            refs.list_relayouts.extend(body.list_relayouts);
-            refs.hr_separators.extend(body.hr_separators);
-            refs.nested_embeds.extend(body.nested_embeds);
-            refs.link_hit_checks.extend(body.link_hit_checks);
+            {
+                let mut refs = refs_out.borrow_mut();
+                refs.diagrams.extend(body.diagrams);
+                refs.code_cards.extend(body.code_cards);
+                refs.text_views.extend(body.text_views);
+                refs.list_relayouts.extend(body.list_relayouts);
+                refs.hr_separators.extend(body.hr_separators);
+                refs.nested_embeds.extend(body.nested_embeds);
+                refs.link_hit_checks.extend(body.link_hit_checks);
+                refs.text_resizes.push(body.text_resize);
+            }
+            text_resize();
         }
         "diagram" => {
             if let Some(diagram) = prepared.diagrams.into_iter().next() {
