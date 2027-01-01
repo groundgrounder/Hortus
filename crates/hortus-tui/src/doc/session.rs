@@ -24,6 +24,7 @@ use std::sync::Arc;
 pub struct DocSession {
     pub scope: SessionScope,
     pub doc: Document,
+    pub doc_epoch: u64,
     pub format: Format,
     pub baseline: Option<DiskVersion>,
     pub dirty: bool,
@@ -112,6 +113,7 @@ impl DocSession {
                 display_path: target.display_path,
             },
             doc,
+            doc_epoch: 0,
             format,
             baseline,
             dirty: false,
@@ -173,6 +175,7 @@ impl DocSession {
                 root_id: init.root_id,
             },
             doc: init.doc,
+            doc_epoch: 0,
             format: init.format,
             baseline: init.baseline,
             dirty: false,

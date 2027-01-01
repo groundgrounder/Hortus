@@ -50,6 +50,23 @@ pub fn handle_workspace_mouse(
             && mouse.row < rect.bottom()
     };
 
+    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Middle)) {
+        if !ws.settings.open
+            && !ws.quick_open.open
+            && !ws.folder_dialog.open
+            && !ws.diagram_viewer.open
+        {
+            for &(rect, idx) in &overlay.doc_tabs {
+                if contains(rect) {
+                    ws.switch_tab(idx);
+                    ws.close_active_tab();
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
         let clicking_restore = overlay
             .restore_buttons
@@ -58,14 +75,40 @@ pub fn handle_workspace_mouse(
         let had_confirm = ws.pending_quit_confirm.is_some()
             || ws.pending_close_tab.is_some()
             || ws.pending_force_save.is_some()
-            || (!clicking_restore && ws.pending_restore_confirm.is_some());
+            || (!clicking_restore && ws.pending_restore_confirm.is_some())
+            || (!ws.folder_dialog.open && ws.pending_switch_folder_confirm.is_some());
         if had_confirm {
             let keep_restore = clicking_restore
                 .then(|| ws.pending_restore_confirm.clone())
                 .flatten();
+            let keep_switch = ws
+                .folder_dialog
+                .open
+                .then(|| ws.pending_switch_folder_confirm.clone())
+                .flatten();
             ws.clear_pending_confirms();
             ws.pending_restore_confirm = keep_restore;
+            ws.pending_switch_folder_confirm = keep_switch;
             ws.toast = None;
+        }
+        if ws.folder_dialog.open {
+            if overlay.folder_dialog_close_trigger.is_some_and(contains) {
+                ws.close_folder_dialog();
+                return true;
+            }
+            for &(rect, idx) in &overlay.folder_dialog_rows {
+                if contains(rect) {
+                    ws.folder_dialog.selected = idx;
+                    ws.folder_dialog.input.clear();
+                    ws.submit_folder_dialog();
+                    return true;
+                }
+            }
+            if overlay.modal_rect.is_some_and(|r| !contains(r)) {
+                ws.close_folder_dialog();
+                return true;
+            }
+            return false;
         }
         if ws.settings.open {
             for &(rect, tab) in &overlay.settings_tabs {
@@ -107,6 +150,20 @@ pub fn handle_workspace_mouse(
             }
             return false;
         }
+        if ws.folder_dialog.open {
+            let prev = ws.folder_dialog.selected;
+            match mouse.kind {
+                MouseEventKind::ScrollUp => SelectableList::move_up(&mut ws.folder_dialog.selected),
+                MouseEventKind::ScrollDown => {
+                    SelectableList::move_down(
+                        &mut ws.folder_dialog.selected,
+                        ws.folder_dialog.recent.len(),
+                    );
+                }
+                _ => {}
+            }
+            return ws.folder_dialog.selected != prev;
+        }
         if ws.quick_open.open {
             if overlay.quick_open_close_trigger.is_some_and(contains) {
                 ws.quick_open.open = false;
@@ -145,6 +202,16 @@ pub fn handle_workspace_mouse(
             ws.open_quick_open("");
             return true;
         }
+        if overlay.tab_prev_trigger.is_some_and(contains) && !ws.tabs.is_empty() {
+            let len = ws.tabs.len();
+            ws.switch_tab((ws.active_tab + len - 1) % len);
+            return true;
+        }
+        if overlay.tab_next_trigger.is_some_and(contains) && !ws.tabs.is_empty() {
+            let len = ws.tabs.len();
+            ws.switch_tab((ws.active_tab + 1) % len);
+            return true;
+        }
         for &(rect, idx) in &overlay.doc_tabs {
             if contains(rect) {
                 ws.switch_tab(idx);
@@ -160,7 +227,7 @@ pub fn handle_workspace_mouse(
         if overlay.clear_tag_rect.is_some_and(contains) {
             ws.pending_ctrl_w = false;
             ws.pending_rail_g = false;
-            ws.active_tag_filter = None;
+            ws.clear_tag_filter();
             return true;
         }
         if ws.left_tab == LeftTab::Search && overlay.search_input_rect.is_some_and(contains) {
@@ -400,6 +467,20 @@ pub fn handle_workspace_mouse(
     if ws.diagram_viewer.open {
         return false;
     }
+    if ws.folder_dialog.open {
+        let prev = ws.folder_dialog.selected;
+        match mouse.kind {
+            MouseEventKind::ScrollUp => SelectableList::move_up(&mut ws.folder_dialog.selected),
+            MouseEventKind::ScrollDown => {
+                SelectableList::move_down(
+                    &mut ws.folder_dialog.selected,
+                    ws.folder_dialog.recent.len(),
+                );
+            }
+            _ => {}
+        }
+        return ws.folder_dialog.selected != prev;
+    }
     if ws.quick_open.open {
         let prev = ws.quick_open.selected;
         match mouse.kind {
@@ -418,7 +499,7 @@ pub fn handle_workspace_mouse(
     ) {
         if overlay.left_rail_rect.is_some_and(contains) {
             let len = match ws.left_tab {
-                LeftTab::Files => ws.filtered_files().len(),
+                LeftTab::Files => ws.file_tree_rows().len(),
                 LeftTab::Search => ws.search_hits.len(),
                 LeftTab::Tags => {
                     ws.flush_pending_index();

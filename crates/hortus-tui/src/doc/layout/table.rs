@@ -4,6 +4,8 @@
 
 //! Booktabs horizontal-rule table layout and cell slot mapping (zero vertical dividers).
 
+use crate::doc::layout::inline::push_styled;
+use crate::doc::layout::inline_parse::analyze_inline;
 use crate::doc::layout::{
     RowKind, Slot, SpanStyle, StyledSpan, VisualRow, display_width, grapheme_width,
 };
@@ -162,8 +164,10 @@ pub(super) fn emit_booktabs_table(
     let mut displays = Vec::with_capacity(row_count);
     let mut raw_cells = Vec::with_capacity(row_count);
     let mut pending_counts = Vec::with_capacity(row_count);
+    let mut inline_styles = Vec::with_capacity(row_count);
     for r in 0..row_count {
-        let (mut drow, mut rrow, mut prow) = (
+        let (mut drow, mut rrow, mut prow, mut srow) = (
+            Vec::with_capacity(col_count),
             Vec::with_capacity(col_count),
             Vec::with_capacity(col_count),
             Vec::with_capacity(col_count),
@@ -171,6 +175,7 @@ pub(super) fn emit_booktabs_table(
         for c in 0..col_count {
             let raw = table.model.cell(r, c).to_owned();
             let base = unescape_cell_for_display(&raw);
+            let analysis = analyze_inline(&base, &[], true);
             let (lead, trail) = if mode == Mode::Edit
                 && let Some(p) = pending_space
                 && p.table_start_line == table.start_line
@@ -192,10 +197,12 @@ pub(super) fn emit_booktabs_table(
             drow.push(disp);
             rrow.push(raw);
             prow.push((lead, trail, base.len()));
+            srow.push(analysis.styles);
         }
         displays.push(drow);
         raw_cells.push(rrow);
         pending_counts.push(prow);
+        inline_styles.push(srow);
     }
 
     let col_widths = compute_booktabs_col_widths(&displays, content_width);
@@ -291,18 +298,39 @@ pub(super) fn emit_booktabs_table(
                 col_x += pad_l;
                 let text_start_x = col_x;
                 if let Some(wl) = wl {
-                    if !wl.text.is_empty() {
-                        spans.push(StyledSpan {
-                            text: wl.text.clone(),
-                            style: cell_style,
-                            width: wl.width,
-                            inline_image_idx: None,
-                        });
-                    }
+                    let cell_inline_styles = &inline_styles[r][c];
                     for &(db_s, db_e, gw) in &wl.graphemes {
                         let is_lead = db_s < lead_p;
                         let is_trail = db_s >= lead_p + raw_disp_len;
                         let is_pending_space = is_lead || is_trail;
+                        let g_text = if is_pending_space {
+                            " "
+                        } else {
+                            let rel_slice_s = db_s.saturating_sub(wl.disp_byte_start);
+                            let rel_slice_e =
+                                db_e.saturating_sub(wl.disp_byte_start).min(wl.text.len());
+                            if rel_slice_s <= rel_slice_e
+                                && wl.text.is_char_boundary(rel_slice_s)
+                                && wl.text.is_char_boundary(rel_slice_e)
+                            {
+                                &wl.text[rel_slice_s..rel_slice_e]
+                            } else {
+                                " "
+                            }
+                        };
+                        let mut g_style = if is_pending_space {
+                            cell_style
+                        } else {
+                            let rel_s = (db_s - lead_p).min(raw_disp_len);
+                            let mut st = cell_inline_styles.get(rel_s).copied().unwrap_or_default();
+                            st.bold |= is_header;
+                            st.focused_cell = cell_style.focused_cell;
+                            st
+                        };
+                        if is_header {
+                            g_style.bold = true;
+                        }
+                        push_styled(&mut spans, g_text, g_style, gw, None);
                         let (byte_start, byte_end) = if is_lead {
                             (cell_base_byte, cell_base_byte)
                         } else if is_trail {

@@ -96,11 +96,18 @@ impl Workspace {
     }
 
     pub fn toggle_tag_filter(&mut self, tag: &str) {
-        self.active_tag_filter = if self.active_tag_filter.as_deref() == Some(tag) {
-            None
+        if self.active_tag_filter.as_deref() == Some(tag) {
+            self.active_tag_filter = None;
+            self.active_tag_raw = None;
         } else {
-            Some(tag.to_owned())
-        };
+            self.active_tag_raw = self
+                .tags()
+                .into_iter()
+                .find(|t| t.tag == tag)
+                .map(|t| t.raw)
+                .or_else(|| Some(tag.to_owned()));
+            self.active_tag_filter = Some(tag.to_owned());
+        }
         self.left_tab = LeftTab::Files;
         self.left_selected = 0;
     }
@@ -171,18 +178,13 @@ impl Workspace {
         self.search_index = scan.search_index;
         self.knowledge_index = scan.knowledge_index;
         self.pending_index_files = scan.pending_index_files;
+        self.folder_dirs = scan.dirs;
         if self.left_tab == LeftTab::Tags {
             self.flush_pending_index();
         }
         self.update_search_hits();
-        let visible_len = match self.left_tab {
-            LeftTab::Files => self.filtered_files().len(),
-            LeftTab::Search => self.search_hits.len(),
-            LeftTab::Tags => self.tags().len(),
-        };
-        if self.left_selected >= visible_len {
-            self.left_selected = visible_len.saturating_sub(1);
-        }
+        self.clamp_left_selected();
+        self.clamp_right_selected();
         Some(scanned_root)
     }
 
@@ -281,6 +283,7 @@ pub(crate) struct FolderScanResult {
     pub root: PathBuf,
     pub root_id: DirIdentity,
     pub files: Vec<String>,
+    pub dirs: Vec<String>,
     pub search_index: SearchIndex,
     pub knowledge_index: KnowledgeIndex,
     pub pending_index_files: VecDeque<String>,
@@ -340,6 +343,7 @@ fn scan_folder_and_index_inner(
     let root = vault.root().to_path_buf();
     let root_id = crate::doc::staging::verify_vault_root(&root, Some(initial_id))?;
     let mut files = Vec::new();
+    let mut dirs = Vec::new();
     loop {
         let batches = vault.wait_for_batches();
         if batches.is_empty() {
@@ -348,7 +352,11 @@ fn scan_folder_and_index_inner(
         let mut done = false;
         for batch in batches {
             for entry in batch.upserted {
-                if !entry.directory && file_kind(&entry.path).is_some() {
+                if entry.directory {
+                    if !entry.path.is_empty() {
+                        dirs.push(entry.path);
+                    }
+                } else if file_kind(&entry.path).is_some() {
                     files.push(entry.path);
                 }
             }
@@ -369,6 +377,7 @@ fn scan_folder_and_index_inner(
     };
 
     sort_folder_files(&mut files);
+    crate::workspace::file_tree::sort_folder_dirs(&mut dirs);
 
     let mut search_index = SearchIndex::new();
     let mut knowledge_index = KnowledgeIndex::new();
@@ -393,6 +402,7 @@ fn scan_folder_and_index_inner(
             root,
             root_id,
             files,
+            dirs,
             search_index,
             knowledge_index,
             pending_index_files,

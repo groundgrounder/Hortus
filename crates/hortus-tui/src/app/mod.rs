@@ -4,8 +4,9 @@
 
 //! Dirty-gated interactive event loop delegating all terminal output to `FrameWriter`.
 
-mod doc_keys;
+pub(crate) mod doc_keys;
 pub mod external_editor;
+mod folder_dialog_keys;
 mod keys;
 mod mouse;
 mod rail_keys;
@@ -18,7 +19,7 @@ pub use mouse::handle_workspace_mouse;
 
 use crate::doc::Mode;
 use crate::doc::layout::{
-    LayoutParams, VisualLayout, build_visual_layout, ensure_visual_pos_visible,
+    LayoutParams, VisualLayout, VisualLayoutCache, build_visual_layout, ensure_visual_pos_visible,
 };
 use crate::doc::session::DocSession;
 use crate::graphics::Rasterizer;
@@ -90,7 +91,12 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
 
     let _panic_guard = signals::PanicHookGuard::install();
     let exit_signals = signals::SignalExitGuard::install()?;
-    let mut guard = TerminalGuard::enter(ws.proto)?;
+    let in_tmux = crate::tty::is_in_tmux_from_env();
+    let mut guard = TerminalGuard::enter_with_options(
+        ws.proto,
+        ws.mouse_enabled,
+        crate::tty::supports_kitty_keyboard_from_env(),
+    )?;
     let (init_w, init_h) = crossterm::terminal::size().map_err(|e| e.to_string())?;
     let mut current_area = Rect::new(0, 0, init_w, init_h);
     ws.last_frame_width = init_w;
@@ -103,7 +109,8 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
     let mut last_thought_tick: Option<u64> = None;
 
     let mut dirty = true;
-    let mut last_layout: Option<VisualLayout> = None;
+    let mut layout_cache = VisualLayoutCache::new();
+    let mut last_layout: Option<std::sync::Arc<VisualLayout>> = None;
     let mut last_overlay = RenderOverlay::default();
     let mut last_geom = workspace_geometry(current_area, &ws);
 
@@ -150,16 +157,34 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                 ws.pending_raster_clear = false;
             }
 
+            if let Some(mouse_on) = ws.pending_mouse_toggle.take() {
+                let mut stdout = std::io::stdout();
+                guard.set_mouse_capture(&mut stdout, mouse_on)?;
+            }
+
             let geom = workspace_geometry(current_area, &ws);
-            let layout = build_workspace_layout(
+            let layout = build_workspace_layout_cached(
                 &mut ws,
+                &mut layout_cache,
                 &mut rasterizer,
                 &mut guard.registry,
                 guard.cell_metrics,
                 geom.content_width as usize,
                 geom.viewport_rows as usize,
             );
-            let clip_text = ws.pending_clipboard_osc52.take();
+            let mut clip_text = ws.pending_clipboard_osc52.take();
+            if let Some(ref text) = clip_text {
+                let fb = crate::tty::try_linux_clipboard_fallback(text);
+                if crate::tty::terminal_likely_lacks_osc52() {
+                    clip_text = None;
+                    if fb != crate::tty::ClipboardFallbackResult::Copied {
+                        ws.toast = Some(
+                            crate::i18n::tr(ws.lang, crate::i18n::Key::StatusClipboardFailed)
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
             if (ws.left_tab == LeftTab::Tags || ws.right_tab == RightTab::Backlinks)
                 && !ws.pending_index_files.is_empty()
             {
@@ -204,6 +229,7 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                     images,
                     osc66,
                     clipboard_osc52: clip_text.as_deref(),
+                    in_tmux,
                     cursor,
                     cursor_shape,
                 },
@@ -248,7 +274,10 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                     {
                         ws.update_search_hits();
                         dirty = true;
-                    } else if ws.left_tab == LeftTab::Tags || ws.right_tab == RightTab::Backlinks {
+                    } else if ws.left_tab == LeftTab::Tags
+                        || ws.right_tab == RightTab::Backlinks
+                        || (ws.left_tab == LeftTab::Files && ws.active_tag_filter.is_some())
+                    {
                         dirty = true;
                     } else if ws.quick_open.open && !ws.quick_open.query.as_str().trim().is_empty()
                     {
@@ -296,6 +325,30 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     if let Some(layout) = last_layout.as_ref() {
+                        if let Some(first_ch) = plain_doc_insert_char(&ws, key) {
+                            let mut batch = String::new();
+                            batch.push(first_ch);
+                            while event::poll(Duration::ZERO).ok().unwrap_or(false) {
+                                let Ok(next_ev) = event::read() else {
+                                    break;
+                                };
+                                if let Event::Key(next_key) = next_ev
+                                    && let Some(ch) = plain_doc_insert_char(&ws, next_key)
+                                {
+                                    batch.push(ch);
+                                } else {
+                                    first = Some(next_ev);
+                                    break;
+                                }
+                            }
+                            ws.active_session_mut().insert_text(&batch);
+                            ws.toast = None;
+                            dirty = true;
+                            if first.is_none() {
+                                break;
+                            }
+                            continue;
+                        }
                         if handle_workspace_key(
                             key,
                             &mut ws,
@@ -340,7 +393,10 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                                 break;
                             }
                         }
-                        MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                        MouseEventKind::Down(
+                            crossterm::event::MouseButton::Left
+                            | crossterm::event::MouseButton::Middle,
+                        ) => {
                             if let Some(layout) = last_layout.as_ref()
                                 && handle_workspace_mouse(
                                     mouse,
@@ -411,6 +467,14 @@ pub fn apply_paste_event(ws: &mut Workspace, pasted: &str) -> bool {
             Some(AgentField::ApiKey) => ws.settings.api_key_draft.insert_str(pasted),
             None => false,
         };
+    }
+    if ws.folder_dialog.open {
+        if ws.folder_dialog.input.insert_str(pasted) {
+            ws.folder_dialog.feedback = None;
+            ws.pending_switch_folder_confirm = None;
+            return true;
+        }
+        return false;
     }
     if ws.quick_open.open {
         if ws.quick_open.query.insert_str(pasted) {
@@ -491,6 +555,78 @@ pub(crate) fn build_session_layout(
         rasterizer,
         parsed: Some(&parsed),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_workspace_layout_cached(
+    ws: &mut Workspace,
+    cache: &mut VisualLayoutCache,
+    rasterizer: &mut Rasterizer,
+    image_registry: &mut ImageRegistry,
+    cell_metrics: CellMetrics,
+    content_width: usize,
+    viewport_rows: usize,
+) -> std::sync::Arc<VisualLayout> {
+    if (ws.left_tab == LeftTab::Tags || ws.right_tab == RightTab::Backlinks)
+        && !ws.pending_index_files.is_empty()
+    {
+        ws.flush_pending_index();
+    }
+    let tab_id = ws.active_tab_ref().id;
+    let proto = ws.proto;
+    let lang = ws.lang;
+    let osc66 = ws.osc66_enabled;
+    let vim_drawer_opt_in = ws.keymap == Keymap::Vim;
+    let palette = ws.palette.clone();
+    let (layout, hit) = {
+        let session = ws.active_session_mut();
+        let (layout, hit) = cache.get_or_build(
+            tab_id,
+            session,
+            proto,
+            lang,
+            osc66,
+            vim_drawer_opt_in,
+            &palette,
+            cell_metrics,
+            image_registry,
+            rasterizer,
+            content_width,
+            build_session_layout,
+        );
+        sync_scroll_for_mode(&layout, session, viewport_rows);
+        (layout, hit)
+    };
+    if hit {
+        ws.layout_cache_hits = ws.layout_cache_hits.saturating_add(1);
+    } else {
+        ws.layout_build_count = ws.layout_build_count.saturating_add(1);
+    }
+    layout
+}
+
+fn plain_doc_insert_char(ws: &Workspace, key: crossterm::event::KeyEvent) -> Option<char> {
+    if key.kind != KeyEventKind::Press
+        || ws.settings.open
+        || ws.quick_open.open
+        || ws.folder_dialog.open
+        || ws.diagram_viewer.open
+        || ws.pending_ctrl_w
+        || ws.pending_rail_g
+        || ws.focus != FocusPane::Center
+        || ws.active_session().mode == Mode::Read
+        || crate::ui::text_input::has_shortcut_modifier(key.modifiers)
+    {
+        return None;
+    }
+    if ws.keymap == Keymap::Vim && (ws.vim.mode != vim::VimMode::Insert || ws.vim.prompt.is_some())
+    {
+        return None;
+    }
+    match key.code {
+        crossterm::event::KeyCode::Char(ch) if !ch.is_control() => Some(ch),
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

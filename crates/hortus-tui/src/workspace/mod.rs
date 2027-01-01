@@ -6,7 +6,9 @@
 
 pub mod agent;
 mod config_reload;
+pub mod file_tree;
 mod focus;
+mod folder_ops;
 mod history;
 mod history_async;
 pub(crate) mod index;
@@ -18,6 +20,8 @@ mod tabs;
 mod types;
 mod watcher;
 
+pub use file_tree::{FileTreeRow, build_file_tree_rows};
+pub use folder_ops::{FolderDialogKind, FolderDialogState};
 pub use history::{ChangeItem, DiffPreviewKind, DiffPreviewLine, make_rollback_temp};
 pub(crate) use history_async::{HistoryCoordinator, PendingAgentTurn, SnapshotState};
 pub use index::{BacklinkItem, OutlineItem, SearchHitItem, TagItem};
@@ -77,6 +81,9 @@ pub struct Workspace {
     pub left_selected: usize,
     pub right_selected: usize,
     pub active_tag_filter: Option<String>,
+    pub active_tag_raw: Option<String>,
+    pub folder_dirs: Vec<String>,
+    pub collapsed_dirs: std::collections::BTreeSet<String>,
     pub search_query: SingleLineInput,
     pub search_hits: Vec<SearchHitItem>,
     pub search_index: SearchIndex,
@@ -93,6 +100,7 @@ pub struct Workspace {
     pub(crate) standalone_watcher: Option<StandaloneWatcher>,
     pub changes: Vec<ChangeItem>,
     pub quick_open: QuickOpenState,
+    pub folder_dialog: FolderDialogState,
     pub diagram_viewer: DiagramViewerState,
     pub settings: SettingsState,
     pub agent: AgentPanelState,
@@ -100,6 +108,7 @@ pub struct Workspace {
     pub pending_quit_confirm: Option<Vec<(u64, u64)>>,
     pub pending_restore_confirm: Option<(usize, Vec<(u64, u64)>)>,
     pub pending_force_save: Option<(u64, u64)>,
+    pub pending_switch_folder_confirm: Option<(PathBuf, Vec<(u64, u64)>)>,
     pub config_vault_isolated: bool,
     pub config_store: Option<Store>,
     pub config_dir: Option<PathBuf>,
@@ -127,6 +136,8 @@ pub struct Workspace {
     pub(crate) config_watch_fingerprint: Option<config_reload::ConfigWatchFingerprint>,
     pub(crate) last_config_poll: Option<std::time::Instant>,
     pub osc66_enabled: bool,
+    pub mouse_enabled: bool,
+    pub pending_mouse_toggle: Option<bool>,
     pub toast: Option<String>,
     pub pending_ctrl_w: bool,
     pub pending_rail_g: bool,
@@ -135,6 +146,8 @@ pub struct Workspace {
     pub(crate) wide_overlay_cycle: bool,
     pub pending_raster_clear: bool,
     pub pending_clipboard_osc52: Option<String>,
+    pub layout_build_count: u64,
+    pub layout_cache_hits: u64,
 }
 
 impl Workspace {
@@ -276,6 +289,7 @@ impl Workspace {
 
         let (
             scope,
+            folder_dirs,
             tabs,
             search_index,
             knowledge_index,
@@ -288,10 +302,11 @@ impl Workspace {
             standalone_watcher,
         ) = if is_dir {
             let (scan, watcher) = scan_folder_and_index_with_watcher(&folder_entry, None)?;
-            let (root, root_id, files, search_index, knowledge_index, pending_index_files) = (
+            let (root, root_id, files, dirs, search_index, knowledge_index, pending_index_files) = (
                 scan.root,
                 scan.root_id,
                 scan.files,
+                scan.dirs,
                 scan.search_index,
                 scan.knowledge_index,
                 scan.pending_index_files,
@@ -358,6 +373,7 @@ impl Workspace {
                     root_id,
                     files,
                 },
+                dirs,
                 vec![tab],
                 search_index,
                 knowledge_index,
@@ -389,6 +405,7 @@ impl Workspace {
                     canonical_path: canonical_path.clone(),
                     display_path,
                 },
+                Vec::new(),
                 vec![BufferTab {
                     id: 1,
                     kind: TabKind::StandaloneFile {
@@ -409,6 +426,7 @@ impl Workspace {
             )
         };
 
+        let mouse_enabled = tui_config.mouse.unwrap_or(true);
         let mut ws = Self {
             scope,
             tabs,
@@ -423,6 +441,9 @@ impl Workspace {
             left_selected: 0,
             right_selected: 0,
             active_tag_filter: None,
+            active_tag_raw: None,
+            folder_dirs,
+            collapsed_dirs: std::collections::BTreeSet::new(),
             search_query: SingleLineInput::default(),
             search_hits: Vec::new(),
             search_index,
@@ -439,6 +460,7 @@ impl Workspace {
             standalone_watcher,
             changes: Vec::new(),
             quick_open: QuickOpenState::default(),
+            folder_dialog: FolderDialogState::default(),
             diagram_viewer: DiagramViewerState::default(),
             settings: SettingsState::default(),
             agent: AgentPanelState::default(),
@@ -446,6 +468,7 @@ impl Workspace {
             pending_quit_confirm: None,
             pending_restore_confirm: None,
             pending_force_save: None,
+            pending_switch_folder_confirm: None,
             config_vault_isolated: config_inside_vault,
             config_store,
             config_dir,
@@ -473,6 +496,8 @@ impl Workspace {
             config_watch_fingerprint: None,
             last_config_poll: None,
             osc66_enabled,
+            mouse_enabled,
+            pending_mouse_toggle: None,
             toast: startup_warning,
             pending_ctrl_w: false,
             pending_rail_g: false,
@@ -481,6 +506,8 @@ impl Workspace {
             wide_overlay_cycle: false,
             pending_raster_clear: false,
             pending_clipboard_osc52: None,
+            layout_build_count: 0,
+            layout_cache_hits: 0,
         };
         ws.refresh_custom_theme_stems();
         ws.config_watch_fingerprint = ws.capture_config_watch_fingerprint();
@@ -601,6 +628,7 @@ impl Workspace {
         self.pending_close_tab = None;
         self.pending_restore_confirm = None;
         self.pending_force_save = None;
+        self.pending_switch_folder_confirm = None;
     }
 
     pub(crate) fn cleanup_empty_ready_history_session(&mut self) {

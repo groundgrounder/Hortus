@@ -365,7 +365,7 @@ fn render_row(
                 } else {
                     palette.doc_bg_color()
                 };
-                let mut st = Style::default().fg(palette.ink_primary_color()).bg(bg);
+                let mut st = style_for(span.style, bg, palette);
                 if *is_header || span.style.bold {
                     st = st.add_modifier(Modifier::BOLD);
                 }
@@ -528,17 +528,6 @@ fn apply_selection_highlight(
     palette: &Palette,
 ) {
     let sel_bg = palette.active_row_bg_color();
-    if matches!(
-        row.kind,
-        RowKind::DrawerCaption { .. }
-            | RowKind::TableRule
-            | RowKind::ImageSlice { .. }
-            | RowKind::ScaledHeadingContinuation
-            | RowKind::AsciiDiagram
-            | RowKind::AsciiMath
-    ) {
-        return;
-    }
     let right_limit = (origin_x + content_w).min(viewport_right);
     let paint_cell = |buf: &mut Buffer, x: u16| {
         if let Some(cell) = buf.cell_mut((x, screen_y)) {
@@ -548,6 +537,15 @@ fn apply_selection_highlight(
             }
         }
     };
+    let is_block_surface = matches!(
+        row.kind,
+        RowKind::DrawerCaption { .. }
+            | RowKind::TableRule
+            | RowKind::ImageSlice { .. }
+            | RowKind::ScaledHeadingContinuation
+            | RowKind::AsciiDiagram
+            | RowKind::AsciiMath
+    );
     match selection {
         VisualSelection::Line {
             start_line,
@@ -563,6 +561,17 @@ fn apply_selection_highlight(
             }
         }
         VisualSelection::Char { start, end } => {
+            if is_block_surface {
+                if row
+                    .source_line
+                    .is_some_and(|l| l >= start.line && l <= end.line)
+                {
+                    for x in origin_x..right_limit {
+                        paint_cell(buf, x);
+                    }
+                }
+                return;
+            }
             let start_key = (start.line, start.byte_col);
             let end_key = (end.line, end.byte_col);
             for slot in &row.slots {

@@ -7,11 +7,12 @@
 use crate::i18n::{Key, tr};
 use crate::render::RenderOverlay;
 use crate::render::agent_rail::render_agent_rail;
+use crate::render::files_rail::render_files_tab;
 use crate::ui::{
     SelectableList, SingleLineInputView, display_width, fill_band, fill_rect, put_str,
     render_single_line_input,
 };
-use crate::workspace::{DiffPreviewKind, FocusPane, LeftTab, RightTab, TabKind, Workspace};
+use crate::workspace::{DiffPreviewKind, FocusPane, LeftTab, RightTab, Workspace};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Modifier, Style};
@@ -78,77 +79,12 @@ pub(super) fn render_left_rail(
     let primary = Style::default().fg(palette.ink_primary_color()).bg(bg);
     let accent = Style::default().fg(palette.accent_color()).bg(bg);
     let right_lim = rect.right() - 1;
-    let modal_open = ws.settings.open || ws.quick_open.open || ws.diagram_viewer.open;
+    let modal_open =
+        ws.settings.open || ws.quick_open.open || ws.diagram_viewer.open || ws.folder_dialog.open;
 
     match ws.left_tab {
         LeftTab::Files => {
-            let head_y = rect.y + 1;
-            let folder = ws.folder_name();
-            put_str(buf, rect.x + 2, head_y, right_lim, &folder, muted);
-            if let Some(tag) = ws.active_tag_filter.as_deref() {
-                let clear = format!("{} #{tag}", tr(ws.lang, Key::TagFilterClear));
-                let cw = display_width(&clear) as u16;
-                if rect.width > cw + 6 {
-                    let cx = rect.right() - cw - 1;
-                    put_str(
-                        buf,
-                        cx,
-                        head_y,
-                        right_lim,
-                        &clear,
-                        Style::default().fg(palette.link_fg_color()).bg(bg),
-                    );
-                    overlay.clear_tag_rect = Some(Rect::new(cx, head_y, cw, 1));
-                }
-            }
-            let files = ws.filtered_files();
-            if files.is_empty() {
-                put_str(
-                    buf,
-                    rect.x + 2,
-                    body_y,
-                    right_lim,
-                    tr(ws.lang, Key::FilesEmpty),
-                    muted,
-                );
-                return;
-            }
-            let active_rel = match &ws.active_tab_ref().kind {
-                TabKind::VaultNote { rel_path } => rel_path.as_str(),
-                _ => "",
-            };
-            let max_rows = rect.bottom().saturating_sub(body_y) as usize;
-            let window = SelectableList::window(ws.left_selected, files.len(), max_rows);
-            for (dy, idx) in window.enumerate() {
-                let rel = &files[idx];
-                let ry = body_y + dy as u16;
-                let is_active = rel == active_rel;
-                let is_cursor = focused && idx == ws.left_selected;
-                let row_bg = if is_active || is_cursor {
-                    palette.active_row_bg_color()
-                } else {
-                    bg
-                };
-                if is_active || is_cursor {
-                    fill_band(buf, rect.x, ry, rect.width, row_bg);
-                }
-                let st = Style::default()
-                    .fg(if is_active || is_cursor {
-                        palette.ink_primary_color()
-                    } else {
-                        palette.ink_secondary_color()
-                    })
-                    .bg(row_bg)
-                    .add_modifier(if is_active {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    });
-                put_str(buf, rect.x + 2, ry, right_lim, rel, st);
-                overlay
-                    .left_rows
-                    .push((Rect::new(rect.x, ry, rect.width, 1), idx));
-            }
+            render_files_tab(buf, rect, body_y, right_lim, bg, focused, ws, overlay);
         }
         LeftTab::Search => {
             let prompt_y = rect.y + 1;
@@ -758,6 +694,9 @@ pub(super) fn render_right_rail(
                         &line.text,
                         Style::default().fg(fg).bg(lbg),
                     );
+                    overlay
+                        .right_rows
+                        .push((Rect::new(rect.x, ry, rect.width, 1), idx));
                     ry += 1;
                 }
                 ry += 1;
@@ -770,7 +709,10 @@ pub(super) fn render_right_rail(
                 body_y,
                 &ws.agent,
                 focused,
-                ws.settings.open || ws.quick_open.open || ws.diagram_viewer.open,
+                ws.settings.open
+                    || ws.quick_open.open
+                    || ws.diagram_viewer.open
+                    || ws.folder_dialog.open,
                 ws.lang,
                 palette,
                 overlay,

@@ -99,6 +99,7 @@ pub(super) fn render_tabline(
         let muted_st = Style::default().fg(palette.ink_muted_color()).bg(mantle);
         let mut x = base_x;
         if start > 0 {
+            overlay.tab_prev_trigger = Some(Rect::new(x, rect.y, 1, 1));
             x = put_str(buf, x, rect.y, tabs_right, "‹ ", muted_st);
         }
         let item_right = if end < ws.tabs.len() {
@@ -130,14 +131,9 @@ pub(super) fn render_tabline(
             x = end_x;
         }
         if end < ws.tabs.len() && tabs_right > base_x {
-            put_str(
-                buf,
-                tabs_right.saturating_sub(1),
-                rect.y,
-                tabs_right,
-                "›",
-                muted_st,
-            );
+            let arrow_x = tabs_right.saturating_sub(1);
+            put_str(buf, arrow_x, rect.y, tabs_right, "›", muted_st);
+            overlay.tab_next_trigger = Some(Rect::new(arrow_x, rect.y, 1, 1));
         }
     }
 
@@ -251,7 +247,8 @@ pub(super) fn render_statusline_workspace(
         }
     };
 
-    let modal_open = ws.diagram_viewer.open || ws.settings.open || ws.quick_open.open;
+    let modal_open =
+        ws.diagram_viewer.open || ws.settings.open || ws.quick_open.open || ws.folder_dialog.open;
     let prompt_active = ws.keymap == Keymap::Vim
         && ws.focus == FocusPane::Center
         && !modal_open

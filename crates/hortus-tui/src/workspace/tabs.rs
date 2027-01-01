@@ -55,6 +55,7 @@ impl Workspace {
         }
         self.pending_close_tab = None;
         self.pending_force_save = None;
+        self.clamp_right_selected();
         self.focus = FocusPane::Center;
         self.narrow_overlay_pane = None;
         Ok(())
@@ -66,6 +67,7 @@ impl Workspace {
             self.active_tab = idx;
             self.pending_close_tab = None;
             self.pending_force_save = None;
+            self.clamp_right_selected();
             self.focus = FocusPane::Center;
             self.narrow_overlay_pane = None;
         }
@@ -79,7 +81,12 @@ impl Workspace {
         let tab_snap = (self.tabs[idx].id, self.tabs[idx].session.doc.revision());
         if self.tabs[idx].session.dirty && self.pending_close_tab != Some(tab_snap) {
             self.pending_close_tab = Some(tab_snap);
-            self.toast = Some(tr(self.lang, Key::StatusCloseDirtyPrompt).to_owned());
+            let prompt_key = if self.keymap == crate::workspace::Keymap::Vim {
+                Key::StatusCloseDirtyPromptVim
+            } else {
+                Key::StatusCloseDirtyPrompt
+            };
+            self.toast = Some(tr(self.lang, prompt_key).to_owned());
             return false;
         }
         self.leave_vim_insert_and_seal_undo();
@@ -89,6 +96,7 @@ impl Workspace {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+        self.clamp_right_selected();
         self.toast = None;
         true
     }
@@ -126,10 +134,11 @@ impl Workspace {
             return Err(io::Error::other("note.hidden_file"));
         }
         let (scan, watcher) = scan_folder_and_index_with_watcher(&canonical_parent, None)?;
-        let (root, root_id, files, search_index, knowledge_index, pending_index_files) = (
+        let (root, root_id, files, dirs, search_index, knowledge_index, pending_index_files) = (
             scan.root,
             scan.root_id,
             scan.files,
+            scan.dirs,
             scan.search_index,
             scan.knowledge_index,
             scan.pending_index_files,
@@ -248,6 +257,8 @@ impl Workspace {
             root_id,
             files,
         };
+        self.folder_dirs = dirs;
+        self.collapsed_dirs.clear();
         self.search_index = search_index;
         self.knowledge_index = knowledge_index;
         self.pending_index_files = pending_index_files;
@@ -620,6 +631,15 @@ impl Workspace {
 
         if !to_close.is_empty() {
             let active_removed = to_close.contains(&active_idx);
+            let closed_rels: std::collections::BTreeSet<String> = to_close
+                .iter()
+                .filter_map(|&idx| match &self.tabs[idx].kind {
+                    TabKind::VaultNote { rel_path } if !rel_path.is_empty() => {
+                        Some(rel_path.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
             for idx in to_close.into_iter().rev() {
                 self.tabs.remove(idx);
                 if idx < self.active_tab {
@@ -630,7 +650,29 @@ impl Workspace {
                 let id = self.next_tab_id;
                 self.next_tab_id += 1;
                 let mode = self.default_note_mode();
-                self.tabs.push(BufferTab {
+                let mut replacement = None;
+                for candidate in self.folder_files() {
+                    if closed_rels.contains(candidate) {
+                        continue;
+                    }
+                    if let Ok(session) = DocSession::open_folder_file_with_identity(
+                        scanned_root,
+                        Some(verified_root_id),
+                        candidate,
+                        mode,
+                    ) {
+                        replacement = Some(BufferTab {
+                            id,
+                            kind: TabKind::VaultNote {
+                                rel_path: candidate.clone(),
+                            },
+                            display_name: candidate.clone(),
+                            session,
+                        });
+                        break;
+                    }
+                }
+                self.tabs.push(replacement.unwrap_or_else(|| BufferTab {
                     id,
                     kind: TabKind::VaultNote {
                         rel_path: String::new(),
@@ -641,7 +683,7 @@ impl Workspace {
                         Some(verified_root_id),
                         mode,
                     ),
-                });
+                }));
                 self.active_tab = 0;
             } else if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
@@ -651,6 +693,7 @@ impl Workspace {
             }
             self.pending_close_tab = None;
             self.pending_force_save = None;
+            self.clamp_right_selected();
         }
         (dirty_disk_updated, reloaded_or_closed_active)
     }

@@ -334,6 +334,11 @@ impl Workspace {
             self.proto = next_proto;
             self.pending_raster_clear = true;
         }
+        let next_mouse = self.tui_config.mouse.unwrap_or(true);
+        if next_mouse != self.mouse_enabled {
+            self.mouse_enabled = next_mouse;
+            self.pending_mouse_toggle = Some(next_mouse);
+        }
         self.reload_settings_profiles();
         self.rebuild_quick_open_entries();
         self.config_watch_fingerprint = self.capture_config_watch_fingerprint();

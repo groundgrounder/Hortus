@@ -119,6 +119,65 @@ fn fallback_folder_from_session(dirs: &Directories) -> Option<PathBuf> {
     None
 }
 
+/// Expands a leading `~` or `~/...` against `$HOME`.
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| (trimmed == "~").then_some(""))
+        && let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
+    {
+        return if rest.is_empty() {
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(rest)
+        };
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Lists valid, deduplicated recent folder paths from `cache_dir/session.toml`
+/// (`last_vault` first, followed by `windows` and `recent`), excluding forbidden roots.
+pub fn list_recent_folders(cache_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(cache_dir) = cache_dir else {
+        return Vec::new();
+    };
+    let session_path = cache_dir.join("session.toml");
+    if !session_path.is_file() {
+        return Vec::new();
+    }
+    let store = Store {
+        directories: Directories {
+            config: cache_dir.to_path_buf(),
+            cache: cache_dir.to_path_buf(),
+            data: cache_dir.to_path_buf(),
+        },
+    };
+    let Ok(state) = store.session() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        if let Some(dir) = is_valid_fallback_folder(raw)
+            && !out.iter().any(|existing| existing == &dir)
+        {
+            out.push(dir);
+        }
+    };
+    if let Some(last) = state.last_vault.as_deref() {
+        push(last);
+    }
+    if let Some(windows) = state.windows.as_deref() {
+        for win in windows {
+            push(&win.path);
+        }
+    }
+    for recent in &state.recent {
+        push(&recent.path);
+    }
+    out
+}
+
 /// Validates the CLI startup path against broad system roots and `$HOME`.
 ///
 /// When no explicit path was supplied and the working directory hits a forbidden root,

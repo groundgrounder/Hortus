@@ -148,20 +148,28 @@ impl Workspace {
         };
         let mut removed_raw = BTreeSet::new();
         let mut upserted_paths = BTreeSet::new();
+        let mut upserted_dirs = BTreeSet::new();
         for batch in batches {
             for rel in batch.removed {
                 removed_raw.insert(rel);
             }
             for entry in batch.upserted {
-                if !entry.directory && file_kind(&entry.path).is_some() {
+                if entry.directory {
+                    if !entry.path.is_empty() {
+                        upserted_dirs.insert(entry.path);
+                    }
+                } else if file_kind(&entry.path).is_some() {
                     upserted_paths.insert(entry.path);
                 }
             }
         }
-        if removed_raw.is_empty() && upserted_paths.is_empty() {
+        if removed_raw.is_empty() && upserted_paths.is_empty() && upserted_dirs.is_empty() {
             return false;
         }
         for rel in &upserted_paths {
+            removed_raw.remove(rel);
+        }
+        for rel in &upserted_dirs {
             removed_raw.remove(rel);
         }
 
@@ -189,6 +197,24 @@ impl Workspace {
             if files.len() != before_len {
                 files_changed = true;
             }
+        }
+        let dirs_before = self.folder_dirs.len();
+        self.folder_dirs.retain(|d| {
+            !removed_raw
+                .iter()
+                .any(|rem| d == rem || d.starts_with(&format!("{rem}/")))
+        });
+        if self.folder_dirs.len() != dirs_before {
+            files_changed = true;
+        }
+        for rel in &upserted_dirs {
+            if !self.folder_dirs.iter().any(|d| d == rel) {
+                self.folder_dirs.push(rel.clone());
+                files_changed = true;
+            }
+        }
+        if !upserted_dirs.is_empty() {
+            crate::workspace::file_tree::sort_folder_dirs(&mut self.folder_dirs);
         }
         for rem in &removed_raw {
             removed_files.insert(rem.clone());
@@ -232,7 +258,31 @@ impl Workspace {
                     let id = self.next_tab_id;
                     self.next_tab_id += 1;
                     let mode = self.default_note_mode();
-                    self.tabs.push(BufferTab {
+                    let mut replacement = None;
+                    for candidate in self.folder_files() {
+                        if removed_files.contains(candidate) {
+                            continue;
+                        }
+                        if let Ok(session) =
+                            crate::doc::session::DocSession::open_folder_file_with_identity(
+                                &root,
+                                Some(verified_id),
+                                candidate,
+                                mode,
+                            )
+                        {
+                            replacement = Some(BufferTab {
+                                id,
+                                kind: TabKind::VaultNote {
+                                    rel_path: candidate.clone(),
+                                },
+                                display_name: candidate.clone(),
+                                session,
+                            });
+                            break;
+                        }
+                    }
+                    self.tabs.push(replacement.unwrap_or_else(|| BufferTab {
                         id,
                         kind: TabKind::VaultNote {
                             rel_path: String::new(),
@@ -243,7 +293,7 @@ impl Workspace {
                             Some(verified_id),
                             mode,
                         ),
-                    });
+                    }));
                     self.active_tab = 0;
                 } else if self.active_tab >= self.tabs.len() {
                     self.active_tab = self.tabs.len() - 1;
@@ -253,6 +303,7 @@ impl Workspace {
                 }
                 self.pending_close_tab = None;
                 self.pending_force_save = None;
+                self.clamp_right_selected();
                 toast_override = Some(tr(self.lang, Key::StatusExternalDeleted).to_owned());
                 ui_changed = true;
             }

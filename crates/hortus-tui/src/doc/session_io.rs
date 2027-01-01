@@ -116,6 +116,7 @@ impl DocSession {
                 display_path: abs,
             },
             doc: Document::new(""),
+            doc_epoch: 0,
             format: Format::default(),
             baseline: None,
             dirty: false,
@@ -236,6 +237,7 @@ impl DocSession {
         };
         let (doc, format, baseline) = read_document(&path)?;
         self.doc = doc;
+        self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.format = format;
         self.baseline = baseline;
         self.dirty = false;

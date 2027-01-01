@@ -10,6 +10,14 @@ use crate::workspace::{SettingsTab, Workspace};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickOpenCmd {
+    OpenFolder,
+    NewNote,
+    NewFolder,
+    RenameNote,
+    Save,
+    CloseTab,
+    CopyNote,
+    ToggleMouse,
     OpenSettings,
     EditConfigToml,
     EditExternal,
@@ -103,32 +111,97 @@ impl Workspace {
         let clean_cmd = q.trim_start_matches(['>', ':']).trim().to_ascii_lowercase();
         let mut entries = Vec::new();
 
-        for (cmd, label, hint, aliases) in [
+        let commands: &[(QuickOpenCmd, Key, Key, &str, bool)] = &[
+            (
+                QuickOpenCmd::OpenFolder,
+                Key::QuickOpenCmdOpenFolder,
+                Key::QuickOpenCmdOpenFolderHint,
+                "open folder switch directory cd ctrl+o",
+                true,
+            ),
+            (
+                QuickOpenCmd::NewNote,
+                Key::QuickOpenCmdNewNote,
+                Key::QuickOpenCmdNewNoteHint,
+                "new note create file add",
+                self.is_folder(),
+            ),
+            (
+                QuickOpenCmd::NewFolder,
+                Key::QuickOpenCmdNewFolder,
+                Key::QuickOpenCmdNewFolderHint,
+                "new folder create directory mkdir",
+                self.is_folder(),
+            ),
+            (
+                QuickOpenCmd::RenameNote,
+                Key::QuickOpenCmdRename,
+                Key::QuickOpenCmdRenameHint,
+                "rename move note file",
+                self.is_folder()
+                    && matches!(&self.active_tab_ref().kind, crate::workspace::TabKind::VaultNote { rel_path } if !rel_path.is_empty()),
+            ),
+            (
+                QuickOpenCmd::Save,
+                Key::QuickOpenCmdSave,
+                Key::QuickOpenCmdSaveHint,
+                "save write ctrl+s",
+                true,
+            ),
+            (
+                QuickOpenCmd::CloseTab,
+                Key::QuickOpenCmdCloseTab,
+                Key::QuickOpenCmdCloseTabHint,
+                "close tab ctrl+w",
+                self.is_folder() && self.tabs.len() > 1,
+            ),
+            (
+                QuickOpenCmd::CopyNote,
+                Key::QuickOpenCmdCopyNote,
+                Key::QuickOpenCmdCopyNoteHint,
+                "copy note clipboard yank",
+                true,
+            ),
+            (
+                QuickOpenCmd::ToggleMouse,
+                Key::QuickOpenCmdToggleMouse,
+                Key::QuickOpenCmdToggleMouseHint,
+                "toggle mouse capture select",
+                true,
+            ),
             (
                 QuickOpenCmd::OpenSettings,
                 Key::QuickOpenCmdSettings,
                 Key::QuickOpenCmdSettingsHint,
-                "settings config",
+                "settings config f2",
+                true,
             ),
             (
                 QuickOpenCmd::EditConfigToml,
                 Key::QuickOpenCmdConfig,
                 Key::QuickOpenCmdConfigHint,
                 "config.toml edit config",
+                true,
             ),
             (
                 QuickOpenCmd::EditExternal,
                 Key::QuickOpenCmdExternal,
                 Key::QuickOpenCmdExternalHint,
                 "external editor visual edit ctrl+g",
+                true,
             ),
             (
                 QuickOpenCmd::ReloadFromDisk,
                 Key::QuickOpenCmdReload,
                 Key::QuickOpenCmdReloadHint,
                 "reload disk refresh revert e!",
+                true,
             ),
-        ] {
+        ];
+        for &(cmd, label, hint, aliases, enabled) in commands {
+            if !enabled {
+                continue;
+            }
             let label_en = tr(Lang::En, label).to_ascii_lowercase();
             let label_zh = tr(Lang::Zh, label);
             let show = q.is_empty()
@@ -186,6 +259,73 @@ impl Workspace {
         self.quick_open.open = false;
         self.quick_open.query.clear();
         match entry {
+            QuickOpenEntry::Command {
+                cmd: QuickOpenCmd::OpenFolder,
+                ..
+            } => {
+                if self.is_folder() {
+                    self.open_folder_dialog();
+                } else if self.upgrade_standalone_to_folder().is_err() && self.toast.is_none() {
+                    self.toast = Some(tr(self.lang, Key::StatusUpgradeFailed).to_owned());
+                }
+                true
+            }
+            QuickOpenEntry::Command {
+                cmd: QuickOpenCmd::NewNote,
+                ..
+            } => {
+                let parent = self.selected_dir_target();
+                self.open_new_note_dialog(parent);
+                true
+            }
+            QuickOpenEntry::Command {
+                cmd: QuickOpenCmd::NewFolder,
+                ..
+            } => {
+                let parent = self.selected_dir_target();
+                self.open_new_folder_dialog(parent);
+                true
+            }
+            QuickOpenEntry::Command {
+                cmd: QuickOpenCmd::RenameNote,
+                ..
+            } => {
+                if let crate::workspace::TabKind::VaultNote { rel_path } =
+                    self.active_tab_ref().kind.clone()
+                    && !rel_path.is_empty()
+                {
+                    self.open_rename_dialog(rel_path, false);
+                }
+                true
+            }
+            QuickOpenEntry::Command {
+                cmd: QuickOpenCmd::Save,
+                ..
+            } => {
+                crate::app::doc_keys::handle_save_key(self);
+                true
+            }
+            QuickOpenEntry::Command {
+                cmd: QuickOpenCmd::CloseTab,
+                ..
+            } => {
+                self.close_active_tab();
+                true
+            }
+            QuickOpenEntry::Command {
+                cmd: QuickOpenCmd::CopyNote,
+                ..
+            } => {
+                self.copy_active_note();
+                true
+            }
+            QuickOpenEntry::Command {
+                cmd: QuickOpenCmd::ToggleMouse,
+                ..
+            } => {
+                self.toggle_mouse_capture();
+                true
+            }
             QuickOpenEntry::Command {
                 cmd: QuickOpenCmd::OpenSettings,
                 ..

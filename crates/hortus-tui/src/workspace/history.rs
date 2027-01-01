@@ -120,8 +120,8 @@ impl Workspace {
             return;
         };
         self.changes = items;
-        if self.right_selected >= self.changes.len() {
-            self.right_selected = 0;
+        if self.right_tab == crate::workspace::RightTab::Changes {
+            crate::ui::SelectableList::clamp(&mut self.right_selected, self.changes.len());
         }
     }
 

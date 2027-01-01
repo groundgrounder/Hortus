@@ -5,6 +5,7 @@
 //! Single-column live preview layout with bidirectional `SourcePos <-> VisualPos` mapping.
 
 mod blocks;
+mod cache;
 mod inline;
 mod inline_parse;
 mod nav;
@@ -13,6 +14,7 @@ mod table;
 pub use crate::doc::blocks::{CodeBlockInfo, DiagramBlockInfo, MathBlockInfo};
 pub use crate::ui::{display_width, grapheme_width};
 pub use blocks::code_surface_tag_reserve;
+pub use cache::{LayoutCacheKey, VisualLayoutCache};
 
 use crate::doc::blocks::ScannedBlocks;
 use crate::doc::cache::ParsedDoc;
@@ -165,6 +167,7 @@ pub enum PlacementKind {
     InlineMath,
 }
 
+#[derive(Clone)]
 pub struct VisualLayout {
     pub rows: Vec<VisualRow>,
     pub placements: Vec<ImagePlacement>,

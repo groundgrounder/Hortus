@@ -468,7 +468,17 @@ impl Workspace {
     }
 
     pub fn copy_mcp_config(&mut self) {
-        self.pending_clipboard_osc52 = Some(MCP_SNIPPET.to_owned());
-        self.settings.feedback = Some(tr(self.lang, Key::SettingsMcpCopied).to_owned());
+        let ok = self.copy_to_clipboard(MCP_SNIPPET);
+        self.settings.feedback = Some(
+            tr(
+                self.lang,
+                if ok {
+                    Key::SettingsMcpCopied
+                } else {
+                    Key::StatusClipboardTruncated
+                },
+            )
+            .to_owned(),
+        );
     }
 }

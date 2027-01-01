@@ -7,6 +7,8 @@
 mod agent_rail;
 mod bars;
 mod document;
+mod files_rail;
+mod folder_modal;
 mod overlays;
 mod rails;
 mod settings;
@@ -30,6 +32,7 @@ use crate::ui::{fill_rect, put_str};
 use crate::workspace::{FocusPane, Keymap, LeftTab, RightTab, SettingsTab, Workspace};
 use bars::{render_standalone_banner, render_statusline_workspace, render_tabline};
 use document::render_document_stream;
+use folder_modal::render_folder_dialog;
 use overlays::{render_diagram_viewer, render_quick_open};
 use rails::{render_left_rail, render_right_rail};
 use ratatui_core::buffer::{Buffer, CellDiffOption};
@@ -253,9 +256,13 @@ pub struct RenderOverlay {
     pub left_rows: Vec<(Rect, usize)>,
     pub clear_tag_rect: Option<Rect>,
     pub doc_tabs: Vec<(Rect, usize)>,
+    pub tab_prev_trigger: Option<Rect>,
+    pub tab_next_trigger: Option<Rect>,
     pub quick_open_trigger: Option<Rect>,
     pub quick_open_close_trigger: Option<Rect>,
     pub quick_open_rows: Vec<(Rect, usize)>,
+    pub folder_dialog_close_trigger: Option<Rect>,
+    pub folder_dialog_rows: Vec<(Rect, usize)>,
     pub upgrade_folder_trigger: Option<Rect>,
     pub right_tabs: Vec<(Rect, RightTab)>,
     pub right_tab_prev_trigger: Option<Rect>,
@@ -326,6 +333,8 @@ impl RenderOverlay {
         self.left_rows.clear();
         self.clear_tag_rect = None;
         self.doc_tabs.clear();
+        self.tab_prev_trigger = None;
+        self.tab_next_trigger = None;
         self.quick_open_trigger = None;
         self.upgrade_folder_trigger = None;
         self.right_tabs.clear();
@@ -427,7 +436,8 @@ pub fn render_workspace_frame(
         render_right_rail(buf, right_rect, ws, &mut overlay);
     }
 
-    let modal_open = ws.diagram_viewer.open || ws.settings.open || ws.quick_open.open;
+    let modal_open =
+        ws.diagram_viewer.open || ws.settings.open || ws.quick_open.open || ws.folder_dialog.open;
     if modal_open {
         overlay.visible_slices.clear();
         overlay.osc66_runs.clear();
@@ -446,6 +456,8 @@ pub fn render_workspace_frame(
             );
         } else if ws.settings.open {
             render_settings_dialog(buf, area, ws, &mut overlay);
+        } else if ws.folder_dialog.open {
+            render_folder_dialog(buf, area, ws, &mut overlay);
         } else if ws.quick_open.open {
             render_quick_open(buf, area, ws, &mut overlay);
         }
