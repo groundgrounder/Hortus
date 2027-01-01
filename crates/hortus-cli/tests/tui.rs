@@ -1213,7 +1213,10 @@ sys.stdout.buffer.write(b"".join(chunks))
             .env("HORTUS_CONFIG_DIR", &cfg_dir)
             .env("HORTUS_DATA_DIR", &data_dir)
             .env("HORTUS_CACHE_DIR", &cache_dir)
-            .env("TERM", "xterm-256color")
+            .env_remove("TMUX")
+            .env_remove("STY")
+            .env_remove("ZELLIJ")
+            .env("TERM", "xterm-kitty")
             .output()
             .unwrap();
         assert!(
@@ -1365,4 +1368,89 @@ print(f"{{rc}}|{{int(leftover)}}|{{content!r}}")
 #[cfg(target_os = "linux")]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(unix)]
+#[test]
+fn tui_tmux_pty_omits_kitty_keyboard_enable_and_honors_mouse_false() {
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("cache");
+    let note = tmp.path().join("note.md");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(cfg_dir.join("config.toml"), "[tui]\nmouse = false\n").unwrap();
+    fs::write(&note, "# Tmux Check\n").unwrap();
+
+    let py = format!(
+        r#"
+import fcntl, os, pty, select, struct, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    os.dup2(slave, 0); os.dup2(slave, 1); os.dup2(slave, 2)
+    os.close(master); os.close(slave)
+    os.execv({bin:?}, [{bin:?}, "tui", {note:?}, "--lang", "en"])
+os.close(slave)
+chunks = []
+sent_quit = False
+deadline = time.monotonic() + 8.0
+rc = None
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    joined = b"".join(chunks)
+    if not sent_quit and b"note.md" in joined:
+        os.write(master, b"\x11")
+        sent_quit = True
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        rc = os.waitstatus_to_exitcode(st)
+        break
+else:
+    os.kill(pid, 9); os.waitpid(pid, 0); rc = -9
+if rc is None:
+    _, st = os.waitpid(pid, 0)
+    rc = os.waitstatus_to_exitcode(st)
+os.close(master)
+joined = b"".join(chunks)
+has_kbd_on = b"\x1b[>1u" in joined
+has_mouse_on = b"\x1b[?1000h" in joined
+print(f"{{rc}}|{{int(has_kbd_on)}}|{{int(has_mouse_on)}}")
+"#,
+        bin = bin,
+        note = note.to_str().unwrap(),
+    );
+    let out = Command::new("python3")
+        .args(["-c", &py])
+        .env("HORTUS_CONFIG_DIR", &cfg_dir)
+        .env("HORTUS_DATA_DIR", &data_dir)
+        .env("HORTUS_CACHE_DIR", &cache_dir)
+        .env("TMPDIR", tmp.path())
+        .env("TERM", "xterm-256color")
+        .env("TMUX", "/tmp/tmux-test/default,1,0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "python3 pty failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        line.trim(),
+        "0|0|0",
+        "expected clean exit with no kitty kbd enable and no mouse enable in TMUX + mouse=false: {line}"
+    );
 }

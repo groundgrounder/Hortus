@@ -522,7 +522,23 @@ fn external_editor_config_template_missing_visual_and_unchanged_undo_preserved()
     cfg.push_str("\n[external_editor]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"true\", \"{file}\", \"{line}\", \"{col}\"]\n");
     fs::write(&cfg_path, cfg).unwrap();
 
-    // Config `[external_editor]` template resolves `{file}`/`{line}`/`{col}` via queue_external_editor_with_env.
+    // Desktop GUI `[external_editor]` must NOT override `$EDITOR` when `$VISUAL` is missing;
+    // `[tui].editor` wins when explicitly configured.
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fallback_sh = bin_dir.join("sh_ed");
+    let tui_sh = bin_dir.join("tui_ed");
+    fs::write(&fallback_sh, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(&tui_sh, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&fallback_sh, &tui_sh] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        }
+    }
     let env_cfg = WorkspaceEnv::for_dirs(
         dirs.clone(),
         Arc::new(InMemoryApiSecretStore::new()),
@@ -539,18 +555,32 @@ fn external_editor_config_template_missing_visual_and_unchanged_undo_preserved()
         line: 1,
         byte_col: 2,
     };
-    assert!(ws_cfg.queue_external_editor_with_env(Some("/nonexistent-visual-bin"), None, None));
+    assert!(ws_cfg.queue_external_editor_with_env(
+        Some("/nonexistent-visual-bin"),
+        Some(fallback_sh.to_str().unwrap()),
+        None,
+    ));
     let launch = ws_cfg.pending_external_editor.take().unwrap();
     assert_eq!(
         Path::new(&launch.program).canonicalize().unwrap(),
-        Path::new("/bin/sh").canonicalize().unwrap()
+        fallback_sh.canonicalize().unwrap()
     );
     assert_eq!(
-        Path::new(&launch.args[2]).canonicalize().unwrap(),
+        Path::new(&launch.args[0]).canonicalize().unwrap(),
         note.canonicalize().unwrap()
     );
-    assert_eq!(launch.args[3], "2");
-    assert_eq!(launch.args[4], "3");
+
+    ws_cfg.tui_config.editor = Some(tui_sh.to_string_lossy().into_owned());
+    assert!(ws_cfg.queue_external_editor_with_env(
+        Some(fallback_sh.to_str().unwrap()),
+        Some(fallback_sh.to_str().unwrap()),
+        None,
+    ));
+    let tui_launch = ws_cfg.pending_external_editor.take().unwrap();
+    assert_eq!(
+        Path::new(&tui_launch.program).canonicalize().unwrap(),
+        tui_sh.canonicalize().unwrap()
+    );
 
     // Nonexistent `$VISUAL` without config override fails before suspend.
     let no_cfg = tempfile::tempdir().unwrap();

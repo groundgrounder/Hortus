@@ -164,6 +164,7 @@ fn terminal_caps_decouple_osc66_for_ghostty_wezterm_and_kitty() {
         TerminalCaps {
             proto: Proto::Kitty,
             default_osc66: false,
+            kitty_keyboard: true,
         }
     );
     assert_eq!(
@@ -171,6 +172,7 @@ fn terminal_caps_decouple_osc66_for_ghostty_wezterm_and_kitty() {
         TerminalCaps {
             proto: Proto::Kitty,
             default_osc66: false,
+            kitty_keyboard: true,
         }
     );
     assert_eq!(
@@ -178,6 +180,7 @@ fn terminal_caps_decouple_osc66_for_ghostty_wezterm_and_kitty() {
         TerminalCaps {
             proto: Proto::Kitty,
             default_osc66: true,
+            kitty_keyboard: true,
         }
     );
     assert_eq!(
@@ -185,6 +188,7 @@ fn terminal_caps_decouple_osc66_for_ghostty_wezterm_and_kitty() {
         TerminalCaps {
             proto: Proto::Ascii,
             default_osc66: false,
+            kitty_keyboard: true,
         }
     );
 
@@ -256,6 +260,7 @@ fn terminal_caps_decouple_osc66_for_ghostty_wezterm_and_kitty() {
                     ansi: false,
                 }],
                 clipboard_osc52: None,
+                in_tmux: false,
                 cursor: None,
                 cursor_shape: hortus_tui::tty::CursorShape::Bar,
             },
@@ -277,6 +282,7 @@ fn terminal_caps_decouple_osc66_for_ghostty_wezterm_and_kitty() {
                 images: Vec::new(),
                 osc66: Vec::new(),
                 clipboard_osc52: None,
+                in_tmux: false,
                 cursor: None,
                 cursor_shape: hortus_tui::tty::CursorShape::Bar,
             },
@@ -1015,21 +1021,26 @@ fn mouse_wheel_moves_each_rail_independently_and_quick_open_click_opens_note() {
 
 #[test]
 fn external_editor_quotes_reloads_other_unmodified_tabs_and_error_copy() {
+    let tmp = tempfile::tempdir().unwrap();
     let file = Path::new("/tmp/my note.md");
-    let cmd = resolve_external_editor(
-        Some("\"/Applications/My Editor/bin/ed\" --wait"),
-        None,
-        None,
-        file,
-        3,
-        1,
-    )
-    .expect("parsed quoted editor");
-    assert_eq!(cmd.program, "/Applications/My Editor/bin/ed");
+    let quoted_dir = tmp.path().join("My Editor").join("bin");
+    fs::create_dir_all(&quoted_dir).unwrap();
+    let quoted_bin = quoted_dir.join("ed");
+    fs::write(&quoted_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&quoted_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&quoted_bin, perms).unwrap();
+    }
+    let quoted_spec = format!("\"{}\" --wait", quoted_bin.display());
+    let cmd = resolve_external_editor(Some(&quoted_spec), None, None, file, 3, 1)
+        .expect("parsed quoted editor");
+    assert_eq!(cmd.program, quoted_bin.to_str().unwrap());
     assert_eq!(cmd.args[0], "--wait");
     assert!(cmd.args[1].ends_with("my note.md"));
 
-    let tmp = tempfile::tempdir().unwrap();
     let vault = tmp.path().join("notes");
     fs::create_dir_all(&vault).unwrap();
     let a = vault.join("a.md");

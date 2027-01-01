@@ -222,6 +222,7 @@ fn decscusr_cursor_shape_emits_only_on_change_and_resets_on_teardown() {
                         images: Vec::new(),
                         osc66: Vec::new(),
                         clipboard_osc52: None,
+                        in_tmux: false,
                         cursor,
                         cursor_shape: shape,
                     },
@@ -326,13 +327,10 @@ fn motions_operators_registers_osc52_and_visual_highlight() {
             .contains("second line\nsecond line\n")
     );
 
-    // `dd` removes duplicated line; `cw` replaces word.
+    // `dd` removes duplicated line without clobbering system clipboard; `cw` replaces word.
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
-    assert_eq!(
-        h.ws.pending_clipboard_osc52.as_deref(),
-        Some("second line\n")
-    );
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     h.press(KeyCode::Char('0'), KeyModifiers::empty());
     h.press(KeyCode::Char('c'), KeyModifiers::empty());
     h.press(KeyCode::Char('w'), KeyModifiers::empty());
@@ -1067,48 +1065,42 @@ fn normal_keys_cover_insert_append_operators_registers_and_insert_redo() {
     h.press(KeyCode::Esc, KeyModifiers::empty());
     assert!(h.ws.active_session().text().contains("deAlta epsilon"));
 
-    // `dw` deletes the word plus trailing space and writes OSC 52.
+    // `dw` deletes the word plus trailing space without clobbering system clipboard.
     h.ws.active_session_mut().set_cursor_1based(2, 1);
     h.frame();
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
     h.press(KeyCode::Char('w'), KeyModifiers::empty());
-    assert_eq!(h.ws.pending_clipboard_osc52.as_deref(), Some("deAlta "));
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     assert_eq!(h.ws.vim.mode, VimMode::Normal);
     assert!(h.ws.active_session().text().contains("\nepsilon\n"));
 
-    // `cc` clears the line, yanks it to OSC 52, and enters Insert.
+    // `cc` clears the line without clobbering system clipboard, and enters Insert.
     h.ws.active_session_mut().set_cursor_1based(3, 1);
     h.frame();
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('c'), KeyModifiers::empty());
     h.press(KeyCode::Char('c'), KeyModifiers::empty());
-    assert_eq!(
-        h.ws.pending_clipboard_osc52.as_deref(),
-        Some("zeta eta theta\n")
-    );
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     assert_eq!(h.ws.vim.mode, VimMode::Insert);
     h.type_str("CCLINE");
     h.press(KeyCode::Esc, KeyModifiers::empty());
     assert!(h.ws.active_session().text().contains("\nCCLINE\n"));
 
-    // `D` deletes to line end into the register/OSC 52.
+    // `D` deletes to line end into the Vim register only (no OSC 52).
     h.ws.active_session_mut().set_cursor_1based(1, 4);
     h.frame();
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('D'), KeyModifiers::empty());
-    assert_eq!(
-        h.ws.pending_clipboard_osc52.as_deref(),
-        Some("alpha beta gamma")
-    );
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     assert_eq!(h.ws.active_session().text().split('\n').next(), Some("  X"));
 
-    // `C` deletes to line end and enters Insert.
+    // `C` deletes to line end without clobbering OSC 52 and enters Insert.
     h.ws.active_session_mut().set_cursor_1based(2, 3);
     h.frame();
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('C'), KeyModifiers::empty());
-    assert_eq!(h.ws.pending_clipboard_osc52.as_deref(), Some("silon"));
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     assert_eq!(h.ws.vim.mode, VimMode::Insert);
     h.type_str("NEW");
     h.press(KeyCode::Esc, KeyModifiers::empty());
@@ -1137,22 +1129,22 @@ fn normal_keys_cover_insert_append_operators_registers_and_insert_redo() {
 
     let ccline_idx = set_cursor_to_line_containing(&mut h, "CCLINE", 3);
 
-    // `X` deletes the grapheme before the cursor into OSC 52.
+    // `X` deletes the grapheme before the cursor without clobbering OSC 52.
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('X'), KeyModifiers::empty());
-    assert_eq!(h.ws.pending_clipboard_osc52.as_deref(), Some("C"));
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     assert_eq!(
         h.ws.active_session().text().split('\n').nth(ccline_idx),
         Some("CLINE")
     );
 
-    // `s` substitutes one grapheme and enters Insert.
+    // `s` substitutes one grapheme without clobbering OSC 52 and enters Insert.
     h.ws.active_session_mut()
         .set_cursor_1based(ccline_idx + 1, 1);
     h.frame();
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('s'), KeyModifiers::empty());
-    assert_eq!(h.ws.pending_clipboard_osc52.as_deref(), Some("C"));
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     assert_eq!(h.ws.vim.mode, VimMode::Insert);
     h.type_str("Z");
     h.press(KeyCode::Esc, KeyModifiers::empty());
@@ -1161,13 +1153,13 @@ fn normal_keys_cover_insert_append_operators_registers_and_insert_redo() {
         Some("ZLINE")
     );
 
-    // `S` substitutes the whole line and enters Insert.
+    // `S` substitutes the whole line without clobbering OSC 52 and enters Insert.
     h.ws.active_session_mut()
         .set_cursor_1based(ccline_idx + 1, 1);
     h.frame();
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('S'), KeyModifiers::empty());
-    assert_eq!(h.ws.pending_clipboard_osc52.as_deref(), Some("ZLINE\n"));
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     assert_eq!(h.ws.vim.mode, VimMode::Insert);
     h.type_str("SLINE");
     h.press(KeyCode::Esc, KeyModifiers::empty());
@@ -1252,7 +1244,7 @@ fn drawer_fences_and_table_navigation_keys_preserve_wysiwyg() {
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
-    assert_eq!(h.ws.pending_clipboard_osc52.as_deref(), Some("  A --> B\n"));
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     assert!(
         h.ws.active_session()
             .text()
@@ -1269,7 +1261,7 @@ fn drawer_fences_and_table_navigation_keys_preserve_wysiwyg() {
     set_cursor_to_line_containing(&mut h, "T --> U", 3);
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('x'), KeyModifiers::empty());
-    assert_eq!(h.ws.pending_clipboard_osc52.as_deref(), Some("T"));
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     assert!(
         h.ws.active_session()
             .text()
@@ -1303,7 +1295,7 @@ fn drawer_fences_and_table_navigation_keys_preserve_wysiwyg() {
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
     h.press(KeyCode::Char('d'), KeyModifiers::empty());
-    assert_eq!(h.ws.pending_clipboard_osc52.as_deref(), Some("a^2\n"));
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     assert!(
         h.ws.active_session()
             .text()
@@ -1320,7 +1312,7 @@ fn drawer_fences_and_table_navigation_keys_preserve_wysiwyg() {
     set_cursor_to_line_containing(&mut h, "x^2 + y^2", 1);
     h.ws.pending_clipboard_osc52 = None;
     h.press(KeyCode::Char('x'), KeyModifiers::empty());
-    assert_eq!(h.ws.pending_clipboard_osc52.as_deref(), Some("x"));
+    assert_eq!(h.ws.pending_clipboard_osc52, None);
     let text = h.ws.active_session().text();
     assert!(text.contains("$$\n^2 + y^2\nb^2\n$$"), "{text}");
     assert_eq!(text.matches("$$").count(), 2);

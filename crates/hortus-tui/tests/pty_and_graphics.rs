@@ -142,6 +142,7 @@ fn commit_workspace_frame(
                 images,
                 osc66,
                 clipboard_osc52: None,
+                in_tmux: false,
                 cursor,
                 cursor_shape: hortus_tui::tty::CursorShape::Bar,
             },
@@ -704,7 +705,10 @@ flowchart LR
         .env("HORTUS_CONFIG_DIR", &cfg)
         .env("HORTUS_DATA_DIR", &data)
         .env("HORTUS_CACHE_DIR", &cache)
-        .env("TERM", "xterm-256color")
+        .env("TERM", "xterm-kitty")
+        .env_remove("TMUX")
+        .env_remove("STY")
+        .env_remove("ZELLIJ")
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR")
         .env_remove("CLICOLOR_FORCE")

@@ -228,13 +228,17 @@ fn keyboard_pane_cycling_tab_switching_rail_nav_approvals_clicks_and_ctrl_c_esc_
     h.press(KeyCode::BackTab, KeyModifiers::SHIFT);
     assert_eq!(h.ws.left_tab, LeftTab::Search);
 
-    // Agent rail: Tab -> Outline, Shift+Tab cycles effort, approval `←`/`→` even with non-empty draft,
-    // empty draft `y`/`a`/`n`, Esc never cancels turn, Ctrl+C clears draft then cancels then never quits.
+    // Agent rail: Tab -> Outline, Shift+Tab -> Changes (no trap), Alt+E cycles effort,
+    // approval `←`/`→` even with non-empty draft, empty draft `y`/`a`/`n`,
+    // Esc never cancels turn, Ctrl+C clears draft then cancels then never quits.
     h.ws.select_right_tab(RightTab::Agent, 140);
     h.frame();
     let effort_before = h.ws.agent.effort;
-    h.press(KeyCode::BackTab, KeyModifiers::SHIFT);
+    h.press(KeyCode::Char('e'), KeyModifiers::ALT);
     assert_ne!(h.ws.agent.effort, effort_before);
+    h.press(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(h.ws.right_tab, RightTab::Changes);
+    h.ws.select_right_tab(RightTab::Agent, 140);
     h.press(KeyCode::Tab, KeyModifiers::NONE);
     assert_eq!(h.ws.right_tab, RightTab::Outline);
 

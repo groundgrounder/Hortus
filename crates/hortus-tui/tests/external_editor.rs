@@ -39,31 +39,66 @@ fn resolves_visual_editor_fallback_and_passes_line_args_without_shell() {
     let note = tmp.path().join("my note $(touch should_not_exist).md");
     fs::write(&note, "line1\nline2\n").unwrap();
 
-    // $VISUAL wins over $EDITOR and passes +{line} for nvim.
-    let cmd = resolve_external_editor(Some("/opt/bin/nvim -u NONE"), Some("vi"), None, &note, 7, 3)
-        .unwrap();
-    assert_eq!(cmd.program, "/opt/bin/nvim");
-    assert_eq!(cmd.args, vec!["-u", "NONE", "+7", note.to_str().unwrap()]);
-
-    // $EDITOR used when $VISUAL empty; helix uses path:line:col.
-    let hx = resolve_external_editor(Some("   "), Some("hx"), None, &note, 12, 4).unwrap();
-    assert_eq!(hx.program, "hx");
-    assert_eq!(hx.args, vec![format!("{}:12:4", note.display())]);
-
-    // Other editors receive absolute path alone.
-    let other = resolve_external_editor(Some("custom-ed"), None, None, &note, 5, 2).unwrap();
-    assert_eq!(other.args, vec![note.to_str().unwrap()]);
-
-    // PATH fallback finds first executable in nvim/hx/helix/vim/vi order.
     #[cfg(unix)]
     {
         let bin_dir = tmp.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
+        let fake_nvim = bin_dir.join("nvim");
         let fake_hx = bin_dir.join("hx");
+        let fake_custom = bin_dir.join("custom-ed");
+        write_exec_script(&fake_nvim, "#!/bin/sh\nexit 0\n");
         write_exec_script(&fake_hx, "#!/bin/sh\nexit 0\n");
+        write_exec_script(&fake_custom, "#!/bin/sh\nexit 0\n");
+
+        // $VISUAL wins over $EDITOR and passes +{line} for nvim.
+        let visual_spec = format!("{} -u NONE", fake_nvim.display());
+        let cmd = resolve_external_editor(
+            Some(&visual_spec),
+            Some(fake_custom.to_str().unwrap()),
+            None,
+            &note,
+            7,
+            3,
+        )
+        .unwrap();
+        assert_eq!(cmd.program, fake_nvim.to_str().unwrap());
+        assert_eq!(cmd.args, vec!["-u", "NONE", "+7", note.to_str().unwrap()]);
+
+        // Nonexistent $VISUAL falls back to executable $EDITOR.
+        let fallback_ed = resolve_external_editor(
+            Some("/nonexistent_xyz_editor"),
+            Some(fake_hx.to_str().unwrap()),
+            None,
+            &note,
+            12,
+            4,
+        )
+        .unwrap();
+        assert_eq!(fallback_ed.program, fake_hx.to_str().unwrap());
+        assert_eq!(fallback_ed.args, vec![format!("{}:12:4", note.display())]);
+
+        // Blank $VISUAL falls back to $EDITOR; other editors receive absolute path alone.
+        let other = resolve_external_editor(
+            Some("   "),
+            Some(fake_custom.to_str().unwrap()),
+            None,
+            &note,
+            5,
+            2,
+        )
+        .unwrap();
+        assert_eq!(other.program, fake_custom.to_str().unwrap());
+        assert_eq!(other.args, vec![note.to_str().unwrap()]);
+
+        // PATH fallback finds first executable in nvim/hx/helix/vim/vi/nano order.
+        let hx_only_dir = tmp.path().join("hx-bin");
+        fs::create_dir_all(&hx_only_dir).unwrap();
+        let path_hx = hx_only_dir.join("hx");
+        write_exec_script(&path_hx, "#!/bin/sh\nexit 0\n");
         let fallback =
-            resolve_external_editor(None, None, Some(bin_dir.as_os_str()), &note, 3, 2).unwrap();
-        assert_eq!(fallback.program, fake_hx.to_str().unwrap());
+            resolve_external_editor(None, None, Some(hx_only_dir.as_os_str()), &note, 3, 2)
+                .unwrap();
+        assert_eq!(fallback.program, path_hx.to_str().unwrap());
         assert_eq!(fallback.args, vec![format!("{}:3:2", note.display())]);
     }
 }
@@ -167,7 +202,8 @@ fn suspend_run_and_resume_emits_sequences_reloads_indexes_and_handles_nonzero_ex
 
     let area = Rect::new(0, 0, 100, 24);
     let mut writer = FrameWriter::new(area).unwrap();
-    let mut guard = TerminalGuard::detached(Proto::Kitty, CellMetrics::DEFAULT);
+    let mut guard =
+        TerminalGuard::detached_with_options(Proto::Kitty, CellMetrics::DEFAULT, true, true);
     // Simulate an active interactive session before suspending for the child editor.
     guard.write_resume_into(&mut Vec::new()).unwrap();
     let img_id = guard.registry.id_for(hortus_tui::tty::ImageAssetKey::new(
@@ -244,6 +280,7 @@ fn suspend_run_and_resume_emits_sequences_reloads_indexes_and_handles_nonzero_ex
                 images: Vec::new(),
                 osc66: Vec::new(),
                 clipboard_osc52: None,
+                in_tmux: false,
                 cursor: Some((0, 0)),
                 cursor_shape: CursorShape::Bar,
             },
@@ -342,8 +379,12 @@ mod unix_pty_external {
         };
         assert_eq!(rc, 0);
         unsafe {
+            #[cfg(target_os = "linux")]
+            const O_NONBLOCK: c_int = 0o4000;
+            #[cfg(not(target_os = "linux"))]
+            const O_NONBLOCK: c_int = 0x4;
             let flags = fcntl(master, 3);
-            assert!(fcntl(master, 4, flags | 4) == 0);
+            assert!(fcntl(master, 4, flags | O_NONBLOCK) == 0);
         }
         (master, slave)
     }

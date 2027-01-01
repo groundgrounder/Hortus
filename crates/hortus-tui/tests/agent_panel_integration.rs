@@ -635,13 +635,13 @@ fn model_picker_refresh_effort_mode_slash_and_comment_preserving_writes() {
     assert!(saved.contains("max_tokens = 2048"));
     assert!(saved.contains("custom_unknown = \"stay\""));
 
-    // Shift+Tab cycles Effort: Low -> Medium -> High -> Default (removes key).
+    // Alt+E cycles Effort: Low -> Medium -> High -> Default (removes key).
     assert_eq!(h.ws.agent.effort, EffortLevel::Low);
-    h.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    h.key(KeyCode::Char('e'), KeyModifiers::ALT);
     assert_eq!(h.ws.agent.effort, EffortLevel::Medium);
-    h.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    h.key(KeyCode::Char('e'), KeyModifiers::ALT);
     assert_eq!(h.ws.agent.effort, EffortLevel::High);
-    h.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    h.key(KeyCode::Char('e'), KeyModifiers::ALT);
     assert_eq!(h.ws.agent.effort, EffortLevel::Default);
     let after_default = fs::read_to_string(&config_path).unwrap();
     assert!(!after_default.contains("reasoning_effort"));
