@@ -1216,12 +1216,28 @@ impl AgentPanel {
         ) = {
             let mut st = self.inner.state.borrow_mut();
             let (Some(core), Some(vault_root)) = (st.core.clone(), st.vault_root.clone()) else {
+                if matches!(mode, SessionStartMode::Preconnect { .. }) {
+                    st.prepared_local_id = None;
+                }
                 return;
             };
             st.session_gen = st.session_gen.wrapping_add(1);
             st.phase = PanelSessionPhase::Connecting;
             st.restore = AgentChoices::default();
             st.session_permission_mode = permission_mode;
+            if let SessionStartMode::Preconnect { local_id } = &mode {
+                // `detach_client()` 会清空暖机字段；Preconnect 启动必须恢复并绑定新快照 ID。
+                st.warm_preconnect = true;
+                st.warm_profile_id = Some(profile.id.clone());
+                st.warm_permission_mode = permission_mode;
+                st.prepared_local_id = Some(local_id.clone());
+                st.active_local_session_id = None;
+                st.active_external_session_id = None;
+                st.active_session_title = None;
+            } else {
+                st.warm_preconnect = false;
+                st.warm_profile_id = None;
+            }
             st.active_session_profile_id = Some(profile.id.clone());
             st.active_adapter =
                 crate::agent::protocol_bridge::parse_profile_adapter(profile.adapter.as_deref())
