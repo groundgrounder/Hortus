@@ -77,8 +77,8 @@
       hero_title: "Native Markdown workspace",
       hero_subtitle:
         "Offline Markdown app built on one Rust core and four native frontends: macOS (AppKit + SwiftUI), Linux (GTK4 + libadwaita), Android (Jetpack Compose), and Terminal (hortus tui via ratatui). Open local folders directly without hidden files, or edit individual files in standalone windows.",
-      hero_cta_download: "Download Hortus v1.7.0",
-      hero_cta_download_os: "Download for {os} · v1.7.0",
+      hero_cta_download: "Download Hortus v1.7.1",
+      hero_cta_download_os: "Download for {os} · v1.7.1",
 
       hero_tabs_aria: "Platforms",
       ws_views_aria: "Workspace layout views",
@@ -263,8 +263,8 @@
       hero_title: "原生 Markdown 工作区",
       hero_subtitle:
         "离线运行的 Markdown 应用，由一套 Rust 内核驱动 macOS（AppKit + SwiftUI）、Linux（GTK4 + libadwaita）、Android（Jetpack Compose）和终端（hortus tui，基于 ratatui）四套原生前端。可直接打开本地文件夹而不写入隐藏文件，也支持单文件独立窗口编辑。",
-      hero_cta_download: "下载 Hortus v1.7.0",
-      hero_cta_download_os: "下载 {os} 版 · v1.7.0",
+      hero_cta_download: "下载 Hortus v1.7.1",
+      hero_cta_download_os: "下载 {os} 版 · v1.7.1",
 
       hero_tabs_aria: "操作系统平台",
       ws_views_aria: "工作区视图切换",
@@ -1010,7 +1010,7 @@
         }
       }
     } catch (_) {
-      /* Offline or API rate-limited: preserve valid v1.7.0 links */
+      /* Offline or API rate-limited: preserve valid v1.7.1 links */
     } finally {
       clearTimeout(timeoutId);
     }

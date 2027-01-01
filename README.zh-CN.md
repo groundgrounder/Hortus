@@ -7,21 +7,21 @@ Hortus 是一款离线运行的原生 Markdown 应用，提供 **macOS 26.0+**�
 
 ## 安装
 
-最新版本 `v1.7.0` 全部安装包和原生 SHA-256 摘要发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
+最新版本 `v1.7.1` 全部安装包和原生 SHA-256 摘要发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
 
-| 平台 | 系统要求 | 下载包（`v1.7.0`） |
+| 平台 | 系统要求 | 下载包（`v1.7.1`） |
 | --- | --- | --- |
-| **[macOS](#macos)** | macOS 26.0+，Apple 芯片 | [`Hortus-1.7.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.7.0-arm64.tar.gz`][dl-mac-cli] |
-| **[Linux](#linux)** | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.7.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.7.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.7.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.7.0-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **[Android](#android)** | Android 10+（API 29+），`arm64-v8a` | [`Hortus-1.7.0-android-arm64.apk`][dl-android] |
+| **[macOS](#macos)** | macOS 26.0+，Apple 芯片 | [`Hortus-1.7.1-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.7.1-arm64.tar.gz`][dl-mac-cli] |
+| **[Linux](#linux)** | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.7.1_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.7.1-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.7.1-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.7.1-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **[Android](#android)** | Android 10+（API 29+），`arm64-v8a` | [`Hortus-1.7.1-android-arm64.apk`][dl-android] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.0/Hortus-1.7.0-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.0/hortus-cli-1.7.0-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.0/hortus-linux_1.7.0_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.0/hortus-linux-1.7.0-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.0/hortus-linux-1.7.0-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.0/hortus-cli-1.7.0-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.0/Hortus-1.7.0-android-arm64.apk
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.1/Hortus-1.7.1-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.1/hortus-cli-1.7.1-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.1/hortus-linux_1.7.1_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.1/hortus-linux-1.7.1-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.1/hortus-linux-1.7.1-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.1/hortus-cli-1.7.1-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.7.1/Hortus-1.7.1-android-arm64.apk
 
 ### macOS
 
