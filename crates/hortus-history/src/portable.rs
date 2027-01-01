@@ -1,4 +1,6 @@
 //! 非 macOS 的完整复制路径：保留字节、类型、权限与修改时间。
+//! Linux 优先尝试 `FICLONE` 瞬时写时复制，失败时回退流式拷贝，并在同一 fd 上
+//! 设置时间戳与权限，避免每文件两次 `fsync` 与每目录 `fsync`。
 use std::fs;
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -12,12 +14,13 @@ pub(super) fn create_directory(path: &Path) -> io::Result<()> {
 pub(super) fn copy_file(
     source: &Path,
     destination: &Path,
-    _force_copy: bool,
-    _cloned: &mut u64,
+    force_copy: bool,
+    cloned: &mut u64,
     copied: &mut u64,
 ) -> io::Result<()> {
     let mut from = crate::digest::open_read(source)?;
-    if !from.metadata()?.is_file() {
+    let metadata = from.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::other("history.unsupported_entry"));
     }
     let mut to = fs::OpenOptions::new()
@@ -26,12 +29,41 @@ pub(super) fn copy_file(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(destination)?;
-    io::copy(&mut from, &mut to)?;
-    to.sync_all()?;
-    drop(to);
-    apply_file_metadata(source, destination)?;
-    *copied += 1;
+    let used_clone = if !force_copy {
+        #[cfg(target_os = "linux")]
+        {
+            try_ficlone(&from, &to).is_ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    } else {
+        false
+    };
+    if used_clone {
+        *cloned += 1;
+    } else {
+        io::copy(&mut from, &mut to)?;
+        *copied += 1;
+    }
+    // 在同一个已打开的 fd 上先设置时间戳再设置权限（避免只读模式阻断 futimens）。
+    apply_metadata_to_fd(&metadata, &to)?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn try_ficlone(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Linux _IOW(0x94, 9, int)
+    const FICLONE: libc::Ioctl = 0x4004_9409;
+    // Both file descriptors remain open for the duration of the synchronous ioctl call.
+    let rc = unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 pub(super) fn copy_symlink(source: &Path, destination: &Path) -> io::Result<()> {
@@ -44,31 +76,19 @@ pub(super) fn apply_directory_metadata(source: &Path, destination: &Path) -> io:
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(destination)?;
-    directory.set_times(
-        fs::FileTimes::new()
-            .set_accessed(modified_time(&metadata, true))
-            .set_modified(modified_time(&metadata, false)),
-    )?;
-    directory.set_permissions(fs::Permissions::from_mode(
-        std::os::unix::fs::MetadataExt::mode(&metadata) & 0o7777,
-    ))?;
-    directory.sync_all()?;
+    apply_metadata_to_fd(&metadata, &directory)?;
     Ok(())
 }
 
-fn apply_file_metadata(source: &Path, destination: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(source)?;
-    // futimens 只需要已打开的 fd；只读文件不能先以写模式打开。
-    let file = crate::digest::open_read(destination)?;
+fn apply_metadata_to_fd(metadata: &fs::Metadata, file: &fs::File) -> io::Result<()> {
     file.set_times(
         fs::FileTimes::new()
-            .set_accessed(modified_time(&metadata, true))
-            .set_modified(modified_time(&metadata, false)),
+            .set_accessed(modified_time(metadata, true))
+            .set_modified(modified_time(metadata, false)),
     )?;
     file.set_permissions(fs::Permissions::from_mode(
-        std::os::unix::fs::MetadataExt::mode(&metadata) & 0o7777,
+        std::os::unix::fs::MetadataExt::mode(metadata) & 0o7777,
     ))?;
-    file.sync_all()?;
     Ok(())
 }
 
