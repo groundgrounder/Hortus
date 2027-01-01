@@ -16,6 +16,8 @@ pub struct TuiConfig {
     pub osc66_heading_scale: Option<bool>,
     pub language: Option<String>,
     pub keymap: Option<String>,
+    pub mouse: Option<bool>,
+    pub editor: Option<String>,
 }
 
 /// Partial update applied in place to `[tui]` without erasing unspecified keys or comments.
@@ -27,6 +29,8 @@ pub struct TuiConfigPatch {
     pub osc66_heading_scale: Option<bool>,
     pub language: Option<String>,
     pub keymap: Option<String>,
+    pub mouse: Option<bool>,
+    pub editor: Option<String>,
 }
 
 fn normalize_tui_theme(raw: &str) -> io::Result<String> {
@@ -69,6 +73,14 @@ fn normalize_tui_keymap(raw: &str) -> io::Result<&'static str> {
         "vim" => Ok("vim"),
         _ => Err(io::Error::other("config.tui_keymap_invalid")),
     }
+}
+
+fn normalize_tui_editor(raw: &str) -> io::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+        return Err(io::Error::other("config.tui_editor_invalid"));
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Reads structured `[tui]` settings from an already-parsed TOML document.
@@ -152,6 +164,26 @@ pub(crate) fn read_tui_config_from_document(doc: &DocumentMut) -> io::Result<Tui
             }
         }
     };
+    let mouse = match table.get("mouse") {
+        None => None,
+        Some(item) => Some(
+            item.as_bool()
+                .ok_or_else(|| io::Error::other("config.tui_mouse_invalid"))?,
+        ),
+    };
+    let editor = match table.get("editor") {
+        None => None,
+        Some(item) => {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| io::Error::other("config.tui_editor_invalid"))?;
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(normalize_tui_editor(raw)?)
+            }
+        }
+    };
     Ok(TuiConfig {
         theme,
         default_mode,
@@ -159,6 +191,8 @@ pub(crate) fn read_tui_config_from_document(doc: &DocumentMut) -> io::Result<Tui
         osc66_heading_scale,
         language,
         keymap,
+        mouse,
+        editor,
     })
 }
 
@@ -192,6 +226,11 @@ pub(crate) fn apply_tui_config_patch(
         .as_deref()
         .map(normalize_tui_keymap)
         .transpose()?;
+    let editor = patch
+        .editor
+        .as_deref()
+        .map(normalize_tui_editor)
+        .transpose()?;
 
     if theme.is_none()
         && default_mode.is_none()
@@ -199,6 +238,8 @@ pub(crate) fn apply_tui_config_patch(
         && patch.osc66_heading_scale.is_none()
         && language.is_none()
         && keymap.is_none()
+        && patch.mouse.is_none()
+        && editor.is_none()
     {
         return Ok(());
     }
@@ -237,6 +278,12 @@ pub(crate) fn apply_tui_config_patch(
     }
     if let Some(keymap) = keymap {
         set_value(table, "keymap", Value::from(keymap));
+    }
+    if let Some(mouse) = patch.mouse {
+        set_value(table, "mouse", Value::from(mouse));
+    }
+    if let Some(editor) = editor {
+        set_value(table, "editor", Value::from(editor));
     }
     Ok(())
 }
@@ -590,6 +637,8 @@ bad = 123
                 osc66_heading_scale: Some(false),
                 language: Some("zh-CN".into()),
                 keymap: Some("vim".into()),
+                mouse: Some(false),
+                editor: Some("nvim -u NONE".into()),
             })
             .unwrap();
         assert_eq!(saved.theme.as_deref(), Some("gruvbox_dark_medium"));
@@ -598,6 +647,8 @@ bad = 123
         assert_eq!(saved.osc66_heading_scale, Some(false));
         assert_eq!(saved.language.as_deref(), Some("zh"));
         assert_eq!(saved.keymap.as_deref(), Some("vim"));
+        assert_eq!(saved.mouse, Some(false));
+        assert_eq!(saved.editor.as_deref(), Some("nvim -u NONE"));
         assert_eq!(saved.osc66_heading_scale, Some(false));
 
         let updated = fs::read_to_string(store.directories.config.join("config.toml")).unwrap();
@@ -912,5 +963,65 @@ api_key = "sk-api-leak"
         assert_eq!(normalize_tui_theme_stem("a/b"), None);
         assert_eq!(normalize_tui_theme_stem(".."), None);
         assert_eq!(normalize_tui_theme_stem("."), None);
+    }
+
+    #[test]
+    fn tui_mouse_and_editor_validate_and_preserve_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "# keep top\n[tui]\n# keep inner\nunknown_flag = 1\nmouse = false\neditor = \"  hx  \"\n",
+        )
+        .unwrap();
+        let cfg = read_tui_config_from_config(tmp.path()).unwrap();
+        assert_eq!(cfg.mouse, Some(false));
+        assert_eq!(cfg.editor.as_deref(), Some("hx"));
+
+        fs::write(&cfg_path, "[tui]\nmouse = \"nope\"\n").unwrap();
+        assert_eq!(
+            read_tui_config_from_config(tmp.path())
+                .unwrap_err()
+                .to_string(),
+            "config.tui_mouse_invalid"
+        );
+        fs::write(&cfg_path, "[tui]\neditor = \"vim\\nevil\"\n").unwrap();
+        assert_eq!(
+            read_tui_config_from_config(tmp.path())
+                .unwrap_err()
+                .to_string(),
+            "config.tui_editor_invalid"
+        );
+
+        fs::write(
+            &cfg_path,
+            "font_size = 15.0\ndefault_view = \"reading\"\n# keep top\n[tui]\n# keep inner\nunknown_flag = 1\nmouse = true\n",
+        )
+        .unwrap();
+        let store = Store::open(Directories {
+            config: tmp.path().to_path_buf(),
+            cache: tmp.path().join("cache"),
+            data: tmp.path().join("data"),
+        })
+        .unwrap();
+        let saved = store
+            .save_tui_config(&TuiConfigPatch {
+                mouse: Some(false),
+                editor: Some("nvim".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.mouse, Some(false));
+        assert_eq!(saved.editor.as_deref(), Some("nvim"));
+        let text = fs::read_to_string(&cfg_path).unwrap();
+        for needle in [
+            "# keep top",
+            "# keep inner",
+            "unknown_flag = 1",
+            "mouse = false",
+            "editor = \"nvim\"",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
     }
 }

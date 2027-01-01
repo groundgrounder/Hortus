@@ -326,7 +326,7 @@ impl SearchIndex {
             if cancelled.is_some_and(|token| token.load(AtomicOrdering::Acquire)) {
                 return None;
             }
-            let (count, matches) = match &pattern {
+            let (mut count, matches) = match &pattern {
                 CompiledPattern::Ascii {
                     bytes,
                     first_lower,
@@ -377,6 +377,9 @@ impl SearchIndex {
                     )?
                 }
             };
+            if count == 0 && folded_contains_pattern(&note.path_folded.chars, &pattern) {
+                count = 1;
+            }
             if count > 0 {
                 results.push(FullTextResult {
                     path: path.clone(),
@@ -390,6 +393,29 @@ impl SearchIndex {
             }
         }
         Some(results)
+    }
+}
+
+fn folded_contains_pattern(haystack: &[char], pattern: &CompiledPattern) -> bool {
+    match pattern {
+        CompiledPattern::Ascii { bytes, .. } => {
+            if bytes.is_empty() || haystack.len() < bytes.len() {
+                return false;
+            }
+            haystack.windows(bytes.len()).any(|win| {
+                win.iter()
+                    .zip(bytes.iter())
+                    .all(|(&h, &b)| h == (b as char))
+            })
+        }
+        CompiledPattern::Unicode { chars, .. } => {
+            if chars.is_empty() || haystack.len() < chars.len() {
+                return false;
+            }
+            haystack
+                .windows(chars.len())
+                .any(|win| win == chars.as_slice())
+        }
     }
 }
 
@@ -980,5 +1006,23 @@ mod tests {
         let results = index.quick_open("中文", 10);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "Real Title");
+    }
+
+    #[test]
+    fn full_text_search_matches_file_name_and_relative_path() {
+        let mut index = SearchIndex::new();
+        index.upsert(
+            "nested/zzzfindme.md",
+            "# Title\n\nCompletely unrelated body.\n",
+        );
+        let hits = index.search("zzzfindme", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "nested/zzzfindme.md");
+        assert_eq!(hits[0].count, 1);
+        assert!(hits[0].matches.is_empty());
+
+        let path_hits = index.search("NESTED/ZZZ", 5);
+        assert_eq!(path_hits.len(), 1);
+        assert_eq!(path_hits[0].path, "nested/zzzfindme.md");
     }
 }
