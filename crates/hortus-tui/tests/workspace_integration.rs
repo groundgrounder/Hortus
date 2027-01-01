@@ -421,7 +421,7 @@ fn session_snapshot_tracks_changes_outside_vault_and_restores_atomically() {
     let beta_path = vault.join("beta.md");
     let baseline = fs::read_to_string(&beta_path).unwrap();
 
-    let ws = Workspace::open(
+    let mut ws = Workspace::open(
         &vault,
         OpenOptions {
             mode: Some(Mode::Edit),
@@ -441,6 +441,9 @@ fn session_snapshot_tracks_changes_outside_vault_and_restores_atomically() {
         vault_entries.iter().all(|n| !n.starts_with('.')),
         "{vault_entries:?}"
     );
+    // Interactive open stays Idle with no eager snapshot; start tracking explicitly.
+    assert!(ws.history_session_id.is_none());
+    common::wait_for_snapshot_ready(&mut ws);
     assert!(dirs.data.join("agent-sessions").is_dir());
 
     let mut h = WsHarness::new(ws, 140, 40);
@@ -457,6 +460,7 @@ fn session_snapshot_tracks_changes_outside_vault_and_restores_atomically() {
     assert!(!h.ws.search_index.search("RESTORE_ME_TOKEN", 1).is_empty());
 
     h.ws.select_right_tab(RightTab::Changes, 140);
+    common::wait_for_changes_ready(&mut h.ws);
     h.frame();
     assert_no_box(&h);
     assert_eq!(h.ws.changes.len(), 1);
@@ -466,6 +470,7 @@ fn session_snapshot_tracks_changes_outside_vault_and_restores_atomically() {
 
     // Restore from Changes rail; disk, open tab, search index, and changes list all sync.
     h.press(KeyCode::Enter, KeyModifiers::empty());
+    common::wait_for_changes_ready(&mut h.ws);
     h.frame();
     assert_eq!(fs::read_to_string(&beta_path).unwrap(), baseline);
     assert_eq!(h.ws.active_session().text().as_ref(), baseline);
@@ -1111,6 +1116,7 @@ fn restore_rename_remaps_open_tab_and_refreshes_folder_indexes() {
     )
     .unwrap();
     let mut ws = ws;
+    common::wait_for_snapshot_ready(&mut ws);
     fs::rename(vault.join("beta.md"), vault.join("renamed.md")).unwrap();
     ws.refresh_changes();
     let idx = ws
@@ -1179,6 +1185,7 @@ fn restore_delete_reloads_open_tab_and_folder_listing() {
     )
     .unwrap();
     let mut ws = ws;
+    common::wait_for_snapshot_ready(&mut ws);
     ws.open_note_tab("beta.md", None).unwrap();
     fs::remove_file(vault.join("beta.md")).unwrap();
     ws.refresh_changes();
@@ -1222,6 +1229,7 @@ fn restore_added_closes_unique_tab_and_selects_remaining_or_empty_placeholder() 
     )
     .unwrap();
     let mut ws = ws;
+    common::wait_for_snapshot_ready(&mut ws);
     let extra_text = "# Extra\n\nextra_only_token\n";
     fs::write(vault.join("extra.md"), extra_text).unwrap();
     ws.refresh_changes();
@@ -1271,6 +1279,7 @@ fn restore_added_closes_unique_tab_and_selects_remaining_or_empty_placeholder() 
     )
     .unwrap();
     let mut ws = ws;
+    common::wait_for_snapshot_ready(&mut ws);
     assert_eq!(ws.tabs.len(), 1);
     assert!(ws.active_session().open_path.is_none());
     fs::write(vault.join("only.md"), "# Only\n\nonly_token\n").unwrap();

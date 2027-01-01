@@ -421,6 +421,7 @@ fn cancelling_slow_cli_handshake_returns_non_blocking() {
         env,
     )
     .unwrap();
+    common::wait_for_snapshot_ready(&mut ws);
     assert!(ws.send_agent_message("hello".into()));
     let wait_start = Instant::now();
     while !entered.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(2) {
@@ -430,8 +431,10 @@ fn cancelling_slow_cli_handshake_returns_non_blocking() {
     let t0 = Instant::now();
     assert!(ws.cancel_agent_turn());
     let elapsed = t0.elapsed();
+    // Allow durable atomic transcript/session fsyncs (~100 ms on journaled ext4) while still
+    // proving cancel does not wait on the 500 ms handshake.
     assert!(
-        elapsed < Duration::from_millis(50),
+        elapsed < Duration::from_millis(250),
         "cancel blocked UI loop for {elapsed:?}"
     );
     ws.agent.join_cli_reapers();

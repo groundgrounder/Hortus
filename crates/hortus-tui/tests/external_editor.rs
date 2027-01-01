@@ -157,6 +157,7 @@ fn suspend_run_and_resume_emits_sequences_reloads_indexes_and_handles_nonzero_ex
         env,
     )
     .unwrap();
+    common::wait_for_snapshot_ready(&mut ws);
     ws.active_session_mut().set_cursor_1based(3, 2);
     ws.active_session_mut().insert_text("!");
     ws.save_active_tab().unwrap();
@@ -260,6 +261,8 @@ fn suspend_run_and_resume_emits_sequences_reloads_indexes_and_handles_nonzero_ex
     ws.update_search_hits();
     assert_eq!(ws.search_hits.len(), 1);
     assert_eq!(ws.outline_items()[0].title, "New Title");
+    common::wait_for_changes_ready(&mut ws);
+    ws.refresh_changes();
     assert!(!ws.changes.is_empty());
 
     // Non-zero child exit still resumes cleanly and surfaces error toast.

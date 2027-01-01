@@ -168,6 +168,7 @@ fn selectable_lists_scroll_search_backlinks_and_changes_into_viewport() {
         true,
         Lang::Zh,
     );
+    common::wait_for_snapshot_ready(&mut ws);
     // Modify all 10 notes so Changes rail exceeds a short viewport height.
     for i in 1..=10 {
         let p = vault.join(format!("note_{i:02}.md"));
@@ -228,7 +229,7 @@ fn dirty_restore_and_quit_confirm_invalidate_after_further_edits() {
     let note = vault.join("alpha.md");
     fs::write(&note, "# Alpha\n\nbase\n").unwrap();
     let dirs = test_dirs(&tmp);
-    let ws = open_ws(
+    let mut ws = open_ws(
         &vault,
         dirs,
         Arc::new(InMemoryApiSecretStore::new()),
@@ -236,6 +237,7 @@ fn dirty_restore_and_quit_confirm_invalidate_after_further_edits() {
         true,
         Lang::Zh,
     );
+    common::wait_for_snapshot_ready(&mut ws);
     fs::write(&note, "# Alpha\n\ndisk_change\n").unwrap();
     let mut h = WorkspaceHarness::new(ws, 120, 30);
     h.ws.refresh_changes();
@@ -311,6 +313,7 @@ fn rollback_rejects_tmpdir_and_cache_inside_vault_without_leftovers() {
             true,
             Lang::Zh,
         );
+        common::wait_for_snapshot_ready(&mut ws);
         ws.cache_dir = Some(inside_cache);
         fs::write(&note, "# Alpha\n\nv2\n").unwrap();
         ws.refresh_changes();
@@ -613,7 +616,7 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     let s1 = "sk-redact-path-1-finished";
     let (p1, srv1) = spawn_sse_server(sse_for(s1));
     let (t1, mut ws1) = setup_ws(s1, p1);
-    let sid1 = ws1.history_session_id.clone().unwrap();
+    let sid1 = common::wait_for_snapshot_ready(&mut ws1);
     let store1 = hortus_history::HistoryStore::new(test_dirs(&t1).data);
     assert!(ws1.send_agent_message("path 1".into()));
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -632,7 +635,7 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     let s2 = "sk-redact-path-2-switch";
     let (p2, srv2) = spawn_sse_server(sse_for(s2));
     let (t2, mut ws2) = setup_ws(s2, p2);
-    let sid2 = ws2.history_session_id.clone().unwrap();
+    let sid2 = common::wait_for_snapshot_ready(&mut ws2);
     let store2 = hortus_history::HistoryStore::new(test_dirs(&t2).data);
     assert!(ws2.send_agent_message("path 2".into()));
     ws2.agent
@@ -657,7 +660,7 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     let s3 = "sk-redact-path-3-error";
     let (p3, srv3) = spawn_error_server(s3.into());
     let (t3, mut ws3) = setup_ws(s3, p3);
-    let sid3 = ws3.history_session_id.clone().unwrap();
+    let sid3 = common::wait_for_snapshot_ready(&mut ws3);
     let store3 = hortus_history::HistoryStore::new(test_dirs(&t3).data);
     assert!(ws3.send_agent_message("path 3".into()));
     ws3.agent
@@ -679,7 +682,7 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     let s4 = "sk-redact-path-4-drop";
     let (p4, srv4) = spawn_sse_server(sse_for(s4));
     let (t4, mut ws4) = setup_ws(s4, p4);
-    let sid4 = ws4.history_session_id.clone().unwrap();
+    let sid4 = common::wait_for_snapshot_ready(&mut ws4);
     let store4 = hortus_history::HistoryStore::new(test_dirs(&t4).data);
     assert!(ws4.send_agent_message("path 4".into()));
     ws4.agent

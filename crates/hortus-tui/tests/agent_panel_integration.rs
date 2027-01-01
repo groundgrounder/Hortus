@@ -370,7 +370,12 @@ fn api_loopback_stream_approval_history_lifecycle_transcript_and_restore() {
         env,
     )
     .unwrap();
-    let sid = ws.history_session_id.clone().expect("baseline snapshot id");
+    let mut ws = ws;
+    assert!(
+        ws.history_session_id.is_none(),
+        "open must not eagerly snapshot"
+    );
+    let sid = common::wait_for_snapshot_ready(&mut ws);
     let mut h = Harness::new(ws, 140, 40);
     let _ = h.frame();
     h.key(KeyCode::Char('7'), KeyModifiers::NONE);
@@ -451,6 +456,7 @@ fn api_loopback_stream_approval_history_lifecycle_transcript_and_restore() {
             .contains("Updated by Agent.")
     );
     assert!(h.ws.active_session().text().contains("Updated by Agent."));
+    h.ws.refresh_changes();
     assert!(!h.ws.changes.is_empty());
 
     // Turn 2: deny write_note with `n` and confirm disk unchanged.
@@ -834,7 +840,7 @@ env_unset = ["HORTUS_DROP_ME"]
         true,
     )
     .with_cli_runtime_factory(factory);
-    let ws = Workspace::open(
+    let mut ws = Workspace::open(
         &vault,
         OpenOptions {
             mode: Some(Mode::Read),
@@ -845,7 +851,7 @@ env_unset = ["HORTUS_DROP_ME"]
         env,
     )
     .unwrap();
-    let sid = ws.history_session_id.clone().unwrap();
+    let sid = common::wait_for_snapshot_ready(&mut ws);
     let mut h = Harness::new(ws, 140, 40);
     let _ = h.frame();
     h.key(KeyCode::Char('7'), KeyModifiers::NONE);
@@ -994,6 +1000,7 @@ fn restore_renamed_deduplicates_when_both_old_and_new_tabs_open() {
         env,
     )
     .unwrap();
+    common::wait_for_snapshot_ready(&mut ws);
     // Open alpha.md first, then rename alpha.md -> renamed.md and open renamed.md too.
     ws.open_note_tab("alpha.md", None).unwrap();
     fs::rename(vault.join("alpha.md"), vault.join("renamed.md")).unwrap();

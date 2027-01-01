@@ -32,6 +32,33 @@ pub fn test_dirs(tmp: &tempfile::TempDir) -> Directories {
     }
 }
 
+pub fn wait_for_snapshot_ready(ws: &mut Workspace) -> String {
+    if ws.history_session_id.is_none() {
+        assert!(
+            ws.start_history_tracking(),
+            "failed to start async snapshot: {:?} ({:?})",
+            ws.toast,
+            ws.history_note
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.history_snapshot_pending() && std::time::Instant::now() < deadline {
+        ws.poll_history_events();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    ws.history_session_id
+        .clone()
+        .expect("async snapshot must produce history_session_id")
+}
+
+pub fn wait_for_changes_ready(ws: &mut Workspace) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.changes_refresh_pending() && std::time::Instant::now() < deadline {
+        ws.poll_history_events();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 pub fn open_ws_options(mode: Option<Mode>, proto_arg: ProtoArg, lang: Lang) -> OpenOptions {
     OpenOptions {
         mode,

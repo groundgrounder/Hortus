@@ -175,6 +175,7 @@ fn cli_permission_switch_in_and_out_of_readonly_closes_backend_and_restarts() {
         env,
     )
     .unwrap();
+    common::wait_for_snapshot_ready(&mut ws);
 
     ws.set_agent_permission_mode(PermissionMode::AutoApprove);
     assert!(ws.send_agent_message("first".into()));

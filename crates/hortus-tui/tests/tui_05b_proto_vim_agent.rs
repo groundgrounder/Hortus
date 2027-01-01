@@ -667,6 +667,7 @@ fn agent_async_cli_cancel_close_settings_secret_redaction_and_empty_session_clea
     ws.agent.profiles = vec![ConfiguredProfile::Cli(profile)];
     ws.agent.selected_profile_id = "slow-cli".into();
     ws.agent.draft.set("hello");
+    common::wait_for_snapshot_ready(&mut ws);
     let t0 = Instant::now();
     ws.select_right_tab(RightTab::Agent, 100);
     ws.send_agent_message("hello".into());
@@ -759,12 +760,14 @@ fn agent_async_cli_cancel_close_settings_secret_redaction_and_empty_session_clea
         Arc::new(LiveApiConnectionTester),
         true,
     );
-    let ws2 = Workspace::open(
+    let mut ws2 = Workspace::open(
         &clean_vault,
         open_ws_options(Some(Mode::Read), ProtoArg::Ascii, Lang::En),
         env2,
     )
     .unwrap();
+    assert!(ws2.history_session_id.is_none());
+    common::wait_for_snapshot_ready(&mut ws2);
     assert!(ws2.history_session_id.is_some());
     drop(ws2);
     let sessions_dir = clean_dirs.data.join("agent-sessions");

@@ -1128,3 +1128,241 @@ sys.stdout.buffer.write(after_paste)
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn tui_pty_sigterm_and_sighup_restore_terminal_and_leak_zero_sessions() {
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("cache");
+    let vault = tmp.path().join("notes");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("note.md"), "# Signal Test\n\nbody\n").unwrap();
+
+    for (sig_name, sig_num) in [("SIGTERM", 15), ("SIGHUP", 1)] {
+        let script = format!(
+            r#"
+import os, pty, select, signal, struct, sys, termios, time, fcntl
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    os.dup2(slave, 0); os.dup2(slave, 1); os.dup2(slave, 2)
+    os.close(master); os.close(slave)
+    os.execv({bin:?}, [{bin:?}, "tui", {vault:?}, "--proto", "ascii", "--lang", "en"])
+chunks = []
+deadline = time.monotonic() + 6.0
+sent = False
+raw_seen = False
+rc = None
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    joined = b"".join(chunks)
+    if not sent and b"note.md" in joined:
+        attrs = termios.tcgetattr(slave)
+        raw_seen = not (attrs[3] & termios.ICANON) and not (attrs[3] & termios.ECHO)
+        os.kill(pid, {sig_num})
+        sent = True
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        rc = os.waitstatus_to_exitcode(st)
+        break
+else:
+    os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0); rc = -9
+if rc is None:
+    _, st = os.waitpid(pid, 0)
+    rc = os.waitstatus_to_exitcode(st)
+# Drain any trailing teardown bytes written before exit.
+while True:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if not r:
+        break
+    try:
+        data = os.read(master, 65536)
+    except OSError:
+        break
+    if not data:
+        break
+    chunks.append(data)
+after = termios.tcgetattr(slave)
+icanon_restored = bool(after[3] & termios.ICANON)
+echo_restored = bool(after[3] & termios.ECHO)
+os.close(master); os.close(slave)
+sys.stdout.buffer.write(f"{{rc}}|{{int(raw_seen)}}|{{int(icanon_restored)}}|{{int(echo_restored)}}\n".encode())
+sys.stdout.buffer.write(b"".join(chunks))
+"#,
+            vault = vault.to_str().unwrap(),
+        );
+        let out = Command::new("python3")
+            .args(["-c", &script])
+            .env("HORTUS_CONFIG_DIR", &cfg_dir)
+            .env("HORTUS_DATA_DIR", &data_dir)
+            .env("HORTUS_CACHE_DIR", &cache_dir)
+            .env("TERM", "xterm-256color")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{sig_name} helper failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let nl = out.stdout.iter().position(|&b| b == b'\n').unwrap();
+        let header = String::from_utf8_lossy(&out.stdout[..nl]);
+        let parts: Vec<&str> = header.split('|').collect();
+        assert_eq!(parts[0], "0", "{sig_name} exit header={header}");
+        assert_eq!(parts[1], "1", "{sig_name} never entered raw mode");
+        assert_eq!(parts[2], "1", "{sig_name} failed to restore ICANON");
+        assert_eq!(parts[3], "1", "{sig_name} failed to restore ECHO");
+        let stream = &out.stdout[nl + 1..];
+        for seq in [
+            b"\x1b[?1049l".as_slice(),
+            b"\x1b[?1006l\x1b[?1000l".as_slice(),
+            b"\x1b[<1u".as_slice(),
+            b"\x1b[?25h".as_slice(),
+        ] {
+            assert!(
+                stream.windows(seq.len()).any(|w| w == seq),
+                "{sig_name} output missing restore sequence {seq:?}"
+            );
+        }
+        let sessions_dir = data_dir.join("agent-sessions");
+        let count = if sessions_dir.is_dir() {
+            fs::read_dir(&sessions_dir).unwrap().count()
+        } else {
+            0
+        };
+        assert_eq!(count, 0, "{sig_name} leaked {count} snapshot session(s)");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_pty_mountpoint_root_cross_volume_save_cleans_up_temp_dir() {
+    let bin = env!("CARGO_BIN_EXE_hortus");
+    let probe = Command::new("unshare").args(["-r", "-m", "true"]).status();
+    if !matches!(probe, Ok(st) if st.success()) {
+        eprintln!("skipping mountpoint-root cross-volume test: unshare -r -m unavailable");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("cache");
+    let mount_root = tmp.path().join("mnt_vault");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&mount_root).unwrap();
+
+    let inner_py = format!(
+        r#"
+import os, pty, select, struct, sys, termios, time, fcntl
+note = os.path.join({mnt:?}, "note.md")
+with open(note, "w") as f:
+    f.write("base\n")
+assert os.stat({mnt:?}).st_dev != os.stat({cache:?}).st_dev
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    os.dup2(slave, 0); os.dup2(slave, 1); os.dup2(slave, 2)
+    os.close(master); os.close(slave)
+    os.execv({bin:?}, [{bin:?}, "tui", {mnt:?}, "--mode", "edit", "--proto", "ascii", "--lang", "en"])
+os.close(slave)
+chunks = []
+stage = 0
+stage_at = 0.0
+deadline = time.monotonic() + 8.0
+rc = None
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    joined = b"".join(chunks)
+    if stage == 0 and b"note.md" in joined:
+        os.write(master, b"X")
+        stage = 1
+        stage_at = time.monotonic()
+    elif stage == 1 and time.monotonic() - stage_at > 0.2:
+        os.write(master, b"\x13")
+        stage = 2
+        stage_at = time.monotonic()
+    elif stage == 2 and (b"Saved" in joined or time.monotonic() - stage_at > 1.0):
+        os.write(master, b"\x11")
+        stage = 3
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        rc = os.waitstatus_to_exitcode(st)
+        break
+else:
+    os.kill(pid, 9); os.waitpid(pid, 0); rc = -9
+if rc is None:
+    _, st = os.waitpid(pid, 0)
+    rc = os.waitstatus_to_exitcode(st)
+os.close(master)
+content = open(note).read()
+leftover = os.path.exists(os.path.join({mnt:?}, ".hortus-tmp-save"))
+print(f"{{rc}}|{{int(leftover)}}|{{content!r}}")
+"#,
+        mnt = mount_root.to_str().unwrap(),
+        cache = cache_dir.to_str().unwrap(),
+    );
+    let out = Command::new("unshare")
+        .args([
+            "-r",
+            "-m",
+            "sh",
+            "-c",
+            &format!(
+                "mount -t tmpfs tmpfs '{}' && exec python3 -c {}",
+                mount_root.display(),
+                shell_quote(&inner_py)
+            ),
+        ])
+        .env("HORTUS_CONFIG_DIR", &cfg_dir)
+        .env("HORTUS_DATA_DIR", &data_dir)
+        .env("HORTUS_CACHE_DIR", &cache_dir)
+        .env("TMPDIR", &cache_dir)
+        .env("TERM", "xterm-256color")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "unshare test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = String::from_utf8_lossy(&out.stdout);
+    let line = line.trim();
+    assert!(
+        line.starts_with("0|0|") && line.contains("X"),
+        "unexpected mountpoint save result: {line}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}

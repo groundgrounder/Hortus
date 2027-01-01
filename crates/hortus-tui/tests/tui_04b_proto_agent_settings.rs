@@ -558,6 +558,7 @@ fn saving_agent_url_and_saving_or_deleting_api_key_close_the_active_backend() {
         spawn_sse_server(vec![reply("New endpoint"), reply("New key turn")]);
     let tmp = tempfile::tempdir().unwrap();
     let (mut h, secrets) = open_local_api_agent(&tmp, &old_url);
+    common::wait_for_snapshot_ready(&mut h.ws);
 
     for (response, field, value, feedback) in [
         (
@@ -666,7 +667,7 @@ fn agent_readonly_auto_deny_chunked_secret_redaction_and_bare_keys() {
     let secrets = Arc::new(InMemoryApiSecretStore::new());
     secrets.save_key("local", secret).unwrap();
     let cancelled = Arc::new(Mutex::new(false));
-    let ws = open_ws_with_dirs(
+    let mut ws = open_ws_with_dirs(
         &vault,
         dirs.clone(),
         secrets,
@@ -676,7 +677,7 @@ fn agent_readonly_auto_deny_chunked_secret_redaction_and_bare_keys() {
         ProtoArg::Ascii,
         Lang::En,
     );
-    let sid = ws.history_session_id.clone().unwrap();
+    let sid = common::wait_for_snapshot_ready(&mut ws);
     let mut h = WorkspaceHarness::new(ws, 120, 36);
     h.frame();
     h.press(KeyCode::Char('7'), KeyModifiers::NONE);

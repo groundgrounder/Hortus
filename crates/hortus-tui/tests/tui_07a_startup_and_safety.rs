@@ -359,19 +359,33 @@ fn non_existent_file_opens_unsaved_standalone_buffer_and_rejects_invalid_paths()
         fs::create_dir_all(&outside).unwrap();
         let sym_dir = tmp.path().join("sym_dir");
         std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
-        assert!(
-            Workspace::open_with_cli_options(
-                &sym_dir.join("escape.md"),
-                CliOpenOptions {
-                    mode: None,
-                    proto_arg: Some(ProtoArg::Ascii),
-                    theme: None,
-                    lang: None,
-                    keymap: None,
-                },
-                make_env(&tmp),
+        // New standalone files under a symlink parent directory are allowed and canonicalized.
+        let mut sym_parent_ws = Workspace::open_with_cli_options(
+            &sym_dir.join("escape.md"),
+            CliOpenOptions {
+                mode: None,
+                proto_arg: Some(ProtoArg::Ascii),
+                theme: None,
+                lang: None,
+                keymap: None,
+            },
+            make_env(&tmp),
+        )
+        .unwrap();
+        assert_eq!(
+            sym_parent_ws.active_session().standalone_path(),
+            Some(
+                fs::canonicalize(&outside)
+                    .unwrap()
+                    .join("escape.md")
+                    .as_path()
             )
-            .is_err()
+        );
+        sym_parent_ws.active_session_mut().insert_text("ok\n");
+        sym_parent_ws.save_active_tab().unwrap();
+        assert_eq!(
+            fs::read_to_string(outside.join("escape.md")).unwrap(),
+            "ok\n"
         );
         let dangling = tmp.path().join("dangling.md");
         std::os::unix::fs::symlink(outside.join("nope.md"), &dangling).unwrap();

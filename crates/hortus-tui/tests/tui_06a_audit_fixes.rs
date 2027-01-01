@@ -639,6 +639,7 @@ fn cli_permission_switch_during_handshake_renegotiates_before_first_turn() {
             env,
         )
         .unwrap();
+        common::wait_for_snapshot_ready(&mut ws);
 
         ws.set_agent_permission_mode(initial);
         assert!(ws.send_agent_message("hello".into()));
@@ -703,6 +704,7 @@ fn slow_cli_handshake_cancel_and_drop_terminate_subprocess() {
         env,
     )
     .unwrap();
+    common::wait_for_snapshot_ready(&mut ws);
     assert!(ws.send_agent_message("slow start".into()));
     let deadline = Instant::now() + Duration::from_secs(3);
     while !marker_started.exists() && Instant::now() < deadline {
@@ -756,6 +758,7 @@ fn same_profile_id_hot_reload_and_cross_profile_secret_redaction() {
         env,
     )
     .unwrap();
+    common::wait_for_snapshot_ready(&mut ws);
 
     assert!(ws.send_agent_message(format!("leak {secret_a}")));
     poll_until(&mut ws, "turn 1 finishes", |w| {
@@ -1043,9 +1046,13 @@ fn ready_history_snapshot_ownership_preserves_external_and_cleans_own_empty() {
         env_own,
     )
     .unwrap();
-    let own_id = ws_own.history_session_id.clone().unwrap();
+    // Preflight missing-key failure must not create any snapshot session.
+    assert!(ws_own.history_session_id.is_none());
     assert!(!ws_own.send_agent_message("hello".into()));
+    assert!(ws_own.history_session_id.is_none());
     assert!(!ws_own.agent.messages.is_empty());
+    // Manually started unused Ready snapshot created by self is deleted on Drop.
+    let own_id = common::wait_for_snapshot_ready(&mut ws_own);
     drop(ws_own);
     let store2 = HistoryStore::new(&dirs2.data);
     assert!(store2.record(&own_id).is_err());
