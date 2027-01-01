@@ -74,6 +74,7 @@ pub struct AgentWindowConfig<'a> {
     pub width: i32,
     pub height: i32,
     pub activate_agent_tool: bool,
+    pub auto_preconnect: bool,
     pub factory: Option<Arc<dyn RuntimeFactory>>,
     pub login_proxy_env: BTreeMap<String, String>,
 }
@@ -95,6 +96,7 @@ impl<'a> AgentWindowConfig<'a> {
             width: 1360,
             height: 920,
             activate_agent_tool: false,
+            auto_preconnect: false,
             factory: None,
             login_proxy_env: BTreeMap::new(),
         }
@@ -125,6 +127,10 @@ pub fn open_agent_test_window(
         },
         Some(services),
     );
+    win.inner
+        .panels()
+        .agent_panel
+        .set_auto_preconnect_enabled_for_test(cfg.auto_preconnect);
     if let Some(factory) = cfg.factory {
         win.inner.panels().agent_panel.set_runtime_factory(factory);
     }

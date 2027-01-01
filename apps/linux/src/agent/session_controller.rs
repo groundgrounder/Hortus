@@ -109,6 +109,9 @@ pub enum SessionStartMode {
         title: Option<String>,
         local_id: String,
     },
+    Preconnect {
+        local_id: String,
+    },
     Resume {
         local_id: String,
         external_session_id: String,
@@ -176,6 +179,10 @@ pub enum ControllerEvent {
 
 enum ActorCmd {
     Submit(TurnInput),
+    PromoteAndSubmit {
+        title: Option<String>,
+        input: TurnInput,
+    },
     SetModel(String),
     SetThoughtLevel(String),
     UpdateApiModels(Vec<String>),
@@ -229,6 +236,16 @@ impl ActiveSessionClient {
     pub fn submit(&self, text: String) -> bool {
         self.cmd_tx
             .send(ActorCmd::Submit(TurnInput { text }))
+            .is_ok()
+    }
+
+    /// 将未发言预连会话就地晋升为正式绑定会话并提交首轮消息（零重拍快照、零重启 CLI）。
+    pub fn promote_and_submit(&self, title: Option<String>, text: String) -> bool {
+        self.cmd_tx
+            .send(ActorCmd::PromoteAndSubmit {
+                title,
+                input: TurnInput { text },
+            })
             .is_ok()
     }
 
@@ -461,6 +478,30 @@ pub fn spawn_api_session_actor(
     (client, queue)
 }
 
+/// 清理未发言预连快照：先排空持久化队列，再复核库内改动；
+/// 仅当 review 成功且 `entries.is_empty()` 时彻底删除空快照目录，
+/// 若检测到库内改动或 review 失败则保留快照并标为 `exited` 供改动面板审阅回滚。
+pub(crate) fn cleanup_warm_snapshot(
+    core: &WorkspaceCore,
+    persistence: Option<&AgentPersistenceHandle>,
+    local_id: &str,
+) {
+    if let Some(p) = persistence {
+        p.flush_sync();
+    }
+    let cancel = hortus_ffi::ReviewCancellation::new();
+    let is_clean = core
+        .review_agent_session(local_id.to_owned(), cancel)
+        .is_ok_and(|summary| summary.entries.is_empty());
+    if is_clean {
+        if core.delete_agent_session(local_id.to_owned()).is_err() {
+            let _ = core.mark_agent_session(local_id.to_owned(), "exited".into(), None);
+        }
+    } else {
+        let _ = core.mark_agent_session(local_id.to_owned(), "exited".into(), None);
+    }
+}
+
 fn run_api_session_actor(
     req: &ApiSessionStartRequest,
     cmd_rx: mpsc::Receiver<ActorCmd>,
@@ -486,6 +527,10 @@ fn run_api_session_actor(
 
     let (local_id, initial_messages) = match &req.mode {
         SessionStartMode::Start { local_id, .. } => (local_id.clone(), Vec::new()),
+        SessionStartMode::Preconnect { .. } => {
+            fail(tr(Key::AgentApiErrInvalidConfig).to_string(), false);
+            return;
+        }
         SessionStartMode::Resume {
             local_id,
             load_history,
@@ -738,6 +783,7 @@ fn run_api_session_actor(
                     }
                     continue;
                 }
+                ActorCmd::PromoteAndSubmit { .. } => continue,
                 ActorCmd::Submit(input) => {
                     if let Err(err) =
                         req.core
@@ -885,8 +931,11 @@ fn run_session_actor(
         .unwrap_or_default();
     queue.push(ControllerEvent::Preferences { gen_id, choices });
     let mut replay = false;
+    let mut warm = matches!(req.mode, SessionStartMode::Preconnect { .. });
     let local_id = match &req.mode {
-        SessionStartMode::Start { local_id, .. } => local_id,
+        SessionStartMode::Start { local_id, .. } | SessionStartMode::Preconnect { local_id } => {
+            local_id
+        }
         SessionStartMode::Resume {
             local_id,
             load_history,
@@ -921,28 +970,34 @@ fn run_session_actor(
         req.persistence
             .mark_state(req.core.clone(), id.to_owned(), gen_id, state.into(), code);
     };
-    // 恢复已把本地记录置为 running。握手途中被取消时也必须收尾。
+    // 恢复已把本地记录置为 running；预连接需复核改动并删除空快照。
     // 冷启动的未绑定快照由面板取消或交给新权限重新建链。
-    let cancelled = || {
+    let cancelled = |warm_active: bool| {
         if !is_stopped() {
             return false;
         }
         if let SessionStartMode::Resume { local_id, .. } = &req.mode {
             mark(local_id, "exited", None);
+        } else if warm_active {
+            cleanup_warm_snapshot(&req.core, Some(&req.persistence), local_id);
         }
         true
     };
-    let fail_open = |error, retryable| {
-        if !cancelled() {
-            mark(
-                local_id,
-                if matches!(req.mode, SessionStartMode::Resume { .. }) {
-                    "interrupted"
-                } else {
-                    "failed"
-                },
-                None,
-            );
+    let fail_open = |error, retryable, warm_active: bool| {
+        if !cancelled(warm_active) {
+            if warm_active {
+                cleanup_warm_snapshot(&req.core, Some(&req.persistence), local_id);
+            } else {
+                mark(
+                    local_id,
+                    if matches!(req.mode, SessionStartMode::Resume { .. }) {
+                        "interrupted"
+                    } else {
+                        "failed"
+                    },
+                    None,
+                );
+            }
             fail(error, retryable);
         }
     };
@@ -974,11 +1029,11 @@ fn run_session_actor(
     ) {
         Ok(cfg) => cfg,
         Err(error) => {
-            fail_open(error, false);
+            fail_open(error, false, warm);
             return;
         }
     };
-    if cancelled() {
+    if cancelled(warm) {
         return;
     }
     let runtime = req.runtime_factory.build();
@@ -999,6 +1054,7 @@ fn run_session_actor(
             fail_open(
                 localize_runtime_error(&err),
                 is_retryable_runtime_error(&err),
+                warm,
             );
             return;
         }
@@ -1024,17 +1080,19 @@ fn run_session_actor(
     };
     if is_stopped() {
         let _ = control.close();
-        cancelled();
+        cancelled(warm);
         return;
     }
-    if let Err(err) = bind(
-        local_id,
-        match &req.mode {
-            SessionStartMode::Start { title, .. } => title.clone(),
-            SessionStartMode::Resume { .. } => None,
-        },
-    ) {
-        fail_open(localize_core_error(&err), false);
+    if !warm
+        && let Err(err) = bind(
+            local_id,
+            match &req.mode {
+                SessionStartMode::Start { title, .. } => title.clone(),
+                SessionStartMode::Preconnect { .. } | SessionStartMode::Resume { .. } => None,
+            },
+        )
+    {
+        fail_open(localize_core_error(&err), false, warm);
         let _ = control.close();
         return;
     }
@@ -1048,10 +1106,11 @@ fn run_session_actor(
     emit(AgentEvent::ControlsUpdated(control.controls()));
     let active_id = local_id.clone();
     let finished = AtomicBool::new(false);
+    let warm_flag = AtomicBool::new(warm);
     // 事件接收与同步 RPC 分离。即使控件请求尚未返回，仍可合流、接收退出或中断 RPC。
     thread::scope(|scope| {
         let reader = scope.spawn(|| {
-            let outcome = receive_events(events, &control, stop_flag, emit);
+            let outcome = receive_events(events, &control, stop_flag, &warm_flag, emit);
             finished.store(true, Ordering::Release);
             control.request_close();
             outcome
@@ -1063,6 +1122,26 @@ fn run_session_actor(
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             let (kind, result) = match cmd {
+                ActorCmd::PromoteAndSubmit { title, input } => {
+                    if warm {
+                        if let Err(err) = bind(local_id, title) {
+                            fail(localize_core_error(&err), false);
+                            break;
+                        }
+                        warm = false;
+                        warm_flag.store(false, Ordering::Release);
+                    } else if let Err(err) =
+                        req.core
+                            .mark_agent_session(active_id.clone(), "running".into(), None)
+                    {
+                        fail(localize_core_error(&err.to_string()), false);
+                        break;
+                    }
+                    if is_stopped() {
+                        break;
+                    }
+                    (CommandKind::Submit, control.submit(input).map(|_| ()))
+                }
                 ActorCmd::Submit(input) => {
                     // 续发前也要验证基线仍在运行，拒绝迟到的终态写入。
                     if let Err(err) =
@@ -1117,7 +1196,11 @@ fn run_session_actor(
         }
         let _ = control.close();
         let outcome = reader.join().unwrap_or_default();
-        mark(&active_id, "exited", outcome.code);
+        if warm {
+            cleanup_warm_snapshot(&req.core, Some(&req.persistence), &active_id);
+        } else {
+            mark(&active_id, "exited", outcome.code);
+        }
         if !is_stopped() {
             emit(AgentEvent::Exited(outcome));
         }
@@ -1128,6 +1211,7 @@ fn receive_events(
     events: mpsc::Receiver<AgentEvent>,
     control: &hortus_agent::SessionControl,
     stop: &AtomicBool,
+    warm: &AtomicBool,
     mut emit: impl FnMut(AgentEvent),
 ) -> ExitOutcome {
     let mut coalescer = DeltaCoalescer::default();
@@ -1145,6 +1229,11 @@ fn receive_events(
             Ok(AgentEvent::ThoughtDelta { turn, item, text }) => {
                 coalescer.push_thought(turn, item, text, now, &mut emit)
             }
+            Ok(AgentEvent::ApprovalRequested(req)) if warm.load(Ordering::Acquire) => {
+                coalescer.flush_all(&mut emit);
+                let _ = control.decide(req.id, ApprovalDecision::Deny);
+            }
+            Ok(AgentEvent::ApprovalResolved { .. }) if warm.load(Ordering::Acquire) => {}
             Ok(AgentEvent::Exited(outcome)) => {
                 coalescer.flush_all(&mut emit);
                 return outcome;

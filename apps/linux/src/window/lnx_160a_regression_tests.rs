@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Linux GTK4 前端架构收敛专项回归测试（隔离 Xvfb + `GtkLogGuard::assert_zero_warnings`）：
-//! 1. 零无快照预连与零回合后静默刷模型（显式刷新仍可用）；
+//! 1. 带快照硬闸门的 CLI 面板可见自动预连接、零孤儿清理、热晋升与零回合后静默刷模型；
 //! 2. 历史恢复跨配置档隔离、`Ready` 缺密钥防死锁恢复、跨窗口禁删活跃 `Ready` 会话；
 //! 3. 凭证/模型缓存对称上限、`HistoryPopover`/`ChangesPanel` 与 `SettingsDialog` 异步代次、
 //!    未保存删档关闭不误删 `api-models.json`、API 失败重试与 `ui_prefs` 重启回填；
@@ -15,7 +15,7 @@ use crate::agent::history_popover::{
     can_delete_history_item_with_live,
 };
 use crate::agent::panel::{AgentPanel, AgentPanelCallbacks, background_work_pending};
-use crate::agent::protocol_bridge::ProcessRuntimeFactory;
+use crate::agent::protocol_bridge::{ProcessRuntimeFactory, RuntimeFactory};
 use crate::agent::session_controller::{PanelSessionPhase, live_agent_session_threads};
 use crate::core::{CliOptions, ColorSchemeChoice, StaticToolKind};
 use crate::editor::completion::LinkCompletion;
@@ -33,16 +33,20 @@ use crate::settings::dialog::{ApiRuntimeFactory, SettingsDialog};
 use crate::window::HortusWindow;
 use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
 use crate::window::l19b_reading_dblclick_tests::scroll_reading_widget_into_middle;
+use crate::window::l29b_agent_controls_resume_tests::{
+    MockSpec, ScriptedRuntimeFactory, make_mock, sample_acp_config_options,
+};
 use crate::window::source_nav::{SourceLink, bind_text_source_links, link_at_point_for_test};
 use gtk4::{gio, glib, prelude::*};
+use hortus_agent::AgentRuntime;
 use hortus_config::{AgentProfile, ApiAgentProfile};
-use hortus_ffi::{ApiAgentRuntimeHandle, CoreError, WorkspaceCore};
+use hortus_ffi::{ApiAgentRuntimeHandle, CoreError, ReviewCancellation, WorkspaceCore};
+use hortus_history::SessionState;
 use libadwaita as adw;
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -237,36 +241,45 @@ fn force_close_window(win: HortusWindow) {
 }
 
 // ============================================================================
-// A1.1 · 安全闸门（零无快照预连）与零回合后静默刷模型
+// A1.1 · 快照硬闸门 CLI 自动预连接、未发言零孤儿清理、热晋升与 API 零回合后静默刷模型
 // ============================================================================
+struct SnapshotOrderRuntimeFactory {
+    inner: Arc<ScriptedRuntimeFactory>,
+    core: Arc<WorkspaceCore>,
+    vault: String,
+    saw_ready_snapshot_before_spawn: Arc<Mutex<Vec<bool>>>,
+}
+
+impl RuntimeFactory for SnapshotOrderRuntimeFactory {
+    fn build(&self) -> AgentRuntime {
+        let ready = self
+            .core
+            .list_agent_sessions_full(Some(self.vault.clone()))
+            .is_ok_and(|list| list.iter().any(|s| s.state == SessionState::Ready));
+        self.saw_ready_snapshot_before_spawn
+            .lock()
+            .unwrap()
+            .push(ready);
+        self.inner.build()
+    }
+}
+
 #[test]
-fn lnx_160a_a1_zero_preconnect_and_zero_silent_models_refresh() {
+fn lnx_160a_a1_snapshot_gated_preconnect_and_zero_silent_models_refresh() {
     run_on_gtk_test_thread(
-        "lnx_160a_a1_zero_preconnect_and_zero_silent_models_refresh",
+        "lnx_160a_a1_snapshot_gated_preconnect_and_zero_silent_models_refresh",
         || {
             let log_guard = GtkLogGuard::install();
             let tmp = tempfile::tempdir().unwrap();
             let (core, vault) = make_core_and_vault(&tmp);
-
-            // 构造计数外部 CLI 脚本：若未提交消息拍快照就被拉起，spawn_log 会记录。
-            let spawn_log = tmp.path().join("cli-spawns.log");
-            let cli_script = tmp.path().join("counting-cli.sh");
-            fs::write(
-                &cli_script,
-                format!(
-                    "#!/bin/sh\necho spawned >> \"{}\"\nexit 0\n",
-                    spawn_log.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&cli_script, fs::Permissions::from_mode(0o755)).unwrap();
+            let data_dir = tmp.path().join("data");
 
             let cli_profiles = vec![
                 AgentProfile {
                     id: "cli-a".into(),
                     name: "CLI Alpha".into(),
-                    command: cli_script.to_string_lossy().into_owned(),
-                    args: vec![],
+                    command: "mock-acp-a".into(),
+                    args: vec!["acp".into()],
                     env: BTreeMap::new(),
                     adapter: Some("acp".into()),
                     ..Default::default()
@@ -274,13 +287,40 @@ fn lnx_160a_a1_zero_preconnect_and_zero_silent_models_refresh() {
                 AgentProfile {
                     id: "cli-b".into(),
                     name: "CLI Beta".into(),
-                    command: cli_script.to_string_lossy().into_owned(),
-                    args: vec![],
+                    command: "mock-acp-b".into(),
+                    args: vec!["acp".into()],
                     env: BTreeMap::new(),
-                    adapter: Some("codex".into()),
+                    adapter: Some("acp".into()),
                     ..Default::default()
                 },
             ];
+
+            let (t1, peer1) = make_mock(MockSpec::Acp {
+                session_id: "pre-acp-1".into(),
+                config_options: sample_acp_config_options(),
+                replay_updates: Vec::new(),
+                fail_init: false,
+            });
+            let (t2, _peer2) = make_mock(MockSpec::Acp {
+                session_id: "pre-acp-2".into(),
+                config_options: sample_acp_config_options(),
+                replay_updates: Vec::new(),
+                fail_init: false,
+            });
+            let (t3, peer3) = make_mock(MockSpec::Acp {
+                session_id: "pre-acp-3".into(),
+                config_options: sample_acp_config_options(),
+                replay_updates: Vec::new(),
+                fail_init: false,
+            });
+            let inner_factory = ScriptedRuntimeFactory::new([t1, t2, t3]);
+            let order_flags = Arc::new(Mutex::new(Vec::new()));
+            let factory = Arc::new(SnapshotOrderRuntimeFactory {
+                inner: inner_factory.clone(),
+                core: core.clone(),
+                vault: vault.clone(),
+                saw_ready_snapshot_before_spawn: order_flags.clone(),
+            });
 
             let secrets = Arc::new(InMemoryApiSecretStore::new());
             secrets.save_key("ds", "sk-lnx-160a-a1").unwrap();
@@ -291,6 +331,7 @@ fn lnx_160a_a1_zero_preconnect_and_zero_silent_models_refresh() {
 
             let panel = AgentPanel::new();
             panel.set_callbacks(noop_panel_callbacks());
+            panel.set_runtime_factory(factory);
             panel.set_api_runtime_factory(api_factory.clone());
             panel.set_api_services(secrets.clone(), cache.clone());
             panel.set_vault_context(
@@ -301,12 +342,12 @@ fn lnx_160a_a1_zero_preconnect_and_zero_silent_models_refresh() {
                 BTreeMap::new(),
             );
             panel.set_all_profiles(
-                cli_profiles,
+                cli_profiles.clone(),
                 vec![api_profile("ds", "DeepSeek", "deepseek-chat", None)],
                 Some("cli-a".into()),
             );
 
-            // 打开面板、切换 CLI 配置档、新建会话：未提交消息拍快照前外部运行时启动次数严格为 0。
+            // ① 未打开面板（panel_visible == false）前：0 次启动 CLI、0 快照。
             pump_ms(120);
             panel.profile_combo().set_selected(1);
             pump_ms(120);
@@ -314,16 +355,97 @@ fn lnx_160a_a1_zero_preconnect_and_zero_silent_models_refresh() {
             pump_ms(120);
             panel.profile_combo().set_selected(0);
             pump_ms(120);
+            assert_eq!(inner_factory.spawn_count(), 0);
             assert!(
-                !spawn_log.exists(),
-                "CLI agent must never spawn before user submits and snapshot succeeds"
+                core.list_agent_sessions_full(Some(vault.clone()))
+                    .unwrap()
+                    .is_empty()
             );
             assert_eq!(panel.phase(), PanelSessionPhase::Idle);
 
-            // 切到 API 档发起首轮对话：完成 TurnFinished(Completed) 后后台静默刷模型次数严格为 0。
+            // ② 面板可见且选 CLI 时：严格先拍快照（ready）再启动 CLI 并拉出模型与思考强度；
+            //    本地记录保持 ready 未绑定态，不污染可恢复历史。
+            panel.set_panel_visible(true);
+            assert!(pump_until(4000, || {
+                panel.phase() == PanelSessionPhase::Ready
+                    && !panel.session_controls().models.is_empty()
+                    && !panel.session_controls().thought_levels.is_empty()
+            }));
+            assert_eq!(inner_factory.spawn_count(), 1);
+            assert_eq!(*order_flags.lock().unwrap(), vec![true]);
+            assert!(panel.warm_preconnect_for_test());
+            assert!(panel.active_local_session_id_for_test().is_none());
+            let details_warm = core
+                .list_agent_sessions_detail(Some(vault.clone()))
+                .unwrap();
+            assert_eq!(details_warm.len(), 1);
+            assert_eq!(details_warm[0].base.state, "ready");
+            assert_eq!(details_warm[0].external_session_id, None);
+
+            // 预连期间收到意外审批请求：立即自动拒绝，不入时间线、不进 AwaitingApproval。
+            peer1.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/request_permission",
+                "id": 77,
+                "params": {
+                    "sessionId": "pre-acp-1",
+                    "toolCall": { "toolCallId": "tc-warm", "title": "Unexpected write" },
+                    "options": [
+                        { "optionId": "allow-once", "kind": "allow_once", "name": "Allow" },
+                        { "optionId": "reject-once", "kind": "reject_once", "name": "Deny" }
+                    ]
+                }
+            }));
+            let denied = peer1.expect_response_id(&json!(77), 3000);
+            assert_eq!(denied["result"]["outcome"]["optionId"], "reject-once");
+            assert_eq!(panel.phase(), PanelSessionPhase::Ready);
+            assert!(panel.approval_cards().is_empty());
+
+            // ④a 暖机未发言期间库内 0 改动切换配置档：自动关闭旧 CLI 并删除空快照目录。
+            panel.profile_combo().set_selected(1);
+            assert!(pump_until(4000, || {
+                inner_factory.spawn_count() == 2
+                    && panel.phase() == PanelSessionPhase::Ready
+                    && panel.warm_preconnect_for_test()
+            }));
+            panel.flush_persistence_for_test();
+            let after_clean_switch = core.list_agent_sessions_full(Some(vault.clone())).unwrap();
+            assert_eq!(
+                after_clean_switch.len(),
+                1,
+                "clean warm snapshot from cli-a must be deleted on profile switch"
+            );
+            assert_eq!(after_clean_switch[0].state, SessionState::Ready);
+
+            // ④b 暖机未发言期间 CLI 偷偷修改库内文件：切到 API 档后保留快照并标为 exited。
+            fs::write(
+                Path::new(&vault).join("Welcome.md"),
+                "# Welcome\n\nModified during preconnect.\n",
+            )
+            .unwrap();
             panel.profile_combo().set_selected(2);
-            pump_ms(80);
+            assert!(pump_until(4000, || {
+                let list = core.list_agent_sessions_full(Some(vault.clone())).unwrap();
+                list.len() == 1 && list[0].state == SessionState::Exited
+            }));
+            let dirty_id = core.list_agent_sessions_full(Some(vault.clone())).unwrap()[0]
+                .id
+                .clone();
+            let dirty_review = core
+                .review_agent_session(dirty_id.clone(), ReviewCancellation::new())
+                .unwrap();
+            assert!(!dirty_review.entries.is_empty());
+            core.delete_agent_session(dirty_id).unwrap();
+            fs::write(
+                Path::new(&vault).join("Welcome.md"),
+                "# Welcome\n\nSeed note.\n",
+            )
+            .unwrap();
+
+            // ⑥ API 配置档：0 后台预连、0 自动拍快照、首轮完成后 0 静默 list_api_models。
+            pump_ms(120);
             assert_eq!(api_factory.build_count(), 0);
+            assert_eq!(inner_factory.spawn_count(), 2);
             assert!(panel.submit_prompt_text("Hello API gate".into()));
             assert!(pump_until(4000, || {
                 panel.phase() == PanelSessionPhase::Ready
@@ -332,7 +454,6 @@ fn lnx_160a_a1_zero_preconnect_and_zero_silent_models_refresh() {
                         .iter()
                         .any(|(text, _)| text.contains("First API reply done."))
             }));
-            // 额外等待足够窗口确认没有任何回合后静默 list_api_models 请求。
             pump_ms(320);
             assert_eq!(
                 api_factory.build_count(),
@@ -356,12 +477,64 @@ fn lnx_160a_a1_zero_preconnect_and_zero_silent_models_refresh() {
             }));
             assert_eq!(api_factory.build_count(), 2);
 
+            // ⑤ 暖机就绪后发首条消息直接复用热进程（总启动增量 = 1，快照数 = 1，完成绑定）。
+            let pre_promote_spawns = inner_factory.spawn_count();
+            panel.new_session();
+            panel.profile_combo().set_selected(0);
+            assert!(pump_until(4000, || {
+                inner_factory.spawn_count() == pre_promote_spawns + 1
+                    && panel.phase() == PanelSessionPhase::Ready
+                    && panel.warm_preconnect_for_test()
+            }));
+            assert!(panel.submit_prompt_text("Promote warm CLI".into()));
+            let p_req = peer3.expect_call("session/prompt");
+            peer3.acp_finish(&p_req, "claude-opus-4-6", 10, 5);
+            assert!(pump_until(4000, || {
+                panel.phase() == PanelSessionPhase::Ready
+                    && panel.active_local_session_id_for_test().is_some()
+                    && !panel.warm_preconnect_for_test()
+            }));
+            assert_eq!(inner_factory.spawn_count(), pre_promote_spawns + 1);
+            panel.flush_persistence_for_test();
+            let promoted_id = panel.active_local_session_id_for_test().unwrap();
+            let promoted_detail = core
+                .list_agent_sessions_detail(Some(vault.clone()))
+                .unwrap()
+                .into_iter()
+                .find(|d| d.base.id == promoted_id)
+                .unwrap();
+            assert_eq!(
+                promoted_detail.external_session_id.as_deref(),
+                Some("pre-acp-3")
+            );
+            assert_eq!(promoted_detail.base.state, "running");
+
+            // ③ 快照失败硬闸门：失败时 0 次启动 CLI 且进入 Failed 后不自动循环重试。
+            panel.set_panel_visible(false);
+            panel.new_session();
+            assert!(pump_until(2500, || !background_work_pending()
+                && live_agent_session_threads() == 0));
+            let spawns_before_fail = inner_factory.spawn_count();
+            let sessions_path = data_dir.join("agent-sessions");
+            if sessions_path.is_dir() {
+                fs::remove_dir_all(&sessions_path).unwrap();
+            }
+            fs::write(&sessions_path, "block-snapshot").unwrap();
+            panel.set_panel_visible(true);
+            assert!(pump_until(3000, || {
+                panel.phase() == PanelSessionPhase::Failed && panel.error_banner_visible()
+            }));
+            pump_ms(320);
+            assert_eq!(inner_factory.spawn_count(), spawns_before_fail);
+            fs::remove_file(&sessions_path).unwrap();
+
             panel.teardown();
             drop(panel);
             assert!(pump_until(2500, || !background_work_pending()
                 && live_agent_session_threads() == 0));
-            log_guard
-                .assert_zero_warnings("lnx_160a_a1_zero_preconnect_and_zero_silent_models_refresh");
+            log_guard.assert_zero_warnings(
+                "lnx_160a_a1_snapshot_gated_preconnect_and_zero_silent_models_refresh",
+            );
         },
     );
 }

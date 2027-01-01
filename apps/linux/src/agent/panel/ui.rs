@@ -653,7 +653,7 @@ impl AgentPanel {
                 if st.suppress_profile_combo {
                     return;
                 }
-                if st.phase.has_active_turn() {
+                if st.is_user_busy() {
                     let idx = st
                         .profiles
                         .iter()
@@ -1051,6 +1051,19 @@ impl AgentPanel {
                 .style_handlers
                 .extend([h_dark, h_hc, h_accent]);
         }
+
+        let weak_map = Rc::downgrade(&panel.inner);
+        panel.inner.root.connect_map(move |_| {
+            if let Some(inner) = weak_map.upgrade() {
+                (AgentPanel { inner }).set_panel_visible(true);
+            }
+        });
+        let weak_unmap = Rc::downgrade(&panel.inner);
+        panel.inner.root.connect_unmap(move |_| {
+            if let Some(inner) = weak_unmap.upgrade() {
+                (AgentPanel { inner }).set_panel_visible(false);
+            }
+        });
 
         panel.sync_controls_ui();
         panel.sync_permission_ui();

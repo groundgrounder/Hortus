@@ -13,7 +13,7 @@ use crate::agent::history_popover::short_session_id;
 use crate::agent::protocol_bridge::{is_structured_profile, parse_profile_adapter};
 use crate::agent::session_controller::{
     ApiSessionStartRequest, CommandKind, ControllerEvent, PanelSessionPhase, SessionStartMode,
-    SessionStartRequest, spawn_api_session_actor, spawn_session_actor,
+    SessionStartRequest, cleanup_warm_snapshot, spawn_api_session_actor, spawn_session_actor,
 };
 use crate::agent::transcript::{
     first_user_title_from_transcript, transcript_from_replayed_entries,
@@ -150,6 +150,7 @@ impl AgentPanel {
         }
         self.load_api_idle_preferences_async();
         self.sync_stack_page();
+        self.preconnect_if_needed();
     }
 
     pub(super) fn reset_readonly_if_standard_acp(&self, profile: Option<&PanelProfile>) {
@@ -174,6 +175,7 @@ impl AgentPanel {
     pub(super) fn profile_changed(&self) {
         self.cancel_api_models_refreshes(None);
         self.persist_active_transcript();
+        self.cancel_snapshot();
         self.detach_client();
         self.clear_error_banner();
         let (bound, selected_profile) = {
@@ -189,7 +191,7 @@ impl AgentPanel {
                 st.needs_resume = false;
                 st.resume_blocked = false;
             }
-            let bound = st.active_local_session_id.is_some();
+            let bound = st.has_bound_session();
             st.phase = if bound {
                 PanelSessionPhase::Exited
             } else {
@@ -226,6 +228,9 @@ impl AgentPanel {
             }));
         }
         self.sync_phase_ui();
+        if !bound {
+            self.preconnect_if_needed();
+        }
     }
 
     pub fn focus_input(&self) {
@@ -369,6 +374,7 @@ impl AgentPanel {
         }
         self.sync_stack_page();
         self.sync_phase_ui();
+        self.preconnect_if_needed();
     }
 
     /// 重命名当前展示的历史会话时同步更新内存中的会话标题。
@@ -439,6 +445,37 @@ impl AgentPanel {
         }
     }
 
+    /// 当面板可见、已打开文件夹且当前选中 CLI 配置档处于空闲未绑定态时，
+    /// 后台自动触发带全库快照硬闸门的预连接；API 配置档与失败/退出态绝不触发。
+    pub fn preconnect_if_needed(&self) {
+        let should_start = {
+            let st = self.inner.state.borrow();
+            if !st.auto_preconnect_enabled
+                || !st.panel_visible
+                || st.core.is_none()
+                || st.vault_root.is_none()
+                || st.phase != PanelSessionPhase::Idle
+                || st.active_client.is_some()
+                || st.snapshot_cancel_flag.is_some()
+                || st.prepared_local_id.is_some()
+                || st.active_local_session_id.is_some()
+                || st.pending_first_turn_draft.is_some()
+                || st.warm_preconnect
+            {
+                false
+            } else {
+                st.selected_profile_id
+                    .as_deref()
+                    .and_then(|id| st.profiles.iter().find(|p| p.id() == id))
+                    .or_else(|| st.profiles.first())
+                    .is_some_and(|p| !p.is_api())
+            }
+        };
+        if should_start {
+            self.begin_snapshot(true);
+        }
+    }
+
     pub fn submit_prompt_text(&self, text: String) -> bool {
         if text.trim().is_empty() {
             return false;
@@ -452,14 +489,57 @@ impl AgentPanel {
             return false;
         }
         let phase = st.phase;
-        let bound = st.active_local_session_id.is_some();
         let ready_live =
             phase == PanelSessionPhase::Ready && st.protocol_ready && st.active_client.is_some();
-        if phase.is_busy() || st.pending_first_turn_draft.is_some() {
+        let warm_in_flight = st.warm_preconnect
+            && matches!(
+                phase,
+                PanelSessionPhase::Snapshotting | PanelSessionPhase::Connecting
+            )
+            && st.pending_first_turn_draft.is_none();
+        let warm_ready = st.warm_preconnect
+            && ready_live
+            && st.prepared_local_id.is_some()
+            && st.pending_first_turn_draft.is_none();
+        let warm_compatible = !profile.is_api()
+            && st.warm_profile_id.as_deref() == Some(profile.id())
+            && st.warm_permission_mode == st.selected_permission_mode;
+        if (warm_in_flight || warm_ready) && warm_compatible {
+            drop(st);
+            self.clear_error_banner();
+            let mut st = self.inner.state.borrow_mut();
+            let chips = std::mem::take(&mut st.context_chips);
+            st.pending_first_turn_draft = Some(PendingTurnDraft {
+                raw_text: text,
+                chips,
+            });
+            drop(st);
+            self.inner.welcome_box.set_visible(false);
+            self.rebuild_context_chips_ui();
+            if warm_ready {
+                self.advance_pending();
+            } else {
+                self.sync_phase_ui();
+            }
+            return true;
+        }
+        if (warm_in_flight || warm_ready) && !warm_compatible {
+            drop(st);
+            self.cancel_snapshot();
+            self.detach_client();
+            self.inner.state.borrow_mut().phase = PanelSessionPhase::Idle;
+        } else if st.is_user_busy() || st.pending_first_turn_draft.is_some() {
             drop(st);
             self.show_error_banner(tr(Key::AgentErrTurnBusy));
             return false;
+        } else {
+            drop(st);
         }
+        let st = self.inner.state.borrow();
+        let phase = st.phase;
+        let bound = st.has_bound_session();
+        let ready_live =
+            phase == PanelSessionPhase::Ready && st.protocol_ready && st.active_client.is_some();
         let resume = bound && (!ready_live || st.needs_resume);
         drop(st);
         if resume && !self.can_resume() {
@@ -511,7 +591,7 @@ impl AgentPanel {
                         if resume {
                             panel.resume_bound(profile, false);
                         } else {
-                            panel.begin_snapshot();
+                            panel.begin_snapshot(false);
                         }
                     }
                     Err(err_key) => {
@@ -547,7 +627,7 @@ impl AgentPanel {
         } else if ready_live {
             self.advance_pending();
         } else {
-            self.begin_snapshot();
+            self.begin_snapshot(false);
         }
         true
     }
@@ -567,8 +647,28 @@ impl AgentPanel {
             return;
         }
         if st.active_local_session_id.is_none() {
+            if st.warm_preconnect && st.prepared_local_id.is_some() {
+                let title = Some(derive_session_title(&draft.raw_text));
+                let prompt = compose_prompt_with_context(&draft.chips, &draft.raw_text);
+                st.active_session_title = title.clone();
+                let sent = st
+                    .active_client
+                    .as_ref()
+                    .is_some_and(|c| c.promote_and_submit(title, prompt));
+                if sent {
+                    st.warm_preconnect = false;
+                    st.warm_profile_id = None;
+                    st.phase = PanelSessionPhase::Running;
+                    drop(st);
+                } else {
+                    drop(st);
+                    self.connect_failed(tr(Key::AgentErrTransportClosed), true);
+                }
+                self.sync_phase_ui();
+                return;
+            }
             drop(st);
-            self.begin_snapshot();
+            self.begin_snapshot(false);
             return;
         }
         let prompt = compose_prompt_with_context(&draft.chips, &draft.raw_text);
@@ -590,7 +690,13 @@ impl AgentPanel {
         self.sync_phase_ui();
     }
 
-    fn begin_snapshot(&self) {
+    fn begin_snapshot(&self, preconnect: bool) {
+        let Some(initial_profile) = self.selected_profile() else {
+            return;
+        };
+        if preconnect && initial_profile.is_api() {
+            return;
+        }
         let mut st = self.inner.state.borrow_mut();
         let (Some(core), Some(vault)) = (st.core.clone(), st.vault_root.clone()) else {
             return;
@@ -598,6 +704,14 @@ impl AgentPanel {
         let flag = Arc::new(AtomicBool::new(false));
         st.snapshot_cancel_flag = Some(flag.clone());
         st.phase = PanelSessionPhase::Snapshotting;
+        if preconnect {
+            st.warm_preconnect = true;
+            st.warm_profile_id = Some(initial_profile.id().to_string());
+            st.warm_permission_mode = st.selected_permission_mode;
+        } else {
+            st.warm_preconnect = false;
+            st.warm_profile_id = None;
+        }
         drop(st);
         self.sync_phase_ui();
         let weak = Rc::downgrade(&self.inner);
@@ -619,10 +733,17 @@ impl AgentPanel {
                 && (cancelled || record.state != hortus_history::SessionState::Ready)
             {
                 let id = record.id.clone();
-                let _ = gtk4::gio::spawn_blocking(move || {
-                    core.mark_agent_session(id, "cancelled".into(), None)
-                })
-                .await;
+                if preconnect && record.state == hortus_history::SessionState::Ready {
+                    let _ = gtk4::gio::spawn_blocking(move || {
+                        cleanup_warm_snapshot(&core, None, &id);
+                    })
+                    .await;
+                } else {
+                    let _ = gtk4::gio::spawn_blocking(move || {
+                        core.mark_agent_session(id, "cancelled".into(), None)
+                    })
+                    .await;
+                }
             }
             if cancelled || flag.load(Ordering::Acquire) {
                 return;
@@ -635,23 +756,40 @@ impl AgentPanel {
             match result {
                 Ok(record) if record.state == hortus_history::SessionState::Ready => {
                     let local_id = record.id;
-                    let title = st
-                        .pending_first_turn_draft
-                        .as_ref()
-                        .map(|draft| derive_session_title(&draft.raw_text));
-                    st.active_session_title = title.clone();
+                    let has_draft = st.pending_first_turn_draft.is_some();
                     st.prepared_local_id = Some(local_id.clone());
                     st.phase = PanelSessionPhase::Connecting;
-                    drop(st);
-                    if let Some(profile) = panel.selected_profile() {
-                        panel.start_panel_session_actor(
-                            profile,
-                            SessionStartMode::Start { local_id, title },
-                        );
+                    if preconnect && !has_draft {
+                        st.warm_preconnect = true;
+                        st.active_session_title = None;
+                        drop(st);
+                        if let Some(profile) = panel.selected_profile() {
+                            panel.start_panel_session_actor(
+                                profile,
+                                SessionStartMode::Preconnect { local_id },
+                            );
+                        }
+                    } else {
+                        st.warm_preconnect = false;
+                        st.warm_profile_id = None;
+                        let title = st
+                            .pending_first_turn_draft
+                            .as_ref()
+                            .map(|draft| derive_session_title(&draft.raw_text));
+                        st.active_session_title = title.clone();
+                        drop(st);
+                        if let Some(profile) = panel.selected_profile() {
+                            panel.start_panel_session_actor(
+                                profile,
+                                SessionStartMode::Start { local_id, title },
+                            );
+                        }
                     }
                 }
                 failure => {
                     st.pending_api_key = None;
+                    st.warm_preconnect = false;
+                    st.warm_profile_id = None;
                     st.phase = PanelSessionPhase::Failed;
                     drop(st);
                     panel.restore_pending_first_turn_draft();
@@ -677,6 +815,7 @@ impl AgentPanel {
 
     pub(super) fn resume_bound(&self, profile: PanelProfile, load_history: bool) {
         if !self.can_resume() {
+            self.cancel_snapshot();
             self.detach_client();
             self.restore_pending_first_turn_draft();
             {
@@ -1055,7 +1194,9 @@ impl AgentPanel {
     }
 
     pub(super) fn start_session_actor(&self, profile: AgentProfile, mode: SessionStartMode) {
-        if let SessionStartMode::Start { local_id, .. } = &mode {
+        if let SessionStartMode::Start { local_id, .. }
+        | SessionStartMode::Preconnect { local_id } = &mode
+        {
             // 权限重建可能恰逢旧进程绑定完成，先转交快照，忽略迟到的旧退出状态。
             let persistence = self.ensure_persistence();
             let st = self.inner.state.borrow();
@@ -1190,6 +1331,9 @@ impl AgentPanel {
                 let mut st = self.inner.state.borrow_mut();
                 st.session_permission_mode = mode;
                 st.selected_permission_mode = mode;
+                if st.warm_preconnect {
+                    st.warm_permission_mode = mode;
+                }
                 st.pending_permission = false;
                 drop(st);
                 self.sync_permission_ui();
@@ -1365,6 +1509,8 @@ impl AgentPanel {
         let mut st = self.inner.state.borrow_mut();
         st.phase = PanelSessionPhase::Failed;
         st.pending_api_key = None;
+        st.warm_preconnect = false;
+        st.warm_profile_id = None;
         let bound = st.active_local_session_id.is_some();
         if !bound {
             st.active_session_profile_id = None;
@@ -1394,8 +1540,8 @@ impl AgentPanel {
                 st.phase,
                 PanelSessionPhase::Connecting | PanelSessionPhase::Ready
             )
-            && st.active_local_session_id.is_some()
-            && st.prepared_local_id.is_none();
+            && ((st.active_local_session_id.is_some() && st.prepared_local_id.is_none())
+                || (st.warm_preconnect && st.prepared_local_id.is_some()));
         drop(st);
         if advance {
             self.advance_pending();
@@ -1417,10 +1563,32 @@ impl AgentPanel {
         if let Some(flag) = st.snapshot_cancel_flag.take() {
             flag.store(true, Ordering::Release);
         }
-        if let Some(id) = st.prepared_local_id.take()
-            && let (Some(core), Some(h)) = (&st.core, &st.persistence)
-        {
-            h.mark_state(core.clone(), id, st.session_gen, "cancelled".into(), None);
+        let prepared_id = st.prepared_local_id.take();
+        let was_warm = st.warm_preconnect;
+        let has_client = st.active_client.is_some();
+        if let Some(id) = prepared_id {
+            if was_warm && has_client {
+                // 活跃预连 actor 在退出时会先关闭 CLI，再复核改动并删除空快照；
+                // 此处绝不能提前标记 cancelled，否则 reviewable_record 会拒绝复核。
+                return;
+            }
+            if was_warm {
+                if let Some(core) = st.core.clone() {
+                    let persistence = st.persistence.clone();
+                    LIVE_SNAPSHOTS.fetch_add(1, Ordering::Release);
+                    let guard = SnapshotGuard;
+                    drop(st);
+                    glib::MainContext::default().spawn_local(async move {
+                        let _guard = guard;
+                        let _ = gtk4::gio::spawn_blocking(move || {
+                            cleanup_warm_snapshot(&core, persistence.as_ref(), &id);
+                        })
+                        .await;
+                    });
+                }
+            } else if let (Some(core), Some(h)) = (&st.core, &st.persistence) {
+                h.mark_state(core.clone(), id, st.session_gen, "cancelled".into(), None);
+            }
         }
     }
 
@@ -1452,6 +1620,8 @@ impl AgentPanel {
         st.pending_permission = false;
         st.protocol_ready = false;
         st.controls_busy = false;
+        st.warm_preconnect = false;
+        st.warm_profile_id = None;
         st.active_client.take();
         if matches!(
             st.phase,

@@ -120,7 +120,7 @@ impl AgentPanel {
             .set_sensitive(!self.inner.state.borrow().pending_permission);
         self.sync_controls_ui();
         self.sync_composer_input_state();
-        if !phase.has_active_turn() {
+        if !self.has_active_turn() {
             let deferred = self.inner.state.borrow_mut().deferred_profiles.take();
             if let Some((cli, api, default)) = deferred {
                 self.set_all_profiles(cli, api, default);
@@ -137,7 +137,7 @@ impl AgentPanel {
         let show_placeholder = !has_any_char && !self.inner.ime_preediting.get();
         self.inner.placeholder_label.set_visible(show_placeholder);
 
-        let busy = self.inner.state.borrow().phase.is_busy();
+        let busy = self.inner.state.borrow().is_user_busy();
         if busy {
             self.inner
                 .send_stop_btn

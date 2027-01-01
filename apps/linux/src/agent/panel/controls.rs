@@ -91,7 +91,8 @@ impl AgentPanel {
             self.show_error_banner(tr(Key::AgentErrUnsupportedReadOnly));
             return;
         }
-        if rebuild && st.active_local_session_id.is_some() && !can_resume {
+        let bound = st.has_bound_session();
+        if rebuild && bound && !can_resume {
             drop(st);
             self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
             return;
@@ -108,13 +109,23 @@ impl AgentPanel {
             return;
         }
         st.selected_permission_mode = mode;
+        let was_warm = st.warm_preconnect;
         let has_client = st.active_client.is_some();
         let snapshotting = st.snapshot_cancel_flag.is_some();
         let prepared = st.prepared_local_id.clone();
         let title = st.active_session_title.clone();
-        let bound = st.active_local_session_id.is_some();
         drop(st);
         self.sync_permission_ui();
+        if was_warm {
+            // 未发言预连切换需重建的权限模式时，先清理旧暖机与空快照，再按新权限自动预连。
+            self.cancel_snapshot();
+            self.detach_client();
+            self.restore_pending_first_turn_draft();
+            self.inner.state.borrow_mut().phase = PanelSessionPhase::Idle;
+            self.sync_phase_ui();
+            self.preconnect_if_needed();
+            return;
+        }
         if !has_client {
             return;
         }
@@ -653,18 +664,28 @@ impl AgentPanel {
             )
         };
         let model_display = resolve_current_model_display(&controls, session_model.as_deref());
+        let (is_user_busy, controls_busy, warm_idle, has_profiles) = {
+            let st = self.inner.state.borrow();
+            (
+                st.is_user_busy(),
+                st.controls_busy,
+                st.warm_preconnect && st.pending_first_turn_draft.is_none(),
+                !st.profiles.is_empty(),
+            )
+        };
         let enabled = if is_api {
-            !phase.is_busy() && !self.inner.state.borrow().controls_busy
+            !is_user_busy && !controls_busy
         } else {
-            phase == PanelSessionPhase::Ready && !self.inner.state.borrow().controls_busy
+            phase == PanelSessionPhase::Ready && !controls_busy
         };
         let has_thoughts = !controls.thought_levels.is_empty();
         self.inner.profile_combo.set_sensitive(
-            !self.inner.state.borrow().profiles.is_empty()
-                && !phase.is_busy()
+            has_profiles
+                && !is_user_busy
                 && (is_api
+                    || warm_idle
                     || !matches!(phase, PanelSessionPhase::Failed | PanelSessionPhase::Exited))
-                && !self.inner.state.borrow().controls_busy,
+                && (!controls_busy || warm_idle),
         );
         let refresh_label = if refreshing {
             tr(Key::AgentControlRefreshingModels)

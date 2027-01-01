@@ -172,6 +172,11 @@ pub(super) struct AgentPanelState {
     active_adapter: Option<String>,
     resume_blocked: bool,
     needs_resume: bool,
+    panel_visible: bool,
+    auto_preconnect_enabled: bool,
+    warm_preconnect: bool,
+    warm_profile_id: Option<String>,
+    warm_permission_mode: PermissionMode,
     snapshot_cancel_flag: Option<Arc<AtomicBool>>,
     prepared_local_id: Option<String>,
     pending_permission: bool,
@@ -270,6 +275,11 @@ impl Default for AgentPanelState {
             active_adapter: None,
             resume_blocked: false,
             needs_resume: false,
+            panel_visible: false,
+            auto_preconnect_enabled: true,
+            warm_preconnect: false,
+            warm_profile_id: None,
+            warm_permission_mode: PermissionMode::Interactive,
             snapshot_cancel_flag: None,
             prepared_local_id: None,
             pending_permission: false,
@@ -325,6 +335,19 @@ impl Default for AgentPanelState {
             #[cfg(test)]
             hortus_cli_command_override: None,
         }
+    }
+}
+
+impl AgentPanelState {
+    /// 是否存在由用户触发且仍在执行中的回合/快照/建链（后台未发言预连接不阻塞切档、关窗与发送）。
+    pub(super) fn is_user_busy(&self) -> bool {
+        self.phase.has_active_turn()
+            && !(self.warm_preconnect && self.pending_first_turn_draft.is_none())
+    }
+
+    /// 是否存在已正式绑定的历史/活跃会话（未发言预连接视作未绑定）。
+    pub(super) fn has_bound_session(&self) -> bool {
+        !self.warm_preconnect && self.active_local_session_id.is_some()
     }
 }
 
@@ -516,6 +539,19 @@ impl AgentPanel {
         });
     }
 
+    /// 通知面板当前是否可见（由根控件 `map`/`unmap` 联动维护，也供显式调用与单测使用）。
+    pub fn set_panel_visible(&self, visible: bool) {
+        let changed = {
+            let mut st = self.inner.state.borrow_mut();
+            let prev = st.panel_visible;
+            st.panel_visible = visible;
+            prev != visible
+        };
+        if visible && changed {
+            self.preconnect_if_needed();
+        }
+    }
+
     pub fn set_vault_context(
         &self,
         core: Arc<WorkspaceCore>,
@@ -535,6 +571,7 @@ impl AgentPanel {
         self.inner.history_popover.set_context(core, vault_root);
         self.load_api_idle_preferences_async();
         self.sync_stack_page();
+        self.preconnect_if_needed();
     }
 
     /// 主题切换时原位刷新已渲染消息配色，并对含 Mermaid 图表的卡片触发后台重绘。
@@ -606,11 +643,11 @@ impl AgentPanel {
     }
 
     pub fn has_active_turn(&self) -> bool {
-        self.phase().has_active_turn()
+        self.inner.state.borrow().is_user_busy()
     }
 
     pub fn can_cancel_with_escape(&self) -> bool {
-        self.phase().can_cancel_with_escape()
+        self.has_active_turn() && self.phase().can_cancel_with_escape()
     }
 
     pub fn is_ime_preediting(&self) -> bool {

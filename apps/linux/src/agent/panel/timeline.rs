@@ -244,6 +244,12 @@ impl AgentPanel {
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::ApprovalRequested(req) => {
+                if self.inner.state.borrow().warm_preconnect {
+                    if let Some(client) = self.inner.state.borrow().active_client.as_ref() {
+                        let _ = client.decide(req.id, ApprovalDecision::Deny);
+                    }
+                    return;
+                }
                 let weak = Rc::downgrade(&self.inner);
                 let card = ApprovalCard::new(
                     &req,
@@ -424,6 +430,9 @@ impl AgentPanel {
                     st.active_text_seg = None;
                     st.active_client = None;
                     st.active_turn = None;
+                    st.warm_preconnect = false;
+                    st.warm_profile_id = None;
+                    st.prepared_local_id = None;
                     let bound = st.active_local_session_id.is_some();
                     st.phase = PanelSessionPhase::Exited;
                     let pending_approvals = st

@@ -383,6 +383,14 @@ impl AgentPanel {
         &self.inner.more_popover
     }
 
+    pub fn set_auto_preconnect_enabled_for_test(&self, enabled: bool) {
+        self.inner.state.borrow_mut().auto_preconnect_enabled = enabled;
+    }
+
+    pub fn warm_preconnect_for_test(&self) -> bool {
+        self.inner.state.borrow().warm_preconnect
+    }
+
     pub fn set_ime_preediting_for_test(&self, active: bool) {
         self.inner.ime_preediting.set(active);
         self.sync_composer_input_state();
