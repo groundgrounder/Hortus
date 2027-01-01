@@ -178,6 +178,16 @@ impl Store {
         .map(|_| ())
     }
 
+    /// Updates `[agent].default_profile` in place after verifying `profile_id` exists in
+    /// `[[agent.profiles]]` or `[[agent.api_profiles]]`, preserving comments, unknown keys,
+    /// and both profile tables while stripping any stray `api_key`.
+    pub fn save_agent_default_profile(&self, profile_id: &str) -> io::Result<()> {
+        self.mutate_config_document(false, None, |document, _| {
+            api_agent::set_agent_default_profile_in_place(document, profile_id)
+        })
+        .map(|_| ())
+    }
+
     /// Updates only `model` and `reasoning_effort` of one `[[agent.api_profiles]]` entry
     /// in place, removing `reasoning_effort` when `None` and preserving existing fields,
     /// comments, and unknown keys; inserts a new entry if absent.

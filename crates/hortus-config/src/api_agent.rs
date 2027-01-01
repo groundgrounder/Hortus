@@ -243,12 +243,41 @@ fn profile_id(table: &Table) -> Option<&str> {
     table.get("id")?.as_str().map(str::trim)
 }
 
+pub(crate) fn has_cli_profile(document: &DocumentMut, id: &str) -> bool {
+    document
+        .get("agent")
+        .and_then(|agent| agent.get("profiles"))
+        .and_then(Item::as_array_of_tables)
+        .is_some_and(|profiles| profiles.iter().any(|table| profile_id(table) == Some(id)))
+}
+
 pub(crate) fn has_api_profile(document: &DocumentMut, id: &str) -> bool {
     document
         .get("agent")
         .and_then(|agent| agent.get("api_profiles"))
         .and_then(Item::as_array_of_tables)
         .is_some_and(|profiles| profiles.iter().any(|table| profile_id(table) == Some(id)))
+}
+
+/// Updates `[agent].default_profile` in place after verifying the target exists in either
+/// `[[agent.profiles]]` or `[[agent.api_profiles]]`.
+pub(crate) fn set_agent_default_profile_in_place(
+    document: &mut DocumentMut,
+    profile_id: &str,
+) -> io::Result<()> {
+    let trimmed = profile_id.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+        return Err(io::Error::other("agent.profile_invalid"));
+    }
+    if !has_cli_profile(document, trimmed) && !has_api_profile(document, trimmed) {
+        return Err(io::Error::other("agent.profile_invalid"));
+    }
+    let agent = document
+        .get_mut("agent")
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(invalid)?;
+    set_value(agent, "default_profile", Value::from(trimmed));
+    Ok(())
 }
 
 pub(crate) fn api_default(document: &DocumentMut) -> Option<String> {

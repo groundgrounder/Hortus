@@ -304,6 +304,74 @@ pub struct TuiThemeFile {
 /// Maximum custom theme TOML file size accepted from disk (1 MiB).
 const MAX_THEME_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Returns `true` when `stem` is a safe single-component custom theme name.
+pub fn is_valid_tui_theme_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem != "."
+        && stem != ".."
+        && stem.trim() == stem
+        && !stem.contains(['/', '\\', '\0'])
+        && !stem.chars().any(char::is_control)
+}
+
+/// Strips an optional leading `themes/` or `themes\` prefix and case-insensitive `.toml` suffix,
+/// rejecting path separators, control characters, empty names, and `.` / `..` components.
+pub fn normalize_tui_theme_stem(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    let stripped = if trimmed.len() >= 7
+        && (trimmed[..7].eq_ignore_ascii_case("themes/")
+            || trimmed[..7].eq_ignore_ascii_case("themes\\"))
+    {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let stem = if stripped.len() > 5 && stripped[stripped.len() - 5..].eq_ignore_ascii_case(".toml")
+    {
+        &stripped[..stripped.len() - 5]
+    } else {
+        stripped
+    };
+    is_valid_tui_theme_stem(stem).then(|| stem.to_owned())
+}
+
+/// Scans `<config_dir>/themes/` for regular non-symlink `.toml` files (case-insensitive extension)
+/// up to 1 MiB and returns stably sorted, deduplicated valid stems.
+pub fn list_tui_theme_stems(config_dir: &Path) -> Vec<String> {
+    let themes_dir = config_dir.join("themes");
+    let Ok(dir_meta) = fs::symlink_metadata(&themes_dir) else {
+        return Vec::new();
+    };
+    if !dir_meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&themes_dir) else {
+        return Vec::new();
+    };
+    let mut stems = std::collections::BTreeSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_THEME_FILE_BYTES {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.len() <= 5 || !name_str[name_str.len() - 5..].eq_ignore_ascii_case(".toml") {
+            continue;
+        }
+        let stem = &name_str[..name_str.len() - 5];
+        if is_valid_tui_theme_stem(stem) {
+            stems.insert(stem.to_owned());
+        }
+    }
+    stems.into_iter().collect()
+}
+
 /// Parses a Helix-compatible theme TOML file, collecting non-fatal warnings for invalid entries.
 pub fn parse_tui_theme_toml(text: &str) -> Result<TuiThemeFile, String> {
     let doc = text
@@ -810,5 +878,39 @@ api_key = "sk-api-leak"
             let err = read_tui_theme_file(&link).unwrap_err();
             assert!(err.contains("regular file"), "{err}");
         }
+    }
+
+    #[test]
+    fn list_tui_theme_stems_sorts_dedups_and_skips_invalid_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let themes = tmp.path().join("themes");
+        fs::create_dir_all(&themes).unwrap();
+        fs::write(themes.join("noctalia.toml"), "").unwrap();
+        fs::write(themes.join("custom.TOML"), "").unwrap();
+        fs::write(themes.join("v1..2.toml"), "").unwrap();
+        fs::write(themes.join("custom.toml"), "").unwrap();
+        fs::write(themes.join("notes.txt"), "").unwrap();
+        fs::write(themes.join(".toml"), "").unwrap();
+        fs::write(
+            themes.join("huge.toml"),
+            vec![b' '; (MAX_THEME_FILE_BYTES as usize) + 1],
+        )
+        .unwrap();
+        fs::create_dir_all(themes.join("dir.toml")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(themes.join("noctalia.toml"), themes.join("sym.toml")).unwrap();
+
+        assert_eq!(
+            list_tui_theme_stems(tmp.path()),
+            vec!["custom", "noctalia", "v1..2"]
+        );
+        assert_eq!(
+            normalize_tui_theme_stem("themes/v1..2.TOML").as_deref(),
+            Some("v1..2")
+        );
+        assert_eq!(normalize_tui_theme_stem("../escape"), None);
+        assert_eq!(normalize_tui_theme_stem("a/b"), None);
+        assert_eq!(normalize_tui_theme_stem(".."), None);
+        assert_eq!(normalize_tui_theme_stem("."), None);
     }
 }
