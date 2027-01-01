@@ -375,12 +375,17 @@ fn lnx_160a_a1_snapshot_gated_preconnect_and_zero_silent_models_refresh() {
             assert_eq!(*order_flags.lock().unwrap(), vec![true]);
             assert!(panel.warm_preconnect_for_test());
             assert!(panel.active_local_session_id_for_test().is_none());
-            let details_warm = core
+            let recoverable_warm = core
                 .list_agent_sessions_detail(Some(vault.clone()))
                 .unwrap();
-            assert_eq!(details_warm.len(), 1);
-            assert_eq!(details_warm[0].base.state, "ready");
-            assert_eq!(details_warm[0].external_session_id, None);
+            assert!(
+                recoverable_warm.is_empty(),
+                "unbound warm snapshot must not pollute recoverable history"
+            );
+            let sessions_warm = core.list_agent_sessions_full(Some(vault.clone())).unwrap();
+            assert_eq!(sessions_warm.len(), 1);
+            assert_eq!(sessions_warm[0].state, SessionState::Ready);
+            assert_eq!(sessions_warm[0].external_session_id, None);
 
             // 预连期间收到意外审批请求：立即自动拒绝，不入时间线、不进 AwaitingApproval。
             peer1.send(json!({
@@ -397,7 +402,10 @@ fn lnx_160a_a1_snapshot_gated_preconnect_and_zero_silent_models_refresh() {
                 }
             }));
             let denied = peer1.expect_response_id(&json!(77), 3000);
-            assert_eq!(denied["result"]["outcome"]["optionId"], "reject-once");
+            assert_eq!(
+                denied["result"]["outcome"]["outcome"], "cancelled",
+                "unexpected approval while idle must be auto-cancelled: {denied}"
+            );
             assert_eq!(panel.phase(), PanelSessionPhase::Ready);
             assert!(panel.approval_cards().is_empty());
 
@@ -512,8 +520,8 @@ fn lnx_160a_a1_snapshot_gated_preconnect_and_zero_silent_models_refresh() {
             // ③ 快照失败硬闸门：失败时 0 次启动 CLI 且进入 Failed 后不自动循环重试。
             panel.set_panel_visible(false);
             panel.new_session();
-            assert!(pump_until(2500, || !background_work_pending()
-                && live_agent_session_threads() == 0));
+            assert!(pump_until(2500, || live_agent_session_threads() == 0));
+            panel.flush_persistence_for_test();
             let spawns_before_fail = inner_factory.spawn_count();
             let sessions_path = data_dir.join("agent-sessions");
             if sessions_path.is_dir() {
