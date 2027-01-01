@@ -184,7 +184,13 @@ pub(super) fn render_quick_open(
                         ry,
                         right_lim,
                         htxt,
-                        Style::default().fg(palette.ink_muted_color()).bg(row_bg),
+                        Style::default()
+                            .fg(if selected {
+                                palette.muted_on_active_bg_color()
+                            } else {
+                                palette.ink_muted_color()
+                            })
+                            .bg(row_bg),
                     );
                 }
             }
@@ -209,7 +215,13 @@ pub(super) fn render_quick_open(
                         ry,
                         right_lim,
                         "· ",
-                        Style::default().fg(palette.ink_muted_color()).bg(row_bg),
+                        Style::default()
+                            .fg(if selected {
+                                palette.muted_on_active_bg_color()
+                            } else {
+                                palette.ink_muted_color()
+                            })
+                            .bg(row_bg),
                     );
                     put_str(
                         buf,
@@ -217,7 +229,13 @@ pub(super) fn render_quick_open(
                         ry,
                         right_lim,
                         title,
-                        Style::default().fg(palette.ink_muted_color()).bg(row_bg),
+                        Style::default()
+                            .fg(if selected {
+                                palette.muted_on_active_bg_color()
+                            } else {
+                                palette.ink_muted_color()
+                            })
+                            .bg(row_bg),
                     );
                 }
             }
@@ -317,7 +335,7 @@ pub(super) fn render_diagram_viewer(
     );
     fill_rect(buf, stage, palette.doc_bg_color());
 
-    if ws.proto == Proto::Kitty {
+    if ws.proto == Proto::Kitty && !palette.ansi {
         let base_w =
             (f64::from(stage.width) * f64::from(cell_metrics.width_px) * 0.45).clamp(220.0, 900.0);
         let target_w = (base_w * ws.diagram_viewer.zoom).clamp(220.0, 1200.0);

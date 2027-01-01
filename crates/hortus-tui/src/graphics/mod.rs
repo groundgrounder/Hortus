@@ -167,6 +167,9 @@ impl Rasterizer {
         width_logical: f64,
         palette: &Palette,
     ) -> Result<Pixmap, String> {
+        if palette.ansi {
+            return Err("ANSI theme uses plain-text rendering".to_owned());
+        }
         let diagram = parse_diagram_at(source, 0).map_err(|e| e.to_string())?;
         let (fonts, diagram_fonts) = self.ensure_fonts();
         let d_fonts = diagram_fonts
@@ -253,6 +256,9 @@ impl Rasterizer {
         palette: &Palette,
         bg: Option<Rgb>,
     ) -> Result<Pixmap, String> {
+        if palette.ansi {
+            return Err("ANSI theme uses plain-text rendering".to_owned());
+        }
         let style = if display {
             MStyle::Display
         } else {

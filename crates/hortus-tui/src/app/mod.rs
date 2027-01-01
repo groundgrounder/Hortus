@@ -96,7 +96,7 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
     ws.last_frame_width = init_w;
     ws.last_frame_height = init_h;
     let mut writer = FrameWriter::new(current_area)?;
-    if ws.proto.supports_images() {
+    if ws.proto.supports_images() && !ws.palette.ansi {
         Rasterizer::warm_fonts_async();
     }
     let mut rasterizer = Rasterizer::new();
@@ -112,6 +112,9 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
             break;
         }
         if ws.poll_fs_events() {
+            dirty = true;
+        }
+        if ws.poll_config_and_theme_changes_throttled() {
             dirty = true;
         }
         if ws.poll_agent_events() {

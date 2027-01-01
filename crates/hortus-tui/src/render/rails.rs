@@ -243,7 +243,13 @@ pub(super) fn render_left_rail(
                     ry,
                     right_lim,
                     &cnt,
-                    Style::default().fg(palette.ink_muted_color()).bg(row_bg),
+                    Style::default()
+                        .fg(if selected {
+                            palette.muted_on_active_bg_color()
+                        } else {
+                            palette.ink_muted_color()
+                        })
+                        .bg(row_bg),
                 );
                 let hit_h = if ry + 1 < rect.bottom() {
                     put_str(
@@ -320,7 +326,13 @@ pub(super) fn render_left_rail(
                     ry,
                     right_lim,
                     &cnt,
-                    Style::default().fg(palette.ink_muted_color()).bg(row_bg),
+                    Style::default()
+                        .fg(if active || selected {
+                            palette.muted_on_active_bg_color()
+                        } else {
+                            palette.ink_muted_color()
+                        })
+                        .bg(row_bg),
                 );
                 overlay
                     .left_rows
@@ -575,7 +587,13 @@ pub(super) fn render_right_rail(
                     ry,
                     right_lim,
                     &line_tag,
-                    Style::default().fg(palette.ink_muted_color()).bg(row_bg),
+                    Style::default()
+                        .fg(if selected {
+                            palette.muted_on_active_bg_color()
+                        } else {
+                            palette.ink_muted_color()
+                        })
+                        .bg(row_bg),
                 );
                 let row_h = if ry + 1 < rect.bottom() {
                     put_str(
@@ -689,7 +707,13 @@ pub(super) fn render_right_rail(
                         ry,
                         restore_x.saturating_sub(1),
                         &stat,
-                        Style::default().fg(palette.ink_muted_color()).bg(row_bg),
+                        Style::default()
+                            .fg(if selected {
+                                palette.muted_on_active_bg_color()
+                            } else {
+                                palette.ink_muted_color()
+                            })
+                            .bg(row_bg),
                     );
                 }
                 put_str(

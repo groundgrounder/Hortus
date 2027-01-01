@@ -150,6 +150,28 @@ pub fn format_restored_file(lang: Lang, id: &str) -> String {
     }
 }
 
+pub fn format_theme_warning(lang: Lang, detail: &str) -> String {
+    let prefix = tr(lang, Key::StatusThemeWarning);
+    match lang {
+        Lang::En => format!("{prefix}: {detail}"),
+        Lang::Zh => format!("{prefix}：{detail}"),
+    }
+}
+
+pub fn format_cli_effort_unsupported(lang: Lang, effort_label: &str) -> String {
+    match lang {
+        Lang::En => format!("CLI tool does not support effort {effort_label}"),
+        Lang::Zh => format!("当前命令行工具不支持思考强度「{effort_label}」"),
+    }
+}
+
+pub fn format_unknown_model(lang: Lang, query: &str) -> String {
+    match lang {
+        Lang::En => format!("Model not found: {query}"),
+        Lang::Zh => format!("未找到模型：「{query}」"),
+    }
+}
+
 pub fn localized_api_error(lang: Lang, err: ApiError) -> &'static str {
     match err {
         ApiError::AuthRequired => tr(lang, Key::AgentErrAuthRequired),

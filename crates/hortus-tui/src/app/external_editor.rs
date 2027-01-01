@@ -373,24 +373,46 @@ impl Workspace {
         }
 
         let mut config_invalid = false;
+        let mut theme_warning: Option<String> = None;
         if reload_res.is_ok() {
             match kind {
-                TabKind::ConfigToml { .. } => {
-                    config_invalid = self.reload_config_and_theme(true).is_err();
-                }
-                TabKind::CustomThemeToml { .. } => {
-                    config_invalid = self.reload_config_and_theme(false).is_err();
+                TabKind::ConfigToml { .. } => match self.reload_config_and_theme(true) {
+                    Ok(warn) => theme_warning = warn,
+                    Err(_) => config_invalid = true,
+                },
+                TabKind::CustomThemeToml { stem, .. } => {
+                    self.cli_theme_override = None;
+                    if child_succeeded
+                        && active_changed_on_disk
+                        && !self.config_vault_isolated
+                        && let Some(store) = self.config_store.as_ref()
+                        && let Ok(saved) = store.save_tui_config(&hortus_config::TuiConfigPatch {
+                            theme: Some(stem.clone()),
+                            ..Default::default()
+                        })
+                    {
+                        self.tui_config = saved;
+                    }
+                    match self.reload_config_and_theme(false) {
+                        Ok(warn) => theme_warning = warn,
+                        Err(_) => config_invalid = true,
+                    }
                 }
                 _ => {}
             }
         }
 
-        self.toast = Some(match (child_succeeded, reload_res, config_invalid) {
-            (_, Err(_), _) => tr(self.lang, Key::StatusExternalReloadFailed).to_owned(),
-            (false, Ok(()), _) => tr(self.lang, Key::StatusExternalEditorFailed).to_owned(),
-            (true, Ok(()), true) => tr(self.lang, Key::StatusConfigInvalid).to_owned(),
-            (true, Ok(()), false) => tr(self.lang, Key::StatusExternalReloaded).to_owned(),
-        });
+        self.toast = Some(
+            match (child_succeeded, reload_res, config_invalid, theme_warning) {
+                (_, Err(_), _, _) => tr(self.lang, Key::StatusExternalReloadFailed).to_owned(),
+                (false, Ok(()), _, _) => tr(self.lang, Key::StatusExternalEditorFailed).to_owned(),
+                (true, Ok(()), true, _) => tr(self.lang, Key::StatusConfigInvalid).to_owned(),
+                (true, Ok(()), false, Some(warn)) => warn,
+                (true, Ok(()), false, None) => {
+                    tr(self.lang, Key::StatusExternalReloaded).to_owned()
+                }
+            },
+        );
     }
 }
 

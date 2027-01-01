@@ -327,7 +327,7 @@ pub(super) fn emit_diagram_visual(
         let max_line = line_to_first_vrow.len() - 1;
         line_to_first_vrow[block.start_line..=block.end_line.min(max_line)].fill(base_vrow);
     }
-    if proto.supports_images() {
+    if proto.supports_images() && !palette.ansi {
         let logical_w =
             (content_width as f64 * (f64::from(cell_metrics.width_px) * 0.5)).clamp(260.0, 960.0);
         match rasterizer.rasterize_mermaid_fitted(
@@ -412,7 +412,7 @@ pub(super) fn emit_display_math_visual(
         let max_line = line_to_first_vrow.len() - 1;
         line_to_first_vrow[block.start_line..=block.end_line.min(max_line)].fill(base_vrow);
     }
-    if proto.supports_images() {
+    if proto.supports_images() && !palette.ansi {
         match rasterizer.rasterize_math_fitted(
             &block.latex,
             true,

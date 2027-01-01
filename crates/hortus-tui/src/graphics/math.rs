@@ -17,6 +17,9 @@ pub(crate) fn rasterize_scene_pixmap(
     palette: &Palette,
     bg: Option<crate::theme::Rgb>,
 ) -> Result<Pixmap, String> {
+    if palette.ansi {
+        return Err("ANSI theme uses plain-text rendering".to_owned());
+    }
     let em = (body_size * hortus_math::TYPOGRAPHY_SCALE) as f32;
     let (pad_x, pad_y) = (8.0_f32, 6.0_f32);
     let logical_w = (scene.width as f32 * em + pad_x * 2.0).max(12.0);

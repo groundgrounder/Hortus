@@ -5,12 +5,14 @@
 //! Multi-tab workspace state coordinating navigation, history snapshots, settings, and Agent pools.
 
 pub mod agent;
+mod config_reload;
 mod focus;
 mod history;
 mod history_async;
 pub(crate) mod index;
 pub mod quick_open;
 pub mod settings;
+mod settings_profiles;
 pub mod startup;
 mod tabs;
 mod types;
@@ -37,7 +39,7 @@ use crate::app::external_editor::ExternalEditorCommand;
 use crate::app::vim::VimState;
 use crate::doc::Mode;
 use crate::doc::session::DocSession;
-use crate::i18n::{Key, Lang, tr};
+use crate::i18n::{Key, Lang, format_theme_warning, tr};
 use crate::theme::{Palette, resolve_theme_from_config};
 use crate::tty::{Proto, ProtoArg};
 use crate::ui::SingleLineInput;
@@ -121,6 +123,9 @@ pub struct Workspace {
     pub proto: Proto,
     pub lang: Lang,
     pub palette: Palette,
+    pub custom_theme_stems: Vec<String>,
+    pub(crate) config_watch_fingerprint: Option<config_reload::ConfigWatchFingerprint>,
+    pub(crate) last_config_poll: Option<std::time::Instant>,
     pub osc66_enabled: bool,
     pub toast: Option<String>,
     pub pending_ctrl_w: bool,
@@ -259,8 +264,10 @@ impl Workspace {
             tui_config.theme.as_deref(),
             config_dir.as_deref(),
         );
-        if startup_warning.is_none() && resolved_theme.warning.is_some() {
-            startup_warning = Some(tr(lang, Key::StatusThemeWarning).to_owned());
+        if startup_warning.is_none()
+            && let Some(detail) = resolved_theme.warning.as_deref()
+        {
+            startup_warning = Some(format_theme_warning(lang, detail));
         }
         let palette = resolved_theme.palette;
         let proto = resolve_effective_proto(opts.proto_arg, &tui_config);
@@ -462,6 +469,9 @@ impl Workspace {
             proto,
             lang,
             palette,
+            custom_theme_stems: Vec::new(),
+            config_watch_fingerprint: None,
+            last_config_poll: None,
             osc66_enabled,
             toast: startup_warning,
             pending_ctrl_w: false,
@@ -472,6 +482,8 @@ impl Workspace {
             pending_raster_clear: false,
             pending_clipboard_osc52: None,
         };
+        ws.refresh_custom_theme_stems();
+        ws.config_watch_fingerprint = ws.capture_config_watch_fingerprint();
         ws.reload_settings_profiles();
         if ws.is_folder() {
             if ws.create_history_snapshot {

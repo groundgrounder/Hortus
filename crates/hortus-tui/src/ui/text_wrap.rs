@@ -147,6 +147,92 @@ pub fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
     out
 }
 
+/// Truncates a filesystem path in the middle so the trailing filename stays visible.
+pub fn middle_truncate_path(path: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let expanded = if path.contains('\t') {
+        expand_tabs(path)
+    } else {
+        path.to_owned()
+    };
+    if display_width(&expanded) <= max_width {
+        return expanded;
+    }
+    if max_width == 1 {
+        return "…".into();
+    }
+    let graphemes: Vec<&str> = expanded.graphemes(true).collect();
+    let sep_idx = graphemes.iter().rposition(|g| *g == "/" || *g == "\\");
+    let tail_start = sep_idx.unwrap_or(graphemes.len().saturating_sub(1));
+    let tail_w: usize = graphemes[tail_start..]
+        .iter()
+        .map(|g| grapheme_width(g))
+        .sum();
+
+    if tail_w + 1 >= max_width {
+        // Not even the filename fits with a leading ellipsis: preserve the end of the filename.
+        let mut kept: Vec<&str> = Vec::new();
+        let mut w = 0usize;
+        for g in graphemes.iter().rev() {
+            let gw = grapheme_width(g);
+            if w + gw + 1 > max_width {
+                break;
+            }
+            kept.push(g);
+            w += gw;
+        }
+        let mut out = String::from("…");
+        for g in kept.into_iter().rev() {
+            out.push_str(g);
+        }
+        return out;
+    }
+
+    let head_budget = max_width - 1 - tail_w;
+    let tail_budget = max_width - 1 - head_budget;
+    let mut head_end = 0usize;
+    let mut head_w = 0usize;
+    // Prefer keeping a bit more of the tail directory context (`themes/noctalia.toml`) when possible.
+    let mut back_start = graphemes.len();
+    let mut back_w = 0usize;
+    let extra_tail_target = tail_w.max((max_width - 1) * 2 / 3);
+    while back_start > 0 {
+        let gw = grapheme_width(graphemes[back_start - 1]);
+        if back_w + gw > max_width - 1 {
+            break;
+        }
+        if back_w >= extra_tail_target && back_start <= tail_start {
+            break;
+        }
+        back_start -= 1;
+        back_w += gw;
+    }
+    let rem_head = (max_width - 1)
+        .saturating_sub(back_w)
+        .max(head_budget.min(3));
+    let max_head = (max_width - 1).saturating_sub(back_w).min(rem_head);
+    while head_end < back_start {
+        let gw = grapheme_width(graphemes[head_end]);
+        if head_w + gw > max_head {
+            break;
+        }
+        head_w += gw;
+        head_end += 1;
+    }
+    let _ = tail_budget;
+    let mut out = String::new();
+    for g in &graphemes[..head_end] {
+        out.push_str(g);
+    }
+    out.push('…');
+    for g in &graphemes[back_start..] {
+        out.push_str(g);
+    }
+    out
+}
+
 /// Returns `(visible_slice, cursor_col_within_viewport)` keeping `cursor_byte` inside `max_width`.
 pub fn window_slice(text: &str, cursor_byte: usize, max_width: usize) -> (&str, usize) {
     let limit = max_width.max(1);

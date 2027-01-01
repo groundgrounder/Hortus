@@ -66,6 +66,9 @@ pub(crate) fn rasterize_scene_pixmap(
     scene: &DiagramScene,
     palette: &Palette,
 ) -> Result<Pixmap, String> {
+    if palette.ansi {
+        return Err("ANSI theme uses plain-text rendering".to_owned());
+    }
     let logical_w = scene.width.max(16.0) as f32;
     let logical_h = scene.height.max(16.0) as f32;
     let px_w = ((logical_w * RASTER_SCALE).ceil() as u32).clamp(1, MAX_PIXMAP_DIM);

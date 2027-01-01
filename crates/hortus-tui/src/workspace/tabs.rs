@@ -6,8 +6,8 @@
 
 use crate::doc::session::DocSession;
 use crate::doc::{Mode, SaveError, SourcePos};
-use crate::i18n::{Key, tr};
-use crate::theme::{custom_theme_toml_for_palette, resolve_theme_from_config};
+use crate::i18n::{Key, format_theme_warning, tr};
+use crate::theme::resolve_theme_from_config;
 use crate::workspace::history::{init_history_session, init_history_store_lazy};
 use crate::workspace::index::{
     open_error_key, scan_folder_and_index_with_watcher, sort_folder_files, upsert_indexes,
@@ -15,7 +15,6 @@ use crate::workspace::index::{
 use crate::workspace::startup::{is_forbidden_folder_root, record_last_opened_folder};
 use crate::workspace::{
     BufferTab, FocusPane, LeftTab, RightTab, TabKind, Workspace, WorkspaceScope,
-    resolve_effective_osc66, resolve_effective_proto, resolve_keymap, resolve_language,
 };
 use hortus_config::TuiConfigPatch;
 use std::fs;
@@ -287,7 +286,7 @@ impl Workspace {
 
     pub(crate) fn state_tab_blocked_by_vault(&self, kind: &TabKind, open_path: &Path) -> bool {
         let tab_path = match kind {
-            TabKind::ConfigToml { path } | TabKind::CustomThemeToml { path } => path.as_path(),
+            TabKind::ConfigToml { path } | TabKind::CustomThemeToml { path, .. } => path.as_path(),
             _ => return false,
         };
         let Some(root) = self.folder_root() else {
@@ -305,10 +304,10 @@ impl Workspace {
                     TabKind::ConfigToml { .. } => {
                         crate::doc::staging::path_inside_vault(&dir.join("config.toml"), root)
                     }
-                    TabKind::CustomThemeToml { .. } => {
+                    TabKind::CustomThemeToml { stem, .. } => {
                         crate::doc::staging::path_inside_vault(&dir.join("themes"), root)
                             || crate::doc::staging::path_inside_vault(
-                                &dir.join("themes").join("custom.toml"),
+                                &dir.join("themes").join(format!("{stem}.toml")),
                                 root,
                             )
                     }
@@ -327,7 +326,7 @@ impl Workspace {
             (
                 TabKind::StandaloneFile { path }
                 | TabKind::ConfigToml { path }
-                | TabKind::CustomThemeToml { path },
+                | TabKind::CustomThemeToml { path, .. },
                 crate::doc::SessionScope::Standalone {
                     canonical_path,
                     display_path,
@@ -390,10 +389,11 @@ impl Workspace {
                     Err(_) => tr(self.lang, Key::StatusConfigInvalid).to_owned(),
                 });
             }
-            TabKind::CustomThemeToml { .. } => {
+            TabKind::CustomThemeToml { stem, .. } => {
                 self.cli_theme_override = None;
+                self.refresh_custom_theme_stems();
                 let patch = TuiConfigPatch {
-                    theme: Some("custom".into()),
+                    theme: Some(stem.clone()),
                     ..Default::default()
                 };
                 if let Some(store) = self.config_store.as_ref() {
@@ -408,7 +408,7 @@ impl Workspace {
                         }
                         Err(_) => {
                             let resolved = resolve_theme_from_config(
-                                Some("custom"),
+                                Some(&stem),
                                 None,
                                 self.config_dir.as_deref(),
                             );
@@ -416,29 +416,24 @@ impl Workspace {
                                 self.palette = resolved.palette;
                                 self.pending_raster_clear = true;
                             }
+                            self.config_watch_fingerprint = self.capture_config_watch_fingerprint();
                             self.toast =
                                 Some(tr(self.lang, Key::SettingsConfigSaveFailed).to_owned());
                         }
                     }
                 } else {
-                    self.tui_config.theme = Some("custom".into());
+                    self.tui_config.theme = Some(stem.clone());
                     let resolved =
-                        resolve_theme_from_config(Some("custom"), None, self.config_dir.as_deref());
+                        resolve_theme_from_config(Some(&stem), None, self.config_dir.as_deref());
                     if resolved.palette != self.palette {
                         self.palette = resolved.palette;
                         self.pending_raster_clear = true;
                     }
-                    self.toast = Some(
-                        tr(
-                            self.lang,
-                            if resolved.warning.is_some() {
-                                Key::StatusThemeWarning
-                            } else {
-                                Key::StatusReloadedTheme
-                            },
-                        )
-                        .to_owned(),
-                    );
+                    self.config_watch_fingerprint = self.capture_config_watch_fingerprint();
+                    self.toast = Some(match resolved.warning.as_deref() {
+                        Some(detail) => format_theme_warning(self.lang, detail),
+                        None => tr(self.lang, Key::StatusReloadedTheme).to_owned(),
+                    });
                 }
             }
             TabKind::VaultNote { rel_path } if rel_path.is_empty() => {
@@ -492,150 +487,6 @@ impl Workspace {
                 false
             }
         }
-    }
-
-    pub fn open_config_toml_tab(&mut self) -> io::Result<()> {
-        if self.config_vault_isolated {
-            self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
-            return Err(io::Error::other("config.inside_vault"));
-        }
-        if let (Some(dir), Some(root)) = (self.config_dir.as_deref(), self.folder_root())
-            && (crate::doc::staging::path_inside_vault(dir, root)
-                || crate::doc::staging::path_inside_vault(&dir.join("config.toml"), root))
-        {
-            self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
-            return Err(io::Error::other("config.inside_vault"));
-        }
-        let Some(store) = self.config_store.as_ref() else {
-            return Err(io::Error::other("config directory unavailable"));
-        };
-        let path = store.ensure_config_file()?;
-        self.open_external_tab(
-            TabKind::ConfigToml { path: path.clone() },
-            "config.toml",
-            &path,
-        )
-    }
-
-    pub fn open_custom_theme_tab(&mut self) -> io::Result<()> {
-        if self.config_vault_isolated {
-            self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
-            return Err(io::Error::other("config.inside_vault"));
-        }
-        let Some(dir) = self.config_dir.as_deref() else {
-            return Err(io::Error::other("config directory unavailable"));
-        };
-        let themes_dir = dir.join("themes");
-        let path = themes_dir.join("custom.toml");
-        if let Some(root) = self.folder_root()
-            && (crate::doc::staging::path_inside_vault(&themes_dir, root)
-                || crate::doc::staging::path_inside_vault(&path, root))
-        {
-            self.toast = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
-            return Err(io::Error::other("config.theme_inside_vault"));
-        }
-        fs::create_dir_all(&themes_dir)?;
-        if !path.exists() {
-            hortus_config::atomic_write(
-                &path,
-                custom_theme_toml_for_palette(&self.palette).as_bytes(),
-            )?;
-        }
-        self.open_external_tab(
-            TabKind::CustomThemeToml { path: path.clone() },
-            "themes/custom.toml",
-            &path,
-        )
-    }
-
-    fn open_external_tab(
-        &mut self,
-        kind: TabKind,
-        display_name: &str,
-        path: &Path,
-    ) -> io::Result<()> {
-        if let Some(pos) = self.tabs.iter().position(|t| t.kind == kind) {
-            self.leave_vim_insert_and_seal_undo();
-            self.active_tab = pos;
-            self.focus = FocusPane::Center;
-            self.narrow_overlay_pane = None;
-            return Ok(());
-        }
-        let session = DocSession::open_external_file(path, display_name, Mode::Source)?;
-        self.leave_vim_insert_and_seal_undo();
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        self.tabs.push(BufferTab {
-            id,
-            kind,
-            display_name: display_name.to_owned(),
-            session,
-        });
-        self.active_tab = self.tabs.len() - 1;
-        self.focus = FocusPane::Center;
-        self.narrow_overlay_pane = None;
-        Ok(())
-    }
-
-    pub fn reload_config_and_theme(
-        &mut self,
-        prefer_config_over_cli: bool,
-    ) -> io::Result<Option<String>> {
-        let Some(dir) = self.config_dir.clone() else {
-            return Ok(None);
-        };
-        let cfg = hortus_config::read_tui_config_from_config(&dir)?;
-        self.tui_config = cfg;
-        if prefer_config_over_cli {
-            if self.tui_config.language.is_some() {
-                self.cli_lang_override = None;
-            }
-            if self.tui_config.keymap.is_some() {
-                self.cli_keymap_override = None;
-            }
-            self.cli_theme_override = None;
-            self.cli_proto_override = None;
-        }
-        let next_lang = resolve_language(self.cli_lang_override, &self.tui_config);
-        if next_lang != self.lang {
-            self.lang = next_lang;
-        }
-        let next_keymap = resolve_keymap(self.cli_keymap_override, &self.tui_config);
-        let needs_normalize =
-            next_keymap != self.keymap || next_keymap == crate::workspace::Keymap::Vim;
-        if next_keymap != self.keymap {
-            self.leave_vim_insert_and_seal_undo();
-            self.keymap = next_keymap;
-            self.vim.reset_for_keymap(next_keymap);
-        }
-        let resolved = resolve_theme_from_config(
-            self.cli_theme_override.as_deref(),
-            self.tui_config.theme.as_deref(),
-            Some(&dir),
-        );
-        if needs_normalize {
-            self.normalize_tabs_for_keymap();
-        }
-        let warning = resolved
-            .warning
-            .map(|_| tr(self.lang, Key::StatusThemeWarning).to_owned());
-        if resolved.palette != self.palette {
-            self.palette = resolved.palette;
-            self.pending_raster_clear = true;
-        }
-        let next_osc = resolve_effective_osc66(self.cli_proto_override, &self.tui_config);
-        if next_osc != self.osc66_enabled {
-            self.osc66_enabled = next_osc;
-            self.pending_raster_clear = true;
-        }
-        let next_proto = resolve_effective_proto(self.cli_proto_override, &self.tui_config);
-        if next_proto != self.proto {
-            self.proto = next_proto;
-            self.pending_raster_clear = true;
-        }
-        self.reload_settings_profiles();
-        self.rebuild_quick_open_entries();
-        Ok(warning)
     }
 
     pub(crate) fn normalize_tabs_for_keymap(&mut self) {

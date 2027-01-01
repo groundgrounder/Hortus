@@ -77,7 +77,7 @@ pub enum FocusPane {
 pub enum TabKind {
     VaultNote { rel_path: String },
     ConfigToml { path: PathBuf },
-    CustomThemeToml { path: PathBuf },
+    CustomThemeToml { path: PathBuf, stem: String },
     StandaloneFile { path: PathBuf },
 }
 

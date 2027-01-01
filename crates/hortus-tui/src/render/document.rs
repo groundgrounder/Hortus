@@ -87,7 +87,7 @@ pub(super) fn render_document_stream(
                 content_w,
                 viewport_rect.right(),
                 sel,
-                palette.active_row_bg_color(),
+                palette,
             );
         }
     }
@@ -305,6 +305,7 @@ fn render_row(
             img_row,
         } => {
             if proto.supports_images()
+                && !palette.ansi
                 && let Some(placement) = layout.placements.get(*placement_idx)
             {
                 let start_x = origin_x + placement.col_start as u16;
@@ -435,6 +436,7 @@ fn render_row(
             for span in &row.spans {
                 if let Some(placement_idx) = span.inline_image_idx
                     && proto.supports_images()
+                    && !palette.ansi
                     && let Some(placement) = layout.placements.get(placement_idx)
                 {
                     write_placeholder_row(buf, x, screen_y, right_limit, placement, 0, palette);
@@ -523,8 +525,9 @@ fn apply_selection_highlight(
     content_w: u16,
     viewport_right: u16,
     selection: VisualSelection,
-    sel_bg: Color,
+    palette: &Palette,
 ) {
+    let sel_bg = palette.active_row_bg_color();
     if matches!(
         row.kind,
         RowKind::DrawerCaption { .. }
@@ -537,6 +540,14 @@ fn apply_selection_highlight(
         return;
     }
     let right_limit = (origin_x + content_w).min(viewport_right);
+    let paint_cell = |buf: &mut Buffer, x: u16| {
+        if let Some(cell) = buf.cell_mut((x, screen_y)) {
+            cell.set_bg(sel_bg);
+            if palette.ansi && cell.fg == sel_bg {
+                cell.set_fg(palette.muted_on_active_bg_color());
+            }
+        }
+    };
     match selection {
         VisualSelection::Line {
             start_line,
@@ -547,9 +558,7 @@ fn apply_selection_highlight(
                 .is_some_and(|l| l >= start_line && l <= end_line)
             {
                 for x in origin_x..right_limit {
-                    if let Some(cell) = buf.cell_mut((x, screen_y)) {
-                        cell.set_bg(sel_bg);
-                    }
+                    paint_cell(buf, x);
                 }
             }
         }
@@ -565,9 +574,7 @@ fn apply_selection_highlight(
                     let sx = origin_x.saturating_add(slot.col as u16);
                     let ex = sx.saturating_add(slot.width as u16).min(right_limit);
                     for x in sx..ex {
-                        if let Some(cell) = buf.cell_mut((x, screen_y)) {
-                            cell.set_bg(sel_bg);
-                        }
+                        paint_cell(buf, x);
                     }
                 }
             }
@@ -625,6 +632,13 @@ fn style_for(span: SpanStyle, bg: Color, palette: &Palette) -> Style {
     }
     if span.error {
         fg = palette.err_fg_color();
+    }
+    if palette.ansi
+        && let Some(eff_bg) = style.bg
+        && eff_bg == Color::DarkGray
+        && fg == Color::DarkGray
+    {
+        fg = palette.muted_on_active_bg_color();
     }
     style.fg(fg).add_modifier(mods)
 }

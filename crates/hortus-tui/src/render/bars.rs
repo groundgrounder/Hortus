@@ -203,7 +203,7 @@ pub(super) fn render_statusline_workspace(
     let y = rect.y;
     let palette = &ws.palette;
     let session = ws.active_session();
-    let bar_bg = palette.mantle_bg_color();
+    let bar_bg = palette.bar_bg_color();
     fill_rect(buf, rect, bar_bg);
 
     let bar_fg = Style::default().fg(palette.ink_primary_color()).bg(bar_bg);

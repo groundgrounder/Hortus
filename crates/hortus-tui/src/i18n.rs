@@ -158,6 +158,8 @@ pub enum Key {
     SettingsLabelProfile,
     SettingsProfileAnthropic,
     SettingsProfileOpenAi,
+    SettingsProfileActive,
+    SettingsCustomThemeNoVariants,
     SettingsLabelBaseUrl,
     SettingsLabelApiKey,
     SettingsLabelCommand,
@@ -226,6 +228,9 @@ pub enum Key {
     AgentApprovalAllowAlways,
     AgentApprovalDeny,
     AgentMissingApiKey,
+    AgentRefreshModelsCliHint,
+    AgentSlashStopIdle,
+    AgentStandaloneOnlyHint,
     AgentSnapshotRequired,
     AgentTurnCancelled,
     AgentErrAuthRequired,
@@ -447,8 +452,8 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::AgentOpenSettingsAction) => "打开设置",
         (Lang::En, Key::TabQuickOpenAction) => "Quick open",
         (Lang::Zh, Key::TabQuickOpenAction) => "快速打开",
-        (Lang::En, Key::StandaloneBannerLabel) => "Standalone file · Folder session off",
-        (Lang::Zh, Key::StandaloneBannerLabel) => "单文件模式 · 不记录文件夹会话",
+        (Lang::En, Key::StandaloneBannerLabel) => "Standalone file · Agent requires a folder",
+        (Lang::Zh, Key::StandaloneBannerLabel) => "单文件模式 · Agent 仅文件夹可用",
         (Lang::En, Key::StandaloneOpenFolderAction) => "Open containing folder",
         (Lang::Zh, Key::StandaloneOpenFolderAction) => "打开所在文件夹",
         (Lang::En, Key::QuickOpenTitle) => "Quick open",
@@ -551,8 +556,12 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::SettingsLabelProfile) => "配置档",
         (Lang::En, Key::SettingsProfileAnthropic) => "Anthropic API",
         (Lang::Zh, Key::SettingsProfileAnthropic) => "Anthropic API",
-        (Lang::En, Key::SettingsProfileOpenAi) => "OpenAI compatible",
-        (Lang::Zh, Key::SettingsProfileOpenAi) => "OpenAI 兼容",
+        (Lang::En, Key::SettingsProfileOpenAi) => "OpenAI",
+        (Lang::Zh, Key::SettingsProfileOpenAi) => "OpenAI",
+        (Lang::En, Key::SettingsProfileActive) => "Active",
+        (Lang::Zh, Key::SettingsProfileActive) => "当前",
+        (Lang::En, Key::SettingsCustomThemeNoVariants) => "No paired color variant for this theme",
+        (Lang::Zh, Key::SettingsCustomThemeNoVariants) => "当前主题没有配对的明暗变体",
         (Lang::En, Key::SettingsLabelBaseUrl) => "Endpoint",
         (Lang::Zh, Key::SettingsLabelBaseUrl) => "接口地址",
         (Lang::En, Key::SettingsLabelApiKey) => "API key",
@@ -605,8 +614,8 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::TabUntitled) => "未命名",
         (Lang::En, Key::StatusConfigIgnored) => "config.toml ignored",
         (Lang::Zh, Key::StatusConfigIgnored) => "config.toml 已忽略",
-        (Lang::En, Key::StatusThemeWarning) => "Theme warning · check custom.toml",
-        (Lang::Zh, Key::StatusThemeWarning) => "主题提示 · 请检查 custom.toml",
+        (Lang::En, Key::StatusThemeWarning) => "Theme warning",
+        (Lang::Zh, Key::StatusThemeWarning) => "主题提示",
         (Lang::En, Key::StatusUpgradeFailed) => "Unable to open containing folder",
         (Lang::Zh, Key::StatusUpgradeFailed) => "打开所在文件夹失败",
         (Lang::En, Key::StatusOpenConfigFailed) => "Unable to open config.toml",
@@ -695,6 +704,18 @@ pub fn tr(lang: Lang, key: Key) -> &'static str {
         (Lang::Zh, Key::AgentApprovalDeny) => "拒绝",
         (Lang::En, Key::AgentMissingApiKey) => "API key not configured for this endpoint",
         (Lang::Zh, Key::AgentMissingApiKey) => "当前接口尚未配置 API 密钥",
+        (Lang::En, Key::AgentRefreshModelsCliHint) => {
+            "CLI models are reported during tool handshake"
+        }
+        (Lang::Zh, Key::AgentRefreshModelsCliHint) => "命令行工具模型由启动握手提供",
+        (Lang::En, Key::AgentSlashStopIdle) => "No active turn to stop",
+        (Lang::Zh, Key::AgentSlashStopIdle) => "当前没有运行中的回合",
+        (Lang::En, Key::AgentStandaloneOnlyHint) => {
+            "Agent requires a folder session · Ctrl+O to open folder"
+        }
+        (Lang::Zh, Key::AgentStandaloneOnlyHint) => {
+            "Agent 仅文件夹模式可用 · 按 Ctrl+O 打开所在文件夹"
+        }
         (Lang::En, Key::AgentSnapshotRequired) => {
             "Folder snapshot unavailable · session not started"
         }

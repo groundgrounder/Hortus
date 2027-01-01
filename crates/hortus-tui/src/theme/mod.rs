@@ -154,6 +154,7 @@ impl Palette {
         ink_primary_color => ink_primary, RgbColor::Reset;
         ink_secondary_color => ink_secondary, RgbColor::Gray;
         ink_muted_color => ink_muted, RgbColor::DarkGray;
+        muted_on_active_bg_color => ink_muted, RgbColor::Gray;
         accent_color => accent, RgbColor::Blue;
         accent_fill_color => accent_fill, RgbColor::Blue;
         accent_on_fill_color => accent_on_fill, RgbColor::White;
@@ -193,7 +194,7 @@ impl Palette {
         .to_ratatui()
     }
 
-    /// Computes a color-complete cache fingerprint for rasterizer caching.
+    /// Computes a color-complete cache fingerprint covering every rendered palette field.
     pub fn cache_fingerprint(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.dark.hash(&mut h);
@@ -201,20 +202,39 @@ impl Palette {
         for rgb in [
             self.doc_bg,
             self.mantle_bg,
+            self.bar_bg,
             self.node_bg,
             self.node_header_bg,
             self.node_stroke,
             self.container_bg,
             self.container_stroke,
+            self.active_row_bg,
+            self.focus_bg,
+            self.code_chip_bg,
             self.ink_primary,
             self.ink_secondary,
             self.ink_muted,
             self.accent,
             self.accent_fill,
+            self.accent_on_fill,
             self.heading_fg,
             self.link_fg,
             self.math_fg,
+            self.inline_code_fg,
+            self.syn_kw,
+            self.syn_fn,
+            self.syn_str,
+            self.syn_num,
+            self.syn_type,
+            self.syn_attr,
+            self.syn_comment,
+            self.err_fg,
             self.edge_fg,
+            self.rule_strong,
+            self.add_fg,
+            self.add_bg,
+            self.del_fg,
+            self.del_bg,
         ] {
             rgb.hash(&mut h);
         }
@@ -250,6 +270,26 @@ pub fn resolve_theme_from_config(
             warning: None,
         };
     };
+    let explicit_custom_path = name.len() >= 7
+        && (name[..7].eq_ignore_ascii_case("themes/")
+            || name[..7].eq_ignore_ascii_case("themes\\"))
+        || (name.len() > 5 && name[name.len() - 5..].eq_ignore_ascii_case(".toml"));
+    let matching_custom_exists = config_dir.is_some_and(|dir| {
+        hortus_config::normalize_tui_theme_stem(name).is_some_and(|stem| {
+            std::fs::symlink_metadata(dir.join("themes").join(format!("{stem}.toml"))).is_ok()
+        })
+    });
+    if let Some(dir) = config_dir
+        && (explicit_custom_path || matching_custom_exists)
+    {
+        return match load_custom_theme(dir, name) {
+            Ok((palette, warning)) => ThemeResolution { palette, warning },
+            Err(err) => ThemeResolution {
+                palette: CATPPUCCIN_MOCHA.clone(),
+                warning: Some(format!("{err}; falling back to catppuccin_mocha")),
+            },
+        };
+    }
     if let Some(preset) = preset_by_slug(name) {
         return ThemeResolution {
             palette: preset,

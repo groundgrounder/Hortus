@@ -248,7 +248,7 @@ pub(super) fn layout_markdown_line(
     if !reveal {
         for (s, e, orig_idx) in &analysis.accepted_math {
             let m = inline_math[*orig_idx];
-            let placement_idx = if proto.supports_images() {
+            let placement_idx = if proto.supports_images() && !palette.ansi {
                 rasterizer
                     .rasterize_math_fitted_on_bg(
                         &m.latex,

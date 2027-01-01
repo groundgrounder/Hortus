@@ -15,8 +15,8 @@ pub use text_input::{
 };
 pub(crate) use text_input::{SingleLineInputView, render_single_line_input};
 pub use text_wrap::{
-    display_width, expand_tabs, grapheme_width, tab_stop_width, truncate_with_ellipsis,
-    window_slice, wrap_text,
+    display_width, expand_tabs, grapheme_width, middle_truncate_path, tab_stop_width,
+    truncate_with_ellipsis, window_slice, wrap_text,
 };
 
 use ratatui_core::buffer::{Buffer, CellDiffOption};
