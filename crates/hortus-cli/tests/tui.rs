@@ -536,7 +536,7 @@ fn tui_cli_dump_frame_supports_workspace_flags_and_masks_api_key() {
     );
     let solo_out = fs::read_to_string(&solo_txt).unwrap();
     assert!(
-        solo_out.contains("单文件模式 · 不记录文件夹会话"),
+        solo_out.contains("单文件模式 · Agent 仅文件夹可用"),
         "{solo_out}"
     );
     assert!(solo_out.contains("打开所在文件夹"), "{solo_out}");

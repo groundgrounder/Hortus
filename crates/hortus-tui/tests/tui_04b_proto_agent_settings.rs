@@ -874,6 +874,13 @@ model = "m1"
         Some(tr(Lang::En, Key::SettingsConfigSaveFailed))
     );
     h.ws.open_settings(SettingsTab::Agent);
+    let api_idx =
+        h.ws.settings
+            .profiles
+            .iter()
+            .position(|p| matches!(p.kind, SettingsProfileKind::Api { .. }))
+            .expect("api profile");
+    h.ws.select_settings_profile(api_idx);
 
     // 80x24 English Settings: "Test connection" and "Edit theme file" zero truncation.
     let agent_view = h.frame_text();

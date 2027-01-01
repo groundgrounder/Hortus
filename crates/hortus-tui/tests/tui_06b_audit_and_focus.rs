@@ -252,31 +252,31 @@ fn keyboard_pane_cycling_tab_switching_rail_nav_approvals_clicks_and_ctrl_c_esc_
     // Clear draft via Ctrl+C first.
     assert!(!h.press_quit(KeyCode::Char('c'), KeyModifiers::CONTROL));
     assert!(h.ws.agent.draft.is_empty());
-    // Empty draft `a`, `y`, `n`, and `Enter` resolve approval.
-    h.press(KeyCode::Char('a'), KeyModifiers::NONE);
-    assert!(h.ws.agent.pending_approval.is_none());
-    for ch in ['y', 'n'] {
+    // Without a live backend, empty-draft `a`, `y`, `n`, and `Enter` must keep the card and toast.
+    for key in [
+        KeyCode::Char('a'),
+        KeyCode::Char('y'),
+        KeyCode::Char('n'),
+        KeyCode::Enter,
+    ] {
+        h.ws.toast = None;
         h.ws.agent.pending_approval = Some(AgentApprovalState {
             id: ApprovalId(2),
             title: "Write file".into(),
-            selected: 0,
+            selected: 2,
         });
-        h.press(KeyCode::Char(ch), KeyModifiers::NONE);
+        h.press(key, KeyModifiers::NONE);
         assert!(
-            h.ws.agent.pending_approval.is_none(),
-            "char {ch} must resolve approval"
+            h.ws.agent.pending_approval.is_some(),
+            "key {key:?} must not silently clear approval when backend is missing"
+        );
+        assert!(
+            h.ws.toast.is_some(),
+            "key {key:?} must toast when approval backend fails"
         );
     }
-    h.ws.agent.pending_approval = Some(AgentApprovalState {
-        id: ApprovalId(3),
-        title: "Write file".into(),
-        selected: 2,
-    });
-    h.press(KeyCode::Enter, KeyModifiers::NONE);
-    assert!(
-        h.ws.agent.pending_approval.is_none(),
-        "empty-draft Enter must resolve approval"
-    );
+    h.ws.agent.pending_approval = None;
+    h.ws.toast = None;
 
     // Esc returns focus to Center without killing active turn.
     h.ws.agent.active_turn = Some(TurnId(7));

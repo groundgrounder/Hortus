@@ -1048,15 +1048,17 @@ fn saving_custom_theme_with_warning_preserves_theme_warning_toast() {
     )
     .unwrap();
     ws.open_custom_theme_tab().unwrap();
-    let len = ws.active_session().text().len();
-    for _ in 0..len {
-        ws.active_session_mut().backspace();
-    }
+    let len_u16 = ws.active_session().text().encode_utf16().count();
     ws.active_session_mut()
-        .insert_text("inherits = \"nonexistent_preset\"\n");
+        .doc
+        .replace(0, len_u16, "inherits = \"nonexistent_preset\"\n")
+        .unwrap();
+    ws.active_session_mut().dirty = true;
     ws.save_active_tab().unwrap();
-    assert_eq!(
-        ws.toast.as_deref(),
-        Some(tr(Lang::Zh, Key::StatusThemeWarning))
+    let toast = ws.toast.as_deref().unwrap_or("");
+    assert!(
+        toast.starts_with(tr(Lang::Zh, Key::StatusThemeWarning))
+            && toast.contains("nonexistent_preset"),
+        "{toast}"
     );
 }

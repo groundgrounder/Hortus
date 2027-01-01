@@ -112,8 +112,8 @@ fn settings_appearance_switches_language_live_and_persists_commented_config() {
         h.ws.settings
             .profiles
             .iter()
-            .any(|p| p.name == "OpenAI 兼容"),
-        "localized profile names were not refreshed: {:?}",
+            .any(|p| p.id == "openai" && p.name == "OpenAI"),
+        "OpenAI preset name must be canonical: {:?}",
         h.ws.settings
             .profiles
             .iter()
@@ -327,9 +327,11 @@ fn saving_custom_theme_toml_clears_cli_theme_override_and_keeps_language() {
     h.frame();
     h.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
     h.frame();
-    assert_eq!(
-        h.ws.toast.as_deref(),
-        Some(tr(Lang::Zh, Key::StatusThemeWarning))
+    let toast = h.ws.toast.as_deref().unwrap_or("");
+    assert!(
+        toast.starts_with(tr(Lang::Zh, Key::StatusThemeWarning))
+            && toast.contains("nonexistent_preset"),
+        "{toast}"
     );
 }
 

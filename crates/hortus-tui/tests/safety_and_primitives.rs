@@ -635,6 +635,25 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     let s2 = "sk-redact-path-2-switch";
     let (p2, srv2) = spawn_sse_server(sse_for(s2));
     let (t2, mut ws2) = setup_ws(s2, p2);
+    // Add a second configured profile so cross-profile switching has a target without synthetic presets.
+    let store2_cfg = hortus_config::Store {
+        directories: test_dirs(&t2),
+    };
+    store2_cfg
+        .update_api_agent_profile_base_url(&hortus_config::ApiAgentProfile {
+            id: "openai".into(),
+            name: "OpenAI".into(),
+            format: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5.2".into(),
+            proxy: None,
+            reasoning_effort: None,
+            temperature: None,
+            max_tokens: None,
+            max_steps: None,
+        })
+        .unwrap();
+    ws2.reload_settings_profiles();
     let sid2 = common::wait_for_snapshot_ready(&mut ws2);
     let store2 = hortus_history::HistoryStore::new(test_dirs(&t2).data);
     assert!(ws2.send_agent_message("path 2".into()));

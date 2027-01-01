@@ -306,7 +306,7 @@ fn vim_statusline_uses_single_main_badge_and_source_subtitle() {
         let accent_fill = h.ws.palette.accent_fill_color();
         let accent_on_fill = h.ws.palette.accent_on_fill_color();
         let accent_fg = h.ws.palette.accent_color();
-        let bar_bg = h.ws.palette.mantle_bg_color();
+        let bar_bg = h.ws.palette.bar_bg_color();
 
         // Normal
         h.frame();

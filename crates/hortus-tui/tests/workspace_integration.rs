@@ -188,7 +188,7 @@ fn three_pane_layout_narrow_collapse_and_standalone_upgrade() {
     );
     assert_eq!(
         h.buffer().cell((40, 39)).unwrap().bg,
-        CATPPUCCIN_MOCHA.mantle_bg_color()
+        CATPPUCCIN_MOCHA.bar_bg_color()
     );
 
     // Narrow viewport (84x32) collapses both rails automatically.
@@ -250,7 +250,7 @@ fn three_pane_layout_narrow_collapse_and_standalone_upgrade() {
     assert_no_box(&sh);
     assert_eq!(
         sh.buffer().cell((40, 31)).unwrap().bg,
-        CATPPUCCIN_MOCHA.mantle_bg_color()
+        CATPPUCCIN_MOCHA.bar_bg_color()
     );
     let solo_geom = workspace_geometry(Rect::new(0, 0, 100, 32), &sh.ws);
     assert!(solo_geom.left_rect.is_none());
@@ -259,7 +259,10 @@ fn three_pane_layout_narrow_collapse_and_standalone_upgrade() {
     assert!(solo_geom.standalone_banner_rect.is_some());
     let solo_text = sh.buffer_text();
     assert!(
-        solo_text.contains("单文件模式 · 不记录文件夹会话"),
+        solo_text.contains(hortus_tui::i18n::tr(
+            Lang::Zh,
+            hortus_tui::i18n::Key::StandaloneBannerLabel
+        )),
         "{solo_text}"
     );
     assert!(solo_text.contains("打开所在文件夹"), "{solo_text}");
@@ -562,7 +565,7 @@ fn settings_panel_persists_theme_osc66_secret_tests_api_and_hot_reloads_config()
 
     // Settings -> Agent: enter endpoint & secret key, confirm masked rendering + 0600 file + live test.
     h.ws.open_settings(SettingsTab::Agent);
-    h.ws.select_settings_profile(1); // OpenAI compatible
+    h.ws.select_settings_profile(1); // OpenAI
     let secret = "sk-test-secret-do-not-leak-98765";
     h.ws.settings
         .base_url_draft
@@ -989,7 +992,13 @@ custom_flag = "keep-unknown" # unknown comment
     .unwrap();
     let mut h = WsHarness::new(ws, 140, 40);
     h.ws.open_settings(SettingsTab::Agent);
-    h.ws.select_settings_profile(1);
+    let openai_idx =
+        h.ws.settings
+            .profiles
+            .iter()
+            .position(|p| p.id == "openai")
+            .expect("openai profile");
+    h.ws.select_settings_profile(openai_idx);
     h.ws.settings
         .base_url_draft
         .set("https://proxy.example.com/v1");
@@ -1090,7 +1099,7 @@ fn settings_agent_creating_builtin_profiles_uses_canonical_names_and_validates_u
     assert!(!contents.contains("OpenAI 兼容"), "{contents}");
 
     // Invalid URLs are rejected through normalized validation without rewriting config.
-    h.ws.select_settings_profile(0);
+    h.ws.select_settings_profile(1);
     h.ws.settings.base_url_draft.set("https://");
     assert!(!h.ws.save_settings_base_url());
     assert_eq!(h.ws.settings.feedback.as_deref(), Some("接口地址无效"));

@@ -96,16 +96,6 @@ fn press_event(h: &mut WorkspaceHarness, ev: KeyEvent) -> bool {
     quit
 }
 
-fn decode_png_pixel(png: &[u8], x: u32, y: u32) -> [u8; 4] {
-    let decoder = png::Decoder::new(std::io::Cursor::new(png));
-    let mut reader = decoder.read_info().unwrap();
-    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    assert_eq!(info.color_type, png::ColorType::Rgba);
-    let idx = ((y * info.width + x) * 4) as usize;
-    [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
-}
-
 #[test]
 fn tab_expansion_zwj_forced_width_and_modal_cjk_edge_cleanup() {
     let vault = tempfile::tempdir().unwrap();
@@ -285,15 +275,13 @@ fn mux_fallback_oversized_registry_ascii_diagrams_math_limits_and_ansi_alpha() {
         "{sup_cmd:?}"
     );
 
-    // 5. `--theme ansi` PNG canvas top-left pixel alpha == 0.
+    // 5. `--theme ansi` refuses RGB PNG rasterization so no Mocha pixels ever leak.
     let mut rasterizer = Rasterizer::new();
-    let (img, _, _) = rasterizer
-        .rasterize_math_fitted("x^2 + 1", true, 40, 4, CellMetrics::DEFAULT, &ANSI_THEME)
-        .unwrap();
-    let rgba = decode_png_pixel(&img.png, 0, 0);
-    assert_eq!(
-        rgba[3], 0,
-        "ANSI math PNG top-left alpha must be 0, got {rgba:?}"
+    assert!(
+        rasterizer
+            .rasterize_math_fitted("x^2 + 1", true, 40, 4, CellMetrics::DEFAULT, &ANSI_THEME)
+            .is_err(),
+        "ANSI math rasterization must refuse emitting RGB PNG"
     );
 }
 
