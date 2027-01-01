@@ -13,6 +13,7 @@ pub enum QuickOpenCmd {
     OpenSettings,
     EditConfigToml,
     EditExternal,
+    ReloadFromDisk,
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +122,12 @@ impl Workspace {
                 Key::QuickOpenCmdExternalHint,
                 "external editor visual edit ctrl+g",
             ),
+            (
+                QuickOpenCmd::ReloadFromDisk,
+                Key::QuickOpenCmdReload,
+                Key::QuickOpenCmdReloadHint,
+                "reload disk refresh revert e!",
+            ),
         ] {
             let label_en = tr(Lang::En, label).to_ascii_lowercase();
             let label_zh = tr(Lang::Zh, label);
@@ -202,7 +209,22 @@ impl Workspace {
                 let _ = self.queue_external_editor();
                 true
             }
-            QuickOpenEntry::Note { path, .. } => self.open_note_tab(&path, None).is_ok(),
+            QuickOpenEntry::Command {
+                cmd: QuickOpenCmd::ReloadFromDisk,
+                ..
+            } => {
+                self.reload_active_tab_from_disk();
+                true
+            }
+            QuickOpenEntry::Note { path, .. } => match self.open_note_tab(&path, None) {
+                Ok(()) => true,
+                Err(err) => {
+                    self.toast = Some(
+                        tr(self.lang, crate::workspace::index::open_error_key(&err)).to_owned(),
+                    );
+                    false
+                }
+            },
         }
     }
 

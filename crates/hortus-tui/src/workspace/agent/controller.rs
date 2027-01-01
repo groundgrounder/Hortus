@@ -96,6 +96,9 @@ impl Workspace {
         self.agent.model_options = options;
 
         let selection_changed = self.agent.selected_profile_id != prev_selected;
+        if selection_changed {
+            self.cancel_pending_snapshot(true, false);
+        }
         let backend_stale = self.agent.backend.as_ref().is_some_and(|backend| {
             let Some(new_profile) = self
                 .agent
@@ -304,7 +307,9 @@ impl Workspace {
             return false;
         };
         if append_messages {
-            self.agent.draft.clear();
+            if self.agent.draft.as_str().trim() == prompt_text.trim() {
+                self.agent.draft.clear();
+            }
             self.agent.picker = None;
             let redacted_user =
                 redact_secrets(&prompt_text, all_secrets.iter().map(String::as_str));
@@ -335,20 +340,100 @@ impl Workspace {
         if text.is_empty() {
             return false;
         }
-        if self.agent.active_turn.is_some() || self.agent.starting_cli() {
+        if self.agent.active_turn.is_some()
+            || self.agent.starting_cli()
+            || self.snapshot_has_pending_agent_prompt()
+        {
             self.toast = Some(tr(self.lang, Key::AgentErrTurnBusy).to_owned());
             return false;
         }
         let Some(root) = self.folder_root().map(Path::to_path_buf) else {
             return false;
         };
-        let Some(session_id) = self.ensure_usable_history_snapshot() else {
+        // Preflight profile and API key BEFORE starting any vault snapshot copy.
+        let Some(profile) = self.agent.active_profile().cloned() else {
+            let msg = tr(self.lang, Key::AgentNoProfile).to_owned();
+            self.agent
+                .messages
+                .push(AgentMessage::notice(msg.clone(), true));
+            self.toast = Some(msg);
+            return false;
+        };
+        if let ConfiguredProfile::Api(ref api) = profile {
+            let key_opt = self.secret_store.read_key(&api.id).ok().flatten();
+            let is_local_keyless = super::catalog::api_format_from_str(&api.format)
+                == hortus_agent::api::ApiFormat::OpenAi
+                && is_local_http_endpoint(&api.base_url);
+            if key_opt.filter(|k| !k.trim().is_empty()).is_none() && !is_local_keyless {
+                let notice = tr(self.lang, Key::AgentMissingApiKey).to_owned();
+                self.agent
+                    .messages
+                    .push(AgentMessage::notice(notice.clone(), true));
+                self.toast = Some(notice);
+                self.agent.scroll_from_bottom = 0;
+                return false;
+            }
+        }
+        if crate::doc::staging::verify_vault_root(&root, self.folder_root_id()).is_err() {
+            self.history_note = Some(Key::StatusSnapshotUnavailable);
             let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
             self.agent
                 .messages
                 .push(AgentMessage::notice(msg.clone(), false));
             self.toast = Some(msg);
             self.agent.scroll_from_bottom = 0;
+            return false;
+        }
+        if let Some(cfg) = self.config_store.as_ref()
+            && cfg.validate_vault(&root).is_err()
+        {
+            self.history_note = Some(Key::StatusHistorySkippedVault);
+            let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
+            self.agent
+                .messages
+                .push(AgentMessage::notice(msg.clone(), false));
+            self.toast = Some(msg);
+            self.agent.scroll_from_bottom = 0;
+            return false;
+        }
+        let Some(store) = self.history_store.as_ref() else {
+            self.history_note = Some(Key::StatusSnapshotUnavailable);
+            let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
+            self.agent
+                .messages
+                .push(AgentMessage::notice(msg.clone(), false));
+            self.toast = Some(msg);
+            self.agent.scroll_from_bottom = 0;
+            return false;
+        };
+        if let Some(sid) = self.history_session_id.clone()
+            && store.record(&sid).is_ok_and(|rec| rec.state.usable())
+        {
+            return self.dispatch_agent_message_with_session(text, &sid);
+        }
+        let target_fp = ConnectionFingerprint::from_profile(&profile);
+        let queued = self.start_async_history_snapshot(Some(crate::workspace::PendingAgentTurn {
+            text,
+            profile_id: profile.id().to_owned(),
+            fingerprint: target_fp,
+        }));
+        if !queued {
+            let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
+            self.agent
+                .messages
+                .push(AgentMessage::notice(msg.clone(), false));
+            self.toast = Some(msg);
+            self.agent.scroll_from_bottom = 0;
+        }
+        queued
+    }
+
+    pub(crate) fn dispatch_agent_message_with_session(
+        &mut self,
+        text: String,
+        session_id: &str,
+    ) -> bool {
+        let Some(root) = self.folder_root().map(Path::to_path_buf) else {
             return false;
         };
         let Some(profile) = self.agent.active_profile().cloned() else {
@@ -447,7 +532,7 @@ impl Workspace {
                         .set_reasoning_effort(self.agent.effort.as_api_str().map(str::to_owned));
                     let _ = handle.set_permission_mode(self.agent.permission_mode);
                 }
-                if !self.resume_history_turn(&session_id) {
+                if !self.resume_history_turn(session_id) {
                     return false;
                 }
                 let res = match self.agent.backend.as_ref() {
@@ -467,7 +552,7 @@ impl Workspace {
                     self.close_backend_and_finish_history();
                 }
                 if self.agent.backend.is_none() {
-                    if !self.resume_history_turn(&session_id) {
+                    if !self.resume_history_turn(session_id) {
                         return false;
                     }
                     return self.spawn_cli_start(cli, root, text, true);
@@ -482,7 +567,7 @@ impl Workspace {
                         let _ = handle.set_thought_level(level_id);
                     }
                 }
-                if !self.resume_history_turn(&session_id) {
+                if !self.resume_history_turn(session_id) {
                     return false;
                 }
                 let res = match self.agent.backend.as_ref() {
@@ -535,7 +620,9 @@ impl Workspace {
             Ok(turn_id) => {
                 let secrets = self.agent.all_active_secrets();
                 let redacted_user = redact_secrets(&text, secrets.iter().map(String::as_str));
-                self.agent.draft.clear();
+                if self.agent.draft.as_str().trim() == text.trim() {
+                    self.agent.draft.clear();
+                }
                 self.agent.picker = None;
                 self.agent.messages.push(AgentMessage::user(redacted_user));
                 let short = self.agent.current_model_short();

@@ -915,6 +915,7 @@ dependencies = [
  "ratatui-crossterm",
  "rustybuzz",
  "serde_json",
+ "signal-hook",
  "tempfile",
  "tiny-skia",
  "ttf-parser",

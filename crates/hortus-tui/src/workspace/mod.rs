@@ -7,14 +7,17 @@
 pub mod agent;
 mod focus;
 mod history;
+mod history_async;
 pub(crate) mod index;
 pub mod quick_open;
 pub mod settings;
 pub mod startup;
 mod tabs;
 mod types;
+mod watcher;
 
 pub use history::{ChangeItem, DiffPreviewKind, DiffPreviewLine, make_rollback_temp};
+pub(crate) use history_async::{HistoryCoordinator, PendingAgentTurn, SnapshotState};
 pub use index::{BacklinkItem, OutlineItem, SearchHitItem, TagItem};
 pub use quick_open::{DiagramViewerState, QuickOpenCmd, QuickOpenEntry, QuickOpenState};
 pub use settings::{
@@ -39,7 +42,7 @@ use crate::theme::{Palette, resolve_theme_from_config};
 use crate::tty::{Proto, ProtoArg};
 use crate::ui::SingleLineInput;
 use agent::{AgentPanelState, ApiModelsFetcher};
-use history::init_history_session;
+use history::{init_history_session, init_history_store_lazy};
 use hortus_agent::AgentRuntime;
 use hortus_agent::api::ApiAgentRuntime;
 use hortus_config::{
@@ -49,13 +52,14 @@ use hortus_config::{
 use hortus_history::HistoryStore;
 use hortus_links::KnowledgeIndex;
 use hortus_search::SearchIndex;
-use index::scan_folder_and_index_with_identity;
+use index::scan_folder_and_index_with_watcher;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use types::{ResolvedOpenOptions, effective_mode};
+use watcher::{FolderWatcher, StandaloneWatcher};
 
 pub struct Workspace {
     pub scope: WorkspaceScope,
@@ -81,6 +85,10 @@ pub struct Workspace {
     pub history_note: Option<Key>,
     pub(crate) history_session_created_by_self: bool,
     pub(crate) history_turn_started: bool,
+    pub(crate) create_history_snapshot: bool,
+    pub(crate) history_coord: HistoryCoordinator,
+    pub(crate) folder_watcher: Option<FolderWatcher>,
+    pub(crate) standalone_watcher: Option<StandaloneWatcher>,
     pub changes: Vec<ChangeItem>,
     pub quick_open: QuickOpenState,
     pub diagram_viewer: DiagramViewerState,
@@ -177,6 +185,16 @@ impl Workspace {
             Err(err) if err.kind() == io::ErrorKind::NotFound => false,
             Err(err) => return Err(err),
         };
+        let folder_entry = if is_dir {
+            let canon = fs::canonicalize(&abs)?;
+            let meta = fs::symlink_metadata(&canon)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::other("vault.not_dir"));
+            }
+            canon
+        } else {
+            abs.clone()
+        };
 
         let config_dir = env.dirs.as_ref().map(|d| d.config.clone());
         let mut data_dir = env
@@ -189,7 +207,7 @@ impl Workspace {
                 config_dir.as_deref(),
                 data_dir.as_deref(),
                 cache_dir.as_deref(),
-                &abs,
+                &folder_entry,
             )
         } else {
             (false, false, false)
@@ -259,8 +277,10 @@ impl Workspace {
             history_session_id,
             history_note,
             history_session_created_by_self,
+            folder_watcher,
+            standalone_watcher,
         ) = if is_dir {
-            let scan = scan_folder_and_index_with_identity(&abs, None)?;
+            let (scan, watcher) = scan_folder_and_index_with_watcher(&folder_entry, None)?;
             let (root, root_id, files, search_index, knowledge_index, pending_index_files) = (
                 scan.root,
                 scan.root_id,
@@ -283,12 +303,9 @@ impl Workspace {
                         break;
                     }
                     Err(err) => {
-                        let key = if err.to_string() == "vault.file_too_large" {
-                            Key::StatusFileTooLarge
-                        } else {
-                            Key::StatusExternalReloadFailed
-                        };
-                        open_warning.get_or_insert_with(|| tr(lang, key).to_owned());
+                        open_warning.get_or_insert_with(|| {
+                            tr(lang, index::open_error_key(&err)).to_owned()
+                        });
                     }
                 }
             }
@@ -320,13 +337,13 @@ impl Workspace {
             };
             let (hs, sid, note, created_by_self) = if data_inside_vault {
                 (None, None, Some(Key::StatusHistorySkippedVault), false)
+            } else if env.create_history_snapshot {
+                // Interactive opens stay Idle and never eagerly snapshot the vault.
+                let (hs, note) =
+                    init_history_store_lazy(&root, data_dir.as_deref(), config_store.as_ref());
+                (hs, None, note, false)
             } else {
-                init_history_session(
-                    &root,
-                    data_dir.as_deref(),
-                    config_store.as_ref(),
-                    env.create_history_snapshot,
-                )
+                init_history_session(&root, data_dir.as_deref(), config_store.as_ref(), false)
             };
             (
                 WorkspaceScope::Folder {
@@ -342,6 +359,8 @@ impl Workspace {
                 sid,
                 note,
                 created_by_self,
+                watcher,
+                None,
             )
         } else {
             let session = DocSession::open_standalone_or_new(target, Some(default_mode))?;
@@ -354,6 +373,10 @@ impl Workspace {
                 _ => canonical_path.clone(),
             };
             let display_name = session.display_name.clone();
+            let solo_watcher = canonical_path
+                .exists()
+                .then(|| StandaloneWatcher::open(&canonical_path).ok())
+                .flatten();
             (
                 WorkspaceScope::Standalone {
                     canonical_path: canonical_path.clone(),
@@ -374,6 +397,8 @@ impl Workspace {
                 None,
                 None,
                 false,
+                None,
+                solo_watcher,
             )
         };
 
@@ -383,7 +408,7 @@ impl Workspace {
             active_tab: 0,
             next_tab_id: 2,
             left_tab: LeftTab::Files,
-            right_tab: RightTab::Changes,
+            right_tab: RightTab::Outline,
             focus: FocusPane::Center,
             left_rail_manual: None,
             right_rail_manual: None,
@@ -401,6 +426,10 @@ impl Workspace {
             history_note,
             history_session_created_by_self,
             history_turn_started: false,
+            create_history_snapshot: env.create_history_snapshot,
+            history_coord: HistoryCoordinator::default(),
+            folder_watcher,
+            standalone_watcher,
             changes: Vec::new(),
             quick_open: QuickOpenState::default(),
             diagram_viewer: DiagramViewerState::default(),
@@ -445,7 +474,11 @@ impl Workspace {
         };
         ws.reload_settings_profiles();
         if ws.is_folder() {
-            ws.refresh_changes();
+            if ws.create_history_snapshot {
+                ws.spawn_history_recover_once();
+            } else if ws.history_session_id.is_some() {
+                ws.history_coord.changes_dirty = true;
+            }
         }
         ws.rebuild_quick_open_entries();
         Ok(ws)
@@ -562,6 +595,7 @@ impl Workspace {
         if !self.history_session_created_by_self
             || self.history_turn_started
             || !self.changes.is_empty()
+            || self.history_coord.snapshot_dirty_by_save
         {
             return;
         }
@@ -574,9 +608,6 @@ impl Workspace {
         if let Ok(rec) = store.record(sid)
             && rec.state == hortus_history::SessionState::Ready
             && !store.has_transcript(sid)
-            && store
-                .review(sid, None)
-                .is_ok_and(|summary| summary.entries.is_empty())
         {
             let _ = store.delete_session(sid);
             self.history_session_created_by_self = false;
@@ -587,7 +618,12 @@ impl Workspace {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
+        self.cancel_pending_review(true);
+        self.cancel_pending_snapshot(false, true);
         self.close_backend_and_finish_history();
         self.cleanup_empty_ready_history_session();
+        self.join_history_reapers();
+        self.folder_watcher = None;
+        self.standalone_watcher = None;
     }
 }

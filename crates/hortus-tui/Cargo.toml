@@ -38,6 +38,9 @@ ttf-parser = "=0.25.1"
 unicode-segmentation.workspace = true
 unicode-width = "=0.2.2"
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = "=0.3.18"
+
 [dev-dependencies]
 png = "=0.18.1"
 serde_json.workspace = true

@@ -5,10 +5,11 @@
 //! Left/right rail and Agent composer keyboard routing.
 
 use crate::doc::SourcePos;
-use crate::i18n::format_jumped_heading;
+use crate::i18n::{Key, format_jumped_heading, tr};
 use crate::ui::text_input::has_shortcut_modifier;
 use crate::ui::{InputAction, SelectableList};
 use crate::workspace::agent::{AgentPicker, EffortLevel};
+use crate::workspace::index::open_error_key;
 use crate::workspace::{FocusPane, LeftTab, RightTab, Workspace};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hortus_agent::ApprovalDecision;
@@ -16,13 +17,17 @@ use hortus_agent::ApprovalDecision;
 pub(crate) fn activate_left_rail_item(ws: &mut Workspace, idx: usize) {
     match ws.left_tab {
         LeftTab::Files => {
-            if let Some(rel) = ws.filtered_files().get(idx).cloned() {
-                let _ = ws.open_note_tab(&rel, None);
+            if let Some(rel) = ws.filtered_files().get(idx).cloned()
+                && let Err(err) = ws.open_note_tab(&rel, None)
+            {
+                ws.toast = Some(tr(ws.lang, open_error_key(&err)).to_owned());
             }
         }
         LeftTab::Search => {
-            if let Some(hit) = ws.search_hits.get(idx).cloned() {
-                let _ = ws.open_note_tab(&hit.path, Some(hit.line));
+            if let Some(hit) = ws.search_hits.get(idx).cloned()
+                && let Err(err) = ws.open_note_tab(&hit.path, Some(hit.line))
+            {
+                ws.toast = Some(tr(ws.lang, open_error_key(&err)).to_owned());
             }
         }
         LeftTab::Tags => {
@@ -58,12 +63,27 @@ pub(crate) fn activate_right_rail_item(ws: &mut Workspace, idx: usize, from_keyb
         }
         RightTab::Backlinks => {
             ws.flush_pending_index();
-            if let Some(item) = ws.backlinks().get(idx).cloned() {
-                let _ = ws.open_note_tab(&item.source, Some(item.line));
+            if let Some(item) = ws.backlinks().get(idx).cloned()
+                && let Err(err) = ws.open_note_tab(&item.source, Some(item.line))
+            {
+                ws.toast = Some(tr(ws.lang, open_error_key(&err)).to_owned());
             }
         }
         RightTab::Changes if from_keyboard => {
-            ws.restore_change(idx);
+            if ws.history_session_id.is_none() {
+                if ws.history_snapshot_pending() {
+                    ws.toast = Some(tr(ws.lang, Key::StatusSnapshotPreparing).to_owned());
+                } else if ws.history_store.is_some()
+                    && ws.history_note != Some(Key::StatusHistorySkippedVault)
+                {
+                    ws.start_async_history_snapshot(None);
+                } else {
+                    let key = ws.history_note.unwrap_or(Key::StatusSnapshotUnavailable);
+                    ws.toast = Some(tr(ws.lang, key).to_owned());
+                }
+            } else {
+                ws.restore_change(idx);
+            }
         }
         RightTab::Changes | RightTab::Agent => {}
     }
@@ -279,7 +299,11 @@ pub(super) fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace, term_widt
         }
         KeyCode::Enter => activate_right_rail_item(ws, ws.right_selected, true),
         KeyCode::Char('r') if ws.right_tab == RightTab::Changes && !shortcut => {
-            ws.restore_change(ws.right_selected);
+            if ws.history_session_id.is_none() {
+                activate_right_rail_item(ws, ws.right_selected, true);
+            } else {
+                ws.restore_change(ws.right_selected);
+            }
         }
         _ => {}
     }

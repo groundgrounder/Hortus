@@ -363,7 +363,12 @@ impl Workspace {
 
         if self.is_folder() {
             let _ = self.rescan_folder_after_disk_change();
-            self.refresh_changes();
+            if self.history_session_id.is_some() {
+                self.history_coord.changes_dirty = true;
+                if self.right_tab == crate::workspace::RightTab::Changes {
+                    self.refresh_changes_async();
+                }
+            }
             self.rebuild_quick_open_entries();
         }
 

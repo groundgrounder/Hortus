@@ -40,7 +40,7 @@ impl Workspace {
     }
 
     pub fn poll_agent_events(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_history_events();
         let mut need_fs_sync = false;
         let mut turn_finished = false;
         let mut controls_updated = false;
@@ -338,6 +338,7 @@ impl Workspace {
         self.agent.picker = None;
 
         if prev_profile != opt.profile_id {
+            self.cancel_pending_snapshot(true, false);
             self.agent.cancel_models_refresh();
             self.agent.models_refreshed = false;
             self.close_backend_and_finish_history();
@@ -519,15 +520,36 @@ impl Workspace {
     }
 
     pub fn clear_agent_conversation(&mut self) {
+        self.cancel_pending_snapshot(false, false);
+        self.cancel_pending_review(false);
         self.close_backend_and_finish_history();
         self.agent.messages.clear();
         self.agent.scroll_from_bottom = 0;
         self.agent.picker = None;
         self.agent.draft.clear();
-        self.cleanup_empty_ready_history_session();
+        if self.history_session_created_by_self
+            && !self.history_turn_started
+            && let (Some(store), Some(sid)) = (
+                self.history_store.as_ref(),
+                self.history_session_id.as_deref(),
+            )
+            && store.record(sid).is_ok_and(|rec| {
+                rec.state == hortus_history::SessionState::Ready && !store.has_transcript(sid)
+            })
+        {
+            let _ = store.delete_session(sid);
+        }
+        self.changes.clear();
+        self.pending_restore_confirm = None;
         self.history_session_id = None;
         self.history_session_created_by_self = false;
         self.history_turn_started = false;
+        self.history_coord.snapshot = crate::workspace::SnapshotState::Idle;
+        self.history_coord.changes_dirty = false;
+        self.history_coord.snapshot_dirty_by_save = false;
+        if self.right_tab == crate::workspace::RightTab::Changes {
+            self.right_selected = 0;
+        }
         self.toast = Some(tr(self.lang, Key::AgentStatusCleared).to_owned());
     }
 
@@ -588,7 +610,12 @@ impl Workspace {
                 &tab.session.text(),
             );
         }
-        self.refresh_changes();
+        if self.history_session_id.is_some() {
+            self.history_coord.changes_dirty = true;
+            if self.right_tab == crate::workspace::RightTab::Changes {
+                self.refresh_changes_async();
+            }
+        }
         self.rebuild_quick_open_entries();
         if dirty_disk_updated {
             self.toast = Some(tr(self.lang, Key::AgentStatusDiskUpdatedDirty).to_owned());

@@ -46,12 +46,22 @@ const UNIX_ELOOP: i32 = 40;
 
 pub(crate) struct StagingGuard {
     pub(crate) dir: PathBuf,
-    tempdir: tempfile::TempDir,
+    tempdir: Option<tempfile::TempDir>,
+    cleanup_parent: Option<PathBuf>,
 }
 
 impl StagingGuard {
-    pub(crate) fn into_tempdir(self) -> tempfile::TempDir {
-        self.tempdir
+    pub(crate) fn into_tempdir(mut self) -> tempfile::TempDir {
+        self.tempdir.take().expect("staging tempdir present")
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        drop(self.tempdir.take());
+        if let Some(parent) = self.cleanup_parent.take() {
+            let _ = fs::remove_dir(parent);
+        }
     }
 }
 
@@ -221,12 +231,35 @@ pub(crate) fn choose_same_volume_temp(
     cache_dir: Option<&Path>,
     prefix: &str,
 ) -> Option<StagingGuard> {
+    choose_same_volume_temp_inner(volume_anchor, vault_root, cache_dir, prefix, true)
+}
+
+pub(crate) fn choose_same_volume_temp_outside_only(
+    volume_anchor: &Path,
+    vault_root: Option<&Path>,
+    cache_dir: Option<&Path>,
+    prefix: &str,
+) -> Option<StagingGuard> {
+    choose_same_volume_temp_inner(volume_anchor, vault_root, cache_dir, prefix, false)
+}
+
+fn choose_same_volume_temp_inner(
+    volume_anchor: &Path,
+    vault_root: Option<&Path>,
+    cache_dir: Option<&Path>,
+    prefix: &str,
+    allow_volume_root_fallback: bool,
+) -> Option<StagingGuard> {
     let sub = if prefix.contains("-rb-") {
         "rollback-tmp"
     } else {
         "staging"
     };
-    let mut candidates = vec![std::env::temp_dir()];
+    let mut candidates = Vec::new();
+    if let Some(custom) = std::env::var_os("HORTUS_STAGING_DIR").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(custom));
+    }
+    candidates.push(std::env::temp_dir());
     if let Some(cache) = cache_dir {
         candidates.push(cache.join(sub));
     } else if let Some(dir) = std::env::var_os("HORTUS_CACHE_DIR").filter(|v| !v.is_empty()) {
@@ -242,10 +275,146 @@ pub(crate) fn choose_same_volume_temp(
             candidates.push(xdg.join("hortus").join(sub));
         }
     }
-    if let Some(parent) = vault_root.and_then(Path::parent) {
-        candidates.push(parent.to_path_buf());
+    if let Some(guard) = choose_same_volume_temp_in(volume_anchor, vault_root, &candidates, prefix)
+    {
+        return Some(guard);
     }
-    choose_same_volume_temp_in(volume_anchor, vault_root, &candidates, prefix)
+    // Reuse a hidden 0700 directory in the writable same-volume vault parent instead of
+    // creating visible temp folders that wake file syncers.
+    if let Some(parent) = vault_root.and_then(Path::parent)
+        && let Some(guard) = try_parent_hidden_staging(volume_anchor, vault_root, parent, prefix)
+    {
+        return Some(guard);
+    }
+    if allow_volume_root_fallback && let Some(vault) = vault_root {
+        return try_volume_root_hidden_staging(vault, prefix);
+    }
+    None
+}
+
+fn ensure_private_hidden_dir(dir: &Path) -> Option<(PathBuf, bool)> {
+    let mut created = false;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return None;
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(dir).ok()?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir(dir).ok()?;
+            }
+            created = true;
+        }
+        Err(_) => return None,
+    }
+    let canon = fs::canonicalize(dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(&canon).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.permissions().mode() & 0o077 != 0
+        {
+            if created {
+                let _ = fs::remove_dir(&canon);
+            }
+            return None;
+        }
+    }
+    Some((canon, created))
+}
+
+fn try_parent_hidden_staging(
+    volume_anchor: &Path,
+    vault_root: Option<&Path>,
+    parent: &Path,
+    prefix: &str,
+) -> Option<StagingGuard> {
+    let candidate = parent.join(".hortus-tmp");
+    if let Some(vault) = vault_root
+        && path_inside_vault(&candidate, vault)
+    {
+        return None;
+    }
+    if !same_filesystem(volume_anchor, parent) {
+        return None;
+    }
+    let (canon, created) = ensure_private_hidden_dir(&candidate)?;
+    if vault_root.is_some_and(|vault| path_inside_vault(&canon, vault))
+        || !same_filesystem(volume_anchor, &canon)
+    {
+        if created {
+            let _ = fs::remove_dir(&canon);
+        }
+        return None;
+    }
+    match tempfile::Builder::new().prefix(prefix).tempdir_in(&canon) {
+        Ok(tempdir) => {
+            let dir = tempdir.path().to_path_buf();
+            Some(StagingGuard {
+                dir,
+                tempdir: Some(tempdir),
+                cleanup_parent: created.then_some(canon),
+            })
+        }
+        Err(_) => {
+            if created {
+                let _ = fs::remove_dir(&canon);
+            }
+            None
+        }
+    }
+}
+
+fn try_volume_root_hidden_staging(vault_root: &Path, prefix: &str) -> Option<StagingGuard> {
+    #[cfg(unix)]
+    {
+        let vault_canon = fs::canonicalize(vault_root).ok()?;
+        let staging_root = vault_canon.join(hortus_vault::note::VOLUME_ROOT_STAGING_DIR);
+        let (canon, created) = ensure_private_hidden_dir(&staging_root)?;
+        match tempfile::Builder::new().prefix(prefix).tempdir_in(&canon) {
+            Ok(tempdir) => {
+                let dir = tempdir.path().to_path_buf();
+                use std::os::unix::fs::PermissionsExt;
+                if fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err() {
+                    drop(tempdir);
+                    if created {
+                        let _ = fs::remove_dir(&canon);
+                    }
+                    return None;
+                }
+                Some(StagingGuard {
+                    dir,
+                    tempdir: Some(tempdir),
+                    cleanup_parent: Some(canon),
+                })
+            }
+            Err(_) => {
+                if created {
+                    let _ = fs::remove_dir(&canon);
+                }
+                None
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vault_root, prefix);
+        None
+    }
 }
 
 pub(crate) fn choose_same_volume_temp_in(
@@ -276,7 +445,11 @@ pub(crate) fn choose_same_volume_temp_in(
         match tempfile::Builder::new().prefix(prefix).tempdir_in(&canon) {
             Ok(tempdir) => {
                 let dir = tempdir.path().to_path_buf();
-                return Some(StagingGuard { dir, tempdir });
+                return Some(StagingGuard {
+                    dir,
+                    tempdir: Some(tempdir),
+                    cleanup_parent: None,
+                });
             }
             Err(_) => {
                 cleanup_empty_dirs(&created_dirs);

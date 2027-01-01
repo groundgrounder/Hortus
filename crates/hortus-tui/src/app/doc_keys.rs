@@ -15,6 +15,18 @@ use crate::ui::text_input::has_shortcut_modifier;
 use crate::workspace::Workspace;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+pub(crate) fn save_io_error_key(err: &std::io::Error) -> Key {
+    match err.to_string().as_str() {
+        "note.staging_unavailable" => Key::StatusStagingUnavailable,
+        "note.not_writable" => Key::StatusFileReadOnly,
+        "note.directory_not_writable" => Key::StatusDirReadOnly,
+        "note.symlink" | "vault.symlink_unsupported" => Key::StatusOpenSymlink,
+        "vault.file_too_large" => Key::StatusFileTooLarge,
+        _ if err.kind() == std::io::ErrorKind::PermissionDenied => Key::StatusPermissionDenied,
+        _ => Key::StatusSaveFailed,
+    }
+}
+
 pub(crate) fn handle_save_key(ws: &mut Workspace) {
     let snap = (ws.active_tab_ref().id, ws.active_session().doc.revision());
     let result = if ws.pending_force_save == Some(snap) {
@@ -39,9 +51,9 @@ pub(crate) fn handle_save_key(ws: &mut Workspace) {
             ws.pending_force_save = None;
             Some(tr(ws.lang, Key::StatusFileTooLarge).to_owned())
         }
-        Err(SaveError::Io(_)) => {
+        Err(SaveError::Io(ref err)) => {
             ws.pending_force_save = None;
-            Some(tr(ws.lang, Key::StatusSaveFailed).to_owned())
+            Some(tr(ws.lang, save_io_error_key(err)).to_owned())
         }
     };
 }

@@ -135,6 +135,11 @@ pub fn handle_workspace_key(
                 return false;
             }
         }
+        if ws.history_snapshot_pending() {
+            ws.cancel_pending_snapshot(true, false);
+            ws.toast = Some(tr(ws.lang, Key::StatusSnapshotCancelled).to_owned());
+            return false;
+        }
         if ws.focus == FocusPane::Right
             && ws.right_tab == RightTab::Agent
             && !ws.agent.draft.is_empty()
@@ -357,7 +362,8 @@ pub fn handle_workspace_key(
                 return false;
             }
             KeyCode::Char('o') if !ws.is_folder() => {
-                if ws.upgrade_standalone_to_folder().is_err() {
+                ws.toast = None;
+                if ws.upgrade_standalone_to_folder().is_err() && ws.toast.is_none() {
                     ws.toast = Some(tr(ws.lang, Key::StatusUpgradeFailed).to_owned());
                 }
                 return false;

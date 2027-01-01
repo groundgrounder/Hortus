@@ -256,7 +256,13 @@ impl Workspace {
                     let target_text = self.knowledge_index.text(&target_rel)?;
                     find_heading_line(target_text, heading)
                 });
-                self.open_note_tab(&target_rel, target_line).is_ok()
+                match self.open_note_tab(&target_rel, target_line) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        self.toast = Some(tr(self.lang, open_error_key(&err)).to_owned());
+                        true
+                    }
+                }
             }
             LinkResolution::Ambiguous(_) => {
                 self.toast = Some(tr(self.lang, Key::StatusLinkAmbiguous).to_owned());
@@ -280,10 +286,55 @@ pub(crate) struct FolderScanResult {
     pub pending_index_files: VecDeque<String>,
 }
 
+pub(crate) fn open_error_key(err: &io::Error) -> Key {
+    match err.to_string().as_str() {
+        "vault.file_too_large" => Key::StatusFileTooLarge,
+        "note.symlink" | "vault.symlink_unsupported" => Key::StatusOpenSymlink,
+        _ if err.kind() == io::ErrorKind::NotFound => Key::StatusOpenNotFound,
+        _ if err.kind() == io::ErrorKind::PermissionDenied => Key::StatusPermissionDenied,
+        _ => Key::StatusOpenFailed,
+    }
+}
+
+pub(crate) fn sort_folder_files(files: &mut Vec<String>) {
+    files.sort_by(|a, b| {
+        let rank = |p: &str| match file_kind(p) {
+            Some(FileKind::Markdown) => 0u8,
+            Some(FileKind::Mermaid) => 1u8,
+            _ => 2u8,
+        };
+        rank(a).cmp(&rank(b)).then_with(|| compare_names(a, b))
+    });
+    files.dedup();
+}
+
 pub(crate) fn scan_folder_and_index_with_identity(
     dir: &Path,
     expected_id: Option<DirIdentity>,
 ) -> io::Result<FolderScanResult> {
+    let (scan, watcher) = scan_folder_and_index_inner(dir, expected_id, false)?;
+    drop(watcher);
+    Ok(scan)
+}
+
+pub(crate) fn scan_folder_and_index_with_watcher(
+    dir: &Path,
+    expected_id: Option<DirIdentity>,
+) -> io::Result<(
+    FolderScanResult,
+    Option<crate::workspace::watcher::FolderWatcher>,
+)> {
+    scan_folder_and_index_inner(dir, expected_id, true)
+}
+
+fn scan_folder_and_index_inner(
+    dir: &Path,
+    expected_id: Option<DirIdentity>,
+    keep_watcher: bool,
+) -> io::Result<(
+    FolderScanResult,
+    Option<crate::workspace::watcher::FolderWatcher>,
+)> {
     let initial_id = crate::doc::staging::verify_vault_root(dir, expected_id)?;
     let vault = Vault::open(dir)?;
     let root = vault.root().to_path_buf();
@@ -309,18 +360,15 @@ pub(crate) fn scan_folder_and_index_with_identity(
             break;
         }
     }
-    vault.close();
-    drop(vault);
+    let watcher = if keep_watcher {
+        crate::workspace::watcher::FolderWatcher::spawn(vault).ok()
+    } else {
+        vault.close();
+        drop(vault);
+        None
+    };
 
-    files.sort_by(|a, b| {
-        let rank = |p: &str| match file_kind(p) {
-            Some(FileKind::Markdown) => 0u8,
-            Some(FileKind::Mermaid) => 1u8,
-            _ => 2u8,
-        };
-        rank(a).cmp(&rank(b)).then_with(|| compare_names(a, b))
-    });
-    files.dedup();
+    sort_folder_files(&mut files);
 
     let mut search_index = SearchIndex::new();
     let mut knowledge_index = KnowledgeIndex::new();
@@ -340,14 +388,17 @@ pub(crate) fn scan_folder_and_index_with_identity(
         upsert_indexes(&mut search_index, &mut knowledge_index, rel, &text);
     }
     let pending_index_files: VecDeque<String> = files[sync_end..].iter().cloned().collect();
-    Ok(FolderScanResult {
-        root,
-        root_id,
-        files,
-        search_index,
-        knowledge_index,
-        pending_index_files,
-    })
+    Ok((
+        FolderScanResult {
+            root,
+            root_id,
+            files,
+            search_index,
+            knowledge_index,
+            pending_index_files,
+        },
+        watcher,
+    ))
 }
 
 pub(crate) fn upsert_indexes(

@@ -497,6 +497,10 @@ fn execute_ex_command(ws: &mut Workspace, raw: &str) -> bool {
             let _ = ws.queue_external_editor();
             false
         }
+        "e!" | "edit!" => {
+            ws.reload_active_tab_from_disk();
+            false
+        }
         "set" | "settings" => {
             ws.open_settings(ws.settings.tab);
             false
@@ -553,9 +557,9 @@ fn save_with_toast(ws: &mut Workspace, force: bool) -> bool {
             ws.toast = Some(tr(ws.lang, Key::StatusFileTooLarge).to_owned());
             false
         }
-        Err(SaveError::Io(_)) => {
+        Err(SaveError::Io(ref err)) => {
             ws.pending_force_save = None;
-            ws.toast = Some(tr(ws.lang, Key::StatusSaveFailed).to_owned());
+            ws.toast = Some(tr(ws.lang, crate::app::doc_keys::save_io_error_key(err)).to_owned());
             false
         }
     }

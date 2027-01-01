@@ -139,8 +139,11 @@ impl Workspace {
                     self.right_rail_manual = Some(true);
                 }
                 self.focus = FocusPane::Right;
-                if self.right_tab == RightTab::Changes {
-                    self.refresh_changes();
+                if self.right_tab == RightTab::Changes
+                    && self.history_session_id.is_some()
+                    && self.history_coord.changes_dirty
+                {
+                    self.refresh_changes_async();
                 }
             }
             FocusPane::Center => {}
@@ -179,8 +182,12 @@ impl Workspace {
             self.leave_vim_insert_and_seal_undo();
             self.focus = next;
             self.narrow_overlay_pane = (next != FocusPane::Center).then_some(next);
-            if next == FocusPane::Right && self.right_tab == RightTab::Changes {
-                self.refresh_changes();
+            if next == FocusPane::Right
+                && self.right_tab == RightTab::Changes
+                && self.history_session_id.is_some()
+                && self.history_coord.changes_dirty
+            {
+                self.refresh_changes_async();
             }
             return;
         }
@@ -205,8 +212,11 @@ impl Workspace {
                     self.wide_overlay_cycle = true;
                     self.left_rail_manual = Some(false);
                     self.right_rail_manual = Some(true);
-                    if self.right_tab == RightTab::Changes {
-                        self.refresh_changes();
+                    if self.right_tab == RightTab::Changes
+                        && self.history_session_id.is_some()
+                        && self.history_coord.changes_dirty
+                    {
+                        self.refresh_changes_async();
                     }
                 }
                 FocusPane::Center => {
@@ -241,8 +251,12 @@ impl Workspace {
             if next == FocusPane::Center {
                 self.narrow_overlay_pane = None;
             }
-            if next == FocusPane::Right && self.right_tab == RightTab::Changes {
-                self.refresh_changes();
+            if next == FocusPane::Right
+                && self.right_tab == RightTab::Changes
+                && self.history_session_id.is_some()
+                && self.history_coord.changes_dirty
+            {
+                self.refresh_changes_async();
             }
         } else if next == FocusPane::Center {
             self.narrow_overlay_pane = None;
@@ -285,7 +299,9 @@ impl Workspace {
             self.right_rail_manual = Some(true);
         }
         if tab == RightTab::Changes {
-            self.refresh_changes();
+            if self.history_session_id.is_some() && self.history_coord.changes_dirty {
+                self.refresh_changes_async();
+            }
         } else if tab == RightTab::Backlinks {
             self.flush_pending_index();
         }

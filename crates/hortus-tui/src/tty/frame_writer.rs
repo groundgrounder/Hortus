@@ -22,6 +22,60 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static PANIC_TTY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANIC_RAW_MODE: AtomicBool = AtomicBool::new(false);
+static PANIC_ALT_SCREEN: AtomicBool = AtomicBool::new(false);
+static PANIC_MOUSE_CAPTURE: AtomicBool = AtomicBool::new(false);
+static PANIC_BRACKETED_PASTE: AtomicBool = AtomicBool::new(false);
+static PANIC_KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+static PANIC_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static PANIC_CURSOR_SHAPE_MODIFIED: AtomicBool = AtomicBool::new(false);
+static PANIC_SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Best-effort synchronous terminal restore invoked from the panic hook before printing traces.
+pub fn restore_terminal_on_panic() {
+    if !PANIC_TTY_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let alt = PANIC_ALT_SCREEN.swap(false, Ordering::AcqRel);
+    let sync = PANIC_SYNC_ACTIVE.swap(false, Ordering::AcqRel);
+    let kbd = PANIC_KEYBOARD_ENHANCED.swap(false, Ordering::AcqRel);
+    let shape = PANIC_CURSOR_SHAPE_MODIFIED.swap(false, Ordering::AcqRel);
+    let paste = PANIC_BRACKETED_PASTE.swap(false, Ordering::AcqRel);
+    let mouse = PANIC_MOUSE_CAPTURE.swap(false, Ordering::AcqRel);
+    let hidden = PANIC_CURSOR_HIDDEN.swap(false, Ordering::AcqRel);
+    let raw = PANIC_RAW_MODE.swap(false, Ordering::AcqRel);
+
+    let mut out = io::stdout();
+    if sync || alt {
+        let _ = out.write_all(SYNC_END.as_bytes());
+    }
+    if kbd {
+        let _ = out.write_all(KEYBOARD_ENHANCE_DISABLE.as_bytes());
+    }
+    if alt || shape {
+        let _ = out.write_all(CURSOR_RESET_SHAPE.as_bytes());
+    }
+    let _ = out.write_all(SGR_RESET.as_bytes());
+    if paste {
+        let _ = out.write_all(BRACKETED_PASTE_DISABLE.as_bytes());
+    }
+    if mouse {
+        let _ = out.write_all(MOUSE_DISABLE.as_bytes());
+    }
+    if hidden || alt {
+        let _ = out.write_all(CURSOR_SHOW.as_bytes());
+    }
+    if alt {
+        let _ = out.write_all(ALT_SCREEN_LEAVE.as_bytes());
+    }
+    let _ = out.flush();
+    if raw {
+        let _ = disable_raw_mode();
+    }
+}
 
 #[derive(Clone, Default)]
 struct SharedBuf(Rc<RefCell<Vec<u8>>>);
@@ -97,25 +151,54 @@ impl TerminalGuard {
         };
         enable_raw_mode().map_err(|e| e.to_string())?;
         guard.raw_mode = true;
+        guard.sync_panic_state();
 
         let mut out = io::stdout();
         write_and_flush(&mut out, ALT_SCREEN_ENTER).map_err(|e| e.to_string())?;
         guard.alt_screen = true;
+        guard.sync_panic_state();
 
         // Enable button/scroll/drag + SGR coordinates without `?1003h` hover spam.
         write_and_flush(&mut out, MOUSE_ENABLE).map_err(|e| e.to_string())?;
         guard.mouse_capture = true;
+        guard.sync_panic_state();
 
         write_and_flush(&mut out, BRACKETED_PASTE_ENABLE).map_err(|e| e.to_string())?;
         guard.bracketed_paste = true;
+        guard.sync_panic_state();
 
         write_and_flush(&mut out, CURSOR_HIDE).map_err(|e| e.to_string())?;
         guard.cursor_hidden = true;
+        guard.sync_panic_state();
 
         write_and_flush(&mut out, KEYBOARD_ENHANCE_ENABLE).map_err(|e| e.to_string())?;
         guard.keyboard_enhanced = true;
+        guard.sync_panic_state();
 
         Ok(guard)
+    }
+
+    fn sync_panic_state(&self) {
+        if !self.drop_to_stdout {
+            return;
+        }
+        let any = self.raw_mode
+            || self.alt_screen
+            || self.mouse_capture
+            || self.bracketed_paste
+            || self.keyboard_enhanced
+            || self.cursor_hidden
+            || self.cursor_shape_modified
+            || self.sync_active;
+        PANIC_RAW_MODE.store(self.raw_mode, Ordering::Release);
+        PANIC_ALT_SCREEN.store(self.alt_screen, Ordering::Release);
+        PANIC_MOUSE_CAPTURE.store(self.mouse_capture, Ordering::Release);
+        PANIC_BRACKETED_PASTE.store(self.bracketed_paste, Ordering::Release);
+        PANIC_KEYBOARD_ENHANCED.store(self.keyboard_enhanced, Ordering::Release);
+        PANIC_CURSOR_HIDDEN.store(self.cursor_hidden, Ordering::Release);
+        PANIC_CURSOR_SHAPE_MODIFIED.store(self.cursor_shape_modified, Ordering::Release);
+        PANIC_SYNC_ACTIVE.store(self.sync_active, Ordering::Release);
+        PANIC_TTY_ACTIVE.store(any, Ordering::Release);
     }
 
     /// Creates a detached guard for off-terminal frame capture without mutating host TTY state.
@@ -182,20 +265,26 @@ impl TerminalGuard {
             self.alt_screen = false;
         }
         let _ = out.flush();
+        self.sync_panic_state();
     }
 
     /// Re-enters alt-screen, mouse capture, bracketed paste, and hidden cursor into `out`.
     pub fn write_resume_into(&mut self, out: &mut impl Write) -> Result<(), String> {
         write_and_flush(out, ALT_SCREEN_ENTER).map_err(|e| e.to_string())?;
         self.alt_screen = true;
+        self.sync_panic_state();
         write_and_flush(out, MOUSE_ENABLE).map_err(|e| e.to_string())?;
         self.mouse_capture = true;
+        self.sync_panic_state();
         write_and_flush(out, BRACKETED_PASTE_ENABLE).map_err(|e| e.to_string())?;
         self.bracketed_paste = true;
+        self.sync_panic_state();
         write_and_flush(out, CURSOR_HIDE).map_err(|e| e.to_string())?;
         self.cursor_hidden = true;
+        self.sync_panic_state();
         write_and_flush(out, KEYBOARD_ENHANCE_ENABLE).map_err(|e| e.to_string())?;
         self.keyboard_enhanced = true;
+        self.sync_panic_state();
         self.refresh_cell_metrics();
         Ok(())
     }
@@ -207,6 +296,7 @@ impl TerminalGuard {
             disable_raw_mode().map_err(|e| e.to_string())?;
             self.raw_mode = false;
         }
+        self.sync_panic_state();
         Ok(())
     }
 
@@ -218,6 +308,7 @@ impl TerminalGuard {
         if self.drop_to_stdout && !self.raw_mode {
             enable_raw_mode().map_err(|e| e.to_string())?;
             self.raw_mode = true;
+            self.sync_panic_state();
         }
         self.write_resume_into(out)
     }
@@ -234,6 +325,7 @@ impl Drop for TerminalGuard {
             let _ = disable_raw_mode();
             self.raw_mode = false;
         }
+        self.sync_panic_state();
     }
 }
 

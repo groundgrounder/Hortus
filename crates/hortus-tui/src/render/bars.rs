@@ -334,6 +334,16 @@ pub(super) fn render_statusline_workspace(
                 Style::default().fg(palette.accent_color()).bg(bar_bg),
             );
         }
+        if session.read_only && left_x + 1 < lim {
+            left_x = put_str(
+                buf,
+                left_x + 1,
+                y,
+                lim,
+                tr(ws.lang, Key::StatusReadOnly),
+                Style::default().fg(palette.accent_color()).bg(bar_bg),
+            );
+        }
         if let Some(msg) = ws.toast.as_deref().filter(|m| !m.is_empty())
             && left_x + 2 < lim
         {

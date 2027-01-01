@@ -41,10 +41,6 @@ fn file_has_trailing_separator(path: &Path) -> bool {
     matches!(raw.last(), Some(b'/')) || (cfg!(windows) && matches!(raw.last(), Some(b'\\')))
 }
 
-fn is_os_root_symlink_alias(path: &Path) -> bool {
-    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
-}
-
 impl DocSession {
     /// Opens an existing standalone file or creates an unsaved buffer bound to a valid new path.
     pub(crate) fn open_standalone_or_new(
@@ -82,16 +78,21 @@ impl DocSession {
         let Some(parent) = abs.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return Err(io::Error::other("note.missing_parent"));
         };
-        let parent_meta = fs::symlink_metadata(parent)?;
-        if parent_meta.file_type().is_symlink() && !is_os_root_symlink_alias(parent) {
-            return Err(io::Error::other("note.symlink"));
-        }
-        if !fs::metadata(parent)?.is_dir() {
+        let canonical_parent = fs::canonicalize(parent).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                io::Error::other("note.missing_parent")
+            } else {
+                err
+            }
+        })?;
+        if !fs::metadata(&canonical_parent)?.is_dir() {
             return Err(io::Error::other("note.missing_parent"));
         }
-        let canonical_parent = fs::canonicalize(parent)?;
         let canonical_path = canonical_parent.join(raw_name);
         match fs::symlink_metadata(&canonical_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::other("note.symlink"));
+            }
             Ok(_) => return Err(io::Error::other("note.already_exists")),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
@@ -107,6 +108,7 @@ impl DocSession {
         };
         let display_name = name_str.to_owned();
         let mode = explicit_mode.unwrap_or(Mode::Edit);
+        let read_only = !hortus_vault::note::writable_directory(&canonical_parent);
         let mut session = Self {
             open_path: Some(canonical_path.clone()),
             scope: SessionScope::Standalone {
@@ -117,6 +119,7 @@ impl DocSession {
             format: Format::default(),
             baseline: None,
             dirty: false,
+            read_only,
             mode,
             cursor: SourcePos::default(),
             cursor_affinity: WrapAffinity::Downstream,
@@ -210,6 +213,48 @@ impl DocSession {
         self.apply_folder_target(root, Some(root_id), rel_path);
     }
 
+    pub fn reload_from_disk(&mut self) -> io::Result<()> {
+        let path = match &self.scope {
+            SessionScope::Folder { root, root_id } => {
+                if self.display_name.is_empty() {
+                    return Ok(());
+                }
+                let checked = crate::doc::staging::verify_folder_note_path(
+                    root,
+                    *root_id,
+                    &self.display_name,
+                )?;
+                self.open_path = Some(checked.clone());
+                checked
+            }
+            SessionScope::Standalone { .. } => {
+                let Some(path) = self.open_path.clone() else {
+                    return Ok(());
+                };
+                path
+            }
+        };
+        let (doc, format, baseline) = read_document(&path)?;
+        self.doc = doc;
+        self.format = format;
+        self.baseline = baseline;
+        self.dirty = false;
+        self.read_only = compute_read_only(Some(&path));
+        self.cursor_affinity = WrapAffinity::Downstream;
+        self.free_scroll = false;
+        self.pending_table_space = None;
+        self.active_table_cell = None;
+        self.pending_scroll_to_cursor = false;
+        self.collapsed_drawer = None;
+        self.expanded_drawer = None;
+        self.undo.reset();
+        *self.cache.borrow_mut() = None;
+        let _ = self.ensure_parsed_mut();
+        self.clamp_cursor();
+        self.sanitize_edit_cursor_landing();
+        Ok(())
+    }
+
     /// Saves atomically using `hortus-vault` without leaving hidden or temp files inside vaults.
     pub fn save(&mut self) -> Result<(), SaveError> {
         self.save_inner(false, None)
@@ -260,6 +305,7 @@ impl DocSession {
                 )?;
                 self.baseline = Some(next);
                 self.dirty = false;
+                self.read_only = false;
                 self.undo.clear_top_pending_table_space();
                 self.undo.mark_saved();
                 Ok(())
@@ -300,6 +346,7 @@ impl DocSession {
                 )?;
                 self.baseline = Some(next);
                 self.dirty = false;
+                self.read_only = false;
                 self.undo.clear_top_pending_table_space();
                 self.undo.mark_saved();
                 Ok(())
@@ -313,5 +360,18 @@ fn read_baseline_for_force(path: &Path) -> io::Result<Option<DiskVersion>> {
         Ok(bytes) => Ok(Some(DiskVersion::new(bytes))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn compute_read_only(path: Option<&Path>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    match fs::symlink_metadata(path) {
+        Ok(_) => !hortus_vault::note::writable(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => path
+            .parent()
+            .is_some_and(|parent| !hortus_vault::note::writable_directory(parent)),
+        Err(_) => true,
     }
 }

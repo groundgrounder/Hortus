@@ -10,6 +10,7 @@ mod keys;
 mod mouse;
 mod rail_keys;
 mod settings_keys;
+mod signals;
 pub mod vim;
 
 pub use keys::handle_workspace_key;
@@ -87,6 +88,8 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
         ws.toast = Some(crate::i18n::tr(ws.lang, key).to_owned());
     }
 
+    let _panic_guard = signals::PanicHookGuard::install();
+    let exit_signals = signals::SignalExitGuard::install()?;
     let mut guard = TerminalGuard::enter(ws.proto)?;
     let (init_w, init_h) = crossterm::terminal::size().map_err(|e| e.to_string())?;
     let mut current_area = Rect::new(0, 0, init_w, init_h);
@@ -105,6 +108,12 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
     let mut last_geom = workspace_geometry(current_area, &ws);
 
     loop {
+        if exit_signals.should_exit() {
+            break;
+        }
+        if ws.poll_fs_events() {
+            dirty = true;
+        }
         if ws.poll_agent_events() {
             dirty = true;
         }
@@ -208,14 +217,27 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
 
         let poll_timeout = if !ws.pending_index_files.is_empty() {
             Duration::from_millis(8)
+        } else if ws.agent.is_busy()
+            || ws.settings.is_testing_connection()
+            || ws.history_snapshot_pending()
+            || ws.changes_refresh_pending()
+        {
+            Duration::from_millis(32)
         } else if ws.agent.active_thought_tenth_sec().is_some() {
             Duration::from_millis(100)
-        } else if ws.agent.is_busy() || ws.settings.is_testing_connection() {
-            Duration::from_millis(32)
         } else {
-            Duration::from_millis(500)
+            Duration::from_millis(120)
         };
-        if !event::poll(poll_timeout).map_err(|e| e.to_string())? {
+        let poll_ready = match event::poll(poll_timeout) {
+            Ok(ready) => ready,
+            Err(_) if exit_signals.should_exit() => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        if exit_signals.should_exit() {
+            break;
+        }
+        if !poll_ready {
             if !ws.pending_index_files.is_empty() {
                 let indexed = ws.index_next_batch(INDEX_IDLE_CHUNK);
                 if indexed > 0 {
@@ -236,7 +258,13 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
         }
 
         let mut should_quit = false;
-        let mut first = Some(event::read().map_err(|e| e.to_string())?);
+        let first_event = match event::read() {
+            Ok(ev) => ev,
+            Err(_) if exit_signals.should_exit() => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut first = Some(first_event);
 
         while let Some(ev) = first.take().or_else(|| {
             event::poll(Duration::ZERO)
@@ -336,7 +364,7 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
             }
         }
 
-        if should_quit {
+        if should_quit || exit_signals.should_exit() {
             break;
         }
         if let Some(req) = ws.pending_external_editor.take() {
@@ -351,6 +379,9 @@ pub fn run_interactive(opts: RunOptions<'_>) -> Result<(), String> {
                 current_area,
             ) {
                 ws.toast = Some(err);
+            }
+            if exit_signals.should_exit() {
+                break;
             }
             let (cols, rows) =
                 crossterm::terminal::size().unwrap_or((current_area.width, current_area.height));

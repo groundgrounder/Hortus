@@ -27,6 +27,7 @@ pub struct DocSession {
     pub format: Format,
     pub baseline: Option<DiskVersion>,
     pub dirty: bool,
+    pub read_only: bool,
     pub mode: Mode,
     pub cursor: SourcePos,
     pub cursor_affinity: WrapAffinity,
@@ -103,6 +104,7 @@ impl DocSession {
         let kind = file_kind_to_document_kind(standalone_file_kind(&target.canonical_path));
         let syntax_lang = syntax_lang_for_name(&display_name, kind);
         let mode = explicit_mode.unwrap_or(Mode::Edit);
+        let read_only = crate::doc::session_io::compute_read_only(Some(&target.canonical_path));
         let mut session = Self {
             open_path: Some(target.canonical_path.clone()),
             scope: SessionScope::Standalone {
@@ -113,6 +115,7 @@ impl DocSession {
             format,
             baseline,
             dirty: false,
+            read_only,
             mode,
             cursor: SourcePos::default(),
             cursor_affinity: WrapAffinity::Downstream,
@@ -163,6 +166,7 @@ impl DocSession {
     }
 
     pub(super) fn build_folder_session(init: FolderSessionInit) -> Self {
+        let read_only = crate::doc::session_io::compute_read_only(init.open_path.as_deref());
         Self {
             scope: SessionScope::Folder {
                 root: init.root,
@@ -172,6 +176,7 @@ impl DocSession {
             format: init.format,
             baseline: init.baseline,
             dirty: false,
+            read_only,
             mode: init.mode,
             cursor: SourcePos::default(),
             cursor_affinity: WrapAffinity::Downstream,
@@ -204,6 +209,7 @@ impl DocSession {
     ) {
         let full = crate::doc::staging::verify_folder_note_path(&root, root_id, rel_path).ok();
         self.scope = SessionScope::Folder { root, root_id };
+        self.read_only = crate::doc::session_io::compute_read_only(full.as_deref());
         self.open_path = full;
         self.kind = file_kind_to_document_kind(file_kind(rel_path));
         self.syntax_lang = syntax_lang_for_name(rel_path, self.kind);
@@ -316,47 +322,6 @@ impl DocSession {
             .ok()
             .map(|headings| outline_items_from_headings(text, byte_starts, u16_starts, headings))
             .unwrap_or_default()
-    }
-
-    pub fn reload_from_disk(&mut self) -> io::Result<()> {
-        let path = match &self.scope {
-            SessionScope::Folder { root, root_id } => {
-                if self.display_name.is_empty() {
-                    return Ok(());
-                }
-                let checked = crate::doc::staging::verify_folder_note_path(
-                    root,
-                    *root_id,
-                    &self.display_name,
-                )?;
-                self.open_path = Some(checked.clone());
-                checked
-            }
-            SessionScope::Standalone { .. } => {
-                let Some(path) = self.open_path.clone() else {
-                    return Ok(());
-                };
-                path
-            }
-        };
-        let (doc, format, baseline) = read_document(&path)?;
-        self.doc = doc;
-        self.format = format;
-        self.baseline = baseline;
-        self.dirty = false;
-        self.cursor_affinity = WrapAffinity::Downstream;
-        self.free_scroll = false;
-        self.pending_table_space = None;
-        self.active_table_cell = None;
-        self.pending_scroll_to_cursor = false;
-        self.collapsed_drawer = None;
-        self.expanded_drawer = None;
-        self.undo.reset();
-        *self.cache.borrow_mut() = None;
-        let _ = self.ensure_parsed_mut();
-        self.clamp_cursor();
-        self.sanitize_edit_cursor_landing();
-        Ok(())
     }
 
     pub(crate) fn snapshot_for_undo(&self) -> UndoSnapshot {

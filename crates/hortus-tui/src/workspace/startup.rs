@@ -79,15 +79,15 @@ fn is_valid_fallback_folder(candidate: &str) -> Option<PathBuf> {
     if candidate.trim().is_empty() {
         return None;
     }
-    let path = PathBuf::from(candidate);
-    let meta = fs::symlink_metadata(&path).ok()?;
+    let canon = fs::canonicalize(candidate).ok()?;
+    let meta = fs::symlink_metadata(&canon).ok()?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return None;
     }
-    if is_forbidden_folder_root(&path) {
+    if is_forbidden_folder_root(&canon) {
         return None;
     }
-    Some(path)
+    Some(canon)
 }
 
 fn fallback_folder_from_session(dirs: &Directories) -> Option<PathBuf> {

@@ -8,8 +8,11 @@ use crate::doc::session::DocSession;
 use crate::doc::{Mode, SaveError, SourcePos};
 use crate::i18n::{Key, tr};
 use crate::theme::{custom_theme_toml_for_palette, resolve_theme_from_config};
-use crate::workspace::history::init_history_session;
-use crate::workspace::index::{scan_folder_and_index_with_identity, upsert_indexes};
+use crate::workspace::history::{init_history_session, init_history_store_lazy};
+use crate::workspace::index::{
+    open_error_key, scan_folder_and_index_with_watcher, sort_folder_files, upsert_indexes,
+};
+use crate::workspace::startup::{is_forbidden_folder_root, record_last_opened_folder};
 use crate::workspace::{
     BufferTab, FocusPane, LeftTab, RightTab, TabKind, Workspace, WorkspaceScope,
     resolve_effective_osc66, resolve_effective_proto, resolve_keymap, resolve_language,
@@ -110,7 +113,20 @@ impl Workspace {
         let Some(parent) = canonical.parent() else {
             return Ok(false);
         };
-        let scan = scan_folder_and_index_with_identity(parent, None)?;
+        let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        if is_forbidden_folder_root(&canonical_parent) {
+            self.toast = Some(tr(self.lang, Key::StatusUpgradeForbiddenRoot).to_owned());
+            return Err(io::Error::other("vault.forbidden_root"));
+        }
+        if canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            self.toast = Some(tr(self.lang, Key::StatusUpgradeHiddenFile).to_owned());
+            return Err(io::Error::other("note.hidden_file"));
+        }
+        let (scan, watcher) = scan_folder_and_index_with_watcher(&canonical_parent, None)?;
         let (root, root_id, files, search_index, knowledge_index, pending_index_files) = (
             scan.root,
             scan.root_id,
@@ -139,22 +155,40 @@ impl Workspace {
             })
             .unwrap_or_default();
         let rebuilt = crate::doc::staging::verify_folder_note_path(&root, Some(root_id), &rel)?;
-        let rebuilt_canon = fs::canonicalize(&rebuilt)?;
-        if rebuilt_canon != canonical {
-            return Err(io::Error::other("note.path_mismatch"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let orig_meta = fs::symlink_metadata(&canonical)?;
-            let rebuilt_meta = fs::symlink_metadata(&rebuilt_canon)?;
-            if orig_meta.file_type().is_symlink()
-                || rebuilt_meta.file_type().is_symlink()
-                || orig_meta.dev() != rebuilt_meta.dev()
-                || orig_meta.ino() != rebuilt_meta.ino()
-            {
-                return Err(io::Error::other("note.identity_mismatch"));
+        match fs::symlink_metadata(&canonical) {
+            Ok(orig_meta) => {
+                let rebuilt_canon = fs::canonicalize(&rebuilt)?;
+                if rebuilt_canon != canonical {
+                    return Err(io::Error::other("note.path_mismatch"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let rebuilt_meta = fs::symlink_metadata(&rebuilt_canon)?;
+                    if orig_meta.file_type().is_symlink()
+                        || rebuilt_meta.file_type().is_symlink()
+                        || orig_meta.dev() != rebuilt_meta.dev()
+                        || orig_meta.ino() != rebuilt_meta.ino()
+                    {
+                        return Err(io::Error::other("note.identity_mismatch"));
+                    }
+                }
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Allow upgrading an unsaved brand-new standalone note; first Ctrl+S publishes it.
+                if rebuilt != canonical {
+                    return Err(io::Error::other("note.path_mismatch"));
+                }
+                match fs::symlink_metadata(&rebuilt) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(io::Error::other("note.symlink"));
+                    }
+                    Ok(_) => return Err(io::Error::other("note.identity_mismatch")),
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(err) => return Err(err),
         }
         self.leave_vim_insert_and_seal_undo();
 
@@ -190,14 +224,26 @@ impl Workspace {
         }
         let (hs, sid, note, created_by_self) = if data_inside {
             (None, None, Some(Key::StatusHistorySkippedVault), false)
+        } else if self.create_history_snapshot {
+            let (hs, note) = init_history_store_lazy(
+                &root,
+                self.data_dir.as_deref(),
+                self.config_store.as_ref(),
+            );
+            (hs, None, note, false)
         } else {
             init_history_session(
                 &root,
                 self.data_dir.as_deref(),
                 self.config_store.as_ref(),
-                true,
+                false,
             )
         };
+        if !cache_inside {
+            record_last_opened_folder(self.cache_dir.as_deref(), &root);
+        }
+        self.standalone_watcher = None;
+        self.folder_watcher = watcher;
         self.scope = WorkspaceScope::Folder {
             root,
             root_id,
@@ -217,10 +263,15 @@ impl Workspace {
         self.history_note = note;
         self.history_session_created_by_self = created_by_self;
         self.history_turn_started = false;
+        self.history_coord.snapshot = crate::workspace::SnapshotState::Idle;
+        self.history_coord.changes_dirty = self.history_session_id.is_some();
+        self.changes.clear();
         self.left_tab = LeftTab::Files;
-        self.right_tab = RightTab::Changes;
+        self.right_tab = RightTab::Outline;
         self.focus = FocusPane::Center;
-        self.refresh_changes();
+        if self.create_history_snapshot {
+            self.spawn_history_recover_once();
+        }
         self.rebuild_quick_open_entries();
         self.toast = Some(tr(self.lang, Key::StatusUpgradedFolder).to_owned());
         Ok(true)
@@ -310,14 +361,24 @@ impl Workspace {
         self.pending_force_save = None;
         match kind {
             TabKind::VaultNote { rel_path } if !rel_path.is_empty() => {
+                if let WorkspaceScope::Folder { files, .. } = &mut self.scope
+                    && !files.iter().any(|f| f == &rel_path)
+                {
+                    files.push(rel_path.clone());
+                    sort_folder_files(files);
+                }
                 upsert_indexes(
                     &mut self.search_index,
                     &mut self.knowledge_index,
                     &rel_path,
                     &updated_text,
                 );
-                if self.is_folder() {
-                    self.refresh_changes();
+                if self.history_session_id.is_some() {
+                    self.history_coord.snapshot_dirty_by_save = true;
+                    self.history_coord.changes_dirty = true;
+                    if self.right_tab == RightTab::Changes {
+                        self.refresh_changes_async();
+                    }
                 }
                 self.rebuild_quick_open_entries();
                 self.toast = Some(tr(self.lang, Key::StatusSaved).to_owned());
@@ -384,10 +445,53 @@ impl Workspace {
                 self.toast = Some(tr(self.lang, Key::EmptyFolder).to_owned());
             }
             _ => {
+                self.attach_standalone_watcher_if_exists();
                 self.toast = Some(tr(self.lang, Key::StatusSaved).to_owned());
             }
         }
         Ok(())
+    }
+
+    pub fn reload_active_tab_from_disk(&mut self) -> bool {
+        self.leave_vim_insert_and_seal_undo();
+        let kind = self.active_tab_ref().kind.clone();
+        match self.active_session_mut().reload_from_disk() {
+            Ok(()) => {
+                self.pending_force_save = None;
+                self.pending_close_tab = None;
+                self.pending_quit_confirm = None;
+                let text = self.active_session().text();
+                match kind {
+                    TabKind::VaultNote { rel_path } if !rel_path.is_empty() => {
+                        upsert_indexes(
+                            &mut self.search_index,
+                            &mut self.knowledge_index,
+                            &rel_path,
+                            &text,
+                        );
+                        if self.history_session_id.is_some() {
+                            self.history_coord.changes_dirty = true;
+                            if self.right_tab == RightTab::Changes {
+                                self.refresh_changes_async();
+                            }
+                        }
+                    }
+                    TabKind::ConfigToml { .. } => {
+                        let _ = self.reload_config_and_theme(true);
+                    }
+                    TabKind::CustomThemeToml { .. } => {
+                        let _ = self.reload_config_and_theme(false);
+                    }
+                    _ => {}
+                }
+                self.toast = Some(tr(self.lang, Key::StatusExternalReloaded).to_owned());
+                true
+            }
+            Err(err) => {
+                self.toast = Some(tr(self.lang, open_error_key(&err)).to_owned());
+                false
+            }
+        }
     }
 
     pub fn open_config_toml_tab(&mut self) -> io::Result<()> {

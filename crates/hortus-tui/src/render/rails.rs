@@ -597,9 +597,35 @@ pub(super) fn render_right_rail(
             }
         }
         RightTab::Changes => {
+            if ws.history_snapshot_pending() {
+                put_str(
+                    buf,
+                    rect.x + 2,
+                    body_y,
+                    right_lim,
+                    tr(ws.lang, Key::ChangesPreparing),
+                    muted,
+                );
+                return;
+            }
             if ws.history_session_id.is_none() {
-                let msg = ws.history_note.unwrap_or(Key::ChangesUnavailable);
+                let msg = ws.history_note.unwrap_or(if ws.history_store.is_some() {
+                    Key::ChangesIdleHint
+                } else {
+                    Key::ChangesUnavailable
+                });
                 put_str(buf, rect.x + 2, body_y, right_lim, tr(ws.lang, msg), muted);
+                return;
+            }
+            if ws.changes_refresh_pending() && ws.changes.is_empty() {
+                put_str(
+                    buf,
+                    rect.x + 2,
+                    body_y,
+                    right_lim,
+                    tr(ws.lang, Key::ChangesRefreshing),
+                    muted,
+                );
                 return;
             }
             if ws.changes.is_empty() {

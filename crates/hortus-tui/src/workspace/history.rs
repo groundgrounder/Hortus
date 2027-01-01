@@ -12,7 +12,9 @@ use hortus_history::HistoryStore;
 use hortus_history::review::{ChangeKind, ReviewEntry};
 use hortus_history::rollback::RollbackExpectation;
 use std::fs;
+use std::io;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 const MAX_DIFF_PREVIEW_LINES: usize = 6;
 
@@ -36,59 +38,87 @@ pub struct ChangeItem {
     pub preview_lines: Vec<DiffPreviewLine>,
 }
 
+pub(crate) fn compute_changes(
+    store: &HistoryStore,
+    session_id: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<ChangeItem>, String> {
+    let summary = store
+        .review(session_id, cancel)
+        .map_err(|e| e.to_string())?;
+    let mut items = Vec::with_capacity(summary.entries.len());
+    for entry in summary.entries {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("history.cancelled".into());
+        }
+        let (mut add_count, mut del_count, mut preview_lines) = (0usize, 0usize, Vec::new());
+        let path = entry.new_path.as_deref().unwrap_or(&entry.id);
+        let old_path = (entry.change == ChangeKind::Renamed)
+            .then_some(entry.old_path.as_deref())
+            .flatten();
+        if let Ok(detail) = store.review_entry(session_id, path, old_path, cancel) {
+            for hunk in &detail.hunks {
+                for line in &hunk.lines {
+                    match line.kind.as_str() {
+                        "added" => {
+                            add_count += 1;
+                            if preview_lines.len() < MAX_DIFF_PREVIEW_LINES {
+                                preview_lines.push(DiffPreviewLine {
+                                    kind: DiffPreviewKind::Added,
+                                    text: format!("+ {}", line.text),
+                                });
+                            }
+                        }
+                        "removed" => {
+                            del_count += 1;
+                            if preview_lines.len() < MAX_DIFF_PREVIEW_LINES {
+                                preview_lines.push(DiffPreviewLine {
+                                    kind: DiffPreviewKind::Removed,
+                                    text: format!("- {}", line.text),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        items.push(ChangeItem {
+            entry,
+            add_count,
+            del_count,
+            preview_lines,
+        });
+    }
+    Ok(items)
+}
+
+pub(crate) fn restore_io_error_key(err: &io::Error) -> Key {
+    match err.to_string().as_str() {
+        "note.staging_unavailable" => Key::StatusStagingUnavailable,
+        "note.not_writable" => Key::StatusFileReadOnly,
+        "note.directory_not_writable" => Key::StatusDirReadOnly,
+        "note.symlink" | "vault.symlink_unsupported" => Key::StatusOpenSymlink,
+        "vault.file_too_large" => Key::StatusFileTooLarge,
+        _ if err.kind() == io::ErrorKind::PermissionDenied => Key::StatusPermissionDenied,
+        _ => Key::StatusRestoreFailed,
+    }
+}
+
 impl Workspace {
     pub fn refresh_changes(&mut self) {
+        self.cancel_pending_review(false);
         self.changes.clear();
+        self.history_coord.changes_dirty = false;
         let (Some(store), Some(session_id)) = (
             self.history_store.as_ref(),
             self.history_session_id.as_deref(),
         ) else {
             return;
         };
-        let Ok(summary) = store.review(session_id, None) else {
+        let Ok(items) = compute_changes(store, session_id, None) else {
             return;
         };
-        let mut items = Vec::with_capacity(summary.entries.len());
-        for entry in summary.entries {
-            let (mut add_count, mut del_count, mut preview_lines) = (0usize, 0usize, Vec::new());
-            let path = entry.new_path.as_deref().unwrap_or(&entry.id);
-            let old_path = (entry.change == ChangeKind::Renamed)
-                .then_some(entry.old_path.as_deref())
-                .flatten();
-            if let Ok(detail) = store.review_entry(session_id, path, old_path, None) {
-                for hunk in &detail.hunks {
-                    for line in &hunk.lines {
-                        match line.kind.as_str() {
-                            "added" => {
-                                add_count += 1;
-                                if preview_lines.len() < MAX_DIFF_PREVIEW_LINES {
-                                    preview_lines.push(DiffPreviewLine {
-                                        kind: DiffPreviewKind::Added,
-                                        text: format!("+ {}", line.text),
-                                    });
-                                }
-                            }
-                            "removed" => {
-                                del_count += 1;
-                                if preview_lines.len() < MAX_DIFF_PREVIEW_LINES {
-                                    preview_lines.push(DiffPreviewLine {
-                                        kind: DiffPreviewKind::Removed,
-                                        text: format!("- {}", line.text),
-                                    });
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            items.push(ChangeItem {
-                entry,
-                add_count,
-                del_count,
-                preview_lines,
-            });
-        }
         self.changes = items;
         if self.right_selected >= self.changes.len() {
             self.right_selected = 0;
@@ -133,9 +163,10 @@ impl Workspace {
         }
         self.pending_restore_confirm = None;
 
-        // Hard vault isolation: never fall back to `std::env::temp_dir()` when rejected.
-        let Some(temp_holder) = make_rollback_temp(&root, self.cache_dir.as_deref()) else {
-            self.toast = Some(tr(self.lang, Key::StatusRestoreFailed).to_owned());
+        // Use controlled `.hortus-tmp-save` fallback only when no outside-vault same-volume
+        // directory is writable, and remove it immediately when the guard drops.
+        let Some(temp_holder) = make_rollback_staging(&root, self.cache_dir.as_deref()) else {
+            self.toast = Some(tr(self.lang, Key::StatusStagingUnavailable).to_owned());
             return false;
         };
         let expectation = RollbackExpectation {
@@ -146,12 +177,15 @@ impl Workspace {
             expected_before: item.entry.before_digest.clone(),
             expected_after: item.entry.after_digest.clone(),
         };
-        match store.rollback_entry(session_id, &expectation, temp_holder.path(), None) {
+        let rollback_res = store.rollback_entry(session_id, &expectation, &temp_holder.dir, None);
+        drop(temp_holder);
+        match rollback_res {
             Ok(()) => {
                 let reloaded =
                     self.sync_after_restore(&root, rel_after, rel_before, item.entry.change);
                 self.leave_vim_insert_and_seal_undo();
-                self.refresh_changes();
+                self.history_coord.changes_dirty = true;
+                self.refresh_changes_async();
                 self.rebuild_quick_open_entries();
                 self.toast = Some(if reloaded {
                     format_restored_file(self.lang, &item.entry.id)
@@ -160,8 +194,8 @@ impl Workspace {
                 });
                 true
             }
-            Err(_) => {
-                self.toast = Some(tr(self.lang, Key::StatusRestoreFailed).to_owned());
+            Err(err) => {
+                self.toast = Some(tr(self.lang, restore_io_error_key(&err)).to_owned());
                 false
             }
         }
@@ -348,6 +382,30 @@ impl Workspace {
     }
 }
 
+pub(crate) fn init_history_store_lazy(
+    vault_root: &Path,
+    data_dir: Option<&Path>,
+    config_store: Option<&Store>,
+) -> (Option<HistoryStore>, Option<Key>) {
+    let Some(data_dir) = data_dir else {
+        return (None, Some(Key::StatusSnapshotUnavailable));
+    };
+    if crate::doc::staging::path_inside_vault(data_dir, vault_root)
+        || crate::doc::staging::state_subpath_overlaps_vault(
+            &data_dir.join("agent-sessions"),
+            vault_root,
+        )
+    {
+        return (None, Some(Key::StatusHistorySkippedVault));
+    }
+    if let Some(store) = config_store
+        && store.validate_vault(vault_root).is_err()
+    {
+        return (None, Some(Key::StatusHistorySkippedVault));
+    }
+    (Some(HistoryStore::new(data_dir.to_path_buf())), None)
+}
+
 pub(crate) fn init_history_session(
     vault_root: &Path,
     data_dir: Option<&Path>,
@@ -395,11 +453,23 @@ pub(crate) fn init_history_session(
     }
 }
 
+pub(crate) fn make_rollback_staging(
+    vault_root: &Path,
+    cache_dir: Option<&Path>,
+) -> Option<crate::doc::staging::StagingGuard> {
+    crate::doc::staging::choose_same_volume_temp(
+        vault_root,
+        Some(vault_root),
+        cache_dir,
+        "hortus-tui-rb-",
+    )
+}
+
 pub fn make_rollback_temp(
     vault_root: &Path,
     cache_dir: Option<&Path>,
 ) -> Option<tempfile::TempDir> {
-    crate::doc::staging::choose_same_volume_temp(
+    crate::doc::staging::choose_same_volume_temp_outside_only(
         vault_root,
         Some(vault_root),
         cache_dir,
