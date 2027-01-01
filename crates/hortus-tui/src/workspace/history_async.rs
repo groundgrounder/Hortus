@@ -70,6 +70,7 @@ pub(crate) struct HistoryCoordinator {
     pub(crate) review_gen: u64,
     pub(crate) changes_dirty: bool,
     pub(crate) snapshot_dirty_by_save: bool,
+    pub(crate) cli_attached: bool,
     pub(crate) reapers: Vec<JoinHandle<()>>,
     pub(crate) recover_started: bool,
     pub(crate) recover_join: Option<JoinHandle<()>>,
@@ -84,6 +85,7 @@ impl Default for HistoryCoordinator {
             review_gen: 0,
             changes_dirty: false,
             snapshot_dirty_by_save: false,
+            cli_attached: false,
             reapers: Vec::new(),
             recover_started: false,
             recover_join: None,
@@ -185,6 +187,13 @@ impl Workspace {
                 && pending_agent_prompt.is_none()
             {
                 *pending_agent_prompt = Some(Box::new(turn));
+                self.toast = Some(tr(self.lang, Key::StatusSnapshotPreparing).to_owned());
+                return true;
+            }
+            return false;
+        }
+        if self.cli_start_creates_snapshot() {
+            if pending_turn.is_none() {
                 self.toast = Some(tr(self.lang, Key::StatusSnapshotPreparing).to_owned());
                 return true;
             }
@@ -406,6 +415,7 @@ impl Workspace {
                                 self.history_turn_started = false;
                                 self.history_note = None;
                                 self.history_coord.snapshot_dirty_by_save = false;
+                                self.history_coord.cli_attached = false;
                                 self.history_coord.snapshot = SnapshotState::Ready;
                                 self.history_coord.changes_dirty = true;
                                 if self.toast.as_deref()
@@ -428,6 +438,8 @@ impl Workspace {
                                     } else if self.agent.draft.as_str().trim().is_empty() {
                                         self.agent.draft.set(&turn.text);
                                     }
+                                } else {
+                                    self.maybe_preconnect_agent();
                                 }
                             }
                             Err(err) => {

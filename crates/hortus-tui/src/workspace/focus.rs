@@ -95,6 +95,9 @@ impl Workspace {
                 self.focus = FocusPane::Center;
             }
         }
+        if self.right_rail_visible(term_width) && self.right_tab == RightTab::Agent {
+            self.maybe_preconnect_agent_for_width(term_width);
+        }
     }
 
     pub fn step_focus_pane(&mut self, right: bool, term_width: u16) {
@@ -144,6 +147,8 @@ impl Workspace {
                     && self.history_coord.changes_dirty
                 {
                     self.refresh_changes_async();
+                } else if self.right_tab == RightTab::Agent {
+                    self.maybe_preconnect_agent_for_width(term_width);
                 }
             }
             FocusPane::Center => {}
@@ -188,6 +193,8 @@ impl Workspace {
                 && self.history_coord.changes_dirty
             {
                 self.refresh_changes_async();
+            } else if next == FocusPane::Right && self.right_tab == RightTab::Agent {
+                self.maybe_preconnect_agent_for_width(term_width);
             }
             return;
         }
@@ -217,6 +224,8 @@ impl Workspace {
                         && self.history_coord.changes_dirty
                     {
                         self.refresh_changes_async();
+                    } else if self.right_tab == RightTab::Agent {
+                        self.maybe_preconnect_agent_for_width(term_width);
                     }
                 }
                 FocusPane::Center => {
@@ -257,6 +266,8 @@ impl Workspace {
                 && self.history_coord.changes_dirty
             {
                 self.refresh_changes_async();
+            } else if next == FocusPane::Right && self.right_tab == RightTab::Agent {
+                self.maybe_preconnect_agent_for_width(term_width);
             }
         } else if next == FocusPane::Center {
             self.narrow_overlay_pane = None;
@@ -310,6 +321,8 @@ impl Workspace {
             }
         } else if tab == RightTab::Backlinks {
             self.flush_pending_index();
+        } else if tab == RightTab::Agent {
+            self.maybe_preconnect_agent_for_width(term_width);
         }
     }
 }

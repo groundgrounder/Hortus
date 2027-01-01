@@ -8,17 +8,17 @@ use crate::i18n::{
     Key, format_cli_effort_unsupported, format_effort_switched, format_model_switched,
     format_perm_switched, tr,
 };
-use crate::workspace::agent::catalog::{match_cli_thought_level, redact_secrets};
+use crate::workspace::agent::catalog::match_cli_thought_level;
 use crate::workspace::agent::{
-    ActiveBackend, AgentMessage, AgentPicker, ConfiguredProfile, ConnectionFingerprint,
-    EffortLevel, ModelsRefreshOutcome, PendingModelsRefresh, api_key_digest, apply_api_event,
-    apply_cli_event, build_api_connection, canonical_api_profile_name, cycle_permission_mode,
+    ActiveBackend, AgentPicker, ConfiguredProfile, ConnectionFingerprint, EffortLevel,
+    ModelsRefreshOutcome, PendingModelsRefresh, api_key_digest, apply_api_event, apply_cli_event,
+    build_api_connection, canonical_api_profile_name, cycle_permission_mode,
     is_local_http_endpoint, localized_runtime_error, permission_label_key,
 };
 use crate::workspace::index::upsert_indexes;
 use crate::workspace::{TabKind, Workspace};
 use hortus_agent::api::ApiCancellation;
-use hortus_agent::{ApprovalDecision, PermissionMode, TurnInput};
+use hortus_agent::{ApprovalDecision, PermissionMode};
 use hortus_config::ApiAgentProfile;
 use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
@@ -51,134 +51,17 @@ impl Workspace {
 
         let cli_start_state = self.agent.cli_start.as_ref().map(|p| p.rx.try_recv());
         match cli_start_state {
-            Some(Ok(Ok(handle))) => {
-                if let Some(mut pending) = self.agent.cli_start.take() {
-                    if let Some(join) = pending.join.take() {
-                        let _ = join.join();
-                    }
+            Some(Ok(outcome)) => {
+                if let Some(pending) = self.agent.cli_start.take() {
+                    self.apply_cli_start_outcome(pending, outcome);
                     changed = true;
-                    let current_fp = self
-                        .agent
-                        .active_profile()
-                        .map(ConnectionFingerprint::from_profile);
-                    let stale = pending.generation != self.agent.cli_start_gen
-                        || pending.profile_id != self.agent.selected_profile_id
-                        || current_fp.as_ref() != Some(&pending.fingerprint);
-                    if stale {
-                        let _ = handle.close();
-                        self.finish_history_turn_if_running();
-                    } else if pending.permission_mode != self.agent.permission_mode {
-                        let _ = handle.close();
-                        if let (Some(ConfiguredProfile::Cli(cli)), Some(root)) = (
-                            self.agent.active_profile().cloned(),
-                            self.folder_root().map(std::path::Path::to_path_buf),
-                        ) {
-                            let _ = self.spawn_cli_start(cli, root, pending.prompt_text, false);
-                        } else {
-                            self.finish_history_turn_if_running();
-                        }
-                    } else {
-                        let controls = handle.controls();
-                        let requested_model = self.agent.selected_model_id.clone();
-                        if !controls.models.is_empty() {
-                            let valid = !self.agent.selected_model_id.is_empty()
-                                && controls
-                                    .models
-                                    .iter()
-                                    .any(|m| m.id == self.agent.selected_model_id);
-                            if !valid {
-                                self.agent.selected_model_id = controls
-                                    .current_model_id
-                                    .clone()
-                                    .filter(|id| controls.models.iter().any(|m| &m.id == id))
-                                    .unwrap_or_else(|| controls.models[0].id.clone());
-                            }
-                        }
-                        if !requested_model.is_empty()
-                            && controls.current_model_id.as_deref()
-                                != Some(requested_model.as_str())
-                            && handle.set_model(requested_model).is_err()
-                            && let Some(cur) = controls.current_model_id.clone()
-                        {
-                            self.agent.selected_model_id = cur;
-                        }
-                        if let Some(level_id) = match_cli_thought_level(
-                            &controls,
-                            &self.agent.selected_model_id,
-                            self.agent.effort,
-                        ) && controls.current_thought_level_id.as_deref()
-                            != Some(level_id.as_str())
-                        {
-                            let _ = handle.set_thought_level(level_id);
-                        }
-                        self.agent
-                            .cli_controls
-                            .insert(pending.profile_id.clone(), controls.clone());
-                        self.agent.backend = Some(ActiveBackend::Cli {
-                            profile_id: pending.profile_id,
-                            fingerprint: pending.fingerprint,
-                            handle,
-                            controls,
-                        });
-                        self.rebuild_agent_model_options();
-                        let submit_res = match self.agent.backend.as_ref() {
-                            Some(ActiveBackend::Cli { handle, .. }) => handle.submit(TurnInput {
-                                text: pending.prompt_text,
-                            }),
-                            _ => unreachable!(),
-                        };
-                        match submit_res {
-                            Ok(turn_id) => {
-                                if let Some(msg) = self.agent.messages.last_mut()
-                                    && msg.turn_id.is_none()
-                                {
-                                    msg.turn_id = Some(turn_id.0);
-                                }
-                                self.agent.active_turn = Some(turn_id);
-                            }
-                            Err(err) => {
-                                self.finish_history_turn_if_running();
-                                let msg = localized_runtime_error(self.lang, &err).to_owned();
-                                self.agent
-                                    .messages
-                                    .push(AgentMessage::notice(msg.clone(), false));
-                                self.toast = Some(msg);
-                            }
-                        }
-                    }
                 }
-            }
-            Some(Ok(Err(err))) => {
-                if let Some(mut pending) = self.agent.cli_start.take()
-                    && let Some(join) = pending.join.take()
-                {
-                    let _ = join.join();
-                }
-                self.finish_history_turn_if_running();
-                let secrets = self.agent.all_active_secrets();
-                let msg = redact_secrets(
-                    localized_runtime_error(self.lang, &err),
-                    secrets.iter().map(String::as_str),
-                );
-                self.agent
-                    .messages
-                    .push(AgentMessage::notice(msg.clone(), false));
-                self.toast = Some(msg);
-                changed = true;
             }
             Some(Err(TryRecvError::Disconnected)) => {
-                if let Some(mut pending) = self.agent.cli_start.take()
-                    && let Some(join) = pending.join.take()
-                {
-                    let _ = join.join();
+                if let Some(pending) = self.agent.cli_start.take() {
+                    self.handle_cli_start_disconnected(pending);
+                    changed = true;
                 }
-                self.finish_history_turn_if_running();
-                let msg = tr(self.lang, Key::AgentErrSpawnFailed).to_owned();
-                self.agent
-                    .messages
-                    .push(AgentMessage::notice(msg.clone(), false));
-                self.toast = Some(msg);
-                changed = true;
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
@@ -209,6 +92,15 @@ impl Workspace {
             changed = true;
         }
         for ev in cli_events {
+            if !self.history_turn_started
+                && let hortus_agent::AgentEvent::ApprovalRequested(req) = ev
+            {
+                if let Some(ActiveBackend::Cli { handle, .. }) = self.agent.backend.as_ref() {
+                    let _ = handle.decide(req.id, ApprovalDecision::Deny);
+                }
+                changed = true;
+                continue;
+            }
             if matches!(ev, hortus_agent::AgentEvent::Exited(_)) {
                 backend_exited = true;
             }
@@ -227,7 +119,20 @@ impl Workspace {
         }
         // Always redact & persist transcript BEFORE taking/closing the backend (`S1`).
         if backend_exited {
+            let exited_fp = (!self.history_turn_started)
+                .then(|| {
+                    self.agent
+                        .backend
+                        .as_ref()
+                        .filter(|b| matches!(b, ActiveBackend::Cli { .. }))
+                        .map(|b| b.fingerprint().clone())
+                })
+                .flatten();
             self.close_backend_and_finish_history();
+            self.cleanup_empty_ready_history_session();
+            if let Some(fp) = exited_fp {
+                self.agent.preconnect_failed_fp = Some(fp);
+            }
         } else if turn_finished {
             self.finish_history_turn_if_running();
         }
@@ -288,6 +193,15 @@ impl Workspace {
 
     pub fn cancel_agent_turn(&mut self) -> bool {
         if self.agent.starting_cli() {
+            if self
+                .agent
+                .cli_start
+                .as_ref()
+                .is_some_and(|p| p.is_preconnect && p.prompt_text.is_none())
+            {
+                self.toast = Some(tr(self.lang, Key::AgentSlashStopIdle).to_owned());
+                return false;
+            }
             self.agent.cancel_pending_cli_start();
             self.agent.finalize_all_thought_timers();
             if let Some(msg) = self.agent.messages.last_mut()
@@ -297,6 +211,7 @@ impl Workspace {
                 msg.error_note = Some(tr(self.lang, Key::AgentTurnCancelled).to_owned());
             }
             self.finish_history_turn_if_running();
+            self.cleanup_empty_ready_history_session();
             return true;
         }
         let Some(turn) = self.agent.active_turn else {
@@ -377,7 +292,9 @@ impl Workspace {
             self.cancel_pending_snapshot(true, false);
             self.agent.cancel_models_refresh();
             self.agent.models_refreshed = false;
+            self.agent.preconnect_failed_fp = None;
             self.close_backend_and_finish_history();
+            self.cleanup_empty_ready_history_session();
             self.persist_agent_default_profile(&opt.profile_id);
             self.sync_settings_profile_idx_to_active();
         } else {
@@ -404,6 +321,9 @@ impl Workspace {
         }
         if !opt.is_cli {
             self.persist_active_api_model_and_effort();
+        }
+        if prev_profile != opt.profile_id {
+            self.maybe_preconnect_agent();
         }
         self.toast = Some(format_model_switched(self.lang, &opt.display_full));
         true
@@ -505,23 +425,48 @@ impl Workspace {
             .as_ref()
             .is_some_and(|pending| pending.permission_mode != mode)
         {
-            let prompt_text = self.agent.cli_start.as_ref().map(|p| p.prompt_text.clone());
+            let prompt_text = self
+                .agent
+                .cli_start
+                .as_ref()
+                .and_then(|p| p.prompt_text.clone());
             let pending_pid = self.agent.cli_start.as_ref().map(|p| p.profile_id.clone());
-            self.agent.cancel_pending_cli_start();
-            let renegotiated = if let (Some(pid), Some(prompt), Some(root)) = (
-                pending_pid,
-                prompt_text,
-                self.folder_root().map(std::path::Path::to_path_buf),
-            ) && pid == self.agent.selected_profile_id
+            let was_preconnect = self
+                .agent
+                .cli_start
+                .as_ref()
+                .is_some_and(|p| p.is_preconnect);
+            let can_renegotiate = !was_preconnect
+                || (self.agent.auto_preconnect_enabled
+                    && self.right_rail_visible(self.last_frame_width)
+                    && self.right_tab == crate::workspace::RightTab::Agent);
+            let target = if can_renegotiate
+                && let (Some(pid), Some(root)) = (
+                    pending_pid,
+                    self.folder_root().map(std::path::Path::to_path_buf),
+                )
+                && pid == self.agent.selected_profile_id
                 && let Some(ConfiguredProfile::Cli(cli)) =
                     self.agent.profiles.iter().find(|p| p.id() == pid).cloned()
             {
-                self.spawn_cli_start(cli, root, prompt, false)
+                Some((cli, root))
             } else {
-                false
+                None
+            };
+            if target.is_some() && self.history_session_id.is_some() {
+                self.agent.cancel_pending_cli_start_keep_snapshot();
+            } else {
+                self.agent.cancel_pending_cli_start();
+            }
+            let renegotiated = match target {
+                Some((cli, root)) => {
+                    self.spawn_cli_start(cli, root, prompt_text, false, was_preconnect)
+                }
+                None => false,
             };
             if !renegotiated {
                 self.finish_history_turn_if_running();
+                self.cleanup_empty_ready_history_session();
             }
         }
         let needs_cli_restart = match self.agent.backend.as_ref() {
@@ -534,6 +479,10 @@ impl Workspace {
         };
         if needs_cli_restart {
             self.close_backend_and_finish_history();
+            self.cleanup_empty_ready_history_session();
+            if !self.history_turn_started && self.agent.messages.is_empty() {
+                self.maybe_preconnect_agent();
+            }
         }
         self.toast = Some(format_perm_switched(
             self.lang,
@@ -612,37 +561,57 @@ impl Workspace {
     }
 
     pub fn clear_agent_conversation(&mut self) {
+        let cli_attached = self.history_coord.cli_attached
+            || matches!(self.agent.backend, Some(ActiveBackend::Cli { .. }))
+            || self.agent.cli_start.is_some();
         self.cancel_pending_snapshot(false, false);
         self.cancel_pending_review(false);
         self.close_backend_and_finish_history();
+        self.agent.join_cli_reapers();
         self.agent.messages.clear();
         self.agent.scroll_from_bottom = 0;
         self.agent.picker = None;
         self.agent.draft.clear();
-        if self.history_session_created_by_self
-            && !self.history_turn_started
-            && let (Some(store), Some(sid)) = (
-                self.history_store.as_ref(),
-                self.history_session_id.as_deref(),
-            )
-            && store.record(sid).is_ok_and(|rec| {
-                rec.state == hortus_history::SessionState::Ready && !store.has_transcript(sid)
-            })
-        {
-            let _ = store.delete_session(sid);
-        }
-        self.changes.clear();
+        let preserved_dirty_cli_snapshot = if cli_attached {
+            self.cleanup_empty_ready_history_session();
+            self.history_session_id.is_some() && !self.history_turn_started
+        } else {
+            if self.history_session_created_by_self
+                && !self.history_turn_started
+                && let (Some(store), Some(sid)) = (
+                    self.history_store.as_ref(),
+                    self.history_session_id.as_deref(),
+                )
+                && store.record(sid).is_ok_and(|rec| {
+                    rec.state == hortus_history::SessionState::Ready && !store.has_transcript(sid)
+                })
+            {
+                let _ = store.delete_session(sid);
+            }
+            false
+        };
         self.pending_restore_confirm = None;
-        self.history_session_id = None;
-        self.history_session_created_by_self = false;
-        self.history_turn_started = false;
-        self.history_coord.snapshot = crate::workspace::SnapshotState::Idle;
-        self.history_coord.changes_dirty = false;
-        self.history_coord.snapshot_dirty_by_save = false;
-        if self.right_tab == crate::workspace::RightTab::Changes {
-            self.right_selected = 0;
+        if preserved_dirty_cli_snapshot {
+            self.history_coord.changes_dirty = true;
+            if self.right_tab == crate::workspace::RightTab::Changes {
+                self.refresh_changes_async();
+            }
+        } else {
+            self.changes.clear();
+            self.history_session_id = None;
+            self.history_session_created_by_self = false;
+            self.history_turn_started = false;
+            self.history_coord.snapshot = crate::workspace::SnapshotState::Idle;
+            self.history_coord.changes_dirty = false;
+            self.history_coord.snapshot_dirty_by_save = false;
+            self.history_coord.cli_attached = false;
+            if self.right_tab == crate::workspace::RightTab::Changes {
+                self.right_selected = 0;
+            }
         }
+        self.agent.preconnect_failed_fp = None;
         self.toast = Some(tr(self.lang, Key::AgentStatusCleared).to_owned());
+        self.maybe_preconnect_agent();
     }
 
     fn persist_active_api_model_and_effort(&mut self) {

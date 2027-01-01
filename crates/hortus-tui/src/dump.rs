@@ -264,6 +264,7 @@ pub fn run_dump(opts: DumpOptions<'_>) -> Result<(), String> {
         WorkspaceEnv::from_env(false),
     )
     .map_err(|e| e.to_string())?;
+    ws.agent.auto_preconnect_enabled = false;
 
     if let Some((line_1, col_1)) = opts.cursor {
         ws.active_session_mut().set_cursor_1based(line_1, col_1);

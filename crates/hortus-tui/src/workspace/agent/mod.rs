@@ -8,6 +8,7 @@ mod catalog;
 mod controller;
 mod events;
 mod lifecycle;
+mod preconnect;
 mod slash;
 mod types;
 
@@ -18,6 +19,7 @@ pub use catalog::{
     redact_secrets, short_model_name,
 };
 pub use events::{apply_api_event, apply_cli_event, localized_api_error, localized_runtime_error};
+pub(crate) use preconnect::PendingCliStart;
 pub use types::{
     AgentApprovalState, AgentMessage, AgentModelKind, AgentModelOption, AgentPicker, AgentRole,
     AgentToolTrace, ConfiguredProfile, EffortLevel, SLASH_COMMANDS, SlashCmd, SlashCmdSpec,
@@ -196,17 +198,6 @@ impl ActiveBackend {
     }
 }
 
-pub(crate) struct PendingCliStart {
-    pub(crate) generation: u64,
-    pub(crate) profile_id: String,
-    pub(crate) fingerprint: ConnectionFingerprint,
-    pub(crate) permission_mode: PermissionMode,
-    pub(crate) prompt_text: String,
-    pub(crate) cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) rx: Receiver<Result<SessionHandle, hortus_agent::RuntimeError>>,
-    pub(crate) join: Option<std::thread::JoinHandle<()>>,
-}
-
 pub struct AgentPanelState {
     pub profiles: Vec<ConfiguredProfile>,
     pub model_options: Vec<AgentModelOption>,
@@ -224,6 +215,8 @@ pub struct AgentPanelState {
     pub refreshing_models: bool,
     pub active_turn: Option<TurnId>,
     pub history_turn_running: bool,
+    pub auto_preconnect_enabled: bool,
+    pub(crate) preconnect_failed_fp: Option<ConnectionFingerprint>,
     pub(crate) backend: Option<ActiveBackend>,
     pub(crate) cli_start: Option<PendingCliStart>,
     pub(crate) cli_start_gen: u64,
@@ -253,6 +246,8 @@ impl Default for AgentPanelState {
             refreshing_models: false,
             active_turn: None,
             history_turn_running: false,
+            auto_preconnect_enabled: true,
+            preconnect_failed_fp: None,
             backend: None,
             cli_start: None,
             cli_start_gen: 0,
@@ -291,6 +286,14 @@ impl AgentPanelState {
     }
 
     pub fn cancel_pending_cli_start(&mut self) {
+        self.cancel_pending_cli_start_with_mode(true);
+    }
+
+    pub(crate) fn cancel_pending_cli_start_keep_snapshot(&mut self) {
+        self.cancel_pending_cli_start_with_mode(false);
+    }
+
+    fn cancel_pending_cli_start_with_mode(&mut self, cleanup_empty_snapshot: bool) {
         self.cli_reapers.retain(|h| !h.is_finished());
         if let Some(mut pending) = self.cli_start.take() {
             self.cli_start_gen = self.cli_start_gen.wrapping_add(1);
@@ -299,15 +302,14 @@ impl AgentPanelState {
                 .store(true, std::sync::atomic::Ordering::Release);
             let rx = pending.rx;
             let join = pending.join.take();
+            let data_dir = pending.cleanup_data_dir;
             let reap = move || {
-                while let Ok(res) = rx.try_recv() {
-                    if let Ok(handle) = res {
-                        let _ = handle.close();
-                    }
-                }
-                drop(rx);
+                // Join the worker first so no outcome can be sent between try_recv and drop(rx).
                 if let Some(handle) = join {
                     let _ = handle.join();
+                }
+                while let Ok(outcome) = rx.try_recv() {
+                    outcome.reap(data_dir.as_deref(), cleanup_empty_snapshot);
                 }
             };
             if let Ok(reaper) = std::thread::Builder::new()

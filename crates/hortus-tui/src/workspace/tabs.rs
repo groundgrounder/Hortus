@@ -275,6 +275,8 @@ impl Workspace {
         self.history_turn_started = false;
         self.history_coord.snapshot = crate::workspace::SnapshotState::Idle;
         self.history_coord.changes_dirty = self.history_session_id.is_some();
+        self.history_coord.cli_attached = false;
+        self.agent.preconnect_failed_fp = None;
         self.changes.clear();
         self.left_tab = LeftTab::Files;
         self.right_tab = RightTab::Outline;
@@ -283,6 +285,7 @@ impl Workspace {
             self.spawn_history_recover_once();
         }
         self.rebuild_quick_open_entries();
+        self.maybe_preconnect_agent();
         self.toast = Some(tr(self.lang, Key::StatusUpgradedFolder).to_owned());
         Ok(true)
     }

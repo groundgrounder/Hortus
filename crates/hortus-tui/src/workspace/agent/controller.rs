@@ -9,9 +9,8 @@ use crate::workspace::Workspace;
 use crate::workspace::agent::catalog::{collect_cli_sensitive_env_values, match_cli_thought_level};
 use crate::workspace::agent::{
     ActiveBackend, AgentMessage, ConfiguredProfile, ConnectionFingerprint, EffortLevel,
-    PendingCliStart, build_api_connection, build_cli_session_config, build_model_options,
-    is_local_http_endpoint, localized_api_error, localized_runtime_error,
-    merge_configured_profiles, redact_secrets,
+    build_api_connection, build_model_options, is_local_http_endpoint, localized_api_error,
+    localized_runtime_error, merge_configured_profiles, redact_secrets,
 };
 use hortus_agent::TurnInput;
 use hortus_agent::api::{ApiError, ApiSessionConfig};
@@ -19,10 +18,7 @@ use hortus_config::{AgentProfile, ApiAgentProfile};
 use hortus_history::SessionState;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::path::Path;
 
 impl Workspace {
     pub(crate) fn collect_all_known_secrets(&mut self) -> Vec<String> {
@@ -138,6 +134,7 @@ impl Workspace {
         });
         if backend_stale {
             self.close_backend_and_finish_history();
+            self.cleanup_empty_ready_history_session();
         }
 
         let cli_start_stale = self.agent.cli_start.as_ref().is_some_and(|pending| {
@@ -154,6 +151,17 @@ impl Workspace {
         if cli_start_stale {
             self.agent.cancel_pending_cli_start();
             self.finish_history_turn_if_running();
+            self.cleanup_empty_ready_history_session();
+        }
+
+        if let Some(failed_fp) = self.agent.preconnect_failed_fp.as_ref() {
+            let current_fp = self
+                .agent
+                .active_profile()
+                .map(ConnectionFingerprint::from_profile);
+            if selection_changed || current_fp.as_ref() != Some(failed_fp) {
+                self.agent.preconnect_failed_fp = None;
+            }
         }
 
         let refresh_stale = selection_changed
@@ -177,6 +185,7 @@ impl Workspace {
             self.agent.cancel_models_refresh();
             self.agent.models_refreshed = false;
         }
+        self.maybe_preconnect_agent();
     }
 
     pub(crate) fn read_agent_profiles_from_config(
@@ -276,76 +285,12 @@ impl Workspace {
     pub(super) fn spawn_cli_start(
         &mut self,
         cli: AgentProfile,
-        root: PathBuf,
-        prompt_text: String,
+        root: std::path::PathBuf,
+        prompt_text: Option<String>,
         append_messages: bool,
+        is_preconnect: bool,
     ) -> bool {
-        let all_secrets = self.collect_all_known_secrets();
-        let runtime_factory = Arc::clone(&self.cli_runtime_factory);
-        let fingerprint = ConnectionFingerprint::from_cli(&cli);
-        let permission_mode = self.agent.permission_mode;
-        let mut cfg = build_cli_session_config(&cli, root);
-        cfg.permission_mode = permission_mode;
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_worker = Arc::clone(&cancel_flag);
-        let (tx, rx) = mpsc::channel();
-        let spawn_res = std::thread::Builder::new()
-            .name("hortus-tui-cli-start".into())
-            .spawn(move || {
-                let runtime = runtime_factory();
-                match runtime.start_cancellable(cfg, Arc::clone(&cancel_worker)) {
-                    Ok(handle) => {
-                        if cancel_worker.load(Ordering::Acquire) {
-                            let _ = handle.close();
-                            return;
-                        }
-                        if let Err(err) = tx.send(Ok(handle))
-                            && let Ok(handle) = err.0
-                        {
-                            let _ = handle.close();
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(err));
-                    }
-                }
-            });
-        let Ok(join) = spawn_res else {
-            self.finish_history_turn_if_running();
-            let msg = tr(self.lang, Key::AgentErrSpawnFailed).to_owned();
-            self.agent
-                .messages
-                .push(AgentMessage::notice(msg.clone(), false));
-            self.toast = Some(msg);
-            return false;
-        };
-        if append_messages {
-            if self.agent.draft.as_str().trim() == prompt_text.trim() {
-                self.agent.draft.clear();
-            }
-            self.agent.picker = None;
-            let redacted_user =
-                redact_secrets(&prompt_text, all_secrets.iter().map(String::as_str));
-            self.agent.messages.push(AgentMessage::user(redacted_user));
-            let short = self.agent.current_model_short();
-            self.agent
-                .messages
-                .push(AgentMessage::assistant(short, self.agent.effort, None));
-            self.agent.scroll_from_bottom = 0;
-        }
-        self.agent.cli_start_gen = self.agent.cli_start_gen.wrapping_add(1);
-        let generation = self.agent.cli_start_gen;
-        self.agent.cli_start = Some(PendingCliStart {
-            generation,
-            profile_id: cli.id.clone(),
-            fingerprint,
-            permission_mode,
-            prompt_text,
-            cancel_flag,
-            rx,
-            join: Some(join),
-        });
-        true
+        self.spawn_cli_start_inner(cli, root, prompt_text, append_messages, is_preconnect)
     }
 
     pub fn send_agent_message(&mut self, raw_text: String) -> bool {
@@ -353,9 +298,15 @@ impl Workspace {
         if text.is_empty() {
             return false;
         }
-        if self.agent.active_turn.is_some()
-            || self.agent.starting_cli()
-            || self.snapshot_has_pending_agent_prompt()
+        if self.agent.active_turn.is_some() || self.snapshot_has_pending_agent_prompt() {
+            self.toast = Some(tr(self.lang, Key::AgentErrTurnBusy).to_owned());
+            return false;
+        }
+        if self
+            .agent
+            .cli_start
+            .as_ref()
+            .is_some_and(|pending| !pending.is_preconnect || pending.prompt_text.is_some())
         {
             self.toast = Some(tr(self.lang, Key::AgentErrTurnBusy).to_owned());
             return false;
@@ -387,6 +338,57 @@ impl Workspace {
                 return false;
             }
         }
+        let target_fp = ConnectionFingerprint::from_profile(&profile);
+
+        // Seamlessly attach the first message to an in-flight compatible CLI preconnect.
+        if let ConfiguredProfile::Cli(ref cli) = profile
+            && self.agent.cli_start.is_some()
+        {
+            let compatible = self.agent.cli_start.as_ref().is_some_and(|pending| {
+                pending.is_preconnect
+                    && pending.prompt_text.is_none()
+                    && pending.profile_id == cli.id
+                    && pending.fingerprint == target_fp
+                    && pending.permission_mode == self.agent.permission_mode
+            });
+            if compatible {
+                if self.history_session_id.is_some()
+                    && crate::doc::staging::verify_vault_root(&root, self.folder_root_id()).is_err()
+                {
+                    self.history_note = Some(Key::StatusSnapshotUnavailable);
+                    let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
+                    self.agent
+                        .messages
+                        .push(AgentMessage::notice(msg.clone(), false));
+                    self.toast = Some(msg);
+                    self.agent.scroll_from_bottom = 0;
+                    return false;
+                }
+                let all_secrets = self.collect_all_known_secrets();
+                if let Some(pending) = self.agent.cli_start.as_mut() {
+                    pending.prompt_text = Some(text.clone());
+                    pending.is_preconnect = false;
+                }
+                if self.agent.draft.as_str().trim() == text.trim() {
+                    self.agent.draft.clear();
+                }
+                self.agent.picker = None;
+                let redacted_user = redact_secrets(&text, all_secrets.iter().map(String::as_str));
+                self.agent.messages.push(AgentMessage::user(redacted_user));
+                let short = self.agent.current_model_short();
+                self.agent
+                    .messages
+                    .push(AgentMessage::assistant(short, self.agent.effort, None));
+                self.agent.scroll_from_bottom = 0;
+                return true;
+            }
+            self.agent.cancel_pending_cli_start();
+            self.cleanup_empty_ready_history_session();
+        } else if self.agent.cli_start.is_some() {
+            self.agent.cancel_pending_cli_start();
+            self.cleanup_empty_ready_history_session();
+        }
+
         if crate::doc::staging::verify_vault_root(&root, self.folder_root_id()).is_err() {
             self.history_note = Some(Key::StatusSnapshotUnavailable);
             let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
@@ -424,7 +426,23 @@ impl Workspace {
         {
             return self.dispatch_agent_message_with_session(text, &sid);
         }
-        let target_fp = ConnectionFingerprint::from_profile(&profile);
+        if let ConfiguredProfile::Cli(ref cli) = profile
+            && !self.history_snapshot_pending()
+        {
+            if let super::preconnect::SnapshotPlan::Unavailable(key) =
+                self.build_cli_snapshot_plan(&root)
+            {
+                self.history_note = Some(key);
+                let msg = tr(self.lang, Key::AgentSnapshotRequired).to_owned();
+                self.agent
+                    .messages
+                    .push(AgentMessage::notice(msg.clone(), false));
+                self.toast = Some(msg);
+                self.agent.scroll_from_bottom = 0;
+                return false;
+            }
+            return self.spawn_cli_start(cli.clone(), root, Some(text), true, false);
+        }
         let queued = self.start_async_history_snapshot(Some(crate::workspace::PendingAgentTurn {
             text,
             profile_id: profile.id().to_owned(),
@@ -565,10 +583,7 @@ impl Workspace {
                     self.close_backend_and_finish_history();
                 }
                 if self.agent.backend.is_none() {
-                    if !self.resume_history_turn(session_id) {
-                        return false;
-                    }
-                    return self.spawn_cli_start(cli, root, text, true);
+                    return self.spawn_cli_start(cli, root, Some(text), true, false);
                 } else if let Some(ActiveBackend::Cli {
                     handle, controls, ..
                 }) = self.agent.backend.as_ref()
@@ -605,7 +620,7 @@ impl Workspace {
         }
     }
 
-    fn resume_history_turn(&mut self, session_id: &str) -> bool {
+    pub(super) fn resume_history_turn(&mut self, session_id: &str) -> bool {
         if let Some(root) = self.folder_root()
             && crate::doc::staging::verify_vault_root(root, self.folder_root_id()).is_err()
         {

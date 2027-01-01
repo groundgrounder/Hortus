@@ -321,6 +321,7 @@ impl Workspace {
         self.cancel_pending_review(true);
         self.cancel_pending_snapshot(false, true);
         self.close_backend_and_finish_history();
+        self.agent.join_cli_reapers();
         self.cleanup_empty_ready_history_session();
         self.join_history_reapers();
         self.folder_watcher = None;
@@ -377,6 +378,8 @@ impl Workspace {
         self.history_coord.snapshot = SnapshotState::Idle;
         self.history_coord.changes_dirty = false;
         self.history_coord.snapshot_dirty_by_save = false;
+        self.history_coord.cli_attached = false;
+        self.agent.preconnect_failed_fp = None;
         self.changes.clear();
         self.active_tag_filter = None;
         self.active_tag_raw = None;
@@ -393,6 +396,7 @@ impl Workspace {
             self.spawn_history_recover_once();
         }
         self.rebuild_quick_open_entries();
+        self.maybe_preconnect_agent();
         let name = root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

@@ -218,10 +218,15 @@ impl Workspace {
             self.cancel_pending_snapshot(true, false);
             self.agent.cancel_models_refresh();
             self.agent.models_refreshed = false;
+            self.agent.preconnect_failed_fp = None;
             self.close_backend_and_finish_history();
+            self.cleanup_empty_ready_history_session();
         }
         self.persist_agent_default_profile(profile_id);
         self.sync_settings_profile_idx_to_active();
+        if prev_profile != profile_id {
+            self.maybe_preconnect_agent();
+        }
     }
 
     pub fn save_settings_base_url(&mut self) -> bool {
@@ -398,6 +403,7 @@ impl Workspace {
             .is_some_and(|b| b.profile_id() == profile_id)
         {
             self.close_backend_and_finish_history();
+            self.cleanup_empty_ready_history_session();
         }
         if self
             .agent
@@ -407,6 +413,7 @@ impl Workspace {
         {
             self.agent.cancel_pending_cli_start();
             self.finish_history_turn_if_running();
+            self.cleanup_empty_ready_history_session();
         }
         if self
             .agent
@@ -419,6 +426,7 @@ impl Workspace {
         if self.agent.selected_profile_id == profile_id {
             self.agent.models_refresh_gen = self.agent.models_refresh_gen.wrapping_add(1);
             self.agent.models_refreshed = false;
+            self.agent.preconnect_failed_fp = None;
         }
     }
 }

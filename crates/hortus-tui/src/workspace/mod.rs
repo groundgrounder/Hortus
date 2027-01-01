@@ -518,6 +518,7 @@ impl Workspace {
             } else if ws.history_session_id.is_some() {
                 ws.history_coord.changes_dirty = true;
             }
+            ws.maybe_preconnect_agent();
         }
         ws.rebuild_quick_open_entries();
         Ok(ws)
@@ -648,10 +649,17 @@ impl Workspace {
         if let Ok(rec) = store.record(sid)
             && rec.state == hortus_history::SessionState::Ready
             && !store.has_transcript(sid)
+            && store
+                .review(sid, None)
+                .is_ok_and(|summary| summary.entries.is_empty())
         {
             let _ = store.delete_session(sid);
             self.history_session_created_by_self = false;
             self.history_session_id = None;
+            self.history_coord.snapshot = SnapshotState::Idle;
+            self.history_coord.changes_dirty = false;
+            self.history_coord.snapshot_dirty_by_save = false;
+            self.history_coord.cli_attached = false;
         }
     }
 }
@@ -661,6 +669,7 @@ impl Drop for Workspace {
         self.cancel_pending_review(true);
         self.cancel_pending_snapshot(false, true);
         self.close_backend_and_finish_history();
+        self.agent.join_cli_reapers();
         self.cleanup_empty_ready_history_session();
         self.join_history_reapers();
         self.folder_watcher = None;
