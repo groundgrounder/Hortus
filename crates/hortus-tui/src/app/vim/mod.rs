@@ -246,8 +246,18 @@ pub(crate) fn is_redo_key(key: KeyEvent) -> bool {
         || (shift && key.code == KeyCode::Char('z')))
 }
 
+/// Stores text only in Vim's internal unnamed register without touching the system clipboard.
 pub(super) fn store_register(ws: &mut Workspace, reg: VimRegister) {
-    ws.pending_clipboard_osc52 = Some(reg.text.clone());
+    ws.vim.register = Some(reg);
+}
+
+/// Stores explicitly yanked text in Vim's register and queues an OSC 52 system clipboard write.
+pub(super) fn store_yank_register(ws: &mut Workspace, reg: VimRegister) {
+    let (capped, truncated) = crate::tty::truncate_clipboard_utf8(&reg.text);
+    ws.pending_clipboard_osc52 = Some(capped.to_owned());
+    if truncated {
+        ws.toast = Some(tr(ws.lang, Key::StatusClipboardTruncated).to_owned());
+    }
     ws.vim.register = Some(reg);
 }
 
@@ -503,6 +513,22 @@ fn execute_ex_command(ws: &mut Workspace, raw: &str) -> bool {
         }
         "set" | "settings" => {
             ws.open_settings(ws.settings.tab);
+            false
+        }
+        "open" | "cd" => {
+            ws.open_folder_dialog();
+            false
+        }
+        _ if cmd.starts_with("open ") || cmd.starts_with("cd ") => {
+            let arg = cmd
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
+            if arg.is_empty() {
+                ws.open_folder_dialog();
+            } else {
+                let _ = ws.switch_folder_input(arg);
+            }
             false
         }
         _ => {

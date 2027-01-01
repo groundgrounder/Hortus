@@ -17,10 +17,18 @@ use hortus_agent::ApprovalDecision;
 pub(crate) fn activate_left_rail_item(ws: &mut Workspace, idx: usize) {
     match ws.left_tab {
         LeftTab::Files => {
-            if let Some(rel) = ws.filtered_files().get(idx).cloned()
-                && let Err(err) = ws.open_note_tab(&rel, None)
-            {
-                ws.toast = Some(tr(ws.lang, open_error_key(&err)).to_owned());
+            let rows = ws.file_tree_rows();
+            if let Some(row) = rows.get(idx).cloned() {
+                match row {
+                    crate::workspace::FileTreeRow::Dir { rel_path, .. } => {
+                        ws.toggle_dir_collapsed(&rel_path);
+                    }
+                    crate::workspace::FileTreeRow::File { rel_path, .. } => {
+                        if let Err(err) = ws.open_note_tab(&rel_path, None) {
+                            ws.toast = Some(tr(ws.lang, open_error_key(&err)).to_owned());
+                        }
+                    }
+                }
             }
         }
         LeftTab::Search => {
@@ -110,7 +118,7 @@ fn cycle_right_tab(ws: &mut Workspace, term_width: u16, forward: bool) {
 
 fn left_list_len(ws: &mut Workspace) -> usize {
     match ws.left_tab {
-        LeftTab::Files => ws.filtered_files().len(),
+        LeftTab::Files => ws.file_tree_rows().len(),
         LeftTab::Search => ws.search_hits.len(),
         LeftTab::Tags => {
             ws.flush_pending_index();
@@ -189,6 +197,44 @@ pub(super) fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace, term_width
                     ws.narrow_overlay_pane = None;
                     return;
                 }
+                KeyCode::Char('x') => {
+                    if ws.active_tag_filter.is_some() {
+                        ws.clear_tag_filter();
+                    }
+                    return;
+                }
+                KeyCode::Char('h') if ws.left_tab == LeftTab::Files => {
+                    ws.collapse_or_jump_parent();
+                    return;
+                }
+                KeyCode::Char('l') if ws.left_tab == LeftTab::Files => {
+                    ws.expand_or_open_tree_row();
+                    return;
+                }
+                KeyCode::Char(' ') if ws.left_tab == LeftTab::Files => {
+                    if let Some(crate::workspace::FileTreeRow::Dir { rel_path, .. }) =
+                        ws.file_tree_rows().get(ws.left_selected).cloned()
+                    {
+                        ws.toggle_dir_collapsed(&rel_path);
+                    }
+                    return;
+                }
+                KeyCode::Char('a') if ws.left_tab == LeftTab::Files => {
+                    let parent = ws.selected_dir_target();
+                    ws.open_new_note_dialog(parent);
+                    return;
+                }
+                KeyCode::Char('A') if ws.left_tab == LeftTab::Files => {
+                    let parent = ws.selected_dir_target();
+                    ws.open_new_folder_dialog(parent);
+                    return;
+                }
+                KeyCode::Char('r') if ws.left_tab == LeftTab::Files => {
+                    if let Some(row) = ws.file_tree_rows().get(ws.left_selected).cloned() {
+                        ws.open_rename_dialog(row.rel_path().to_owned(), row.is_dir());
+                    }
+                    return;
+                }
                 _ => {}
             }
         }
@@ -197,13 +243,24 @@ pub(super) fn handle_left_rail_key(key: KeyEvent, ws: &mut Workspace, term_width
     }
 
     match key.code {
-        KeyCode::Up => SelectableList::move_up(&mut ws.left_selected),
+        KeyCode::Up => {
+            let len = left_list_len(ws);
+            SelectableList::clamp(&mut ws.left_selected, len);
+            SelectableList::move_up(&mut ws.left_selected);
+        }
         KeyCode::Down => {
             let len = left_list_len(ws);
+            SelectableList::clamp(&mut ws.left_selected, len);
             SelectableList::move_down(&mut ws.left_selected, len);
         }
         KeyCode::Esc => {
             ws.pending_rail_g = false;
+            if ws.left_tab == LeftTab::Search && !ws.search_query.is_empty() {
+                ws.search_query.clear();
+                ws.left_selected = 0;
+                ws.update_search_hits();
+                return;
+            }
             ws.wide_overlay_cycle = false;
             ws.focus = FocusPane::Center;
             ws.narrow_overlay_pane = None;
@@ -277,6 +334,7 @@ pub(super) fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace, term_widt
                 return;
             }
             KeyCode::Char('i') => {
+                ws.wide_overlay_cycle = false;
                 ws.focus = FocusPane::Center;
                 ws.narrow_overlay_pane = None;
                 return;
@@ -292,9 +350,14 @@ pub(super) fn handle_right_rail_key(key: KeyEvent, ws: &mut Workspace, term_widt
             ws.focus = FocusPane::Center;
             ws.narrow_overlay_pane = None;
         }
-        KeyCode::Up => SelectableList::move_up(&mut ws.right_selected),
+        KeyCode::Up => {
+            let len = right_list_len(ws);
+            SelectableList::clamp(&mut ws.right_selected, len);
+            SelectableList::move_up(&mut ws.right_selected);
+        }
         KeyCode::Down => {
             let len = right_list_len(ws);
+            SelectableList::clamp(&mut ws.right_selected, len);
             SelectableList::move_down(&mut ws.right_selected, len);
         }
         KeyCode::Enter => activate_right_rail_item(ws, ws.right_selected, true),
@@ -339,11 +402,11 @@ fn handle_agent_rail_key(key: KeyEvent, ws: &mut Workspace, term_width: u16) {
         return;
     }
     if key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && shift) {
-        ws.cycle_agent_effort();
+        cycle_right_tab(ws, term_width, false);
         return;
     }
     if key.code == KeyCode::Tab && !ctrl && !alt && !shift {
-        ws.select_right_tab(RightTab::Outline, term_width);
+        cycle_right_tab(ws, term_width, true);
         return;
     }
 

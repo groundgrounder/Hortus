@@ -18,7 +18,7 @@ use super::table::{
 use super::text_obj::{VimFind, find_char_in_line, last_grapheme_col, word_object_range};
 use super::{
     VimMode, VimRegister, VisualSelection, is_escape_key, jump_to_line_edit, store_register,
-    target_editable_line,
+    store_yank_register, target_editable_line,
 };
 use crate::app::doc_keys::move_vertical_doc;
 use crate::doc::layout::VisualLayout;
@@ -458,8 +458,13 @@ fn apply_visual_op(
     };
     let changed = reg.is_some() && ws.active_session().doc.revision() != before_rev;
     if let Some(reg) = reg {
-        store_register(ws, reg);
-        ws.toast = None;
+        if delete {
+            store_register(ws, reg);
+            ws.toast = None;
+        } else {
+            ws.toast = None;
+            store_yank_register(ws, reg);
+        }
     }
     ws.vim.reset_to_normal();
     if enter_insert && changed {

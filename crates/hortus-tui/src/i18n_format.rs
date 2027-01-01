@@ -150,6 +150,38 @@ pub fn format_restored_file(lang: Lang, id: &str) -> String {
     }
 }
 
+pub fn format_opened_folder(lang: Lang, name: &str) -> String {
+    let prefix = tr(lang, Key::StatusOpenedFolder);
+    match lang {
+        Lang::En => format!("{prefix}: {name}"),
+        Lang::Zh => format!("{prefix}：「{name}」"),
+    }
+}
+
+pub fn format_created_note(lang: Lang, name: &str) -> String {
+    let prefix = tr(lang, Key::StatusCreatedNote);
+    match lang {
+        Lang::En => format!("{prefix}: {name}"),
+        Lang::Zh => format!("{prefix}：「{name}」"),
+    }
+}
+
+pub fn format_created_folder(lang: Lang, name: &str) -> String {
+    let prefix = tr(lang, Key::StatusCreatedFolder);
+    match lang {
+        Lang::En => format!("{prefix}: {name}"),
+        Lang::Zh => format!("{prefix}：「{name}」"),
+    }
+}
+
+pub fn format_renamed_entry(lang: Lang, name: &str) -> String {
+    let prefix = tr(lang, Key::StatusRenamedEntry);
+    match lang {
+        Lang::En => format!("{prefix}: {name}"),
+        Lang::Zh => format!("{prefix}：「{name}」"),
+    }
+}
+
 pub fn format_theme_warning(lang: Lang, detail: &str) -> String {
     let prefix = tr(lang, Key::StatusThemeWarning);
     match lang {

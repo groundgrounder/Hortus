@@ -8,7 +8,7 @@ use super::motions::{
     WordClass, first_non_blank_col, line_graphemes, motion_word_backward, motion_word_end,
     motion_word_forward, word_backward_in_line, word_end_in_line, word_forward_in_line,
 };
-use super::{VimMode, VimOperator, VimRegister, store_register};
+use super::{VimMode, VimOperator, VimRegister, store_register, store_yank_register};
 use crate::doc::session::DocSession;
 use crate::doc::{
     SourcePos, next_grapheme_boundary, prev_grapheme_boundary, snap_to_grapheme_boundary,
@@ -286,8 +286,13 @@ pub(super) fn table_apply_to_end(ws: &mut Workspace, op: VimOperator) {
     let delete = op != VimOperator::Yank;
     let before_rev = ws.active_session().doc.revision();
     if let Some(reg) = table_operate_cell_span(ws.active_session_mut(), cur, disp.len(), delete) {
-        store_register(ws, reg);
-        ws.toast = None;
+        if op == VimOperator::Yank {
+            ws.toast = None;
+            store_yank_register(ws, reg);
+        } else {
+            store_register(ws, reg);
+            ws.toast = None;
+        }
     }
     if op == VimOperator::Change {
         if ws.active_session().doc.revision() != before_rev {
@@ -307,14 +312,14 @@ pub(super) fn table_clear_cell(ws: &mut Workspace, delete: bool, enter_insert: b
         .active_session()
         .current_table_cell_display(&block, row, col);
     if !delete {
-        store_register(
+        ws.toast = None;
+        store_yank_register(
             ws,
             VimRegister {
                 text: disp,
                 linewise: false,
             },
         );
-        ws.toast = None;
         return;
     }
     let before_rev = ws.active_session().doc.revision();
@@ -340,14 +345,17 @@ pub(super) fn table_delete_or_yank_row(ws: &mut Workspace, delete: bool) {
         .map(|c| block.model.display_cell(row, c))
         .collect::<Vec<_>>()
         .join("  ");
-    store_register(
-        ws,
-        VimRegister {
-            text: format!("{row_text}\n"),
-            linewise: true,
-        },
-    );
-    ws.toast = None;
+    let reg = VimRegister {
+        text: format!("{row_text}\n"),
+        linewise: true,
+    };
+    if delete {
+        store_register(ws, reg);
+        ws.toast = None;
+    } else {
+        ws.toast = None;
+        store_yank_register(ws, reg);
+    }
     if delete && row > 0 {
         let _ = ws
             .active_session_mut()
@@ -494,8 +502,13 @@ pub(super) fn table_operator_motion(
     };
     let before_rev = ws.active_session().doc.revision();
     if let Some(reg) = table_operate_cell_span(ws.active_session_mut(), span.0, span.1, delete) {
-        store_register(ws, reg);
-        ws.toast = None;
+        if op == VimOperator::Yank {
+            ws.toast = None;
+            store_yank_register(ws, reg);
+        } else {
+            store_register(ws, reg);
+            ws.toast = None;
+        }
     }
     if op == VimOperator::Change {
         if ws.active_session().doc.revision() != before_rev {

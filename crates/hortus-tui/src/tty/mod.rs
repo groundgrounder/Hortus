@@ -4,10 +4,15 @@
 
 //! Terminal capability selection, cell pixel probing, frame writer, and Kitty encoders.
 
+pub mod clipboard;
 pub mod frame_writer;
 pub mod image_registry;
 pub mod kitty;
 
+pub use clipboard::{
+    ClipboardFallbackResult, MAX_CLIPBOARD_BYTES, encode_osc52, is_in_tmux_from_env,
+    terminal_likely_lacks_osc52, truncate_clipboard_utf8, try_linux_clipboard_fallback,
+};
 pub use frame_writer::{FrameCommit, FrameWriter, TerminalGuard};
 pub use image_registry::{AssetKind, FrameImageRef, ImageAssetKey, ImageRegistry};
 pub use kitty::{
@@ -156,10 +161,15 @@ impl Proto {
 pub struct TerminalCaps {
     pub proto: Proto,
     pub default_osc66: bool,
+    pub kitty_keyboard: bool,
 }
 
 pub fn detect_kitty_from_env() -> Proto {
     detect_terminal_caps_from_env().proto
+}
+
+pub fn supports_kitty_keyboard_from_env() -> bool {
+    detect_terminal_caps_from_env().kitty_keyboard
 }
 
 pub fn detect_terminal_caps_from_env() -> TerminalCaps {
@@ -167,33 +177,44 @@ pub fn detect_terminal_caps_from_env() -> TerminalCaps {
 }
 
 pub fn detect_terminal_caps_with(lookup: impl Fn(&str) -> Option<String>) -> TerminalCaps {
+    let in_multiplexer = ["TMUX", "STY", "ZELLIJ"]
+        .iter()
+        .any(|var| lookup(var).is_some_and(|v| !v.is_empty()));
+    let term_lower = lookup("TERM")
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let term_program_lower = lookup("TERM_PROGRAM")
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_linux_vt = term_lower == "linux";
+    let is_kitty = lookup("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty())
+        || term_program_lower.contains("kitty")
+        || term_lower.contains("kitty");
+    let is_ghostty_or_wezterm = lookup("GHOSTTY_RESOURCES_DIR").is_some_and(|v| !v.is_empty())
+        || lookup("WEZTERM_EXECUTABLE").is_some_and(|v| !v.is_empty())
+        || term_program_lower.contains("ghostty")
+        || term_program_lower.contains("wezterm")
+        || term_lower.contains("ghostty");
+    let is_foot = term_lower.contains("foot") || term_program_lower.contains("foot");
+    let kitty_keyboard =
+        !in_multiplexer && !is_linux_vt && (is_kitty || is_ghostty_or_wezterm || is_foot);
+
     // Follow no-color.org: a non-empty NO_COLOR disables color-capable auto protocol.
     if lookup("NO_COLOR").is_some_and(|v| !v.is_empty()) {
         return TerminalCaps {
             proto: Proto::Ascii,
             default_osc66: false,
+            kitty_keyboard,
         };
     }
     // Multiplexers inherit host terminal env vars; fall back cleanly in auto mode.
-    if ["TMUX", "STY", "ZELLIJ"]
-        .iter()
-        .any(|var| lookup(var).is_some_and(|v| !v.is_empty()))
-    {
+    if in_multiplexer {
         return TerminalCaps {
             proto: Proto::Ascii,
             default_osc66: false,
+            kitty_keyboard: false,
         };
     }
-    let is_kitty = lookup("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty())
-        || lookup("TERM_PROGRAM").is_some_and(|v| v.to_ascii_lowercase().contains("kitty"))
-        || lookup("TERM").is_some_and(|v| v.to_ascii_lowercase().contains("kitty"));
-    let is_ghostty_or_wezterm = lookup("GHOSTTY_RESOURCES_DIR").is_some_and(|v| !v.is_empty())
-        || lookup("WEZTERM_EXECUTABLE").is_some_and(|v| !v.is_empty())
-        || lookup("TERM_PROGRAM").is_some_and(|v| {
-            let lower = v.to_ascii_lowercase();
-            lower.contains("ghostty") || lower.contains("wezterm")
-        })
-        || lookup("TERM").is_some_and(|v| v.to_ascii_lowercase().contains("ghostty"));
     if (lookup("SSH_TTY").is_some() || lookup("SSH_CONNECTION").is_some())
         && !is_kitty
         && !is_ghostty_or_wezterm
@@ -201,22 +222,26 @@ pub fn detect_terminal_caps_with(lookup: impl Fn(&str) -> Option<String>) -> Ter
         return TerminalCaps {
             proto: Proto::Ascii,
             default_osc66: false,
+            kitty_keyboard,
         };
     }
     if is_kitty {
         TerminalCaps {
             proto: Proto::Kitty,
             default_osc66: true,
+            kitty_keyboard,
         }
     } else if is_ghostty_or_wezterm {
         TerminalCaps {
             proto: Proto::Kitty,
             default_osc66: false,
+            kitty_keyboard,
         }
     } else {
         TerminalCaps {
             proto: Proto::Ascii,
             default_osc66: false,
+            kitty_keyboard,
         }
     }
 }
@@ -244,6 +269,7 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Kitty,
                 default_osc66: false,
+                kitty_keyboard: true,
             }
         );
         assert_eq!(
@@ -251,6 +277,7 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Kitty,
                 default_osc66: false,
+                kitty_keyboard: true,
             }
         );
         assert_eq!(
@@ -258,6 +285,7 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Kitty,
                 default_osc66: true,
+                kitty_keyboard: true,
             }
         );
         assert_eq!(
@@ -265,6 +293,7 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Kitty,
                 default_osc66: true,
+                kitty_keyboard: true,
             }
         );
         assert_eq!(
@@ -272,6 +301,15 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Kitty,
                 default_osc66: false,
+                kitty_keyboard: true,
+            }
+        );
+        assert_eq!(
+            caps(&[("TERM", "foot")]),
+            TerminalCaps {
+                proto: Proto::Ascii,
+                default_osc66: false,
+                kitty_keyboard: true,
             }
         );
         assert_eq!(
@@ -279,6 +317,26 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Ascii,
                 default_osc66: false,
+                kitty_keyboard: false,
+            }
+        );
+        assert_eq!(
+            caps(&[
+                ("TERM", "xterm-kitty"),
+                ("TMUX", "/tmp/tmux-1000/default,1,0")
+            ]),
+            TerminalCaps {
+                proto: Proto::Ascii,
+                default_osc66: false,
+                kitty_keyboard: false,
+            }
+        );
+        assert_eq!(
+            caps(&[("TERM", "linux")]),
+            TerminalCaps {
+                proto: Proto::Ascii,
+                default_osc66: false,
+                kitty_keyboard: false,
             }
         );
         assert_eq!(
@@ -286,6 +344,7 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Ascii,
                 default_osc66: false,
+                kitty_keyboard: false,
             }
         );
         assert_eq!(
@@ -293,6 +352,7 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Kitty,
                 default_osc66: false,
+                kitty_keyboard: true,
             }
         );
         assert_eq!(
@@ -300,6 +360,7 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Ascii,
                 default_osc66: false,
+                kitty_keyboard: true,
             }
         );
         assert_eq!(
@@ -307,6 +368,7 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Ascii,
                 default_osc66: false,
+                kitty_keyboard: true,
             }
         );
         assert_eq!(
@@ -314,6 +376,7 @@ mod tests {
             TerminalCaps {
                 proto: Proto::Kitty,
                 default_osc66: true,
+                kitty_keyboard: true,
             }
         );
     }

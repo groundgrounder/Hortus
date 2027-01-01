@@ -121,7 +121,7 @@ pub(super) fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
                 ws.toast = Some(tr(ws.lang, Key::StatusOpenConfigFailed).to_owned());
             }
         }
-        KeyCode::Up if plain => {
+        KeyCode::Up | KeyCode::Char('k') if plain => {
             let plan = current_settings_plan(ws);
             let rows = &plan.all_interactive_rows;
             if let Some(pos) = rows.iter().position(|&r| r == ws.settings.selected_row) {
@@ -133,7 +133,7 @@ pub(super) fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
                 ensure_settings_row_visible(ws, first);
             }
         }
-        KeyCode::Down if plain => {
+        KeyCode::Down | KeyCode::Char('j') if plain => {
             let plan = current_settings_plan(ws);
             let rows = &plan.all_interactive_rows;
             if let Some(pos) = rows.iter().position(|&r| r == ws.settings.selected_row) {
@@ -145,13 +145,13 @@ pub(super) fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
                 ensure_settings_row_visible(ws, first);
             }
         }
-        KeyCode::Left if plain => {
+        KeyCode::Left | KeyCode::Char('h') if plain => {
             let plan = current_settings_plan(ws);
             if plan.is_row_visible(ws.settings.selected_row) {
                 cycle_settings_row(ws, -1);
             }
         }
-        KeyCode::Right if plain => {
+        KeyCode::Right | KeyCode::Char('l') if plain => {
             let plan = current_settings_plan(ws);
             if plan.is_row_visible(ws.settings.selected_row) {
                 cycle_settings_row(ws, 1);

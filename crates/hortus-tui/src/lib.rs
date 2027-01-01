@@ -42,20 +42,27 @@ Keys:
   Ctrl+E                                 Toggle Read and Edit (vim: collapse drawer or leave Source)
   Ctrl+/                                 Toggle Edit and Source
   Ctrl+P                                 Open quick open
-  Ctrl+, / F2                            Open settings
+  F2 / Ctrl+,                            Open settings (vim: :set / :settings)
   Ctrl+S                                 Save current buffer
   Ctrl+Z / Ctrl+Y                        Undo or redo edits (Ctrl+Shift+Z also redoes)
+  Ctrl+Shift+C                           Copy current line to clipboard (vim: y/Y yank)
   Ctrl+G                                 Open current file in external editor
   F6 / Shift+F6                          Cycle focus across visible panes
-  Ctrl+W                                 Close active tab (vim: Ctrl+W h/l/w step/cycle panes, c close tab)
+  Ctrl+W                                 Close active tab (vim: Ctrl+W h/l/w step/cycle panes, c close tab, 1..7 jump rail tab)
   Ctrl+PageUp / Ctrl+PageDown            Switch buffer tab (vim: gt / gT)
-  Tab / Shift+Tab                        Cycle focused rail tabs (Agent keeps Shift+Tab for effort)
-  Ctrl+B / Alt+R                         Toggle left or right rail
-  Ctrl+M / Ctrl+T                        Toggle Agent model picker or latest thought
+  Alt+[ / Alt+] / F7 / F8                Switch previous or next buffer tab
+  Tab / Shift+Tab                        Cycle focused rail tabs
+  Ctrl+B / Alt+B / F3                    Toggle left rail
+  Alt+R / F4                             Toggle right rail
+  Ctrl+M / Alt+M                         Toggle Agent model picker
+  Alt+E                                  Cycle Agent thinking effort
+  Ctrl+T                                 Focus Agent and toggle latest thought
   Alt+1..9                               Switch buffer tab
   1..3 / 4..7                            Switch left or right rail tabs
-  Ctrl+O                                 Open containing folder (standalone mode)
-  Esc                                    Close overlay, collapse drawer, or return from rail/Agent (keeps turn)
+  Ctrl+O                                 Open containing folder or switch folder (vim: :open / :cd)
+  j / k / Space / g / G                  Scroll document in Read mode (Enter opens link or diagram)
+  a / A / r / x                          Files rail: new note, new folder, rename, clear tag filter
+  Esc                                    Close overlay, clear Search, collapse drawer, or return to center (keeps turn)
   Ctrl+C                                 Cancel active prompt/draft/turn (does not quit)
   Ctrl+Q                                 Quit";
 

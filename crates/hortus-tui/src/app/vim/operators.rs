@@ -14,7 +14,7 @@ use super::motions::{
 };
 use super::table::{table_operate_cell_span, table_operator_motion};
 use super::text_obj::{VimFind, find_char_in_line, word_object_range};
-use super::{VimMode, VimOperator, store_register, target_editable_line};
+use super::{VimMode, VimOperator, store_register, store_yank_register, target_editable_line};
 use crate::doc::layout::VisualLayout;
 use crate::doc::{next_grapheme_boundary, prev_grapheme_boundary, snap_to_grapheme_boundary};
 use crate::workspace::Workspace;
@@ -329,8 +329,16 @@ pub(super) fn apply_line_operator(ws: &mut Workspace, op: VimOperator, target_li
         delete,
         clear_for_change,
     ) {
-        store_register(ws, reg);
-        ws.toast = None;
+        let had_toast = if op == VimOperator::Yank {
+            ws.toast = None;
+            store_yank_register(ws, reg);
+            true
+        } else {
+            store_register(ws, reg);
+            ws.toast = None;
+            false
+        };
+        let _ = had_toast;
         if op == VimOperator::Change {
             if ws.active_session().doc.revision() != before_rev {
                 ws.active_session_mut().undo.begin_compound_group();
@@ -397,8 +405,13 @@ fn finish_byte_op(ws: &mut Workspace, op: VimOperator, s_b: usize, e_b: usize) {
     let delete = op != VimOperator::Yank;
     let before_rev = ws.active_session().doc.revision();
     if let Some(reg) = operate_byte_range(ws.active_session_mut(), s_b, e_b, delete) {
-        store_register(ws, reg);
-        ws.toast = None;
+        if op == VimOperator::Yank {
+            ws.toast = None;
+            store_yank_register(ws, reg);
+        } else {
+            store_register(ws, reg);
+            ws.toast = None;
+        }
     }
     if op == VimOperator::Change {
         let protected = {
@@ -421,8 +434,13 @@ fn finish_table_op(ws: &mut Workspace, op: VimOperator, lo: usize, hi: usize) {
     let delete = op != VimOperator::Yank;
     let before_rev = ws.active_session().doc.revision();
     if let Some(reg) = table_operate_cell_span(ws.active_session_mut(), lo, hi, delete) {
-        store_register(ws, reg);
-        ws.toast = None;
+        if op == VimOperator::Yank {
+            ws.toast = None;
+            store_yank_register(ws, reg);
+        } else {
+            store_register(ws, reg);
+            ws.toast = None;
+        }
     }
     if op == VimOperator::Change {
         if ws.active_session().doc.revision() != before_rev {

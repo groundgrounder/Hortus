@@ -8,10 +8,9 @@ use crate::tty::{
     ALT_SCREEN_ENTER, ALT_SCREEN_LEAVE, BRACKETED_PASTE_DISABLE, BRACKETED_PASTE_ENABLE,
     CLEAR_SCREEN_HOME, CURSOR_HIDE, CURSOR_RESET_SHAPE, CURSOR_SHOW, CellMetrics, CursorShape,
     FrameImageRef, ImageRegistry, KEYBOARD_ENHANCE_DISABLE, KEYBOARD_ENHANCE_ENABLE, MOUSE_DISABLE,
-    MOUSE_ENABLE, Proto, SGR_RESET, SYNC_BEGIN, SYNC_END, encode_osc66_heading,
-    encode_virtual_delete, probe_cell_metrics,
+    MOUSE_ENABLE, Proto, SGR_RESET, SYNC_BEGIN, SYNC_END, encode_osc52, encode_osc66_heading,
+    encode_virtual_delete, probe_cell_metrics, supports_kitty_keyboard_from_env,
 };
-use base64::Engine as _;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui_core::backend::Backend as _;
 use ratatui_core::buffer::{Cell, CellDiffOption};
@@ -106,6 +105,7 @@ pub struct FrameCommit<'a> {
     pub images: Vec<FrameImageRef<'a>>,
     pub osc66: Vec<Osc66Payload<'a>>,
     pub clipboard_osc52: Option<&'a str>,
+    pub in_tmux: bool,
     pub cursor: Option<(u16, u16)>,
     pub cursor_shape: CursorShape,
 }
@@ -118,8 +118,10 @@ pub struct TerminalGuard {
     raw_mode: bool,
     alt_screen: bool,
     mouse_capture: bool,
+    mouse_enabled: bool,
     bracketed_paste: bool,
     keyboard_enhanced: bool,
+    allow_keyboard_enhance: bool,
     cursor_hidden: bool,
     cursor_shape_modified: bool,
     sync_active: bool,
@@ -131,6 +133,14 @@ pub struct TerminalGuard {
 
 impl TerminalGuard {
     pub fn enter(proto: Proto) -> Result<Self, String> {
+        Self::enter_with_options(proto, true, supports_kitty_keyboard_from_env())
+    }
+
+    pub fn enter_with_options(
+        proto: Proto,
+        mouse_enabled: bool,
+        allow_keyboard_enhance: bool,
+    ) -> Result<Self, String> {
         if proto == Proto::Kitty {
             // Kitty placeholders require RGB SGR (`38;2`/`48;2`/`58;2`) even when NO_COLOR is set.
             crossterm::style::force_color_output(true);
@@ -139,8 +149,10 @@ impl TerminalGuard {
             raw_mode: false,
             alt_screen: false,
             mouse_capture: false,
+            mouse_enabled,
             bracketed_paste: false,
             keyboard_enhanced: false,
+            allow_keyboard_enhance,
             cursor_hidden: false,
             cursor_shape_modified: false,
             sync_active: false,
@@ -158,10 +170,12 @@ impl TerminalGuard {
         guard.alt_screen = true;
         guard.sync_panic_state();
 
-        // Enable button/scroll/drag + SGR coordinates without `?1003h` hover spam.
-        write_and_flush(&mut out, MOUSE_ENABLE).map_err(|e| e.to_string())?;
-        guard.mouse_capture = true;
-        guard.sync_panic_state();
+        if mouse_enabled {
+            // Enable button/scroll/drag + SGR coordinates without `?1003h` hover spam.
+            write_and_flush(&mut out, MOUSE_ENABLE).map_err(|e| e.to_string())?;
+            guard.mouse_capture = true;
+            guard.sync_panic_state();
+        }
 
         write_and_flush(&mut out, BRACKETED_PASTE_ENABLE).map_err(|e| e.to_string())?;
         guard.bracketed_paste = true;
@@ -171,11 +185,36 @@ impl TerminalGuard {
         guard.cursor_hidden = true;
         guard.sync_panic_state();
 
-        write_and_flush(&mut out, KEYBOARD_ENHANCE_ENABLE).map_err(|e| e.to_string())?;
-        guard.keyboard_enhanced = true;
-        guard.sync_panic_state();
+        if allow_keyboard_enhance {
+            write_and_flush(&mut out, KEYBOARD_ENHANCE_ENABLE).map_err(|e| e.to_string())?;
+            guard.keyboard_enhanced = true;
+            guard.sync_panic_state();
+        }
 
         Ok(guard)
+    }
+
+    pub fn mouse_capture_active(&self) -> bool {
+        self.mouse_capture
+    }
+
+    pub fn keyboard_enhanced_active(&self) -> bool {
+        self.keyboard_enhanced
+    }
+
+    /// Dynamically enables or disables SGR mouse capture and keeps panic/teardown state synced.
+    pub fn set_mouse_capture(&mut self, out: &mut impl Write, enabled: bool) -> Result<(), String> {
+        self.mouse_enabled = enabled;
+        if enabled && !self.mouse_capture {
+            write_and_flush(out, MOUSE_ENABLE).map_err(|e| e.to_string())?;
+            self.mouse_capture = true;
+            self.sync_panic_state();
+        } else if !enabled && self.mouse_capture {
+            write_and_flush(out, MOUSE_DISABLE).map_err(|e| e.to_string())?;
+            self.mouse_capture = false;
+            self.sync_panic_state();
+        }
+        Ok(())
     }
 
     fn sync_panic_state(&self) {
@@ -203,12 +242,24 @@ impl TerminalGuard {
 
     /// Creates a detached guard for off-terminal frame capture without mutating host TTY state.
     pub fn detached(proto: Proto, cell_metrics: CellMetrics) -> Self {
+        Self::detached_with_options(proto, cell_metrics, false, false)
+    }
+
+    /// Creates a detached guard configured with mouse and keyboard-enhancement flags.
+    pub fn detached_with_options(
+        proto: Proto,
+        cell_metrics: CellMetrics,
+        mouse_enabled: bool,
+        allow_keyboard_enhance: bool,
+    ) -> Self {
         Self {
             raw_mode: false,
             alt_screen: false,
             mouse_capture: false,
+            mouse_enabled,
             bracketed_paste: false,
             keyboard_enhanced: false,
+            allow_keyboard_enhance,
             cursor_hidden: false,
             cursor_shape_modified: false,
             sync_active: false,
@@ -268,23 +319,28 @@ impl TerminalGuard {
         self.sync_panic_state();
     }
 
-    /// Re-enters alt-screen, mouse capture, bracketed paste, and hidden cursor into `out`.
+    /// Re-enters alt-screen, optional mouse capture, bracketed paste, hidden cursor, and optional
+    /// Kitty keyboard enhancement into `out`.
     pub fn write_resume_into(&mut self, out: &mut impl Write) -> Result<(), String> {
         write_and_flush(out, ALT_SCREEN_ENTER).map_err(|e| e.to_string())?;
         self.alt_screen = true;
         self.sync_panic_state();
-        write_and_flush(out, MOUSE_ENABLE).map_err(|e| e.to_string())?;
-        self.mouse_capture = true;
-        self.sync_panic_state();
+        if self.mouse_enabled {
+            write_and_flush(out, MOUSE_ENABLE).map_err(|e| e.to_string())?;
+            self.mouse_capture = true;
+            self.sync_panic_state();
+        }
         write_and_flush(out, BRACKETED_PASTE_ENABLE).map_err(|e| e.to_string())?;
         self.bracketed_paste = true;
         self.sync_panic_state();
         write_and_flush(out, CURSOR_HIDE).map_err(|e| e.to_string())?;
         self.cursor_hidden = true;
         self.sync_panic_state();
-        write_and_flush(out, KEYBOARD_ENHANCE_ENABLE).map_err(|e| e.to_string())?;
-        self.keyboard_enhanced = true;
-        self.sync_panic_state();
+        if self.allow_keyboard_enhance {
+            write_and_flush(out, KEYBOARD_ENHANCE_ENABLE).map_err(|e| e.to_string())?;
+            self.keyboard_enhanced = true;
+            self.sync_panic_state();
+        }
         self.refresh_cell_metrics();
         Ok(())
     }
@@ -561,8 +617,8 @@ impl FrameWriter {
         }
         self.last_osc66 = cur_osc66;
         if let Some(clip) = commit.clipboard_osc52 {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(clip.as_bytes());
-            let _ = write!(self.frame_buf, "\x1b]52;c;{b64}\x07");
+            let (seq, _) = encode_osc52(clip, commit.in_tmux);
+            self.frame_buf.extend_from_slice(seq.as_bytes());
             touched_cursor = true;
         }
 
@@ -609,8 +665,10 @@ mod tests {
             raw_mode: false,
             alt_screen: true,
             mouse_capture: true,
+            mouse_enabled: true,
             bracketed_paste: true,
             keyboard_enhanced: true,
+            allow_keyboard_enhance: true,
             cursor_hidden: true,
             cursor_shape_modified: false,
             sync_active: false,
@@ -662,6 +720,7 @@ mod tests {
                         ansi: false,
                     }],
                     clipboard_osc52: None,
+                    in_tmux: false,
                     cursor,
                     cursor_shape: CursorShape::Bar,
                 },

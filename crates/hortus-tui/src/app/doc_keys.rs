@@ -309,8 +309,6 @@ pub(super) fn handle_document_key(
             }
             KeyCode::Up => {
                 if session.mode == Mode::Read {
-                    session.free_scroll = false;
-                    session.break_undo_group();
                     session.scroll_row = session.scroll_row.saturating_sub(1);
                 } else {
                     move_vertical_doc(session, layout, -1);
@@ -318,34 +316,54 @@ pub(super) fn handle_document_key(
             }
             KeyCode::Down => {
                 if session.mode == Mode::Read {
-                    session.free_scroll = false;
-                    session.break_undo_group();
                     let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
-                    session.scroll_row = (session.scroll_row + 1).min(max_scroll);
+                    session.scroll_row = session.scroll_row.saturating_add(1).min(max_scroll);
                 } else {
                     move_vertical_doc(session, layout, 1);
                 }
             }
             KeyCode::PageUp => {
-                let step = viewport_rows.saturating_sub(2).max(1) as isize;
+                let step = viewport_rows.saturating_sub(2).max(1);
                 if session.mode == Mode::Read {
-                    session.free_scroll = false;
-                    session.break_undo_group();
-                    session.scroll_row = session.scroll_row.saturating_sub(step as usize);
+                    session.scroll_row = session.scroll_row.saturating_sub(step);
                 } else {
-                    move_vertical_doc(session, layout, -step);
+                    move_vertical_doc(session, layout, -(step as isize));
                 }
             }
             KeyCode::PageDown => {
-                let step = viewport_rows.saturating_sub(2).max(1) as isize;
+                let step = viewport_rows.saturating_sub(2).max(1);
                 if session.mode == Mode::Read {
-                    session.free_scroll = false;
-                    session.break_undo_group();
                     let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
-                    session.scroll_row = (session.scroll_row + step as usize).min(max_scroll);
+                    session.scroll_row = session.scroll_row.saturating_add(step).min(max_scroll);
                 } else {
-                    move_vertical_doc(session, layout, step);
+                    move_vertical_doc(session, layout, step as isize);
                 }
+            }
+            KeyCode::Char('j') if session.mode == Mode::Read && !shortcut => {
+                scroll_read_and_sync_cursor(session, layout, viewport_rows, 1);
+            }
+            KeyCode::Char('k') if session.mode == Mode::Read && !shortcut => {
+                scroll_read_and_sync_cursor(session, layout, viewport_rows, -1);
+            }
+            KeyCode::Char(' ') if session.mode == Mode::Read && !shortcut => {
+                let step = viewport_rows.saturating_sub(2).max(1) as isize;
+                scroll_read_and_sync_cursor(session, layout, viewport_rows, step);
+            }
+            KeyCode::Char('b') if session.mode == Mode::Read && !shortcut => {
+                let step = viewport_rows.saturating_sub(2).max(1) as isize;
+                scroll_read_and_sync_cursor(session, layout, viewport_rows, -step);
+            }
+            KeyCode::Char('g') if session.mode == Mode::Read && !shortcut => {
+                session.free_scroll = false;
+                session.break_undo_group();
+                session.scroll_row = 0;
+                sync_read_cursor_to_viewport(session, layout, viewport_rows);
+            }
+            KeyCode::Char('G') if session.mode == Mode::Read && !shortcut => {
+                session.free_scroll = false;
+                session.break_undo_group();
+                session.scroll_row = layout.total_rows().saturating_sub(viewport_rows);
+                sync_read_cursor_to_viewport(session, layout, viewport_rows);
             }
             KeyCode::Left if session.mode != Mode::Read => session.move_left(),
             KeyCode::Right if session.mode != Mode::Read => session.move_right(),
@@ -459,4 +477,50 @@ pub(super) fn switch_workspace_mode(
         viewport_rows,
     );
     sync_scroll_for_mode(&new_layout, session, viewport_rows);
+}
+
+fn scroll_read_and_sync_cursor(
+    session: &mut DocSession,
+    layout: &VisualLayout,
+    viewport_rows: usize,
+    delta: isize,
+) {
+    session.free_scroll = false;
+    session.break_undo_group();
+    let max_scroll = layout.total_rows().saturating_sub(viewport_rows);
+    if delta < 0 {
+        session.scroll_row = session.scroll_row.saturating_sub(delta.unsigned_abs());
+    } else {
+        session.scroll_row = session
+            .scroll_row
+            .saturating_add(delta as usize)
+            .min(max_scroll);
+    }
+    sync_read_cursor_to_viewport(session, layout, viewport_rows);
+}
+
+fn sync_read_cursor_to_viewport(
+    session: &mut DocSession,
+    layout: &VisualLayout,
+    viewport_rows: usize,
+) {
+    if layout.rows.is_empty() {
+        return;
+    }
+    let vp_start = session.scroll_row.min(layout.rows.len().saturating_sub(1));
+    let vp_end = vp_start
+        .saturating_add(viewport_rows.max(1))
+        .min(layout.rows.len());
+    // Prefer the top visible source line; keep cursor untouched only if it already sits on vp_start.
+    if let Some(target_line) = layout.rows[vp_start..vp_end]
+        .iter()
+        .find_map(|r| r.source_line)
+    {
+        session.cursor = SourcePos {
+            line: target_line,
+            byte_col: 0,
+        };
+        session.cursor_affinity = WrapAffinity::Downstream;
+        session.preferred_col = None;
+    }
 }

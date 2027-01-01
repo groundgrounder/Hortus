@@ -9,12 +9,11 @@ use crate::tty::{FrameWriter, TerminalGuard};
 use crate::workspace::{TabKind, Workspace};
 use ratatui_core::layout::Rect;
 use std::ffi::OsStr;
-use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const FALLBACK_EDITORS: [&str; 5] = ["nvim", "hx", "helix", "vim", "vi"];
+const FALLBACK_EDITORS: [&str; 6] = ["nvim", "hx", "helix", "vim", "vi", "nano"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalEditorCommand {
@@ -25,9 +24,9 @@ pub struct ExternalEditorCommand {
 
 /// Resolves an external editor command without invoking any shell (`sh -c`).
 ///
-/// Order: `$VISUAL` -> `$EDITOR` -> `PATH` lookup for `nvim`, `hx`, `helix`, `vim`, `vi`.
-/// Line arguments match editor conventions: `+{line}` for vim-family, `{file}:{line}:{col}`
-/// for helix-family, and absolute file path alone for all others.
+/// Order: `[tui].editor` -> `$VISUAL` -> `$EDITOR` -> `PATH` lookup for
+/// `nvim`, `hx`, `helix`, `vim`, `vi`, `nano`. Every candidate is checked for real
+/// executability (`access(X_OK)` on Unix) and skipped when unavailable.
 pub fn resolve_external_editor(
     visual: Option<&str>,
     editor: Option<&str>,
@@ -36,10 +35,24 @@ pub fn resolve_external_editor(
     line_1: usize,
     col_1: usize,
 ) -> Option<ExternalEditorCommand> {
+    resolve_external_editor_with_tui(None, visual, editor, path_env, file_path, line_1, col_1)
+}
+
+pub fn resolve_external_editor_with_tui(
+    tui_editor: Option<&str>,
+    visual: Option<&str>,
+    editor: Option<&str>,
+    path_env: Option<&OsStr>,
+    file_path: &Path,
+    line_1: usize,
+    col_1: usize,
+) -> Option<ExternalEditorCommand> {
     let abs = std::path::absolute(file_path).unwrap_or_else(|_| file_path.to_path_buf());
-    let chosen = visual
-        .and_then(parse_editor_spec)
-        .or_else(|| editor.and_then(parse_editor_spec))
+    let chosen = [tui_editor, visual, editor]
+        .into_iter()
+        .flatten()
+        .filter_map(parse_editor_spec)
+        .find(|(program, _)| editor_executable_exists(program, path_env))
         .or_else(|| find_fallback_editor(path_env).map(|p| (p, Vec::new())))?;
 
     let (program, mut args) = chosen;
@@ -146,21 +159,7 @@ fn find_fallback_editor(path_env: Option<&OsStr>) -> Option<String> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    hortus_config::is_executable_file(path)
 }
 
 impl Workspace {
@@ -222,42 +221,10 @@ impl Workspace {
             return false;
         }
         let (line_1, col_1) = self.active_session().cursor_1based_display();
-        if let Some(cfg) = self
-            .config_store
-            .as_ref()
-            .and_then(|s| s.external_editor().ok())
-            .filter(hortus_config::ExternalEditorConfig::is_configured)
-        {
-            let abs = std::path::absolute(&open_path).unwrap_or_else(|_| open_path.clone());
-            let abs_str = abs.to_string_lossy();
-            let home = std::env::home_dir();
-            match hortus_config::prepare_external_editor_launch_in(
-                &cfg,
-                &abs_str,
-                Some(line_1.max(1) as u32),
-                None,
-                Some(col_1.max(1) as u32),
-                path_env,
-                home.as_deref(),
-            ) {
-                Ok(launch) => {
-                    self.pending_external_editor = Some(ExternalEditorCommand {
-                        program: launch.executable,
-                        args: launch.args,
-                        target_path: abs,
-                    });
-                    return true;
-                }
-                Err(_) => {
-                    self.toast = Some(tr(self.lang, Key::StatusExternalEditorMissing).to_owned());
-                    return false;
-                }
-            }
-        }
-        let Some(cmd) =
-            resolve_external_editor(visual, editor, path_env, &open_path, line_1, col_1)
-                .filter(|cmd| editor_executable_exists(&cmd.program, path_env))
-        else {
+        let tui_editor = self.tui_config.editor.as_deref();
+        let Some(cmd) = resolve_external_editor_with_tui(
+            tui_editor, visual, editor, path_env, &open_path, line_1, col_1,
+        ) else {
             self.toast = Some(tr(self.lang, Key::StatusExternalEditorMissing).to_owned());
             return false;
         };
@@ -404,6 +371,9 @@ impl Workspace {
 
         self.toast = Some(
             match (child_succeeded, reload_res, config_invalid, theme_warning) {
+                (_, Err(ref err), _, _) if err.to_string() == "vault.file_too_large" => {
+                    tr(self.lang, Key::StatusFileTooLarge).to_owned()
+                }
                 (_, Err(_), _, _) => tr(self.lang, Key::StatusExternalReloadFailed).to_owned(),
                 (false, Ok(()), _, _) => tr(self.lang, Key::StatusExternalEditorFailed).to_owned(),
                 (true, Ok(()), true, _) => tr(self.lang, Key::StatusConfigInvalid).to_owned(),
