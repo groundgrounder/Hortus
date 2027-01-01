@@ -666,8 +666,9 @@ fn publish_new(staged: &Path, path: &Path) -> Result<(), WriteFailure> {
     match fs::hard_link(staged, path) {
         Ok(()) => Ok(()),
         Err(error) => {
-            // Android 共享存储的 FUSE 拒绝硬链接（EACCES）；独占创建保持不覆盖既有文件的契约。
-            #[cfg(target_os = "android")]
+            // FUSE/exFAT/FAT32/SSHFS may reject hard links; exclusive creation preserves the
+            // contract of never overwriting an existing file.
+            #[cfg(unix)]
             if matches!(
                 error.kind(),
                 io::ErrorKind::PermissionDenied
@@ -686,7 +687,7 @@ fn publish_new(staged: &Path, path: &Path) -> Result<(), WriteFailure> {
 }
 
 /// 不带硬链接的独占发布：目标必须不存在，失败时删除刚创建的目标文件。
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(unix, test))]
 fn publish_new_exclusive(staged: &Path, path: &Path) -> Result<(), WriteFailure> {
     let mut target = match fs::OpenOptions::new()
         .write(true)
@@ -715,16 +716,53 @@ fn publish_new_exclusive(staged: &Path, path: &Path) -> Result<(), WriteFailure>
     Ok(())
 }
 
+pub const VOLUME_ROOT_STAGING_DIR: &str = ".hortus-tmp-save";
+
 fn volume_root_replacement(temporary: &Path, vault: &Path) -> bool {
     #[cfg(target_os = "macos")]
-    {
-        macos::volume_root_replacement(temporary, vault)
+    if macos::volume_root_replacement(temporary, vault) {
+        return true;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(unix)]
+    {
+        controlled_vault_root_staging(temporary, vault)
+    }
+    #[cfg(not(unix))]
     {
         let _ = (temporary, vault);
         false
     }
+}
+
+#[cfg(unix)]
+fn controlled_vault_root_staging(temporary: &Path, vault: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(relative) = temporary.strip_prefix(vault) else {
+        return false;
+    };
+    let parts: Vec<_> = relative.components().collect();
+    let is_controlled = match parts.as_slice() {
+        [Component::Normal(dir)] => *dir == VOLUME_ROOT_STAGING_DIR,
+        [Component::Normal(dir), Component::Normal(child)] => {
+            *dir == VOLUME_ROOT_STAGING_DIR
+                && child.to_str().is_some_and(|name| {
+                    name.starts_with("hortus-tui-stage-") || name.starts_with("hortus-tui-rb-")
+                })
+        }
+        _ => false,
+    };
+    if !is_controlled {
+        return false;
+    }
+    let staging_root = vault.join(VOLUME_ROOT_STAGING_DIR);
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let private_owned_dir = |p: &Path| {
+        fs::symlink_metadata(p).is_ok_and(|m| {
+            !m.file_type().is_symlink() && m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0
+        })
+    };
+    private_owned_dir(&staging_root) && private_owned_dir(temporary)
 }
 
 #[derive(Serialize, Deserialize)]

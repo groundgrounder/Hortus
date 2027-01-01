@@ -92,6 +92,44 @@ fn atomic_replacement_rechecks_disk_retains_permissions_and_cleans_failed_stagin
     assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn atomic_replace_allows_controlled_private_volume_root_staging_only() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let base = tempdir().unwrap();
+    let vault = base.path().join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    let path = vault.join("note.md");
+    fs::write(&path, "before").unwrap();
+    let baseline = read(&path).unwrap().unwrap();
+
+    // Arbitrary directory inside vault stays rejected even at 0700.
+    let arbitrary = vault.join("other-tmp");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&arbitrary)
+        .unwrap();
+    assert!(matches!(
+        atomic_replace(&path, b"bad", Some(&baseline), &arbitrary, &vault, None),
+        Err(WriteFailure::Io(e)) if e.to_string() == "note.temp_inside_vault"
+    ));
+
+    // World-readable `.hortus-tmp-save` stays rejected.
+    let stage = vault.join(VOLUME_ROOT_STAGING_DIR);
+    fs::DirBuilder::new().mode(0o755).create(&stage).unwrap();
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        atomic_replace(&path, b"bad", Some(&baseline), &stage, &vault, None),
+        Err(WriteFailure::Io(e)) if e.to_string() == "note.temp_inside_vault"
+    ));
+
+    // Controlled 0700 `.hortus-tmp-save` succeeds and leaves no files behind.
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+    atomic_replace(&path, b"after", Some(&baseline), &stage, &vault, None).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"after");
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
+}
+
 #[test]
 fn recovery_is_separate_per_vault_and_note_and_cleared_after_resolution() {
     let base = tempdir().unwrap();
