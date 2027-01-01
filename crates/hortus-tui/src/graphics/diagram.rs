@@ -87,12 +87,10 @@ pub(crate) fn rasterize_scene_pixmap(
                 rect,
                 radius,
                 color,
-            } => {
-                if !is_full_canvas_rect(rect, scene.width, scene.height) {
-                    let mapped = remap_fill(*color, palette);
-                    if let Some(path) = rounded_rect_path(rect, *radius as f32) {
-                        fill_path(&mut pixmap, &path, mapped, transform);
-                    }
+            } if !is_full_canvas_rect(rect, scene.width, scene.height) => {
+                let mapped = remap_fill(*color, palette);
+                if let Some(path) = rounded_rect_path(rect, *radius as f32) {
+                    fill_path(&mut pixmap, &path, mapped, transform);
                 }
             }
             Primitive::LabelBackground { rect, color, .. } => {

@@ -181,10 +181,10 @@ pub(super) fn analyze_inline(
             continue;
         }
         match ev {
-            Event::Start(Tag::Link { link_type, .. }) => {
-                if !matches!(link_type, LinkType::Autolink | LinkType::Email) {
-                    link_spans.push((s, e));
-                }
+            Event::Start(Tag::Link { link_type, .. })
+                if !matches!(link_type, LinkType::Autolink | LinkType::Email) =>
+            {
+                link_spans.push((s, e));
             }
             Event::Start(Tag::Emphasis) => inline_events.push((s, e, 1u8)),
             Event::Start(Tag::Strong) => inline_events.push((s, e, 2u8)),
