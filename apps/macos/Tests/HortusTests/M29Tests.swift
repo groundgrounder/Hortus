@@ -163,6 +163,7 @@ struct M29Tests {
         let workspace = application.initial.workspace
         await attach(document, to: workspace, application: application)
         let agent = workspace.agentPanel
+        agent.autoPreConnectEnabled = false
         agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
         let window = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 480),
                                styleMask: [.titled], backing: .buffered, defer: false)
@@ -202,6 +203,7 @@ struct M29Tests {
         let workspace = application.initial.workspace
         await attach(document, to: workspace, application: application)
         let agent = workspace.agentPanel
+        agent.autoPreConnectEnabled = false
         agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
         agent.timeline = [
             .user(AgentUserMessage(id: UUID(), text: "Explain the native focus boundary.")),

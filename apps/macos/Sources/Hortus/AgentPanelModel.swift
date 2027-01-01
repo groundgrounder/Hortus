@@ -1278,12 +1278,13 @@ final class AgentPanelModel {
         return L10n.string("Default")
     }
 
-    /// 后台预连接暖机中且尚未排队首条消息：允许用户直接输入并无缝晋升首条消息，按钮保持发送态而非停止态。
+    /// 后台预连接中且尚未排队首条消息：允许用户直接输入并无缝晋升首条消息，按钮保持发送态而非停止态。
     var isPreConnectingWithoutPendingPrompt: Bool {
-        isWarmPreConnect
-            && (phase == .snapshotting || phase == .connecting)
-            && pendingInitialPrompt == nil
+        pendingInitialPrompt == nil
+            && pendingPromptSubmission == nil
             && !isResumingExistingSession
+            && (((phase == .snapshotting || phase == .connecting) && isWarmPreConnect)
+                || (phase == .connecting && currentSessionID == nil))
     }
 
     var canSend: Bool {
@@ -1866,7 +1867,8 @@ final class AgentPanelModel {
             && liveHandle != nil
             && (sessionPermissionMode == permissionMode || hotSwitchingNow)
             && currentSessionProfileID == profile.id
-        let attachToInFlightWarm = preConnectingIdle
+        let attachToInFlightWarm = isWarmPreConnect
+            && preConnectingIdle
             && (connectingProfileID ?? currentSessionProfileID) == profile.id
             && (connectingPermissionMode == permissionMode
                 || Self.supportsHotPermissionSwitch(from: connectingPermissionMode, to: permissionMode))
