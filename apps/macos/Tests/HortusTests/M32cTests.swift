@@ -629,6 +629,7 @@ struct M32cTests {
         let (app1, ws1) = try await fixture.makeWorkspace(profiles: [agy, codex], defaultProfile: "agy")
         let panel1 = ws1.agentPanel
         let factory1 = try MockFactory(scriptJSON: Self.agyFullScript)
+        panel1.autoPreConnectEnabled = false
         panel1.runtimeFactory = factory1
         panel1.setPanelVisible(true)
         #expect(panel1.phase == .idle && !panel1.hasActiveSessionHandle)
@@ -710,6 +711,7 @@ struct M32cTests {
         #expect(panel2.currentModelDisplayName == "Gemini Helium")
 
         let relaunchFactory = try MockFactory(scriptJSON: Self.agyFullScript)
+        panel2.autoPreConnectEnabled = false
         panel2.runtimeFactory = relaunchFactory
         panel2.setPanelVisible(true)
         #expect(panel2.phase == .idle && !panel2.hasActiveSessionHandle)

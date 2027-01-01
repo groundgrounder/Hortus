@@ -567,6 +567,7 @@ struct M32eTests {
         let (app, ws) = try await fixture.makeWorkspace(profiles: [agy], defaultProfile: "agy")
         let panel = ws.agentPanel
         let factory = try MockFactory(scriptJSON: readyScript)
+        panel.autoPreConnectEnabled = false
         panel.runtimeFactory = factory
         panel.setPanelVisible(true)
         #expect(panel.phase == .idle && !panel.hasActiveSessionHandle)
@@ -638,6 +639,7 @@ struct M32eTests {
         // 2) 快照期间从 .autoApprove 切换至 .readOnly：必须以 .readOnly 启动会话并使用该快照。
         await panel.stopAndReset()
         let snapFactory = try MockFactory(scriptJSON: codexScript)
+        panel.autoPreConnectEnabled = false
         panel.runtimeFactory = snapFactory
         panel.setPermissionMode(.autoApprove)
         panel.setPanelVisible(true)
@@ -711,6 +713,7 @@ struct M32eTests {
         """#
         await panel.stopAndReset()
         let preFactory = try MockFactory(scriptJSON: slowConnect)
+        panel.autoPreConnectEnabled = false
         panel.runtimeFactory = preFactory
         panel.setPermissionMode(.autoApprove)
         panel.setPanelVisible(true)
@@ -1034,6 +1037,7 @@ struct M32eTests {
         let (app, ws) = try await fixture.makeWorkspace(profiles: [agyV1], defaultProfile: "agy")
         let panel = ws.agentPanel
         let factory = try MockFactory(scriptJSON: readyScript)
+        panel.autoPreConnectEnabled = false
         panel.runtimeFactory = factory
         panel.setPanelVisible(true)
         #expect(panel.phase == .idle && !panel.hasActiveSessionHandle)

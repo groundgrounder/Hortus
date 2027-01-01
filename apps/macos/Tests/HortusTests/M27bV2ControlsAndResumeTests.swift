@@ -898,20 +898,30 @@ struct M27bV2ControlsAndResumeTests {
         let codexFactory = try MockFactory(scriptJSON: codexPreConnectScript)
         panel.runtimeFactory = codexFactory
 
-        // 面板不可见或可见时，未拍快照前绝不启动 CLI 子进程。
+        // 1) 默认开启自动预连接：面板不可见时不启动；可见后先完成快照(ready)再启动 CLI 并回填模型/档位。
+        #expect(panel.autoPreConnectEnabled)
         #expect(!panel.isPanelVisible)
         panel.preConnectIfNeeded()
-        panel.setPanelVisible(true)
-        panel.preConnectIfNeeded()
-        try? await Task.sleep(for: .milliseconds(80))
+        try? await Task.sleep(for: .milliseconds(60))
         #expect(codexFactory.makeCount == 0)
-        #expect(panel.phase == .idle)
-        #expect(!panel.hasActiveSessionHandle)
-        #expect(panel.currentSessionID == nil)
         #expect(fixture.snapshotDirectoryCount() == 0)
+
+        panel.setPanelVisible(true)
+        let warmReady = await waitUntil {
+            panel.phase == .ready
+                && panel.hasActiveSessionHandle
+                && panel.isWarmPreConnect
+                && !panel.hasBoundSession
+                && panel.currentSessionID != nil
+        }
+        #expect(warmReady)
+        #expect(codexFactory.makeCount == 1)
+        #expect(fixture.snapshotDirectoryCount() == 1)
+        #expect(panel.sessionControls.currentModelId == "gpt-5.3-codex")
+        #expect(panel.sessionControls.currentThoughtLevelId == "high")
         #expect(try fixture.core.listAgentSessionsDetail(vault: fixture.vault.path).isEmpty)
 
-        // 安全护栏：无快照期间收到意外审批请求必须自动拒绝且绝不进入 awaitingApproval。
+        // 安全护栏：暖机未发言期间即使已拍好快照，收到意外审批请求仍必须自动拒绝且绝不进入 awaitingApproval。
         var deniedIDs: [UInt64] = []
         panel.onPreConnectApprovalDenied = { deniedIDs.append($0) }
         let dummyHandle = try codexFactory.handle.startSession(config: AgentSessionStartConfig(
@@ -942,22 +952,39 @@ struct M27bV2ControlsAndResumeTests {
             handle: dummyHandle
         )
         #expect(deniedIDs == [999])
-        #expect(panel.phase == .idle)
+        #expect(panel.phase == .ready)
         #expect(panel.timeline.isEmpty)
         try? dummyHandle.closeSession()
 
-        // 未拍快照期间切换配置档、切换权限模式、点新对话均保持 .idle、零子进程、零空快照。
-        let acpFactory = try MockFactory(scriptJSON: #"{"rules":[]}"#)
+        // 暖机期间切换配置档、切换权限模式、点新对话均不报“无法恢复”，并自动回收空快照零孤儿残留。
+        let agyPreConnectScript = #"""
+        {
+          "rules": [
+            { "method": "initialize", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "protocolVersion": 1, "agentCapabilities": {} } } },
+            { "method": "session/new", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "sessionId": "preconnect-agy-1" } } }
+          ]
+        }
+        """#
+        let acpFactory = try MockFactory(scriptJSON: agyPreConnectScript)
         panel.runtimeFactory = acpFactory
         panel.selectProfile("agy")
+        let agyReady = await waitUntil {
+            panel.phase == .ready
+                && panel.currentSessionProfileID == "agy"
+                && panel.isWarmPreConnect
+                && !panel.hasBoundSession
+        }
+        #expect(agyReady)
+        #expect(fixture.snapshotDirectoryCount() == 1)
+
         panel.setPermissionMode(.autoApprove)
         panel.newSession()
-        try? await Task.sleep(for: .milliseconds(80))
-        #expect(panel.phase == .idle)
+        let resetReady = await waitUntil {
+            panel.phase == .ready && panel.isWarmPreConnect && !panel.hasBoundSession
+        }
+        #expect(resetReady)
         #expect(panel.permissionMode == .autoApprove)
-        #expect(acpFactory.makeCount == 0)
-        #expect(panel.currentSessionID == nil)
-        #expect(fixture.snapshotDirectoryCount() == 0)
+        #expect(fixture.snapshotDirectoryCount() == 1)
         #expect(try fixture.core.listAgentSessionsDetail(vault: fixture.vault.path).isEmpty)
 
         await fixture.shutdown(application)
@@ -1017,6 +1044,7 @@ struct M27bV2ControlsAndResumeTests {
         }
         """#
         let factory = try MockFactory(scriptJSON: script)
+        panel.autoPreConnectEnabled = false
         panel.runtimeFactory = factory
         panel.setPanelVisible(true)
         #expect(panel.phase == .idle)
@@ -1333,6 +1361,7 @@ struct M27bV2ControlsAndResumeTests {
         }
         """#
         panel.runtimeFactory = try MockFactory(scriptJSON: simpleScript)
+        panel.autoPreConnectEnabled = false
         panel.processEnvironmentOverride = [:]
         panel.loginProxyEnvironmentOverride = [:]
         panel.systemProxyOverride = { parsedFull }

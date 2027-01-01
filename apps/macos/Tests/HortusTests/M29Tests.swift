@@ -1008,7 +1008,8 @@ struct M29Tests {
 
         if phase == .running {
             agent.preConnectIfNeeded()
-            #expect(agent.phase == .idle)
+            #expect(agent.phase == .snapshotting || agent.phase == .connecting || agent.phase == .ready)
+            #expect(!agent.canCancelWithEscape)
             try #require(fixture.window.makeFirstResponder(fixture.window))
             let escape = try fixture.event()
             #expect(!fixture.router.route(escape))

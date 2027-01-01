@@ -352,6 +352,7 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
         let core: WorkspaceCore?
         let shouldMarkCancelled: Bool
         let shouldMarkExited: Bool
+        let isWarmPreConnect: Bool
     }
 
     private let lock = NSLock()
@@ -363,13 +364,15 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
     private var core: WorkspaceCore?
     private var sessionStarted = false
     private var reusedExistingSession = false
+    private var isWarmPreConnect = false
     private var markedTerminal = false
     private var shuttingDown = false
 
     func beginAttempt(
         cancellation: ReviewCancellation,
         openCancellation: AgentOpenCancellation,
-        reusedExistingSession: Bool = false
+        reusedExistingSession: Bool = false,
+        isWarmPreConnect: Bool = false
     ) {
         lock.lock()
         shuttingDown = false
@@ -381,7 +384,14 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
         self.core = nil
         self.sessionStarted = false
         self.reusedExistingSession = reusedExistingSession
+        self.isWarmPreConnect = isWarmPreConnect
         self.markedTerminal = false
+        lock.unlock()
+    }
+
+    func promoteFromWarmPreConnect() {
+        lock.lock()
+        self.isWarmPreConnect = false
         lock.unlock()
     }
 
@@ -460,27 +470,36 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
         cancel?.cancel()
     }
 
-    func markExitedHandled() -> (localSessionID: String, core: WorkspaceCore)? {
+    func markExitedHandled() -> (localSessionID: String, core: WorkspaceCore, isWarmPreConnect: Bool)? {
         lock.lock()
         defer { lock.unlock() }
         guard !markedTerminal else { return nil }
+        let wasWarm = isWarmPreConnect
         markedTerminal = true
+        isWarmPreConnect = false
         handle = nil
         cancellation = nil
         openCancellation = nil
         guard let localSessionID, let core else { return nil }
-        return (localSessionID, core)
+        return (localSessionID, core, wasWarm)
     }
 
     func markTerminalHandled() {
+        _ = markTerminalHandledReturningWarm()
+    }
+
+    func markTerminalHandledReturningWarm() -> Bool {
         lock.lock()
+        let wasWarm = isWarmPreConnect && !markedTerminal
         markedTerminal = true
+        isWarmPreConnect = false
         handle = nil
         localSessionID = nil
         core = nil
         cancellation = nil
         openCancellation = nil
         lock.unlock()
+        return wasWarm
     }
 
     func takeForTeardown(shutdown: Bool) -> Snapshot {
@@ -499,11 +518,13 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
             localSessionID: localSessionID,
             core: core,
             shouldMarkCancelled: !markedTerminal && localSessionID != nil && !sessionStarted && !reusedExistingSession,
-            shouldMarkExited: !markedTerminal && localSessionID != nil && (sessionStarted || reusedExistingSession)
+            shouldMarkExited: !markedTerminal && localSessionID != nil && (sessionStarted || reusedExistingSession),
+            isWarmPreConnect: !markedTerminal && isWarmPreConnect
         )
         handle = nil
         localSessionID = nil
         core = nil
+        isWarmPreConnect = false
         markedTerminal = true
         lock.unlock()
         cancel?.cancel()
@@ -722,8 +743,10 @@ final class AgentPanelModel {
     private(set) var capabilities: AgentCapabilitiesInfo?
     private(set) var activeTurnID: UInt64?
     private(set) var isPanelVisible = false
+    private(set) var isWarmPreConnect = false
 
     /// 供单测或调试注入的依赖与观察钩子（默认均为生产行为）。
+    @ObservationIgnored var autoPreConnectEnabled = true
     @ObservationIgnored var runtimeFactory: any AgentRuntimeFactory = ProductionAgentRuntimeFactory()
     @ObservationIgnored var apiRuntimeFactory: any AgentApiRuntimeFactory = ProductionAgentApiRuntimeFactory()
     @ObservationIgnored var apiSecrets: any AgentApiSecretStore = FileAgentApiSecretStore.shared
@@ -1188,7 +1211,7 @@ final class AgentPanelModel {
     @ObservationIgnored private var hiddenAutoApprovals: [UInt64: AgentApprovalItem] = [:]
 
     var hasBoundSession: Bool {
-        currentSessionID != nil && currentExternalSessionID != nil
+        !isWarmPreConnect && currentSessionID != nil && currentExternalSessionID != nil
     }
 
     var needsNewSessionAction: Bool {
@@ -1255,10 +1278,10 @@ final class AgentPanelModel {
         return L10n.string("Default")
     }
 
-    /// 后台预连接中且尚未排队首条消息：允许用户直接输入并提前发送，按钮保持发送态而非停止态。
+    /// 后台预连接暖机中且尚未排队首条消息：允许用户直接输入并无缝晋升首条消息，按钮保持发送态而非停止态。
     var isPreConnectingWithoutPendingPrompt: Bool {
-        phase == .connecting
-            && currentSessionID == nil
+        isWarmPreConnect
+            && (phase == .snapshotting || phase == .connecting)
             && pendingInitialPrompt == nil
             && !isResumingExistingSession
     }
@@ -1423,12 +1446,23 @@ final class AgentPanelModel {
         }
     }
 
-    /// 面板可见时严守“先快照后启动”边界：仅展示缓存能力与已存模型清单，不在未拍全库快照前启动真实 CLI 子进程。
+    /// 面板可见时：
+    /// - API 配置档仅同步本地模型缓存（零快照、零建链、零静默拉取模型）；
+    /// - CLI 配置档在空闲无已绑定会话时自动启动带快照硬闸门的暖机预连接。
     func preConnectIfNeeded() {
-        guard isPanelVisible, selectedProfile?.apiProfile != nil else { return }
-        if activeBox.currentHandle() == nil || activeBox.currentHandle()?.isClosed() == true {
-            syncApiControlsIfIdle()
+        guard isPanelVisible else { return }
+        guard let profile = selectedProfile else { return }
+        if case .api = profile {
+            if activeBox.currentHandle() == nil || activeBox.currentHandle()?.isClosed() == true {
+                syncApiControlsIfIdle()
+            }
+            return
         }
+        guard autoPreConnectEnabled else { return }
+        guard workspace?.root != nil, workspace?.core != nil else { return }
+        guard !hasBoundSession, activeBox.currentHandle() == nil, startupTask == nil else { return }
+        guard phase == .idle else { return }
+        startSessionFlow(profile: profile, resumeTarget: nil, initialPrompt: nil, isWarmPreConnect: true)
     }
 
     /// 连接失败或意外退出后的显式重试入口（绝不自动死循环重试；已绑定会话必须原位恢复）。
@@ -1462,8 +1496,8 @@ final class AgentPanelModel {
         sessionResumeBlocked = false
         phase = .idle
         syncApiControlsIfIdle()
-        if case .api = profile {
-            startSessionFlow(profile: profile, resumeTarget: nil, initialPrompt: nil)
+        if case .cli = profile {
+            preConnectIfNeeded()
         }
     }
 
@@ -1545,8 +1579,7 @@ final class AgentPanelModel {
         let profileDeleted = previousID != nil && matchedCurrent == nil
         let runtimeChanged = profileDeleted
             || Self.profileRuntimeConfigChanged(connectedProfileSnapshot ?? previousSelected, updatedSelected)
-        let isIdlePreConnect = currentSessionID == nil
-            && !hasBoundSession
+        let isIdlePreConnect = (isWarmPreConnect || (currentSessionID == nil && !hasBoundSession))
             && (isPreConnectingWithoutPendingPrompt || (activeBox.currentHandle() != nil && !phase.isBusy))
 
         if runtimeChanged && isIdlePreConnect {
@@ -1584,6 +1617,7 @@ final class AgentPanelModel {
         }
         let shouldRecycle = (activeBox.currentHandle() != nil && !phase.isBusy)
             || isPreConnectingWithoutPendingPrompt
+            || (isWarmPreConnect && (phase == .snapshotting || phase == .connecting || phase == .ready))
             || phase == .failed
             || phase == .exited
         if shouldRecycle {
@@ -1832,6 +1866,11 @@ final class AgentPanelModel {
             && liveHandle != nil
             && (sessionPermissionMode == permissionMode || hotSwitchingNow)
             && currentSessionProfileID == profile.id
+        let attachToInFlightWarm = preConnectingIdle
+            && (connectingProfileID ?? currentSessionProfileID) == profile.id
+            && (connectingPermissionMode == permissionMode
+                || Self.supportsHotPermissionSwitch(from: connectingPermissionMode, to: permissionMode))
+        let wasWarmPreConnect = isWarmPreConnect
 
         // 已绑定会话在断开/退出/失败/换档/切换只读时，必须优先原位恢复或明确阻断，严禁静默新建空白会话。
         if hasBoundSession && !reuseLiveHandle {
@@ -1867,17 +1906,44 @@ final class AgentPanelModel {
 
         if currentSessionTitle == nil, let derived = Self.deriveSessionTitle(from: trimmed) {
             currentSessionTitle = derived
-            if let core = workspace?.core, let localID = currentSessionID {
+            if !wasWarmPreConnect, let core = workspace?.core, let localID = currentSessionID {
                 persistence.enqueue {
                     _ = try? core.updateAgentSessionTitle(id: localID, title: derived)
                 }
             }
         }
 
-        if reuseLiveHandle, let handle = liveHandle, currentSessionID != nil {
+        if reuseLiveHandle, let handle = liveHandle, let localID = currentSessionID {
             let gen = sessionGeneration
             phase = .running
-            submitTurnToHandle(handle, text: wirePrompt, generation: gen)
+            if wasWarmPreConnect {
+                isWarmPreConnect = false
+                activeBox.promoteFromWarmPreConnect()
+                if let core = workspace?.core, let adapter = currentSessionAdapter ?? profile.adapter {
+                    promoteWarmSessionAndSubmit(
+                        handle: handle,
+                        localID: localID,
+                        core: core,
+                        adapter: adapter,
+                        externalID: currentExternalSessionID,
+                        profileID: currentSessionProfileID ?? profile.id,
+                        text: wirePrompt,
+                        generation: gen
+                    )
+                } else {
+                    revertPendingPromptSubmission()
+                    phase = .failed
+                    errorMessage = workspace?.core == nil
+                        ? L10n.string("No Folder Open")
+                        : AgentProtocolBridge.localizeErrorKey("agent.invalid_config")
+                }
+            } else {
+                submitTurnToHandle(handle, text: wirePrompt, generation: gen)
+            }
+        } else if attachToInFlightWarm {
+            isWarmPreConnect = false
+            activeBox.promoteFromWarmPreConnect()
+            pendingInitialPrompt = wirePrompt
         } else if hasBoundSession,
                   let localID = currentSessionID,
                   let externalID = currentExternalSessionID {
@@ -1894,7 +1960,7 @@ final class AgentPanelModel {
             )
         } else {
             currentSessionProfileID = profile.id
-            startSessionFlow(profile: profile, resumeTarget: nil, initialPrompt: wirePrompt)
+            startSessionFlow(profile: profile, resumeTarget: nil, initialPrompt: wirePrompt, isWarmPreConnect: false)
         }
     }
 
@@ -2261,6 +2327,7 @@ final class AgentPanelModel {
 
         let snapshot = activeBox.takeForTeardown(shutdown: false)
         currentSessionID = nil
+        isWarmPreConnect = false
         Self.enqueueTeardown(snapshot, transcript: pendingTranscript, persistence: persistence)
         await persistence.flush()
 
@@ -2325,6 +2392,7 @@ final class AgentPanelModel {
         cancelAllSessionBackgroundTasks(includeHistorySearch: true)
         let snapshot = activeBox.takeForTeardown(shutdown: false)
         currentSessionID = nil
+        isWarmPreConnect = false
         Self.enqueueTeardown(snapshot, transcript: nil, persistence: persistence)
         clearConversationTimeline()
         currentExternalSessionID = nil
@@ -2360,7 +2428,25 @@ final class AgentPanelModel {
 
         let snapshot = activeBox.takeForTeardown(shutdown: true)
         currentSessionID = nil
+        isWarmPreConnect = false
         Self.enqueueTeardown(snapshot, transcript: pendingTranscript, persistence: persistence, completion: completion)
+    }
+
+    nonisolated private static func cleanupWarmSnapshotOrMarkExited(
+        core: WorkspaceCore,
+        localID: String
+    ) {
+        let cancel = ReviewCancellation()
+        if let summary = try? core.reviewAgentSession(id: localID, cancellation: cancel),
+           summary.entries.isEmpty {
+            do {
+                try core.deleteAgentSession(id: localID)
+                return
+            } catch {
+                // Fall through to mark exited if deletion failed.
+            }
+        }
+        _ = try? core.markAgentSession(id: localID, state: "exited", exitCode: nil)
     }
 
     nonisolated private static func enqueueTeardown(
@@ -2379,7 +2465,9 @@ final class AgentPanelModel {
             }
             persistence.save(transcript, onTruncated: onTruncated)
             if let core = snapshot.core, let localID = snapshot.localSessionID {
-                if snapshot.shouldMarkCancelled {
+                if snapshot.isWarmPreConnect && (snapshot.shouldMarkCancelled || snapshot.shouldMarkExited) {
+                    cleanupWarmSnapshotOrMarkExited(core: core, localID: localID)
+                } else if snapshot.shouldMarkCancelled {
                     _ = try? core.markAgentSession(id: localID, state: "cancelled", exitCode: nil)
                 } else if snapshot.shouldMarkExited {
                     _ = try? core.markAgentSession(id: localID, state: "exited", exitCode: nil)
@@ -2397,6 +2485,7 @@ final class AgentPanelModel {
         cancelAllSessionBackgroundTasks(includeHistorySearch: false)
         let snapshot = activeBox.takeForTeardown(shutdown: false)
         currentSessionID = nil
+        isWarmPreConnect = false
         Self.enqueueTeardown(snapshot, transcript: pendingTranscript, persistence: persistence)
         await persistence.flush()
         guard sessionGeneration == gen else { return gen }
@@ -2475,7 +2564,8 @@ final class AgentPanelModel {
         resumeTarget: AgentResumeTarget?,
         initialPrompt: String?,
         previousTranscript: AgentSessionPersistence.Transcript? = nil,
-        reusedLocalSessionID: String? = nil
+        reusedLocalSessionID: String? = nil,
+        isWarmPreConnect: Bool = false
     ) {
         guard let vaultRoot = workspace?.root, let core = workspace?.core else { return }
 
@@ -2494,12 +2584,16 @@ final class AgentPanelModel {
         pendingInitialPrompt = initialPrompt
         pendingPromptSubmission = savedPendingSubmission
         pendingSubmitToken = nil
-        connectingProfileID = nil
-        connectingPermissionMode = nil
+
+        let chosenPermission = permissionMode
+        connectingProfileID = profile.id
+        connectingPermissionMode = chosenPermission
 
         let isResuming = resumeTarget != nil
         let preservingBoundSession = resumeTarget?.preserveCurrentTimeline == true
         let reusingReadySnapshot = reusedLocalSessionID != nil
+        let warmPreConnect = isWarmPreConnect && !isResuming && initialPrompt == nil
+        self.isWarmPreConnect = warmPreConnect
         isResumingExistingSession = isResuming
         loadedLocalTranscript = preservingBoundSession
         userSelectedControlsInSession = false
@@ -2520,7 +2614,8 @@ final class AgentPanelModel {
         activeBox.beginAttempt(
             cancellation: cancellation,
             openCancellation: openCancellation,
-            reusedExistingSession: isResuming || reusingReadySnapshot
+            reusedExistingSession: isResuming || (reusingReadySnapshot && !warmPreConnect),
+            isWarmPreConnect: warmPreConnect
         )
 
         phase = (isResuming || reusingReadySnapshot) ? .connecting : .snapshotting
@@ -2548,7 +2643,6 @@ final class AgentPanelModel {
         switchingModel = false
         switchingThoughtLevel = false
 
-        let chosenPermission = permissionMode
         let factory = runtimeFactory
         let apiFactory = apiRuntimeFactory
         let secrets = apiSecrets
@@ -2693,7 +2787,11 @@ final class AgentPanelModel {
                 guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else {
                     if case let .success(record) = snapshotResult {
                         persistence.enqueue {
-                            _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
+                            if warmPreConnect {
+                                Self.cleanupWarmSnapshotOrMarkExited(core: core, localID: record.id)
+                            } else {
+                                _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
+                            }
                         }
                     }
                     return
@@ -2702,10 +2800,15 @@ final class AgentPanelModel {
                 switch snapshotResult {
                 case let .success(record):
                     guard record.usable && record.state == "ready" else {
-                        activeBox.markTerminalHandled()
+                        let wasWarm = activeBox.markTerminalHandledReturningWarm()
                         persistence.enqueue {
-                            _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
+                            if wasWarm {
+                                Self.cleanupWarmSnapshotOrMarkExited(core: core, localID: record.id)
+                            } else {
+                                _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
+                            }
                         }
+                        self.isWarmPreConnect = false
                         self.pendingInitialPrompt = nil
                         self.revertPendingPromptSubmission()
                         self.phase = .failed
@@ -2715,16 +2818,27 @@ final class AgentPanelModel {
                         )
                         return
                     }
-                    resolvedLocalSessionID = record.id
-                    self.currentSessionID = record.id
-                    activeBox.recordSnapshotReady(
+                    guard activeBox.recordSnapshotReady(
                         localSessionID: record.id,
                         core: core,
-                        reusedExistingSession: false
-                    )
+                        reusedExistingSession: false,
+                        matchingCancellation: cancellation
+                    ) else {
+                        persistence.enqueue {
+                            if warmPreConnect {
+                                Self.cleanupWarmSnapshotOrMarkExited(core: core, localID: record.id)
+                            } else {
+                                _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
+                            }
+                        }
+                        return
+                    }
+                    resolvedLocalSessionID = record.id
+                    self.currentSessionID = record.id
                     self.phase = .connecting
                 case let .failure(error):
                     activeBox.markTerminalHandled()
+                    self.isWarmPreConnect = false
                     self.pendingInitialPrompt = nil
                     self.revertPendingPromptSubmission()
                     let kind = AgentProtocolBridge.errorKind(of: error)
@@ -2813,10 +2927,15 @@ final class AgentPanelModel {
                     startConfig = cfg
                     self.lastBuiltStartConfig = cfg
                 case let .failure(error):
-                    activeBox.markTerminalHandled()
+                    let wasWarm = activeBox.markTerminalHandledReturningWarm()
                     persistence.enqueue {
-                        _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
+                        if wasWarm {
+                            Self.cleanupWarmSnapshotOrMarkExited(core: core, localID: resolvedLocalSessionID)
+                        } else {
+                            _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
+                        }
                     }
+                    self.isWarmPreConnect = false
                     self.pendingInitialPrompt = nil
                     self.revertPendingPromptSubmission()
                     if !preservingBoundSession {
@@ -2904,6 +3023,7 @@ final class AgentPanelModel {
                         // 建链中途切换至/离开 .readOnly：立即关闭不兼容句柄并复用同一本地快照重建，绝不向旧句柄提交。
                         let queuedPrompt = self.pendingInitialPrompt
                         let savedSubmission = self.pendingPromptSubmission
+                        let stillWarm = self.isWarmPreConnect && queuedPrompt == nil
                         self.pendingInitialPrompt = nil
                         activeBox.markTerminalHandled()
                         await Task.detached {
@@ -2925,18 +3045,24 @@ final class AgentPanelModel {
                                 resumeTarget: nil,
                                 initialPrompt: queuedPrompt,
                                 previousTranscript: nil,
-                                reusedLocalSessionID: resolvedLocalSessionID
+                                reusedLocalSessionID: resolvedLocalSessionID,
+                                isWarmPreConnect: stillWarm
                             )
                         }
                         return
                     }
                 }
                 guard activeBox.attachLive(handle: handle) else {
-                    activeBox.markTerminalHandled()
+                    let wasWarm = activeBox.markTerminalHandledReturningWarm()
                     persistence.enqueue {
                         try? handle.closeSession()
-                        _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
+                        if wasWarm {
+                            Self.cleanupWarmSnapshotOrMarkExited(core: core, localID: resolvedLocalSessionID)
+                        } else {
+                            _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
+                        }
                     }
+                    self.isWarmPreConnect = false
                     return
                 }
                 self.resetActiveTimelineIndices()
@@ -2946,10 +3072,15 @@ final class AgentPanelModel {
                 self.applySessionControls(initialControls)
                 self.startEventPollLoop(handle: handle, generation: gen)
             case let .failure(error):
-                activeBox.markTerminalHandled()
+                let wasWarm = activeBox.markTerminalHandledReturningWarm()
                 persistence.enqueue {
-                    _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
+                    if wasWarm {
+                        Self.cleanupWarmSnapshotOrMarkExited(core: core, localID: resolvedLocalSessionID)
+                    } else {
+                        _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
+                    }
                 }
+                self.isWarmPreConnect = false
                 self.pendingInitialPrompt = nil
                 self.revertPendingPromptSubmission()
                 let kind = AgentProtocolBridge.errorKind(of: error)
@@ -2997,6 +3128,51 @@ final class AgentPanelModel {
                 }
                 if self == nil { break }
             }
+        }
+    }
+
+    private func promoteWarmSessionAndSubmit(
+        handle: AgentPanelSession,
+        localID: String,
+        core: WorkspaceCore,
+        adapter: String,
+        externalID: String?,
+        profileID: String?,
+        text: String,
+        generation: UInt64
+    ) {
+        let transcriptSnapshot = encodedTranscriptSnapshotForCurrentSession()
+        Task { [weak self, handle] in
+            guard let self else { return }
+            let bindResult = await self.bindAndMarkRunning(
+                core: core,
+                localID: localID,
+                adapter: adapter,
+                externalID: externalID,
+                profileID: profileID,
+                transcript: transcriptSnapshot
+            )
+            guard self.sessionGeneration == generation else { return }
+            if case let .failure(error) = bindResult {
+                self.sessionGeneration &+= 1
+                let teardown = self.activeBox.takeForTeardown(shutdown: false)
+                Self.enqueueTeardown(teardown, transcript: nil, persistence: self.persistence)
+                self.pollTask?.cancel()
+                self.pollTask = nil
+                self.permissionSwitchTask?.cancel()
+                self.permissionSwitchTask = nil
+                self.currentSessionID = nil
+                self.currentExternalSessionID = nil
+                self.currentSessionAdapter = nil
+                self.activeTurnID = nil
+                self.isWarmPreConnect = false
+                self.revertPendingPromptSubmission()
+                self.phase = .failed
+                self.errorMessage = AgentProtocolBridge.localizeError(error)
+                return
+            }
+            self.notifyChangesRefresh(immediate: true)
+            self.submitTurnToHandle(handle, text: text, generation: generation)
         }
     }
 
@@ -3146,6 +3322,7 @@ final class AgentPanelModel {
                     self.currentExternalSessionID = nil
                     self.currentSessionAdapter = nil
                     self.activeTurnID = nil
+                    self.isWarmPreConnect = false
                     self.revertPendingPromptSubmission()
                     self.phase = .failed
                     self.errorMessage = AgentProtocolBridge.localizeError(error)
@@ -3159,6 +3336,18 @@ final class AgentPanelModel {
                 }
                 self.notifyChangesRefresh(immediate: true)
                 self.submitTurnToHandle(handle, text: initialPrompt, generation: generation)
+            }
+        } else if isWarmPreConnect {
+            // 暖机未发言隔离：不调用 bindAgentSessionMeta，也不标为 running，保持磁盘快照为 ready 未绑定态。
+            Task.detached { [weak self, handle] in
+                let initialControls = handle.controls()
+                await MainActor.run { [weak self] in
+                    guard let self, self.sessionGeneration == generation else { return }
+                    if self.controlsRevision == readyControlsRevision {
+                        self.applySessionControls(initialControls)
+                        self.maybeRestoreDeferredControls(handle: handle, generation: generation)
+                    }
+                }
             }
         } else {
             if let core, let localID {
@@ -3356,7 +3545,7 @@ final class AgentPanelModel {
             notifyChangesRefresh(immediate: false)
 
         case let .approvalRequested(approvalId, turnId, _, title, options):
-            guard currentSessionID != nil else {
+            guard !isWarmPreConnect, currentSessionID != nil else {
                 #if DEBUG
                 onPreConnectApprovalDenied?(approvalId)
                 #endif
@@ -3501,9 +3690,11 @@ final class AgentPanelModel {
             currentSessionID = nil
             currentExternalSessionID = nil
             currentSessionAdapter = nil
+            isWarmPreConnect = false
             phase = .idle
             syncApiControlsIfIdle()
         } else {
+            isWarmPreConnect = false
             phase = .exited
             syncApiControlsIfIdle()
         }
@@ -3512,13 +3703,22 @@ final class AgentPanelModel {
         let onTruncated = makeTruncationHandler()
         let persistence = self.persistence
         if let record = activeBox.markExitedHandled() {
+            if record.isWarmPreConnect {
+                currentSessionID = nil
+                currentExternalSessionID = nil
+                currentSessionAdapter = nil
+            }
             persistence.enqueue {
-                persistence.save(transcript, onTruncated: onTruncated)
-                _ = try? record.core.markAgentSession(
-                    id: record.localSessionID,
-                    state: "exited",
-                    exitCode: code
-                )
+                if record.isWarmPreConnect {
+                    Self.cleanupWarmSnapshotOrMarkExited(core: record.core, localID: record.localSessionID)
+                } else {
+                    persistence.save(transcript, onTruncated: onTruncated)
+                    _ = try? record.core.markAgentSession(
+                        id: record.localSessionID,
+                        state: "exited",
+                        exitCode: code
+                    )
+                }
             }
             let generation = sessionGeneration
             Task { [weak self] in
