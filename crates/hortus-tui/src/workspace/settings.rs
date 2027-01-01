@@ -5,17 +5,17 @@
 //! Settings dialog state, unified `[tui]` patching, and non-blocking in-memory connection tests.
 
 use crate::doc::Mode;
-use crate::i18n::{Key, Lang, format_models_ok, localized_api_error, tr};
+use crate::i18n::{Key, Lang, format_models_ok, format_theme_warning, localized_api_error, tr};
 use crate::theme::{THEME_FAMILIES, resolve_theme};
 use crate::tty::Proto;
 use crate::ui::SingleLineInput;
-use crate::workspace::agent::{canonical_api_profile_name, is_local_http_endpoint};
+use crate::workspace::agent::is_local_http_endpoint;
 use crate::workspace::{Keymap, Workspace};
 use hortus_agent::ProxyPolicy;
 use hortus_agent::api::{
     ApiCancellation, ApiConnectionConfig, ApiError, ApiFormat, ApiTimeouts, list_api_models,
 };
-use hortus_config::{API_PROVIDER_PRESETS, ApiAgentProfile, TuiConfigPatch};
+use hortus_config::TuiConfigPatch;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -63,6 +63,7 @@ pub enum SettingsProfileKind {
 pub struct SettingsAgentProfile {
     pub id: String,
     pub name: String,
+    pub configured: bool,
     pub kind: SettingsProfileKind,
 }
 
@@ -81,6 +82,7 @@ pub struct SettingsState {
     pub open: bool,
     pub tab: SettingsTab,
     pub selected_row: usize,
+    pub scroll_offset: usize,
     pub editing_field: Option<AgentField>,
     pub show_api_key: bool,
     pub active_profile_idx: usize,
@@ -98,6 +100,7 @@ impl Default for SettingsState {
             open: false,
             tab: SettingsTab::Appearance,
             selected_row: 0,
+            scroll_offset: 0,
             editing_field: None,
             show_api_key: false,
             active_profile_idx: 0,
@@ -154,17 +157,13 @@ impl ApiConnectionTester for LiveApiConnectionTester {
     }
 }
 
-pub fn current_family_variant(slug: &str, dark: bool) -> &'static str {
+pub fn current_family_variant(slug: &str, dark: bool) -> Option<&'static str> {
     for (_, _, d, l) in THEME_FAMILIES {
         if slug == d || slug == l {
-            return if dark { d } else { l };
+            return Some(if dark { d } else { l });
         }
     }
-    if dark {
-        THEME_FAMILIES[0].2
-    } else {
-        THEME_FAMILIES[0].3
-    }
+    None
 }
 
 impl Workspace {
@@ -173,9 +172,15 @@ impl Workspace {
         self.settings.open = true;
         self.settings.tab = tab;
         self.settings.selected_row = 0;
+        self.settings.scroll_offset = 0;
         self.settings.editing_field = None;
         self.settings.feedback = None;
+        self.refresh_custom_theme_stems();
         self.reload_settings_profiles();
+        if tab == SettingsTab::Agent {
+            self.sync_settings_profile_idx_to_active();
+            self.load_active_profile_drafts();
+        }
     }
 
     pub fn switch_settings_tab(&mut self, tab: SettingsTab) {
@@ -186,137 +191,10 @@ impl Workspace {
         }
         self.settings.tab = tab;
         self.settings.selected_row = 0;
+        self.settings.scroll_offset = 0;
         self.settings.feedback = None;
         if self.settings.open && tab == SettingsTab::Agent {
-            self.load_active_profile_drafts();
-        }
-    }
-
-    pub fn reload_settings_profiles(&mut self) {
-        let (saved_api, saved_cli, saved_default) = match self.read_agent_profiles_from_config() {
-            Some(data) => data,
-            None => {
-                if self.config_store.is_some() && !self.settings.profiles.is_empty() {
-                    if self.settings.open && self.settings.tab == SettingsTab::Agent {
-                        self.load_active_profile_drafts();
-                    }
-                    return;
-                }
-                (Vec::new(), Vec::new(), None)
-            }
-        };
-
-        let mut profiles = Vec::new();
-        let mut seen_ids = std::collections::BTreeSet::new();
-        // Present canonical order starting with Anthropic and OpenAI, then all remaining presets.
-        let preset_order: Vec<&hortus_config::ApiProviderPreset> = ["anthropic", "openai"]
-            .into_iter()
-            .filter_map(|id| API_PROVIDER_PRESETS.iter().find(|p| p.id == id))
-            .chain(
-                API_PROVIDER_PRESETS
-                    .iter()
-                    .filter(|p| p.id != "anthropic" && p.id != "openai"),
-            )
-            .collect();
-        for preset in preset_order {
-            seen_ids.insert(preset.id);
-            let saved = saved_api.iter().find(|p| p.id == preset.id);
-            let name = match preset.id {
-                "anthropic" => tr(self.lang, Key::SettingsProfileAnthropic).to_owned(),
-                "openai" => tr(self.lang, Key::SettingsProfileOpenAi).to_owned(),
-                _ => preset.display_name.to_owned(),
-            };
-            let format = match saved.map(|p| p.format.as_str()).unwrap_or(preset.format) {
-                "anthropic" => ApiFormat::Anthropic,
-                _ => ApiFormat::OpenAi,
-            };
-            profiles.push(SettingsAgentProfile {
-                id: preset.id.into(),
-                name,
-                kind: SettingsProfileKind::Api {
-                    format,
-                    base_url: saved
-                        .map(|p| p.base_url.clone())
-                        .unwrap_or_else(|| preset.base_url.into()),
-                    model: saved
-                        .map(|p| p.model.clone())
-                        .or_else(|| preset.models.first().map(|m| (*m).into()))
-                        .unwrap_or_default(),
-                },
-            });
-        }
-        for extra in &saved_api {
-            if seen_ids.contains(extra.id.as_str()) {
-                continue;
-            }
-            let fmt = if extra.format == "anthropic" {
-                ApiFormat::Anthropic
-            } else {
-                ApiFormat::OpenAi
-            };
-            profiles.push(SettingsAgentProfile {
-                id: extra.id.clone(),
-                name: extra.name.clone(),
-                kind: SettingsProfileKind::Api {
-                    format: fmt,
-                    base_url: extra.base_url.clone(),
-                    model: extra.model.clone(),
-                },
-            });
-        }
-        for cli in &saved_cli {
-            profiles.push(SettingsAgentProfile {
-                id: cli.id.clone(),
-                name: cli.name.clone(),
-                kind: SettingsProfileKind::Cli {
-                    command: cli.command.clone(),
-                },
-            });
-        }
-        self.settings.profiles = profiles;
-        if self.settings.active_profile_idx >= self.settings.profiles.len() {
-            self.settings.active_profile_idx = 0;
-        }
-        if self.settings.open && self.settings.tab == SettingsTab::Agent {
-            self.load_active_profile_drafts();
-        }
-        self.refresh_agent_catalog_from(saved_api, saved_cli, saved_default);
-    }
-
-    pub fn load_active_profile_drafts(&mut self) {
-        let Some(profile) = self.settings.profiles.get(self.settings.active_profile_idx) else {
-            self.settings.base_url_draft.clear();
-            self.settings.api_key_draft.clear();
-            return;
-        };
-        match &profile.kind {
-            SettingsProfileKind::Api { base_url, .. } => {
-                self.settings.base_url_draft.set(base_url.clone());
-                let key = self
-                    .secret_store
-                    .read_key(&profile.id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                self.settings.api_key_draft.set(key);
-            }
-            SettingsProfileKind::Cli { .. } => {
-                self.settings.base_url_draft.clear();
-                self.settings.api_key_draft.clear();
-            }
-        }
-    }
-
-    pub fn select_settings_profile(&mut self, idx: usize) {
-        if idx < self.settings.profiles.len() {
-            match self.settings.editing_field.take() {
-                Some(AgentField::BaseUrl) => self.settings.base_url_draft.rollback_edit(),
-                Some(AgentField::ApiKey) => self.settings.api_key_draft.rollback_edit(),
-                None => {}
-            }
-            self.settings.cancel_connection_test();
-            self.settings.active_profile_idx = idx;
-            self.settings.feedback = None;
+            self.sync_settings_profile_idx_to_active();
             self.load_active_profile_drafts();
         }
     }
@@ -339,13 +217,51 @@ impl Workspace {
 
     pub fn apply_theme_slug(&mut self, slug: &str) {
         self.cli_theme_override = None;
-        self.palette = resolve_theme(Some(slug), self.config_dir.as_deref()).palette;
+        let resolved = resolve_theme(Some(slug), self.config_dir.as_deref());
+        self.palette = resolved.palette;
         self.pending_raster_clear = true;
         self.tui_config.theme = Some(slug.to_owned());
         self.patch_tui_config(TuiConfigPatch {
             theme: Some(slug.to_owned()),
             ..Default::default()
         });
+        if let Some(detail) = resolved.warning.as_deref() {
+            self.settings.feedback = Some(format_theme_warning(self.lang, detail));
+        }
+        self.config_watch_fingerprint = self.capture_config_watch_fingerprint();
+    }
+
+    pub fn step_settings_theme(&mut self, dir: isize) {
+        let total = THEME_FAMILIES.len() + 1 + self.custom_theme_stems.len();
+        if total == 0 {
+            return;
+        }
+        let cur = if self.palette.ansi {
+            THEME_FAMILIES.len()
+        } else if let Some(stem) = self.active_custom_theme_stem() {
+            self.custom_theme_stems
+                .iter()
+                .position(|s| s.eq_ignore_ascii_case(&stem))
+                .map(|idx| THEME_FAMILIES.len() + 1 + idx)
+                .unwrap_or(0)
+        } else {
+            THEME_FAMILIES
+                .iter()
+                .position(|(_, _, d, l)| self.palette.slug == *d || self.palette.slug == *l)
+                .unwrap_or(0)
+        };
+        let next = ((cur as isize + dir).rem_euclid(total as isize)) as usize;
+        if next < THEME_FAMILIES.len() {
+            let (_, _, d, l) = THEME_FAMILIES[next];
+            self.apply_theme_slug(if self.palette.dark { d } else { l });
+        } else if next == THEME_FAMILIES.len() {
+            self.apply_theme_slug("ansi");
+        } else {
+            let custom_idx = next - THEME_FAMILIES.len() - 1;
+            if let Some(stem) = self.custom_theme_stems.get(custom_idx).cloned() {
+                self.apply_theme_slug(&stem);
+            }
+        }
     }
 
     pub fn toggle_theme_dark_light(&mut self, dark: bool) {
@@ -353,7 +269,18 @@ impl Workspace {
             self.settings.feedback = Some(tr(self.lang, Key::SettingsAnsiColorModeHint).to_owned());
             return;
         }
-        self.apply_theme_slug(current_family_variant(&self.palette.slug, dark));
+        if self.active_custom_theme_stem().is_some() {
+            if let Some(paired) = self.find_paired_custom_theme(dark) {
+                self.apply_theme_slug(&paired);
+            } else if self.palette.dark != dark {
+                self.settings.feedback =
+                    Some(tr(self.lang, Key::SettingsCustomThemeNoVariants).to_owned());
+            }
+            return;
+        }
+        if let Some(variant) = current_family_variant(&self.palette.slug, dark) {
+            self.apply_theme_slug(variant);
+        }
     }
 
     pub fn apply_default_mode(&mut self, mode: Mode) {
@@ -450,149 +377,6 @@ impl Workspace {
             Lang::Zh => Lang::En,
         };
         self.apply_language(next);
-    }
-
-    pub fn save_settings_base_url(&mut self) -> bool {
-        let Some(profile) = self
-            .settings
-            .profiles
-            .get(self.settings.active_profile_idx)
-            .cloned()
-        else {
-            return false;
-        };
-        let SettingsProfileKind::Api { format, model, .. } = profile.kind else {
-            return false;
-        };
-        let url = self.settings.base_url_draft.as_str().trim().to_owned();
-        let format_str = match format {
-            ApiFormat::Anthropic => "anthropic",
-            ApiFormat::OpenAi => "openai",
-        };
-        let api_profile = ApiAgentProfile {
-            id: profile.id.clone(),
-            name: canonical_api_profile_name(&profile.id, &profile.name),
-            format: format_str.into(),
-            base_url: url.clone(),
-            model: model.clone(),
-            proxy: None,
-            reasoning_effort: None,
-            temperature: None,
-            max_tokens: None,
-            max_steps: None,
-        };
-        if self.config_vault_isolated {
-            self.settings.feedback = Some(tr(self.lang, Key::StatusHistorySkippedVault).to_owned());
-            return false;
-        }
-        let Some(store) = self.config_store.as_ref() else {
-            self.settings.feedback = Some(tr(self.lang, Key::SettingsConfigSaveFailed).to_owned());
-            return false;
-        };
-        match store.update_api_agent_profile_base_url(&api_profile) {
-            Ok(()) => {
-                if let Some(slot) = self
-                    .settings
-                    .profiles
-                    .get_mut(self.settings.active_profile_idx)
-                {
-                    slot.kind = SettingsProfileKind::Api {
-                        format,
-                        base_url: url.clone(),
-                        model,
-                    };
-                }
-                self.settings.base_url_draft.set(url);
-                self.settings.base_url_draft.commit_edit();
-                self.invalidate_agent_profile_backend(&profile.id);
-                self.sync_agent_profiles_from_config();
-                self.settings.feedback = Some(tr(self.lang, Key::SettingsSavedConfig).to_owned());
-                true
-            }
-            Err(err) if err.to_string() == "agent.invalid_config" => {
-                self.settings.feedback = Some(tr(self.lang, Key::SettingsInvalidUrl).to_owned());
-                false
-            }
-            Err(_) => {
-                self.settings.feedback =
-                    Some(tr(self.lang, Key::SettingsConfigSaveFailed).to_owned());
-                false
-            }
-        }
-    }
-
-    pub fn save_settings_api_key(&mut self) -> bool {
-        let Some(profile) = self.settings.profiles.get(self.settings.active_profile_idx) else {
-            return false;
-        };
-        if !matches!(profile.kind, SettingsProfileKind::Api { .. }) {
-            return false;
-        }
-        let id = profile.id.clone();
-        let key = self.settings.api_key_draft.as_str().trim().to_owned();
-        if key.is_empty() {
-            return match self.secret_store.delete_key(&id) {
-                Ok(()) => {
-                    self.settings.api_key_draft.clear();
-                    self.settings.api_key_draft.commit_edit();
-                    self.invalidate_agent_profile_backend(&id);
-                    self.settings.feedback =
-                        Some(tr(self.lang, Key::SettingsKeyCleared).to_owned());
-                    true
-                }
-                Err(_) => {
-                    self.settings.feedback =
-                        Some(tr(self.lang, Key::SettingsKeySaveFailed).to_owned());
-                    false
-                }
-            };
-        }
-        match self.secret_store.save_key(&id, &key) {
-            Ok(()) => {
-                self.agent.record_secret(&key);
-                self.settings.api_key_draft.set(key);
-                self.settings.api_key_draft.commit_edit();
-                self.invalidate_agent_profile_backend(&id);
-                self.settings.feedback = Some(tr(self.lang, Key::SettingsSavedKey).to_owned());
-                true
-            }
-            Err(_) => {
-                self.settings.feedback = Some(tr(self.lang, Key::SettingsKeySaveFailed).to_owned());
-                false
-            }
-        }
-    }
-
-    fn invalidate_agent_profile_backend(&mut self, profile_id: &str) {
-        if self
-            .agent
-            .backend
-            .as_ref()
-            .is_some_and(|b| b.profile_id() == profile_id)
-        {
-            self.close_backend_and_finish_history();
-        }
-        if self
-            .agent
-            .cli_start
-            .as_ref()
-            .is_some_and(|p| p.profile_id == profile_id)
-        {
-            self.agent.cancel_pending_cli_start();
-            self.finish_history_turn_if_running();
-        }
-        if self
-            .agent
-            .pending_models_refresh
-            .as_ref()
-            .is_some_and(|p| p.profile_id == profile_id)
-        {
-            self.agent.cancel_models_refresh();
-        }
-        if self.agent.selected_profile_id == profile_id {
-            self.agent.models_refresh_gen = self.agent.models_refresh_gen.wrapping_add(1);
-            self.agent.models_refreshed = false;
-        }
     }
 
     /// Starts a non-blocking background connection test against the in-memory drafts.

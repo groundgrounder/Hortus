@@ -239,6 +239,8 @@ pub fn build_model_options(
                         kind: kind.clone(),
                         is_cli: false,
                         supports_effort: true,
+                        thought_levels: Vec::new(),
+                        default_thought_level_id: None,
                     });
                 }
             }
@@ -252,8 +254,12 @@ pub fn build_model_options(
                     && !ctrl.models.is_empty()
                 {
                     for model in &ctrl.models {
-                        let supports_effort =
-                            !model.thought_levels.is_empty() || !ctrl.thought_levels.is_empty();
+                        let effective_levels = if !model.thought_levels.is_empty() {
+                            &model.thought_levels
+                        } else {
+                            &ctrl.thought_levels
+                        };
+                        let supports_effort = !effective_levels.is_empty();
                         let display = if model.name.is_empty() {
                             (short_model_name(&model.id), model.id.clone())
                         } else {
@@ -268,12 +274,24 @@ pub fn build_model_options(
                             kind: kind.clone(),
                             is_cli: true,
                             supports_effort,
+                            thought_levels: effective_levels
+                                .iter()
+                                .map(|lvl| (lvl.id.clone(), lvl.name.clone()))
+                                .collect(),
+                            default_thought_level_id: model.default_thought_level_id.clone(),
                         });
                     }
                 } else {
-                    let supports_effort = cli_controls
+                    let thought_levels: Vec<(String, String)> = cli_controls
                         .get(&cli.id)
-                        .is_some_and(|ctrl| !ctrl.thought_levels.is_empty());
+                        .map(|ctrl| {
+                            ctrl.thought_levels
+                                .iter()
+                                .map(|lvl| (lvl.id.clone(), lvl.name.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let supports_effort = !thought_levels.is_empty();
                     out.push(AgentModelOption {
                         profile_id: cli.id.clone(),
                         profile_name: cli.name.clone(),
@@ -283,6 +301,8 @@ pub fn build_model_options(
                         kind,
                         is_cli: true,
                         supports_effort,
+                        thought_levels,
+                        default_thought_level_id: None,
                     });
                 }
             }
@@ -297,30 +317,32 @@ pub fn merge_configured_profiles(
 ) -> Vec<ConfiguredProfile> {
     let mut profiles = Vec::new();
     let mut seen_ids = BTreeSet::new();
-    for api in saved_api {
-        seen_ids.insert(api.id.clone());
-        profiles.push(ConfiguredProfile::Api(api));
-    }
     for cli in saved_cli {
-        seen_ids.insert(cli.id.clone());
-        profiles.push(ConfiguredProfile::Cli(cli));
+        if seen_ids.insert(cli.id.clone()) {
+            profiles.push(ConfiguredProfile::Cli(cli));
+        }
     }
-    for preset_id in ["anthropic", "openai"] {
-        if !seen_ids.contains(preset_id)
-            && let Some(preset) = API_PROVIDER_PRESETS.iter().find(|p| p.id == preset_id)
-        {
-            profiles.push(ConfiguredProfile::Api(ApiAgentProfile {
-                id: preset.id.into(),
-                name: preset.display_name.into(),
-                format: preset.format.into(),
-                base_url: preset.base_url.into(),
-                model: preset.models[0].into(),
-                proxy: None,
-                reasoning_effort: None,
-                temperature: None,
-                max_tokens: None,
-                max_steps: None,
-            }));
+    for api in saved_api {
+        if seen_ids.insert(api.id.clone()) {
+            profiles.push(ConfiguredProfile::Api(api));
+        }
+    }
+    if profiles.is_empty() {
+        for preset_id in ["anthropic", "openai"] {
+            if let Some(preset) = API_PROVIDER_PRESETS.iter().find(|p| p.id == preset_id) {
+                profiles.push(ConfiguredProfile::Api(ApiAgentProfile {
+                    id: preset.id.into(),
+                    name: preset.display_name.into(),
+                    format: preset.format.into(),
+                    base_url: preset.base_url.into(),
+                    model: preset.models[0].into(),
+                    proxy: None,
+                    reasoning_effort: None,
+                    temperature: None,
+                    max_tokens: None,
+                    max_steps: None,
+                }));
+            }
         }
     }
     profiles
@@ -348,11 +370,39 @@ pub fn format_tool_title(update: &ToolUpdate, lang: Lang) -> String {
 
 pub(super) fn match_cli_thought_level(
     controls: &SessionControls,
+    model_id: &str,
     effort: crate::workspace::agent::EffortLevel,
 ) -> Option<String> {
+    let effective_model_id = if model_id.is_empty() {
+        controls.current_model_id.as_deref().unwrap_or("")
+    } else {
+        model_id
+    };
+    let model = controls.models.iter().find(|m| m.id == effective_model_id);
+    let levels = model
+        .filter(|m| !m.thought_levels.is_empty())
+        .map(|m| m.thought_levels.as_slice())
+        .unwrap_or(controls.thought_levels.as_slice());
+
+    if effort == crate::workspace::agent::EffortLevel::Default {
+        if let Some(def_id) = model
+            .and_then(|m| m.default_thought_level_id.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(def_id.to_owned());
+        }
+        return levels
+            .iter()
+            .find(|lvl| {
+                lvl.id.eq_ignore_ascii_case("default")
+                    || lvl.name.eq_ignore_ascii_case("default")
+                    || lvl.id.eq_ignore_ascii_case("auto")
+                    || lvl.name.eq_ignore_ascii_case("auto")
+            })
+            .map(|lvl| lvl.id.clone());
+    }
     let target = effort.as_api_str()?;
-    controls
-        .thought_levels
+    levels
         .iter()
         .find(|lvl| lvl.id.eq_ignore_ascii_case(target) || lvl.name.eq_ignore_ascii_case(target))
         .map(|lvl| lvl.id.clone())

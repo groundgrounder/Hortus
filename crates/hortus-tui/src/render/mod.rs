@@ -11,6 +11,13 @@ mod overlays;
 mod rails;
 mod settings;
 mod settings_compact;
+mod settings_layout;
+mod settings_windows;
+
+pub use settings_layout::{
+    SETTINGS_STATIC_ROW, SettingsLayoutPlan, SettingsVisibleItem, ensure_settings_row_visible,
+    settings_layout_plan,
+};
 
 use crate::app::vim::VimMode;
 use crate::doc::Mode;
@@ -58,6 +65,9 @@ pub struct VisibleSlice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsClick {
     SelectTheme(&'static str),
+    SelectCustomTheme(usize),
+    PrevTheme,
+    NextTheme,
     SetDarkLight(bool),
     OpenCustomTheme,
     SetLanguage(Lang),
@@ -66,6 +76,8 @@ pub enum SettingsClick {
     SetOsc66(bool),
     SetKeymap(Keymap),
     SelectProfile(usize),
+    PrevProfile,
+    NextProfile,
     EditField(crate::workspace::AgentField),
     ToggleShowKey,
     TestConnection,
@@ -266,6 +278,10 @@ pub struct RenderOverlay {
     pub settings_tabs: Vec<(Rect, SettingsTab)>,
     pub settings_close_trigger: Option<Rect>,
     pub settings_controls: Vec<(Rect, SettingsClick)>,
+    pub settings_visible_rows: Vec<usize>,
+    pub settings_theme_row_rect: Option<Rect>,
+    pub settings_profile_row_rect: Option<Rect>,
+    pub settings_body_rect: Option<Rect>,
     pub diagram_viewer_controls: Vec<(Rect, DiagramViewerClick)>,
     pub modal_rect: Option<Rect>,
     pub image_slice_rects: Vec<(Rect, usize)>,

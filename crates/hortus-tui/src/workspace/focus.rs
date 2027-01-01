@@ -286,6 +286,12 @@ impl Workspace {
 
     pub fn select_right_tab(&mut self, tab: RightTab, term_width: u16) {
         if !self.is_folder() {
+            if tab == RightTab::Agent {
+                self.toast = Some(
+                    crate::i18n::tr(self.lang, crate::i18n::Key::AgentStandaloneOnlyHint)
+                        .to_owned(),
+                );
+            }
             return;
         }
         self.leave_vim_insert_and_seal_undo();

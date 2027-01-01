@@ -4,7 +4,10 @@
 
 //! Agent runtime lifecycle polling, async CLI start completion, model refresh, and FS sync.
 
-use crate::i18n::{Key, format_effort_switched, format_model_switched, format_perm_switched, tr};
+use crate::i18n::{
+    Key, format_cli_effort_unsupported, format_effort_switched, format_model_switched,
+    format_perm_switched, tr,
+};
 use crate::workspace::agent::catalog::{match_cli_thought_level, redact_secrets};
 use crate::workspace::agent::{
     ActiveBackend, AgentMessage, AgentPicker, ConfiguredProfile, ConnectionFingerprint,
@@ -76,11 +79,35 @@ impl Workspace {
                         }
                     } else {
                         let controls = handle.controls();
-                        if !self.agent.selected_model_id.is_empty() {
-                            let _ = handle.set_model(self.agent.selected_model_id.clone());
+                        let requested_model = self.agent.selected_model_id.clone();
+                        if !controls.models.is_empty() {
+                            let valid = !self.agent.selected_model_id.is_empty()
+                                && controls
+                                    .models
+                                    .iter()
+                                    .any(|m| m.id == self.agent.selected_model_id);
+                            if !valid {
+                                self.agent.selected_model_id = controls
+                                    .current_model_id
+                                    .clone()
+                                    .filter(|id| controls.models.iter().any(|m| &m.id == id))
+                                    .unwrap_or_else(|| controls.models[0].id.clone());
+                            }
                         }
-                        if let Some(level_id) =
-                            match_cli_thought_level(&controls, self.agent.effort)
+                        if !requested_model.is_empty()
+                            && controls.current_model_id.as_deref()
+                                != Some(requested_model.as_str())
+                            && handle.set_model(requested_model).is_err()
+                            && let Some(cur) = controls.current_model_id.clone()
+                        {
+                            self.agent.selected_model_id = cur;
+                        }
+                        if let Some(level_id) = match_cli_thought_level(
+                            &controls,
+                            &self.agent.selected_model_id,
+                            self.agent.effort,
+                        ) && controls.current_thought_level_id.as_deref()
+                            != Some(level_id.as_str())
                         {
                             let _ = handle.set_thought_level(level_id);
                         }
@@ -293,15 +320,25 @@ impl Workspace {
         let Some(approval) = self.agent.pending_approval.clone() else {
             return false;
         };
-        let ok = match self.agent.backend.as_ref() {
-            Some(ActiveBackend::Api { handle, .. }) => {
-                handle.resolve_approval(approval.id, decision).is_ok()
-            }
-            Some(ActiveBackend::Cli { handle, .. }) => handle.decide(approval.id, decision).is_ok(),
-            None => false,
+        let res: Result<(), String> = match self.agent.backend.as_ref() {
+            Some(ActiveBackend::Api { handle, .. }) => handle
+                .resolve_approval(approval.id, decision)
+                .map_err(|e| crate::i18n::localized_api_error(self.lang, e).to_owned()),
+            Some(ActiveBackend::Cli { handle, .. }) => handle
+                .decide(approval.id, decision)
+                .map_err(|e| localized_runtime_error(self.lang, &e).to_owned()),
+            None => Err(tr(self.lang, Key::AgentErrClosed).to_owned()),
         };
-        self.agent.pending_approval = None;
-        ok
+        match res {
+            Ok(()) => {
+                self.agent.pending_approval = None;
+                true
+            }
+            Err(msg) => {
+                self.toast = Some(msg);
+                false
+            }
+        }
     }
 
     pub fn toggle_agent_picker(&mut self, picker: AgentPicker) {
@@ -333,25 +370,37 @@ impl Workspace {
             return false;
         };
         let prev_profile = self.agent.selected_profile_id.clone();
-        self.agent.selected_profile_id = opt.profile_id.clone();
-        self.agent.selected_model_id = opt.model_id.clone();
-        self.agent.picker = None;
-
         if prev_profile != opt.profile_id {
+            self.agent.selected_profile_id = opt.profile_id.clone();
+            self.agent.selected_model_id = opt.model_id.clone();
+            self.agent.picker = None;
             self.cancel_pending_snapshot(true, false);
             self.agent.cancel_models_refresh();
             self.agent.models_refreshed = false;
             self.close_backend_and_finish_history();
-        } else if !opt.model_id.is_empty() {
-            match self.agent.backend.as_ref() {
-                Some(ActiveBackend::Api { handle, .. }) => {
-                    let _ = handle.set_model(opt.model_id.clone());
+            self.persist_agent_default_profile(&opt.profile_id);
+            self.sync_settings_profile_idx_to_active();
+        } else {
+            if !opt.model_id.is_empty() {
+                let err_msg = match self.agent.backend.as_ref() {
+                    Some(ActiveBackend::Api { handle, .. }) => handle
+                        .set_model(opt.model_id.clone())
+                        .err()
+                        .map(|e| crate::i18n::localized_api_error(self.lang, e).to_owned()),
+                    Some(ActiveBackend::Cli { handle, .. }) => handle
+                        .set_model(opt.model_id.clone())
+                        .err()
+                        .map(|e| localized_runtime_error(self.lang, &e).to_owned()),
+                    None => None,
+                };
+                if let Some(msg) = err_msg {
+                    self.agent.picker = None;
+                    self.toast = Some(msg);
+                    return false;
                 }
-                Some(ActiveBackend::Cli { handle, .. }) => {
-                    let _ = handle.set_model(opt.model_id.clone());
-                }
-                None => {}
             }
+            self.agent.selected_model_id = opt.model_id.clone();
+            self.agent.picker = None;
         }
         if !opt.is_cli {
             self.persist_active_api_model_and_effort();
@@ -362,24 +411,66 @@ impl Workspace {
 
     pub fn set_agent_effort(&mut self, effort: EffortLevel) -> bool {
         if !self.agent.supports_effort() {
+            if self
+                .agent
+                .active_profile()
+                .is_some_and(ConfiguredProfile::is_cli)
+            {
+                self.toast = Some(format_cli_effort_unsupported(
+                    self.lang,
+                    tr(self.lang, effort.label_key()),
+                ));
+            }
             return false;
+        }
+        let is_cli = self
+            .agent
+            .active_profile()
+            .is_some_and(ConfiguredProfile::is_cli);
+        if is_cli {
+            match self.agent.backend.as_ref() {
+                Some(ActiveBackend::Cli {
+                    handle, controls, ..
+                }) => {
+                    if let Some(level_id) =
+                        match_cli_thought_level(controls, &self.agent.selected_model_id, effort)
+                    {
+                        if handle.set_thought_level(level_id).is_err() {
+                            self.toast = Some(format_cli_effort_unsupported(
+                                self.lang,
+                                tr(self.lang, effort.label_key()),
+                            ));
+                            return false;
+                        }
+                    } else if effort != EffortLevel::Default {
+                        self.toast = Some(format_cli_effort_unsupported(
+                            self.lang,
+                            tr(self.lang, effort.label_key()),
+                        ));
+                        return false;
+                    }
+                }
+                _ => {
+                    if let Some(controls) =
+                        self.agent.cli_controls.get(&self.agent.selected_profile_id)
+                        && match_cli_thought_level(controls, &self.agent.selected_model_id, effort)
+                            .is_none()
+                        && effort != EffortLevel::Default
+                    {
+                        self.toast = Some(format_cli_effort_unsupported(
+                            self.lang,
+                            tr(self.lang, effort.label_key()),
+                        ));
+                        return false;
+                    }
+                }
+            }
+        } else if let Some(ActiveBackend::Api { handle, .. }) = self.agent.backend.as_ref() {
+            let _ = handle.set_reasoning_effort(effort.as_api_str().map(str::to_owned));
         }
         self.agent.effort = effort;
         self.agent.picker = None;
-        match self.agent.backend.as_ref() {
-            Some(ActiveBackend::Api { handle, .. }) => {
-                let _ = handle.set_reasoning_effort(effort.as_api_str().map(str::to_owned));
-            }
-            Some(ActiveBackend::Cli {
-                handle, controls, ..
-            }) => {
-                if let Some(level_id) = match_cli_thought_level(controls, effort) {
-                    let _ = handle.set_thought_level(level_id);
-                }
-            }
-            None => {}
-        }
-        if self.agent.active_profile().is_some_and(|p| !p.is_cli()) {
+        if !is_cli {
             self.persist_active_api_model_and_effort();
         }
         self.toast = Some(format_effort_switched(
@@ -461,6 +552,7 @@ impl Workspace {
             return false;
         }
         let Some(ConfiguredProfile::Api(api)) = self.agent.active_profile().cloned() else {
+            self.toast = Some(tr(self.lang, Key::AgentRefreshModelsCliHint).to_owned());
             return false;
         };
         let key_opt = self.secret_store.read_key(&api.id).ok().flatten();

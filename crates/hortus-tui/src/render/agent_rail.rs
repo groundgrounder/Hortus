@@ -404,19 +404,24 @@ fn render_inline_picker(
                 tr(lang, Key::AgentPickerModelTitle),
                 muted,
             );
-            let refresh_key = if agent.refreshing_models {
-                Key::AgentPickerRefreshing
-            } else if agent.models_refreshed {
-                Key::AgentPickerRefreshed
-            } else {
-                Key::AgentPickerRefreshModels
-            };
-            let ref_lbl = tr(lang, refresh_key);
-            let rw = display_width(ref_lbl) as u16;
-            if right_lim > pad_x + rw + 6 {
-                let rx = right_lim.saturating_sub(rw);
-                put_str(buf, rx, y, right_lim, ref_lbl, link);
-                overlay.agent_refresh_models_trigger = Some(Rect::new(rx, y, rw, 1));
+            if !agent
+                .active_profile()
+                .is_some_and(crate::workspace::agent::ConfiguredProfile::is_cli)
+            {
+                let refresh_key = if agent.refreshing_models {
+                    Key::AgentPickerRefreshing
+                } else if agent.models_refreshed {
+                    Key::AgentPickerRefreshed
+                } else {
+                    Key::AgentPickerRefreshModels
+                };
+                let ref_lbl = tr(lang, refresh_key);
+                let rw = display_width(ref_lbl) as u16;
+                if right_lim > pad_x + rw + 6 {
+                    let rx = right_lim.saturating_sub(rw);
+                    put_str(buf, rx, y, right_lim, ref_lbl, link);
+                    overlay.agent_refresh_models_trigger = Some(Rect::new(rx, y, rw, 1));
+                }
             }
             y += 1;
 
@@ -458,7 +463,13 @@ fn render_inline_picker(
                         y,
                         right_lim,
                         kind_lbl,
-                        muted.bg(row_bg),
+                        if selected {
+                            Style::default()
+                                .fg(palette.muted_on_active_bg_color())
+                                .bg(row_bg)
+                        } else {
+                            muted.bg(row_bg)
+                        },
                     );
                 }
                 overlay
@@ -540,7 +551,13 @@ fn render_inline_picker(
                         y,
                         right_lim,
                         tr(lang, spec.desc_key),
-                        muted.bg(row_bg),
+                        if selected {
+                            Style::default()
+                                .fg(palette.muted_on_active_bg_color())
+                                .bg(row_bg)
+                        } else {
+                            muted.bg(row_bg)
+                        },
                     );
                 }
                 overlay

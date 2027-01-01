@@ -362,7 +362,42 @@ pub fn handle_workspace_mouse(
         }
     }
 
-    if ws.settings.open || ws.diagram_viewer.open {
+    if ws.settings.open {
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            let dir: isize = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                -1
+            } else {
+                1
+            };
+            if overlay.settings_theme_row_rect.is_some_and(contains) {
+                ws.step_settings_theme(dir);
+                return true;
+            }
+            if overlay.settings_profile_row_rect.is_some_and(contains)
+                && !ws.settings.profiles.is_empty()
+            {
+                let len = ws.settings.profiles.len();
+                let next = ((ws.settings.active_profile_idx as isize + dir)
+                    .rem_euclid(len as isize)) as usize;
+                ws.select_settings_profile(next);
+                return true;
+            }
+            if overlay.settings_body_rect.is_some_and(contains) {
+                let prev = ws.settings.scroll_offset;
+                if dir < 0 {
+                    ws.settings.scroll_offset = ws.settings.scroll_offset.saturating_sub(1);
+                } else {
+                    ws.settings.scroll_offset = ws.settings.scroll_offset.saturating_add(1);
+                }
+                return ws.settings.scroll_offset != prev;
+            }
+        }
+        return false;
+    }
+    if ws.diagram_viewer.open {
         return false;
     }
     if ws.quick_open.open {
@@ -611,6 +646,13 @@ pub fn handle_workspace_mouse(
 fn apply_settings_click(ws: &mut Workspace, action: SettingsClick) {
     match action {
         SettingsClick::SelectTheme(slug) => ws.apply_theme_slug(slug),
+        SettingsClick::SelectCustomTheme(idx) => {
+            if let Some(stem) = ws.custom_theme_stems.get(idx).cloned() {
+                ws.apply_theme_slug(&stem);
+            }
+        }
+        SettingsClick::PrevTheme => ws.step_settings_theme(-1),
+        SettingsClick::NextTheme => ws.step_settings_theme(1),
         SettingsClick::SetLanguage(lang) => ws.apply_language(lang),
         SettingsClick::SetDarkLight(dark) => ws.toggle_theme_dark_light(dark),
         SettingsClick::OpenCustomTheme => {
@@ -624,6 +666,18 @@ fn apply_settings_click(ws: &mut Workspace, action: SettingsClick) {
         SettingsClick::SetOsc66(enabled) => ws.apply_osc66_scale(enabled),
         SettingsClick::SetKeymap(keymap) => ws.apply_keymap(keymap),
         SettingsClick::SelectProfile(idx) => ws.select_settings_profile(idx),
+        SettingsClick::PrevProfile => {
+            if !ws.settings.profiles.is_empty() {
+                ws.select_settings_profile(ws.settings.active_profile_idx.saturating_sub(1));
+            }
+        }
+        SettingsClick::NextProfile => {
+            if !ws.settings.profiles.is_empty() {
+                let next = (ws.settings.active_profile_idx + 1)
+                    .min(ws.settings.profiles.len().saturating_sub(1));
+                ws.select_settings_profile(next);
+            }
+        }
         SettingsClick::EditField(field) => {
             if ws.settings.editing_field != Some(field) {
                 cancel_settings_edit(ws);

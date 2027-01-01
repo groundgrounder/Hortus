@@ -92,8 +92,23 @@ pub fn apply_cli_event(
                 ..
             }) = agent.backend.as_mut()
             {
+                let pid = profile_id.clone();
                 *slot = controls.clone();
-                agent.cli_controls.insert(profile_id.clone(), controls);
+                if agent.selected_profile_id == pid && !controls.models.is_empty() {
+                    let valid = !agent.selected_model_id.is_empty()
+                        && controls
+                            .models
+                            .iter()
+                            .any(|m| m.id == agent.selected_model_id);
+                    if !valid {
+                        agent.selected_model_id = controls
+                            .current_model_id
+                            .clone()
+                            .filter(|id| controls.models.iter().any(|m| &m.id == id))
+                            .unwrap_or_else(|| controls.models[0].id.clone());
+                    }
+                }
+                agent.cli_controls.insert(pid, controls);
                 controls_updated = true;
             }
         }

@@ -325,7 +325,11 @@ pub fn handle_workspace_key(
                 ws.open_quick_open("");
                 return false;
             }
-            KeyCode::Char('m') if ws.is_folder() => {
+            KeyCode::Char('m') => {
+                if !ws.is_folder() {
+                    ws.toast = Some(tr(ws.lang, Key::AgentStandaloneOnlyHint).to_owned());
+                    return false;
+                }
                 let already_agent = ws.focus == FocusPane::Right && ws.right_tab == RightTab::Agent;
                 ws.select_right_tab(RightTab::Agent, term_width);
                 if already_agent {

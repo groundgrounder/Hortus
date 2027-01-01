@@ -2,16 +2,17 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Settings modal keyboard routing and row cycling.
+//! Settings modal keyboard routing, shortcut guards, and visible-row clamped navigation.
 
 use crate::doc::Mode;
 use crate::i18n::{Key, tr};
-use crate::theme::THEME_FAMILIES;
+use crate::render::{ensure_settings_row_visible, settings_layout_plan};
 use crate::tty::Proto;
+use crate::ui::InputAction;
 use crate::ui::text_input::has_shortcut_modifier;
-use crate::ui::{InputAction, SelectableList};
 use crate::workspace::{AgentField, Keymap, SettingsProfileKind, SettingsTab, Workspace};
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui_core::layout::Rect;
 
 pub(crate) fn close_settings(ws: &mut Workspace) {
     cancel_settings_edit(ws);
@@ -30,8 +31,31 @@ pub(super) fn cancel_settings_edit(ws: &mut Workspace) {
     }
 }
 
+fn current_settings_plan(ws: &Workspace) -> crate::render::SettingsLayoutPlan {
+    settings_layout_plan(
+        Rect::new(0, 0, ws.last_frame_width, ws.last_frame_height),
+        ws,
+    )
+}
+
 pub(super) fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let pure_ctrl = ctrl && !alt && !shift;
+    let plain = !has_shortcut_modifier(key.modifiers);
+
     if let Some(field) = ws.settings.editing_field {
+        if pure_ctrl && key.code == KeyCode::Char('s') {
+            let saved = match field {
+                AgentField::BaseUrl => ws.save_settings_base_url(),
+                AgentField::ApiKey => ws.save_settings_api_key(),
+            };
+            if saved {
+                ws.settings.editing_field = None;
+            }
+            return;
+        }
         let action = match field {
             AgentField::BaseUrl => ws.settings.base_url_draft.handle_key(key),
             AgentField::ApiKey => ws.settings.api_key_draft.handle_key(key),
@@ -66,7 +90,7 @@ pub(super) fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
         KeyCode::Esc => {
             close_settings(ws);
         }
-        KeyCode::Tab => {
+        KeyCode::Tab if !ctrl && !alt => {
             let next = match ws.settings.tab {
                 SettingsTab::Appearance => SettingsTab::Editor,
                 SettingsTab::Editor => SettingsTab::Agent,
@@ -74,7 +98,7 @@ pub(super) fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
             };
             ws.switch_settings_tab(next);
         }
-        KeyCode::BackTab => {
+        KeyCode::BackTab if !ctrl && !alt => {
             let next = match ws.settings.tab {
                 SettingsTab::Appearance => SettingsTab::Agent,
                 SettingsTab::Editor => SettingsTab::Appearance,
@@ -82,96 +106,105 @@ pub(super) fn handle_settings_key(key: KeyEvent, ws: &mut Workspace) {
             };
             ws.switch_settings_tab(next);
         }
-        KeyCode::Char('1') => ws.switch_settings_tab(SettingsTab::Appearance),
-        KeyCode::Char('2') => ws.switch_settings_tab(SettingsTab::Editor),
-        KeyCode::Char('3') => ws.switch_settings_tab(SettingsTab::Agent),
-        KeyCode::Char('s') if ws.settings.tab == SettingsTab::Agent && !is_cli_agent => {
+        KeyCode::Char('1') if plain => ws.switch_settings_tab(SettingsTab::Appearance),
+        KeyCode::Char('2') if plain => ws.switch_settings_tab(SettingsTab::Editor),
+        KeyCode::Char('3') if plain => ws.switch_settings_tab(SettingsTab::Agent),
+        KeyCode::Char('s') if plain && ws.settings.tab == SettingsTab::Agent && !is_cli_agent => {
             ws.settings.show_api_key = !ws.settings.show_api_key;
         }
-        KeyCode::Char('t') if ws.settings.tab == SettingsTab::Agent && !is_cli_agent => {
+        KeyCode::Char('t') if plain && ws.settings.tab == SettingsTab::Agent && !is_cli_agent => {
             ws.test_settings_connection();
         }
-        KeyCode::Char('o') if !has_shortcut_modifier(key.modifiers) => {
+        KeyCode::Char('o') if plain => {
             close_settings(ws);
             if ws.open_config_toml_tab().is_err() {
                 ws.toast = Some(tr(ws.lang, Key::StatusOpenConfigFailed).to_owned());
             }
         }
-        KeyCode::Up => {
-            if is_cli_agent && ws.settings.selected_row == 3 {
-                ws.settings.selected_row = 0;
-            } else {
-                SelectableList::move_up(&mut ws.settings.selected_row);
+        KeyCode::Up if plain => {
+            let plan = current_settings_plan(ws);
+            let rows = &plan.all_interactive_rows;
+            if let Some(pos) = rows.iter().position(|&r| r == ws.settings.selected_row) {
+                let next = rows[pos.saturating_sub(1)];
+                ws.settings.selected_row = next;
+                ensure_settings_row_visible(ws, next);
+            } else if let Some(&first) = rows.first() {
+                ws.settings.selected_row = first;
+                ensure_settings_row_visible(ws, first);
             }
         }
-        KeyCode::Down => {
-            if is_cli_agent && ws.settings.selected_row == 0 {
-                ws.settings.selected_row = 3;
-            } else {
-                SelectableList::move_down(&mut ws.settings.selected_row, 4);
+        KeyCode::Down if plain => {
+            let plan = current_settings_plan(ws);
+            let rows = &plan.all_interactive_rows;
+            if let Some(pos) = rows.iter().position(|&r| r == ws.settings.selected_row) {
+                let next = rows[(pos + 1).min(rows.len() - 1)];
+                ws.settings.selected_row = next;
+                ensure_settings_row_visible(ws, next);
+            } else if let Some(&first) = rows.first() {
+                ws.settings.selected_row = first;
+                ensure_settings_row_visible(ws, first);
             }
         }
-        KeyCode::Left => cycle_settings_row(ws, -1),
-        KeyCode::Right => cycle_settings_row(ws, 1),
-        KeyCode::Enter => match (ws.settings.tab, ws.settings.selected_row) {
-            (SettingsTab::Appearance, 2) => {
-                close_settings(ws);
-                if ws.open_custom_theme_tab().is_err() {
-                    ws.toast = Some(tr(ws.lang, Key::SettingsOpenCustomFailed).to_owned());
-                }
+        KeyCode::Left if plain => {
+            let plan = current_settings_plan(ws);
+            if plan.is_row_visible(ws.settings.selected_row) {
+                cycle_settings_row(ws, -1);
             }
-            (SettingsTab::Agent, 1) => {
-                if matches!(
-                    ws.settings
-                        .profiles
-                        .get(ws.settings.active_profile_idx)
-                        .map(|p| &p.kind),
-                    Some(SettingsProfileKind::Api { .. })
-                ) {
-                    ws.settings.base_url_draft.begin_edit();
-                    ws.settings.editing_field = Some(AgentField::BaseUrl);
-                }
+        }
+        KeyCode::Right if plain => {
+            let plan = current_settings_plan(ws);
+            if plan.is_row_visible(ws.settings.selected_row) {
+                cycle_settings_row(ws, 1);
             }
-            (SettingsTab::Agent, 2) => {
-                if matches!(
-                    ws.settings
-                        .profiles
-                        .get(ws.settings.active_profile_idx)
-                        .map(|p| &p.kind),
-                    Some(SettingsProfileKind::Api { .. })
-                ) {
-                    ws.settings.api_key_draft.begin_edit();
-                    ws.settings.editing_field = Some(AgentField::ApiKey);
-                }
+        }
+        KeyCode::Enter if plain => {
+            let plan = current_settings_plan(ws);
+            if !plan.is_row_visible(ws.settings.selected_row) {
+                return;
             }
-            (SettingsTab::Agent, 3) => ws.copy_mcp_config(),
-            (SettingsTab::Appearance, 3) => ws.toggle_language(),
-            _ => cycle_settings_row(ws, 1),
-        },
+            match (ws.settings.tab, ws.settings.selected_row) {
+                (SettingsTab::Appearance, 2) => {
+                    close_settings(ws);
+                    if ws.open_custom_theme_tab().is_err() {
+                        ws.toast = Some(tr(ws.lang, Key::SettingsOpenCustomFailed).to_owned());
+                    }
+                }
+                (SettingsTab::Agent, 1) => {
+                    if matches!(
+                        ws.settings
+                            .profiles
+                            .get(ws.settings.active_profile_idx)
+                            .map(|p| &p.kind),
+                        Some(SettingsProfileKind::Api { .. })
+                    ) {
+                        ws.settings.base_url_draft.begin_edit();
+                        ws.settings.editing_field = Some(AgentField::BaseUrl);
+                    }
+                }
+                (SettingsTab::Agent, 2) => {
+                    if matches!(
+                        ws.settings
+                            .profiles
+                            .get(ws.settings.active_profile_idx)
+                            .map(|p| &p.kind),
+                        Some(SettingsProfileKind::Api { .. })
+                    ) {
+                        ws.settings.api_key_draft.begin_edit();
+                        ws.settings.editing_field = Some(AgentField::ApiKey);
+                    }
+                }
+                (SettingsTab::Agent, 3) => ws.copy_mcp_config(),
+                (SettingsTab::Appearance, 3) => ws.toggle_language(),
+                _ => cycle_settings_row(ws, 1),
+            }
+        }
         _ => {}
     }
 }
 
 fn cycle_settings_row(ws: &mut Workspace, dir: isize) {
     match (ws.settings.tab, ws.settings.selected_row) {
-        (SettingsTab::Appearance, 0) => {
-            let total = THEME_FAMILIES.len() + 1;
-            let cur = if ws.palette.ansi {
-                THEME_FAMILIES.len()
-            } else {
-                THEME_FAMILIES
-                    .iter()
-                    .position(|(_, _, d, l)| ws.palette.slug == *d || ws.palette.slug == *l)
-                    .unwrap_or(0)
-            };
-            let next = ((cur as isize + dir).rem_euclid(total as isize)) as usize;
-            if next == THEME_FAMILIES.len() {
-                ws.apply_theme_slug("ansi");
-            } else {
-                let (_, _, d, l) = THEME_FAMILIES[next];
-                ws.apply_theme_slug(if ws.palette.dark { d } else { l });
-            }
-        }
+        (SettingsTab::Appearance, 0) => ws.step_settings_theme(dir),
         (SettingsTab::Appearance, 1) => ws.toggle_theme_dark_light(!ws.palette.dark),
         (SettingsTab::Appearance, 3) => ws.toggle_language(),
         (SettingsTab::Editor, 0) => {

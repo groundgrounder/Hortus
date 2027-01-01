@@ -80,7 +80,20 @@ impl Workspace {
                         self.agent.effort =
                             EffortLevel::from_option(api.reasoning_effort.as_deref());
                     }
-                    ConfiguredProfile::Cli(_) => self.agent.selected_model_id.clear(),
+                    ConfiguredProfile::Cli(cli) => {
+                        self.agent.selected_model_id = self
+                            .agent
+                            .cli_controls
+                            .get(&cli.id)
+                            .filter(|ctrl| !ctrl.models.is_empty())
+                            .and_then(|ctrl| {
+                                ctrl.current_model_id
+                                    .clone()
+                                    .filter(|id| ctrl.models.iter().any(|m| &m.id == id))
+                                    .or_else(|| Some(ctrl.models[0].id.clone()))
+                            })
+                            .unwrap_or_default();
+                    }
                 }
             }
         } else if let Some(ConfiguredProfile::Api(api)) = profiles
@@ -560,10 +573,18 @@ impl Workspace {
                     handle, controls, ..
                 }) = self.agent.backend.as_ref()
                 {
-                    if !self.agent.selected_model_id.is_empty() {
+                    if !self.agent.selected_model_id.is_empty()
+                        && controls.current_model_id.as_deref()
+                            != Some(self.agent.selected_model_id.as_str())
+                    {
                         let _ = handle.set_model(self.agent.selected_model_id.clone());
                     }
-                    if let Some(level_id) = match_cli_thought_level(controls, self.agent.effort) {
+                    if let Some(level_id) = match_cli_thought_level(
+                        controls,
+                        &self.agent.selected_model_id,
+                        self.agent.effort,
+                    ) && controls.current_thought_level_id.as_deref() != Some(level_id.as_str())
+                    {
                         let _ = handle.set_thought_level(level_id);
                     }
                 }
